@@ -1,0 +1,106 @@
+# 04 — Deterministic Financial Engines & Mathematical Specification
+
+All financial calculations MUST run deterministically in Python (`server/src/financial_planner/engines/`), with pure functions testable against golden vectors (`design/06-testing-and-verification.md`).
+
+## 1. Net Worth & Multi-Currency FX Attribution (`engines/net_worth.py`)
+
+- **Currency Conversion:** Given base `USD` and FX rate $r_t = \text{USD per 1 EUR}$:
+  - $\text{Value}_{\text{USD}} = \text{Value}_{\text{EUR}} \cdot r_t$
+  - $\text{Value}_{\text{EUR}} = \text{Value}_{\text{USD}} / r_t$
+- **Deduplication Rule:** Sum only `accounts` where `include_in_net_worth = 1 AND is_dedup_primary = 1`.
+- **Component Breakdown:**
+  - `brokers_usd`: Sum of holdings + brokerage cash across `taxable`, `tax_deferred`, `tax_free`, `eu_pension`.
+  - `cash_usd`: Sum of `checking`, `savings`, `private_note` (unless categorized in brokers via dedup), net of `credit_card` current balances.
+  - `primary_residence_net_usd`: $\sum (\text{estimated\_value} - \text{mortgages})$ where `property_role == 'primary_residence'`.
+  - `rental_real_estate_net_usd`: $\sum (\text{estimated\_value} - \text{mortgages})$ where `property_role IN ('managed_rental', 'self_managed_rental')`.
+  - `total_usd = brokers_usd + cash_usd + primary_residence_net_usd + rental_real_estate_net_usd`.
+- **Period FX Attribution:** Between dates $t_0$ and $t_1$, decompose EUR-denominated change in net worth into organic return vs. FX movement:
+  - $\Delta_{\text{total,EUR}} = NW_{t_1,\text{EUR}} - NW_{t_0,\text{EUR}}$
+  - $\Delta_{\text{organic,EUR}} = (NW_{t_1,\text{USD}} - NW_{t_0,\text{USD}}) / r_{t_1}$
+  - $\Delta_{\text{fx,EUR}} = \Delta_{\text{total,EUR}} - \Delta_{\text{organic,EUR}}$
+
+## 2. Portfolio Analyst & Benchmarks (`engines/analyst.py`)
+
+- **Time-Weighted Return (TWR):** Chain-linked sub-period returns $R_i = \frac{V_i^{\text{end}} - CF_i}{V_i^{\text{start}}} - 1$:
+  $$\text{TWR} = \prod_{i=1}^{n} (1 + R_i) - 1$$
+- **Money-Weighted Return (XIRR):** Annualized internal rate of return $r$ solving:
+  $$\sum_{k=0}^{m} \frac{CF_k}{(1 + r)^{(d_k - d_0)/365.0}} = 0$$
+  Solved via Brent's method / Newton-Raphson with guardrails for non-convergence (`[-0.9999, 10.0]` bracket).
+- **CAGR:** $(1 + \text{TWR})^{365.25 / \text{days}} - 1$ (only defined for `days >= 30`; return `null` otherwise).
+- **Annualized Volatility:** $\sigma_{\text{ann}} = \text{std}(r_p, \text{ddof}=1) \cdot \sqrt{P}$ where $P$ is periods/year (`252` daily, `12` monthly, `4` quarterly).
+- **Sharpe Ratio:** $\frac{\bar{r}_p \cdot P - r_f}{\sigma_{\text{ann}}}$ (default risk-free $r_f = 0.04$, configurable).
+- **Sortino Ratio:** $\frac{\bar{r}_p \cdot P - r_f}{\sigma_{\text{down,ann}}}$, where downside deviation uses $\min(r_p - r_f/P, 0)$.
+- **Max Drawdown & Underwater Series:** At each date $t$, running peak $M_t = \max_{s \le t} W_s$ and drawdown $DD_t = (W_t - M_t) / M_t \le 0$; $\text{MaxDD} = \min_t DD_t$.
+- **Beta & Jensen's Alpha vs. Benchmark $b$ (S&P 500, Nasdaq-100, etc.):**
+  $$\beta = \frac{\text{Cov}(r_p, r_b)}{\text{Var}(r_b)}, \qquad \alpha_{\text{ann}} = (\bar{r}_p - r_f/P - \beta(\bar{r}_b - r_f/P)) \cdot P$$
+- **Normalized Growth of 10,000:** $G_t = 10000 \cdot \prod_{s \le t} (1 + r_s)$ aligned to common start date across portfolio and selected benchmarks (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`, 60/40, custom).
+- **Portfolio X-Ray:** Weighted expense ratio $\sum w_i \cdot \text{MER}_i$, weighted dividend yield, currency breakdown, geography/sector weights, single-stock concentration flag (warn if any individual stock `> 10%` of investable portfolio or `> 2%` above its target).
+
+## 3. Asset Allocation & Tax-Aware Rebalancing (`engines/rebalancer.py`)
+
+Given total investable portfolio value $V$, net cash contribution/withdrawal $C$ (target post-trade value $V' = V + C$), and category targets $w_k^*$ ($\sum w_k^* = 1$):
+- **Current weight:** $w_k = V_k / V$; **Absolute drift:** $d_k = w_k - w_k^*$; **Relative drift:** $d_k / w_k^*$ (when $w_k^* > 0$).
+- **Drift Alert Trigger (5/25-style configurable):** Flagged when $|d_k| \ge \text{drift\_band\_abs\_pct}$ OR $|d_k / w_k^*| \ge \text{drift\_band\_rel\_pct}$.
+- **Three Read-Only Rebalancing Modes:**
+  1. **`cash_only` (Zero Tax Drag):** Never generates sell trades. When $C > 0$, allocates $C$ proportionally to underweight deficits $\max(0, w_k^* V' - V_k)$ until $C$ is exhausted (any excess distributed by $w_k^*$). When $C < 0$ (withdrawal), draws exclusively from overweight surpluses $\max(0, V_k - w_k^* V')$.
+  2. **`tax_advantaged_first`:** Computes exact target trades $\Delta_k = w_k^* V' - V_k$, then assigns sells/buys first to holdings in `tax_free`, `tax_deferred`, and `eu_pension` (zero immediate capital gains tax!), reporting any residual drift that would require taxable trades without automatically recommending taxable sales.
+  3. **`full_tax_aware`:** Assigns sells in tax-advantaged buckets first, then selects remaining taxable sells in tax-optimal lot order: (a) short-term/long-term loss lots (respecting wash-sale window), (b) long-term lowest-gain-ratio lots, (c) short-term lowest-gain-ratio lots. Outputs estimated realized ST/LT gain impact per suggested action.
+- **Output:** Strictly a **human-readable, read-only action checklist** (Category, Current $, Target $, Drift %, Suggested Action `Buy`/`Sell`, Suggested Amount, Account Bucket, Preferred Ticker, Estimated Shares, Tax Impact Note). Never executes orders.
+
+## 4. Tax Planning & Tax-Loss Harvesting (`engines/tax_planner.py`)
+
+- **Holding Period:** `long_term` if `(as_of_date - acquired_date).days > 365`, else `short_term`.
+- **TLH Opportunity Scanner:**
+  - Filters open `tax_lots` in `tax_bucket == 'taxable'` where `unrealized_gain_usd <= -min_loss_usd` (default \$500) OR `unrealized_gain_pct <= -min_loss_pct` (default 5%).
+  - **US IRS §1091 Cross-Account Wash Sale Check:** Queries `transactions` across **ALL accounts** (including `traditional_ira`, `roth_ira`, `401k`) for `tx_type IN ('buy', 'dividend')` (DRIPs!) on the same `normalized_ticker` within `[as_of_date - 30d, as_of_date + 30d]`. Flags `wash_sale_risk = True` and computes `safe_after_date = last_buy_date + 31 days`.
+  - **Spain 2-Month Anti-Application Rule (`tax_residency_pack` includes `ES`):** Also checks `[as_of_date - 60d, as_of_date + 60d]` for listed securities (`regla_antiaplicacion_risk = True`, `safe_after_date = last_buy_date + 61 days`).
+  - **Swap-Pair Recommendation:** Looks up non-substantially-identical replacement ETF from `profile.swap_pairs[ticker]` so the user stays invested in the same asset class while waiting out the wash-sale window.
+- **Tax-Gain Harvesting & Roth Conversion Ladder:** Given user marginal/capital-gains bracket headroom, ranks appreciated long-term taxable lots for bracket-filling and simulates annual Traditional → Roth conversions prior to RMD age (`73` under SECURE 2.0, configurable).
+- **Asset Location Audit:** Scores placements (high-yield fixed income / REITs best in `tax_deferred`/`tax_free`; broad low-turnover equity ETFs best in `taxable`; highest expected growth in `tax_free` Roth).
+- **Cross-Border Tax Watchpoints (`US`, `ES`, `US_ES`):** Deterministic threshold alerts (PFIC flag on non-US domiciled funds for US taxpayers, US FBAR \$10k aggregate foreign balance check, Spain Modelo 720 €50k per-category check). Every output carries an explicit advisory disclaimer.
+
+## 5. Banking & Credit Card Spending Engine (`engines/spending.py`)
+
+- **Categorization Pipeline:** Applies `category_rules` sorted by `priority ASC` (regex on `merchant` + `description`), falling back to `Uncategorized`.
+- **Internal Transfer & Cross-Currency FX Deduplication:**
+  - Automatically flags paired legs across two owned accounts within `±3 days` where:
+    - Same currency: `abs(amount_a + amount_b) <= 0.01`, OR
+    - Cross-currency FX conversion (e.g., USD bank → EUR bank): `amount_a < 0`, `amount_b > 0`, and implied FX rate `abs(amount_a / amount_b)` is within `±3%` of cached `fx_rates` on `booking_date`.
+  - Sets `is_internal_transfer = 1` so transfers, credit-card bill payoffs, and FX moves are **excluded** from true living spend and income!
+- **Recurring Charge Detection:** Groups outflows by normalized merchant; flags `is_recurring = 1` when ≥ 3 occurrences appear with median spacing `27–33 days` (monthly) or `355–375 days` (annual) and amount variance `<= 15%`.
+- **Outputs:** Monthly burn rate (USD & EUR), trailing 3/6/12-month average spend by category, income, and net savings rate `(income - spend) / income`.
+
+## 6. Real Estate Analytics (`engines/real_estate.py`)
+
+- **Primary Residence (`property_role == 'primary_residence'`):** Included in Net Worth equity (`estimated_value - mortgage_principal`) and housing carrying cost / mortgage payoff timeline, **strictly excluded** from rental NOI, Cap Rate, and Cash-on-Cash metrics.
+- **Rental Properties (`managed_rental` & `self_managed_rental`):**
+  - $\text{NOI} = \text{Gross Rent} - \text{Vacancy} - \text{Mgmt Fee} - \text{Repairs} - \text{Taxes/Ins/HOA} - \text{Utilities/Other}$
+  - $\text{Net Cash Flow} = \text{NOI} - \text{CapEx} - \text{Debt Service}$
+  - $\text{Cap Rate} = \text{Annual NOI} / \text{Estimated Value}$
+  - $\text{Equity} = \text{Estimated Value} - \text{Mortgage Principal}$; $\text{LTV} = \text{Mortgage Principal} / \text{Estimated Value}$
+  - $\text{ROE (Cash-on-Equity)} = \text{Annual Net Cash Flow} / \text{Equity}$; $\text{DSCR} = \text{NOI} / \text{Debt Service}$
+- **Mortgage Amortization Schedule:** Standard monthly payment formula $r_m = \text{APR}/12$, computing monthly interest $I_t = B_{t-1} r_m$, principal $P_t = \text{PI} - I_t$, ending balance $B_t = \max(0, B_{t-1} - P_t)$, and exact projected **payoff month** fed directly into the Retirement Drawdown engine!
+
+## 7. Working-Years Accumulation Engine (`engines/accumulation.py`)
+
+- **Monthly Surplus Waterfall:** Allocates investable surplus in configurable priority order (Emergency Fund floor → Tax-Advantaged Retirement Caps → Taxable / EU Index Allocation → Optional Extra Debt Paydown).
+- **Mortgage Paydown vs. Invest Comparison:** Compares risk-free guaranteed after-tax yield of extra mortgage principal payments against expected after-tax portfolio return across user horizon.
+- **RSU / Single-Stock Diversification Schedule:** Models periodic tranche sales to reduce concentration from current % to target % while estimating annual capital gains tax impact.
+- **FI / Coast-FI Projections:** Projects years to FI target ($\text{Annual Net Spend} / \text{SWR}$) factoring in expected real returns and net rental cash-flow offsets.
+
+## 8. Retirement Drawdown & Monte Carlo Engine (`engines/drawdown.py`)
+
+- **Seeded Monte Carlo Simulator (`runs`: 1,000–10,000, deterministic `seed` for reproducibility):**
+  - Correlated annual real returns drawn from portfolio equity/bond mix (supporting both parametric log-normal and historical block-bootstrap stress modes: 1966 stagflation, 2000 dot-com, 2008 GFC, 2022 bond/equity drawdown).
+- **Year-by-Year Cash-Flow Bridge:**
+  - Dual-currency living expense: $\text{Spend}_y = \text{AnnualSpend}_{\text{USD}} + \text{AnnualSpend}_{\text{EUR}} \cdot r_{\text{FX},y}$ (with optional FX stress ±15%).
+  - **Dynamic Income Offsets:** Adds net rental cash flow each year — automatically stepping UP whenever a rental or primary-residence mortgage hits its projected payoff month (`mortgages.maturity_date`)! Adds Social Security / EU Pension starting at configured claim ages.
+  - **Portfolio Withdrawal Needed:** $W_y = \max(0, \text{Spend}_y - \text{RentalNet}_y - \text{Pensions}_y)$.
+- **Withdrawal Strategies:**
+  1. `fixed_real`: Inflation-adjusted constant spending.
+  2. `guardrails` (Guyton-Klinger): Adjusts spending -10% if withdrawal rate rises 20% above initial rate, +10% if it drops 20% below initial rate.
+  3. `vpw`: Variable Percentage Withdrawal based on remaining horizon and equity/bond allocation.
+- **Tax-Bucket Sequencing & RMDs:**
+  - Computes annual IRS RMD on `tax_deferred` balances starting at age 73 using IRS Uniform Lifetime Table divisors.
+  - Draws `W_y` in configurable order (default: RMDs first → `taxable` → `tax_deferred` → `eu_pension` → `tax_free` Roth last, with optional Roth conversion gap-filling).
+- **Outputs:** Success probability (% of runs ending `> 0` at `life_expectancy`), 10th / 25th / 50th / 75th / 90th percentile portfolio trajectories, median ending balance, worst-case historical sequence outcome, and yearly cash-flow bridge table.

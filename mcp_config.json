@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "planner": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${PLUGIN_ROOT}/server",
+        "run",
+        "financial-planner-mcp",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

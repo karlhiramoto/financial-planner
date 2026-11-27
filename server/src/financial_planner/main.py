@@ -1,0 +1,640 @@
+"""Financial Planner FastMCP Server (strictly read-only).
+
+Serves deterministic financial planning tools, read-only sync orchestration,
+and the single-file interactive Antigravity MCP App dashboard at
+`ui://financial-planner/dashboard.html`.
+
+Demo Mode Isolation:
+  Switching to Demo Mode (`--demo` or `load_demo_data`) uses an isolated
+  `demo_ledger.db` and in-memory `demo_profile` — it NEVER wipes or mutates
+  the user's live `ledger.db` or `profile.yaml`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+from fastmcp import FastMCP
+from fastmcp.tools import ToolResult
+from mcp.types import TextContent
+
+from .connectors.base import IpCountryChecker, SyncOrchestrator
+from .connectors.gdrive_statements import (
+    commit_reviewed_statement,
+    ingest_document_manifest,
+    resolve_confined_path,
+)
+from .connectors.market_data import MarketDataConnector
+from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tmoap_holdings_json
+from .db.repository import LedgerRepository
+from .demo_seed import seed_demo_data
+from .engines.net_worth import compute_net_worth_summary
+from .engines.rebalancer import compute_rebalancing_plan
+from .profile import (
+    AllocationTargetConfig,
+    GDriveFolderConfig,
+    PlanningAssumptions,
+    UserProfile,
+    ensure_private_dir,
+    load_profile,
+    parse_gdrive_folder_id,
+    save_profile,
+)
+from .secrets import KeyringSecretStore, SecretStore
+
+APP_URI = "ui://financial-planner/dashboard.html"
+UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
+
+ALLOWED_CONNECTOR_TYPES = {
+    "ibkr_flex",
+    "ibkr_mcp",
+    "schwab_api",
+    "schwab_mcp",
+    "robinhood_mcp",
+    "enable_banking",
+    "simplefin",
+    "teller",
+    "gdrive_folder",
+    "browser_fallback",
+    "sheets_bootstrap",
+    "market_data",
+    "manual",
+}
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+
+DASHBOARD_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Financial Planner"},
+            {"type": "global", "title": "Financial Planner"},
+        ]
+    },
+}
+
+APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
+
+FALLBACK_HTML = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Financial Planner</title></head>
+<body style="font-family:system-ui,sans-serif;padding:24px;">
+  <h2>Financial Planner UI Not Built Yet</h2>
+  <p>Run <code>cd ui &amp;&amp; npm install &amp;&amp; npm run build</code> to generate the single-file MCP App bundle.</p>
+</body>
+</html>
+"""
+
+
+def default_data_dir() -> Path:
+    env_dir = os.environ.get("FINANCIAL_PLANNER_DATA_DIR") or os.environ.get("PLUGIN_DATA")
+    if env_dir:
+        return Path(env_dir)
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return base / "financial-planner"
+    return Path.home() / ".local" / "share" / "financial-planner"
+
+
+def _validate_portal_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("portal_url must be a valid http:// or https:// URL")
+    return cleaned
+
+
+class AppRuntime:
+    """Holds live + isolated demo SQLite repos, profile, and OS Keyring secret store."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        demo: bool = False,
+        secret_store: SecretStore | None = None,
+        ip_checker: IpCountryChecker | None = None,
+    ) -> None:
+        self.data_dir = ensure_private_dir(Path(data_dir))
+        self.imports_dir = ensure_private_dir(self.data_dir / "imports")
+        self.secrets: SecretStore = secret_store or KeyringSecretStore()
+        self._ip_checker = ip_checker
+
+        # Live storage (never wiped by demo mode!)
+        self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
+        self.live_profile: UserProfile = load_profile(self.data_dir)
+        if not self.live_repo.list_allocation_targets() and self.live_profile.allocation_targets:
+            self.live_repo.replace_allocation_targets([t.model_dump() for t in self.live_profile.allocation_targets])
+
+        # Isolated demo storage (created lazily when demo mode is entered)
+        self._demo_repo: LedgerRepository | None = None
+        self._demo_profile: UserProfile | None = None
+        self.demo = False
+
+        self.ensure_default_global_sources(self.live_repo)
+
+        if demo:
+            self.activate_demo_mode(reset=False)
+
+    @property
+    def repo(self) -> LedgerRepository:
+        if self.demo and self._demo_repo is not None:
+            return self._demo_repo
+        return self.live_repo
+
+    @property
+    def profile(self) -> UserProfile:
+        if self.demo and self._demo_profile is not None:
+            return self._demo_profile
+        return self.live_profile
+
+    @property
+    def orchestrator(self) -> SyncOrchestrator:
+        orch = SyncOrchestrator(
+            self.repo,
+            self.profile,
+            ip_checker=self._ip_checker,
+        )
+        orch.register(MarketDataConnector())
+        return orch
+
+    def activate_demo_mode(self, *, reset: bool = True) -> dict[str, int]:
+        """Switch active view to isolated `demo_ledger.db` without touching live data."""
+        if self._demo_repo is None:
+            self._demo_repo = LedgerRepository(self.data_dir / "demo_ledger.db")
+        if self._demo_profile is None or reset:
+            self._demo_profile = UserProfile()
+        self.demo = True
+        if reset or not self._demo_repo.list_accounts(active_only=False):
+            counts = seed_demo_data(self._demo_repo, self._demo_profile)
+            self.ensure_default_global_sources(self._demo_repo)
+            return counts
+        return {"institutions": len(self._demo_repo.list_institutions())}
+
+    def activate_live_mode(self) -> None:
+        """Switch active view back to the user's private live `ledger.db`."""
+        self.demo = False
+
+    def save_active_profile(self) -> None:
+        """Persist live profile.yaml (demo profile remains strictly in-memory)."""
+        if not self.demo:
+            save_profile(self.data_dir, self.live_profile)
+
+    def ensure_default_global_sources(self, target_repo: LedgerRepository | None = None) -> None:
+        r = target_repo or self.repo
+        existing_ids = {i["id"] for i in r.list_institutions(enabled_only=False)}
+        if "market_data_global" not in existing_ids:
+            r.upsert_institution(
+                {
+                    "id": "market_data_global",
+                    "name": "Daily Market Prices, FX & Benchmarks",
+                    "connector_type": "market_data",
+                    "country_group": "GLOBAL",
+                    "require_vpn_match": False,
+                    "sync_cadence_hours": 24,
+                }
+            )
+
+
+def _load_dashboard_html() -> str:
+    override = os.environ.get("FINANCIAL_PLANNER_UI_HTML")
+    if override and Path(override).is_file():
+        return Path(override).read_text(encoding="utf-8")
+    if UI_DIST_HTML.is_file():
+        return UI_DIST_HTML.read_text(encoding="utf-8")
+    return FALLBACK_HTML
+
+
+def _credentials_present(connector_type: str, inst_id: str, secrets: SecretStore) -> bool:
+    key_map: dict[str, tuple[str, str]] = {
+        "ibkr_flex": (inst_id, "token"),
+        "ibkr_mcp": (inst_id, "oauth_token_json"),
+        "robinhood_mcp": (inst_id, "oauth_token_json"),
+        "schwab_api": (inst_id, "oauth_token_json"),
+        "schwab_mcp": (inst_id, "oauth_token_json"),
+        "enable_banking": (inst_id, "private_key_pem"),
+        "simplefin": (inst_id, "access_url"),
+        "teller": (inst_id, "access_token"),
+        "gdrive_folder": ("gdrive_oauth", "token_json"),
+    }
+    if connector_type in {"market_data", "sheets_bootstrap", "manual", "browser_fallback"}:
+        return True
+    pair = key_map.get(connector_type)
+    if not pair:
+        return False
+    return secrets.has_secret(pair[0], pair[1])
+
+
+def create_server(
+    *,
+    data_dir: Path | None = None,
+    demo: bool = False,
+    secret_store: SecretStore | None = None,
+    ip_checker: IpCountryChecker | None = None,
+) -> tuple[FastMCP, AppRuntime]:
+    """Build and configure the FastMCP server and runtime state."""
+    runtime = AppRuntime(
+        data_dir=data_dir or default_data_dir(),
+        demo=demo,
+        secret_store=secret_store,
+        ip_checker=ip_checker,
+    )
+
+    mcp = FastMCP("financial-planner")
+
+    # ── UI Resource ───────────────────────────────────────────────────────
+
+    @mcp.resource(
+        APP_URI,
+        name="Financial Planner Dashboard",
+        mime_type="text/html;profile=mcp-app",
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def dashboard_html() -> str:
+        return _load_dashboard_html()
+
+    # ── Helpers ───────────────────────────────────────────────────────────
+
+    def _build_connections_payload(country: str | None = None) -> dict[str, Any]:
+        institutions = runtime.repo.list_institutions(country_group=country)
+        enriched = []
+        for inst in institutions:
+            enriched.append(
+                {
+                    **inst,
+                    "is_fresh_24h": runtime.repo.is_institution_fresh(inst),
+                    "has_credentials": _credentials_present(inst["connector_type"], inst["id"], runtime.secrets),
+                }
+            )
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for inst in enriched:
+            grouped.setdefault(inst["country_group"], []).append(inst)
+
+        return {
+            "data_mode": "demo" if runtime.demo else "live",
+            "imports_dir": str(runtime.imports_dir),
+            "ip_preflight_enabled": runtime.profile.ip_preflight_enabled,
+            "country_groups": {k: v.model_dump() for k, v in runtime.profile.country_groups.items()},
+            "institutions": enriched,
+            "institutions_by_country": grouped,
+            "gdrive_folders": [f.model_dump() for f in runtime.profile.gdrive_folders],
+            "gdrive_standalone_oauth_configured": runtime.secrets.has_secret("gdrive_oauth", "token_json"),
+            "recent_documents": runtime.repo.list_ingested_documents(limit=25, include_preview=False),
+            "recent_sync_runs": runtime.repo.list_recent_sync_runs(limit=10),
+        }
+
+    # ── Model + App Tools (Phase 1) ───────────────────────────────────────
+
+    @mcp.tool(name="open_financial_dashboard", title="Financial Planner", meta=DASHBOARD_META)
+    def open_financial_dashboard(
+        tab: str = "overview",
+        currency: str | None = None,
+    ) -> ToolResult:
+        """Open or update the interactive Financial Planner side-pane / sidebar dashboard.
+
+        All arguments are optional so Antigravity entrypoint launches work with `{}`.
+        Returns a concise text summary for the LLM (`content`) and structured data for the UI.
+        """
+        active_ccy = (currency or runtime.profile.base_currency or "USD").upper()
+        nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
+        rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
+        conns = _build_connections_payload()
+        structured = {
+            "active_tab": tab,
+            "currency": active_ccy,
+            "data_mode": "demo" if runtime.demo else "live",
+            "net_worth": nw,
+            "rebalancing": rebal,
+            "connections": conns,
+        }
+        totals = nw["totals"]
+        summary_text = (
+            f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}. "
+            f"Net Worth: ${totals['total_usd']:,.0f} / €{totals['total_eur']:,.0f} "
+            f"(FX EUR/USD {nw['fx_usd_per_eur']:.4f}); "
+            f"Drift alerts: {len(rebal['drift_alerts'])}; "
+            f"Linked institutions: {len(conns['institutions'])}, Drive folders: {len(conns['gdrive_folders'])}."
+        )
+        return ToolResult(
+            content=[TextContent(type="text", text=summary_text)],
+            structured_content=structured,
+        )
+
+    @mcp.tool(name="get_net_worth_summary", title="Get Net Worth Summary")
+    def get_net_worth_summary(
+        currency: str = "USD",
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute deduplicated multi-currency Net Worth, asset breakdown, and FX attribution."""
+        return compute_net_worth_summary(
+            runtime.repo,
+            currency=currency,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    @mcp.tool(name="analyze_rebalancing", title="Analyze Portfolio Rebalancing")
+    def analyze_rebalancing(
+        contribution_usd: float = 0.0,
+        mode: Literal["cash_only", "tax_advantaged_first", "full_tax_aware"] = "cash_only",
+        max_drift_pct: float | None = None,
+    ) -> dict[str, Any]:
+        """Analyze asset-allocation drift and generate a strictly read-only rebalancing checklist."""
+        return compute_rebalancing_plan(
+            runtime.repo,
+            contribution_usd=contribution_usd,
+            mode=mode,
+            max_drift_pct=max_drift_pct,
+        )
+
+    @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
+    def get_connections_status(country: str | None = None) -> dict[str, Any]:
+        """List configured financial institutions, linked Google Drive folders, freshness, and consent status."""
+        return _build_connections_payload(country=country)
+
+    @mcp.tool(name="sync_sources", title="Sync Financial Sources (On-Demand)")
+    async def sync_sources(
+        country: str | None = None,
+        institution_ids: list[str] | None = None,
+        force: bool = False,
+        skip_vpn_check: bool = False,
+    ) -> dict[str, Any]:
+        """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
+        result = await runtime.orchestrator.run_sync(
+            country=country,
+            institution_ids=institution_ids,
+            force=force,
+            skip_vpn_check=skip_vpn_check,
+        )
+        if any(r["status"] == "ok" for r in result.get("results", [])):
+            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return result
+
+    @mcp.tool(name="import_sheets_bootstrap", title="Import Google Sheets Bootstrap (Read-Only)")
+    def import_sheets_bootstrap(
+        net_worth_json_path: str | None = None,
+        tmoap_json_path: str | None = None,
+        rebalancing_json_path: str | None = None,
+        dedup_tickers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """One-time strictly read-only migration from exported `gsheets readonly` JSON inside `${PLUGIN_DATA}/imports/`."""
+        if not net_worth_json_path and not tmoap_json_path:
+            raise ValueError("Provide at least one of net_worth_json_path or tmoap_json_path")
+        summary: dict[str, Any] = {"status": "ok", "read_only": True}
+        if net_worth_json_path:
+            summary["net_worth"] = import_net_worth_totals_json(
+                runtime.repo,
+                Path(net_worth_json_path),
+                allowed_root=runtime.imports_dir,
+            )
+        if tmoap_json_path:
+            summary["portfolio"] = import_tmoap_holdings_json(
+                runtime.repo,
+                Path(tmoap_json_path),
+                rebalancing_json_path=Path(rebalancing_json_path) if rebalancing_json_path else None,
+                dedup_tickers=set(dedup_tickers or []),
+                allowed_root=runtime.imports_dir,
+            )
+        compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return summary
+
+    @mcp.tool(name="ingest_documents", title="Ingest Financial Statements")
+    def ingest_documents(
+        source: Literal["gdrive", "local_import", "browser_download"] = "gdrive",
+        manifest: list[dict[str, Any]] | None = None,
+        folder_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Deduplicate and parse downloaded PDF/CSV/OFX statements strictly within `${PLUGIN_DATA}/imports/`."""
+        items = list(manifest or [])
+        if folder_path:
+            confined_dir = resolve_confined_path(folder_path, runtime.imports_dir)
+            if confined_dir.is_dir():
+                for child in sorted(confined_dir.rglob("*")):
+                    if child.is_file() and child.suffix.lower() in {".pdf", ".csv", ".ofx", ".qfx", ".xlsx"}:
+                        items.append({"local_path": str(child), "filename": child.name})
+        result = ingest_document_manifest(
+            runtime.repo,
+            source=source,
+            manifest=items,
+            allowed_root=runtime.imports_dir,
+        )
+        if result["parsed"] > 0:
+            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return result
+
+    @mcp.tool(name="record_parsed_statement", title="Commit Verified Statement Data")
+    def record_parsed_statement(
+        document_id: int,
+        record_type: Literal["property_cashflow", "mortgage_update", "holding_snapshot", "tax_document_summary"],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Commit user-verified structured fields extracted from a `needs_review` document."""
+        res = commit_reviewed_statement(
+            runtime.repo,
+            document_id=document_id,
+            record_type=record_type,
+            payload=payload,
+        )
+        compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return res
+
+    @mcp.tool(name="load_demo_data", title="Load Isolated Demo Dataset")
+    def load_demo_data(reset: bool = True) -> dict[str, Any]:
+        """Switch to an isolated anonymized demo ledger (`demo_ledger.db`) without touching live data."""
+        counts = runtime.activate_demo_mode(reset=reset)
+        nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return {
+            "status": "seeded",
+            "data_mode": "demo",
+            "live_ledger_untouched": True,
+            "counts": counts,
+            "total_usd": nw["totals"]["total_usd"],
+        }
+
+    @mcp.tool(name="switch_data_mode", title="Switch Between Live and Demo Ledger")
+    def switch_data_mode(mode: Literal["live", "demo"]) -> dict[str, Any]:
+        """Switch active ledger between private live `ledger.db` and isolated `demo_ledger.db`."""
+        if mode == "demo":
+            runtime.activate_demo_mode(reset=False)
+        else:
+            runtime.activate_live_mode()
+        return {"status": "switched", "data_mode": "demo" if runtime.demo else "live"}
+
+    # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
+
+    @mcp.tool(name="app_get_dashboard_state", meta=APP_ONLY_META)
+    def app_get_dashboard_state(
+        tab: str = "overview",
+        currency: str | None = None,
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return full interactive payload for the requested MCP App tab."""
+        f = filters or {}
+        req_ccy = (currency or runtime.profile.base_currency or "USD").upper()
+        active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
+        base_info: dict[str, Any] = {
+            "tab": tab,
+            "currency": active_ccy,
+            "data_mode": "demo" if runtime.demo else "live",
+            "profile": runtime.profile.model_dump(mode="json"),
+        }
+        if tab == "overview":
+            base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
+            base_info["holdings_count"] = len(runtime.repo.list_latest_holdings())
+            base_info["properties"] = runtime.repo.list_properties_with_mortgages()
+        elif tab == "allocation":
+            base_info["rebalancing"] = compute_rebalancing_plan(
+                runtime.repo,
+                contribution_usd=float(f.get("contribution_usd", 0.0)),
+                mode=f.get("mode", "cash_only"),
+            )
+            base_info["holdings"] = runtime.repo.list_latest_holdings()
+        elif tab == "connections":
+            base_info["connections"] = _build_connections_payload()
+        else:
+            base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
+            base_info["properties"] = runtime.repo.list_properties_with_mortgages()
+            base_info["benchmarks_available"] = ["^GSPC", "^NDX", "VT", "VGK", "AGG"]
+            base_info["tax_lots_count"] = len(runtime.repo.list_open_tax_lots())
+        return base_info
+
+    @mcp.tool(name="app_save_profile_settings", meta=APP_ONLY_META)
+    def app_save_profile_settings(section: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist validated profile edits eagerly from the MCP App UI into `${PLUGIN_DATA}/profile.yaml`."""
+        current_data = runtime.profile.model_dump(mode="json")
+        if section == "general":
+            for key in ("base_currency", "secondary_currency", "ip_preflight_enabled", "tax_residency_pack"):
+                if key in payload:
+                    val = str(payload[key]).upper() if key.endswith("currency") else payload[key]
+                    current_data[key] = val
+            validated = UserProfile.model_validate(current_data)
+        elif section == "allocation_targets":
+            targets = [AllocationTargetConfig.model_validate(item) for item in payload.get("targets", [])]
+            current_data["allocation_targets"] = [t.model_dump(mode="json") for t in targets]
+            validated = UserProfile.model_validate(current_data)
+            runtime.repo.replace_allocation_targets([t.model_dump() for t in targets])
+        elif section == "planning_assumptions":
+            assumptions = PlanningAssumptions.model_validate(payload)
+            current_data["planning_assumptions"] = assumptions.model_dump(mode="json")
+            validated = UserProfile.model_validate(current_data)
+        else:
+            raise ValueError(f"Unsupported profile section: {section}")
+
+        if runtime.demo:
+            runtime._demo_profile = validated
+        else:
+            runtime.live_profile = validated
+            runtime.save_active_profile()
+        return {"status": "saved", "section": section}
+
+    @mcp.tool(name="app_add_gdrive_folder", meta=APP_ONLY_META)
+    def app_add_gdrive_folder(
+        folder_url_or_id: str,
+        label: str,
+        parser_hint: Literal[
+            "auto", "appfolio_pdf", "propertyware_pdf", "broker_csv_ofx", "bank_csv_ofx", "mortgage_pdf", "tax_doc_pdf"
+        ] = "auto",
+        recursive: bool = True,
+    ) -> dict[str, Any]:
+        """Link a private Google Drive statement folder in `${PLUGIN_DATA}/profile.yaml`."""
+        folder_id = parse_gdrive_folder_id(folder_url_or_id)
+        new_cfg = GDriveFolderConfig(
+            folder_id=folder_id,
+            label=label.strip() or f"Drive Folder {folder_id[:6]}",
+            parser_hint=parser_hint,
+            recursive=recursive,
+        )
+        runtime.profile.gdrive_folders = [
+            f for f in runtime.profile.gdrive_folders if f.folder_id != folder_id
+        ] + [new_cfg]
+        runtime.save_active_profile()
+        return {"status": "linked", "folder": new_cfg.model_dump()}
+
+    @mcp.tool(name="app_remove_gdrive_folder", meta=APP_ONLY_META)
+    def app_remove_gdrive_folder(folder_id: str) -> dict[str, Any]:
+        """Unlink a Google Drive statement folder from `${PLUGIN_DATA}/profile.yaml`."""
+        before = len(runtime.profile.gdrive_folders)
+        runtime.profile.gdrive_folders = [
+            f for f in runtime.profile.gdrive_folders if f.folder_id != folder_id
+        ]
+        runtime.save_active_profile()
+        return {"status": "removed", "removed": before != len(runtime.profile.gdrive_folders)}
+
+    @mcp.tool(name="app_add_institution", meta=APP_ONLY_META)
+    def app_add_institution(payload: dict[str, Any]) -> dict[str, Any]:
+        """Register or update a validated broker, bank, or portal institution in SQLite."""
+        raw_id = str(payload.get("id") or "").strip().lower().replace(" ", "_")
+        if not SLUG_RE.match(raw_id):
+            raise ValueError("Institution id must be a 2-49 char lowercase slug (a-z, 0-9, _, -).")
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise ValueError("Institution name cannot be empty.")
+        connector_type = str(payload.get("connector_type") or "").strip()
+        if connector_type not in ALLOWED_CONNECTOR_TYPES:
+            raise ValueError(f"Unsupported connector_type '{connector_type}'.")
+        portal_url = _validate_portal_url(payload.get("portal_url"))
+        country_group = str(payload.get("country_group") or "GLOBAL").strip().upper()
+        require_vpn = False if country_group == "GLOBAL" else bool(payload.get("require_vpn_match", False))
+
+        runtime.repo.upsert_institution(
+            {
+                "id": raw_id,
+                "name": name,
+                "connector_type": connector_type,
+                "country_group": country_group,
+                "require_vpn_match": require_vpn,
+                "enabled": bool(payload.get("enabled", True)),
+                "sync_cadence_hours": max(1, int(payload.get("sync_cadence_hours", 24))),
+                "portal_url": portal_url,
+                "config_json": json.dumps(payload.get("config") or {}),
+            }
+        )
+        return {"status": "saved", "institution_id": raw_id}
+
+    @mcp.tool(name="app_toggle_institution", meta=APP_ONLY_META)
+    def app_toggle_institution(institution_id: str, enabled: bool) -> dict[str, Any]:
+        """Enable or disable a configured institution."""
+        updated = runtime.repo.set_institution_enabled(institution_id, enabled)
+        return {"status": "updated" if updated else "not_found", "institution_id": institution_id, "enabled": enabled}
+
+    @mcp.tool(name="app_store_credential", meta=APP_ONLY_META)
+    def app_store_credential(connector_id: str, field: str, value: str) -> dict[str, Any]:
+        """Store an API key or OAuth token directly into OS Keyring (never exposed to the LLM)."""
+        if not connector_id.strip() or not field.strip() or not value.strip():
+            raise ValueError("connector_id, field, and value are all required.")
+        runtime.secrets.set_secret(connector_id, field, value)
+        return {"status": "stored", "connector_id": connector_id, "field": field, "has_credentials": True}
+
+    @mcp.tool(name="app_update_category_rule", meta=APP_ONLY_META)
+    def app_update_category_rule(pattern: str, category: str, tx_type: str | None = None) -> dict[str, Any]:
+        """Persist a transaction categorization rule eagerly from the UI."""
+        if not pattern.strip() or not category.strip():
+            raise ValueError("pattern and category cannot be empty.")
+        rule_id = runtime.repo.upsert_category_rule(pattern=pattern, category=category, tx_type=tx_type)
+        return {"status": "saved", "rule_id": rule_id}
+
+    return mcp, runtime
+
+
+def cli(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Private data directory (${PLUGIN_DATA})")
+    parser.add_argument("--demo", action="store_true", help="Launch with isolated anonymized demo ledger")
+    args = parser.parse_args(argv)
+
+    mcp, _ = create_server(data_dir=args.data_dir, demo=args.demo)
+    mcp.run()
+
+
+if __name__ == "__main__":
+    cli()

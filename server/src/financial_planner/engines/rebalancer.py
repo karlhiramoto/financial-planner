@@ -1,0 +1,368 @@
+"""Asset allocation drift & strictly read-only tax-aware rebalancing engine.
+
+Implements exact formulas specified in `design/04-financial-engines.md#3`.
+Never places, drafts, or executes trades; emits human-executable checklists only.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any, Literal
+
+from ..db.repository import LedgerRepository
+
+TAX_ADVANTAGED_BUCKETS = {"tax_free", "tax_deferred", "eu_pension"}
+VALID_MODES = {"cash_only", "tax_advantaged_first", "full_tax_aware"}
+
+# Well-known broad index ETFs excluded from single-stock concentration alerts when MER metadata is absent
+BROAD_FUND_TICKERS = {
+    "VOO", "VTI", "SPY", "IVV", "ITOT", "SCHB", "SCHG", "QQQ", "QQQM",
+    "VEA", "VXUS", "IXUS", "IEFA", "VGK", "IEUR", "EZU", "VT", "VWO", "SPEM",
+    "VNQ", "VNQI", "SCHH", "BND", "AGG", "SCHZ", "SHV", "VBTLX", "VFIAX",
+    "VTMGX", "VGSLX", "VUG", "VBR", "VLUE", "VTWO", "SLYG", "VSS", "SCYB", "SPYM",
+}
+
+
+def compute_rebalancing_plan(
+    repo: LedgerRepository,
+    *,
+    contribution_usd: float = 0.0,
+    mode: Literal["cash_only", "tax_advantaged_first", "full_tax_aware"] = "cash_only",
+    max_drift_pct: float | None = None,
+    single_stock_limit_pct: float = 10.0,
+) -> dict[str, Any]:
+    """Compute allocation drift, concentration alerts, and read-only rebalancing checklist."""
+    if mode not in VALID_MODES:
+        raise ValueError(f"Unsupported rebalancing mode '{mode}'. Expected one of {sorted(VALID_MODES)}.")
+
+    fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
+    holdings = repo.list_latest_holdings(primary_only=True)
+    targets = repo.list_allocation_targets()
+    open_lots = repo.list_open_tax_lots(primary_only=True)
+
+    fx_warnings: set[str] = set()
+    current_by_cat: dict[str, float] = {}
+    tax_adv_by_cat: dict[str, float] = {}
+    taxable_holdings_by_cat: dict[str, list[dict[str, Any]]] = {}
+    currency_exposure: dict[str, float] = {}
+    ticker_totals: dict[str, dict[str, Any]] = {}
+    ticker_prices_usd: dict[str, float] = {}
+    ticker_to_cat: dict[str, str] = {}
+
+    total_value_usd = 0.0
+    for h in holdings:
+        cat = h["asset_category"] or "Uncategorized"
+        ccy = str(h["currency"]).upper()
+        mv_local = float(h.get("market_value_local") or 0.0)
+        if mv_local != 0.0:
+            mv_usd, warn = repo.convert_to_usd(mv_local, ccy)
+            if warn:
+                fx_warnings.add(warn)
+        else:
+            mv_usd = float(h["market_value_usd"])
+
+        norm = h["normalized_ticker"]
+        qty = float(h["quantity"])
+        total_value_usd += mv_usd
+
+        current_by_cat[cat] = current_by_cat.get(cat, 0.0) + mv_usd
+        currency_exposure[ccy] = currency_exposure.get(ccy, 0.0) + mv_usd
+        ticker_to_cat[norm] = cat
+
+        enriched_h = {**h, "dynamic_market_value_usd": mv_usd}
+        if h["tax_bucket"] in TAX_ADVANTAGED_BUCKETS:
+            tax_adv_by_cat[cat] = tax_adv_by_cat.get(cat, 0.0) + mv_usd
+        else:
+            taxable_holdings_by_cat.setdefault(cat, []).append(enriched_h)
+
+        if qty > 0:
+            ticker_prices_usd[norm] = mv_usd / qty
+        entry = ticker_totals.setdefault(
+            norm,
+            {
+                "ticker": norm,
+                "name": h.get("name") or norm,
+                "category": cat,
+                "value_usd": 0.0,
+                "expense_ratio_bps": h.get("expense_ratio_bps"),
+            },
+        )
+        entry["value_usd"] += mv_usd
+
+    post_value_usd = max(0.0, total_value_usd + contribution_usd)
+    target_map: dict[str, dict[str, Any]] = {t["category"]: t for t in targets}
+    all_categories = list(dict.fromkeys([*target_map.keys(), *current_by_cat.keys()]))
+    target_sum = sum(float(t["target_pct"]) for t in targets)
+
+    # Index taxable open tax lots by category for full_tax_aware lot ordering
+    taxable_lots_by_cat: dict[str, list[dict[str, Any]]] = {}
+    for lot in open_lots:
+        if lot.get("tax_bucket") != "taxable":
+            continue
+        lot_cat = ticker_to_cat.get(lot["normalized_ticker"])
+        if lot_cat:
+            taxable_lots_by_cat.setdefault(lot_cat, []).append(lot)
+
+    # First pass: compute exact raw target deltas
+    raw_deltas: dict[str, float] = {}
+    for cat in all_categories:
+        tgt_pct = float(target_map[cat]["target_pct"]) if cat in target_map else 0.0
+        target_usd = post_value_usd * (tgt_pct / 100.0) if post_value_usd > 0 else 0.0
+        raw_deltas[cat] = target_usd - current_by_cat.get(cat, 0.0)
+
+    # Second pass: compute recommended trade amounts according to mode
+    recommended_delta: dict[str, float] = {cat: 0.0 for cat in all_categories}
+    bucket_note: dict[str, str] = {cat: "" for cat in all_categories}
+    residual_drift_notes: list[str] = []
+
+    if mode == "cash_only":
+        if contribution_usd > 0:
+            deficits = {cat: max(0.0, d) for cat, d in raw_deltas.items() if d > 0}
+            total_deficit = sum(deficits.values())
+            if total_deficit >= contribution_usd and total_deficit > 0:
+                for cat, deficit in deficits.items():
+                    recommended_delta[cat] = contribution_usd * (deficit / total_deficit)
+                    bucket_note[cat] = "Deploy new cash (zero tax drag)"
+            else:
+                remaining = contribution_usd - total_deficit
+                for cat, deficit in deficits.items():
+                    recommended_delta[cat] = deficit
+                if remaining > 0 and target_sum > 0:
+                    for cat, t in target_map.items():
+                        recommended_delta[cat] += remaining * (float(t["target_pct"]) / target_sum)
+                for cat in all_categories:
+                    if recommended_delta[cat] > 0.01:
+                        bucket_note[cat] = "Deploy new cash (zero tax drag)"
+        elif contribution_usd < 0:
+            withdrawal = min(abs(contribution_usd), total_value_usd)
+            surpluses = {cat: max(0.0, -d) for cat, d in raw_deltas.items() if d < 0}
+            total_surplus = sum(surpluses.values())
+            if total_surplus >= withdrawal and total_surplus > 0:
+                for cat, surplus in surpluses.items():
+                    recommended_delta[cat] = -(withdrawal * (surplus / total_surplus))
+                    bucket_note[cat] = "Withdraw from overweight category"
+            else:
+                for cat, surplus in surpluses.items():
+                    recommended_delta[cat] = -surplus
+                remaining_w = withdrawal - total_surplus
+                if remaining_w > 0 and total_value_usd > 0:
+                    rem_pool = {cat: max(0.0, current_by_cat.get(cat, 0.0) + recommended_delta[cat]) for cat in all_categories}
+                    rem_total = sum(rem_pool.values())
+                    if rem_total > 0:
+                        for cat, avail in rem_pool.items():
+                            recommended_delta[cat] -= remaining_w * (avail / rem_total)
+                for cat in all_categories:
+                    if recommended_delta[cat] < -0.01:
+                        bucket_note[cat] = "Withdraw pro-rata (overweight exhausted)"
+    elif mode == "tax_advantaged_first":
+        total_tax_adv_sells = 0.0
+        for cat, delta in raw_deltas.items():
+            if delta < 0:
+                available_tax_adv = tax_adv_by_cat.get(cat, 0.0)
+                sell_amt = min(abs(delta), available_tax_adv)
+                recommended_delta[cat] = -sell_amt
+                total_tax_adv_sells += sell_amt
+                if sell_amt > 0.01:
+                    bucket_note[cat] = "Trim inside IRA/Roth/EU Pension (no immediate tax)"
+                unmet = abs(delta) - sell_amt
+                if unmet > 100.0:
+                    residual_drift_notes.append(
+                        f"{cat}: ${unmet:,.0f} overweight remains in taxable accounts (not sold in tax_advantaged_first mode)."
+                    )
+        # Net cash available to buy after honoring withdrawals (negative contribution_usd)
+        buy_budget = max(0.0, total_tax_adv_sells + contribution_usd)
+        if contribution_usd < 0 and total_tax_adv_sells < abs(contribution_usd):
+            shortfall = abs(contribution_usd) - total_tax_adv_sells
+            residual_drift_notes.append(
+                f"Withdrawal exceeds tax-advantaged overweight trim by ${shortfall:,.0f}; remaining cash requires taxable sales or cash reserves."
+            )
+        deficits = {cat: max(0.0, d) for cat, d in raw_deltas.items() if d > 0}
+        total_deficit = sum(deficits.values())
+        if buy_budget > 0 and total_deficit > 0:
+            for cat, deficit in deficits.items():
+                buy_amt = buy_budget * (deficit / total_deficit)
+                recommended_delta[cat] = buy_amt
+                bucket_note[cat] = "Buy with tax-advantaged proceeds / new cash"
+    else:  # full_tax_aware
+        today = date.today()
+        for cat, delta in raw_deltas.items():
+            recommended_delta[cat] = delta
+            if delta < -0.01:
+                avail_ta = tax_adv_by_cat.get(cat, 0.0)
+                if avail_ta >= abs(delta):
+                    bucket_note[cat] = "Sell in tax-advantaged bucket first (no capital gains)"
+                else:
+                    taxable_sell = abs(delta) - avail_ta
+                    lots = taxable_lots_by_cat.get(cat, [])
+                    if lots:
+                        est_gain, lot_note = _estimate_lot_ordered_gain(lots, ticker_prices_usd, taxable_sell, today)
+                        prefix = f"Sell ${avail_ta:,.0f} tax-adv + ${taxable_sell:,.0f} taxable" if avail_ta > 1.0 else "Sell taxable lots"
+                        bucket_note[cat] = f"{prefix} ({lot_note}; est. gain/loss: ${est_gain:+,.0f})"
+                    else:
+                        taxable_list = taxable_holdings_by_cat.get(cat, [])
+                        est_gain_ratio, missing_basis = _estimate_taxable_gain_ratio(repo, taxable_list)
+                        if missing_basis:
+                            bucket_note[cat] = "Sell taxable lots (cost basis missing — verify tax impact before selling)"
+                        else:
+                            est_gain = taxable_sell * est_gain_ratio
+                            if avail_ta > 1.0:
+                                bucket_note[cat] = (
+                                    f"Sell ${avail_ta:,.0f} tax-advantaged + ${taxable_sell:,.0f} taxable "
+                                    f"(est. gain/loss: ${est_gain:+,.0f})"
+                                )
+                            else:
+                                bucket_note[cat] = f"Sell taxable lots (est. gain/loss: ${est_gain:+,.0f}; pick loss/LT lots first)"
+            elif delta > 0.01:
+                bucket_note[cat] = "Buy underweight target"
+
+    categories_out: list[dict[str, Any]] = []
+    drift_alerts: list[str] = []
+
+    for cat in all_categories:
+        curr_val = current_by_cat.get(cat, 0.0)
+        curr_pct = (curr_val / total_value_usd * 100.0) if total_value_usd > 0 else 0.0
+        t_cfg = target_map.get(cat)
+        tgt_pct = float(t_cfg["target_pct"]) if t_cfg else 0.0
+        abs_band = max_drift_pct if max_drift_pct is not None else (float(t_cfg["drift_band_abs_pct"]) if t_cfg else 2.0)
+        rel_band = float(t_cfg["drift_band_rel_pct"]) if t_cfg else 20.0
+        pref_ticker = t_cfg.get("preferred_ticker") if t_cfg else None
+
+        drift_abs = curr_pct - tgt_pct
+        drift_rel = ((drift_abs / tgt_pct) * 100.0) if tgt_pct > 0 else (100.0 if curr_pct > 0 else 0.0)
+        is_breached = abs(drift_abs) >= abs_band or (tgt_pct > 0 and abs(drift_rel) >= rel_band)
+
+        rec_amt = round(recommended_delta.get(cat, 0.0), 2)
+        action = "Buy" if rec_amt > 1.0 else ("Sell" if rec_amt < -1.0 else "Hold")
+        post_val = max(0.0, curr_val + rec_amt)
+        post_pct = (post_val / post_value_usd * 100.0) if post_value_usd > 0 else 0.0
+
+        est_shares = None
+        if pref_ticker and pref_ticker in ticker_prices_usd and ticker_prices_usd[pref_ticker] > 0 and abs(rec_amt) > 1.0:
+            est_shares = round(rec_amt / ticker_prices_usd[pref_ticker], 2)
+
+        if is_breached:
+            drift_alerts.append(f"{cat}: {curr_pct:.1f}% vs target {tgt_pct:.1f}% (drift {drift_abs:+.1f}%)")
+
+        categories_out.append(
+            {
+                "category": cat,
+                "current_value_usd": round(curr_val, 2),
+                "current_pct": round(curr_pct, 2),
+                "target_pct": round(tgt_pct, 2),
+                "drift_abs_pct": round(drift_abs, 2),
+                "drift_rel_pct": round(drift_rel, 2),
+                "drift_breached": is_breached,
+                "action": action,
+                "trade_amount_usd": rec_amt,
+                "preferred_ticker": pref_ticker,
+                "estimated_shares": est_shares,
+                "post_trade_value_usd": round(post_val, 2),
+                "post_trade_pct": round(post_pct, 2),
+                "tax_note": bucket_note.get(cat, ""),
+            }
+        )
+
+    # Single-stock concentration alerts (fires for explicit MER=0 OR unknown-MER non-broad-ETF tickers)
+    concentration_alerts: list[dict[str, Any]] = []
+    if total_value_usd > 0:
+        for t_info in sorted(ticker_totals.values(), key=lambda x: x["value_usd"], reverse=True):
+            pct = t_info["value_usd"] / total_value_usd * 100.0
+            mer = t_info.get("expense_ratio_bps")
+            ticker_upper = str(t_info["ticker"]).upper()
+            is_single_stock = (mer == 0.0) or (
+                mer is None
+                and ticker_upper not in BROAD_FUND_TICKERS
+                and not ticker_upper.startswith(("CASH:", "MANUAL:", "TR-"))
+            )
+            if is_single_stock and pct >= single_stock_limit_pct:
+                concentration_alerts.append(
+                    {
+                        "ticker": t_info["ticker"],
+                        "name": t_info["name"],
+                        "value_usd": round(t_info["value_usd"], 2),
+                        "weight_pct": round(pct, 2),
+                        "limit_pct": single_stock_limit_pct,
+                        "note": f"Single-stock exposure ({pct:.1f}%) exceeds {single_stock_limit_pct:.1f}% concentration threshold.",
+                    }
+                )
+
+    currency_pct = {
+        ccy: round((val / total_value_usd * 100.0) if total_value_usd > 0 else 0.0, 2)
+        for ccy, val in sorted(currency_exposure.items())
+    }
+
+    return {
+        "read_only_notice": "Read-only rebalancing plan. No trades have been placed or drafted.",
+        "mode": mode,
+        "fx_usd_per_eur": round(fx_rate, 6),
+        "fx_as_of": fx_as_of,
+        "total_value_usd": round(total_value_usd, 2),
+        "contribution_usd": round(contribution_usd, 2),
+        "post_trade_total_usd": round(post_value_usd, 2),
+        "target_sum_pct": round(target_sum, 2),
+        "drift_alerts": drift_alerts,
+        "concentration_alerts": concentration_alerts,
+        "residual_drift_notes": residual_drift_notes,
+        "fx_warnings": sorted(fx_warnings),
+        "currency_exposure_pct": currency_pct,
+        "categories": categories_out,
+    }
+
+
+def _estimate_lot_ordered_gain(
+    lots: list[dict[str, Any]],
+    ticker_prices_usd: dict[str, float],
+    sell_usd: float,
+    today: date,
+) -> tuple[float, str]:
+    """Order taxable lots per design/04: (1) loss lots, (2) LT lowest gain ratio, (3) ST lowest gain ratio."""
+    scored: list[tuple[int, float, float, float, str]] = []
+    for lot in lots:
+        px = ticker_prices_usd.get(lot["normalized_ticker"], 0.0)
+        qty = float(lot["quantity"])
+        mv = px * qty
+        basis = float(lot["cost_basis_usd"])
+        if mv <= 0:
+            continue
+        gain_ratio = (mv - basis) / mv
+        try:
+            acq = date.fromisoformat(str(lot["acquired_date"])[:10])
+            is_lt = (today - acq).days > 365
+        except ValueError:
+            is_lt = True
+        tier = 0 if gain_ratio < 0 else (1 if is_lt else 2)
+        label = "loss lots" if tier == 0 else ("LT lots" if tier == 1 else "ST lots")
+        scored.append((tier, gain_ratio, mv, basis, label))
+
+    scored.sort(key=lambda x: (x[0], x[1]))
+    remaining = sell_usd
+    est_gain = 0.0
+    used_labels: list[str] = []
+    for _, gain_ratio, mv, _, label in scored:
+        if remaining <= 0:
+            break
+        take = min(remaining, mv)
+        est_gain += take * gain_ratio
+        remaining -= take
+        if label not in used_labels:
+            used_labels.append(label)
+    return est_gain, "+".join(used_labels) if used_labels else "lot-ordered"
+
+
+def _estimate_taxable_gain_ratio(
+    repo: LedgerRepository,
+    taxable_holdings: list[dict[str, Any]],
+) -> tuple[float, bool]:
+    total_mv = 0.0
+    total_cost = 0.0
+    for h in taxable_holdings:
+        mv = float(h.get("dynamic_market_value_usd") or h["market_value_usd"])
+        cost_local = float(h.get("cost_basis_local") or 0.0)
+        if mv > 0 and cost_local <= 0.0:
+            return 0.0, True
+        cost_usd, _ = repo.convert_to_usd(cost_local, str(h["currency"]))
+        total_mv += mv
+        total_cost += cost_usd
+    if total_mv <= 0:
+        return 0.0, False
+    return (total_mv - total_cost) / total_mv, False

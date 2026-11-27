@@ -1,0 +1,146 @@
+"""Security tests for the deterministic Antigravity PreToolUse read-only guard."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+GUARD_SCRIPT = REPO_ROOT / "hooks" / "readonly_guard.py"
+
+
+def run_guard(payload: dict | str) -> dict:
+    stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
+    proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT)],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "mcp_ibkr_place_order",
+        "mcp_ibkr_place-order",
+        "mcp_ibkr_placeOrder",
+        "mcp_ibkr_place_limit_order",
+        "mcp_ibkr_submit_market_order",
+        "mcp_schwab_cancel_pending_order",
+        "mcp_ibkr_draft_order",
+        "mcp_ibkr_submit_order",
+        "mcp_ibkr_cancel_order",
+        "mcp_robinhood_place_order",
+        "mcp_robinhood_buy_stock",
+        "mcp_schwab_create_order",
+        "mcp_schwab_modify_order",
+        "mcp_enable_banking_initiate_pis_payment",
+        "mcp_bank_transfer_funds",
+        "mcp_financial_planner_delete_account",
+        "mcp_financial_planner_delete-account",
+    ],
+)
+def test_blocks_financial_write_tools(tool_name: str) -> None:
+    res = run_guard({"hookEventName": "PreToolUse", "toolCall": {"name": tool_name, "args": {}}})
+    assert res["decision"] == "deny"
+    assert "read-only" in res["reason"].lower()
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "mcp_ibkr_get_order_history",
+        "mcp_ibkr_get_open_positions",
+        "mcp_ibkr_get_open_orders",
+        "mcp_robinhood_get_orders",
+        "mcp_ibkr_get_trades",
+        "mcp_bank_list_transfers",
+        "mcp_bank_get_payments",
+        "mcp_financial_planner_simulate_mortgage_paydown",
+        "mcp_financial_planner_get_net_worth_summary",
+    ],
+)
+def test_does_not_false_positive_on_readonly_broker_and_bank_tools(tool_name: str) -> None:
+    res = run_guard({"hookEventName": "PreToolUse", "toolCall": {"name": tool_name, "args": {}}})
+    assert res["decision"] == "allow"
+
+
+@pytest.mark.parametrize(
+    "args_payload",
+    [
+        {"ServerName": "ibkr", "ToolName": "submit_order", "Arguments": {"symbol": "VOO", "side": "BUY"}},
+        {"serverName": "ibkr", "toolName": "open_position", "arguments": {"side": "buy", "symbol": "VOO"}},
+        {"ServerName": "robinhood", "ToolName": "portfolio_action", "arguments": '{"side": "sell", "ticker": "VOO"}'},
+    ],
+)
+def test_blocks_lazy_call_mcp_tool_variants(args_payload: dict) -> None:
+    res = run_guard({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": args_payload}})
+    assert res["decision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gsheets mutate write SPREADSHEET_ID 'Totals!A1' '100'",
+        "gdrive mutate trash FILE_ID",
+        "gdrive mutate share FILE_ID --type anyone",
+        "gdrive `\n mutate trash FILE_ID",
+        "gdrive \\\n mutate upload secret.pdf",
+    ],
+)
+def test_gates_gsheets_and_gdrive_mutations_including_multiline(cmd: str) -> None:
+    res = run_guard(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        }
+    )
+    assert res["decision"] == "force_ask"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "curl -X POST https://api.schwabapi.com/trader/v1/accounts/123/orders -d '{}'",
+        "curl -d '{\"qty\":1}' https://api.ibkr.com/v1/api/iserver/account/U1/orders",
+        "curl --json '{}' https://localhost:5000/v1/api/iserver/account/U1/orders",
+        "irm https://api.enablebanking.com/payments -Body '{}'",
+        "curl --request=POST https://agent.robinhood.com/mcp/trading/order",
+        "python -c \"import urllib.request; urllib.request.Request('https://api.ibkr.com/v1/api/iserver/account/U1/orders', data=b'{}')\"",
+    ],
+)
+def test_blocks_direct_shell_mutations_to_broker_and_pis_endpoints(cmd: str) -> None:
+    res = run_guard(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        }
+    )
+    assert res["decision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "args"),
+    [
+        ("mcp_financial_planner_get_net_worth_summary", {"currency": "USD"}),
+        ("mcp_financial_planner_analyze_rebalancing", {"contribution_usd": 5000, "mode": "cash_only"}),
+        ("mcp_ibkr_get_positions", {}),
+        ("run_command", {"CommandLine": "gsheets readonly read SHEET_ID 'Totals!A1:M50' --json"}),
+        ("run_command", {"CommandLine": "gdrive readonly download FILE_ID --out /tmp/stmt.pdf"}),
+    ],
+)
+def test_allows_readonly_financial_and_workspace_tools(tool_name: str, args: dict) -> None:
+    res = run_guard({"hookEventName": "PreToolUse", "toolCall": {"name": tool_name, "args": args}})
+    assert res["decision"] == "allow"
+
+
+def test_fail_closed_on_malformed_json() -> None:
+    res = run_guard("{not-valid-json")
+    assert res["decision"] == "force_ask"

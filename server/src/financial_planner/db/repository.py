@@ -1,0 +1,935 @@
+"""Typed SQLite repository for the local Financial Planner ledger."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+CURRENT_SCHEMA_VERSION = 1
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string safely."""
+    if not value:
+        return None
+    normalized = value.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+class LedgerRepository:
+    """Local-only SQLite data access layer (WAL mode, FK enforced, busy timeout)."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        ddl = SCHEMA_PATH.read_text(encoding="utf-8")
+        with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.executescript(ddl)
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                (CURRENT_SCHEMA_VERSION, utc_now_iso()),
+            )
+
+    def clear_all_data(self) -> None:
+        """Delete all rows across tables (used strictly for isolated demo DB resets or tests)."""
+        tables = [
+            "sync_runs",
+            "property_cashflows",
+            "mortgages",
+            "transactions",
+            "category_rules",
+            "tax_lots",
+            "holdings",
+            "accounts",
+            "properties",
+            "ingested_documents",
+            "net_worth_snapshots",
+            "fx_rates",
+            "benchmark_prices",
+            "allocation_targets",
+            "institutions",
+        ]
+        with self.connect() as conn:
+            for table in tables:
+                conn.execute(f"DELETE FROM {table}")  # noqa: S608
+
+    # ── Institutions ──────────────────────────────────────────────────────
+
+    def upsert_institution(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
+        config_json = data.get("config_json")
+        if not isinstance(config_json, str):
+            config_json = json.dumps(config_json or {})
+        params = (
+            data["id"],
+            data["name"],
+            data["connector_type"],
+            data.get("country_group", "GLOBAL"),
+            int(bool(data.get("require_vpn_match", False))),
+            int(bool(data.get("enabled", True))),
+            int(data.get("sync_cadence_hours", 24)),
+            data.get("last_synced_at"),
+            data.get("last_sync_status"),
+            data.get("last_sync_error"),
+            data.get("consent_expires_at"),
+            data.get("portal_url"),
+            config_json,
+        )
+        sql = """
+            INSERT INTO institutions (
+                id, name, connector_type, country_group, require_vpn_match,
+                enabled, sync_cadence_hours, last_synced_at, last_sync_status,
+                last_sync_error, consent_expires_at, portal_url, config_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                connector_type = excluded.connector_type,
+                country_group = excluded.country_group,
+                require_vpn_match = excluded.require_vpn_match,
+                enabled = excluded.enabled,
+                sync_cadence_hours = excluded.sync_cadence_hours,
+                portal_url = COALESCE(excluded.portal_url, institutions.portal_url),
+                config_json = excluded.config_json
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def set_institution_enabled(self, institution_id: str, enabled: bool) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE institutions SET enabled = ? WHERE id = ?",
+                (int(bool(enabled)), institution_id),
+            )
+            return cur.rowcount > 0
+
+    def update_institution_sync_state(
+        self,
+        institution_id: str,
+        *,
+        status: str,
+        synced_at: str | None = None,
+        error: str | None = None,
+        consent_expires_at: str | None = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE institutions
+                SET last_sync_status = ?,
+                    last_synced_at = COALESCE(?, last_synced_at),
+                    last_sync_error = ?,
+                    consent_expires_at = COALESCE(?, consent_expires_at)
+                WHERE id = ?
+                """,
+                (status, synced_at, error, consent_expires_at, institution_id),
+            )
+
+    def list_institutions(self, country_group: str | None = None, enabled_only: bool = False) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if country_group:
+            clauses.append("UPPER(country_group) = UPPER(?)")
+            params.append(country_group)
+        if enabled_only:
+            clauses.append("enabled = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM institutions {where} ORDER BY country_group, name",  # noqa: S608
+                params,
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["config"] = json.loads(item.get("config_json") or "{}")
+            item["enabled"] = bool(item["enabled"])
+            item["require_vpn_match"] = bool(item["require_vpn_match"])
+            result.append(item)
+        return result
+
+    def is_institution_fresh(self, institution: dict[str, Any], now: datetime | None = None) -> bool:
+        """Return True if institution was successfully synced within its cadence window."""
+        last_dt = parse_iso_utc(institution.get("last_synced_at"))
+        if last_dt is None:
+            return False
+        if institution.get("last_sync_status") not in {"ok", "skipped_fresh"}:
+            return False
+        ref = now or datetime.now(timezone.utc)
+        cadence_hours = int(institution.get("sync_cadence_hours") or 24)
+        return (ref - last_dt) < timedelta(hours=cadence_hours)
+
+    # ── Accounts ──────────────────────────────────────────────────────────
+
+    def upsert_account(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
+        has_dedup_group = "dedup_group" in data
+        has_dedup_primary = "is_dedup_primary" in data
+        params = (
+            data["id"],
+            data["institution_id"],
+            data.get("external_id"),
+            data["name"],
+            data["account_type"],
+            data.get("tax_bucket", "taxable"),
+            data.get("currency", "USD"),
+            float(data.get("balance_local", 0.0)),
+            data.get("balance_as_of"),
+            data.get("dedup_group"),
+            int(bool(data.get("is_dedup_primary", True))),
+            int(bool(data.get("include_in_net_worth", True))),
+            int(bool(data.get("active", True))),
+            int(has_dedup_group),
+            int(has_dedup_primary),
+        )
+        sql = """
+            INSERT INTO accounts (
+                id, institution_id, external_id, name, account_type, tax_bucket,
+                currency, balance_local, balance_as_of, dedup_group,
+                is_dedup_primary, include_in_net_worth, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                institution_id = excluded.institution_id,
+                external_id = COALESCE(excluded.external_id, accounts.external_id),
+                name = excluded.name,
+                account_type = excluded.account_type,
+                tax_bucket = excluded.tax_bucket,
+                currency = excluded.currency,
+                balance_local = excluded.balance_local,
+                balance_as_of = excluded.balance_as_of,
+                dedup_group = CASE WHEN ? = 1 THEN excluded.dedup_group ELSE accounts.dedup_group END,
+                is_dedup_primary = CASE WHEN ? = 1 THEN excluded.is_dedup_primary ELSE accounts.is_dedup_primary END,
+                include_in_net_worth = excluded.include_in_net_worth,
+                active = excluded.active
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def list_accounts(self, active_only: bool = True, *, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+        where = "WHERE active = 1" if active_only else ""
+        sql = f"SELECT * FROM accounts {where} ORDER BY institution_id, name"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["is_dedup_primary"] = bool(item["is_dedup_primary"])
+            item["include_in_net_worth"] = bool(item["include_in_net_worth"])
+            item["active"] = bool(item["active"])
+            out.append(item)
+        return out
+
+    # ── Holdings & Tax Lots ───────────────────────────────────────────────
+
+    def upsert_holding(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
+        params = (
+            data["account_id"],
+            data["as_of_date"],
+            data["ticker"],
+            data["normalized_ticker"],
+            data.get("name"),
+            data.get("asset_category", "Uncategorized"),
+            data.get("currency", "USD"),
+            float(data["quantity"]),
+            float(data.get("cost_basis_local", 0.0)),
+            float(data.get("market_price_local", 0.0)),
+            float(data.get("market_value_local", 0.0)),
+            float(data.get("market_value_usd", 0.0)),
+            float(data.get("market_value_eur", 0.0)),
+            data.get("expense_ratio_bps"),
+            data.get("dividend_yield_pct"),
+            data.get("geography"),
+            data.get("sector"),
+            data.get("source", "manual"),
+            data.get("source_document_id"),
+        )
+        sql = """
+            INSERT INTO holdings (
+                account_id, as_of_date, ticker, normalized_ticker, name,
+                asset_category, currency, quantity, cost_basis_local,
+                market_price_local, market_value_local, market_value_usd,
+                market_value_eur, expense_ratio_bps, dividend_yield_pct,
+                geography, sector, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, as_of_date, normalized_ticker) DO UPDATE SET
+                ticker = excluded.ticker,
+                name = COALESCE(excluded.name, holdings.name),
+                asset_category = excluded.asset_category,
+                currency = excluded.currency,
+                quantity = excluded.quantity,
+                cost_basis_local = excluded.cost_basis_local,
+                market_price_local = excluded.market_price_local,
+                market_value_local = excluded.market_value_local,
+                market_value_usd = excluded.market_value_usd,
+                market_value_eur = excluded.market_value_eur,
+                expense_ratio_bps = COALESCE(excluded.expense_ratio_bps, holdings.expense_ratio_bps),
+                dividend_yield_pct = COALESCE(excluded.dividend_yield_pct, holdings.dividend_yield_pct),
+                geography = COALESCE(excluded.geography, holdings.geography),
+                sector = COALESCE(excluded.sector, holdings.sector),
+                source = excluded.source,
+                source_document_id = COALESCE(excluded.source_document_id, holdings.source_document_id)
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def list_latest_holdings(self, primary_only: bool = True) -> list[dict[str, Any]]:
+        """Return the latest as_of_date holdings per account."""
+        dedup_clause = "AND a.is_dedup_primary = 1 AND a.include_in_net_worth = 1" if primary_only else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT h.*, a.name AS account_name, a.tax_bucket, a.account_type,
+                       a.institution_id, a.dedup_group
+                FROM holdings h
+                JOIN accounts a ON a.id = h.account_id
+                JOIN (
+                    SELECT account_id, MAX(as_of_date) AS max_date
+                    FROM holdings
+                    GROUP BY account_id
+                ) latest
+                  ON latest.account_id = h.account_id
+                 AND latest.max_date = h.as_of_date
+                WHERE a.active = 1 {dedup_clause}
+                  AND ABS(h.quantity) > 1e-9
+                ORDER BY h.market_value_usd DESC
+                """,  # noqa: S608
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_tax_lot(self, data: dict[str, Any]) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tax_lots (
+                    account_id, normalized_ticker, acquired_date, quantity,
+                    cost_basis_local, currency, fx_rate_at_acquisition,
+                    cost_basis_usd, is_open, disposed_date, proceeds_usd,
+                    source, source_document_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    data["account_id"],
+                    data["normalized_ticker"],
+                    data["acquired_date"],
+                    float(data["quantity"]),
+                    float(data["cost_basis_local"]),
+                    data.get("currency", "USD"),
+                    data.get("fx_rate_at_acquisition"),
+                    float(data["cost_basis_usd"]),
+                    int(bool(data.get("is_open", True))),
+                    data.get("disposed_date"),
+                    data.get("proceeds_usd"),
+                    data.get("source", "manual"),
+                    data.get("source_document_id"),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_open_tax_lots(self, primary_only: bool = True) -> list[dict[str, Any]]:
+        dedup_clause = "AND a.is_dedup_primary = 1 AND a.include_in_net_worth = 1" if primary_only else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT tl.*, a.name AS account_name, a.tax_bucket
+                FROM tax_lots tl
+                JOIN accounts a ON a.id = tl.account_id
+                WHERE tl.is_open = 1 AND a.active = 1 {dedup_clause}
+                ORDER BY tl.acquired_date ASC
+                """  # noqa: S608
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Transactions & Category Rules ─────────────────────────────────────
+
+    def upsert_transaction(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
+        params = (
+            data["account_id"],
+            data.get("external_tx_id"),
+            data["booking_date"],
+            float(data["amount_local"]),
+            data.get("currency", "USD"),
+            data.get("amount_usd"),
+            data.get("amount_eur"),
+            data.get("merchant"),
+            data.get("description"),
+            data.get("category", "Uncategorized"),
+            data.get("tx_type", "spend"),
+            int(bool(data.get("is_internal_transfer", False))),
+            data.get("transfer_pair_tx_id"),
+            int(bool(data.get("is_recurring", False))),
+            data.get("property_id"),
+            data.get("source", "manual"),
+            data.get("source_document_id"),
+        )
+        sql = """
+            INSERT INTO transactions (
+                account_id, external_tx_id, booking_date, amount_local, currency,
+                amount_usd, amount_eur, merchant, description, category, tx_type,
+                is_internal_transfer, transfer_pair_tx_id, is_recurring,
+                property_id, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, external_tx_id) DO UPDATE SET
+                booking_date = excluded.booking_date,
+                amount_local = excluded.amount_local,
+                amount_usd = COALESCE(excluded.amount_usd, transactions.amount_usd),
+                amount_eur = COALESCE(excluded.amount_eur, transactions.amount_eur),
+                merchant = COALESCE(excluded.merchant, transactions.merchant),
+                description = COALESCE(excluded.description, transactions.description),
+                category = CASE
+                    WHEN transactions.category = 'Uncategorized' THEN excluded.category
+                    ELSE transactions.category
+                END,
+                tx_type = excluded.tx_type,
+                source_document_id = COALESCE(excluded.source_document_id, transactions.source_document_id)
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def upsert_category_rule(
+        self,
+        pattern: str,
+        category: str,
+        tx_type: str | None = None,
+        priority: int = 100,
+    ) -> int:
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM category_rules WHERE pattern = ?",
+                (pattern,),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE category_rules SET category = ?, tx_type = ?, priority = ?, enabled = 1 WHERE id = ?",
+                    (category, tx_type, priority, existing["id"]),
+                )
+                return int(existing["id"])
+            cur = conn.execute(
+                "INSERT INTO category_rules(pattern, category, tx_type, priority, enabled) VALUES (?, ?, ?, ?, 1)",
+                (pattern, category, tx_type, priority),
+            )
+            return int(cur.lastrowid)
+
+    # ── Properties, Mortgages & Cashflows ─────────────────────────────────
+
+    def upsert_property(self, data: dict[str, Any]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO properties (
+                    id, name, property_role, country, currency, estimated_value,
+                    valuation_as_of, property_manager, monthly_rent_target,
+                    annual_property_tax, annual_insurance, monthly_hoa, active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    property_role = excluded.property_role,
+                    country = excluded.country,
+                    currency = excluded.currency,
+                    estimated_value = excluded.estimated_value,
+                    valuation_as_of = excluded.valuation_as_of,
+                    property_manager = excluded.property_manager,
+                    monthly_rent_target = excluded.monthly_rent_target,
+                    annual_property_tax = excluded.annual_property_tax,
+                    annual_insurance = excluded.annual_insurance,
+                    monthly_hoa = excluded.monthly_hoa,
+                    active = excluded.active
+                """,
+                (
+                    data["id"],
+                    data["name"],
+                    data["property_role"],
+                    data["country"],
+                    data.get("currency", "USD"),
+                    float(data.get("estimated_value", 0.0)),
+                    data.get("valuation_as_of"),
+                    data.get("property_manager"),
+                    float(data.get("monthly_rent_target", 0.0)),
+                    float(data.get("annual_property_tax", 0.0)),
+                    float(data.get("annual_insurance", 0.0)),
+                    float(data.get("monthly_hoa", 0.0)),
+                    int(bool(data.get("active", True))),
+                ),
+            )
+
+    def upsert_mortgage(self, data: dict[str, Any]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mortgages (
+                    id, property_id, servicer, currency, principal_balance,
+                    interest_rate_pct, monthly_pi, monthly_escrow,
+                    maturity_date, balance_as_of, source_document_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    property_id = excluded.property_id,
+                    servicer = excluded.servicer,
+                    currency = excluded.currency,
+                    principal_balance = excluded.principal_balance,
+                    interest_rate_pct = excluded.interest_rate_pct,
+                    monthly_pi = excluded.monthly_pi,
+                    monthly_escrow = excluded.monthly_escrow,
+                    maturity_date = excluded.maturity_date,
+                    balance_as_of = excluded.balance_as_of,
+                    source_document_id = COALESCE(excluded.source_document_id, mortgages.source_document_id)
+                """,
+                (
+                    data["id"],
+                    data["property_id"],
+                    data.get("servicer"),
+                    data.get("currency", "USD"),
+                    float(data.get("principal_balance", 0.0)),
+                    float(data.get("interest_rate_pct", 0.0)),
+                    float(data.get("monthly_pi", 0.0)),
+                    float(data.get("monthly_escrow", 0.0)),
+                    data.get("maturity_date"),
+                    data.get("balance_as_of"),
+                    data.get("source_document_id"),
+                ),
+            )
+
+    def upsert_property_cashflow(self, data: dict[str, Any]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO property_cashflows (
+                    property_id, month, currency, gross_rent, vacancy_loss,
+                    management_fee, repairs_maintenance, capex, taxes_insurance_hoa,
+                    utilities_other, debt_service, owner_draw, beginning_reserve,
+                    ending_reserve, checksum_verified, source, source_document_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(property_id, month, source) DO UPDATE SET
+                    gross_rent = excluded.gross_rent,
+                    vacancy_loss = excluded.vacancy_loss,
+                    management_fee = excluded.management_fee,
+                    repairs_maintenance = excluded.repairs_maintenance,
+                    capex = excluded.capex,
+                    taxes_insurance_hoa = excluded.taxes_insurance_hoa,
+                    utilities_other = excluded.utilities_other,
+                    debt_service = excluded.debt_service,
+                    owner_draw = excluded.owner_draw,
+                    beginning_reserve = excluded.beginning_reserve,
+                    ending_reserve = excluded.ending_reserve,
+                    checksum_verified = excluded.checksum_verified,
+                    source_document_id = COALESCE(excluded.source_document_id, property_cashflows.source_document_id)
+                """,
+                (
+                    data["property_id"],
+                    data["month"],
+                    data.get("currency", "USD"),
+                    float(data.get("gross_rent", 0.0)),
+                    float(data.get("vacancy_loss", 0.0)),
+                    float(data.get("management_fee", 0.0)),
+                    float(data.get("repairs_maintenance", 0.0)),
+                    float(data.get("capex", 0.0)),
+                    float(data.get("taxes_insurance_hoa", 0.0)),
+                    float(data.get("utilities_other", 0.0)),
+                    float(data.get("debt_service", 0.0)),
+                    float(data.get("owner_draw", 0.0)),
+                    data.get("beginning_reserve"),
+                    data.get("ending_reserve"),
+                    int(bool(data.get("checksum_verified", False))),
+                    data.get("source", "manual"),
+                    data.get("source_document_id"),
+                ),
+            )
+
+    def list_properties_with_mortgages(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            props = [dict(r) for r in conn.execute("SELECT * FROM properties WHERE active = 1 ORDER BY property_role, name").fetchall()]
+            mortgages = [dict(r) for r in conn.execute("SELECT * FROM mortgages").fetchall()]
+        by_prop: dict[str, list[dict[str, Any]]] = {}
+        for m in mortgages:
+            by_prop.setdefault(m["property_id"], []).append(m)
+        for p in props:
+            p["mortgages"] = by_prop.get(p["id"], [])
+        return props
+
+    # ── Ingested Documents (Google Drive / Local / Browser Provenance) ────
+
+    def find_existing_document(
+        self,
+        *,
+        source_type: str,
+        external_id: str | None,
+        modified_time: str | None,
+        file_hash_sha256: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _query(c: sqlite3.Connection) -> dict[str, Any] | None:
+            row = c.execute(
+                "SELECT * FROM ingested_documents WHERE file_hash_sha256 = ?",
+                (file_hash_sha256,),
+            ).fetchone()
+            if row:
+                return dict(row)
+            if external_id and modified_time:
+                row = c.execute(
+                    """
+                    SELECT * FROM ingested_documents
+                    WHERE source_type = ? AND external_id = ? AND modified_time = ?
+                    """,
+                    (source_type, external_id, modified_time),
+                ).fetchone()
+                if row:
+                    return dict(row)
+            return None
+
+        if conn is not None:
+            return _query(conn)
+        with self.connect() as c:
+            return _query(c)
+
+    def record_ingested_document(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> int:
+        summary_json = data.get("extracted_summary_json")
+        if summary_json is not None and not isinstance(summary_json, str):
+            summary_json = json.dumps(summary_json)
+        params = (
+            data["source_type"],
+            data.get("external_id"),
+            data.get("source_url"),
+            data.get("folder_id"),
+            data["filename"],
+            data.get("mime_type"),
+            data["file_hash_sha256"],
+            data.get("modified_time"),
+            data.get("parser_used"),
+            data["status"],
+            summary_json,
+            data.get("raw_preview_text"),
+            data.get("ingested_at") or utc_now_iso(),
+        )
+        sql = """
+            INSERT INTO ingested_documents (
+                source_type, external_id, source_url, folder_id, filename,
+                mime_type, file_hash_sha256, modified_time, parser_used,
+                status, extracted_summary_json, raw_preview_text, ingested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        if conn is not None:
+            cur = conn.execute(sql, params)
+            return int(cur.lastrowid)
+        with self.connect() as c:
+            cur = c.execute(sql, params)
+            return int(cur.lastrowid)
+
+    def update_ingested_document_status(
+        self,
+        document_id: int,
+        *,
+        status: str,
+        parser_used: str | None = None,
+        extracted_summary: dict[str, Any] | None = None,
+        raw_preview_text: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        summary_json = json.dumps(extracted_summary) if extracted_summary is not None else None
+        params = (status, parser_used, summary_json, raw_preview_text, document_id)
+        sql = """
+            UPDATE ingested_documents
+            SET status = ?,
+                parser_used = COALESCE(?, parser_used),
+                extracted_summary_json = COALESCE(?, extracted_summary_json),
+                raw_preview_text = COALESCE(?, raw_preview_text)
+            WHERE id = ?
+        """
+        if conn is not None:
+            cur = conn.execute(sql, params)
+            return cur.rowcount > 0
+        with self.connect() as c:
+            cur = c.execute(sql, params)
+            return cur.rowcount > 0
+
+    def get_ingested_document(self, document_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM ingested_documents WHERE id = ?", (document_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_ingested_documents(
+        self,
+        limit: int = 50,
+        status: str | None = None,
+        *,
+        include_preview: bool = False,
+    ) -> list[dict[str, Any]]:
+        cols = (
+            "*"
+            if include_preview
+            else "id, source_type, external_id, source_url, folder_id, filename, mime_type, "
+            "file_hash_sha256, modified_time, parser_used, status, extracted_summary_json, ingested_at"
+        )
+        where = "WHERE status = ?" if status else ""
+        params: list[Any] = [status] if status else []
+        params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT {cols} FROM ingested_documents {where} ORDER BY ingested_at DESC, id DESC LIMIT ?",  # noqa: S608
+                params,
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            if item.get("extracted_summary_json"):
+                try:
+                    item["extracted_summary"] = json.loads(item["extracted_summary_json"])
+                except json.JSONDecodeError:
+                    item["extracted_summary"] = None
+            out.append(item)
+        return out
+
+    # ── FX, Benchmarks, Snapshots, Targets, Sync Runs ─────────────────────
+
+    def upsert_fx_rate(self, as_of_date: str, base_currency: str, quote_currency: str, rate: float, source: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO fx_rates(as_of_date, base_currency, quote_currency, rate, source)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(as_of_date, base_currency, quote_currency) DO UPDATE SET
+                    rate = excluded.rate,
+                    source = excluded.source
+                """,
+                (as_of_date, base_currency.upper(), quote_currency.upper(), float(rate), source),
+            )
+
+    def get_latest_fx_rate(self, base_currency: str = "EUR", quote_currency: str = "USD") -> tuple[float, str]:
+        """Return (rate, as_of_date) where rate = quote_currency per 1 base_currency.
+
+        Returns `(1.0, "missing")` if a non-USD/EUR pair has no cached FX rate so
+        callers can surface a clear missing-FX warning instead of failing silently.
+        """
+        b, q = base_currency.upper(), quote_currency.upper()
+        if b == q:
+            return 1.0, utc_now_iso()[:10]
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT rate, as_of_date FROM fx_rates
+                WHERE base_currency = ? AND quote_currency = ?
+                ORDER BY as_of_date DESC LIMIT 1
+                """,
+                (b, q),
+            ).fetchone()
+            if row:
+                return float(row["rate"]), str(row["as_of_date"])
+            inv = conn.execute(
+                """
+                SELECT rate, as_of_date FROM fx_rates
+                WHERE base_currency = ? AND quote_currency = ?
+                ORDER BY as_of_date DESC LIMIT 1
+                """,
+                (q, b),
+            ).fetchone()
+            if inv and float(inv["rate"]) > 0:
+                return 1.0 / float(inv["rate"]), str(inv["as_of_date"])
+        if b == "EUR" and q == "USD":
+            return 1.10, "fallback"
+        if b == "USD" and q == "EUR":
+            return 1.0 / 1.10, "fallback"
+        return 1.0, "missing"
+
+    def convert_to_usd(self, amount_local: float, currency: str) -> tuple[float, str | None]:
+        """Convert any currency to USD using cached `fx_rates`, returning `(usd_value, warning)`."""
+        ccy = currency.upper()
+        if ccy == "USD":
+            return amount_local, None
+        rate, as_of = self.get_latest_fx_rate(ccy, "USD")
+        if as_of == "missing":
+            return amount_local, f"Missing FX rate for {ccy}/USD; temporarily valued at 1:1 until FX is synced."
+        return amount_local * rate, None
+
+    def upsert_benchmark_price(
+        self, symbol: str, as_of_date: str, adj_close: float, currency: str = "USD", source: str = "market_data"
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO benchmark_prices(symbol, as_of_date, adj_close, currency, source)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, as_of_date) DO UPDATE SET
+                    adj_close = excluded.adj_close,
+                    currency = excluded.currency,
+                    source = excluded.source
+                """,
+                (symbol, as_of_date, float(adj_close), currency, source),
+            )
+
+    def list_benchmark_prices(self, symbol: str, start_date: str | None = None) -> list[dict[str, Any]]:
+        clauses = ["symbol = ?"]
+        params: list[Any] = [symbol]
+        if start_date:
+            clauses.append("as_of_date >= ?")
+            params.append(start_date)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM benchmark_prices WHERE {' AND '.join(clauses)} ORDER BY as_of_date ASC",  # noqa: S608
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_net_worth_snapshot(self, data: dict[str, Any]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO net_worth_snapshots (
+                    as_of_date, fx_usd_per_eur, brokers_usd, cash_usd,
+                    primary_residence_net_usd, rental_real_estate_net_usd,
+                    total_debt_usd, total_usd, total_eur, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(as_of_date) DO UPDATE SET
+                    fx_usd_per_eur = excluded.fx_usd_per_eur,
+                    brokers_usd = excluded.brokers_usd,
+                    cash_usd = excluded.cash_usd,
+                    primary_residence_net_usd = excluded.primary_residence_net_usd,
+                    rental_real_estate_net_usd = excluded.rental_real_estate_net_usd,
+                    total_debt_usd = excluded.total_debt_usd,
+                    total_usd = excluded.total_usd,
+                    total_eur = excluded.total_eur,
+                    source = excluded.source
+                """,
+                (
+                    data["as_of_date"],
+                    float(data["fx_usd_per_eur"]),
+                    float(data.get("brokers_usd", 0.0)),
+                    float(data.get("cash_usd", 0.0)),
+                    float(data.get("primary_residence_net_usd", 0.0)),
+                    float(data.get("rental_real_estate_net_usd", 0.0)),
+                    float(data.get("total_debt_usd", 0.0)),
+                    float(data.get("total_usd", 0.0)),
+                    float(data.get("total_eur", 0.0)),
+                    data.get("source", "computed"),
+                ),
+            )
+
+    def list_net_worth_snapshots(
+        self, start_date: str | None = None, end_date: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start_date:
+            clauses.append("as_of_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("as_of_date <= ?")
+            params.append(end_date)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM net_worth_snapshots {where} ORDER BY as_of_date ASC",  # noqa: S608
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def replace_allocation_targets(self, targets: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM allocation_targets")
+            for t in targets:
+                conn.execute(
+                    """
+                    INSERT INTO allocation_targets(
+                        category, target_pct, drift_band_abs_pct, drift_band_rel_pct, preferred_ticker
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        t["category"],
+                        float(t["target_pct"]),
+                        float(t.get("drift_band_abs_pct", 2.0)),
+                        float(t.get("drift_band_rel_pct", 20.0)),
+                        t.get("preferred_ticker"),
+                    ),
+                )
+
+    def list_allocation_targets(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM allocation_targets ORDER BY target_pct DESC, category ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def record_sync_run(
+        self,
+        *,
+        started_at: str,
+        finished_at: str,
+        scope_type: str,
+        scope_value: str,
+        detected_ip_country: str | None,
+        status: str,
+        summary: dict[str, Any],
+    ) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sync_runs (
+                    started_at, finished_at, scope_type, scope_value,
+                    detected_ip_country, status, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    started_at,
+                    finished_at,
+                    scope_type,
+                    scope_value,
+                    detected_ip_country,
+                    status,
+                    json.dumps(summary),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_recent_sync_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["summary"] = json.loads(item.get("summary_json") or "{}")
+            out.append(item)
+        return out

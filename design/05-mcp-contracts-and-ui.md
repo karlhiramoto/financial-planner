@@ -1,0 +1,80 @@
+# 05 — MCP Tool Contracts & MCP App UI Specification
+
+## 1. MCP Server Registration (`server/src/financial_planner/main.py`)
+
+- Server name: `"financial-planner"` (`FastMCP("financial-planner")`).
+- UI Resource URI: `APP_URI = "ui://financial-planner/dashboard.html"`, `mime_type="text/html;profile=mcp-app"`, `meta={"ui": {"prefersBorder": False}}`.
+- Entrypoint Metadata on `open_financial_dashboard`:
+  ```python
+  DASHBOARD_META = {
+      "ui": {"resourceUri": APP_URI},
+      "com.google.antigravity/ui": {
+          "entrypoints": [
+              {"type": "aux_pane", "title": "Financial Planner"},
+              {"type": "global", "title": "Financial Planner"},
+          ]
+      },
+  }
+  ```
+- **Rule:** All arguments on `open_financial_dashboard` MUST be optional because Antigravity entrypoint launches invoke the tool with `{}`.
+- **1 MiB Trajectory Cap Rule:** Model-facing tools return compact human-readable `content` + concise `structuredContent` summary (`< 200 KB`). Full historical time-series, transaction tables, and document lists are fetched by the UI via `visibility: ["app"]` tools (`app_*`).
+
+## 2. Complete MCP Tool Catalog
+
+### 2.1 Model + App Tools (Implemented Incrementally Across Phases 1–5)
+
+| Tool Name | Phase | Arguments (All Validated via Pydantic) | Summary Output (`structuredContent`) |
+| :--- | :---: | :--- | :--- |
+| `open_financial_dashboard` | 1 | `tab: str = "overview"`, `currency: str \| None = None` | Opens/focuses side pane (`aux_pane`) with initial tab, active currency (defaults to `profile.base_currency`), data mode (`live`/`demo`), and top KPIs (`ToolResult` with concise text `content` + `structuredContent`). |
+| `get_net_worth_summary` | 1 | `currency: str = "USD"`, `start_date: str \| None = None`, `end_date: str \| None = None` | Latest USD/EUR net worth, asset breakdown (brokers, cash, primary residence, rental RE, debt), FX attribution, historical snapshots, staleness & missing-FX warnings. |
+| `analyze_rebalancing` | 1 | `contribution_usd: float = 0.0`, `mode: Literal["cash_only","tax_advantaged_first","full_tax_aware"] = "cash_only"`, `max_drift_pct: float \| None = None` | Current vs. target across categories, drift alerts, single-stock concentration warnings, lot-ordered tax notes, and strictly read-only rebalancing checklist. |
+| `get_connections_status` | 1 | `country: str \| None = None` | Configured institutions grouped by `country_group`, linked Google Drive folders, `last_synced_at`, 24h freshness state, consent expiry countdowns, and `has_credentials` booleans (never secrets). |
+| `sync_sources` | 1–4 | `country: str \| None = None`, `institution_ids: list[str] \| None = None`, `force: bool = False`, `skip_vpn_check: bool = False` | Runs VPN pre-flight + 24h freshness guard + on-demand read-only sync for requested scope; returns per-source `SyncResult` list. |
+| `import_sheets_bootstrap` | 1 | `net_worth_json_path: str \| None = None`, `tmoap_json_path: str \| None = None`, `rebalancing_json_path: str \| None = None`, `dedup_tickers: list[str] \| None = None` | Strictly read-only one-time bootstrap from exported `gsheets readonly` JSON confined inside `${PLUGIN_DATA}/imports/` into local SQLite ledger (never mutates sheets). |
+| `ingest_documents` | 1–5 | `source: Literal["gdrive","local_import","browser_download"] = "gdrive"`, `manifest: list[dict] \| None = None`, `folder_path: str \| None = None` | Strictly confined to `${PLUGIN_DATA}/imports/`; deduplicates by Drive `fileId`/`modifiedTime` + `sha256`, dispatches parsers atomically, records `ingested_documents`, returns parsed counts + any `needs_review` items. |
+| `record_parsed_statement` | 1 | `document_id: int`, `record_type: Literal["property_cashflow","mortgage_update","holding_snapshot","tax_document_summary"]`, `payload: dict` | Commits user-verified structured fields extracted from a `needs_review` PDF document and marks it `parsed`. |
+| `load_demo_data` | 1 | `reset: bool = True` | Switches to isolated `demo_ledger.db` and in-memory demo profile (never touching live `ledger.db` or `profile.yaml`). |
+| `switch_data_mode` | 1 | `mode: Literal["live","demo"]` | Toggles active server ledger cleanly between private `ledger.db` (`live`) and isolated `demo_ledger.db` (`demo`). |
+| `analyze_portfolio_performance` | 2 | `timeframe: Literal["1M","3M","YTD","1Y","3Y","5Y","ALL"] = "1Y"`, `benchmarks: list[str] = ["^GSPC","^NDX"]`, `currency: str = "USD"` | TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta vs. benchmarks, growth-of-10k series, underwater drawdown, X-Ray (MER, yield, currency/geo/sector/concentration). |
+| `analyze_tax_loss_harvesting` | 3 | `min_loss_usd: float = 500.0`, `min_loss_pct: float = 5.0`, `tax_residency_pack: str \| None = None` | Harvestable taxable lots, US ±30d cross-account wash-sale flags, ES ±2m anti-application flags, safe clearance dates, swap-pair ETF suggestions, estimated tax savings. |
+| `simulate_tax_plan` | 3 | `tax_year: int`, `roth_conversion_usd: float = 0.0`, `gain_harvest_target_usd: float = 0.0` | YTD realized ST/LT gains, dividend/interest/1099 totals, Roth conversion impact, asset location audit, cross-border watchpoints + CPA disclaimer. |
+| `analyze_spending` | 4 | `start_date: str \| None = None`, `end_date: str \| None = None`, `currency: str = "USD"`, `include_pending: bool = False` | Multi-currency checking + credit card spend by category, internal transfer/FX count excluded, recurring charges list, monthly burn rate & savings rate. |
+| `get_real_estate_summary` | 5 | `property_id: str \| None = None` | Primary residence equity/payoff card + Managed/Self-Managed rental NOI, Cap Rate, Cash-on-Cash, ROE, LTV, DSCR, mortgage payoff dates, and source PDF links. |
+| `simulate_working_years_plan` | 5 | `monthly_surplus_usd: float`, `horizon_years: int = 10`, `extra_mortgage_usd: float = 0.0` | Contribution waterfall, mortgage paydown vs. invest comparison, FI / Coast-FI timeline, RSU diversification schedule. |
+| `simulate_retirement_drawdown` | 5 | `retirement_age: int`, `life_expectancy: int = 92`, `annual_spend_usd: float`, `annual_spend_eur: float = 0.0`, `strategy: Literal["fixed_real","guardrails","vpw"] = "guardrails"`, `runs: int = 2000`, `seed: int = 42` | Success probability, percentile fan trajectories, historical stress-test table, yearly cash-flow bridge (with rental NOI + mortgage payoff jumps + RMDs). |
+
+### 2.2 App-Only Tools (`meta={"ui": {"visibility": ["app"]}}`)
+
+Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServerTool()`:
+- `app_get_dashboard_state(tab: str, currency: str, filters: dict)` — Returns full chart/table payload for the active tab without consuming LLM context tokens.
+- `app_save_profile_settings(section: str, payload: dict)` — Persists edits from the **Connections**, **Allocation**, or **Planning** tabs eagerly to `${PLUGIN_DATA}/profile.yaml` and SQLite.
+- `app_add_gdrive_folder(folder_url_or_id: str, label: str, parser_hint: str, recursive: bool)` — Registers a linked Google Drive statement folder privately in `${PLUGIN_DATA}/profile.yaml`.
+- `app_remove_gdrive_folder(folder_id: str)` — Unlinks a Google Drive folder from `profile.yaml`.
+- `app_add_institution(payload: dict)` / `app_toggle_institution(institution_id: str, enabled: bool)` — Manages linked broker/bank/portal institutions and country/VPN group tags.
+- `app_store_credential(connector_id: str, field: str, value: str)` — Writes a user-entered API key/token directly into OS Keyring (never passed through the LLM!).
+- `app_update_category_rule(pattern: str, category: str, tx_type: str | None)` — Updates spending categorization rules from the Spending tab.
+
+## 3. MCP App Frontend Specification (`ui/`)
+
+### 3.1 Host Integration (`ui/src/App.tsx`)
+- Uses `@modelcontextprotocol/ext-apps` (`App`, `applyDocumentTheme`, `applyHostStyleVariables`).
+- Registers `ontoolinput`, `ontoolresult`, and `onhostcontextchanged` **before** calling `await app.connect()`.
+- Applies host theme variables (`--color-background-*`, `--color-text-*`, `--color-border-*`, `--font-sans`) with clean light/dark CSS fallbacks.
+- Inspects `app.getHostCapabilities()`:
+  - When `message` is supported (`aux_pane` next to chat), shows **"Ask Advisor in Chat"** buttons (`app.sendMessage`) and **"Attach Context"** pills (`app.updateModelContext`).
+  - When `message` is absent (`global` full-screen sidebar), hides chat-only action buttons gracefully and shows direct server-tool controls only.
+- Uses `app.openLink({ url })` for external OAuth consent URLs, portal login URLs, and clickable Google Drive source-document PDFs.
+
+### 3.2 Eight-Tab Layout
+1. **Overview (`OverviewTab.tsx`):** KPI strip (Net Worth in active USD/EUR toggle, Investable Portfolio, Cash, Primary Residence Equity, Rental RE Equity, Total Debt), Stacked Historical Net Worth chart (`recharts`), Asset Mix donut, Data Freshness banner, and *"Review Net Worth in Chat"* button.
+2. **Analyst & Benchmarks (`AnalystTab.tsx`):** Timeframe selector (`1M`..`ALL`), multi-select Benchmark toggles (S&P 500, Nasdaq-100, MSCI World, MSCI Europe, 60/40), Growth-of-10k line chart, Underwater Drawdown area chart, Risk KPI grid (TWR, XIRR, CAGR, Sharpe, Sortino, MaxDD, Alpha, Beta, MER), Currency/Sector/Concentration X-Ray.
+3. **Allocation & Rebalancing (`AllocationTab.tsx`):** Interactive contribution/withdrawal input, Mode selector (`Cash-Only`, `Tax-Advantaged First`, `Full Tax-Aware`), Current vs. Target bar chart with drift badges, Read-Only Rebalancing Checklist table, and *"Discuss Rebalance Plan in Chat"* button.
+4. **Tax & TLH (`TaxTab.tsx`):** Harvestable loss table with Wash Sale status badges (US 30d + ES 2m), recommended swap-pair ETF chips, YTD realized gains & ingested 1099 summary, Roth conversion & asset location cards.
+5. **Spending (`SpendingTab.tsx`):** Monthly EUR/USD burn rate, savings rate gauge, category bar chart, recurring subscriptions panel, searchable transaction table (with internal transfer badge toggle & inline category rule editor).
+6. **Real Estate (`RealEstateTab.tsx`):** Dedicated **Primary Residence** card (equity, mortgage balance, payoff date — clearly marked non-rental) + **Rental Properties** grid (Managed AppFolio/Propertyware vs. Self-Managed) with NOI, Cap Rate, Cash-on-Cash, ROE, LTV, payoff timeline, and clickable Google Drive source PDF badges.
+7. **Planning & Drawdown (`PlanningTab.tsx`):** Dual mode toggle (**Working Years Accumulation** vs. **Retirement Drawdown**), interactive sliders (retirement age, annual USD + EUR spend, withdrawal strategy, expected real return), Monte Carlo fan chart (10/25/50/75/90 percentiles), success probability badge, and yearly cash-flow bridge chart showing rental income + mortgage payoff step-ups.
+8. **Connections (`ConnectionsTab.tsx`):**
+   - **Country / VPN Sync Bar:** Grouped buttons (**Sync GLOBAL [Drive + Market]**, **Sync US [US VPN]**, **Sync ES/EU [Spain VPN]**) with IP-country pre-flight indicator and 24h cache status (`Force Refresh` toggle).
+   - **Linked Institutions List:** Broker MCPs (IBKR, Robinhood, Schwab), EU PSD2 (Enable Banking + 180-day consent bar), US Banks/Cards (SimpleFIN/Teller), Browser-Fallback Portals (with 1-click portal download launcher), and Add/Edit Institution form storing secrets directly via `app_store_credential` (bypassing LLM!).
+   - **Linked Google Drive Folders Panel:** Add/remove Drive folder URLs/IDs, set parser hints (`auto`, `appfolio_pdf`, `propertyware_pdf`, `broker_csv_ofx`, `mortgage_pdf`, `tax_doc_pdf`), 1-click **"Sync Drive Statements"** button, and recent `ingested_documents` provenance table with clickable Drive links and `needs_review` badge.
+   - **Demo Mode & One-Time Sheets Bootstrap Panel:** Toggle Demo Dataset or launch one-time read-only spreadsheet migration.

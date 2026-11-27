@@ -1,0 +1,99 @@
+# Financial Planner — Master Rebuild & Contributor Guide (`AGENTS.md`)
+
+> **Authority & Scope:** This root `AGENTS.md` and the specifications in [`design/`](./design/) are the **complete, authoritative blueprint** for the `financial-planner` Antigravity plugin. An engineer or AI agent with no prior context MUST be able to rebuild the entire application from scratch solely from this file and `design/00`–`06`.
+>
+> **Separation from Runtime Plugin Rules:** [`rules/AGENTS.md`](./rules/AGENTS.md) is loaded globally by Antigravity whenever the plugin is enabled and contains **only lean runtime advisor guardrails** (strictly under 6 KB). Do NOT copy engineering build docs into `rules/AGENTS.md`. Keep both `AGENTS.md` and `rules/AGENTS.md` strictly under Antigravity's 24 KB per-file rule cap.
+
+## 1. Non-Negotiable Architectural Invariants
+
+1. **Strictly Read-Only (4-Layer Defense-in-Depth):**
+   - Never implement brokerage order placement, order drafting, fund transfer, or payment initiation code in `server/`.
+   - Any upstream official broker MCP client (IBKR, Robinhood, Schwab) MUST connect strictly **on demand** (never at startup) and enforce a **read-only tool allowlist**.
+   - [`hooks/readonly_guard.py`](./hooks/readonly_guard.py) (registered in [`hooks.json`](./hooks.json)) MUST hard-`deny` any trade/order/transfer/payment tool call and `force_ask` any `gsheets mutate` or `gdrive mutate` shell call.
+2. **Open-Source Zero-Leak Privacy:**
+   - **Never** commit real user account names, balances, property addresses, spreadsheet IDs, Google Drive folder IDs, emails, API keys, `.db`, `.env`, `.pem`, `.pdf`, or personal `profile.yaml` into git.
+   - All personal state lives strictly outside the repo in `${PLUGIN_DATA}` (`profile.yaml`, `ledger.db`, `imports/`).
+   - All API tokens, OAuth refresh tokens, and private keys live strictly in the OS Keyring via `financial_planner.secrets` (`keyring`).
+   - All tests and demo mode (`--demo`) use strictly anonymized synthetic fixtures.
+3. **VPN-Safe, Country-Partitioned, Once-Per-Day On-Demand Sync:**
+   - The MCP server MUST start cleanly with **zero outbound network requests** so offline and international travel exploration works reliably.
+   - Every institution belongs to a user-configured `country_group` (`US`, `ES`, `EU`, `GLOBAL`, etc.). Sync runs strictly on demand per country or per institution, supports an opt-in IP-country pre-flight check, and skips institutions synced within the last 24 hours unless `force=True`.
+4. **Local-First Deterministic Analytics:**
+   - All math (net worth, FX attribution, TWR/XIRR, Sharpe/Sortino/Beta/Alpha, rebalancing, wash-sale checks, amortization, Monte Carlo) executes deterministically in Python (`server/src/financial_planner/engines/`), never via LLM mental arithmetic.
+5. **Doc-Synchronized Changes (No Drift):**
+   - Every PR that adds or modifies a SQLite table, `profile.yaml` field, MCP tool, hook pattern, connector, financial formula, or UI tab MUST update the matching `design/*.md` file in the same branch.
+   - Automated tests (`server/tests/test_docs_integrity.py`) verify rule-size budgets, broken links, table coverage, and MCP tool coverage on every run.
+
+## 2. Clean-Room Specification Map (`design/`)
+
+Read the relevant spec(s) before designing, implementing, or rebuilding any component:
+
+| Spec Document | Authoritative Contents |
+| :--- | :--- |
+| [`design/00-architecture.md`](./design/00-architecture.md) | System topology, Antigravity plugin layout (`plugin.json`, `mcp_config.json`, `hooks.json`), `${PLUGIN_ROOT}`/`${PLUGIN_DATA}` paths, single-file MCP App CSP rules, global registration (`~/.gemini/config/plugins.json`), and clean-room rebuild sequence. |
+| [`design/01-security-and-readonly.md`](./design/01-security-and-readonly.md) | Exact `PreToolUse` JSON stdin/stdout contract, denylist/gate regexes, OS Keyring namespace contract, zero-leak repo scanner rules, and human-in-the-loop browser-fallback security invariants. |
+| [`design/02-data-model.md`](./design/02-data-model.md) | Complete canonical SQLite DDL (`schema.sql`), migration strategy, `${PLUGIN_DATA}/profile.yaml` Pydantic schema, `ingested_documents` deduplication keys (`external_id` + `modified_time` + `sha256`), account deduplication groups, and `--demo` seed data spec. |
+| [`design/03-connectors-and-sync.md`](./design/03-connectors-and-sync.md) | `BaseConnector` interface, VPN/country sync orchestrator & IP pre-flight check, 24h cache semantics, On-Demand Read-Only MCP Client (IBKR, Robinhood, Schwab), IBKR Flex XML, Schwab `GET`-only Dev API, Enable Banking PSD2/XS2A AIS, SimpleFIN/Teller, Linked Google Drive (`gdrive readonly` + standalone OAuth), PDF/CSV/OFX parsers (AppFolio, Propertyware, Broker, Mortgage, `1099`/`1098`), browser fallback, market data/benchmarks, and one-time Sheets bootstrap. |
+| [`design/04-financial-engines.md`](./design/04-financial-engines.md) | Exact mathematical equations, edge cases, and algorithms for all 8 engines: Net Worth, Portfolio Analyst & Benchmarks, Tax-Aware Rebalancer, Tax Planning & TLH, Spending & Cash Flow, Real Estate, Accumulation, and Retirement Drawdown. |
+| [`design/05-mcp-contracts-and-ui.md`](./design/05-mcp-contracts-and-ui.md) | Complete MCP tool catalog (names, Pydantic args/returns, `content` vs. `structuredContent`, `visibility: ["app"]` tools, 1 MiB trajectory cap), `ui://financial-planner/dashboard.html` resource spec, `@modelcontextprotocol/ext-apps` host bridge, and 8-tab UI wireframe/state specs. |
+| [`design/06-testing-and-verification.md`](./design/06-testing-and-verification.md) | Test pyramid, mathematical golden test vectors, mocked connector/MCP/PDF contracts, hook test matrix, CSP bundle assertions, zero-leak scan, and live Antigravity verification runbook. |
+
+## 3. Repository Layout
+
+```text
+financial-planner/
+├── AGENTS.md                   # This file (Master rebuild & contributor guide)
+├── design/                     # Complete clean-room rebuild specs (00..06)
+├── plugin.json                 # Antigravity plugin manifest (name, logo, 3 suggestedPrompts)
+├── mcp_config.json             # Local stdio MCP server launcher (uses ${PLUGIN_ROOT}, ${PLUGIN_DATA})
+├── hooks.json                  # PreToolUse safety gate wiring
+├── assets/logo.svg             # 128x128+ square icon with ~10% margin
+├── rules/AGENTS.md             # Lean global runtime advisor guardrails (<= 6 KB)
+├── hooks/readonly_guard.py     # Deterministic PreToolUse safety gate script
+├── skills/<skill>/SKILL.md     # Progressive-disclosure advisor & sync workflows
+├── server/                     # Python 3.10+ FastMCP server, SQLite ledger, connectors, engines, pytest suite
+└── ui/                         # React + Vite + @modelcontextprotocol/ext-apps single-file MCP App + vitest suite
+```
+
+## 4. Exact Build, Test & Verification Commands (Windows PowerShell / Cross-Platform)
+
+### Prerequisites
+- Python 3.10+ and `uv` (`uv --version`)
+- Node.js 20+ and `npm` (`node --version`)
+
+### Install & Build
+```powershell
+# 1. Python server environment
+cd server
+uv sync --extra dev
+
+# 2. Build single-file MCP App HTML -> server/src/financial_planner/ui_dist/dashboard.html
+cd ..\ui
+npm ci
+npm run build
+```
+
+### Verify Everything (Run Before Every Review & Commit)
+```powershell
+# Python unit, engine, connector, hook, docs-integrity, and zero-leak tests
+cd server
+uv run pytest -v
+
+# UI unit tests and CSP single-file bundle check
+cd ..\ui
+npm run test -- --run
+npm run build
+```
+
+### Fast UI Iteration (Dev Mode)
+Set `FINANCIAL_PLANNER_UI_HTML` in `mcp_config.json` (or environment) to point at `server/src/financial_planner/ui_dist/dashboard.html` (or a custom dev build output) so reopening the side pane loads UI edits without restarting the MCP server.
+
+### Verify Antigravity Plugin Discovery
+Run `GetAllPlugins` against the local Antigravity Language Server (see `design/00-architecture.md#global-registration`) and verify `financial-planner` appears with `hooks: true`, `mcp: ["financial-planner_planner"]` (or configured key), expected skills, and zero collisions.
+
+## 5. Development Workflow
+
+- Develop every phase/feature in an isolated git worktree (`.worktrees/<slug>` on branch `feat/<slug>`), never directly on `main`.
+- Update matching `design/*.md` docs alongside every code change.
+- Run the full verification suite (`pytest`, `vitest`, `npm run build`, zero-leak check).
+- Run a fresh independent pre-commit code review before committing and opening a GitHub PR.

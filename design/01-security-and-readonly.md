@@ -1,0 +1,112 @@
+# 01 — Security, Read-Only Enforcement & Privacy Specification
+
+## 1. Threat Model & Core Guarantees
+
+The Financial Planner handles sensitive personal wealth data and connects to live brokerage and banking ecosystems. Four invariants are **mandatory**:
+
+1. **Zero Unauthorized Financial Action:** The agent MUST NEVER place, draft, modify, or cancel a trade, initiate a bank payment (PIS), transfer funds, or change account settings.
+2. **Zero Credential Exposure:** Bank/broker passwords, MFA codes, API keys, and OAuth tokens MUST NEVER appear in git, chat prompts, tool logs, `ledger.db`, or `profile.yaml`.
+3. **Zero Personal Data Leak in Open-Source Repo:** Real personal data (spreadsheet IDs, Drive folder IDs, account numbers, real balances, property addresses, private emails) MUST NEVER be tracked in git.
+4. **Zero Bot/Access-Control Bypass:** Browser-assisted statement downloads require the human user to sign in and solve any MFA/CAPTCHA directly in a visible browser window.
+
+## 2. Four-Layer Read-Only Defense-in-Depth
+
+### Layer 1 — Upstream API & Scope Minimization
+- **IBKR Flex Web Service:** Static read-only report token — zero trading endpoints exist.
+- **IBKR Official MCP (`api.ibkr.com/v1/api/mcp-public`):** Never opt into Autonomous Trading; client enforces read-only tool allowlist.
+- **Robinhood Official MCP (`agent.robinhood.com/mcp/trading`):** User never opens/funds a Robinhood Agentic Account; client enforces read-only tool allowlist.
+- **Charles Schwab:** Developer API connector implements only HTTP `GET` routes; Official MCP client enforces read-only tool allowlist.
+- **Enable Banking (EU PSD2/XS2A):** Requests AIS (`Account Information Services`) permissions exclusively; never registers or calls PIS (`Payment Initiation Services`) endpoints.
+- **SimpleFIN Bridge:** Protocol is structurally read-only.
+- **Google Drive & Google Sheets:** Uses strictly `gdrive readonly` and `gsheets readonly` commands (and `drive.readonly` OAuth scope if standalone mode is used).
+
+### Layer 2 — Deterministic Antigravity `PreToolUse` Hook (`hooks/readonly_guard.py`)
+
+Configured in `hooks.json`:
+```json
+{
+  "financial-readonly-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/readonly_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+#### Stdin / Stdout JSON Contract (Antigravity camelCase protojson)
+- **Stdin input:**
+  ```json
+  {
+    "hookEventName": "PreToolUse",
+    "toolCall": {
+      "id": "toolu_01",
+      "name": "<tool_name>",
+      "args": { "...": "..." }
+    }
+  }
+  ```
+- **Stdout output:**
+  ```json
+  {
+    "decision": "allow" | "deny" | "force_ask",
+    "reason": "Human-readable explanation"
+  }
+  ```
+
+#### Exact Evaluation Rules (Evaluated in Strict Priority Order)
+1. **Fail-Closed on Parse Error for Financial Tools:** If stdin is malformed JSON, return `{"decision": "force_ask", "reason": "readonly_guard could not parse hook payload"}` (never silently allow an unparsed payload).
+2. **Hard `deny` — Financial Execution / Order / Transfer / Payment Tool Names:**
+   When `toolCall.name` (case-insensitive) belongs to a financial/broker/bank MCP namespace (matches `ibkr|schwab|robinhood|broker|bank|financial[_-]?planner|enable[_-]?banking|simplefin|teller|plaid|lunchflow`) OR any MCP tool (`mcp_` / `call_mcp_tool` where `ServerName` or `ToolName` matches):
+   - Extract effective tool name (`ToolName` when `name == "call_mcp_tool"`, else `name`).
+   - Hard `deny` if effective tool name matches regex (case-insensitive):
+     ```regex
+     (place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview)_?(order|trade|execution|instruction|option|transfer|wire|ach|sepa|payment|withdrawal|deposit)|^(buy|sell|short|cover|trade|order|transfer|withdraw|deposit|pay|initiate_pis|pis_)|_pis_|(delete|close|disable)_?account
+     ```
+   - Also inspect `args` values when `name == "call_mcp_tool"` for explicit write verbs on financial servers (`action` in `{"buy", "sell", "place_order", "submit_order", "transfer", "initiate_payment"}`).
+3. **`force_ask` — Google Drive & Google Sheets Mutations via `run_command`:**
+   When `toolCall.name == "run_command"`, inspect `args.CommandLine` (case-insensitive):
+   - If command invokes `\b(gsheets|gdrive)\b.*\bmutate\b`, return:
+     `{"decision": "force_ask", "reason": "Financial Planner read-only guard: mutating Google Sheets/Drive requires explicit per-call user approval."}`
+   - If command invokes `curl|wget|invoke-restmethod|invoke-webrequest|python` targeting known broker order endpoints (`api\.ibkr\.com.*/iserver/account/.*/order|api\.schwabapi\.com/trader/v1/accounts/.*/orders|agent\.robinhood\.com.*order`) with mutating HTTP methods (`-X\s*(POST|PUT|DELETE)|Method\s*(Post|Put|Delete)|requests\.(post|put|delete)`), return **hard `deny`**.
+4. **Default `allow`:** All other tools (including all `financial-planner` read-only tools, `gsheets readonly`, `gdrive readonly`, standard workspace dev tools) return `{"decision": "allow"}`.
+
+### Layer 3 — Local MCP Server Read-Only Implementation
+- `server/src/financial_planner/` contains zero HTTP `POST`/`PUT`/`DELETE` calls to trading or payment endpoints (only OAuth token exchange, IBKR Flex read-only report request, and Enable Banking AIS consent creation).
+- `connectors/mcp_readonly_client.py` enforces a **positive allowlist** per upstream broker MCP server AND applies the same denylist regex as a second check before calling any remote MCP tool.
+
+### Layer 4 — Runtime Advisor Guardrails (`rules/AGENTS.md`)
+- Instructs the model to refuse trade execution requests, never solicit credentials in chat, check VPN/country group before syncing, always report data freshness + FX rate, and attach tax/investment planning disclaimers.
+
+## 3. Secrets & Credential Storage (`server/src/financial_planner/secrets.py`)
+
+- Uses Python `keyring` with service namespace `"antigravity-financial-planner"`.
+- Key naming convention: `"{connector_id}:{field}"`, e.g.:
+  - `ibkr_flex:token`
+  - `ibkr_mcp:oauth_token_json`
+  - `robinhood_mcp:oauth_token_json`
+  - `schwab_api:client_secret`, `schwab_api:oauth_token_json`
+  - `enable_banking:private_key_pem`, `enable_banking:app_id`
+  - `simplefin:access_url`
+  - `teller:cert_pem`, `teller:key_pem`, `teller:access_token`
+  - `gdrive_oauth:token_json`
+- Fallback for CI / headless tests ONLY: an injectable in-memory `MemorySecretStore` (never written to disk).
+- MCP tool responses MUST **redact** any secret value and return only boolean `has_credentials: true/false` and expiry metadata.
+
+## 4. Open-Source Zero-Leak Protection
+
+1. `.gitignore` blocks all databases, `.env`, key files, `profile.yaml`, `imports/`, and raw statements (`.pdf`, `.csv`, `.ofx`, `.qfx`, `.xlsx`) except anonymized fixtures under `server/tests/fixtures/`.
+2. Automated test `server/tests/test_zero_leak.py` scans all `git ls-files` tracked files and fails if any tracked file contains:
+   - Private keys (`-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----`)
+   - Live API tokens / OAuth bearer secrets / SimpleFIN access URLs (`https://.*:.*@bridge\.simplefin\.org`)
+   - Google Drive / Sheets IDs that appear outside obvious placeholder examples (`YOUR_SPREADSHEET_ID`, `DEMO_FOLDER_ID`)
+   - Hardcoded real account numbers or personal email addresses outside MIT author metadata.
+3. All `profile.yaml` and `ledger.db` files live strictly inside `${PLUGIN_DATA}`, never inside `${PLUGIN_ROOT}`.

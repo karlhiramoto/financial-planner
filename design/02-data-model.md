@@ -1,0 +1,335 @@
+# 02 — Data Model, Profile Schema & Demo Fixture Specification
+
+## 1. SQLite Database (`${PLUGIN_DATA}/ledger.db`)
+
+- Engine: SQLite 3 (WAL journal mode, `PRAGMA foreign_keys = ON`).
+- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`.
+- Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
+
+### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
+
+```sql
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS institutions (
+    id TEXT PRIMARY KEY,                     -- slug e.g. 'ibkr', 'schwab', 'eu_bank_a'
+    name TEXT NOT NULL,
+    connector_type TEXT NOT NULL,            -- ibkr_flex|ibkr_mcp|schwab_api|schwab_mcp|robinhood_mcp|enable_banking|simplefin|teller|gdrive_folder|browser_fallback|sheets_bootstrap|manual
+    country_group TEXT NOT NULL DEFAULT 'GLOBAL', -- US|ES|EU|UK|GLOBAL|custom
+    require_vpn_match INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sync_cadence_hours INTEGER NOT NULL DEFAULT 24,
+    last_synced_at TEXT,
+    last_sync_status TEXT,                   -- ok|skipped_fresh|error|needs_consent|vpn_mismatch
+    last_sync_error TEXT,
+    consent_expires_at TEXT,                 -- PSD2 180-day consent expiry or OAuth expiry
+    portal_url TEXT,                         -- Official login URL for browser fallback / openLink
+    config_json TEXT NOT NULL DEFAULT '{}'   -- Non-secret connector metadata only
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,                     -- slug or deterministic '<institution_id>:<external_id>'
+    institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+    external_id TEXT,
+    name TEXT NOT NULL,
+    account_type TEXT NOT NULL,              -- checking|savings|credit_card|taxable|traditional_ira|roth_ira|401k|eu_pension|bond|private_note|mortgage|loan|other
+    tax_bucket TEXT NOT NULL DEFAULT 'taxable', -- taxable|tax_deferred|tax_free|eu_pension|cash|debt
+    currency TEXT NOT NULL DEFAULT 'USD',
+    balance_local REAL NOT NULL DEFAULT 0.0,
+    balance_as_of TEXT,
+    dedup_group TEXT,                        -- Accounts sharing a dedup_group only count primary source in Net Worth
+    is_dedup_primary INTEGER NOT NULL DEFAULT 1,
+    include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS holdings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    as_of_date TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    normalized_ticker TEXT NOT NULL,         -- e.g. 'BME:ANA', 'VOO', 'CASH:EUR'
+    name TEXT,
+    asset_category TEXT NOT NULL DEFAULT 'Uncategorized',
+    currency TEXT NOT NULL DEFAULT 'USD',
+    quantity REAL NOT NULL,
+    cost_basis_local REAL NOT NULL DEFAULT 0.0,
+    market_price_local REAL NOT NULL DEFAULT 0.0,
+    market_value_local REAL NOT NULL DEFAULT 0.0,
+    market_value_usd REAL NOT NULL DEFAULT 0.0,
+    market_value_eur REAL NOT NULL DEFAULT 0.0,
+    expense_ratio_bps REAL,                  -- Annual MER in basis points (e.g. 3.0 = 0.03%)
+    dividend_yield_pct REAL,
+    geography TEXT,                          -- US|EU|INTL|EM|GLOBAL
+    sector TEXT,
+    source TEXT NOT NULL,
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    UNIQUE(account_id, as_of_date, normalized_ticker)
+);
+
+CREATE TABLE IF NOT EXISTS tax_lots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    normalized_ticker TEXT NOT NULL,
+    acquired_date TEXT NOT NULL,
+    quantity REAL NOT NULL,
+    cost_basis_local REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    fx_rate_at_acquisition REAL,             -- USD per 1 unit of local currency
+    cost_basis_usd REAL NOT NULL,
+    is_open INTEGER NOT NULL DEFAULT 1,
+    disposed_date TEXT,
+    proceeds_usd REAL,
+    source TEXT NOT NULL,
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    external_tx_id TEXT,
+    booking_date TEXT NOT NULL,
+    amount_local REAL NOT NULL,              -- Negative = outflow/expense, Positive = inflow/income
+    currency TEXT NOT NULL DEFAULT 'USD',
+    amount_usd REAL,
+    amount_eur REAL,
+    merchant TEXT,
+    description TEXT,
+    category TEXT NOT NULL DEFAULT 'Uncategorized',
+    tx_type TEXT NOT NULL DEFAULT 'spend',   -- spend|income|transfer|fx_conversion|dividend|interest|buy|sell|fee|tax|rent|property_expense
+    is_internal_transfer INTEGER NOT NULL DEFAULT 0,
+    transfer_pair_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    is_recurring INTEGER NOT NULL DEFAULT 0,
+    property_id TEXT REFERENCES properties(id) ON DELETE SET NULL,
+    source TEXT NOT NULL,
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    UNIQUE(account_id, external_tx_id)
+);
+
+CREATE TABLE IF NOT EXISTS category_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern TEXT NOT NULL,                   -- Case-insensitive regex matching merchant or description
+    category TEXT NOT NULL,
+    tx_type TEXT,                            -- Optional override (e.g. 'rent', 'transfer')
+    property_id TEXT REFERENCES properties(id) ON DELETE SET NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS properties (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    property_role TEXT NOT NULL,             -- primary_residence|managed_rental|self_managed_rental
+    country TEXT NOT NULL,                   -- ISO-3166 alpha-2 e.g. US, ES
+    currency TEXT NOT NULL DEFAULT 'USD',
+    estimated_value REAL NOT NULL DEFAULT 0.0,
+    valuation_as_of TEXT,
+    property_manager TEXT,                   -- appfolio|propertyware|self|other
+    monthly_rent_target REAL DEFAULT 0.0,
+    annual_property_tax REAL DEFAULT 0.0,
+    annual_insurance REAL DEFAULT 0.0,
+    monthly_hoa REAL DEFAULT 0.0,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS mortgages (
+    id TEXT PRIMARY KEY,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    servicer TEXT,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    principal_balance REAL NOT NULL DEFAULT 0.0,
+    interest_rate_pct REAL NOT NULL DEFAULT 0.0,
+    monthly_pi REAL NOT NULL DEFAULT 0.0,
+    monthly_escrow REAL NOT NULL DEFAULT 0.0,
+    maturity_date TEXT,                      -- YYYY-MM-DD
+    balance_as_of TEXT,
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS property_cashflows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    month TEXT NOT NULL,                     -- YYYY-MM
+    currency TEXT NOT NULL DEFAULT 'USD',
+    gross_rent REAL NOT NULL DEFAULT 0.0,
+    vacancy_loss REAL NOT NULL DEFAULT 0.0,
+    management_fee REAL NOT NULL DEFAULT 0.0,
+    repairs_maintenance REAL NOT NULL DEFAULT 0.0,
+    capex REAL NOT NULL DEFAULT 0.0,
+    taxes_insurance_hoa REAL NOT NULL DEFAULT 0.0,
+    utilities_other REAL NOT NULL DEFAULT 0.0,
+    debt_service REAL NOT NULL DEFAULT 0.0,
+    owner_draw REAL NOT NULL DEFAULT 0.0,
+    beginning_reserve REAL,
+    ending_reserve REAL,
+    checksum_verified INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    UNIQUE(property_id, month, source)
+);
+
+CREATE TABLE IF NOT EXISTS ingested_documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_type TEXT NOT NULL,               -- gdrive|local_import|browser_download|sheets_bootstrap
+    external_id TEXT,                        -- Google Drive fileId or Spreadsheet ID
+    source_url TEXT,                         -- Clickable https://drive.google.com/file/d/.../view
+    folder_id TEXT,
+    filename TEXT NOT NULL,
+    mime_type TEXT,
+    file_hash_sha256 TEXT NOT NULL,
+    modified_time TEXT,
+    parser_used TEXT,
+    status TEXT NOT NULL,                    -- parsed|needs_review|skipped_duplicate|failed
+    extracted_summary_json TEXT,
+    raw_preview_text TEXT,                   -- Truncated text preview for needs_review chat verification
+    ingested_at TEXT NOT NULL,
+    UNIQUE(source_type, external_id, modified_time),
+    UNIQUE(file_hash_sha256)
+);
+
+CREATE TABLE IF NOT EXISTS net_worth_snapshots (
+    as_of_date TEXT PRIMARY KEY,             -- YYYY-MM-DD
+    fx_usd_per_eur REAL NOT NULL,
+    brokers_usd REAL NOT NULL DEFAULT 0.0,
+    cash_usd REAL NOT NULL DEFAULT 0.0,
+    primary_residence_net_usd REAL NOT NULL DEFAULT 0.0,
+    rental_real_estate_net_usd REAL NOT NULL DEFAULT 0.0,
+    total_debt_usd REAL NOT NULL DEFAULT 0.0,
+    total_usd REAL NOT NULL DEFAULT 0.0,
+    total_eur REAL NOT NULL DEFAULT 0.0,
+    source TEXT NOT NULL DEFAULT 'computed'  -- computed|sheets_bootstrap|demo
+);
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    as_of_date TEXT NOT NULL,
+    base_currency TEXT NOT NULL,             -- e.g. EUR
+    quote_currency TEXT NOT NULL,            -- e.g. USD
+    rate REAL NOT NULL,                      -- quote per 1 base (e.g. 1.14 USD per 1 EUR)
+    source TEXT NOT NULL,
+    PRIMARY KEY(as_of_date, base_currency, quote_currency)
+);
+
+CREATE TABLE IF NOT EXISTS benchmark_prices (
+    symbol TEXT NOT NULL,                    -- ^GSPC, ^NDX, VT, VGK, AGG, CPI_US, etc.
+    as_of_date TEXT NOT NULL,
+    adj_close REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    source TEXT NOT NULL,
+    PRIMARY KEY(symbol, as_of_date)
+);
+
+CREATE TABLE IF NOT EXISTS allocation_targets (
+    category TEXT PRIMARY KEY,
+    target_pct REAL NOT NULL,                -- 0..100 (sum of all rows should equal 100.0)
+    drift_band_abs_pct REAL NOT NULL DEFAULT 2.0,
+    drift_band_rel_pct REAL NOT NULL DEFAULT 20.0,
+    preferred_ticker TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    scope_type TEXT NOT NULL,                -- country|institution|gdrive|market|all
+    scope_value TEXT NOT NULL,
+    detected_ip_country TEXT,
+    status TEXT NOT NULL,                    -- ok|partial|blocked_vpn|error
+    summary_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_holdings_account_date ON holdings(account_id, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_tax_lots_ticker_open ON tax_lots(normalized_ticker, is_open);
+CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(booking_date);
+CREATE INDEX IF NOT EXISTS idx_transactions_account_date ON transactions(account_id, booking_date);
+CREATE INDEX IF NOT EXISTS idx_ingested_docs_hash ON ingested_documents(file_hash_sha256);
+CREATE INDEX IF NOT EXISTS idx_benchmark_symbol_date ON benchmark_prices(symbol, as_of_date);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
+    ON accounts(dedup_group)
+    WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;
+```
+
+## 2. Private User Profile Schema (`${PLUGIN_DATA}/profile.yaml`)
+
+Validated via Pydantic (`server/src/financial_planner/profile.py`). Never committed to git:
+
+```yaml
+base_currency: USD
+secondary_currency: EUR
+tax_residency_pack: US_ES           # US | ES | US_ES | EU_GENERIC
+ip_preflight_enabled: true          # Warn/block if outbound IP country != institution country_group
+default_sync_cadence_hours: 24
+
+country_groups:
+  US:
+    label: "United States"
+    expected_ip_countries: ["US"]
+  ES:
+    label: "Spain / EU"
+    expected_ip_countries: ["ES"]
+  GLOBAL:
+    label: "Global (No VPN Required)"
+    expected_ip_countries: []
+
+allocation_targets:
+  - { category: "S&P 500", target_pct: 30.0, drift_band_abs_pct: 2.0, preferred_ticker: "VOO" }
+  - { category: "US Fixed Income", target_pct: 15.0, drift_band_abs_pct: 2.0, preferred_ticker: "BND" }
+  - { category: "International Equity", target_pct: 20.0, drift_band_abs_pct: 2.0, preferred_ticker: "VEA" }
+  - { category: "European Equity", target_pct: 15.0, drift_band_abs_pct: 2.0, preferred_ticker: "VGK" }
+  - { category: "Growth", target_pct: 10.0, drift_band_abs_pct: 2.0, preferred_ticker: "SCHG" }
+  - { category: "REIT", target_pct: 10.0, drift_band_abs_pct: 1.5, preferred_ticker: "VNQ" }
+
+swap_pairs:
+  VOO: ["VTI", "ITOT", "SCHB"]
+  VEA: ["IXUS", "IEFA"]
+  VGK: ["IEUR", "EZU"]
+  VNQ: ["SCHH", "IYR"]
+  BND: ["AGG", "SCHZ"]
+  QQQ: ["QQQM", "VUG"]
+
+gdrive_folders:
+  # User adds real Drive folder IDs here privately via Connections tab (never in git)
+  # - folder_id: "1AbC..."
+  #   label: "Rental Owner Statements"
+  #   recursive: true
+  #   parser_hint: "auto"   # auto|appfolio_pdf|propertyware_pdf|broker_csv_ofx|bank_csv_ofx|mortgage_pdf|tax_doc_pdf
+  #   institution_id: null
+  #   property_id: null
+
+planning_assumptions:
+  current_age: 42
+  retirement_age: 55
+  life_expectancy: 92
+  annual_spend_usd: 45000
+  annual_spend_eur: 42000
+  expected_equity_return_real: 0.055
+  expected_bond_return_real: 0.018
+  equity_volatility: 0.16
+  bond_volatility: 0.06
+  inflation_rate: 0.025
+  withdrawal_strategy: "guardrails"   # fixed_real | guardrails | vpw
+  social_security_age: 67
+  social_security_annual_usd: 28000
+  eu_pension_age: 65
+  eu_pension_annual_eur: 14000
+```
+
+## 3. Deduplication & Account Overlap Rules
+
+When an asset appears in two sources (e.g., a private fixed-income note listed in both a Cash tracker and a Portfolio tracker, or a broker migrated from Google Sheets bootstrap to live IBKR Flex sync):
+1. Assign both accounts the same `dedup_group` string.
+2. Mark the authoritative live account `is_dedup_primary = 1` and the legacy/shadow account `is_dedup_primary = 0`.
+3. `engines/net_worth.py` sums only rows where `include_in_net_worth = 1 AND is_dedup_primary = 1`, ensuring zero double-counting while preserving historical auditability.
+
+## 4. Anonymized Demo Seed (`server/src/financial_planner/demo_seed.py`)
+
+Provides an immediately runnable, deterministic fictional household for open-source users and automated tests:
+- **6 fictional institutions** across `US`, `ES`, and `GLOBAL` (`demo_ibkr`, `demo_schwab`, `demo_robinhood`, `demo_us_bank`, `demo_eu_bank`, `demo_gdrive_docs`).
+- **11 accounts** covering `taxable`, `traditional_ira`, `roth_ira`, `eu_pension`, `checking` (USD & EUR), `credit_card`, plus a `dedup_group` primary/shadow fixed-yield note pair.
+- **14 holdings** + **6 open tax lots** (including 2 deliberate unrealized loss lots, 1 short-term concentrated lot, and 1 recent IRA DRIP transaction to prove cross-account wash-sale detection).
+- **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, AppFolio-style cash flows), 1 `self_managed_rental` (EUR) + 3 mortgages with relative maturity dates.
+- **23 quarterly historical Net Worth snapshots** (+ live computed today point) + **36 monthly benchmark series** (`^GSPC`, `^NDX`, `VT`, `VGK`) + **90 days of categorized USD/EUR transactions** including paired internal FX transfers.
