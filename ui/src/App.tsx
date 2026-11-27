@@ -16,6 +16,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { AllocationTab } from './components/AllocationTab';
+import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
 import { OverviewTab } from './components/OverviewTab';
 import { RoadmapPreviewTab } from './components/RoadmapPreviewTab';
@@ -24,8 +25,10 @@ import {
   CurrencyCode,
   HostBridge,
   NetWorthSummary,
+  PortfolioPerformance,
   RebalancingPlan,
   TabId,
+  TimeframeId,
 } from './types';
 
 interface AppProps {
@@ -38,6 +41,7 @@ interface AppProps {
     net_worth?: NetWorthSummary;
     rebalancing?: RebalancingPlan;
     connections?: ConnectionsPayload;
+    analyst?: PortfolioPerformance;
   };
 }
 
@@ -94,6 +98,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [netWorth, setNetWorth] = useState<NetWorthSummary | null>(initialState?.net_worth || null);
   const [rebalancing, setRebalancing] = useState<RebalancingPlan | null>(initialState?.rebalancing || null);
   const [connections, setConnections] = useState<ConnectionsPayload | null>(initialState?.connections || null);
+  const [analyst, setAnalyst] = useState<PortfolioPerformance | null>(initialState?.analyst || null);
   const [previewMeta, setPreviewMeta] = useState<Record<string, unknown>>({});
   const [allocationFilters, setAllocationFilters] = useState<{
     contribution_usd: number;
@@ -102,6 +107,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     contribution_usd: initialState?.rebalancing?.contribution_usd ?? 0,
     mode: initialState?.rebalancing?.mode ?? 'cash_only',
   });
+  const [analystFilters, setAnalystFilters] = useState<{
+    timeframe: TimeframeId;
+    benchmarks: string[];
+  }>({
+    timeframe: initialState?.analyst?.timeframe ?? '1Y',
+    benchmarks:
+      initialState?.analyst?.benchmarks.map((b) => b.symbol) ?? ['^GSPC', '^NDX'],
+  });
   const [canMessage, setCanMessage] = useState<boolean>(testBridge?.canMessage ?? false);
   const [canUpdateContext, setCanUpdateContext] = useState<boolean>(testBridge?.canUpdateContext ?? false);
   const [canOpenLinks, setCanOpenLinks] = useState<boolean>(testBridge?.canOpenLinks ?? false);
@@ -109,7 +122,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const appRef = useRef<McpApp | null>(null);
-  const receivedToolResultRef = useRef<boolean>(Boolean(initialState?.net_worth || initialState?.rebalancing || initialState?.connections));
+  const requestSeqRef = useRef<number>(0);
+  const receivedToolResultRef = useRef<boolean>(
+    Boolean(initialState?.net_worth || initialState?.rebalancing || initialState?.connections || initialState?.analyst),
+  );
 
   const applyPayload = useCallback((data: Record<string, unknown>) => {
     if (typeof data.active_tab === 'string') setActiveTab(data.active_tab as TabId);
@@ -122,6 +138,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setAllocationFilters({ contribution_usd: r.contribution_usd, mode: r.mode });
     }
     if (data.connections && typeof data.connections === 'object') setConnections(data.connections as ConnectionsPayload);
+    if (data.analyst && typeof data.analyst === 'object') {
+      const perf = data.analyst as PortfolioPerformance;
+      setAnalyst(perf);
+      setAnalystFilters((prev) => ({
+        timeframe: perf.timeframe,
+        benchmarks: perf.benchmarks.length > 0 ? perf.benchmarks.map((b) => b.symbol) : prev.benchmarks,
+      }));
+    }
     setPreviewMeta(data);
   }, []);
 
@@ -159,19 +183,27 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const fetchTabState = useCallback(
     async (tab: TabId, ccy: CurrencyCode | null, filters?: Record<string, unknown>) => {
+      const reqId = ++requestSeqRef.current;
       try {
         setErrorBanner(null);
         const effectiveFilters =
-          filters ?? (tab === 'allocation' ? { ...allocationFilters } : {});
+          filters ??
+          (tab === 'allocation'
+            ? { ...allocationFilters }
+            : tab === 'analyst'
+              ? { ...analystFilters }
+              : {});
         const args: Record<string, unknown> = { tab, filters: effectiveFilters };
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
+        if (reqId !== requestSeqRef.current) return;
         applyPayload(data);
       } catch (err) {
+        if (reqId !== requestSeqRef.current) return;
         setErrorBanner(`Unable to load ${tab} data: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [bridge, applyPayload, allocationFilters],
+    [bridge, applyPayload, allocationFilters, analystFilters],
   );
 
   useEffect(() => {
@@ -374,9 +406,26 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           />
         )}
 
-        {activeTab !== 'overview' && activeTab !== 'allocation' && activeTab !== 'connections' && (
-          <RoadmapPreviewTab tab={activeTab} bridge={bridge} metadata={previewMeta} />
+        {activeTab === 'analyst' && (
+          <AnalystTab
+            performance={analyst}
+            currency={currency}
+            timeframe={analystFilters.timeframe}
+            selectedBenchmarks={analystFilters.benchmarks}
+            bridge={bridge}
+            onChangeFilters={async (timeframe, benchmarks) => {
+              setAnalystFilters({ timeframe, benchmarks });
+              await fetchTabState('analyst', currency, { timeframe, benchmarks });
+            }}
+          />
         )}
+
+        {activeTab !== 'overview' &&
+          activeTab !== 'allocation' &&
+          activeTab !== 'connections' &&
+          activeTab !== 'analyst' && (
+            <RoadmapPreviewTab tab={activeTab} bridge={bridge} metadata={previewMeta} />
+          )}
       </main>
     </div>
   );

@@ -278,7 +278,8 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
 
 
 def main() -> int:
-    raw = sys.stdin.read()
+    # Read raw UTF-8 bytes directly so Windows cp1252 console locales never crash on Unicode tool args.
+    raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
     try:
         payload = json.loads(raw)
         if not isinstance(payload, dict):
@@ -288,11 +289,13 @@ def main() -> int:
             "decision": "force_ask",
             "reason": f"Financial Planner read-only guard could not parse hook payload: {exc}",
         }
-        sys.stdout.write(json.dumps(result) + "\n")
+        sys.stdout.buffer.write((json.dumps(result) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
         return 0
 
     result = evaluate_pre_tool_use(payload)
-    sys.stdout.write(json.dumps(result) + "\n")
+    sys.stdout.buffer.write((json.dumps(result) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
     return 0
 
 

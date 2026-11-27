@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -13,18 +14,66 @@ from ..db.repository import LedgerRepository, utc_now_iso
 from ..profile import UserProfile
 
 URL_CREDS_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+@)", re.IGNORECASE)
-BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
-QUERY_SECRET_RE = re.compile(r"([?&](?:token|access_token|api_key|apikey|secret|password|key)=)[^&\s]+", re.IGNORECASE)
+AUTH_HEADER_RE = re.compile(r"((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+QUERY_SECRET_RE = re.compile(
+    r"([?&](?:t|token|access_token|refresh_token|api_key|apikey|secret|password|key)=)[^&\s]+",
+    re.IGNORECASE,
+)
+JSON_SECRET_RE = re.compile(
+    r'("(?:access_token|refresh_token|client_secret|token|api_key|password|private_key(?:_pem)?)"\s*:\s*")[^"]+(")',
+    re.IGNORECASE,
+)
 
 
 def redact_secrets(text: str | None) -> str | None:
-    """Strip embedded URL credentials, bearer tokens, and secret query parameters."""
+    """Strip embedded URL credentials, Bearer/Basic tokens, JSON secrets, and secret query parameters."""
     if not text:
         return text
     out = URL_CREDS_RE.sub(r"\1[REDACTED]@", text)
-    out = BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = AUTH_HEADER_RE.sub(r"\1[REDACTED]", out)
     out = QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = JSON_SECRET_RE.sub(r"\1[REDACTED]\2", out)
     return out
+
+
+def validate_secure_endpoint_url(
+    url: str,
+    *,
+    allow_localhost: bool = True,
+    allowed_host_suffixes: tuple[str, ...] | None = None,
+) -> str:
+    """Validate that an external financial API/MCP URL uses HTTPS (or localhost for local tests) with no embedded creds."""
+    cleaned = str(url or "").strip()
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("Endpoint URL must include a valid hostname.")
+    if parsed.username or parsed.password:
+        raise ValueError("Endpoint URL must not contain embedded userinfo credentials.")
+
+    is_local = host in {"127.0.0.1", "localhost", "::1"}
+    if parsed.scheme == "https":
+        pass
+    elif allow_localhost and parsed.scheme == "http" and is_local:
+        pass
+    else:
+        raise ValueError("Endpoint URL must use HTTPS (or http://localhost / http://127.0.0.1 for local testing).")
+
+    if allowed_host_suffixes is not None:
+        matched = False
+        for suffix in allowed_host_suffixes:
+            sfx = suffix.lower()
+            if sfx.startswith("."):
+                if host == sfx.lstrip(".") or host.endswith(sfx):
+                    matched = True
+                    break
+            elif host == sfx:
+                matched = True
+                break
+        if not matched:
+            raise ValueError(f"Endpoint host '{host}' is not permitted for this connector.")
+
+    return cleaned
 
 
 class HealthStatus(BaseModel):

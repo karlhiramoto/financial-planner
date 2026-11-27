@@ -367,19 +367,23 @@ def seed_demo_data(
             }
         )
 
-    # 10. Monthly Benchmark Series (36 months)
-    bench_starts = {"^GSPC": 4500.0, "^NDX": 15800.0, "VT": 98.0, "VGK": 62.0}
-    bench_monthly_drift = {"^GSPC": 0.011, "^NDX": 0.014, "VT": 0.009, "VGK": 0.007}
-    start_year = today.year - 3
+    # 10. Monthly Benchmark Series (72 months / 6 years covering all 23 quarterly snapshots)
+    # Compound sequentially month-by-month so realistic volatilities (~10-20% ann.) emerge!
+    bench_prices = {"^GSPC": 3300.0, "^NDX": 10200.0, "VT": 76.0, "VGK": 51.0, "AGG": 92.0}
+    bench_monthly_drift = {"^GSPC": 0.0085, "^NDX": 0.0110, "VT": 0.0072, "VGK": 0.0058, "AGG": 0.0022}
+    bench_monthly_vol = {"^GSPC": 0.032, "^NDX": 0.044, "VT": 0.028, "VGK": 0.030, "AGG": 0.011}
+    cycle_pattern = [0.7, 0.9, -0.8, 0.4, -1.1, 0.8, 0.6, -0.5, 0.3, -0.9, 1.0, 0.5]
+    start_year = today.year - 6
     start_month = today.month
-    for m in range(36):
+    for m in range(72):
         yr = start_year + (start_month - 1 + m) // 12
         mo = (start_month - 1 + m) % 12 + 1
         d_str = f"{yr:04d}-{mo:02d}-01"
-        wave = 0.02 if m % 4 in (0, 1) else -0.014
-        for sym, s_val in bench_starts.items():
-            px = round(s_val * ((1.0 + bench_monthly_drift[sym] + wave * 0.35) ** (m + 1)), 2)
-            repo.upsert_benchmark_price(sym, d_str, px, "USD", "demo")
+        shock = cycle_pattern[m % len(cycle_pattern)]
+        for sym in bench_prices:
+            monthly_ret = bench_monthly_drift[sym] + shock * bench_monthly_vol[sym]
+            bench_prices[sym] = round(bench_prices[sym] * (1.0 + monthly_ret), 2)
+            repo.upsert_benchmark_price(sym, d_str, bench_prices[sym], "USD", "demo")
 
     # Note: demo_folders are returned / attached only on isolated demo profiles, never persisted to user's live profile.yaml
     if profile is not None and not profile.gdrive_folders:

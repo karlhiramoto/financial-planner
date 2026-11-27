@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App, extractStructured } from '../App';
-import { ConnectionsPayload, HostBridge, NetWorthSummary, RebalancingPlan } from '../types';
+import { ConnectionsPayload, HostBridge, NetWorthSummary, PortfolioPerformance, RebalancingPlan } from '../types';
 
 const SAMPLE_NW: NetWorthSummary = {
   as_of_date: '2026-11-27',
@@ -142,6 +142,107 @@ const SAMPLE_CONNECTIONS: ConnectionsPayload = {
   recent_documents: [],
 };
 
+const SAMPLE_ANALYST: PortfolioPerformance = {
+  timeframe: '1Y',
+  currency: 'USD',
+  fx_usd_per_eur: 1.14,
+  fx_as_of: '2026-11-27',
+  start_date: '2025-11-27',
+  end_date: '2026-11-27',
+  data_points: 5,
+  series_frequency: 'quarterly',
+  risk_free_rate_pct: 4.0,
+  metrics: {
+    twr_pct: 14.5,
+    xirr_pct: 14.2,
+    cagr_pct: 14.5,
+    volatility_pct: 11.2,
+    sharpe_ratio: 0.94,
+    sortino_ratio: 1.48,
+    max_drawdown_pct: -4.2,
+    drawdown_detail: {
+      max_drawdown_pct: -4.2,
+      peak_date: '2026-03-31',
+      trough_date: '2026-06-30',
+      recovery_date: '2026-09-30',
+      recovery_days: 183,
+    },
+  },
+  benchmarks: [
+    {
+      symbol: '^GSPC',
+      label: 'S&P 500',
+      available: true,
+      total_return_pct: 12.0,
+      cagr_pct: 12.0,
+      volatility_pct: 13.5,
+      sharpe_ratio: 0.62,
+      max_drawdown_pct: -6.1,
+      beta: 0.82,
+      alpha_ann_pct: 3.9,
+      correlation: 0.91,
+      excess_return_pct: 2.5,
+      note: null,
+    },
+  ],
+  available_benchmarks: ['^GSPC', '^NDX', 'VT', 'VGK', 'AGG', '60/40'],
+  growth_series: [
+    { date: '2025-11-27', portfolio: 10000, '^GSPC': 10000 },
+    { date: '2026-11-27', portfolio: 11450, '^GSPC': 11200 },
+  ],
+  underwater_series: [
+    { date: '2025-11-27', drawdown_pct: 0 },
+    { date: '2026-06-30', drawdown_pct: -4.2 },
+    { date: '2026-11-27', drawdown_pct: 0 },
+  ],
+  correlation_matrix: { Portfolio: { Portfolio: 1, '^GSPC': 0.91 } },
+  xray: {
+    total_investable_usd: 750000,
+    total_investable_eur: 657895,
+    holdings_count: 6,
+    weighted_expense_ratio_bps: 6.4,
+    estimated_annual_fee_usd: 480,
+    weighted_dividend_yield_pct: 2.15,
+    estimated_annual_dividends_usd: 16125,
+    currency_breakdown: [
+      { name: 'USD', value_usd: 650000, weight_pct: 86.7 },
+      { name: 'EUR', value_usd: 100000, weight_pct: 13.3 },
+    ],
+    geography_breakdown: [{ name: 'US', value_usd: 550000, weight_pct: 73.3 }],
+    sector_breakdown: [{ name: 'Broad', value_usd: 500000, weight_pct: 66.7 }],
+    asset_category_breakdown: [{ name: 'S&P 500', value_usd: 300000, weight_pct: 40.0 }],
+    concentration_alerts: [
+      {
+        ticker: 'ACME',
+        name: 'Acme Tech Corp',
+        value_usd: 118250,
+        weight_pct: 15.8,
+        limit_pct: 10.0,
+        note: 'Single-stock weight exceeds 10% threshold.',
+      },
+    ],
+    top_holdings: [
+      {
+        ticker: 'VOO',
+        name: 'Vanguard S&P 500 ETF',
+        category: 'S&P 500',
+        currency: 'USD',
+        quantity: 560,
+        value_usd: 313600,
+        weight_pct: 41.8,
+        unrealized_gain_usd: 92400,
+        unrealized_gain_pct: 41.8,
+        expense_ratio_bps: 3.0,
+        dividend_yield_pct: 1.3,
+        geography: 'US',
+        sector: 'Broad',
+      },
+    ],
+  },
+  warnings: [],
+  advisory_disclaimer: 'Analytical planning estimates only.',
+};
+
 function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
     canMessage: true,
@@ -151,6 +252,7 @@ function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
       net_worth: SAMPLE_NW,
       rebalancing: SAMPLE_REBAL,
       connections: SAMPLE_CONNECTIONS,
+      analyst: SAMPLE_ANALYST,
     })),
     sendMessage: vi.fn(async () => {}),
     updateModelContext: vi.fn(async () => {}),
@@ -259,5 +361,71 @@ describe('Financial Planner MCP App', () => {
     });
     // Input preserved on failure
     expect((input as HTMLInputElement).value).toBe('bad-id!');
+  });
+
+  it('renders AnalystTab metrics, benchmarks, X-Ray, filter changes, and chat handoff', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'analyst', currency: 'USD', analyst: SAMPLE_ANALYST }}
+      />,
+    );
+
+    expect(screen.getByText(/Portfolio Analyst & Benchmarks/i)).toBeInTheDocument();
+    expect(screen.getByText('6.4 bps / 2.15%')).toBeInTheDocument();
+    expect(screen.getByText(/Single-Stock Concentration Alert/i)).toBeInTheDocument();
+    expect(screen.getByText('Port. Beta')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'Vanguard S&P 500 ETF' })).toBeInTheDocument();
+
+    // Switch timeframe to 3Y
+    fireEvent.click(screen.getByRole('button', { name: '3Y' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'analyst',
+          filters: expect.objectContaining({ timeframe: '3Y' }),
+        }),
+      );
+    });
+
+    // Toggle 60/40 benchmark
+    fireEvent.click(screen.getByRole('button', { name: '60/40' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'analyst',
+          filters: expect.objectContaining({ benchmarks: expect.arrayContaining(['60/40']) }),
+        }),
+      );
+    });
+
+    // Chat handoff button
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Analysis in Chat/i }));
+    await waitFor(() => {
+      expect(bridge.updateModelContext).toHaveBeenCalledTimes(1);
+      expect(bridge.sendMessage).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('surfaces inline error when AnalystTab chat handoff fails', async () => {
+    const bridge = makeBridge({
+      sendMessage: vi.fn(async () => {
+        throw new Error('Chat pane unavailable');
+      }),
+    });
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'analyst', currency: 'USD', analyst: SAMPLE_ANALYST }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Analysis in Chat/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Chat pane unavailable/i);
+    });
   });
 });

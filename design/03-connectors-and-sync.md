@@ -46,7 +46,7 @@ Used to sync official remote broker MCP servers **only when triggered** (never a
 ### 3.2 Interactive Brokers (`connectors/ibkr.py`)
 - **Mode A — `ibkr_flex` (Primary, Zero Order Endpoints):**
   - Uses IBKR Flex Web Service (`SendRequest` + `GetStatement` polling with Flex Token from OS Keyring + configured `query_id`).
-  - Parses XML `<OpenPositions>`, `<CashReport>`, `<Trades>`, `<ChangeInDividendAccruals>`, and `<EquitySummaryByReportDateInBase>` into holdings, tax lots, and cash balances.
+  - Parses XML `<AccountInformation>`, `<CashReport>`, `<OpenPositions>` (`SUMMARY` + `LOT`), `<Trades>`, and `<CashTransactions>` into accounts, holdings, tax lots, and cash/dividend/deposit/withdrawal transactions.
 - **Mode B — `ibkr_mcp` (Official Remote MCP):**
   - Endpoint: `https://api.ibkr.com/v1/api/mcp-public` via `mcp_readonly_client.py`.
   - Allowlisted read-only portfolio/account/market-data tools only; never opts into IBKR Autonomous Trading.
@@ -103,7 +103,7 @@ Tagged `country_group = "GLOBAL"` (works while traveling without VPN).
 - **Registry (`registry.py`):** Dispatches by `parser_hint`, filename patterns, MIME type, and first-page header signatures:
   1. `appfolio_pdf.py`: Parses AppFolio Owner Statement PDFs (`pdfplumber` tables + regex line items) into `property_cashflows`; verifies balance equation `abs((beginning_reserve + gross_rent - management_fee - repairs - capex - taxes_insurance_hoa - utilities_other - owner_draw) - ending_reserve) <= 0.05` and sets `checksum_verified = 1`.
   2. `propertyware_pdf.py`: Parses Propertyware Owner Statement Detail PDFs into `property_cashflows` with the same checksum invariant.
-  3. `broker_csv_ofx.py`: Parses OFX/QFX (`ofxparse`/XML) and CSV/XLSX brokerage/bank exports using configurable column-mapping profiles (supporting standard US/EU broker & bank export formats).
+  3. `broker_csv_ofx.py`: Parses OFX/QFX (SGML 1.x & XML 2.x investment `INVSTMTRS` + bank/card `STMTRS`/`CCSTMTRS`) and CSV brokerage/bank exports with preamble skipping, `,`/`;` dialect detection, EU/US number normalization, and built-in profiles (T. Rowe Price, Vanguard, ClickTrade/EU, and generic US/EU broker & bank exports).
   4. `mortgage_tax_pdf.py`: Extracts principal balance, escrow, interest rate, and maturity from mortgage servicer PDFs, and summary totals from `1099-B`, `1099-DIV`, `1099-INT`, and `1098` PDFs.
   5. **Novel PDF Fallback (`needs_review`):** When no deterministic parser matches with high confidence, records `status="needs_review"` with truncated extracted text in `ingested_documents.raw_preview_text`. The agent proposes structured JSON to the user in chat and commits only after confirmation via `record_parsed_statement(...)`.
 - **Browser Statement Download Fallback (`skills/browser-statement-sync/SKILL.md`):**

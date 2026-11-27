@@ -69,7 +69,7 @@ def _default_price_fetcher(yahoo_symbol: str) -> float | None:
 def _default_benchmark_fetcher(symbol: str) -> list[tuple[str, float]]:
     import yfinance as yf  # noqa: PLC0415
 
-    hist = yf.Ticker(symbol).history(period="1y", interval="1mo")
+    hist = yf.Ticker(symbol).history(period="5y", interval="1mo")
     if hist.empty:
         return []
     out: list[tuple[str, float]] = []
@@ -137,7 +137,7 @@ class MarketDataConnector:
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"FX {ccy}/USD degraded to cached rate: {exc}")
 
-        # 2. Benchmark Series (1y monthly closes cached locally)
+        # 2. Benchmark Series (5y monthly closes cached locally)
         for sym in self.benchmarks:
             try:
                 series = await asyncio.to_thread(self._benchmark_fetcher, sym)

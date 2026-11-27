@@ -25,16 +25,20 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
-from .connectors.base import IpCountryChecker, SyncOrchestrator
+from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.gdrive_statements import (
     commit_reviewed_statement,
     ingest_document_manifest,
     resolve_confined_path,
 )
+from .connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector
 from .connectors.market_data import MarketDataConnector
+from .connectors.robinhood import RobinhoodMcpConnector
+from .connectors.schwab import SchwabApiConnector, SchwabMcpConnector
 from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tmoap_holdings_json
 from .db.repository import LedgerRepository
 from .demo_seed import seed_demo_data
+from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from .engines.net_worth import compute_net_worth_summary
 from .engines.rebalancer import compute_rebalancing_plan
 from .profile import (
@@ -94,13 +98,31 @@ FALLBACK_HTML = """<!doctype html>
 
 
 def default_data_dir() -> Path:
-    env_dir = os.environ.get("FINANCIAL_PLANNER_DATA_DIR") or os.environ.get("PLUGIN_DATA")
+    env_dir = (os.environ.get("FINANCIAL_PLANNER_DATA_DIR") or os.environ.get("PLUGIN_DATA") or "").strip()
     if env_dir:
         return Path(env_dir)
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         return base / "financial-planner"
     return Path.home() / ".local" / "share" / "financial-planner"
+
+
+def resolve_data_dir_arg(raw: str | Path | None) -> Path:
+    """Resolve `--data-dir` safely, falling back to `default_data_dir()` if blank or inside the plugin repo.
+
+    Guards against host environments where `${PLUGIN_DATA}` expands to `""`, unexpanded
+    `"${PLUGIN_DATA}"`, or `"."` (which resolves to `plugin_root/server` via `uv --directory`).
+    """
+    if raw is None:
+        return default_data_dir()
+    cleaned = str(raw).strip()
+    if cleaned in {"", ".", "./", ".\\", "${PLUGIN_DATA}", "$PLUGIN_DATA"}:
+        return default_data_dir()
+    candidate = Path(cleaned).resolve()
+    plugin_root = Path(__file__).resolve().parents[3]
+    if candidate == plugin_root or candidate.is_relative_to(plugin_root):
+        return default_data_dir()
+    return candidate
 
 
 def _validate_portal_url(url: str | None) -> str | None:
@@ -123,11 +145,13 @@ class AppRuntime:
         demo: bool = False,
         secret_store: SecretStore | None = None,
         ip_checker: IpCountryChecker | None = None,
+        connector_overrides: list[BaseConnector] | None = None,
     ) -> None:
         self.data_dir = ensure_private_dir(Path(data_dir))
         self.imports_dir = ensure_private_dir(self.data_dir / "imports")
         self.secrets: SecretStore = secret_store or KeyringSecretStore()
         self._ip_checker = ip_checker
+        self._connector_overrides = list(connector_overrides or [])
 
         # Live storage (never wiped by demo mode!)
         self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
@@ -165,6 +189,13 @@ class AppRuntime:
             ip_checker=self._ip_checker,
         )
         orch.register(MarketDataConnector())
+        orch.register(IbkrFlexConnector(self.secrets))
+        orch.register(IbkrMcpConnector(self.secrets))
+        orch.register(RobinhoodMcpConnector(self.secrets))
+        orch.register(SchwabApiConnector(self.secrets))
+        orch.register(SchwabMcpConnector(self.secrets))
+        for custom_conn in self._connector_overrides:
+            orch.register(custom_conn)
         return orch
 
     def activate_demo_mode(self, *, reset: bool = True) -> dict[str, int]:
@@ -214,7 +245,10 @@ def _load_dashboard_html() -> str:
     return FALLBACK_HTML
 
 
-def _credentials_present(connector_type: str, inst_id: str, secrets: SecretStore) -> bool:
+def _credentials_present(inst: dict[str, Any], secrets: SecretStore) -> bool:
+    connector_type = str(inst["connector_type"])
+    inst_id = str(inst["id"])
+    cfg = inst.get("config") or {}
     key_map: dict[str, tuple[str, str]] = {
         "ibkr_flex": (inst_id, "token"),
         "ibkr_mcp": (inst_id, "oauth_token_json"),
@@ -229,9 +263,13 @@ def _credentials_present(connector_type: str, inst_id: str, secrets: SecretStore
     if connector_type in {"market_data", "sheets_bootstrap", "manual", "browser_fallback"}:
         return True
     pair = key_map.get(connector_type)
-    if not pair:
+    if not pair or not secrets.has_secret(pair[0], pair[1]):
         return False
-    return secrets.has_secret(pair[0], pair[1])
+    if connector_type == "ibkr_flex":
+        return bool(str(cfg.get("query_id") or "").strip())
+    if connector_type == "schwab_mcp":
+        return bool(str(cfg.get("mcp_url") or "").strip())
+    return True
 
 
 def create_server(
@@ -240,13 +278,15 @@ def create_server(
     demo: bool = False,
     secret_store: SecretStore | None = None,
     ip_checker: IpCountryChecker | None = None,
+    connector_overrides: list[BaseConnector] | None = None,
 ) -> tuple[FastMCP, AppRuntime]:
     """Build and configure the FastMCP server and runtime state."""
     runtime = AppRuntime(
-        data_dir=data_dir or default_data_dir(),
+        data_dir=resolve_data_dir_arg(data_dir),
         demo=demo,
         secret_store=secret_store,
         ip_checker=ip_checker,
+        connector_overrides=connector_overrides,
     )
 
     mcp = FastMCP("financial-planner")
@@ -272,7 +312,7 @@ def create_server(
                 {
                     **inst,
                     "is_fresh_24h": runtime.repo.is_institution_fresh(inst),
-                    "has_credentials": _credentials_present(inst["connector_type"], inst["id"], runtime.secrets),
+                    "has_credentials": _credentials_present(inst, runtime.secrets),
                 }
             )
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -308,7 +348,7 @@ def create_server(
         nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
         rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
         conns = _build_connections_payload()
-        structured = {
+        structured: dict[str, Any] = {
             "active_tab": tab,
             "currency": active_ccy,
             "data_mode": "demo" if runtime.demo else "live",
@@ -316,6 +356,13 @@ def create_server(
             "rebalancing": rebal,
             "connections": conns,
         }
+        if tab == "analyst":
+            structured["analyst"] = compute_portfolio_performance(
+                runtime.repo,
+                timeframe="1Y",
+                benchmarks=["^GSPC", "^NDX"],
+                currency=active_ccy,
+            )
         totals = nw["totals"]
         summary_text = (
             f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}. "
@@ -355,6 +402,24 @@ def create_server(
             contribution_usd=contribution_usd,
             mode=mode,
             max_drift_pct=max_drift_pct,
+        )
+
+    @mcp.tool(name="analyze_portfolio_performance", title="Analyze Portfolio Performance & Benchmarks")
+    def analyze_portfolio_performance(
+        timeframe: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = "1Y",
+        benchmarks: list[str] | None = None,
+        currency: str = "USD",
+        risk_free_rate: float = 0.04,
+        custom_benchmark: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Compute deterministic TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta, and X-Ray."""
+        return compute_portfolio_performance(
+            runtime.repo,
+            timeframe=timeframe,
+            benchmarks=benchmarks if benchmarks is not None else ["^GSPC", "^NDX"],
+            currency=currency,
+            risk_free_rate=risk_free_rate,
+            custom_benchmark=custom_benchmark,
         )
 
     @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
@@ -499,6 +564,23 @@ def create_server(
                 mode=f.get("mode", "cash_only"),
             )
             base_info["holdings"] = runtime.repo.list_latest_holdings()
+        elif tab == "analyst":
+            raw_tf = str(f.get("timeframe") or "1Y").upper()
+            tf: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = (
+                raw_tf if raw_tf in {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"} else "1Y"  # type: ignore[assignment]
+            )
+            raw_bench = f.get("benchmarks")
+            bench_list = (
+                [str(b) for b in raw_bench]
+                if isinstance(raw_bench, list) and raw_bench
+                else ["^GSPC", "^NDX"]
+            )
+            base_info["analyst"] = compute_portfolio_performance(
+                runtime.repo,
+                timeframe=tf,
+                benchmarks=bench_list,
+                currency=active_ccy,
+            )
         elif tab == "connections":
             base_info["connections"] = _build_connections_payload()
         else:
@@ -583,6 +665,15 @@ def create_server(
         if connector_type not in ALLOWED_CONNECTOR_TYPES:
             raise ValueError(f"Unsupported connector_type '{connector_type}'.")
         portal_url = _validate_portal_url(payload.get("portal_url"))
+        raw_cfg = payload.get("config") or {}
+        if not isinstance(raw_cfg, dict):
+            raise ValueError("Institution config must be a JSON object.")
+        cleaned_cfg = dict(raw_cfg)
+        for url_key in ("mcp_url", "base_url", "api_base_url", "oauth_token_url"):
+            if cleaned_cfg.get(url_key):
+                cleaned_cfg[url_key] = validate_secure_endpoint_url(
+                    str(cleaned_cfg[url_key]), allow_localhost=True
+                )
         country_group = str(payload.get("country_group") or "GLOBAL").strip().upper()
         require_vpn = False if country_group == "GLOBAL" else bool(payload.get("require_vpn_match", False))
 
@@ -596,7 +687,7 @@ def create_server(
                 "enabled": bool(payload.get("enabled", True)),
                 "sync_cadence_hours": max(1, int(payload.get("sync_cadence_hours", 24))),
                 "portal_url": portal_url,
-                "config_json": json.dumps(payload.get("config") or {}),
+                "config_json": json.dumps(cleaned_cfg),
             }
         )
         return {"status": "saved", "institution_id": raw_id}
@@ -628,11 +719,11 @@ def create_server(
 
 def cli(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server")
-    parser.add_argument("--data-dir", type=Path, default=None, help="Private data directory (${PLUGIN_DATA})")
+    parser.add_argument("--data-dir", type=str, default=None, help="Private data directory (${PLUGIN_DATA})")
     parser.add_argument("--demo", action="store_true", help="Launch with isolated anonymized demo ledger")
     args = parser.parse_args(argv)
 
-    mcp, _ = create_server(data_dir=args.data_dir, demo=args.demo)
+    mcp, _ = create_server(data_dir=resolve_data_dir_arg(args.data_dir), demo=args.demo)
     mcp.run()
 
 

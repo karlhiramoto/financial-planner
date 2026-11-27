@@ -21,7 +21,7 @@ All financial calculations MUST run deterministically in Python (`server/src/fin
 
 ## 2. Portfolio Analyst & Benchmarks (`engines/analyst.py`)
 
-- **Time-Weighted Return (TWR):** Chain-linked sub-period returns $R_i = \frac{V_i^{\text{end}} - CF_i}{V_i^{\text{start}}} - 1$:
+- **Time-Weighted Return (TWR):** Chain-linked sub-period returns using Modified Dietz cashflow weighting $R_i = \frac{V_i^{\text{end}} - V_i^{\text{start}} - CF_i}{V_i^{\text{start}} + w_i CF_i}$ (reduces to $(V_i^{\text{end}} - CF_i)/V_i^{\text{start}} - 1$ for end-of-period cashflows $w_i = 0$ and $V_i^{\text{end}}/(V_i^{\text{start}} + CF_i) - 1$ for start-of-period cashflows $w_i = 1$):
   $$\text{TWR} = \prod_{i=1}^{n} (1 + R_i) - 1$$
 - **Money-Weighted Return (XIRR):** Annualized internal rate of return $r$ solving:
   $$\sum_{k=0}^{m} \frac{CF_k}{(1 + r)^{(d_k - d_0)/365.0}} = 0$$

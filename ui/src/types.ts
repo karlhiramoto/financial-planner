@@ -1,5 +1,7 @@
 export type CurrencyCode = 'USD' | 'EUR';
 
+export type TimeframeId = '1M' | '3M' | 'YTD' | '1Y' | '3Y' | '5Y' | 'ALL';
+
 export type TabId =
   | 'overview'
   | 'allocation'
@@ -140,6 +142,103 @@ export interface ConnectionsPayload {
   gdrive_folders: GDriveFolderItem[];
   gdrive_standalone_oauth_configured: boolean;
   recent_documents: IngestedDocItem[];
+}
+
+export interface XRaySlice {
+  name: string;
+  value_usd: number;
+  weight_pct: number;
+}
+
+export interface TopHoldingItem {
+  ticker: string;
+  name: string;
+  category: string;
+  currency: string;
+  quantity: number;
+  value_usd: number;
+  weight_pct: number;
+  unrealized_gain_usd: number | null;
+  unrealized_gain_pct: number | null;
+  expense_ratio_bps: number | null;
+  dividend_yield_pct: number | null;
+  geography: string;
+  sector: string;
+}
+
+export interface BenchmarkComparison {
+  symbol: string;
+  label: string;
+  available: boolean;
+  total_return_pct: number | null;
+  cagr_pct: number | null;
+  volatility_pct: number | null;
+  sharpe_ratio: number | null;
+  max_drawdown_pct: number | null;
+  beta: number | null;
+  alpha_ann_pct: number | null;
+  correlation: number | null;
+  excess_return_pct: number | null;
+  note: string | null;
+}
+
+export interface PortfolioPerformance {
+  timeframe: TimeframeId;
+  currency: CurrencyCode;
+  fx_usd_per_eur: number;
+  fx_as_of: string;
+  start_date: string | null;
+  end_date: string | null;
+  data_points: number;
+  series_frequency: string;
+  risk_free_rate_pct: number;
+  metrics: {
+    twr_pct: number | null;
+    xirr_pct: number | null;
+    cagr_pct: number | null;
+    volatility_pct: number | null;
+    sharpe_ratio: number | null;
+    sortino_ratio: number | null;
+    max_drawdown_pct: number | null;
+    drawdown_detail: {
+      max_drawdown_pct: number;
+      peak_date: string;
+      trough_date: string;
+      recovery_date: string | null;
+      recovery_days: number | null;
+    } | null;
+  };
+  benchmarks: BenchmarkComparison[];
+  available_benchmarks: string[];
+  growth_series: Array<Record<string, string | number | null>>;
+  underwater_series: Array<{ date: string; drawdown_pct: number }>;
+  correlation_matrix: Record<string, Record<string, number | null>>;
+  xray: {
+    total_investable_usd: number;
+    total_investable_eur: number;
+    holdings_count: number;
+    weighted_expense_ratio_bps: number;
+    mer_coverage_pct?: number;
+    estimated_annual_fee_usd: number;
+    weighted_dividend_yield_pct: number;
+    yield_coverage_pct?: number;
+    estimated_annual_dividends_usd: number;
+    currency_breakdown: XRaySlice[];
+    geography_breakdown: XRaySlice[];
+    sector_breakdown: XRaySlice[];
+    asset_category_breakdown: XRaySlice[];
+    concentration_alerts: Array<{
+      ticker: string;
+      name: string;
+      value_usd: number;
+      weight_pct: number;
+      limit_pct: number;
+      note: string;
+    }>;
+    top_holdings: TopHoldingItem[];
+  };
+  warnings: string[];
+  advisory_disclaimer: string;
 }
 
 export interface HostBridge {

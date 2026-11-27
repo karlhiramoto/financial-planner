@@ -110,7 +110,7 @@ ${PLUGIN_DATA}/
     ├── gdrive/                 # Incremental downloads from linked Google Drive folders
     └── manual/                 # User drop-folder or browser-assisted statement downloads
 ```
-If `--data-dir` is omitted (e.g., standalone CLI run), default to platform user-data dir (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` on Linux/macOS). If `--demo` is passed, seed an isolated `demo_ledger.db` (never touching real `ledger.db`).
+If `--data-dir` is omitted, empty/blank (e.g., if a host expands `${PLUGIN_DATA}` to `""`), or resolves to the plugin repository root, `resolve_data_dir_arg()` automatically falls back to the platform user-data dir (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` on Linux/macOS) so personal state can never land inside git. If `--demo` is passed, seed an isolated `demo_ledger.db` (never touching real `ledger.db`).
 
 ## 3. MCP App Bundling & CSP Requirements
 

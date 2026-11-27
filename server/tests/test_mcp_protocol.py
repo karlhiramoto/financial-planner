@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from financial_planner.main import APP_URI, UI_DIST_HTML, create_server
+from financial_planner.main import APP_URI, UI_DIST_HTML, create_server, default_data_dir, resolve_data_dir_arg
 from financial_planner.secrets import MemorySecretStore
 
 
@@ -86,3 +86,65 @@ def test_singlefile_ui_bundle_is_csp_compliant_when_built() -> None:
     assert len(html.encode("utf-8")) < 2 * 1024 * 1024, "Single-file bundle should stay under 2 MiB"
     assert not re.search(r'<script[^>]+src=["\']https?://', html, re.IGNORECASE), "External CDN script violates CSP"
     assert not re.search(r'<link[^>]+href=["\']https?://', html, re.IGNORECASE), "External CDN stylesheet violates CSP"
+
+
+async def test_phase2_analyst_tool_and_dashboard_state(tmp_path: Path) -> None:
+    mcp, _ = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+    perf_res = await mcp.call_tool(
+        "analyze_portfolio_performance",
+        {"timeframe": "1Y", "benchmarks": ["^GSPC", "60/40"], "currency": "USD"},
+    )
+    assert perf_res.structured_content["timeframe"] == "1Y"
+    assert perf_res.structured_content["metrics"]["twr_pct"] is not None
+
+    state_res = await mcp.call_tool(
+        "app_get_dashboard_state",
+        {"tab": "analyst", "currency": "EUR", "filters": {"timeframe": "3Y", "benchmarks": ["^GSPC", "^NDX"]}},
+    )
+    assert state_res.structured_content["analyst"]["currency"] == "EUR"
+    assert state_res.structured_content["analyst"]["timeframe"] == "3Y"
+
+    dash_res = await mcp.call_tool("open_financial_dashboard", {"tab": "analyst", "currency": "USD"})
+    assert "analyst" in dash_res.structured_content
+
+
+def test_resolve_data_dir_arg_guards_against_empty_plugin_data() -> None:
+    expected = default_data_dir()
+    assert resolve_data_dir_arg(None) == expected
+    assert resolve_data_dir_arg("") == expected
+    assert resolve_data_dir_arg("   ") == expected
+    assert resolve_data_dir_arg(".") == expected
+    assert resolve_data_dir_arg("${PLUGIN_DATA}") == expected
+    repo_server_dir = Path(__file__).resolve().parents[1]
+    assert resolve_data_dir_arg(repo_server_dir) == expected
+
+
+async def test_institution_config_url_validation_and_credentials_readiness(tmp_path: Path) -> None:
+    secrets = MemorySecretStore()
+    mcp, _ = create_server(data_dir=tmp_path, demo=False, secret_store=secrets)
+
+    # Spoofed localhost MCP URL MUST be rejected
+    with pytest.raises(Exception):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "id": "bad_mcp",
+                    "name": "Bad MCP",
+                    "connector_type": "schwab_mcp",
+                    "config": {"mcp_url": "http://localhost.attacker.com/mcp"},
+                }
+            },
+        )
+
+    # ibkr_flex without query_id reports has_credentials=False even when token exists (S12)
+    await mcp.call_tool(
+        "app_add_institution",
+        {"payload": {"id": "ibkr_no_q", "name": "IBKR Missing Q", "connector_type": "ibkr_flex", "country_group": "US"}},
+    )
+    secrets.set_secret("ibkr_no_q", "token", "tok123")
+    status = await mcp.call_tool("get_connections_status", {})
+    inst = next(i for i in status.structured_content["institutions"] if i["id"] == "ibkr_no_q")
+    assert inst["has_credentials"] is False
+
+
