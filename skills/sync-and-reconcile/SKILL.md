@@ -1,0 +1,37 @@
+---
+name: sync-and-reconcile
+description: >-
+  Run VPN-safe, country-partitioned on-demand syncs for configured financial
+  institutions, refresh daily market prices/FX/benchmarks, or perform an
+  optional one-time read-only Google Sheets bootstrap into the local SQLite
+  ledger. Use when the user asks to refresh balances, sync US or EU accounts,
+  check connection health, or import historical spreadsheets.
+---
+
+# Sync & Reconcile Financial Data (Read-Only)
+
+## 1. Check Current Connections & Freshness First
+
+Always call `get_connections_status` before triggering any remote sync:
+- Review each institution's `country_group` (`US`, `ES`, `EU`, `GLOBAL`), `last_synced_at`, `is_fresh_24h`, and `consent_expires_at`.
+- Never run a full cross-country sync blindly when the user may be traveling on a single-country VPN.
+
+## 2. Country / VPN-Partitioned On-Demand Sync
+
+1. Confirm which country group or specific institution(s) the user wants refreshed (`GLOBAL`, `US`, `ES`, or explicit `institution_ids`).
+2. If syncing a country-restricted group (`require_vpn_match: true`), call `sync_sources(country="<GROUP>", force=False)`.
+   - If the IP pre-flight check returns `status: "vpn_mismatch"`, **stop** and tell the user which VPN country is required before retrying (do not bypass unless the user explicitly says `skip_vpn_check=True`).
+   - Respect the 24-hour freshness cache (`skipped_fresh`) unless the user specifically asks for a forced same-day refresh (`force=True`).
+3. Report per-institution sync results, updated FX rate, and any expiring consents (e.g., EU PSD2 180-day renewal warnings).
+
+## 3. Optional One-Time Read-Only Google Sheets Bootstrap
+
+Use this **only** when the user wants to migrate existing Net Worth or TMOAP-style Google Spreadsheets into the local SQLite ledger:
+
+1. Never hardcode or commit spreadsheet IDs into the repository.
+2. Export spreadsheet tabs strictly via `gsheets readonly` to temporary local files inside `${PLUGIN_DATA}/imports/bootstrap/` (never `gsheets mutate`; `import_sheets_bootstrap` confines reads strictly to `${PLUGIN_DATA}/imports/`):
+   - `gsheets readonly read <NET_WORTH_ID> "'Totals'!A1:M100" --json` → `totals.json`
+   - `gsheets readonly read <TMOAP_ID> "'Your Portfolio Holdings'!A1:T120" --json` → `holdings.json`
+   - `gsheets readonly read <TMOAP_ID> "'Re-Balancing'!A1:P45" --json` → `rebalancing.json`
+3. Call `import_sheets_bootstrap(net_worth_json_path=..., tmoap_json_path=..., rebalancing_json_path=..., dedup_tickers=[...])` to import historical net worth snapshots, holdings, and target allocation weights into `${PLUGIN_DATA}/ledger.db`.
+4. Verify with `get_net_worth_summary` and confirm zero double-counting across `dedup_group` accounts. Once migrated, remind the user that the spreadsheets are no longer required for day-to-day planning.

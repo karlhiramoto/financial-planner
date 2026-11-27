@@ -1,0 +1,169 @@
+export type CurrencyCode = 'USD' | 'EUR';
+
+export type TabId =
+  | 'overview'
+  | 'allocation'
+  | 'connections'
+  | 'analyst'
+  | 'tax'
+  | 'spending'
+  | 'real_estate'
+  | 'planning';
+
+export interface NetWorthSnapshot {
+  as_of_date: string;
+  fx_usd_per_eur: number;
+  brokers_usd: number;
+  cash_usd: number;
+  primary_residence_net_usd: number;
+  rental_real_estate_net_usd: number;
+  total_debt_usd: number;
+  total_usd: number;
+  total_eur: number;
+  source: string;
+}
+
+export interface NetWorthSummary {
+  as_of_date: string;
+  display_currency: CurrencyCode;
+  fx_usd_per_eur: number;
+  fx_as_of: string;
+  totals: {
+    total_usd: number;
+    total_eur: number;
+    display_total: number;
+    brokers_usd: number;
+    cash_usd: number;
+    primary_residence_net_usd: number;
+    rental_real_estate_net_usd: number;
+    total_debt_usd: number;
+  };
+  tax_buckets_usd: Record<string, number>;
+  dedup_excluded_accounts: string[];
+  stale_sources: string[];
+  fx_warnings?: string[];
+  fx_attribution_latest_period?: {
+    from_date: string;
+    to_date: string;
+    delta_total_usd: number;
+    delta_total_eur: number;
+    delta_organic_eur: number;
+    delta_fx_eur: number;
+  } | null;
+  history: NetWorthSnapshot[];
+}
+
+export interface RebalanceCategory {
+  category: string;
+  current_value_usd: number;
+  current_pct: number;
+  target_pct: number;
+  drift_abs_pct: number;
+  drift_rel_pct: number;
+  drift_breached: boolean;
+  action: 'Buy' | 'Sell' | 'Hold';
+  trade_amount_usd: number;
+  preferred_ticker: string | null;
+  estimated_shares: number | null;
+  post_trade_value_usd: number;
+  post_trade_pct: number;
+  tax_note: string;
+}
+
+export interface RebalancingPlan {
+  read_only_notice: string;
+  mode: 'cash_only' | 'tax_advantaged_first' | 'full_tax_aware';
+  fx_usd_per_eur: number;
+  fx_as_of: string;
+  total_value_usd: number;
+  contribution_usd: number;
+  post_trade_total_usd: number;
+  target_sum_pct: number;
+  drift_alerts: string[];
+  concentration_alerts: Array<{
+    ticker: string;
+    name: string;
+    value_usd: number;
+    weight_pct: number;
+    limit_pct: number;
+    note: string;
+  }>;
+  residual_drift_notes: string[];
+  currency_exposure_pct: Record<string, number>;
+  categories: RebalanceCategory[];
+}
+
+export interface InstitutionItem {
+  id: string;
+  name: string;
+  connector_type: string;
+  country_group: string;
+  require_vpn_match: boolean;
+  enabled: boolean;
+  sync_cadence_hours: number;
+  last_synced_at: string | null;
+  last_sync_status: string | null;
+  last_sync_error: string | null;
+  consent_expires_at: string | null;
+  portal_url: string | null;
+  is_fresh_24h: boolean;
+  has_credentials: boolean;
+}
+
+export interface GDriveFolderItem {
+  folder_id: string;
+  label: string;
+  recursive: boolean;
+  parser_hint: string;
+  enabled: boolean;
+  last_synced_at: string | null;
+}
+
+export interface IngestedDocItem {
+  id: number;
+  source_type: string;
+  external_id: string | null;
+  source_url: string | null;
+  filename: string;
+  parser_used: string | null;
+  status: string;
+  ingested_at: string;
+}
+
+export interface ConnectionsPayload {
+  data_mode: 'demo' | 'live';
+  imports_dir: string;
+  ip_preflight_enabled: boolean;
+  country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
+  institutions: InstitutionItem[];
+  institutions_by_country: Record<string, InstitutionItem[]>;
+  gdrive_folders: GDriveFolderItem[];
+  gdrive_standalone_oauth_configured: boolean;
+  recent_documents: IngestedDocItem[];
+}
+
+export interface HostBridge {
+  canMessage: boolean;
+  canUpdateContext: boolean;
+  canOpenLinks: boolean;
+  callServerTool: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  sendMessage: (text: string) => Promise<void>;
+  updateModelContext: (text: string) => Promise<void>;
+  openLink: (url: string) => Promise<void>;
+}
+
+export function formatSignedCurrency(amount: number, currency: CurrencyCode, decimals = 0): string {
+  const symbol = currency === 'EUR' ? '€' : '$';
+  const abs = Math.abs(amount);
+  const formatted = abs.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+  return `${amount < 0 ? '-' : ''}${symbol}${formatted}`;
+}
+
+export function formatMoney(usdAmount: number, currency: CurrencyCode, fxUsdPerEur: number): string {
+  const rate = fxUsdPerEur > 0 ? fxUsdPerEur : 1.1;
+  const val = currency === 'EUR' ? usdAmount / rate : usdAmount;
+  return formatSignedCurrency(val, currency, 0);
+}

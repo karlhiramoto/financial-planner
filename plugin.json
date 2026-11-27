@@ -1,0 +1,20 @@
+{
+  "name": "financial-planner",
+  "displayName": "Financial Planner",
+  "version": "0.1.0",
+  "description": "Strictly read-only personal wealth planner: VPN-safe broker, EU PSD2/XS2A & US bank sync, linked Google Drive statements, portfolio benchmarks, tax-loss harvesting, real estate, and retirement drawdown.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Karl Hiramoto",
+    "url": "https://github.com/karlhiramoto"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/karlhiramoto/financial-planner"
+  },
+  "suggestedPrompts": [
+    "Open my Financial Planner dashboard and review my net worth and allocation drift",
+    "Sync new financial statements from my linked Google Drive folders and summarize updates",
+    "Compare my portfolio performance against S&P 500 and Nasdaq-100 and check tax-loss harvesting opportunities"
+  ]
+}

@@ -1,0 +1,134 @@
+# 00 — System Architecture, Packaging & Rebuild Runbook
+
+## 1. High-Level Topology
+
+`financial-planner` is a native **Google Antigravity Plugin** combining:
+1. **Local Python MCP Server (`financial-planner-mcp`)**: Exposes read-only portfolio/planning tools over `stdio` (MCP protocol via `fastmcp.FastMCP`), stores normalized state in a private local SQLite database (`${PLUGIN_DATA}/ledger.db`), runs deterministic analytics engines, and serves the interactive MCP App UI at `ui://financial-planner/dashboard.html`.
+2. **Single-File React MCP App (`ui/`)**: Bundled via Vite + `vite-plugin-singlefile` into a self-contained HTML file (`server/src/financial_planner/ui_dist/dashboard.html`) with zero external network script/CSS dependencies. Communicates with Antigravity using `@modelcontextprotocol/ext-apps` and renders in:
+   - **Auxiliary Side Pane (`aux_pane`)** docked right next to the Antigravity Chat Canvas (with bidirectional `sendMessage` and `updateModelContext` integration).
+   - **Global Full-Page Sidebar (`global`)** for wide-screen exploration (gracefully hiding conversation-only buttons when `hostCapabilities.message` is absent).
+   - **Inline Conversation Cards** when invoked directly from chat tools that declare `_meta.ui.resourceUri`.
+3. **Antigravity Lifecycle Hook (`hooks.json` → `hooks/readonly_guard.py`)**: Runs synchronously on `PreToolUse` to enforce read-only invariants before any broker, bank, or Drive/Sheets write action can execute.
+4. **Progressive-Disclosure Skills (`skills/*/SKILL.md`) & Lean Runtime Rules (`rules/AGENTS.md`)**: Teach the Antigravity agent how to run VPN-partitioned syncs, incremental Google Drive statement imports, browser statement downloads, rebalancing reviews, tax-loss harvesting audits, spending analysis, and retirement simulations.
+
+```mermaid
+flowchart LR
+    AGY["Antigravity Host<br/>(Chat Canvas + aux_pane + global)"]
+    Hook["hooks/readonly_guard.py<br/>(PreToolUse Gate)"]
+    MCP["Python FastMCP Server<br/>(stdio transport)"]
+    UI["MCP App Single-File HTML<br/>(ui://financial-planner/dashboard.html)"]
+    Data["Private ${PLUGIN_DATA}<br/>• profile.yaml<br/>• ledger.db (SQLite)<br/>• imports/"]
+    Keyring["OS Keyring<br/>(Credentials / OAuth Tokens)"]
+    Ext["External Read-Only Sources<br/>(On-Demand Sync Only)"]
+
+    AGY -->|PreToolUse stdin/stdout| Hook
+    AGY <-->|MCP stdio JSON-RPC| MCP
+    AGY <-->|postMessage ext-apps| UI
+    MCP -->|serves resource| UI
+    MCP <--> Data
+    MCP <--> Keyring
+    MCP -.->|explicit user-triggered sync| Ext
+```
+
+## 2. Antigravity Plugin Packaging Specification
+
+### 2.1 `plugin.json`
+Strict allowlist of Antigravity manifest fields (unknown top-level keys are silently ignored by Antigravity):
+```json
+{
+  "name": "financial-planner",
+  "displayName": "Financial Planner",
+  "version": "0.1.0",
+  "description": "Strictly read-only personal wealth planner: VPN-safe broker, EU PSD2/XS2A & US bank sync, linked Google Drive statements, portfolio benchmarks, tax-loss harvesting, real estate, and retirement drawdown.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Karl Hiramoto",
+    "url": "https://github.com/karlhiramoto"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/karlhiramoto/financial-planner"
+  },
+  "suggestedPrompts": [
+    "Open my Financial Planner dashboard and review my net worth and allocation drift",
+    "Sync new financial statements from my linked Google Drive folders and summarize updates",
+    "Compare my portfolio performance against S&P 500 and Nasdaq-100 and check tax-loss harvesting opportunities"
+  ]
+}
+```
+- `logo`: Relative path `assets/logo.svg`, square aspect ratio (≥ 128x128 viewBox), transparent background, high contrast for light & dark themes, ~10% visual margin baked in.
+- `suggestedPrompts`: Exactly 3 non-empty strings.
+
+### 2.2 `mcp_config.json`
+Antigravity expands `${PLUGIN_ROOT}` (plugin directory) and `${PLUGIN_DATA}` (persistent per-plugin data directory outside git). Server keys are globally namespaced `<plugin>_<server>` by Antigravity (`financial-planner_planner`):
+```json
+{
+  "mcpServers": {
+    "planner": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${PLUGIN_ROOT}/server",
+        "run",
+        "financial-planner-mcp",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}
+```
+> **Design Choice — No Auto-Connecting Remote Broker MCPs in `mcp_config.json`:** Remote broker MCP endpoints (IBKR, Robinhood, Schwab) are **never** configured directly in `mcp_config.json`, because Antigravity connects to configured servers on every startup regardless of the user's current VPN/country. Instead, `financial-planner-mcp` invokes official remote MCP endpoints strictly on demand inside `connectors/mcp_readonly_client.py` (see `design/03-connectors-and-sync.md`).
+
+### 2.3 `hooks.json`
+Must reside directly at the plugin root (`hooks.json`). Working directory for hook commands is the plugin root; `PLUGIN_ROOT` and `PLUGIN_DATA` are passed as environment variables. Exact contract is defined in `design/01-security-and-readonly.md`.
+
+### 2.4 Global Registration (`~/.gemini/config/plugins.json`)
+Because Antigravity's `plugins.json` `entries[].path` scans **one level deep**, registering this repository from a source checkout uses its parent directory with `include_only`:
+```json
+{
+  "entries": [
+    {
+      "path": "C:/path/to/parent-of-repo",
+      "include_only": ["financial-planner"]
+    }
+  ]
+}
+```
+Alternatively, open-source users may copy or clone the repo directly into `~/.gemini/config/plugins/financial-planner/`.
+
+### 2.5 Private Data Directory Layout (`${PLUGIN_DATA}`)
+Created lazily on first server run (mode `0700` on Unix; standard user-profile ACL on Windows):
+```text
+${PLUGIN_DATA}/
+├── profile.yaml                # User-private institutions, country groups, Drive folders, targets, properties
+├── ledger.db                   # SQLite database (WAL mode)
+└── imports/
+    ├── gdrive/                 # Incremental downloads from linked Google Drive folders
+    └── manual/                 # User drop-folder or browser-assisted statement downloads
+```
+If `--data-dir` is omitted (e.g., standalone CLI run), default to platform user-data dir (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` on Linux/macOS). If `--demo` is passed, seed an isolated `demo_ledger.db` (never touching real `ledger.db`).
+
+## 3. MCP App Bundling & CSP Requirements
+
+Antigravity enforces strict iframe CSP (`default-src 'none'`; inline scripts/styles + `data:`/`blob:` media allowed; external CDNs and `fetch`/WebSocket blocked by default):
+1. `ui/vite.config.ts` uses `vite-plugin-singlefile` to inline all JS, CSS, React, Recharts, and `@modelcontextprotocol/ext-apps` into one HTML file: `server/src/financial_planner/ui_dist/dashboard.html`.
+2. Bundle size MUST remain well under Antigravity's 10 MiB resource limit (target: `< 2 MiB`).
+3. Do NOT rely on `localStorage`, `IndexedDB`, or cookies inside the MCP App iframe (Antigravity isolates each view on a unique ephemeral origin). Persist all user edits eagerly through `app.callServerTool("app_*", ...)` into `${PLUGIN_DATA}`.
+4. Override HTML path via `FINANCIAL_PLANNER_UI_HTML` env var for live UI iteration without rebuilding Python packaging.
+
+## 4. Clean-Room Rebuild Procedure
+
+To rebuild the entire application from zero using only `AGENTS.md` and `design/00`–`06`:
+1. Initialize repo with `LICENSE` (MIT), `.gitignore` (blocking all private data/artifacts), `plugin.json`, `mcp_config.json`, `hooks.json`, `assets/logo.svg`, and `rules/AGENTS.md`.
+2. Implement `hooks/readonly_guard.py` per `design/01-security-and-readonly.md` and verify with the full hook security test matrix.
+3. Implement `server/` (`pyproject.toml`, `db/schema.sql`, `db/repository.py`, `profile.py`, `secrets.py`, `demo_seed.py`) per `design/02-data-model.md`.
+4. Implement read-only connectors and statement parsers (`connectors/`) per `design/03-connectors-and-sync.md`.
+5. Implement all 8 deterministic engines (`engines/`) per `design/04-financial-engines.md` and verify against the golden vectors in `design/06-testing-and-verification.md`.
+6. Implement `main.py` FastMCP tool & resource registrations per `design/05-mcp-contracts-and-ui.md`.
+7. Implement the 8-tab single-file React MCP App in `ui/` per `design/05-mcp-contracts-and-ui.md`, run `npm run build`, and verify zero external CDN URLs in the generated `dashboard.html`.
+8. Write all `skills/*/SKILL.md` runbooks referencing the exact MCP tools and read-only guardrails.
+9. Run `pytest`, `vitest`, zero-leak repo check, docs-integrity check, and Antigravity `GetAllPlugins` + live `aux_pane` smoke verification per `design/06-testing-and-verification.md`.

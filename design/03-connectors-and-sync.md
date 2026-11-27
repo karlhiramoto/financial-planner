@@ -1,0 +1,121 @@
+# 03 — Connectors, VPN-Safe Sync & Statement Parser Specification
+
+## 1. Strictly Read-Only Connector Protocol (`connectors/base.py`)
+
+Every data source implements a common async read-only interface:
+```python
+class SyncResult(BaseModel):
+    institution_id: str
+    status: Literal["ok", "skipped_fresh", "needs_consent", "vpn_mismatch", "error"]
+    accounts_updated: int = 0
+    holdings_updated: int = 0
+    transactions_added: int = 0
+    documents_ingested: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
+    synced_at: str
+
+class BaseConnector(Protocol):
+    connector_type: str
+    async def check_health(self, institution: InstitutionConfig) -> HealthStatus: ...
+    async def sync(self, institution: InstitutionConfig, repo: LedgerRepository, force: bool = False) -> SyncResult: ...
+```
+
+## 2. Country / VPN Partitioning & Daily Freshness State Machine
+
+Executed by `SyncOrchestrator.run_sync(country=None, institution_ids=None, force=False)`:
+
+1. **Resolve Target Institutions:** Filter enabled institutions matching `country_group == country` OR `id in institution_ids`.
+2. **24-Hour Freshness Guard:** For each target, if `not force` and `last_synced_at` is within `sync_cadence_hours` (default `24h`), record `status="skipped_fresh"` without making any network request.
+3. **Optional IP Geolocation Pre-Flight Check:**
+   - Applies only to targets with `require_vpn_match == 1` and non-empty `expected_ip_countries` (never blocks `GLOBAL` sources like Google Drive or public market data).
+   - Queries a lightweight, zero-auth IP country endpoint (e.g., `https://api.country.is` with 3s timeout; injectable for tests).
+   - If detected ISO-2 country is NOT in `expected_ip_countries`, returns `status="vpn_mismatch"` with actionable guidance (e.g., *"Detected IP country ES; connect US VPN before syncing US institutions, or pass skip_vpn_check=True"*).
+4. **Sequential Per-Institution Pull & Local Persistence:** Persists normalized records into SQLite inside per-institution transactions, records a `sync_runs` audit row, and recomputes the daily `net_worth_snapshots` row.
+
+## 3. Broker Connectors (Strictly Read-Only)
+
+### 3.1 On-Demand Read-Only MCP Client (`connectors/mcp_readonly_client.py`)
+Used to sync official remote broker MCP servers **only when triggered** (never at Antigravity startup):
+- Transport: MCP Streamable HTTP (`mcp.client.streamable_http`) + OAuth 2.1 PKCE tokens persisted in OS Keyring.
+- **Double Read-Only Gate:**
+  1. Discovers remote tools via `list_tools()`.
+  2. Intersects discovered tools against a per-broker **explicit read-only allowlist** AND rejects any tool matching the write/order regex from `design/01-security-and-readonly.md`.
+  3. Calls only account/balance/position/transaction read tools, normalizes outputs into `accounts`, `holdings`, and `tax_lots`, and closes the session immediately.
+
+### 3.2 Interactive Brokers (`connectors/ibkr.py`)
+- **Mode A — `ibkr_flex` (Primary, Zero Order Endpoints):**
+  - Uses IBKR Flex Web Service (`SendRequest` + `GetStatement` polling with Flex Token from OS Keyring + configured `query_id`).
+  - Parses XML `<OpenPositions>`, `<CashReport>`, `<Trades>`, `<ChangeInDividendAccruals>`, and `<EquitySummaryByReportDateInBase>` into holdings, tax lots, and cash balances.
+- **Mode B — `ibkr_mcp` (Official Remote MCP):**
+  - Endpoint: `https://api.ibkr.com/v1/api/mcp-public` via `mcp_readonly_client.py`.
+  - Allowlisted read-only portfolio/account/market-data tools only; never opts into IBKR Autonomous Trading.
+
+### 3.3 Robinhood (`connectors/robinhood.py`)
+- **Mode — `robinhood_mcp` (Official Remote MCP):**
+  - Endpoint: `https://agent.robinhood.com/mcp/trading` (OAuth 2.1 + PKCE) via `mcp_readonly_client.py`.
+  - Reads accounts, positions, balances, and order history into local SQLite.
+  - Safety requirement documented in Connections UI & setup: **Never create or fund a Robinhood Agentic Account**; client refuses any order/trade tool.
+
+### 3.4 Charles Schwab (`connectors/schwab.py`)
+- **Mode A — `schwab_api` (Individual Developer API, GA):**
+  - OAuth 2.0 PKCE against `https://api.schwabapi.com/v1/oauth/authorize` and `/token` (user's own `developer.schwab.com` app; secrets in OS Keyring).
+  - Strictly HTTP `GET` calls only: `/trader/v1/accounts?fields=positions`, `/trader/v1/accounts/{hash}/transactions`, `/marketdata/v1/quotes`. Zero `POST`/`PUT`/`DELETE` code exists.
+- **Mode B — `schwab_mcp` (Official Schwab MCP Server, Nov 2026 rollout):**
+  - Pluggable endpoint URL in `config_json` using `mcp_readonly_client.py` with read-only allowlist once publicly opened beyond pilot partners.
+
+## 4. Open Banking & Credit Card Connectors
+
+### 4.1 European PSD2 / XS2A (`connectors/enable_banking.py`)
+- Provider: **Enable Banking** (FIN-FSA regulated AISP; free Restricted Production tier for personal accounts; replaces GoCardless Bank Account Data which closed new free signups).
+- Authentication: RS256 JWT signed with user's private RSA key stored in OS Keyring (`enable_banking:private_key_pem`).
+- Scope: **AIS only** (accounts, balances, booked/pending transactions for EU banks and PSD2-exposed credit cards). **Zero PIS code.**
+- Consent Lifecycle: Tracks `consent_expires_at` (up to 180 days per PSD2 RTS); Surfaces warning badge in **Connections** tab when `< 14 days` remain and provides a 1-click `app.openLink()` SCA re-authorization URL.
+
+### 4.2 US Banks & Credit Cards (`connectors/simplefin.py` & `connectors/teller.py`)
+- **SimpleFIN Bridge (`simplefin`, Recommended Primary):**
+  - User claims a SimpleFIN Setup Token once; server exchanges it for the read-only Access URL and stores it in OS Keyring (`simplefin:access_url`).
+  - Calls `GET <access_url>/accounts?start-date=<epoch>` (strictly read-only), ingesting checking, savings, credit cards, and supported investment balances/transactions.
+- **Teller.io (`teller`, Optional Alternative):**
+  - Mutual-TLS (`cert_pem` + `key_pem` + `access_token` in OS Keyring) calling `GET https://api.teller.io/accounts`, `/balances`, and `/transactions`.
+
+## 5. Linked Google Drive Statement Sync (`connectors/gdrive_statements.py`)
+
+Tagged `country_group = "GLOBAL"` (works while traveling without VPN).
+
+### Dual Execution Modes
+1. **Zero-Config Antigravity Mode (Primary):**
+   - Leverages Antigravity's already-authenticated `gdrive` plugin via `skills/gdrive-statement-sync/SKILL.md`.
+   - Connections tab button (`aux_pane`) triggers `app.sendMessage(...)` instructing the agent to run strictly `gdrive readonly` commands:
+     - Incremental check: `gdrive readonly search --parent-id <FOLDER_ID> --modified-after <LAST_SYNC_ISO> --json` (or `gdrive readonly tree <FOLDER_ID> --json` on initial sync / `recursive=true`).
+     - Download new/updated files: `gdrive readonly download <FILE_ID> --out "<PLUGIN_DATA>/imports/gdrive/<label>/<filename>"` (or `gdrive readonly export <FILE_ID> <out> --format csv` for native Google Sheets).
+     - Call MCP tool `ingest_documents(source="gdrive", manifest=[...])` passing `{file_id, name, mime_type, modified_time, source_url, local_path, folder_id, parser_hint}`.
+2. **Optional Standalone `drive.readonly` OAuth Mode:**
+   - When `gdrive_oauth:token_json` is configured in OS Keyring, `gdrive_statements.py` queries Google Drive REST API v3 directly (`https://www.googleapis.com/drive/v3/files`) with `drive.readonly` scope — enabling direct sync from the `global` full-screen view or CLI.
+
+### Deduplication & Provenance
+- Compute `sha256` of downloaded file bytes.
+- Check `ingested_documents` for existing `(source_type, external_id, modified_time)` OR existing `file_hash_sha256`. If already `parsed`, skip cleanly (`skipped_duplicate`) without re-inserting rows.
+- Every inserted holding, transaction, tax lot, mortgage update, or property cash flow stores `source_document_id` linking back to `ingested_documents.source_url` (`https://drive.google.com/file/d/<fileId>/view`).
+
+## 6. Statement Parsers & Browser Fallback (`connectors/statement_parsers/`)
+
+- **Registry (`registry.py`):** Dispatches by `parser_hint`, filename patterns, MIME type, and first-page header signatures:
+  1. `appfolio_pdf.py`: Parses AppFolio Owner Statement PDFs (`pdfplumber` tables + regex line items) into `property_cashflows`; verifies balance equation `abs((beginning_reserve + gross_rent - management_fee - repairs - capex - taxes_insurance_hoa - utilities_other - owner_draw) - ending_reserve) <= 0.05` and sets `checksum_verified = 1`.
+  2. `propertyware_pdf.py`: Parses Propertyware Owner Statement Detail PDFs into `property_cashflows` with the same checksum invariant.
+  3. `broker_csv_ofx.py`: Parses OFX/QFX (`ofxparse`/XML) and CSV/XLSX brokerage/bank exports using configurable column-mapping profiles (supporting standard US/EU broker & bank export formats).
+  4. `mortgage_tax_pdf.py`: Extracts principal balance, escrow, interest rate, and maturity from mortgage servicer PDFs, and summary totals from `1099-B`, `1099-DIV`, `1099-INT`, and `1098` PDFs.
+  5. **Novel PDF Fallback (`needs_review`):** When no deterministic parser matches with high confidence, records `status="needs_review"` with truncated extracted text in `ingested_documents.raw_preview_text`. The agent proposes structured JSON to the user in chat and commits only after confirmation via `record_parsed_statement(...)`.
+- **Browser Statement Download Fallback (`skills/browser-statement-sync/SKILL.md`):**
+  - Opens `institution.portal_url` in Antigravity's browser (or user browser via `app.openLink`), pauses for the user to log in and pass MFA/CAPTCHA, navigates strictly read-only to Statements/Export, saves into `${PLUGIN_DATA}/imports/manual/<institution_id>/`, and triggers `ingest_documents(source="browser_download")`.
+
+## 7. Daily Market Data, FX & Benchmarks (`connectors/market_data.py`)
+
+- Tagged `country_group = "GLOBAL"`, cached 24h in `fx_rates` and `benchmark_prices`.
+- Fetches daily OHLC/Adj Close for active holding tickers (normalizing exchange prefixes like `BME:ANA` → `ANA.MC`, `ETR:DBK` → `DBK.DE`, `AMS:PHIA` → `PHIA.AS`, `MUTF:VFIAX` → `VFIAX`) plus benchmark series (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`) and FX pairs (`EURUSD=X`) via `yfinance` / HTTP fallback with graceful offline degradation to last cached prices.
+
+## 8. One-Time Read-Only Google Sheets Bootstrap (`connectors/sheets_bootstrap.py`)
+
+- Optional generic importer for users migrating from personal Net Worth / TMOAP-style spreadsheets into SQLite.
+- Accepts JSON/CSV exported via `gsheets readonly` (never hardcodes any user's sheet IDs in source code!).
+- Maps columns using user-provided mapping config, seeds `net_worth_snapshots`, `accounts`, `holdings`, `properties`, and `allocation_targets`, and marks `source="sheets_bootstrap"`. Once migrated, spreadsheets are no longer needed.

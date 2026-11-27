@@ -1,0 +1,16 @@
+{
+  "financial-readonly-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/readonly_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

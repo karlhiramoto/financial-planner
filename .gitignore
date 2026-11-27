@@ -1,0 +1,59 @@
+# Git worktrees
+.worktrees/
+
+# Private financial data & credentials (MUST NEVER be committed)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+credentials.json
+token.json
+secrets.json
+profile.yaml
+profile.yml
+profile.local.*
+imports/
+data/
+private/
+
+# Statement downloads (keep anonymized fixtures only under server/tests/fixtures/)
+*.pdf
+*.ofx
+*.qfx
+*.qbo
+*.csv
+*.xlsx
+*.xls
+!server/tests/fixtures/**
+
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Node / UI build
+node_modules/
+ui/dist/
+ui/.vite/
+server/src/financial_planner/ui_dist/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
