@@ -19,15 +19,20 @@ import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
 import { OverviewTab } from './components/OverviewTab';
-import { RoadmapPreviewTab } from './components/RoadmapPreviewTab';
+import { PlanningTab } from './components/PlanningTab';
+import { RealEstateTab } from './components/RealEstateTab';
 import { SpendingTab } from './components/SpendingTab';
 import { TaxTab } from './components/TaxTab';
 import {
+  AccumulationPlanReport,
   ConnectionsPayload,
   CurrencyCode,
+  DrawdownSimulationReport,
   HostBridge,
   NetWorthSummary,
+  PlanningTabFilters,
   PortfolioPerformance,
+  RealEstateSummaryReport,
   RebalancingPlan,
   SpendingAnalysisReport,
   SpendingTabFilters,
@@ -52,6 +57,9 @@ interface AppProps {
     tlh?: TaxLossHarvestingReport;
     tax_plan?: TaxPlanSimulation;
     spending?: SpendingAnalysisReport;
+    real_estate?: RealEstateSummaryReport;
+    accumulation?: AccumulationPlanReport;
+    drawdown?: DrawdownSimulationReport;
   };
 }
 
@@ -125,7 +133,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [tlh, setTlh] = useState<TaxLossHarvestingReport | null>(initialState?.tlh || null);
   const [taxPlan, setTaxPlan] = useState<TaxPlanSimulation | null>(initialState?.tax_plan || null);
   const [spending, setSpending] = useState<SpendingAnalysisReport | null>(initialState?.spending || null);
-  const [previewMeta, setPreviewMeta] = useState<Record<string, unknown>>({});
+  const [realEstate, setRealEstate] = useState<RealEstateSummaryReport | null>(
+    initialState?.real_estate || null,
+  );
+  const [accumulation, setAccumulation] = useState<AccumulationPlanReport | null>(
+    initialState?.accumulation || null,
+  );
+  const [drawdown, setDrawdown] = useState<DrawdownSimulationReport | null>(
+    initialState?.drawdown || null,
+  );
   const [allocationFilters, setAllocationFilters] = useState<{
     contribution_usd: number;
     mode: RebalancingPlan['mode'];
@@ -154,6 +170,51 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     window: '90D',
     include_pending: initialState?.spending?.include_pending ?? false,
   });
+  const [planningFilters, setPlanningFilters] = useState<PlanningTabFilters>({
+    mode: 'accumulation',
+    monthly_surplus_usd:
+      typeof initialState?.accumulation?.inputs?.monthly_surplus_usd === 'number'
+        ? initialState.accumulation.inputs.monthly_surplus_usd
+        : 3500,
+    horizon_years:
+      typeof initialState?.accumulation?.inputs?.horizon_years === 'number'
+        ? initialState.accumulation.inputs.horizon_years
+        : 10,
+    extra_mortgage_usd:
+      typeof initialState?.accumulation?.inputs?.extra_mortgage_usd === 'number'
+        ? initialState.accumulation.inputs.extra_mortgage_usd
+        : 0,
+    retirement_age:
+      typeof initialState?.drawdown?.inputs?.retirement_age === 'number'
+        ? initialState.drawdown.inputs.retirement_age
+        : 55,
+    life_expectancy:
+      typeof initialState?.drawdown?.inputs?.life_expectancy === 'number'
+        ? initialState.drawdown.inputs.life_expectancy
+        : 92,
+    annual_spend_usd:
+      typeof initialState?.drawdown?.inputs?.annual_spend_usd === 'number'
+        ? initialState.drawdown.inputs.annual_spend_usd
+        : 45000,
+    annual_spend_eur:
+      typeof initialState?.drawdown?.inputs?.annual_spend_eur === 'number'
+        ? initialState.drawdown.inputs.annual_spend_eur
+        : 42000,
+    strategy:
+      initialState?.drawdown?.inputs?.strategy === 'fixed_real' ||
+      initialState?.drawdown?.inputs?.strategy === 'guardrails' ||
+      initialState?.drawdown?.inputs?.strategy === 'vpw'
+        ? initialState.drawdown.inputs.strategy
+        : 'guardrails',
+    runs:
+      typeof initialState?.drawdown?.inputs?.runs === 'number'
+        ? initialState.drawdown.inputs.runs
+        : 2000,
+    fx_stress_pct:
+      typeof initialState?.drawdown?.inputs?.fx_stress_pct === 'number'
+        ? initialState.drawdown.inputs.fx_stress_pct
+        : 0,
+  });
   const [canMessage, setCanMessage] = useState<boolean>(testBridge?.canMessage ?? false);
   const [canUpdateContext, setCanUpdateContext] = useState<boolean>(testBridge?.canUpdateContext ?? false);
   const [canOpenLinks, setCanOpenLinks] = useState<boolean>(testBridge?.canOpenLinks ?? false);
@@ -162,6 +223,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const appRef = useRef<McpApp | null>(null);
   const requestSeqRef = useRef<number>(0);
+  const planningUserEditedRef = useRef<boolean>(false);
   const receivedToolResultRef = useRef<boolean>(
     Boolean(
       initialState?.net_worth ||
@@ -170,7 +232,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         initialState?.analyst ||
         initialState?.tlh ||
         initialState?.tax_plan ||
-        initialState?.spending,
+        initialState?.spending ||
+        initialState?.real_estate ||
+        initialState?.accumulation ||
+        initialState?.drawdown,
     ),
   );
 
@@ -219,7 +284,54 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }));
       }
     }
-    setPreviewMeta(data);
+    if (data.real_estate && typeof data.real_estate === 'object') {
+      setRealEstate(data.real_estate as RealEstateSummaryReport);
+    }
+    if (data.accumulation && typeof data.accumulation === 'object') {
+      const acc = data.accumulation as AccumulationPlanReport;
+      setAccumulation(acc);
+      if (!planningUserEditedRef.current && acc.inputs) {
+        setPlanningFilters((prev) => ({
+          ...prev,
+          monthly_surplus_usd:
+            typeof acc.inputs.monthly_surplus_usd === 'number'
+              ? acc.inputs.monthly_surplus_usd
+              : prev.monthly_surplus_usd,
+          horizon_years:
+            typeof acc.inputs.horizon_years === 'number' ? acc.inputs.horizon_years : prev.horizon_years,
+          extra_mortgage_usd:
+            typeof acc.inputs.extra_mortgage_usd === 'number'
+              ? acc.inputs.extra_mortgage_usd
+              : prev.extra_mortgage_usd,
+        }));
+      }
+    }
+    if (data.drawdown && typeof data.drawdown === 'object') {
+      const dd = data.drawdown as DrawdownSimulationReport;
+      setDrawdown(dd);
+      if (!planningUserEditedRef.current && dd.inputs) {
+        setPlanningFilters((prev) => ({
+          ...prev,
+          retirement_age:
+            typeof dd.inputs.retirement_age === 'number' ? dd.inputs.retirement_age : prev.retirement_age,
+          life_expectancy:
+            typeof dd.inputs.life_expectancy === 'number' ? dd.inputs.life_expectancy : prev.life_expectancy,
+          annual_spend_usd:
+            typeof dd.inputs.annual_spend_usd === 'number' ? dd.inputs.annual_spend_usd : prev.annual_spend_usd,
+          annual_spend_eur:
+            typeof dd.inputs.annual_spend_eur === 'number' ? dd.inputs.annual_spend_eur : prev.annual_spend_eur,
+          strategy:
+            dd.inputs.strategy === 'fixed_real' ||
+            dd.inputs.strategy === 'guardrails' ||
+            dd.inputs.strategy === 'vpw'
+              ? dd.inputs.strategy
+              : prev.strategy,
+          runs: typeof dd.inputs.runs === 'number' ? dd.inputs.runs : prev.runs,
+          fx_stress_pct:
+            typeof dd.inputs.fx_stress_pct === 'number' ? dd.inputs.fx_stress_pct : prev.fx_stress_pct,
+        }));
+      }
+    }
   }, []);
 
   const bridge: HostBridge = useMemo(() => {
@@ -269,7 +381,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                 ? buildTaxFiltersArg(taxFilters)
                 : tab === 'spending'
                   ? { ...spendingFilters }
-                  : {});
+                  : tab === 'planning'
+                    ? planningUserEditedRef.current
+                      ? { ...planningFilters }
+                      : {}
+                    : {});
         const args: Record<string, unknown> = { tab, filters: effectiveFilters };
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
@@ -280,7 +396,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         setErrorBanner(`Unable to load ${tab} data: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [bridge, applyPayload, allocationFilters, analystFilters, taxFilters, spendingFilters],
+    [bridge, applyPayload, allocationFilters, analystFilters, taxFilters, spendingFilters, planningFilters],
   );
 
   useEffect(() => {
@@ -378,6 +494,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     try {
       setErrorBanner(null);
       await bridge.callServerTool('load_demo_data', { reset: true });
+      planningUserEditedRef.current = false;
       setDataMode('demo');
       await fetchTabState(activeTab, currency);
     } catch (err) {
@@ -389,6 +506,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     try {
       setErrorBanner(null);
       await bridge.callServerTool('switch_data_mode', { mode: 'live' });
+      planningUserEditedRef.current = false;
       setDataMode('live');
       await fetchTabState(activeTab, currency);
     } catch (err) {
@@ -525,14 +643,24 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           />
         )}
 
-        {activeTab !== 'overview' &&
-          activeTab !== 'allocation' &&
-          activeTab !== 'connections' &&
-          activeTab !== 'analyst' &&
-          activeTab !== 'tax' &&
-          activeTab !== 'spending' && (
-            <RoadmapPreviewTab tab={activeTab} bridge={bridge} metadata={previewMeta} />
-          )}
+        {activeTab === 'real_estate' && (
+          <RealEstateTab realEstate={realEstate} currency={currency} bridge={bridge} />
+        )}
+
+        {activeTab === 'planning' && (
+          <PlanningTab
+            accumulation={accumulation}
+            drawdown={drawdown}
+            currency={currency}
+            filters={planningFilters}
+            bridge={bridge}
+            onRecalculate={async (next) => {
+              planningUserEditedRef.current = true;
+              setPlanningFilters(next);
+              await fetchTabState('planning', currency, { ...next });
+            }}
+          />
+        )}
       </main>
     </div>
   );

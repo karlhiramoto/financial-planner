@@ -1,4 +1,4 @@
-"""Statement parser dispatch registry (routes PDF tax/mortgage, OFX/QFX, and CSV/TSV parsers)."""
+"""Statement parser dispatch registry (routes AppFolio, Propertyware, Tax/Mortgage PDF, OFX/QFX, and CSV/TSV parsers)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository
+from .appfolio_pdf import parse_appfolio_owner_pdf
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
 from .mortgage_tax_pdf import parse_mortgage_or_tax_pdf
+from .propertyware_pdf import parse_propertyware_owner_pdf
 
 TEXT_STATEMENT_EXTENSIONS = {".csv", ".tsv", ".txt"}
 
@@ -50,6 +52,7 @@ def dispatch_statement_parser(
     parser_hint: str = "auto",
     mime_type: str = "",
     default_account_id: str | None = None,
+    default_property_id: str | None = None,
     fx_usd_per_eur: float = 1.10,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
@@ -58,18 +61,73 @@ def dispatch_statement_parser(
     mime_l = (mime_type or "").lower()
     hint = (parser_hint or "auto").lower()
 
-    # 1. PDF statements (1099-DIV/INT/B, 1098, mortgage servicer) — dispatched before binary rejection;
+    # 1. PDF statements (AppFolio, Propertyware, 1099/1098, mortgage servicer) — dispatched before binary rejection;
     # unrecognized or malformed PDFs return None and queue cleanly into `needs_review`.
     if _is_pdf_file(path, suffix, mime_l):
-        return parse_mortgage_or_tax_pdf(
-            path,
-            repo,
-            document_id=document_id,
-            parser_hint=hint,
-            default_account_id=default_account_id,
-            fx_usd_per_eur=fx_usd_per_eur,
-            conn=conn,
+        if hint == "appfolio_pdf":
+            return parse_appfolio_owner_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
+        if hint == "propertyware_pdf":
+            return parse_propertyware_owner_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
+        if hint in {"mortgage_pdf", "tax_doc_pdf"}:
+            return parse_mortgage_or_tax_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_account_id=default_account_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
+        pdf_parsers = (
+            lambda: parse_propertyware_owner_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            ),
+            lambda: parse_appfolio_owner_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            ),
+            lambda: parse_mortgage_or_tax_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_account_id=default_account_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            ),
         )
+        for parser_fn in pdf_parsers:
+            result = parser_fn()
+            if result is not None:
+                return result
+        return None
 
     # Never attempt text-based OFX/CSV parsing on binary files (XLSX, images, ZIP, etc.)
     if _is_binary_file(path):

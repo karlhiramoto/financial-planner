@@ -2,10 +2,13 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App, extractStructured } from '../App';
 import {
+  AccumulationPlanReport,
   ConnectionsPayload,
+  DrawdownSimulationReport,
   HostBridge,
   NetWorthSummary,
   PortfolioPerformance,
+  RealEstateSummaryReport,
   RebalancingPlan,
   SpendingAnalysisReport,
   TaxLossHarvestingReport,
@@ -442,6 +445,155 @@ const SAMPLE_SPENDING: SpendingAnalysisReport = {
   advisory_disclaimer: 'Spending analytics are deterministic estimates.',
 };
 
+const SAMPLE_REAL_ESTATE: RealEstateSummaryReport = {
+  display_currency: 'USD',
+  fx_usd_per_eur: 1.14,
+  fx_as_of: '2026-11-27',
+  summary: {
+    total_real_estate_value_usd: 950000,
+    total_mortgage_debt_usd: 350000,
+    primary_residence_equity_usd: 350000,
+    rental_equity_usd: 250000,
+    rental_annual_noi_usd: 26000,
+    rental_annual_debt_service_usd: 13000,
+    rental_annual_net_cashflow_usd: 13000,
+    portfolio_cap_rate_pct: 6.5,
+    portfolio_roe_pct: 5.2,
+    rental_count: 1,
+    primary_residence_count: 1,
+  },
+  primary_residences: [
+    {
+      id: 'demo_primary_home',
+      name: 'Demo Primary Residence (EUR)',
+      property_role: 'primary_residence',
+      country: 'ES',
+      currency: 'EUR',
+      estimated_value_local: 482456,
+      estimated_value_usd: 550000,
+      mortgage_balance_usd: 200000,
+      equity_usd: 350000,
+      ltv_pct: 36.36,
+      annual_carrying_cost_usd: 14000,
+      mortgages: [],
+      excluded_from_rental_noi: true,
+    },
+  ],
+  rentals: [
+    {
+      id: 'demo_us_rental',
+      name: 'Demo US Managed Rental',
+      property_role: 'managed_rental',
+      property_manager: 'AppFolio',
+      country: 'US',
+      currency: 'USD',
+      estimated_value_local: 400000,
+      estimated_value_usd: 400000,
+      mortgage_balance_usd: 150000,
+      equity_usd: 250000,
+      ltv_pct: 37.5,
+      cashflow_basis: 'observed_statements',
+      months_observed: 3,
+      annual_gross_rent_usd: 32000,
+      annual_operating_expenses_usd: 6000,
+      annual_noi_usd: 26000,
+      annual_capex_usd: 0,
+      annual_debt_service_usd: 13000,
+      annual_net_cashflow_usd: 13000,
+      cap_rate_pct: 6.5,
+      cash_on_equity_roe_pct: 5.2,
+      dscr: 2.0,
+      mortgages: [],
+      recent_statements: [],
+    },
+  ],
+  warnings: [],
+  advisory_disclaimer: 'Real estate estimates only.',
+};
+
+const SAMPLE_ACCUMULATION: AccumulationPlanReport = {
+  inputs: { monthly_surplus_usd: 3500, horizon_years: 10, extra_mortgage_usd: 0 },
+  summary: {
+    current_investable_usd: 750000,
+    monthly_surplus_usd: 3500,
+    annual_spend_usd: 92880,
+    rental_offset_annual_usd: 13000,
+    fi_target_usd: 1997000,
+    coast_fi_target_usd: 1050000,
+    years_to_fi: 12,
+    fi_age: 54,
+    emergency_fund_target_usd: 46440,
+    emergency_fund_current_usd: 80000,
+    emergency_fund_gap_usd: 0,
+  },
+  waterfall: [
+    { step: 'tax_advantaged_retirement', label: 'Tax-Advantaged Retirement', monthly_usd: 2500, share_pct: 71.4, note: 'Max caps.' },
+    { step: 'taxable_index', label: 'Taxable Index', monthly_usd: 1000, share_pct: 28.6, note: 'Low-cost ETFs.' },
+  ],
+  mortgage_vs_invest: {
+    target_mortgage_id: 1,
+    property_name: 'Demo US Managed Rental',
+    mortgage_apr_pct: 4.25,
+    extra_monthly_usd: 0,
+    interest_saved_usd: 0,
+    months_shaved: 0,
+    projected_invest_value_usd: 0,
+    net_invest_advantage_usd: 0,
+    recommendation: 'Enter extra mortgage payment to compare.',
+  },
+  diversification_schedule: [],
+  trajectory: [
+    { year: 2026, age: 42, projected_portfolio_usd: 750000, fi_target_usd: 1997000, progress_pct: 37.6 },
+    { year: 2036, age: 52, projected_portfolio_usd: 1750000, fi_target_usd: 1997000, progress_pct: 87.6 },
+  ],
+  warnings: [],
+  advisory_disclaimer: 'Accumulation model estimate only.',
+  fx_usd_per_eur: 1.14,
+};
+
+const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
+  inputs: {
+    retirement_age: 55,
+    life_expectancy: 92,
+    annual_spend_usd: 45000,
+    annual_spend_eur: 42000,
+    strategy: 'guardrails',
+    runs: 2000,
+    fx_stress_pct: 0,
+  },
+  summary: {
+    success_probability_pct: 91.5,
+    median_ending_balance_usd: 2100000,
+    p10_ending_balance_usd: 450000,
+    p90_ending_balance_usd: 5200000,
+    starting_portfolio_at_retirement_usd: 1850000,
+    initial_withdrawal_rate_pct: 3.9,
+    fx_usd_per_eur_stressed: 1.14,
+    mortgage_payoff_events: [],
+  },
+  trajectories: [
+    { year: 2039, age: 55, p10_usd: 1600000, p25_usd: 1750000, p50_usd: 1850000, p75_usd: 1950000, p90_usd: 2100000 },
+  ],
+  cashflow_bridge: [
+    {
+      year: 2039,
+      age: 55,
+      total_spend_usd: 92880,
+      rental_net_usd: 13000,
+      pensions_usd: 0,
+      rmd_usd: 0,
+      portfolio_withdrawal_usd: 79880,
+      mortgage_payoff_note: null,
+    },
+  ],
+  historical_stress: [
+    { scenario: '2008 Global Financial Crisis', start_year: 2008, survived: true, ending_balance_usd: 950000, min_balance_usd: 620000, depletion_age: null },
+  ],
+  warnings: [],
+  advisory_disclaimer: 'Monte Carlo planning estimate only.',
+  fx_usd_per_eur: 1.14,
+};
+
 function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
     canMessage: true,
@@ -461,6 +613,9 @@ function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
         tlh: SAMPLE_TLH,
         tax_plan: SAMPLE_TAX_PLAN,
         spending: { ...SAMPLE_SPENDING, include_pending: reqPending },
+        real_estate: SAMPLE_REAL_ESTATE,
+        accumulation: SAMPLE_ACCUMULATION,
+        drawdown: SAMPLE_DRAWDOWN,
       };
     }),
     sendMessage: vi.fn(async () => {}),
@@ -841,6 +996,76 @@ describe('Financial Planner MCP App', () => {
         connector_id: 'es_psd2',
         field: 'private_key_pem',
         value: multilinePem,
+      });
+    });
+  });
+
+  it('renders live RealEstateTab and PlanningTab across all 8 tabs and preserves planningFilters on currency toggle', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', net_worth: SAMPLE_NW }}
+      />,
+    );
+
+    // Real Estate tab renders live RealEstateTab (not RoadmapPreviewTab)
+    fireEvent.click(screen.getByRole('tab', { name: /Real Estate/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Primary Residence — Excluded from Rental NOI/i)).toBeInTheDocument();
+      expect(screen.getByText(/Demo US Managed Rental/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Phase 5 Module/i)).not.toBeInTheDocument();
+
+    // Planning tab renders live PlanningTab, supports mode/filter edits, and preserves them across EUR toggle
+    fireEvent.click(screen.getByRole('tab', { name: /Planning/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Working Years Accumulation/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Retirement Drawdown/i })).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/Monthly Surplus \(USD\)/i), { target: { value: '5000' } });
+    fireEvent.click(screen.getByRole('button', { name: /Recalculate/i }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'planning',
+          currency: 'USD',
+          filters: expect.objectContaining({ monthly_surplus_usd: 5000 }),
+        }),
+      );
+    });
+
+    // Toggle currency USD -> EUR preserves edited planningFilters
+    fireEvent.click(screen.getByRole('button', { name: /EUR/i }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'planning',
+          currency: 'EUR',
+          filters: expect.objectContaining({ monthly_surplus_usd: 5000 }),
+        }),
+      );
+    });
+
+    // Switching Demo -> Live resets planningUserEditedRef so next planning fetch sends empty {} filters
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Switch to Live Ledger/i })).toBeInTheDocument();
+    });
+    (bridge.callServerTool as ReturnType<typeof vi.fn>).mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('switch_data_mode', { mode: 'live' });
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /Planning/i }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_get_dashboard_state', {
+        tab: 'planning',
+        currency: 'EUR',
+        filters: {},
       });
     });
   });

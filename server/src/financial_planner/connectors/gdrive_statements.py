@@ -171,6 +171,7 @@ def ingest_document_manifest(
                     parser_hint=str(item.get("parser_hint") or "auto"),
                     mime_type=mime_type,
                     default_account_id=item.get("account_id") or item.get("institution_id"),
+                    default_property_id=item.get("property_id"),
                     fx_usd_per_eur=fx_rate,
                     conn=conn,
                 )

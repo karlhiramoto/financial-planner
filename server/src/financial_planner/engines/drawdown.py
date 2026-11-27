@@ -1,0 +1,624 @@
+"""Deterministic Seeded Monte Carlo Retirement Drawdown & Cash-Flow Bridge Engine.
+
+Implements exact specifications from `design/04-financial-engines.md#8`:
+- Seeded `numpy.random.default_rng(seed)` correlated equity/bond real-return Monte Carlo
+- Dual-currency living spend (`USD + EUR * stressed_FX`) with configurable FX stress (±50%)
+- Dynamic income offsets: rental NOI automatically stepping UP in the exact year each
+  rental mortgage pays off (`projected_payoff_date`), plus Social Security & EU Pension
+- Three withdrawal strategies: `fixed_real`, `guardrails` (Guyton-Klinger ±20% WR -> ±10% spend),
+  and `vpw` (Variable Percentage Withdrawal)
+- IRS Uniform Lifetime Table RMDs starting at age 73 on `tax_deferred` balances +
+  tax-bucket withdrawal sequencing (`RMDs -> taxable -> tax_deferred -> eu_pension -> tax_free`)
+- Historical Sequence-of-Returns Stress Tests (1966 Stagflation, 2000 Dot-Com, 2008 GFC, 2022)
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import date
+from typing import Any, Literal
+
+import numpy as np
+
+from ..db.repository import LedgerRepository
+from ..profile import UserProfile
+from .accumulation import _estimate_equity_bond_mix
+from .net_worth import compute_net_worth_summary
+from .real_estate import get_real_estate_summary
+
+VALID_STRATEGIES = {"fixed_real", "guardrails", "vpw"}
+EQUITY_BOND_CORRELATION = 0.20
+
+# IRS Uniform Lifetime Table divisors (SECURE 2.0, RMD starts age 73)
+IRS_UNIFORM_LIFETIME_DIVISORS: dict[int, float] = {
+    73: 26.5, 74: 25.5, 75: 24.6, 76: 23.7, 77: 22.9,
+    78: 22.0, 79: 21.1, 80: 20.2, 81: 19.4, 82: 18.5,
+    83: 17.7, 84: 16.8, 85: 16.0, 86: 15.2, 87: 14.4,
+    88: 13.7, 89: 12.9, 90: 12.2, 91: 11.5, 92: 10.8,
+    93: 10.1, 94: 9.5, 95: 8.9, 96: 8.4, 97: 7.8,
+    98: 7.3, 99: 6.8, 100: 6.4, 101: 6.0, 102: 5.6,
+    103: 5.2, 104: 4.9, 105: 4.6, 106: 4.3, 107: 4.1,
+    108: 3.9, 109: 3.7, 110: 3.5,
+}
+
+# Canonical historical real annual return sequences (equity_real, bond_real)
+HISTORICAL_STRESS_SEQUENCES: list[tuple[str, int, list[tuple[float, float]]]] = [
+    (
+        "1966 Stagflation",
+        1966,
+        [
+            (-0.13, 0.00), (0.20, -0.05), (0.06, -0.03), (-0.13, -0.07), (-0.01, 0.07),
+            (0.10, 0.08), (0.15, 0.02), (-0.21, -0.06), (-0.35, -0.07), (0.28, 0.01),
+            (0.18, 0.10), (-0.13, -0.04), (-0.02, -0.07), (0.05, -0.10), (0.18, -0.11),
+            (-0.13, -0.02), (0.16, 0.25), (0.18, 0.03), (0.02, 0.10), (0.27, 0.18),
+        ],
+    ),
+    (
+        "2000 Dot-Com Crash",
+        2000,
+        [
+            (-0.12, 0.08), (-0.13, 0.07), (-0.24, 0.08), (0.26, 0.02), (0.07, 0.01),
+            (0.01, -0.01), (0.13, 0.02), (0.01, 0.03), (-0.37, 0.05), (0.23, 0.03),
+            (0.13, 0.05), (-0.01, 0.05), (0.14, 0.02), (0.30, -0.03), (0.13, 0.05),
+            (0.01, 0.00), (0.10, 0.01), (0.19, 0.01), (-0.06, -0.02), (0.28, 0.06),
+        ],
+    ),
+    (
+        "2008 Global Financial Crisis",
+        2008,
+        [
+            (-0.37, 0.05), (0.23, 0.03), (0.13, 0.05), (-0.01, 0.05), (0.14, 0.02),
+            (0.30, -0.03), (0.13, 0.05), (0.01, 0.00), (0.10, 0.01), (0.19, 0.01),
+            (-0.06, -0.02), (0.28, 0.06), (0.17, 0.06), (0.20, -0.08), (-0.23, -0.18),
+            (0.22, 0.02), (0.21, -0.01), (0.06, 0.02), (0.06, 0.02), (0.06, 0.02),
+        ],
+    ),
+    (
+        "2022 Bond & Equity Drawdown",
+        2022,
+        [
+            (-0.23, -0.18), (0.22, 0.02), (0.21, -0.01), (0.05, 0.01), (-0.08, -0.02),
+            (0.09, 0.02), (0.07, 0.02), (0.04, 0.02), (-0.05, 0.01), (0.10, 0.02),
+            (0.06, 0.02), (0.05, 0.02), (0.06, 0.02), (0.05, 0.02), (0.06, 0.02),
+        ],
+    ),
+]
+
+ADVISORY_DISCLAIMER = (
+    "Monte Carlo retirement drawdown simulations, RMD projections, mortgage payoff step-ups, and historical "
+    "stress tests are probabilistic planning estimates — not guarantees of future returns or licensed "
+    "financial/tax advice. Consult a qualified financial planner or CPA before setting withdrawal policies."
+)
+
+
+def _validate_finite(name: str, value: Any, *, min_val: float | None = None, max_val: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number.")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite (got {value!r}).")
+    if min_val is not None and num < min_val:
+        raise ValueError(f"{name} must be >= {min_val} (got {num}).")
+    if max_val is not None and num > max_val:
+        raise ValueError(f"{name} must be <= {max_val} (got {num}).")
+    return num
+
+
+def _validate_int(name: str, value: Any, *, min_val: int, max_val: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer between {min_val} and {max_val}.")
+    if value < min_val or value > max_val:
+        raise ValueError(f"{name} must be between {min_val} and {max_val} (got {value}).")
+    return value
+
+
+def _rmd_divisor(age: int) -> float | None:
+    if age < 73:
+        return None
+    if age in IRS_UNIFORM_LIFETIME_DIVISORS:
+        return IRS_UNIFORM_LIFETIME_DIVISORS[age]
+    return max(2.0, 3.5 - 0.1 * (age - 110))
+
+
+def _vpw_rate(remaining_years: int, expected_return: float) -> float:
+    """Exact start-of-year Variable Percentage Withdrawal (annuity-due) rate, bounded in (0, 1]."""
+    n = max(1, remaining_years)
+    r = max(0.01, expected_return)
+    return min(1.0, r / ((1.0 + r) * (1.0 - (1.0 + r) ** (-n))))
+
+
+def _simulate_single_path(
+    *,
+    init_buckets: np.ndarray,  # [taxable, tax_deferred, eu_pension, tax_free]
+    returns: np.ndarray,       # shape (n_years,)
+    ages: list[int],
+    years: list[int],
+    base_spend_usd: float,
+    rental_net_by_year: list[float],
+    pensions_by_year: list[float],
+    payoff_notes_by_year: dict[int, str],
+    strategy: str,
+    mu_port: float,
+    life_expectancy: int,
+) -> tuple[list[float], list[dict[str, Any]], float, int | None]:
+    """Run one deterministic retirement path (used for cashflow bridge and historical stress tests)."""
+    taxable, tax_def, eu_pen, tax_free = [float(x) for x in init_buckets]
+    start_port = taxable + tax_def + eu_pen + tax_free
+    curr_spend = base_spend_usd
+    init_w = max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0]) if ages else 0.0
+    initial_wr = (init_w / start_port) if start_port > 0.0 else 0.04
+    initial_wr = max(0.01, initial_wr)
+
+    balances: list[float] = []
+    bridge: list[dict[str, Any]] = []
+    min_balance = start_port
+    depletion_age: int | None = None
+
+    for idx, (yr, age) in enumerate(zip(years, ages, strict=True)):
+        port = taxable + tax_def + eu_pen + tax_free
+        rental_net = rental_net_by_year[idx]
+        pensions = pensions_by_year[idx]
+        offsets = rental_net + pensions
+
+        if strategy == "fixed_real":
+            target_spend = base_spend_usd
+        elif strategy == "guardrails":
+            if idx > 0 and port > 0.0:
+                curr_w = max(0.0, curr_spend - offsets)
+                curr_wr = curr_w / port
+                if curr_wr > initial_wr * 1.20:
+                    curr_spend = max(base_spend_usd * 0.70, curr_spend * 0.90)
+                elif curr_wr < initial_wr * 0.80:
+                    curr_spend = min(base_spend_usd * 1.30, curr_spend * 1.10)
+            target_spend = curr_spend
+        else:  # vpw (horizon extends 1 year past life_expectancy so portfolio stays positive through final year)
+            vpw_w = port * _vpw_rate(life_expectancy - age + 2, mu_port)
+            target_spend = max(0.0, offsets + vpw_w)
+
+        withdrawal_needed = max(0.0, target_spend - offsets)
+
+        # 1. IRS RMD on tax_deferred starting at age 73
+        div = _rmd_divisor(age)
+        rmd = (tax_def / div) if (div is not None and tax_def > 0.0) else 0.0
+        rmd = min(rmd, tax_def)
+        tax_def -= rmd
+
+        actual_drawn = rmd
+        if rmd >= withdrawal_needed:
+            # Reinvest excess RMD into taxable bucket
+            taxable += rmd - withdrawal_needed
+            rem_need = 0.0
+        else:
+            rem_need = withdrawal_needed - rmd
+
+        # 2. Tax-bucket withdrawal sequencing: taxable -> tax_deferred -> eu_pension -> tax_free
+        take_taxable = min(taxable, rem_need)
+        taxable -= take_taxable
+        rem_need -= take_taxable
+        actual_drawn += take_taxable
+
+        take_def = min(tax_def, rem_need)
+        tax_def -= take_def
+        rem_need -= take_def
+        actual_drawn += take_def
+
+        take_eu = min(eu_pen, rem_need)
+        eu_pen -= take_eu
+        rem_need -= take_eu
+        actual_drawn += take_eu
+
+        take_free = min(tax_free, rem_need)
+        tax_free -= take_free
+        rem_need -= take_free
+        actual_drawn += take_free
+
+        # 3. Apply annual real return
+        growth = max(0.05, 1.0 + float(returns[idx]))
+        taxable *= growth
+        tax_def *= growth
+        eu_pen *= growth
+        tax_free *= growth
+
+        end_port = taxable + tax_def + eu_pen + tax_free
+        balances.append(end_port)
+        if end_port < min_balance:
+            min_balance = end_port
+        if depletion_age is None and (end_port <= 0.01 or rem_need > 1.0):
+            depletion_age = age
+
+        bridge.append(
+            {
+                "year": yr,
+                "age": age,
+                "total_spend_usd": round(target_spend, 2),
+                "rental_net_usd": round(rental_net, 2),
+                "pensions_usd": round(pensions, 2),
+                "rmd_usd": round(rmd, 2),
+                "portfolio_withdrawal_usd": round(min(withdrawal_needed, actual_drawn), 2),
+                "mortgage_payoff_note": payoff_notes_by_year.get(yr),
+            }
+        )
+
+    return balances, bridge, min_balance, depletion_age
+
+
+def simulate_retirement_drawdown(
+    repo: LedgerRepository,
+    profile: UserProfile,
+    *,
+    retirement_age: int | None = None,
+    life_expectancy: int | None = None,
+    annual_spend_usd: float | None = None,
+    annual_spend_eur: float | None = None,
+    strategy: Literal["fixed_real", "guardrails", "vpw"] = "guardrails",
+    runs: int = 2000,
+    seed: int = 42,
+    expected_real_return: float | None = None,
+    fx_stress_pct: float = 0.0,
+) -> dict[str, Any]:
+    """Run seeded Monte Carlo retirement drawdown simulation with mortgage payoffs, RMDs, and stress tests."""
+    pa = profile.planning_assumptions
+    current_age = int(pa.current_age)
+    ret_age = (
+        _validate_int("retirement_age", retirement_age, min_val=18, max_val=109)
+        if retirement_age is not None
+        else int(pa.retirement_age)
+    )
+    life_exp = (
+        _validate_int("life_expectancy", life_expectancy, min_val=19, max_val=110)
+        if life_expectancy is not None
+        else _validate_int("life_expectancy", int(pa.life_expectancy), min_val=19, max_val=110)
+    )
+
+    if current_age < 18 or current_age > ret_age:
+        raise ValueError(f"retirement_age ({ret_age}) must be >= current_age ({current_age}).")
+    if ret_age >= life_exp:
+        raise ValueError(f"life_expectancy ({life_exp}) must be strictly greater than retirement_age ({ret_age}).")
+
+    spend_usd = _validate_finite(
+        "annual_spend_usd",
+        annual_spend_usd if annual_spend_usd is not None else float(pa.annual_spend_usd),
+        min_val=0.0,
+    )
+    spend_eur = _validate_finite(
+        "annual_spend_eur",
+        annual_spend_eur if annual_spend_eur is not None else float(pa.annual_spend_eur),
+        min_val=0.0,
+    )
+    if strategy not in VALID_STRATEGIES:
+        raise ValueError(f"Unsupported strategy '{strategy}'. Expected one of {sorted(VALID_STRATEGIES)}.")
+    n_runs = _validate_int("runs", runs, min_val=100, max_val=10000)
+    seed_val = _validate_int("seed", seed, min_val=0, max_val=2**31 - 1)
+    fx_stress = _validate_finite("fx_stress_pct", fx_stress_pct, min_val=-50.0, max_val=50.0)
+    custom_ret = (
+        _validate_finite("expected_real_return", expected_real_return, min_val=-0.10, max_val=0.25)
+        if expected_real_return is not None
+        else None
+    )
+
+    nw = compute_net_worth_summary(repo, currency="USD", persist_snapshot=False)
+    re_data = get_real_estate_summary(repo, currency="USD")
+    warnings: list[str] = list(re_data.get("warnings") or [])
+
+    base_fx = float(nw["fx_usd_per_eur"])
+    fx_scale = 1.0 + fx_stress / 100.0
+    fx_stressed = base_fx * fx_scale
+
+    # Portfolio asset mix & expected real return / volatility
+    w_eq, w_bond = _estimate_equity_bond_mix(repo)
+    mu_eq = float(pa.expected_equity_return_real)
+    mu_bond = float(pa.expected_bond_return_real)
+    sig_eq = float(pa.equity_volatility)
+    sig_bond = float(pa.bond_volatility)
+    mu_port = custom_ret if custom_ret is not None else (w_eq * mu_eq + w_bond * mu_bond)
+
+    # Current tax-bucket balances compounded deterministically to retirement_age
+    buckets_now = nw.get("tax_buckets_usd") or {}
+    raw_buckets = np.array(
+        [
+            max(0.0, float(buckets_now.get("taxable", 0.0))),
+            max(0.0, float(buckets_now.get("tax_deferred", 0.0))),
+            max(0.0, float(buckets_now.get("eu_pension", 0.0))),
+            max(0.0, float(buckets_now.get("tax_free", 0.0))),
+        ],
+        dtype=np.float64,
+    )
+    # Include liquid cash surplus if brokerage buckets are empty
+    if raw_buckets.sum() <= 0.0 and float(nw["totals"]["brokers_usd"]) > 0.0:
+        raw_buckets[0] = float(nw["totals"]["brokers_usd"])
+
+    years_to_ret = max(0, ret_age - current_age)
+    pre_ret_growth = (1.0 + mu_port) ** years_to_ret
+    init_buckets = raw_buckets * pre_ret_growth
+    starting_portfolio_at_ret = float(init_buckets.sum())
+
+    base_year = date.today().year
+    ret_start_year = base_year + years_to_ret
+    n_years = life_exp - ret_age + 1
+    years = [ret_start_year + i for i in range(n_years)]
+    ages = [ret_age + i for i in range(n_years)]
+
+    # ── Dynamic Rental Net Cash Flow + Mortgage Payoff Inflection Points ──
+    mortgage_payoff_events: list[dict[str, Any]] = []
+    rental_stepups_by_year: dict[int, float] = {}
+    payoff_notes_by_year: dict[int, str] = {}
+
+    base_rental_net_usd = 0.0
+    for prop in re_data["rentals"]:
+        p_ccy = str(prop["currency"]).upper()
+        ccy_factor = fx_scale if p_ccy == "EUR" else 1.0
+        base_rental_net_usd += float(prop["annual_net_cashflow_usd"]) * ccy_factor
+        for m in prop.get("mortgages") or []:
+            # Skip paid-off or non-amortizing mortgages so we never emit phantom payoff step-ups
+            if float(m.get("principal_balance_usd") or 0.0) <= 0.01:
+                continue
+            if m.get("months_remaining") == 0 or m.get("amortizing") is False:
+                continue
+            payoff_str = m.get("projected_payoff_date") or m.get("maturity_date")
+            if not payoff_str:
+                continue
+            try:
+                payoff_yr = int(str(payoff_str)[:4])
+            except ValueError:
+                continue
+            m_ccy = str(m.get("currency") or p_ccy).upper()
+            m_factor = fx_scale if m_ccy == "EUR" else 1.0
+            stepup_usd = 12.0 * float(m.get("monthly_pi_usd") or 0.0) * m_factor
+            if stepup_usd <= 0.0:
+                continue
+            mortgage_payoff_events.append(
+                {
+                    "property_name": str(prop["name"]),
+                    "property_role": str(prop["property_role"]),
+                    "payoff_year": payoff_yr,
+                    "annual_cashflow_stepup_usd": round(stepup_usd, 2),
+                }
+            )
+            rental_stepups_by_year[payoff_yr] = rental_stepups_by_year.get(payoff_yr, 0.0) + stepup_usd
+            note = f"{prop['name']} mortgage paid off (+${stepup_usd:,.0f}/yr rental cash flow)"
+            payoff_notes_by_year[payoff_yr] = (
+                f"{payoff_notes_by_year[payoff_yr]}; {note}" if payoff_yr in payoff_notes_by_year else note
+            )
+
+    for prop in re_data["primary_residences"]:
+        p_ccy = str(prop["currency"]).upper()
+        for m in prop.get("mortgages") or []:
+            if float(m.get("principal_balance_usd") or 0.0) <= 0.01:
+                continue
+            if m.get("months_remaining") == 0 or m.get("amortizing") is False:
+                continue
+            payoff_str = m.get("projected_payoff_date") or m.get("maturity_date")
+            if not payoff_str:
+                continue
+            try:
+                payoff_yr = int(str(payoff_str)[:4])
+            except ValueError:
+                continue
+            m_ccy = str(m.get("currency") or p_ccy).upper()
+            m_factor = fx_scale if m_ccy == "EUR" else 1.0
+            stepup_usd = 12.0 * float(m.get("monthly_pi_usd") or 0.0) * m_factor
+            if stepup_usd <= 0.0:
+                continue
+            mortgage_payoff_events.append(
+                {
+                    "property_name": str(prop["name"]),
+                    "property_role": "primary_residence",
+                    "payoff_year": payoff_yr,
+                    "annual_cashflow_stepup_usd": round(stepup_usd, 2),
+                }
+            )
+            note = f"{prop['name']} primary mortgage paid off (-${stepup_usd:,.0f}/yr housing debt service)"
+            payoff_notes_by_year[payoff_yr] = (
+                f"{payoff_notes_by_year[payoff_yr]}; {note}" if payoff_yr in payoff_notes_by_year else note
+            )
+
+    mortgage_payoff_events.sort(key=lambda e: (e["payoff_year"], e["property_name"]))
+
+    rental_net_by_year: list[float] = []
+    pensions_by_year: list[float] = []
+    for yr, age in zip(years, ages, strict=True):
+        cum_stepup = sum(amt for p_yr, amt in rental_stepups_by_year.items() if p_yr <= yr)
+        rental_net_by_year.append(base_rental_net_usd + cum_stepup)
+
+        pen = 0.0
+        if age >= int(pa.social_security_age):
+            pen += float(pa.social_security_annual_usd)
+        if age >= int(pa.eu_pension_age):
+            pen += float(pa.eu_pension_annual_eur) * fx_stressed
+        pensions_by_year.append(pen)
+
+    base_spend_usd = spend_usd + spend_eur * fx_stressed
+    init_withdrawal = max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0])
+    initial_wr_pct = (init_withdrawal / starting_portfolio_at_ret * 100.0) if starting_portfolio_at_ret > 0.0 else 0.0
+
+    # ── Seeded Correlated Monte Carlo (Vectorized across `n_runs`) ────────
+    rng = np.random.default_rng(seed_val)
+    cov = np.array(
+        [
+            [sig_eq * sig_eq, EQUITY_BOND_CORRELATION * sig_eq * sig_bond],
+            [EQUITY_BOND_CORRELATION * sig_eq * sig_bond, sig_bond * sig_bond],
+        ],
+        dtype=np.float64,
+    )
+    if custom_ret is not None:
+        base_blend = w_eq * mu_eq + w_bond * mu_bond
+        shift = custom_ret - base_blend
+        means = np.array([mu_eq + shift, mu_bond + shift], dtype=np.float64)
+    else:
+        means = np.array([mu_eq, mu_bond], dtype=np.float64)
+
+    draws = rng.multivariate_normal(means, cov, size=(n_runs, n_years))
+    port_returns = np.clip(w_eq * draws[:, :, 0] + w_bond * draws[:, :, 1], -0.85, 2.0)
+
+    taxable = np.full(n_runs, init_buckets[0], dtype=np.float64)
+    tax_def = np.full(n_runs, init_buckets[1], dtype=np.float64)
+    eu_pen = np.full(n_runs, init_buckets[2], dtype=np.float64)
+    tax_free = np.full(n_runs, init_buckets[3], dtype=np.float64)
+    curr_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
+    initial_wr = max(0.01, (init_withdrawal / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.04)
+
+    bal_matrix = np.zeros((n_runs, n_years), dtype=np.float64)
+    survived_mask = np.ones(n_runs, dtype=bool)
+
+    for idx, age in enumerate(ages):
+        port = taxable + tax_def + eu_pen + tax_free
+        offsets = rental_net_by_year[idx] + pensions_by_year[idx]
+
+        if strategy == "fixed_real":
+            target_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
+        elif strategy == "guardrails":
+            if idx > 0:
+                pos = port > 0.0
+                curr_wr = np.zeros(n_runs, dtype=np.float64)
+                curr_wr[pos] = np.maximum(0.0, curr_spend[pos] - offsets) / port[pos]
+                cut = pos & (curr_wr > initial_wr * 1.20)
+                raise_ = pos & (curr_wr < initial_wr * 0.80)
+                curr_spend[cut] = np.maximum(base_spend_usd * 0.70, curr_spend[cut] * 0.90)
+                curr_spend[raise_] = np.minimum(base_spend_usd * 1.30, curr_spend[raise_] * 1.10)
+            target_spend = curr_spend
+        else:  # vpw
+            rate = _vpw_rate(life_exp - age + 2, mu_port)
+            target_spend = np.maximum(0.0, offsets + port * rate)
+
+        w_need = np.maximum(0.0, target_spend - offsets)
+
+        # IRS Uniform Lifetime Table RMD starting at age 73
+        div = _rmd_divisor(age)
+        if div is not None:
+            rmd = np.minimum(tax_def, np.maximum(0.0, tax_def / div))
+            tax_def -= rmd
+        else:
+            rmd = np.zeros(n_runs, dtype=np.float64)
+
+        excess_rmd = np.maximum(0.0, rmd - w_need)
+        taxable += excess_rmd
+        rem = np.maximum(0.0, w_need - rmd)
+
+        # Sequential tax-bucket withdrawal: taxable -> tax_deferred -> eu_pension -> tax_free
+        t_draw = np.minimum(taxable, rem)
+        taxable -= t_draw
+        rem -= t_draw
+
+        d_draw = np.minimum(tax_def, rem)
+        tax_def -= d_draw
+        rem -= d_draw
+
+        e_draw = np.minimum(eu_pen, rem)
+        eu_pen -= e_draw
+        rem -= e_draw
+
+        f_draw = np.minimum(tax_free, rem)
+        tax_free -= f_draw
+        rem -= f_draw
+
+        growth = 1.0 + port_returns[:, idx]
+        taxable *= growth
+        tax_def *= growth
+        eu_pen *= growth
+        tax_free *= growth
+
+        end_port = taxable + tax_def + eu_pen + tax_free
+        bal_matrix[:, idx] = end_port
+        survived_mask &= (rem <= 1.0) & (end_port > 0.01)
+
+    ending_vals = bal_matrix[:, -1]
+    success_prob = float(np.mean(survived_mask) * 100.0)
+    p10_end, p50_end, p90_end = [float(x) for x in np.percentile(ending_vals, [10, 50, 90])]
+
+    trajectories: list[dict[str, Any]] = []
+    for idx, (yr, age) in enumerate(zip(years, ages, strict=True)):
+        p10, p25, p50, p75, p90 = [float(x) for x in np.percentile(bal_matrix[:, idx], [10, 25, 50, 75, 90])]
+        trajectories.append(
+            {
+                "year": yr,
+                "age": age,
+                "p10_usd": round(p10, 2),
+                "p25_usd": round(p25, 2),
+                "p50_usd": round(p50, 2),
+                "p75_usd": round(p75, 2),
+                "p90_usd": round(p90, 2),
+            }
+        )
+
+    # Deterministic median-return yearly cashflow bridge
+    det_returns = np.full(n_years, mu_port, dtype=np.float64)
+    _, cashflow_bridge, _, _ = _simulate_single_path(
+        init_buckets=init_buckets,
+        returns=det_returns,
+        ages=ages,
+        years=years,
+        base_spend_usd=base_spend_usd,
+        rental_net_by_year=rental_net_by_year,
+        pensions_by_year=pensions_by_year,
+        payoff_notes_by_year=payoff_notes_by_year,
+        strategy=strategy,
+        mu_port=mu_port,
+        life_expectancy=life_exp,
+    )
+
+    # Historical Sequence-of-Returns Stress Tests
+    historical_stress: list[dict[str, Any]] = []
+    for scenario_name, start_yr, seq in HISTORICAL_STRESS_SEQUENCES:
+        seq_returns = np.full(n_years, mu_port, dtype=np.float64)
+        for i in range(min(n_years, len(seq))):
+            eq_r, bond_r = seq[i]
+            seq_returns[i] = w_eq * eq_r + w_bond * bond_r
+        path_bals, _, min_bal, dep_age = _simulate_single_path(
+            init_buckets=init_buckets,
+            returns=seq_returns,
+            ages=ages,
+            years=years,
+            base_spend_usd=base_spend_usd,
+            rental_net_by_year=rental_net_by_year,
+            pensions_by_year=pensions_by_year,
+            payoff_notes_by_year=payoff_notes_by_year,
+            strategy=strategy,
+            mu_port=mu_port,
+            life_expectancy=life_exp,
+        )
+        end_b = path_bals[-1] if path_bals else 0.0
+        historical_stress.append(
+            {
+                "scenario": scenario_name,
+                "start_year": start_yr,
+                "survived": bool(dep_age is None and end_b > 0.01),
+                "ending_balance_usd": round(end_b, 2),
+                "min_balance_usd": round(min_bal, 2),
+                "depletion_age": dep_age,
+            }
+        )
+
+    if starting_portfolio_at_ret <= 0.0:
+        warnings.append("Starting investable portfolio is $0; sync broker accounts or load demo data to model drawdown.")
+
+    return {
+        "fx_usd_per_eur": round(base_fx, 6),
+        "inputs": {
+            "current_age": current_age,
+            "retirement_age": ret_age,
+            "life_expectancy": life_exp,
+            "annual_spend_usd": round(spend_usd, 2),
+            "annual_spend_eur": round(spend_eur, 2),
+            "total_annual_spend_usd": round(base_spend_usd, 2),
+            "strategy": strategy,
+            "runs": n_runs,
+            "seed": seed_val,
+            "expected_real_return_pct": round(mu_port * 100.0, 2),
+            "fx_stress_pct": round(fx_stress, 2),
+        },
+        "summary": {
+            "success_probability_pct": round(success_prob, 2),
+            "median_ending_balance_usd": round(p50_end, 2),
+            "p10_ending_balance_usd": round(p10_end, 2),
+            "p90_ending_balance_usd": round(p90_end, 2),
+            "starting_portfolio_at_retirement_usd": round(starting_portfolio_at_ret, 2),
+            "initial_withdrawal_rate_pct": round(initial_wr_pct, 2),
+            "fx_usd_per_eur_stressed": round(fx_stressed, 6),
+            "mortgage_payoff_events": mortgage_payoff_events,
+        },
+        "trajectories": trajectories,
+        "cashflow_bridge": cashflow_bridge,
+        "historical_stress": historical_stress,
+        "warnings": warnings,
+        "advisory_disclaimer": ADVISORY_DISCLAIMER,
+    }

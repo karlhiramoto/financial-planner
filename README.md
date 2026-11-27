@@ -21,6 +21,17 @@ It pairs a local Python MCP server + SQLite ledger with an interactive **Antigra
    - Pull archived PDF/CSV/OFX statements (AppFolio, Propertyware, brokers, mortgages, `1099`/`1098` tax forms) incrementally from linked Google Drive folders (`gdrive readonly`) with `fileId` + `sha256` deduplication and clickable source-document provenance.
    - Guided human-in-the-loop browser statement downloads for portals lacking APIs/MCP (zero password sharing, zero CAPTCHA bypass).
 
+## Implemented Capabilities (All 5 Phases / 8 Live Dashboard Tabs)
+
+1. **Overview & Multi-Currency Net Worth:** Deduplicated USD/EUR net worth, asset breakdown, historical stacked net worth chart, and organic vs. FX attribution.
+2. **Portfolio Analyst & Benchmarks:** Deterministic TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown/underwater curve, Alpha/Beta/Correlation vs. S&P 500, Nasdaq-100, VT, VGK, AGG, 60/40 & custom blends, plus Portfolio X-Ray (MER, yield, currency/geo/sector/concentration).
+3. **Allocation & Tax-Aware Rebalancing:** Drift alerts and strictly read-only rebalancing checklists (`cash_only`, `tax_advantaged_first`, `full_tax_aware`).
+4. **Tax Planning & Tax-Loss Harvesting:** Open taxable lot TLH scanner with US IRS §1091 ±30-day cross-account wash-sale checks (including IRA/Roth permanent disallowance risk per Rev. Rul. 2008-5), exact Spain ±2-calendar-month anti-application rule, ETF swap pairs, Roth conversion ladder, asset location audit, FBAR/PFIC/Modelo 720 watchpoints, and `1099`/`1098`/mortgage PDF parsing.
+5. **Banking & Multi-Currency Spending:** EU PSD2 AIS-only (Enable Banking), US SimpleFIN Bridge, and US Teller.io mTLS connectors; regex categorization rules, ±3-day same-currency & ±3% historical-FX transfer/card-payoff deduplication, monthly/annual recurring subscription detection, and USD/EUR burn & savings rate analytics.
+6. **Real Estate Analytics:** Strict separation of Primary Residence equity/payoff from Managed (AppFolio/Propertyware owner statement PDFs with balance-checksum verification) and Self-Managed rentals (NOI, Cap Rate, ROE, LTV, DSCR, mortgage amortization & payoff dates, clickable Drive PDF provenance).
+7. **Working-Years Accumulation & Retirement Drawdown:** Surplus waterfall, highest-APR mortgage paydown vs. invest comparison, read-only RSU/single-stock diversification schedule, FI/Coast-FI trajectory, and seeded Monte Carlo retirement drawdown (`fixed_real`, Guyton-Klinger `guardrails`, `vpw`) with dual-currency spending, FX stress, rental mortgage payoff step-ups, age-73 RMDs, and 1966/2000/2008/2022 historical stress tests.
+8. **Connections & VPN-Safe Sync:** Country-partitioned on-demand sync (`GLOBAL`, `US`, `ES`, `EU`) with 24h freshness caching, IP pre-flight checks, OS Keyring credential storage bypassing the LLM, linked Google Drive folders, read-only broker connectors (IBKR Flex/MCP, Schwab API/MCP, Robinhood MCP), OFX/CSV/PDF parsers, browser statement fallback, and isolated Demo Mode.
+
 ## Quick Start
 
 ### 1. Build the MCP App UI and Install Server Dependencies
@@ -28,11 +39,11 @@ It pairs a local Python MCP server + SQLite ledger with an interactive **Antigra
 ```powershell
 # Install Python server dependencies
 cd server
-uv sync
+uv sync --extra dev
 
 # Build the single-file MCP App dashboard bundle
 cd ..\ui
-npm install
+npm ci
 npm run build
 ```
 

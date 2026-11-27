@@ -1,0 +1,31 @@
+---
+name: retirement-drawdown
+description: >-
+  Run seeded Monte Carlo retirement drawdown simulations with dual-currency
+  USD/EUR living expenses, FX stress testing, dynamic rental income step-ups
+  when mortgages pay off, Social Security and EU pension claim ages, IRS
+  Uniform Lifetime Table RMDs starting at age 73, tax-bucket withdrawal
+  sequencing, withdrawal strategies (fixed_real, guardrails, vpw), and
+  historical sequence-of-returns stress tests (1966, 2000, 2008, 2022). Use
+  when the user asks about retirement readiness, safe withdrawal rates,
+  drawdown sequencing, or opens the Planning & Drawdown tab.
+---
+
+# Retirement Drawdown & Monte Carlo Workflow (Read-Only)
+
+## Strict Read-Only & Analytical Guardrails
+- **Strictly Read-Only:** Never execute portfolio liquidations, Roth conversions, or pension elections.
+- **Deterministic & Reproducible Math:** Always invoke `simulate_retirement_drawdown` with an explicit deterministic `seed` (default `42`) — never estimate Monte Carlo success probabilities, RMDs, or sequence-of-returns outcomes mentally.
+
+## Procedure
+1. **Run Seeded Retirement Drawdown Simulation:**
+   - Call `simulate_retirement_drawdown(retirement_age=<age>, life_expectancy=<age>, annual_spend_usd=<usd>, annual_spend_eur=<eur>, strategy=<guardrails|fixed_real|vpw>, runs=2000, seed=42, fx_stress_pct=<pct>)`.
+2. **Open Interactive Planning & Drawdown View:**
+   - Call `open_financial_dashboard(tab="planning")` so the user can inspect the Monte Carlo percentile fan chart, yearly cash-flow bridge (with rental mortgage payoff step-ups and RMDs), and historical stress table side-by-side.
+
+## Presenting Structured Findings
+- **Headline Readiness Metrics:** Success Probability %, starting portfolio at retirement, initial withdrawal rate %, and p10 / Median (p50) / p90 ending balances at life expectancy.
+- **Dual-Currency Spending & FX Sensitivity:** State USD + EUR spending assumptions, stressed FX rate, and how Social Security and EU Pension offsets reduce portfolio withdrawals at claim ages.
+- **Mortgage Payoff Inflection Points & RMDs:** Call out exact years when rental or primary-residence mortgages pay off (showing annual rental cash-flow step-ups in the cash-flow bridge) and verify IRS RMDs beginning at age 73 on `tax_deferred` balances.
+- **Withdrawal Strategy & Historical Stress Tests:** Compare outcomes under `guardrails` (Guyton-Klinger), `fixed_real`, or `vpw`, and highlight survival and minimum balances across the 1966 Stagflation, 2000 Dot-Com, 2008 GFC, and 2022 stress sequences.
+- **Disclaimer:** Emphasize that Monte Carlo simulations are probabilistic planning models, not return guarantees or licensed financial/tax advice.
