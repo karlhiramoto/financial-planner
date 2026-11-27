@@ -332,4 +332,4 @@ Provides an immediately runnable, deterministic fictional household for open-sou
 - **11 accounts** covering `taxable`, `traditional_ira`, `roth_ira`, `eu_pension`, `checking` (USD & EUR), `credit_card`, plus a `dedup_group` primary/shadow fixed-yield note pair.
 - **14 holdings** + **6 open tax lots** (including 2 deliberate unrealized loss lots, 1 short-term concentrated lot, and 1 recent IRA DRIP transaction to prove cross-account wash-sale detection).
 - **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, AppFolio-style cash flows), 1 `self_managed_rental` (EUR) + 3 mortgages with relative maturity dates.
-- **23 quarterly historical Net Worth snapshots** (+ live computed today point) + **36 monthly benchmark series** (`^GSPC`, `^NDX`, `VT`, `VGK`) + **90 days of categorized USD/EUR transactions** including paired internal FX transfers.
+- **23 quarterly historical Net Worth snapshots** (+ live computed today point) + **72 monthly benchmark series** (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`) + **90 days of categorized USD/EUR transactions** including paired internal FX transfers.

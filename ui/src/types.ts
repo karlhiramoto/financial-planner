@@ -252,6 +252,14 @@ export type {
   SpendingTabFilters,
 } from './components/SpendingTab';
 
+export type { RealEstateSummaryReport } from './components/RealEstateTab';
+
+export type {
+  AccumulationPlanReport,
+  DrawdownSimulationReport,
+  PlanningTabFilters,
+} from './components/PlanningTab';
+
 export interface HostBridge {
   canMessage: boolean;
   canUpdateContext: boolean;

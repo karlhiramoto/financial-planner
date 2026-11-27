@@ -432,6 +432,174 @@ async def test_phase4_banking_connectors_spending_tool_and_dashboard_state(tmp_p
     assert valid_rule.structured_content["status"] == "saved"
 
 
+async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingestion(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+
+    # 1. get_real_estate_summary separates Primary Residence from Rentals
+    re_res = await mcp.call_tool("get_real_estate_summary", {"currency": "USD"})
+    re_data = re_res.structured_content
+    assert re_data["summary"]["primary_residence_count"] == 1
+    assert re_data["summary"]["rental_count"] == 2
+    assert re_data["primary_residences"][0]["excluded_from_rental_noi"] is True
+    assert re_data["summary"]["rental_annual_noi_usd"] > 0.0
+
+    # 2. simulate_working_years_plan
+    acc_res = await mcp.call_tool(
+        "simulate_working_years_plan",
+        {"monthly_surplus_usd": 4000.0, "horizon_years": 10, "extra_mortgage_usd": 500.0},
+    )
+    acc = acc_res.structured_content
+    assert sum(step["monthly_usd"] for step in acc["waterfall"]) == pytest.approx(4000.0, abs=0.05)
+    assert len(acc["trajectory"]) == 11
+    assert "advisory_disclaimer" in acc
+
+    # 3. simulate_retirement_drawdown (seeded reproducibility + stress tests + mortgage payoffs)
+    dd_args = {
+        "retirement_age": 55,
+        "life_expectancy": 92,
+        "annual_spend_usd": 45000.0,
+        "annual_spend_eur": 42000.0,
+        "strategy": "guardrails",
+        "runs": 500,
+        "seed": 42,
+        "fx_stress_pct": 10.0,
+    }
+    dd1 = (await mcp.call_tool("simulate_retirement_drawdown", dd_args)).structured_content
+    dd2 = (await mcp.call_tool("simulate_retirement_drawdown", dd_args)).structured_content
+    assert dd1["summary"]["success_probability_pct"] == dd2["summary"]["success_probability_pct"]
+    assert dd1["summary"]["median_ending_balance_usd"] == dd2["summary"]["median_ending_balance_usd"]
+    assert len(dd1["historical_stress"]) == 4
+    assert len(dd1["summary"]["mortgage_payoff_events"]) >= 1
+
+    # Omitting annual_spend_eur / life_expectancy defaults to profile.planning_assumptions (matches dashboard)
+    dd_default = (await mcp.call_tool("simulate_retirement_drawdown", {"runs": 200, "seed": 42})).structured_content
+    assert dd_default["inputs"]["annual_spend_eur"] == pytest.approx(runtime.profile.planning_assumptions.annual_spend_eur)
+    assert dd_default["inputs"]["life_expectancy"] == runtime.profile.planning_assumptions.life_expectancy
+
+    # 4. app_get_dashboard_state for real_estate and planning + open_financial_dashboard
+    re_state = (await mcp.call_tool("app_get_dashboard_state", {"tab": "real_estate", "currency": "EUR"})).structured_content
+    assert re_state["real_estate"]["display_currency"] == "EUR"
+
+    plan_state = (
+        await mcp.call_tool(
+            "app_get_dashboard_state",
+            {
+                "tab": "planning",
+                "currency": "EUR",
+                "filters": {
+                    "monthly_surplus_usd": 5000,
+                    "horizon_years": 12,
+                    "extra_mortgage_usd": 300,
+                    "retirement_age": 58,
+                    "life_expectancy": 90,
+                    "annual_spend_usd": 40000,
+                    "annual_spend_eur": 35000,
+                    "strategy": "vpw",
+                    "runs": 500,
+                    "fx_stress_pct": -10,
+                },
+            },
+        )
+    ).structured_content
+    assert plan_state["accumulation"]["summary"]["monthly_surplus_usd"] == pytest.approx(5000.0)
+    assert plan_state["drawdown"]["inputs"]["strategy"] == "vpw"
+    assert plan_state["drawdown"]["inputs"]["retirement_age"] == 58
+
+    dash_re = (await mcp.call_tool("open_financial_dashboard", {"tab": "real_estate"})).structured_content
+    assert "real_estate" in dash_re
+    dash_pl = (await mcp.call_tool("open_financial_dashboard", {"tab": "planning"})).structured_content
+    assert "accumulation" in dash_pl and "drawdown" in dash_pl
+
+    # 5. AppFolio & Propertyware owner statement PDFs dispatch lazily through registry.py and persist to property_cashflows
+    appfolio_pdf = runtime.imports_dir / "2025-08_AppFolio_Owner_Statement.pdf"
+    appfolio_pdf.write_bytes(
+        _make_minimal_pdf_bytes(
+            [
+                "AppFolio Property Manager - Owner Statement",
+                "Statement Period: 2025-08",
+                "Property: Demo Sunbelt Single-Family Rental",
+                "Beginning Reserve Balance: $500.00",
+                "Rent Income: $2,000.00",
+                "Management Fee: $200.00",
+                "Repairs & Maintenance: $150.00",
+                "Owner Draw: $1,650.00",
+                "Ending Reserve Balance: $500.00",
+            ]
+        )
+    )
+    # Propertyware marker ("Portfolio Balance Summary" + "Owner Statement") MUST short-circuit to propertyware_pdf
+    # before AppFolio runs on parser_hint="auto" (zero duplicate upserts!)
+    propware_pdf = runtime.imports_dir / "2025-09_Portfolio_Owner_Statement.pdf"
+    propware_pdf.write_bytes(
+        _make_minimal_pdf_bytes(
+            [
+                "Owner Statement - Portfolio Balance Summary",
+                "Statement Period: 2025-09",
+                "Property: Demo Sunbelt Single-Family Rental",
+                "Beginning Reserve Balance: $500.00",
+                "Gross Rent: $2,100.00",
+                "Management Fee: $210.00",
+                "Repairs & Maintenance: $90.00",
+                "Owner Draw: $1,800.00",
+                "Ending Reserve Balance: $500.00",
+            ]
+        )
+    )
+    ing_res = await mcp.call_tool(
+        "ingest_documents",
+        {
+            "source": "gdrive",
+            "manifest": [
+                {
+                    "file_id": "DRIVE_APPFOLIO_2025_08",
+                    "filename": appfolio_pdf.name,
+                    "mime_type": "application/pdf",
+                    "local_path": str(appfolio_pdf),
+                    "parser_hint": "auto",
+                    "property_id": "demo_us_rental_1",
+                },
+                {
+                    "file_id": "DRIVE_PROPWARE_2025_09",
+                    "filename": propware_pdf.name,
+                    "mime_type": "application/pdf",
+                    "local_path": str(propware_pdf),
+                    "parser_hint": "auto",
+                    "property_id": "demo_us_rental_1",
+                },
+            ],
+        },
+    )
+    assert ing_res.structured_content["parsed"] == 2
+    assert ing_res.structured_content["errors"] == []
+    docs = {d["external_id"]: d for d in runtime.repo.list_ingested_documents(limit=20)}
+    assert docs["DRIVE_APPFOLIO_2025_08"]["parser_used"] == "appfolio_pdf"
+    assert docs["DRIVE_APPFOLIO_2025_08"]["extracted_summary"]["persisted_to_cashflows"] is True
+    assert docs["DRIVE_PROPWARE_2025_09"]["parser_used"] == "propertyware_pdf"
+    assert docs["DRIVE_PROPWARE_2025_09"]["extracted_summary"]["persisted_to_cashflows"] is True
+
+    # Verify zero duplicate upserts on 2025-09 (strictly 1 row) and total months_observed == 3 on demo_us_rental_1
+    with runtime.repo.connect() as conn:
+        sept_rows = conn.execute(
+            "SELECT source FROM property_cashflows WHERE property_id = 'demo_us_rental_1' AND month = '2025-09'"
+        ).fetchall()
+    assert [r["source"] for r in sept_rows] == ["propertyware_pdf"]
+
+    re_after = (await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1"})).structured_content
+    assert re_after["rentals"][0]["months_observed"] == 3
+
+    # 6. Invalid Phase 5 inputs rejected cleanly
+    for bad_filters in (
+        {"runs": 10},
+        {"strategy": "bogus"},
+        {"fx_stress_pct": 99},
+        {"retirement_age": 95, "life_expectancy": 90},
+        {"monthly_surplus_usd": -100},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("app_get_dashboard_state", {"tab": "planning", "filters": bad_filters})
+
+
+
 
 
 

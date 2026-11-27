@@ -1,0 +1,1230 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  AlertTriangle,
+  Compass,
+  Flame,
+  MessageSquare,
+  ShieldCheck,
+  TrendingUp,
+} from 'lucide-react';
+import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
+
+export interface AccumulationPlanReport {
+  inputs: Record<string, unknown>;
+  summary: {
+    current_investable_usd: number;
+    monthly_surplus_usd: number;
+    annual_spend_usd: number;
+    rental_offset_annual_usd: number;
+    fi_target_usd: number;
+    coast_fi_target_usd: number;
+    years_to_fi: number | null;
+    fi_age: number | null;
+    emergency_fund_target_usd: number;
+    emergency_fund_current_usd: number;
+    emergency_fund_gap_usd: number;
+  };
+  waterfall: Array<{
+    step: string;
+    label: string;
+    monthly_usd: number;
+    share_pct: number;
+    note: string;
+  }>;
+  mortgage_vs_invest: {
+    target_mortgage_id: number | string | null;
+    property_name: string | null;
+    mortgage_apr_pct: number | null;
+    extra_monthly_usd: number;
+    interest_saved_usd: number;
+    months_shaved: number;
+    projected_invest_value_usd: number;
+    net_invest_advantage_usd: number;
+    recommendation: string;
+  };
+  diversification_schedule: Array<{
+    ticker: string;
+    name: string;
+    current_weight_pct: number;
+    target_weight_pct: number;
+    excess_value_usd: number;
+    annual_tranches: Array<{
+      year: number;
+      sell_usd: number;
+      est_ltcg_tax_usd: number;
+      post_weight_pct: number;
+    }>;
+  }>;
+  trajectory: Array<{
+    year: number;
+    age: number;
+    projected_portfolio_usd: number;
+    fi_target_usd: number;
+    progress_pct: number;
+  }>;
+  warnings: string[];
+  advisory_disclaimer: string;
+  fx_usd_per_eur?: number;
+}
+
+export interface DrawdownSimulationReport {
+  inputs: Record<string, unknown>;
+  summary: {
+    success_probability_pct: number;
+    median_ending_balance_usd: number;
+    p10_ending_balance_usd: number;
+    p90_ending_balance_usd: number;
+    starting_portfolio_at_retirement_usd: number;
+    initial_withdrawal_rate_pct: number | null;
+    fx_usd_per_eur_stressed: number;
+    mortgage_payoff_events: Array<{
+      property_name: string;
+      property_role: string;
+      payoff_year: number;
+      annual_cashflow_stepup_usd: number;
+    }>;
+  };
+  trajectories: Array<{
+    year: number;
+    age: number;
+    p10_usd: number;
+    p25_usd: number;
+    p50_usd: number;
+    p75_usd: number;
+    p90_usd: number;
+  }>;
+  cashflow_bridge: Array<{
+    year: number;
+    age: number;
+    total_spend_usd: number;
+    rental_net_usd: number;
+    pensions_usd: number;
+    rmd_usd: number;
+    portfolio_withdrawal_usd: number;
+    mortgage_payoff_note: string | null;
+  }>;
+  historical_stress: Array<{
+    scenario: string;
+    start_year: number;
+    survived: boolean;
+    ending_balance_usd: number;
+    min_balance_usd: number;
+    depletion_age: number | null;
+  }>;
+  warnings: string[];
+  advisory_disclaimer: string;
+  fx_usd_per_eur?: number;
+}
+
+export interface PlanningTabFilters {
+  mode: 'accumulation' | 'drawdown';
+  monthly_surplus_usd: number;
+  horizon_years: number;
+  extra_mortgage_usd: number;
+  retirement_age: number;
+  life_expectancy: number;
+  annual_spend_usd: number;
+  annual_spend_eur: number;
+  strategy: 'fixed_real' | 'guardrails' | 'vpw';
+  runs: number;
+  fx_stress_pct: number;
+}
+
+export interface PlanningTabProps {
+  accumulation: AccumulationPlanReport | null;
+  drawdown: DrawdownSimulationReport | null;
+  currency: CurrencyCode;
+  filters: PlanningTabFilters;
+  bridge: HostBridge;
+  onRecalculate: (next: PlanningTabFilters) => Promise<void>;
+}
+
+const DEFAULT_DISCLAIMER =
+  'Planning simulations and Monte Carlo projections are deterministic educational models based on historical/parametric assumptions — not guaranteed future outcomes or licensed financial advice.';
+
+function parseStrictNumber(
+  raw: string,
+  label: string,
+  min: number,
+  max?: number,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { ok: false, error: `${label} is required.` };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return { ok: false, error: `${label} must be a valid number.` };
+  }
+  if (parsed < min) {
+    return { ok: false, error: `${label} must be at least ${min}.` };
+  }
+  if (max !== undefined && parsed > max) {
+    return { ok: false, error: `${label} must be at most ${max}.` };
+  }
+  return { ok: true, value: parsed };
+}
+
+function toDisplayAmount(usdAmount: number, currency: CurrencyCode, fx: number): number {
+  const rate = fx > 0 ? fx : 1.1;
+  return currency === 'EUR' ? usdAmount / rate : usdAmount;
+}
+
+function resolveFx(
+  accumulation: AccumulationPlanReport | null,
+  drawdown: DrawdownSimulationReport | null,
+): number {
+  const candidates = [
+    drawdown?.fx_usd_per_eur,
+    accumulation?.fx_usd_per_eur,
+    typeof drawdown?.inputs?.fx_usd_per_eur === 'number' ? drawdown.inputs.fx_usd_per_eur : undefined,
+    typeof accumulation?.inputs?.fx_usd_per_eur === 'number'
+      ? accumulation.inputs.fx_usd_per_eur
+      : undefined,
+    drawdown?.summary.fx_usd_per_eur_stressed,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+  }
+  return 1.1;
+}
+
+function successBadgeClass(prob: number): string {
+  if (prob >= 85) return 'fp-badge--ok';
+  if (prob >= 70) return 'fp-badge--warn';
+  return 'fp-badge--danger';
+}
+
+function successLabel(prob: number): string {
+  if (prob >= 85) return 'Strong';
+  if (prob >= 70) return 'Moderate';
+  return 'At Risk';
+}
+
+export const PlanningTab: React.FC<PlanningTabProps> = ({
+  accumulation,
+  drawdown,
+  currency,
+  filters,
+  bridge,
+  onRecalculate,
+}) => {
+  const [activeMode, setActiveMode] = useState<'accumulation' | 'drawdown'>(filters.mode);
+
+  // Accumulation inputs
+  const [monthlySurplus, setMonthlySurplus] = useState(String(filters.monthly_surplus_usd));
+  const [horizonYears, setHorizonYears] = useState(String(filters.horizon_years));
+  const [extraMortgage, setExtraMortgage] = useState(String(filters.extra_mortgage_usd));
+
+  // Drawdown inputs
+  const [retirementAge, setRetirementAge] = useState(String(filters.retirement_age));
+  const [lifeExpectancy, setLifeExpectancy] = useState(String(filters.life_expectancy));
+  const [annualSpendUsd, setAnnualSpendUsd] = useState(String(filters.annual_spend_usd));
+  const [annualSpendEur, setAnnualSpendEur] = useState(String(filters.annual_spend_eur));
+  const [strategy, setStrategy] = useState<PlanningTabFilters['strategy']>(filters.strategy);
+  const [runs, setRuns] = useState(String(filters.runs));
+  const [fxStressPct, setFxStressPct] = useState(String(filters.fx_stress_pct));
+
+  const [busy, setBusy] = useState(false);
+  const [busyChat, setBusyChat] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveMode(filters.mode);
+    setMonthlySurplus(String(filters.monthly_surplus_usd));
+    setHorizonYears(String(filters.horizon_years));
+    setExtraMortgage(String(filters.extra_mortgage_usd));
+    setRetirementAge(String(filters.retirement_age));
+    setLifeExpectancy(String(filters.life_expectancy));
+    setAnnualSpendUsd(String(filters.annual_spend_usd));
+    setAnnualSpendEur(String(filters.annual_spend_eur));
+    setStrategy(filters.strategy);
+    setRuns(String(filters.runs));
+    setFxStressPct(String(filters.fx_stress_pct));
+  }, [
+    filters.mode,
+    filters.monthly_surplus_usd,
+    filters.horizon_years,
+    filters.extra_mortgage_usd,
+    filters.retirement_age,
+    filters.life_expectancy,
+    filters.annual_spend_usd,
+    filters.annual_spend_eur,
+    filters.strategy,
+    filters.runs,
+    filters.fx_stress_pct,
+  ]);
+
+  if (!accumulation && !drawdown) {
+    return (
+      <div className="fp-card">
+        <p className="fp-muted">Loading Accumulation & Retirement Drawdown Planning models...</p>
+      </div>
+    );
+  }
+
+  const fx = resolveFx(accumulation, drawdown);
+  const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+  const areInputsModified = (): boolean =>
+    monthlySurplus.trim() !== String(filters.monthly_surplus_usd) ||
+    horizonYears.trim() !== String(filters.horizon_years) ||
+    extraMortgage.trim() !== String(filters.extra_mortgage_usd) ||
+    retirementAge.trim() !== String(filters.retirement_age) ||
+    lifeExpectancy.trim() !== String(filters.life_expectancy) ||
+    annualSpendUsd.trim() !== String(filters.annual_spend_usd) ||
+    annualSpendEur.trim() !== String(filters.annual_spend_eur) ||
+    strategy !== filters.strategy ||
+    runs.trim() !== String(filters.runs) ||
+    fxStressPct.trim() !== String(filters.fx_stress_pct);
+
+  const buildNextFilters = (modeOverride: 'accumulation' | 'drawdown'): PlanningTabFilters | null => {
+    if (modeOverride === 'accumulation') {
+      const surplusRes = parseStrictNumber(monthlySurplus, 'Monthly Surplus (USD)', 0);
+      if (!surplusRes.ok) {
+        setActionError(surplusRes.error);
+        return null;
+      }
+      const horizonRes = parseStrictNumber(horizonYears, 'Horizon (Years)', 1, 50);
+      if (!horizonRes.ok) {
+        setActionError(horizonRes.error);
+        return null;
+      }
+      const extraMtgRes = parseStrictNumber(extraMortgage, 'Extra Mortgage Paydown (USD)', 0);
+      if (!extraMtgRes.ok) {
+        setActionError(extraMtgRes.error);
+        return null;
+      }
+      return {
+        ...filters,
+        mode: 'accumulation',
+        monthly_surplus_usd: surplusRes.value,
+        horizon_years: Math.round(horizonRes.value),
+        extra_mortgage_usd: extraMtgRes.value,
+      };
+    }
+
+    const retAgeRes = parseStrictNumber(retirementAge, 'Retirement Age', 18, 100);
+    if (!retAgeRes.ok) {
+      setActionError(retAgeRes.error);
+      return null;
+    }
+    const lifeExpRes = parseStrictNumber(lifeExpectancy, 'Life Expectancy', 25, 110);
+    if (!lifeExpRes.ok) {
+      setActionError(lifeExpRes.error);
+      return null;
+    }
+    const nextRetirementAge = Math.round(retAgeRes.value);
+    const nextLifeExpectancy = Math.round(lifeExpRes.value);
+    if (nextLifeExpectancy <= nextRetirementAge) {
+      setActionError('Life expectancy must be greater than retirement age.');
+      return null;
+    }
+    const spendUsdRes = parseStrictNumber(annualSpendUsd, 'Annual Spend (USD)', 0);
+    if (!spendUsdRes.ok) {
+      setActionError(spendUsdRes.error);
+      return null;
+    }
+    const spendEurRes = parseStrictNumber(annualSpendEur, 'Annual Spend (EUR)', 0);
+    if (!spendEurRes.ok) {
+      setActionError(spendEurRes.error);
+      return null;
+    }
+    const runsRes = parseStrictNumber(runs, 'Monte Carlo Runs', 100, 10000);
+    if (!runsRes.ok) {
+      setActionError(runsRes.error);
+      return null;
+    }
+    const fxStressRes = parseStrictNumber(fxStressPct, 'FX Stress (%)', -50, 50);
+    if (!fxStressRes.ok) {
+      setActionError(fxStressRes.error);
+      return null;
+    }
+
+    return {
+      ...filters,
+      mode: 'drawdown',
+      retirement_age: nextRetirementAge,
+      life_expectancy: nextLifeExpectancy,
+      annual_spend_usd: spendUsdRes.value,
+      annual_spend_eur: spendEurRes.value,
+      strategy,
+      runs: Math.round(runsRes.value),
+      fx_stress_pct: fxStressRes.value,
+    };
+  };
+
+  const submitPlan = async (modeOverride: 'accumulation' | 'drawdown') => {
+    setActionError(null);
+    const next = buildNextFilters(modeOverride);
+    if (!next) return;
+    setBusy(true);
+    try {
+      await onRecalculate(next);
+    } catch (err) {
+      setActionError(`Could not run planning simulation: ${errMsg(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSwitchMode = async (nextMode: 'accumulation' | 'drawdown') => {
+    setActiveMode(nextMode);
+    setActionError(null);
+    const hasLoadedTarget = nextMode === 'accumulation' ? Boolean(accumulation) : Boolean(drawdown);
+    if (hasLoadedTarget && !areInputsModified()) {
+      return;
+    }
+    await submitPlan(nextMode);
+  };
+
+  const handleSubmitForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitPlan(activeMode);
+  };
+
+  const handleDiscuss = async () => {
+    setBusyChat(true);
+    setActionError(null);
+    try {
+      const ctxParts: string[] = [`Planning Snapshot (mode=${activeMode}, ${currency}, FX ${fx.toFixed(4)}):`];
+      if (accumulation) {
+        const as = accumulation.summary;
+        const yearsToFiText =
+          as.years_to_fi === 0
+            ? 'Reached (0 yrs)'
+            : as.years_to_fi === null
+              ? '> 50 yrs (outside 50y horizon)'
+              : `${as.years_to_fi.toFixed(1)} yrs`;
+        ctxParts.push(
+          `Accumulation: Investable ${formatMoney(as.current_investable_usd, currency, fx)}, Monthly Surplus ${formatMoney(as.monthly_surplus_usd, currency, fx)}, ` +
+            `FI Target ${formatMoney(as.fi_target_usd, currency, fx)} (Coast-FI ${formatMoney(as.coast_fi_target_usd, currency, fx)}), ` +
+            `Years to FI ${yearsToFiText}, ` +
+            `Mortgage-vs-Invest: ${accumulation.mortgage_vs_invest.recommendation}.`,
+        );
+      }
+      if (drawdown) {
+        const ds = drawdown.summary;
+        ctxParts.push(
+          `Drawdown (${filters.strategy}, ${filters.runs} runs, FX stress ${filters.fx_stress_pct}%): ` +
+            `Success ${ds.success_probability_pct.toFixed(1)}%, Median Ending ${formatMoney(ds.median_ending_balance_usd, currency, fx)}, ` +
+            `p10 Ending ${formatMoney(ds.p10_ending_balance_usd, currency, fx)}, Initial WR ${ds.initial_withdrawal_rate_pct !== null ? `${ds.initial_withdrawal_rate_pct.toFixed(2)}%` : '—'}, ` +
+            `Payoff Events: ${ds.mortgage_payoff_events.map((ev) => `${ev.property_name} (${ev.payoff_year})`).join(', ') || 'none'}.`,
+        );
+      }
+
+      if (bridge.canUpdateContext) {
+        await bridge.updateModelContext(ctxParts.join(' '));
+      }
+      if (bridge.canMessage) {
+        const prompt =
+          activeMode === 'accumulation'
+            ? 'Review my working-years accumulation plan: evaluate my monthly savings waterfall, mortgage paydown vs. invest trade-off, RSU/single-stock diversification schedule, and FI / Coast-FI timeline.'
+            : 'Review my retirement drawdown Monte Carlo simulation: evaluate my success probability, dual-currency USD/EUR FX stress exposure, mortgage payoff cash-flow step-ups, RMD tax sequencing, and historical stress-test resilience.';
+        await bridge.sendMessage(prompt);
+      }
+    } catch (err) {
+      setActionError(`Could not send plan to chat: ${errMsg(err)}`);
+    } finally {
+      setBusyChat(false);
+    }
+  };
+
+  const accSummary = accumulation?.summary;
+  const ddSummary = drawdown?.summary;
+
+  const accTrajectoryData = (accumulation?.trajectory || []).map((pt) => ({
+    label: `${pt.year} (${pt.age})`,
+    Portfolio: Math.round(toDisplayAmount(pt.projected_portfolio_usd, currency, fx)),
+    FiTarget: Math.round(toDisplayAmount(pt.fi_target_usd, currency, fx)),
+  }));
+
+  const ddFanData = (drawdown?.trajectories || []).map((pt) => ({
+    label: `${pt.year} (${pt.age})`,
+    p90: Math.round(toDisplayAmount(pt.p90_usd, currency, fx)),
+    p75: Math.round(toDisplayAmount(pt.p75_usd, currency, fx)),
+    p50: Math.round(toDisplayAmount(pt.p50_usd, currency, fx)),
+    p25: Math.round(toDisplayAmount(pt.p25_usd, currency, fx)),
+    p10: Math.round(toDisplayAmount(pt.p10_usd, currency, fx)),
+  }));
+
+  const ddBridgeData = (drawdown?.cashflow_bridge || []).map((pt) => ({
+    label: `${pt.year} (${pt.age})`,
+    RentalNet: Math.round(toDisplayAmount(pt.rental_net_usd, currency, fx)),
+    Pensions: Math.round(toDisplayAmount(pt.pensions_usd, currency, fx)),
+    PortfolioWithdrawal: Math.round(toDisplayAmount(pt.portfolio_withdrawal_usd, currency, fx)),
+  }));
+
+  const activeWarnings =
+    activeMode === 'accumulation' ? accumulation?.warnings || [] : drawdown?.warnings || [];
+  const activeDisclaimer =
+    (activeMode === 'accumulation'
+      ? accumulation?.advisory_disclaimer
+      : drawdown?.advisory_disclaimer) ||
+    accumulation?.advisory_disclaimer ||
+    drawdown?.advisory_disclaimer ||
+    DEFAULT_DISCLAIMER;
+
+  const currencyAxisTick = (v: unknown) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '';
+    const sym = currency === 'EUR' ? '€' : '$';
+    if (Math.abs(n) >= 1_000_000) return `${sym}${(n / 1_000_000).toFixed(1)}M`;
+    if (Math.abs(n) >= 1_000) return `${sym}${Math.round(n / 1_000)}k`;
+    return `${sym}${Math.round(n)}`;
+  };
+
+  const currencyTooltipFmt = (val: unknown) =>
+    typeof val === 'number' && Number.isFinite(val)
+      ? formatSignedCurrency(val, currency, 0)
+      : String(val ?? '—');
+
+  return (
+    <>
+      <div className="fp-card">
+        <div className="fp-card-header">
+          <h3 className="fp-card-title">
+            <Compass size={13} aria-hidden="true" style={{ verticalAlign: 'middle' }} /> Financial
+            Independence & Retirement Planning
+          </h3>
+          <div className="fp-form-row">
+            <span className="fp-badge fp-badge--readonly">
+              <ShieldCheck size={12} aria-hidden="true" /> Read-Only Simulator
+            </span>
+            {bridge.canMessage && (
+              <button
+                type="button"
+                className="fp-btn fp-btn--primary"
+                disabled={busyChat}
+                onClick={handleDiscuss}
+              >
+                <MessageSquare size={13} aria-hidden="true" /> Discuss Plan in Chat
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="fp-form-row" role="group" aria-label="Planning Mode">
+          <button
+            type="button"
+            disabled={busy}
+            aria-pressed={activeMode === 'accumulation'}
+            className={`fp-btn ${activeMode === 'accumulation' ? 'fp-btn--primary' : ''}`}
+            onClick={() => handleSwitchMode('accumulation')}
+          >
+            <TrendingUp size={13} aria-hidden="true" /> Working Years Accumulation
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            aria-pressed={activeMode === 'drawdown'}
+            className={`fp-btn ${activeMode === 'drawdown' ? 'fp-btn--primary' : ''}`}
+            onClick={() => handleSwitchMode('drawdown')}
+          >
+            <Flame size={13} aria-hidden="true" /> Retirement Drawdown
+          </button>
+        </div>
+
+        {activeMode === 'accumulation' ? (
+          <form
+            className="fp-form-row"
+            noValidate
+            onSubmit={handleSubmitForm}
+            aria-label="Accumulation Controls"
+          >
+            <label htmlFor="fp-plan-surplus" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Monthly Surplus (USD):</span>
+              <input
+                id="fp-plan-surplus"
+                type="number"
+                min={0}
+                step={250}
+                className="fp-input"
+                style={{ width: 98 }}
+                value={monthlySurplus}
+                onChange={(e) => setMonthlySurplus(e.target.value)}
+              />
+            </label>
+            <label htmlFor="fp-plan-horizon" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Horizon (Years):</span>
+              <input
+                id="fp-plan-horizon"
+                type="number"
+                min={1}
+                max={50}
+                className="fp-input"
+                style={{ width: 68 }}
+                value={horizonYears}
+                onChange={(e) => setHorizonYears(e.target.value)}
+              />
+            </label>
+            <label htmlFor="fp-plan-extra-mtg" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Extra Mortgage Paydown (USD):</span>
+              <input
+                id="fp-plan-extra-mtg"
+                type="number"
+                min={0}
+                step={100}
+                className="fp-input"
+                style={{ width: 96 }}
+                value={extraMortgage}
+                onChange={(e) => setExtraMortgage(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="fp-btn fp-btn--primary" disabled={busy}>
+              {busy ? 'Calculating...' : 'Recalculate'}
+            </button>
+          </form>
+        ) : (
+          <form
+            className="fp-form-row"
+            noValidate
+            onSubmit={handleSubmitForm}
+            aria-label="Drawdown Controls"
+          >
+            <label htmlFor="fp-plan-ret-age" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Retirement Age:</span>
+              <input
+                id="fp-plan-ret-age"
+                type="number"
+                min={18}
+                max={100}
+                className="fp-input"
+                style={{ width: 64 }}
+                value={retirementAge}
+                onChange={(e) => setRetirementAge(e.target.value)}
+              />
+            </label>
+            <label htmlFor="fp-plan-life-exp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Life Expectancy:</span>
+              <input
+                id="fp-plan-life-exp"
+                type="number"
+                min={25}
+                max={110}
+                className="fp-input"
+                style={{ width: 64 }}
+                value={lifeExpectancy}
+                onChange={(e) => setLifeExpectancy(e.target.value)}
+              />
+            </label>
+            <label htmlFor="fp-plan-spend-usd" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Annual Spend (USD):</span>
+              <input
+                id="fp-plan-spend-usd"
+                type="number"
+                min={0}
+                step={1000}
+                className="fp-input"
+                style={{ width: 98 }}
+                value={annualSpendUsd}
+                onChange={(e) => setAnnualSpendUsd(e.target.value)}
+              />
+            </label>
+            <label htmlFor="fp-plan-spend-eur" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Annual Spend (EUR):</span>
+              <input
+                id="fp-plan-spend-eur"
+                type="number"
+                min={0}
+                step={1000}
+                className="fp-input"
+                style={{ width: 98 }}
+                value={annualSpendEur}
+                onChange={(e) => setAnnualSpendEur(e.target.value)}
+              />
+            </label>
+            <label htmlFor="fp-plan-strategy" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Strategy:</span>
+              <select
+                id="fp-plan-strategy"
+                className="fp-select"
+                value={strategy}
+                onChange={(e) => setStrategy(e.target.value as PlanningTabFilters['strategy'])}
+              >
+                <option value="guardrails">Guardrails (Guyton-Klinger)</option>
+                <option value="fixed_real">Fixed Real (Constant Inflation-Adjusted)</option>
+                <option value="vpw">VPW (Variable Percentage)</option>
+              </select>
+            </label>
+            <label htmlFor="fp-plan-runs" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Monte Carlo Runs:</span>
+              <input
+                id="fp-plan-runs"
+                type="number"
+                min={100}
+                max={10000}
+                step={100}
+                className="fp-input"
+                style={{ width: 82 }}
+                value={runs}
+                onChange={(e) => setRuns(e.target.value)}
+              />
+            </label>
+            <label htmlFor="fp-plan-fx-stress" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">FX Stress (%):</span>
+              <input
+                id="fp-plan-fx-stress"
+                type="number"
+                min={-50}
+                max={50}
+                step={5}
+                className="fp-input"
+                style={{ width: 68 }}
+                value={fxStressPct}
+                onChange={(e) => setFxStressPct(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="fp-btn fp-btn--primary" disabled={busy}>
+              {busy ? 'Simulating...' : 'Run Simulation'}
+            </button>
+          </form>
+        )}
+
+        {actionError && (
+          <div role="alert" className="fp-alert fp-alert--danger">
+            {actionError}
+          </div>
+        )}
+      </div>
+
+      {activeWarnings.length > 0 && (
+        <div className="fp-alert fp-alert--warn">
+          <strong>
+            <AlertTriangle size={13} aria-hidden="true" style={{ verticalAlign: 'middle' }} /> Planning
+            Notes
+          </strong>
+          {activeWarnings.map((w, idx) => (
+            <span key={`${idx}-${w}`} className="fp-muted">
+              • {w}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {activeMode === 'accumulation' && (
+        <>
+          {!accumulation || !accSummary ? (
+            <div className="fp-card">
+              <p className="fp-muted" style={{ margin: 0 }}>
+                Click Recalculate to run the Working Years Accumulation projection.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="fp-grid">
+                <div className="fp-card">
+                  <div className="fp-card-title">Current Investable</div>
+                  <div className="fp-kpi-value">
+                    {formatMoney(accSummary.current_investable_usd, currency, fx)}
+                  </div>
+                  <div className="fp-kpi-sub">
+                    Surplus: {formatMoney(accSummary.monthly_surplus_usd, currency, fx)}/mo
+                  </div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">FI Target (Net of Rental)</div>
+                  <div className="fp-kpi-value">{formatMoney(accSummary.fi_target_usd, currency, fx)}</div>
+                  <div className="fp-kpi-sub">
+                    Spend {formatMoney(accSummary.annual_spend_usd, currency, fx)}/yr − Rental{' '}
+                    {formatMoney(accSummary.rental_offset_annual_usd, currency, fx)}/yr
+                  </div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">Years to FI / FI Age</div>
+                  <div
+                    className="fp-kpi-value"
+                    style={{
+                      color:
+                        accSummary.years_to_fi === null ? 'var(--fp-warning)' : 'var(--fp-success)',
+                    }}
+                  >
+                    {accSummary.years_to_fi === 0
+                      ? 'Reached'
+                      : accSummary.years_to_fi === null
+                        ? '> 50 yrs'
+                        : `${accSummary.years_to_fi.toFixed(1)} yrs`}
+                  </div>
+                  <div className="fp-kpi-sub">
+                    {accSummary.years_to_fi === 0
+                      ? 'FI achieved'
+                      : accSummary.years_to_fi === null
+                        ? 'Outside 50y horizon'
+                        : accSummary.fi_age !== null
+                          ? `Projected FI Age ${Math.round(accSummary.fi_age)}`
+                          : 'Within 50y horizon'}
+                  </div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">Coast-FI Target</div>
+                  <div className="fp-kpi-value">
+                    {formatMoney(accSummary.coast_fi_target_usd, currency, fx)}
+                  </div>
+                  <div className="fp-kpi-sub">
+                    {accSummary.current_investable_usd >= accSummary.coast_fi_target_usd
+                      ? 'Coast-FI Achieved'
+                      : `Gap ${formatMoney(accSummary.coast_fi_target_usd - accSummary.current_investable_usd, currency, fx)}`}
+                  </div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">Emergency Fund</div>
+                  <div className="fp-kpi-value">
+                    {formatMoney(accSummary.emergency_fund_current_usd, currency, fx)}
+                  </div>
+                  <div className="fp-kpi-sub">
+                    Target {formatMoney(accSummary.emergency_fund_target_usd, currency, fx)} •{' '}
+                    {accSummary.emergency_fund_gap_usd > 0
+                      ? `Gap ${formatMoney(accSummary.emergency_fund_gap_usd, currency, fx)}`
+                      : 'Fully Funded'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="fp-grid-2">
+                <div className="fp-card">
+                  <h3 className="fp-card-title">Monthly Surplus Savings Waterfall</h3>
+                  {accumulation.waterfall.length === 0 ? (
+                    <p className="fp-muted" style={{ margin: 0 }}>
+                      Enter a positive monthly surplus to view the priority allocation waterfall.
+                    </p>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {accumulation.waterfall.map((w) => (
+                        <div key={w.step}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                            <strong>{w.label}</strong>
+                            <span className="fp-muted">
+                              {formatMoney(w.monthly_usd, currency, fx)}/mo ({w.share_pct.toFixed(1)}%)
+                            </span>
+                          </div>
+                          <div className="fp-bar-track" aria-hidden="true">
+                            <div
+                              className="fp-bar-fill"
+                              style={{
+                                width: `${w.share_pct > 0 ? Math.min(100, Math.max(2, w.share_pct)) : 0}%`,
+                              }}
+                            />
+                          </div>
+                          {w.note && <div className="fp-kpi-sub">{w.note}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-header">
+                    <h3 className="fp-card-title">Mortgage Paydown vs. Invest Comparison</h3>
+                    {accumulation.mortgage_vs_invest.mortgage_apr_pct !== null && (
+                      <span className="fp-badge">
+                        {accumulation.mortgage_vs_invest.mortgage_apr_pct.toFixed(2)}% APR
+                      </span>
+                    )}
+                  </div>
+                  {!accumulation.mortgage_vs_invest.property_name ? (
+                    <p className="fp-muted" style={{ margin: 0 }}>
+                      {accumulation.mortgage_vs_invest.recommendation ||
+                        'No active mortgage detected for paydown vs. invest comparison.'}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="fp-kpi-sub">
+                        Target Mortgage: <strong>{accumulation.mortgage_vs_invest.property_name}</strong> • Extra{' '}
+                        {formatMoney(accumulation.mortgage_vs_invest.extra_monthly_usd, currency, fx)}/mo
+                      </div>
+                      <div className="fp-grid">
+                        <div className="fp-alert">
+                          <span className="fp-kpi-sub">Interest Saved</span>
+                          <strong>
+                            {formatMoney(accumulation.mortgage_vs_invest.interest_saved_usd, currency, fx)}
+                          </strong>
+                          <span className="fp-kpi-sub">
+                            {accumulation.mortgage_vs_invest.months_shaved} months shaved
+                          </span>
+                        </div>
+                        <div className="fp-alert">
+                          <span className="fp-kpi-sub">Projected Invest Value</span>
+                          <strong>
+                            {formatMoney(
+                              accumulation.mortgage_vs_invest.projected_invest_value_usd,
+                              currency,
+                              fx,
+                            )}
+                          </strong>
+                          <span className="fp-kpi-sub">
+                            Net Adv:{' '}
+                            {formatMoney(
+                              accumulation.mortgage_vs_invest.net_invest_advantage_usd,
+                              currency,
+                              fx,
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="fp-alert">
+                        <strong>Recommendation:</strong>
+                        <span className="fp-muted">{accumulation.mortgage_vs_invest.recommendation}</span>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {accTrajectoryData.length >= 2 && (
+                <div className="fp-card">
+                  <h3 className="fp-card-title">FI Portfolio Trajectory ({currency})</h3>
+                  <div style={{ width: '100%', height: 230 }}>
+                    <ResponsiveContainer>
+                      <AreaChart data={accTrajectoryData}>
+                        <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
+                        <XAxis dataKey="label" tick={{ fontSize: 10 }} />
+                        <YAxis tick={{ fontSize: 10 }} tickFormatter={currencyAxisTick} />
+                        <Tooltip formatter={currencyTooltipFmt} />
+                        <Legend wrapperStyle={{ fontSize: 11 }} />
+                        <Area
+                          type="monotone"
+                          dataKey="Portfolio"
+                          name="Projected Portfolio"
+                          stroke="#0d9488"
+                          fill="#0d9488"
+                          fillOpacity={0.22}
+                          strokeWidth={2}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="FiTarget"
+                          name="FI Target"
+                          stroke="#64748b"
+                          fill="#64748b"
+                          fillOpacity={0.06}
+                          strokeDasharray="4 3"
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              )}
+
+              <div className="fp-card">
+                <div className="fp-card-header">
+                  <h3 className="fp-card-title">
+                    RSU / Single-Stock Diversification Schedule ({accumulation.diversification_schedule.length})
+                  </h3>
+                  <span className="fp-badge fp-badge--readonly">Read-Only Tranche Plan</span>
+                </div>
+
+                {accumulation.diversification_schedule.length === 0 ? (
+                  <p className="fp-muted" style={{ margin: 0 }}>
+                    No single-stock positions currently exceed your concentration limit.
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {accumulation.diversification_schedule.map((item) => (
+                      <div key={item.ticker} className="fp-alert">
+                        <div className="fp-card-header">
+                          <span>
+                            <code>{item.ticker}</code> <strong>{item.name}</strong>
+                          </span>
+                          <span className="fp-badge fp-badge--warn">
+                            {item.current_weight_pct.toFixed(1)}% → {item.target_weight_pct.toFixed(1)}% (Excess{' '}
+                            {formatMoney(item.excess_value_usd, currency, fx)})
+                          </span>
+                        </div>
+                        <div className="fp-table-wrap">
+                          <table className="fp-table">
+                            <thead>
+                              <tr>
+                                <th>Year</th>
+                                <th className="num">Planned Sale</th>
+                                <th className="num">Est. LTCG Tax</th>
+                                <th className="num">Post-Sale Weight</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {item.annual_tranches.map((tr) => (
+                                <tr key={`${item.ticker}-${tr.year}`}>
+                                  <td>
+                                    <strong>{tr.year}</strong>
+                                  </td>
+                                  <td className="num">{formatMoney(tr.sell_usd, currency, fx)}</td>
+                                  <td className="num">{formatMoney(tr.est_ltcg_tax_usd, currency, fx)}</td>
+                                  <td className="num">{tr.post_weight_pct.toFixed(1)}%</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {activeMode === 'drawdown' && (
+        <>
+          {!drawdown || !ddSummary ? (
+            <div className="fp-card">
+              <p className="fp-muted" style={{ margin: 0 }}>
+                Click Run Simulation to model your Retirement Drawdown Monte Carlo plan.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="fp-grid">
+                <div className="fp-card">
+                  <div className="fp-card-header">
+                    <div className="fp-card-title">Success Probability</div>
+                    <span className={`fp-badge ${successBadgeClass(ddSummary.success_probability_pct)}`}>
+                      {successLabel(ddSummary.success_probability_pct)}
+                    </span>
+                  </div>
+                  <div className="fp-kpi-value">{ddSummary.success_probability_pct.toFixed(1)}%</div>
+                  <div className="fp-kpi-sub">
+                    Portfolio &gt; 0 through age{' '}
+                    {typeof drawdown.inputs?.life_expectancy === 'number' &&
+                    Number.isFinite(drawdown.inputs.life_expectancy)
+                      ? drawdown.inputs.life_expectancy
+                      : filters.life_expectancy}
+                  </div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">Median Ending Balance (p50)</div>
+                  <div className="fp-kpi-value">
+                    {formatMoney(ddSummary.median_ending_balance_usd, currency, fx)}
+                  </div>
+                  <div className="fp-kpi-sub">
+                    p90: {formatMoney(ddSummary.p90_ending_balance_usd, currency, fx)}
+                  </div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">p10 Ending Balance</div>
+                  <div
+                    className="fp-kpi-value"
+                    style={{
+                      color: ddSummary.p10_ending_balance_usd > 0 ? 'var(--fp-success)' : 'var(--fp-danger)',
+                    }}
+                  >
+                    {formatMoney(ddSummary.p10_ending_balance_usd, currency, fx)}
+                  </div>
+                  <div className="fp-kpi-sub">10th percentile adverse sequence</div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">Initial Withdrawal Rate</div>
+                  <div className="fp-kpi-value">
+                    {ddSummary.initial_withdrawal_rate_pct !== null
+                      ? `${ddSummary.initial_withdrawal_rate_pct.toFixed(2)}%`
+                      : '—'}
+                  </div>
+                  <div className="fp-kpi-sub">
+                    Start: {formatMoney(ddSummary.starting_portfolio_at_retirement_usd, currency, fx)}
+                  </div>
+                </div>
+
+                <div className="fp-card">
+                  <div className="fp-card-title">Stressed FX & Payoffs</div>
+                  <div className="fp-kpi-value">{ddSummary.fx_usd_per_eur_stressed.toFixed(4)}</div>
+                  <div className="fp-kpi-sub">
+                    {ddSummary.mortgage_payoff_events.length} mortgage payoff step-up
+                    {ddSummary.mortgage_payoff_events.length === 1 ? '' : 's'}
+                  </div>
+                </div>
+              </div>
+
+              {ddSummary.mortgage_payoff_events.length > 0 && (
+                <div className="fp-alert" aria-label="Mortgage Payoff Events">
+                  <strong>Mortgage Payoff Cash-Flow Inflection Points:</strong>
+                  <div className="fp-form-row">
+                    {ddSummary.mortgage_payoff_events.map((ev, idx) => {
+                      const isPrimary = ev.property_role.trim().toLowerCase() === 'primary_residence';
+                      return (
+                        <span
+                          key={`${ev.property_name}-${ev.payoff_year}-${idx}`}
+                          className={`fp-badge ${isPrimary ? 'fp-badge--readonly' : 'fp-badge--ok'}`}
+                        >
+                          {isPrimary
+                            ? `${ev.property_name} (Primary Residence Paid Off ${ev.payoff_year} — Housing Debt Free: ${formatMoney(ev.annual_cashflow_stepup_usd, currency, fx)}/yr P&I)`
+                            : `${ev.property_name} (${ev.payoff_year}): +${formatMoney(ev.annual_cashflow_stepup_usd, currency, fx)}/yr rental step-up`}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="fp-grid-2">
+                <div className="fp-card">
+                  <h3 className="fp-card-title">Monte Carlo Percentile Fan Chart ({currency})</h3>
+                  {ddFanData.length < 2 ? (
+                    <p className="fp-muted" style={{ margin: 0 }}>
+                      Insufficient trajectory points for fan chart.
+                    </p>
+                  ) : (
+                    <div style={{ width: '100%', height: 240 }}>
+                      <ResponsiveContainer>
+                        <AreaChart data={ddFanData}>
+                          <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
+                          <XAxis dataKey="label" tick={{ fontSize: 10 }} />
+                          <YAxis tick={{ fontSize: 10 }} tickFormatter={currencyAxisTick} />
+                          <Tooltip formatter={currencyTooltipFmt} />
+                          <Legend wrapperStyle={{ fontSize: 11 }} />
+                          <Area
+                            type="monotone"
+                            dataKey="p90"
+                            name="p90"
+                            stroke="#0f766e"
+                            fill="#0f766e"
+                            fillOpacity={0.08}
+                            strokeWidth={1.2}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="p75"
+                            name="p75"
+                            stroke="#14b8a6"
+                            fill="#14b8a6"
+                            fillOpacity={0.12}
+                            strokeWidth={1.3}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="p50"
+                            name="p50 (Median)"
+                            stroke="#0d9488"
+                            fill="#0d9488"
+                            fillOpacity={0.18}
+                            strokeWidth={2.4}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="p25"
+                            name="p25"
+                            stroke="#f59e0b"
+                            fill="#f59e0b"
+                            fillOpacity={0.08}
+                            strokeWidth={1.3}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="p10"
+                            name="p10"
+                            stroke="#dc2626"
+                            fill="#dc2626"
+                            fillOpacity={0.06}
+                            strokeDasharray="4 2"
+                            strokeWidth={1.5}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </div>
+
+                <div className="fp-card">
+                  <h3 className="fp-card-title">Yearly Cash-Flow Bridge ({currency})</h3>
+                  {ddBridgeData.length === 0 ? (
+                    <p className="fp-muted" style={{ margin: 0 }}>
+                      No cash-flow bridge points generated.
+                    </p>
+                  ) : (
+                    <div style={{ width: '100%', height: 240 }}>
+                      <ResponsiveContainer>
+                        <BarChart data={ddBridgeData}>
+                          <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
+                          <XAxis dataKey="label" tick={{ fontSize: 10 }} />
+                          <YAxis tick={{ fontSize: 10 }} tickFormatter={currencyAxisTick} />
+                          <Tooltip formatter={currencyTooltipFmt} />
+                          <Legend wrapperStyle={{ fontSize: 11 }} />
+                          <Bar dataKey="RentalNet" name="Rental Net" stackId="bridge" fill="#10b981" />
+                          <Bar dataKey="Pensions" name="Pensions" stackId="bridge" fill="#3b82f6" />
+                          <Bar
+                            dataKey="PortfolioWithdrawal"
+                            name="Portfolio Withdrawal"
+                            stackId="bridge"
+                            fill="#f59e0b"
+                          />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="fp-card">
+                <h3 className="fp-card-title">Historical Sequence Stress Tests</h3>
+                {drawdown.historical_stress.length === 0 ? (
+                  <p className="fp-muted" style={{ margin: 0 }}>
+                    No historical stress-test scenarios returned.
+                  </p>
+                ) : (
+                  <div className="fp-table-wrap">
+                    <table className="fp-table">
+                      <thead>
+                        <tr>
+                          <th>Scenario</th>
+                          <th className="num">Start Year</th>
+                          <th>Outcome</th>
+                          <th className="num">Ending Balance</th>
+                          <th className="num">Minimum Balance</th>
+                          <th className="num">Depletion Age</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {drawdown.historical_stress.map((row) => (
+                          <tr key={`${row.scenario}-${row.start_year}`}>
+                            <td>
+                              <strong>{row.scenario}</strong>
+                            </td>
+                            <td className="num">{row.start_year}</td>
+                            <td>
+                              <span
+                                className={`fp-badge ${
+                                  row.survived ? 'fp-badge--ok' : 'fp-badge--danger'
+                                }`}
+                              >
+                                {row.survived ? 'Survived' : 'Depleted'}
+                              </span>
+                            </td>
+                            <td className="num">{formatMoney(row.ending_balance_usd, currency, fx)}</td>
+                            <td className="num">{formatMoney(row.min_balance_usd, currency, fx)}</td>
+                            <td className="num">{row.depletion_age ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      <div className="fp-alert" role="note" aria-label="Planning Advisory Disclaimer">
+        <span className="fp-muted">{activeDisclaimer}</span>
+      </div>
+    </>
+  );
+};

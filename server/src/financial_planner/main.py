@@ -43,8 +43,11 @@ from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
 from .db.repository import LedgerRepository
 from .demo_seed import seed_demo_data
+from .engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
+from .engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
 from .engines.net_worth import compute_net_worth_summary
+from .engines.real_estate import get_real_estate_summary as compute_real_estate_summary
 from .engines.rebalancer import compute_rebalancing_plan
 from .engines.spending import analyze_spending as compute_spending_analysis
 from .engines.tax_planner import (
@@ -184,6 +187,59 @@ def _parse_optional_tax_year(raw: Any) -> int | None:
     if year < 1900 or year > 2100:
         raise ValueError("tax_year must be between 1900 and 2100.")
     return year
+
+
+def _parse_finite_float(
+    raw: Any,
+    *,
+    field: str,
+    default: float,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    if raw is None:
+        val = default
+    else:
+        if isinstance(raw, bool):
+            raise ValueError(f"{field} must be a finite number, not a boolean.")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} must be a valid number.") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{field} must be a finite number.")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{field} must be >= {min_val}.")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{field} must be <= {max_val}.")
+    return val
+
+
+def _parse_int_range(
+    raw: Any,
+    *,
+    field: str,
+    default: int,
+    min_val: int,
+    max_val: int,
+) -> int:
+    if raw is None:
+        val = default
+    else:
+        if isinstance(raw, bool):
+            raise ValueError(f"{field} must be an integer between {min_val} and {max_val}.")
+        if isinstance(raw, str) and not raw.strip():
+            val = default
+        else:
+            if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+                raise ValueError(f"{field} must be an integer between {min_val} and {max_val}.")
+            try:
+                val = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{field} must be an integer between {min_val} and {max_val}.") from exc
+    if val < min_val or val > max_val:
+        raise ValueError(f"{field} must be between {min_val} and {max_val}.")
+    return val
 
 
 class AppRuntime:
@@ -478,6 +534,32 @@ def create_server(
                 run_pipeline=True,
                 transaction_limit=100,
             )
+        elif tab == "real_estate":
+            structured["real_estate"] = compute_real_estate_summary(
+                runtime.repo,
+                currency=active_ccy,
+            )
+        elif tab == "planning":
+            pa = runtime.profile.planning_assumptions
+            structured["accumulation"] = compute_working_years_plan(
+                runtime.repo,
+                runtime.profile,
+                monthly_surplus_usd=3500.0,
+                horizon_years=10,
+                extra_mortgage_usd=0.0,
+            )
+            structured["drawdown"] = compute_retirement_drawdown(
+                runtime.repo,
+                runtime.profile,
+                retirement_age=int(pa.retirement_age),
+                life_expectancy=int(pa.life_expectancy),
+                annual_spend_usd=float(pa.annual_spend_usd),
+                annual_spend_eur=float(pa.annual_spend_eur),
+                strategy=pa.withdrawal_strategy,
+                runs=2000,
+                seed=42,
+                fx_stress_pct=0.0,
+            )
         totals = nw["totals"]
         summary_text = (
             f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}. "
@@ -594,6 +676,59 @@ def create_server(
             include_pending=include_pending,
             run_pipeline=True,
             transaction_limit=25,
+        )
+
+    @mcp.tool(name="get_real_estate_summary", title="Get Real Estate & Mortgage Analytics")
+    def get_real_estate_summary(
+        property_id: str | None = None,
+        currency: str = "USD",
+    ) -> dict[str, Any]:
+        """Analyze Primary Residence equity/payoff (excluded from rental NOI) and Managed/Self-Managed rental metrics."""
+        return compute_real_estate_summary(
+            runtime.repo,
+            property_id=property_id,
+            currency=currency,
+        )
+
+    @mcp.tool(name="simulate_working_years_plan", title="Simulate Working-Years Accumulation Plan")
+    def simulate_working_years_plan(
+        monthly_surplus_usd: float,
+        horizon_years: int = 10,
+        extra_mortgage_usd: float = 0.0,
+    ) -> dict[str, Any]:
+        """Simulate surplus waterfall, mortgage paydown vs. invest NPV, RSU diversification, and FI/Coast-FI trajectory."""
+        return compute_working_years_plan(
+            runtime.repo,
+            runtime.profile,
+            monthly_surplus_usd=monthly_surplus_usd,
+            horizon_years=horizon_years,
+            extra_mortgage_usd=extra_mortgage_usd,
+        )
+
+    @mcp.tool(name="simulate_retirement_drawdown", title="Simulate Seeded Monte Carlo Retirement Drawdown")
+    def simulate_retirement_drawdown(
+        retirement_age: int | None = None,
+        life_expectancy: int | None = None,
+        annual_spend_usd: float | None = None,
+        annual_spend_eur: float | None = None,
+        strategy: Literal["fixed_real", "guardrails", "vpw"] = "guardrails",
+        runs: int = 2000,
+        seed: int = 42,
+        fx_stress_pct: float = 0.0,
+    ) -> dict[str, Any]:
+        """Run seeded Monte Carlo retirement drawdown with rental mortgage payoff step-ups, age-73 RMDs, and stress tests."""
+        pa = runtime.profile.planning_assumptions
+        return compute_retirement_drawdown(
+            runtime.repo,
+            runtime.profile,
+            retirement_age=retirement_age if retirement_age is not None else int(pa.retirement_age),
+            life_expectancy=life_expectancy if life_expectancy is not None else int(pa.life_expectancy),
+            annual_spend_usd=annual_spend_usd if annual_spend_usd is not None else float(pa.annual_spend_usd),
+            annual_spend_eur=annual_spend_eur if annual_spend_eur is not None else float(pa.annual_spend_eur),
+            strategy=strategy,
+            runs=runs,
+            seed=seed,
+            fx_stress_pct=fx_stress_pct,
         )
 
     @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
@@ -819,6 +954,80 @@ def create_server(
                 include_pending=include_pending,
                 run_pipeline=True,
                 transaction_limit=250,
+            )
+        elif tab == "real_estate":
+            raw_prop_id = f.get("property_id")
+            if raw_prop_id is not None and not isinstance(raw_prop_id, str):
+                raise ValueError("property_id must be a string.")
+            prop_id = raw_prop_id.strip() if isinstance(raw_prop_id, str) and raw_prop_id.strip() else None
+            base_info["real_estate"] = compute_real_estate_summary(
+                runtime.repo,
+                property_id=prop_id,
+                currency=active_ccy,
+            )
+        elif tab == "planning":
+            pa = runtime.profile.planning_assumptions
+            monthly_surplus = _parse_non_negative_float(
+                f.get("monthly_surplus_usd"), field="monthly_surplus_usd", default=3500.0
+            )
+            horizon_years = _parse_int_range(
+                f.get("horizon_years"), field="horizon_years", default=10, min_val=1, max_val=50
+            )
+            extra_mortgage = _parse_non_negative_float(
+                f.get("extra_mortgage_usd"), field="extra_mortgage_usd", default=0.0
+            )
+            retirement_age = _parse_int_range(
+                f.get("retirement_age"),
+                field="retirement_age",
+                default=int(pa.retirement_age),
+                min_val=18,
+                max_val=109,
+            )
+            life_expectancy = _parse_int_range(
+                f.get("life_expectancy"),
+                field="life_expectancy",
+                default=int(pa.life_expectancy),
+                min_val=19,
+                max_val=110,
+            )
+            annual_spend_usd = _parse_non_negative_float(
+                f.get("annual_spend_usd"), field="annual_spend_usd", default=float(pa.annual_spend_usd)
+            )
+            annual_spend_eur = _parse_non_negative_float(
+                f.get("annual_spend_eur"), field="annual_spend_eur", default=float(pa.annual_spend_eur)
+            )
+            raw_strat = f.get("strategy")
+            if raw_strat is None:
+                strat_val: Literal["fixed_real", "guardrails", "vpw"] = pa.withdrawal_strategy
+            elif isinstance(raw_strat, str) and raw_strat.strip().lower() in {"fixed_real", "guardrails", "vpw"}:
+                strat_val = raw_strat.strip().lower()  # type: ignore[assignment]
+            else:
+                raise ValueError(
+                    f"Unsupported strategy '{raw_strat}'. Expected one of ['fixed_real', 'guardrails', 'vpw']."
+                )
+            runs = _parse_int_range(f.get("runs"), field="runs", default=2000, min_val=100, max_val=10000)
+            seed = _parse_int_range(f.get("seed"), field="seed", default=42, min_val=0, max_val=2**31 - 1)
+            fx_stress_pct = _parse_finite_float(
+                f.get("fx_stress_pct"), field="fx_stress_pct", default=0.0, min_val=-50.0, max_val=50.0
+            )
+            base_info["accumulation"] = compute_working_years_plan(
+                runtime.repo,
+                runtime.profile,
+                monthly_surplus_usd=monthly_surplus,
+                horizon_years=horizon_years,
+                extra_mortgage_usd=extra_mortgage,
+            )
+            base_info["drawdown"] = compute_retirement_drawdown(
+                runtime.repo,
+                runtime.profile,
+                retirement_age=retirement_age,
+                life_expectancy=life_expectancy,
+                annual_spend_usd=annual_spend_usd,
+                annual_spend_eur=annual_spend_eur,
+                strategy=strat_val,
+                runs=runs,
+                seed=seed,
+                fx_stress_pct=fx_stress_pct,
             )
         elif tab == "connections":
             base_info["connections"] = _build_connections_payload()

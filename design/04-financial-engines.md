@@ -51,7 +51,7 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
 
 - **Holding Period:** `long_term` if `(as_of_date - acquired_date).days > 365`, else `short_term`.
 - **TLH Opportunity Scanner (`analyze_tax_loss_harvesting`):**
-  - Scans deduplicated open `tax_lots` in `tax_bucket == 'taxable'`, dynamically pricing each lot from the latest deduplicated holding price converted via `repo.convert_to_usd` (skipping missing quotes with explicit warnings), and filters to losses where `unrealized_gain_usd <= -abs(min_loss_usd)` (default \$500) OR `unrealized_gain_pct <= -abs(min_loss_pct)` (default 5%).
+  - Scans deduplicated open `tax_lots` in `tax_bucket == 'taxable'`, dynamically pricing each lot from the latest deduplicated holding price converted via `repo.convert_to_usd` (skipping missing quotes with explicit warnings), validates finite non-negative thresholds (`min_loss_usd >= 0`, `0 <= min_loss_pct <= 100`), and filters to losses where `unrealized_gain_usd <= -min_loss_usd` (default \$500) OR `unrealized_gain_pct <= -min_loss_pct` (default 5%).
   - **US IRS §1091 Cross-Account Wash Sale Check (`US`, `US_ES`):** Queries `transactions` across **ALL active accounts** (including `traditional_ira`, `roth_ira`, `401k`, `eu_pension`, and taxable) for `tx_type IN ('buy', 'dividend')` matching the lot ticker within `[as_of_date - 30d, as_of_date + 30d]`. Distinguishes DRIP acquisitions (`"drip"`/`"reinvest"` or `amount_local < 0`) from plain cash dividends (which do not trigger wash sales). Sets `wash_sale_risk = True`, `conflicting_account_bucket`, `conflicting_transactions`, `safe_after_date = latest_conflict + 31 days`, and warns on IRA/Roth permanent loss disallowance risk (`tax_deferred`/`tax_free`, Rev. Rul. 2008-5).
   - **Spain 2-Month Anti-Application Rule (`ES`, `US_ES`):** Also checks exact **±2 calendar months** (`[add_months(as_of_date, -2), add_months(as_of_date, +2)]`, per Art. 33.5.f LIRPF) for buys/DRIPs of the same ticker (`regla_antiaplicacion_risk = True`, `safe_after_date = max(existing, add_months(latest_es_conflict, 2) + 1 day)`).
   - **Swap-Pair Recommendation & Tax Savings:** Looks up non-substantially-identical replacement ETFs from `profile.swap_pairs[ticker]` and estimates tax savings using `marginal_tax_rate_pct` (default 24%) for short-term lots and `ltcg_tax_rate_pct` (default 15%) for long-term lots.
@@ -74,35 +74,36 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
 
 ## 6. Real Estate Analytics (`engines/real_estate.py`)
 
-- **Primary Residence (`property_role == 'primary_residence'`):** Included in Net Worth equity (`estimated_value - mortgage_principal`) and housing carrying cost / mortgage payoff timeline, **strictly excluded** from rental NOI, Cap Rate, and Cash-on-Cash metrics.
+- **Primary Residence (`property_role == 'primary_residence'`):** Included in Net Worth equity (`estimated_value - mortgage_principal`), annual carrying cost, and mortgage payoff timeline (`excluded_from_rental_noi: True`), **strictly excluded** from rental NOI, Cap Rate, ROE, and DSCR metrics.
 - **Rental Properties (`managed_rental` & `self_managed_rental`):**
+  - Supports three transparent cash-flow bases: `observed_statements` (AppFolio/Propertyware owner statement `property_cashflows` with clickable Drive provenance and checksum status), `bank_transactions` (bank-tagged `property_id` `rent`/`property_expense` rows for self-managed rentals), and `estimated_targets` fallback.
   - $\text{NOI} = \text{Gross Rent} - \text{Vacancy} - \text{Mgmt Fee} - \text{Repairs} - \text{Taxes/Ins/HOA} - \text{Utilities/Other}$
   - $\text{Net Cash Flow} = \text{NOI} - \text{CapEx} - \text{Debt Service}$
   - $\text{Cap Rate} = \text{Annual NOI} / \text{Estimated Value}$
   - $\text{Equity} = \text{Estimated Value} - \text{Mortgage Principal}$; $\text{LTV} = \text{Mortgage Principal} / \text{Estimated Value}$
   - $\text{ROE (Cash-on-Equity)} = \text{Annual Net Cash Flow} / \text{Equity}$; $\text{DSCR} = \text{NOI} / \text{Debt Service}$
-- **Mortgage Amortization Schedule:** Standard monthly payment formula $r_m = \text{APR}/12$, computing monthly interest $I_t = B_{t-1} r_m$, principal $P_t = \text{PI} - I_t$, ending balance $B_t = \max(0, B_{t-1} - P_t)$, and exact projected **payoff month** fed directly into the Retirement Drawdown engine!
+- **Mortgage Amortization Schedule (`compute_amortization_schedule`):** Exact monthly schedule $r_m = \text{APR}/12$, $I_t = B_{t-1} r_m$, $P_t = \min(B_{t-1}, \text{PI} - I_t)$, $B_t = \max(0, B_{t-1} - P_t)$, handling `0%` APR and guarding negative amortization (`monthly_pi <= B_0 r_m` → `amortizing = False`, `projected_payoff_date = None`, explicit warning), feeding projected payoff years directly into the Retirement Drawdown engine.
 
 ## 7. Working-Years Accumulation Engine (`engines/accumulation.py`)
 
-- **Monthly Surplus Waterfall:** Allocates investable surplus in configurable priority order (Emergency Fund floor → Tax-Advantaged Retirement Caps → Taxable / EU Index Allocation → Optional Extra Debt Paydown).
-- **Mortgage Paydown vs. Invest Comparison:** Compares risk-free guaranteed after-tax yield of extra mortgage principal payments against expected after-tax portfolio return across user horizon.
-- **RSU / Single-Stock Diversification Schedule:** Models periodic tranche sales to reduce concentration from current % to target % while estimating annual capital gains tax impact.
-- **FI / Coast-FI Projections:** Projects years to FI target ($\text{Annual Net Spend} / \text{SWR}$) factoring in expected real returns and net rental cash-flow offsets.
+- **Monthly Surplus Waterfall (`simulate_working_years_plan`):** Validates finite non-negative/bounded inputs and allocates monthly surplus in priority order (Emergency Fund gap top-up → Tax-Advantaged Retirement Caps up to \$2,500/mo → Optional Extra Mortgage Paydown → Taxable / EU Index Allocation).
+- **Mortgage Paydown vs. Invest Comparison:** Compares identical monthly cash flows over the exact same terminal horizon `T = horizon_years * 12` using expected **nominal** portfolio return against the highest-APR active mortgage's nominal APR: applies `extra_mortgage_usd` for up to `T` months while balance `> 0`, reinvests freed `monthly_pi + extra_mortgage_usd` through month `T` if paid off early, and compares terminal after-tax net wealth `(invest_after_tax_A - bal_base_T) - (reinvest_after_tax_B - bal_accel_T)`.
+- **RSU / Single-Stock Diversification Schedule:** Read-only multi-year annual tranche schedule reducing concentrated single stocks (`> target_single_stock_pct`, default 10%) with estimated LTCG tax impact.
+- **FI / Coast-FI Projections:** Projects FI target ($\max(0, \text{Annual Spend} - \text{Rental Net Cash Flow}) / \text{SWR}$), Coast-FI target, years to FI, and annual portfolio trajectory.
 
 ## 8. Retirement Drawdown & Monte Carlo Engine (`engines/drawdown.py`)
 
-- **Seeded Monte Carlo Simulator (`runs`: 1,000–10,000, deterministic `seed` for reproducibility):**
-  - Correlated annual real returns drawn from portfolio equity/bond mix (supporting both parametric log-normal and historical block-bootstrap stress modes: 1966 stagflation, 2000 dot-com, 2008 GFC, 2022 bond/equity drawdown).
+- **Seeded Monte Carlo Simulator (`simulate_retirement_drawdown`, `runs`: 100–10,000, deterministic `numpy.random.default_rng(seed)`):**
+  - Correlated annual real returns drawn from portfolio equity/bond mix (`corr = 0.20`), plus 4 canonical historical sequence-of-returns stress tests (1966 Stagflation, 2000 Dot-Com Crash, 2008 GFC, 2022 Bond & Equity Drawdown).
 - **Year-by-Year Cash-Flow Bridge:**
-  - Dual-currency living expense: $\text{Spend}_y = \text{AnnualSpend}_{\text{USD}} + \text{AnnualSpend}_{\text{EUR}} \cdot r_{\text{FX},y}$ (with optional FX stress ±15%).
-  - **Dynamic Income Offsets:** Adds net rental cash flow each year — automatically stepping UP whenever a rental or primary-residence mortgage hits its projected payoff month (`mortgages.maturity_date`)! Adds Social Security / EU Pension starting at configured claim ages.
+  - Dual-currency living expense: $\text{Spend}_y = \text{AnnualSpend}_{\text{USD}} + \text{AnnualSpend}_{\text{EUR}} \cdot r_{\text{FX,stressed}}$ (with configurable `fx_stress_pct` in `[-50, +50]`).
+  - **Dynamic Income Offsets:** Adds net rental cash flow each year — automatically stepping UP in the exact year each rental mortgage hits its projected payoff year (`mortgage_payoff_events`), plus Social Security and EU Pension starting at configured claim ages.
   - **Portfolio Withdrawal Needed:** $W_y = \max(0, \text{Spend}_y - \text{RentalNet}_y - \text{Pensions}_y)$.
 - **Withdrawal Strategies:**
-  1. `fixed_real`: Inflation-adjusted constant spending.
-  2. `guardrails` (Guyton-Klinger): Adjusts spending -10% if withdrawal rate rises 20% above initial rate, +10% if it drops 20% below initial rate.
-  3. `vpw`: Variable Percentage Withdrawal based on remaining horizon and equity/bond allocation.
+  1. `fixed_real`: Inflation-adjusted constant real spending.
+  2. `guardrails` (Guyton-Klinger): Adjusts spending -10% (floor 70% of base) if withdrawal rate rises 20% above initial rate, +10% (ceiling 130% of base) if it drops 20% below initial rate.
+  3. `vpw`: Start-of-year annuity-due Variable Percentage Withdrawal rate based on remaining horizon and expected real return.
 - **Tax-Bucket Sequencing & RMDs:**
-  - Computes annual IRS RMD on `tax_deferred` balances starting at age 73 using IRS Uniform Lifetime Table divisors.
-  - Draws `W_y` in configurable order (default: RMDs first → `taxable` → `tax_deferred` → `eu_pension` → `tax_free` Roth last, with optional Roth conversion gap-filling).
-- **Outputs:** Success probability (% of runs ending `> 0` at `life_expectancy`), 10th / 25th / 50th / 75th / 90th percentile portfolio trajectories, median ending balance, worst-case historical sequence outcome, and yearly cash-flow bridge table.
+  - Computes annual IRS RMD on `tax_deferred` balances starting at age 73 using IRS Uniform Lifetime Table divisors (SECURE 2.0).
+  - Draws `W_y` in tax-aware order: RMDs first → `taxable` → `tax_deferred` → `eu_pension` → `tax_free` (Roth) last.
+- **Outputs:** Success probability (% of runs ending `> 0` at `life_expectancy`), 10th / 25th / 50th / 75th / 90th percentile portfolio trajectories, median/p10/p90 ending balances, mortgage payoff inflection events, historical stress-test table, yearly cash-flow bridge table, and advisory disclaimer.
