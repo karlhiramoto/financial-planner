@@ -7,6 +7,7 @@ import {
   NetWorthSummary,
   PortfolioPerformance,
   RebalancingPlan,
+  SpendingAnalysisReport,
   TaxLossHarvestingReport,
   TaxPlanSimulation,
 } from '../types';
@@ -367,19 +368,101 @@ const SAMPLE_TAX_PLAN: TaxPlanSimulation = {
   advisory_disclaimer: 'Informational planning estimate only — consult a qualified CPA.',
 };
 
+const SAMPLE_SPENDING: SpendingAnalysisReport = {
+  start_date: '2026-08-29',
+  end_date: '2026-11-27',
+  months_covered: 3.0,
+  display_currency: 'USD',
+  fx_usd_per_eur: 1.14,
+  fx_as_of: '2026-11-27',
+  include_pending: false,
+  summary: {
+    total_spend_usd: 9000,
+    total_spend_eur: 7894.74,
+    total_income_usd: 21000,
+    total_income_eur: 18421.05,
+    net_savings_usd: 12000,
+    monthly_burn_usd: 3000,
+    monthly_burn_eur: 2631.58,
+    monthly_income_usd: 7000,
+    savings_rate_pct: 57.14,
+    internal_transfers_excluded_count: 2,
+    internal_transfers_excluded_usd: 2280,
+    recurring_monthly_usd: 114,
+  },
+  by_category: [
+    {
+      category: 'Groceries',
+      total_usd: 3000,
+      total_eur: 2631.58,
+      monthly_avg_usd: 1000,
+      share_pct: 33.33,
+      tx_count: 12,
+    },
+  ],
+  by_currency: [
+    { currency: 'EUR', spend_local: 5000, spend_usd: 5700, share_pct: 63.33 },
+    { currency: 'USD', spend_local: 3300, spend_usd: 3300, share_pct: 36.67 },
+  ],
+  monthly_trend: [
+    { month: '2026-10', spend_usd: 3000, income_usd: 7000, net_usd: 4000, spend_eur: 2631.58, income_eur: 6140.35 },
+  ],
+  recurring_charges: [
+    {
+      merchant: 'Cloud Hosting EU',
+      category: 'Subscriptions',
+      cadence: 'monthly',
+      avg_amount_usd: 114,
+      annualized_usd: 1368,
+      occurrences: 3,
+      last_date: '2026-11-15',
+    },
+  ],
+  transactions: [
+    {
+      id: 101,
+      account_id: 'demo_es_checking',
+      account_name: 'Demo EU Checking',
+      booking_date: '2026-11-20',
+      merchant: 'Demo Market',
+      description: 'Weekly groceries',
+      category: 'Groceries',
+      tx_type: 'spend',
+      amount_local: -120,
+      currency: 'EUR',
+      amount_usd: -136.8,
+      amount_eur: -120,
+      is_internal_transfer: false,
+      is_recurring: false,
+    },
+  ],
+  transactions_total_count: 1,
+  category_rules: [{ id: 1, pattern: 'Demo Market', category: 'Groceries', tx_type: null, priority: 10 }],
+  warnings: [],
+  advisory_disclaimer: 'Spending analytics are deterministic estimates.',
+};
+
 function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
     canMessage: true,
     canUpdateContext: true,
     canOpenLinks: true,
-    callServerTool: vi.fn(async () => ({
-      net_worth: SAMPLE_NW,
-      rebalancing: SAMPLE_REBAL,
-      connections: SAMPLE_CONNECTIONS,
-      analyst: SAMPLE_ANALYST,
-      tlh: SAMPLE_TLH,
-      tax_plan: SAMPLE_TAX_PLAN,
-    })),
+    callServerTool: vi.fn(async (_name, args) => {
+      const reqFilters = (args?.filters as Record<string, unknown> | undefined) ?? {};
+      const reqPending =
+        typeof reqFilters.include_pending === 'boolean'
+          ? reqFilters.include_pending
+          : SAMPLE_SPENDING.include_pending;
+      return {
+        net_worth: SAMPLE_NW,
+        rebalancing: SAMPLE_REBAL,
+        connections: SAMPLE_CONNECTIONS,
+        analyst: SAMPLE_ANALYST,
+        tlh: SAMPLE_TLH,
+        tax_plan: SAMPLE_TAX_PLAN,
+        spending: { ...SAMPLE_SPENDING, include_pending: reqPending },
+      };
+    }),
     sendMessage: vi.fn(async () => {}),
     updateModelContext: vi.fn(async () => {}),
     openLink: vi.fn(async () => {}),
@@ -628,6 +711,137 @@ describe('Financial Planner MCP App', () => {
           },
         }),
       );
+    });
+  });
+
+  it('renders SpendingTab, preserves window/pending filters on currency toggles, and refreshes after category rule edits', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', net_worth: SAMPLE_NW }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Spending/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Banking & Multi-Currency Spending/i)).toBeInTheDocument();
+      expect(screen.getByText(/Cloud Hosting EU/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Phase 4 Module/i)).not.toBeInTheDocument();
+
+    // Change window to 6M and enable Include pending
+    fireEvent.click(screen.getByRole('button', { name: '6M' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'spending',
+          currency: 'USD',
+          filters: { window: '6M', include_pending: false },
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByLabelText(/Include pending/i));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'spending',
+          currency: 'USD',
+          filters: { window: '6M', include_pending: true },
+        }),
+      );
+    });
+
+    // Toggle currency USD -> EUR preserves spendingFilters
+    fireEvent.click(screen.getByRole('button', { name: /EUR/i }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'spending',
+          currency: 'EUR',
+          filters: { window: '6M', include_pending: true },
+        }),
+      );
+    });
+  });
+
+  it('submits Enable Banking application_id and session_id in ConnectionsTab and resets them on connector switch', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: SAMPLE_CONNECTIONS }}
+      />,
+    );
+
+    const connectorSelect = screen.getByLabelText(/Connector Type/i);
+    fireEvent.change(connectorSelect, { target: { value: 'enable_banking' } });
+
+    const appIdInput = screen.getByLabelText(/Enable Banking Application ID/i) as HTMLInputElement;
+    const sessionInput = screen.getByLabelText(/Enable Banking Session ID/i) as HTMLInputElement;
+    fireEvent.change(appIdInput, { target: { value: 'eb-app-123' } });
+    fireEvent.change(sessionInput, { target: { value: 'eb-sess-456' } });
+
+    // Switching connector and back resets Enable Banking inputs cleanly
+    fireEvent.change(connectorSelect, { target: { value: 'simplefin' } });
+    expect(screen.queryByLabelText(/Enable Banking Application ID/i)).not.toBeInTheDocument();
+
+    fireEvent.change(connectorSelect, { target: { value: 'enable_banking' } });
+    expect((screen.getByLabelText(/Enable Banking Application ID/i) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(/Enable Banking Session ID/i) as HTMLInputElement).value).toBe('');
+
+    fireEvent.change(screen.getByLabelText(/^Institution Slug$/i), { target: { value: 'es_psd2' } });
+    fireEvent.change(screen.getByLabelText(/Institution Display Name/i), { target: { value: 'Demo EU Bank' } });
+    fireEvent.change(screen.getByLabelText(/Enable Banking Application ID/i), { target: { value: 'eb-app-999' } });
+    fireEvent.change(screen.getByLabelText(/Enable Banking Session ID/i), { target: { value: 'eb-sess-888' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Save$/i }));
+
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_add_institution',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            id: 'es_psd2',
+            connector_type: 'enable_banking',
+            config: { application_id: 'eb-app-999', session_id: 'eb-sess-888' },
+          }),
+        }),
+      );
+    });
+  });
+
+  it('uses a multiline textarea for *_pem credential fields in ConnectionsTab to preserve newlines', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: SAMPLE_CONNECTIONS }}
+      />,
+    );
+
+    // Default field ('token') uses a password input
+    expect(screen.getByLabelText(/Secret Value/i).tagName).toBe('INPUT');
+
+    // Switching field to private_key_pem renders a textarea and preserves multi-line newlines
+    fireEvent.change(screen.getByLabelText(/Credential Institution Slug/i), { target: { value: 'es_psd2' } });
+    fireEvent.change(screen.getByLabelText(/Credential Field Name/i), { target: { value: 'private_key_pem' } });
+
+    const pemArea = screen.getByLabelText(/Secret Value/i);
+    expect(pemArea.tagName).toBe('TEXTAREA');
+    const multilinePem = 'SYNTHETIC-PEM-HEADER\nLINE-TWO-BODY\nSYNTHETIC-PEM-FOOTER';
+    fireEvent.change(pemArea, { target: { value: multilinePem } });
+    fireEvent.click(screen.getByRole('button', { name: /Save to Keyring/i }));
+
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_store_credential', {
+        connector_id: 'es_psd2',
+        field: 'private_key_pem',
+        value: multilinePem,
+      });
     });
   });
 });

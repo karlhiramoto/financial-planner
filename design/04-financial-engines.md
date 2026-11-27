@@ -63,14 +63,14 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
 
 ## 5. Banking & Credit Card Spending Engine (`engines/spending.py`)
 
-- **Categorization Pipeline:** Applies `category_rules` sorted by `priority ASC` (regex on `merchant` + `description`), falling back to `Uncategorized`.
+- **Categorization Pipeline (`apply_categorization_and_dedup`):** Applies enabled `category_rules` sorted by `priority ASC, id ASC` (case-insensitive regex on `merchant` + `description`, skipping malformed regexes safely), followed by built-in merchant fallback rules for remaining `Uncategorized` rows.
 - **Internal Transfer & Cross-Currency FX Deduplication:**
-  - Automatically flags paired legs across two owned accounts within `±3 days` where:
-    - Same currency: `abs(amount_a + amount_b) <= 0.01`, OR
-    - Cross-currency FX conversion (e.g., USD bank → EUR bank): `amount_a < 0`, `amount_b > 0`, and implied FX rate `abs(amount_a / amount_b)` is within `±3%` of cached `fx_rates` on `booking_date`.
-  - Sets `is_internal_transfer = 1` so transfers, credit-card bill payoffs, and FX moves are **excluded** from true living spend and income!
-- **Recurring Charge Detection:** Groups outflows by normalized merchant; flags `is_recurring = 1` when ≥ 3 occurrences appear with median spacing `27–33 days` (monthly) or `355–375 days` (annual) and amount variance `<= 15%`.
-- **Outputs:** Monthly burn rate (USD & EUR), trailing 3/6/12-month average spend by category, income, and net savings rate `(income - spend) / income`.
+  - Strictly 1-to-1 greedy matching across two distinct owned primary accounts within `±3 days` where:
+    - Same currency: `amount_a * amount_b < 0` and `abs(amount_a + amount_b) <= 0.01` (bank transfers and credit-card bill payoffs), OR
+    - Cross-currency FX conversion (e.g., USD bank → EUR bank): `amount_a < 0`, `amount_b > 0`, and implied FX rate `abs(amount_a / amount_b)` is within `±3%` of nearest historical `fx_rates` on `booking_date`.
+  - Persists `is_internal_transfer = 1` and reciprocal `transfer_pair_tx_id` so transfers, credit-card payoffs, and FX moves are **excluded** from true living spend and income (and counted once in excluded volume).
+- **Recurring Charge Detection:** Groups non-transfer `spend` outflows by normalized merchant & currency; flags `is_recurring = 1` when ≥ 3 occurrences appear with median spacing `27–33 days` (monthly) or `355–375 days` (annual) and every occurrence within `<= 15%` of the median amount.
+- **Spending Report (`analyze_spending`):** Converts transactions using nearest historical `fx_rates`, excludes brokerage trades (`buy`/`sell`/`dividend`/`interest`) and optional `pending` rows unless `include_pending=True`, caps returned transactions via `transaction_limit` (`25` for LLM tool, `250` for UI app tool), and outputs monthly burn rate (USD & EUR), monthly income, net savings, `savings_rate_pct` (`null` when income is 0), category & currency breakdowns, monthly income-vs-spend trend, recurring subscriptions, active `category_rules`, and advisory disclaimer.
 
 ## 6. Real Estate Analytics (`engines/real_estate.py`)
 

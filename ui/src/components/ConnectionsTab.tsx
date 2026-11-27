@@ -42,6 +42,8 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [instVpn, setInstVpn] = useState(true);
   const [instPortal, setInstPortal] = useState('');
   const [instExtraConfig, setInstExtraConfig] = useState('');
+  const [instEnableAppId, setInstEnableAppId] = useState('');
+  const [instEnableSessionId, setInstEnableSessionId] = useState('');
 
   // OS Keyring secret form state (goes directly via app-only tool, never via LLM)
   const [credInst, setCredInst] = useState('');
@@ -117,7 +119,10 @@ export const ConnectionsTab: React.FC<Props> = ({
     setFeedback(null);
     try {
       const extraCfg: Record<string, string> = {};
-      if (instExtraConfig.trim()) {
+      if (instConnector === 'enable_banking') {
+        if (instEnableAppId.trim()) extraCfg.application_id = instEnableAppId.trim();
+        if (instEnableSessionId.trim()) extraCfg.session_id = instEnableSessionId.trim();
+      } else if (instExtraConfig.trim()) {
         if (instConnector === 'ibkr_flex') {
           extraCfg.query_id = instExtraConfig.trim();
         } else if (instConnector.endsWith('_mcp')) {
@@ -139,6 +144,8 @@ export const ConnectionsTab: React.FC<Props> = ({
       setInstName('');
       setInstPortal('');
       setInstExtraConfig('');
+      setInstEnableAppId('');
+      setInstEnableSessionId('');
       setFeedback({ kind: 'status', text: 'Institution saved to local ledger.' });
       await onRefresh();
     } catch (err) {
@@ -463,6 +470,8 @@ export const ConnectionsTab: React.FC<Props> = ({
               onChange={(e) => {
                 setInstConnector(e.target.value);
                 setInstExtraConfig('');
+                setInstEnableAppId('');
+                setInstEnableSessionId('');
               }}
             >
               <option value="ibkr_flex">IBKR Flex Web Service (Read-Only)</option>
@@ -504,6 +513,26 @@ export const ConnectionsTab: React.FC<Props> = ({
                 }
                 value={instExtraConfig}
                 onChange={(e) => setInstExtraConfig(e.target.value)}
+              />
+            </div>
+          )}
+          {instConnector === 'enable_banking' && (
+            <div className="fp-form-row">
+              <input
+                aria-label="Enable Banking Application ID"
+                className="fp-input"
+                style={{ flex: 1 }}
+                placeholder="Optional Enable Banking Application ID (UUID)"
+                value={instEnableAppId}
+                onChange={(e) => setInstEnableAppId(e.target.value)}
+              />
+              <input
+                aria-label="Enable Banking Session ID"
+                className="fp-input"
+                style={{ flex: 1 }}
+                placeholder="Optional Enable Banking Session ID"
+                value={instEnableSessionId}
+                onChange={(e) => setInstEnableSessionId(e.target.value)}
               />
             </div>
           )}
@@ -549,22 +578,37 @@ export const ConnectionsTab: React.FC<Props> = ({
               aria-label="Credential Field Name"
               required
               className="fp-input"
-              placeholder="Field (token / oauth_token_json / client_id / access_url)"
+              placeholder="Field (token / private_key_pem / cert_pem / key_pem / access_url / setup_token)"
               value={credField}
               onChange={(e) => setCredField(e.target.value)}
             />
           </div>
           <div className="fp-form-row">
-            <input
-              type="password"
-              aria-label="Secret Value"
-              required
-              className="fp-input"
-              style={{ flex: 1 }}
-              placeholder="Secret token / URL"
-              value={credValue}
-              onChange={(e) => setCredValue(e.target.value)}
-            />
+            {credField.trim().toLowerCase().endsWith('_pem') ? (
+              <textarea
+                aria-label="Secret Value"
+                required
+                rows={4}
+                autoComplete="off"
+                spellCheck={false}
+                className="fp-input"
+                style={{ flex: 1, fontFamily: 'monospace' }}
+                placeholder="Paste multi-line PEM block (newlines preserved)"
+                value={credValue}
+                onChange={(e) => setCredValue(e.target.value)}
+              />
+            ) : (
+              <input
+                type="password"
+                aria-label="Secret Value"
+                required
+                className="fp-input"
+                style={{ flex: 1 }}
+                placeholder="Secret token / URL"
+                value={credValue}
+                onChange={(e) => setCredValue(e.target.value)}
+              />
+            )}
             <button type="submit" className="fp-btn fp-btn--primary">
               <KeyRound size={13} aria-hidden="true" /> Save to Keyring
             </button>
