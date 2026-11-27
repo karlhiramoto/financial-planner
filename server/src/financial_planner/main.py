@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -41,6 +42,10 @@ from .demo_seed import seed_demo_data
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from .engines.net_worth import compute_net_worth_summary
 from .engines.rebalancer import compute_rebalancing_plan
+from .engines.tax_planner import (
+    analyze_tax_loss_harvesting as compute_tax_loss_harvesting,
+    simulate_tax_plan as compute_tax_plan_simulation,
+)
 from .profile import (
     AllocationTargetConfig,
     GDriveFolderConfig,
@@ -133,6 +138,47 @@ def _validate_portal_url(url: str | None) -> str | None:
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError("portal_url must be a valid http:// or https:// URL")
     return cleaned
+
+
+def _parse_non_negative_float(
+    raw: Any,
+    *,
+    field: str,
+    default: float,
+    max_value: float | None = None,
+) -> float:
+    if raw is None:
+        val = default
+    else:
+        if isinstance(raw, bool):
+            raise ValueError(f"{field} must be a finite number, not a boolean.")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} must be a valid number.") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{field} must be a finite number >= 0.")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{field} must be <= {max_value}.")
+    return val
+
+
+def _parse_optional_tax_year(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("tax_year must be an integer between 1900 and 2100.")
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+        raise ValueError("tax_year must be an integer between 1900 and 2100.")
+    try:
+        year = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("tax_year must be an integer between 1900 and 2100.") from exc
+    if year < 1900 or year > 2100:
+        raise ValueError("tax_year must be between 1900 and 2100.")
+    return year
 
 
 class AppRuntime:
@@ -363,6 +409,15 @@ def create_server(
                 benchmarks=["^GSPC", "^NDX"],
                 currency=active_ccy,
             )
+        elif tab == "tax":
+            structured["tlh"] = compute_tax_loss_harvesting(
+                runtime.repo,
+                runtime.profile,
+            )
+            structured["tax_plan"] = compute_tax_plan_simulation(
+                runtime.repo,
+                runtime.profile,
+            )
         totals = nw["totals"]
         summary_text = (
             f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}. "
@@ -420,6 +475,47 @@ def create_server(
             currency=currency,
             risk_free_rate=risk_free_rate,
             custom_benchmark=custom_benchmark,
+        )
+
+    @mcp.tool(name="analyze_tax_loss_harvesting", title="Analyze Tax-Loss Harvesting & Wash Sales")
+    def analyze_tax_loss_harvesting(
+        min_loss_usd: float = 500.0,
+        min_loss_pct: float = 5.0,
+        tax_residency_pack: str | None = None,
+    ) -> dict[str, Any]:
+        """Scan open taxable lots for read-only TLH opportunities with US §1091 and Spain ±2m wash-sale checks."""
+        validated_min_loss_usd = _parse_non_negative_float(min_loss_usd, field="min_loss_usd", default=500.0)
+        validated_min_loss_pct = _parse_non_negative_float(
+            min_loss_pct, field="min_loss_pct", default=5.0, max_value=100.0
+        )
+        return compute_tax_loss_harvesting(
+            runtime.repo,
+            runtime.profile,
+            min_loss_usd=validated_min_loss_usd,
+            min_loss_pct=validated_min_loss_pct,
+            tax_residency_pack=tax_residency_pack,
+        )
+
+    @mcp.tool(name="simulate_tax_plan", title="Simulate Tax Plan & Roth Conversion Ladder")
+    def simulate_tax_plan(
+        tax_year: int | None = None,
+        roth_conversion_usd: float = 0.0,
+        gain_harvest_target_usd: float = 0.0,
+        tax_residency_pack: str | None = None,
+    ) -> dict[str, Any]:
+        """Simulate YTD realized gains, gain harvesting, Roth ladder, asset location audit, and cross-border watchpoints."""
+        validated_year = _parse_optional_tax_year(tax_year)
+        validated_roth = _parse_non_negative_float(roth_conversion_usd, field="roth_conversion_usd", default=0.0)
+        validated_gain = _parse_non_negative_float(
+            gain_harvest_target_usd, field="gain_harvest_target_usd", default=0.0
+        )
+        return compute_tax_plan_simulation(
+            runtime.repo,
+            runtime.profile,
+            tax_year=validated_year,
+            roth_conversion_usd=validated_roth,
+            gain_harvest_target_usd=validated_gain,
+            tax_residency_pack=tax_residency_pack,
         )
 
     @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
@@ -580,6 +676,40 @@ def create_server(
                 timeframe=tf,
                 benchmarks=bench_list,
                 currency=active_ccy,
+            )
+        elif tab == "tax":
+            min_loss_usd = _parse_non_negative_float(f.get("min_loss_usd"), field="min_loss_usd", default=500.0)
+            min_loss_pct = _parse_non_negative_float(
+                f.get("min_loss_pct"), field="min_loss_pct", default=5.0, max_value=100.0
+            )
+            raw_pack = f.get("tax_residency_pack")
+            if raw_pack is None:
+                pack = None
+            elif isinstance(raw_pack, str):
+                pack = raw_pack.strip().upper() or None
+            else:
+                raise ValueError("tax_residency_pack must be a string.")
+            roth_conversion_usd = _parse_non_negative_float(
+                f.get("roth_conversion_usd"), field="roth_conversion_usd", default=0.0
+            )
+            gain_harvest_target_usd = _parse_non_negative_float(
+                f.get("gain_harvest_target_usd"), field="gain_harvest_target_usd", default=0.0
+            )
+            tax_year = _parse_optional_tax_year(f.get("tax_year"))
+            base_info["tlh"] = compute_tax_loss_harvesting(
+                runtime.repo,
+                runtime.profile,
+                min_loss_usd=min_loss_usd,
+                min_loss_pct=min_loss_pct,
+                tax_residency_pack=pack,
+            )
+            base_info["tax_plan"] = compute_tax_plan_simulation(
+                runtime.repo,
+                runtime.profile,
+                tax_year=tax_year,
+                roth_conversion_usd=roth_conversion_usd,
+                gain_harvest_target_usd=gain_harvest_target_usd,
+                tax_residency_pack=pack,
             )
         elif tab == "connections":
             base_info["connections"] = _build_connections_payload()

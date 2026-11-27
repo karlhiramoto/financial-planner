@@ -219,6 +219,12 @@ def test_parse_number_us_thousands_eu_decimals_and_masking_regressions(tmp_path:
     assert parse_number("1.234,56") == 1234.56
     assert parse_number("120,50") == 120.5
     assert parse_number("1,234", eu_locale=True) == 1.234
+    # Accounting parentheses with leading/trailing currency symbols + EU mortgage decimals
+    assert parse_number("($450.00)") == -450.0
+    assert parse_number("$(1,200.00)") == -1200.0
+    assert parse_number("(165.000,00 €)") == -165000.0
+    assert parse_number("165.000,00 €") == 165000.0
+    assert parse_number("$1250.50") == 1250.50
 
     # S10 regressions: masking hyphenated/alphanumeric/IBAN accounts + EU DD/MM/YYYY dates
     assert mask_account_identifier("1234-5678", prefix="broker") == "broker_5678"

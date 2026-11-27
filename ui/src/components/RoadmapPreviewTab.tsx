@@ -9,13 +9,6 @@ interface Props {
 }
 
 const TAB_DESCRIPTIONS: Record<string, { title: string; phase: string; summary: string; prompt: string }> = {
-  tax: {
-    title: 'Tax Planning & Tax-Loss Harvesting',
-    phase: 'Phase 3',
-    summary:
-      'Tax-lot ledger, automated TLH scanner with US 30-day cross-account wash-sale guard (including IRAs) & optional Spain 2-month anti-application rule, ETF swap pairs, Roth ladder & Drive 1099 ingestion.',
-    prompt: 'Review my open tax lots and discuss tax-loss harvesting and asset location priorities.',
-  },
   spending: {
     title: 'Multi-Currency Spending & Cash Flow',
     phase: 'Phase 4',

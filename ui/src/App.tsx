@@ -20,6 +20,7 @@ import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
 import { OverviewTab } from './components/OverviewTab';
 import { RoadmapPreviewTab } from './components/RoadmapPreviewTab';
+import { TaxTab } from './components/TaxTab';
 import {
   ConnectionsPayload,
   CurrencyCode,
@@ -28,6 +29,9 @@ import {
   PortfolioPerformance,
   RebalancingPlan,
   TabId,
+  TaxLossHarvestingReport,
+  TaxPlanSimulation,
+  TaxTabFilters,
   TimeframeId,
 } from './types';
 
@@ -42,7 +46,22 @@ interface AppProps {
     rebalancing?: RebalancingPlan;
     connections?: ConnectionsPayload;
     analyst?: PortfolioPerformance;
+    tlh?: TaxLossHarvestingReport;
+    tax_plan?: TaxPlanSimulation;
   };
+}
+
+function buildTaxFiltersArg(f: TaxTabFilters): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    min_loss_usd: f.min_loss_usd,
+    min_loss_pct: f.min_loss_pct,
+    roth_conversion_usd: f.roth_conversion_usd,
+    gain_harvest_target_usd: f.gain_harvest_target_usd,
+  };
+  if (f.tax_residency_pack) {
+    out.tax_residency_pack = f.tax_residency_pack;
+  }
+  return out;
 }
 
 const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
@@ -99,6 +118,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [rebalancing, setRebalancing] = useState<RebalancingPlan | null>(initialState?.rebalancing || null);
   const [connections, setConnections] = useState<ConnectionsPayload | null>(initialState?.connections || null);
   const [analyst, setAnalyst] = useState<PortfolioPerformance | null>(initialState?.analyst || null);
+  const [tlh, setTlh] = useState<TaxLossHarvestingReport | null>(initialState?.tlh || null);
+  const [taxPlan, setTaxPlan] = useState<TaxPlanSimulation | null>(initialState?.tax_plan || null);
   const [previewMeta, setPreviewMeta] = useState<Record<string, unknown>>({});
   const [allocationFilters, setAllocationFilters] = useState<{
     contribution_usd: number;
@@ -115,6 +136,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     benchmarks:
       initialState?.analyst?.benchmarks.map((b) => b.symbol) ?? ['^GSPC', '^NDX'],
   });
+  const [taxFilters, setTaxFilters] = useState<TaxTabFilters>({
+    min_loss_usd: initialState?.tlh?.min_loss_usd ?? 500,
+    min_loss_pct: initialState?.tlh?.min_loss_pct ?? 5,
+    tax_residency_pack:
+      initialState?.tlh?.tax_residency_pack ?? initialState?.tax_plan?.tax_residency_pack ?? '',
+    roth_conversion_usd:
+      initialState?.tax_plan?.roth_conversion_plan?.requested_conversion_usd ?? 0,
+    gain_harvest_target_usd: 0,
+  });
   const [canMessage, setCanMessage] = useState<boolean>(testBridge?.canMessage ?? false);
   const [canUpdateContext, setCanUpdateContext] = useState<boolean>(testBridge?.canUpdateContext ?? false);
   const [canOpenLinks, setCanOpenLinks] = useState<boolean>(testBridge?.canOpenLinks ?? false);
@@ -124,7 +154,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const appRef = useRef<McpApp | null>(null);
   const requestSeqRef = useRef<number>(0);
   const receivedToolResultRef = useRef<boolean>(
-    Boolean(initialState?.net_worth || initialState?.rebalancing || initialState?.connections || initialState?.analyst),
+    Boolean(
+      initialState?.net_worth ||
+        initialState?.rebalancing ||
+        initialState?.connections ||
+        initialState?.analyst ||
+        initialState?.tlh ||
+        initialState?.tax_plan,
+    ),
   );
 
   const applyPayload = useCallback((data: Record<string, unknown>) => {
@@ -144,6 +181,22 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setAnalystFilters((prev) => ({
         timeframe: perf.timeframe,
         benchmarks: perf.benchmarks.length > 0 ? perf.benchmarks.map((b) => b.symbol) : prev.benchmarks,
+      }));
+    }
+    if (data.tlh && typeof data.tlh === 'object') {
+      const report = data.tlh as TaxLossHarvestingReport;
+      setTlh(report);
+      setTaxFilters((prev) => ({
+        ...prev,
+        tax_residency_pack: prev.tax_residency_pack || report.tax_residency_pack,
+      }));
+    }
+    if (data.tax_plan && typeof data.tax_plan === 'object') {
+      const plan = data.tax_plan as TaxPlanSimulation;
+      setTaxPlan(plan);
+      setTaxFilters((prev) => ({
+        ...prev,
+        tax_residency_pack: prev.tax_residency_pack || plan.tax_residency_pack,
       }));
     }
     setPreviewMeta(data);
@@ -192,7 +245,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             ? { ...allocationFilters }
             : tab === 'analyst'
               ? { ...analystFilters }
-              : {});
+              : tab === 'tax'
+                ? buildTaxFiltersArg(taxFilters)
+                : {});
         const args: Record<string, unknown> = { tab, filters: effectiveFilters };
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
@@ -203,7 +258,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         setErrorBanner(`Unable to load ${tab} data: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [bridge, applyPayload, allocationFilters, analystFilters],
+    [bridge, applyPayload, allocationFilters, analystFilters, taxFilters],
   );
 
   useEffect(() => {
@@ -420,10 +475,25 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           />
         )}
 
+        {activeTab === 'tax' && (
+          <TaxTab
+            tlh={tlh}
+            taxPlan={taxPlan}
+            currency={currency}
+            filters={taxFilters}
+            bridge={bridge}
+            onRecalculate={async (next) => {
+              setTaxFilters(next);
+              await fetchTabState('tax', currency, buildTaxFiltersArg(next));
+            }}
+          />
+        )}
+
         {activeTab !== 'overview' &&
           activeTab !== 'allocation' &&
           activeTab !== 'connections' &&
-          activeTab !== 'analyst' && (
+          activeTab !== 'analyst' &&
+          activeTab !== 'tax' && (
             <RoadmapPreviewTab tab={activeTab} bridge={bridge} metadata={previewMeta} />
           )}
       </main>

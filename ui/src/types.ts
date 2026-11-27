@@ -241,6 +241,12 @@ export interface PortfolioPerformance {
   advisory_disclaimer: string;
 }
 
+export type {
+  TaxLossHarvestingReport,
+  TaxPlanSimulation,
+  TaxTabFilters,
+} from './components/TaxTab';
+
 export interface HostBridge {
   canMessage: boolean;
   canUpdateContext: boolean;

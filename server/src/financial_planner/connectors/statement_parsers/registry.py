@@ -1,4 +1,4 @@
-"""Statement parser dispatch registry (routes OFX/QFX, CSV/TSV, and future PDF parsers)."""
+"""Statement parser dispatch registry (routes PDF tax/mortgage, OFX/QFX, and CSV/TSV parsers)."""
 
 from __future__ import annotations
 
@@ -8,14 +8,31 @@ from typing import Any
 
 from ...db.repository import LedgerRepository
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
+from .mortgage_tax_pdf import parse_mortgage_or_tax_pdf
 
 TEXT_STATEMENT_EXTENSIONS = {".csv", ".tsv", ".txt"}
+
+
+def _read_header_bytes(path: Path, max_bytes: int) -> bytes:
+    """Read at most `max_bytes` from `path` without loading the full file into memory."""
+    with path.open("rb") as fh:
+        return fh.read(max_bytes)
+
+
+def _is_pdf_file(path: Path, suffix: str, mime_l: str) -> bool:
+    """Return True if the file is a PDF by extension, MIME type, or magic header."""
+    if suffix == ".pdf" or "pdf" in mime_l:
+        return True
+    try:
+        return _read_header_bytes(path, 5) == b"%PDF-"
+    except OSError:
+        return False
 
 
 def _is_binary_file(path: Path) -> bool:
     """Return True if the file header contains NUL bytes or ZIP/PDF binary magic signatures."""
     try:
-        head = path.read_bytes()[:1024]
+        head = _read_header_bytes(path, 1024)
     except OSError:
         return True
     if b"\x00" in head:
@@ -41,15 +58,28 @@ def dispatch_statement_parser(
     mime_l = (mime_type or "").lower()
     hint = (parser_hint or "auto").lower()
 
-    # Never attempt text-based OFX/CSV parsing on binary files (PDF, XLSX, images, ZIP)
+    # 1. PDF statements (1099-DIV/INT/B, 1098, mortgage servicer) — dispatched before binary rejection;
+    # unrecognized or malformed PDFs return None and queue cleanly into `needs_review`.
+    if _is_pdf_file(path, suffix, mime_l):
+        return parse_mortgage_or_tax_pdf(
+            path,
+            repo,
+            document_id=document_id,
+            parser_hint=hint,
+            default_account_id=default_account_id,
+            fx_usd_per_eur=fx_usd_per_eur,
+            conn=conn,
+        )
+
+    # Never attempt text-based OFX/CSV parsing on binary files (XLSX, images, ZIP, etc.)
     if _is_binary_file(path):
         return None
 
-    # 1. OFX / QFX statements (by extension, MIME, or file header sniff)
+    # 2. OFX / QFX statements (by extension, MIME, or file header sniff)
     is_ofx = suffix in {".ofx", ".qfx"} or "ofx" in mime_l or "qfx" in mime_l
     if not is_ofx:
         try:
-            head = path.read_bytes()[:512].decode("utf-8", errors="ignore").upper()
+            head = _read_header_bytes(path, 512).decode("utf-8", errors="ignore").upper()
             if "<OFX>" in head or "OFXHEADER:" in head:
                 is_ofx = True
         except OSError:
@@ -64,7 +94,7 @@ def dispatch_statement_parser(
             conn=conn,
         )
 
-    # 2. Brokerage or bank CSV/TSV statements
+    # 3. Brokerage or bank CSV/TSV statements
     if suffix in TEXT_STATEMENT_EXTENSIONS or "csv" in mime_l or "tab-separated" in mime_l:
         return parse_broker_or_bank_csv(
             path,
@@ -75,5 +105,5 @@ def dispatch_statement_parser(
             conn=conn,
         )
 
-    # 3. Unrecognized formats fall back to `needs_review` queue
+    # 4. Unrecognized formats fall back to `needs_review` queue
     return None
