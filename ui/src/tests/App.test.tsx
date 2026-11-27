@@ -1,7 +1,15 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App, extractStructured } from '../App';
-import { ConnectionsPayload, HostBridge, NetWorthSummary, PortfolioPerformance, RebalancingPlan } from '../types';
+import {
+  ConnectionsPayload,
+  HostBridge,
+  NetWorthSummary,
+  PortfolioPerformance,
+  RebalancingPlan,
+  TaxLossHarvestingReport,
+  TaxPlanSimulation,
+} from '../types';
 
 const SAMPLE_NW: NetWorthSummary = {
   as_of_date: '2026-11-27',
@@ -243,6 +251,122 @@ const SAMPLE_ANALYST: PortfolioPerformance = {
   advisory_disclaimer: 'Analytical planning estimates only.',
 };
 
+const SAMPLE_TLH: TaxLossHarvestingReport = {
+  as_of_date: '2026-11-27',
+  tax_residency_pack: 'US_ES',
+  fx_usd_per_eur: 1.14,
+  min_loss_usd: 500,
+  min_loss_pct: 5,
+  read_only_notice: 'Read-only tax-loss harvesting analysis. No trades have been placed or drafted.',
+  summary: {
+    total_taxable_lots: 6,
+    harvestable_lots_count: 2,
+    clean_harvestable_count: 1,
+    wash_sale_blocked_count: 1,
+    total_harvestable_loss_usd: 9910,
+    clean_harvestable_loss_usd: 4960,
+    estimated_tax_savings_usd: 744,
+  },
+  opportunities: [
+    {
+      lot_id: 1,
+      account_id: 'demo_ibkr_taxable',
+      account_name: 'Demo Global Broker',
+      ticker: 'VNQ',
+      acquired_date: '2024-03-10',
+      holding_period: 'long_term',
+      holding_days: 992,
+      quantity: 400,
+      cost_basis_usd: 40000,
+      market_value_usd: 35040,
+      unrealized_gain_usd: -4960,
+      unrealized_gain_pct: -12.4,
+      wash_sale_risk: false,
+      regla_antiaplicacion_risk: false,
+      conflicting_transactions: [],
+      safe_after_date: null,
+      status: 'ready',
+      swap_candidates: ['SCHH', 'IYR'],
+      estimated_tax_savings_usd: 744,
+      note: 'Ready for manual tax-loss harvest.',
+    },
+    {
+      lot_id: 2,
+      account_id: 'demo_ibkr_taxable',
+      account_name: 'Demo Global Broker',
+      ticker: 'BND',
+      acquired_date: '2024-05-01',
+      holding_period: 'long_term',
+      holding_days: 940,
+      quantity: 500,
+      cost_basis_usd: 40950,
+      market_value_usd: 36000,
+      unrealized_gain_usd: -4950,
+      unrealized_gain_pct: -12.09,
+      wash_sale_risk: true,
+      regla_antiaplicacion_risk: true,
+      conflicting_transactions: [
+        {
+          tx_id: 10,
+          account_id: 'demo_schwab_ira',
+          account_name: 'Demo Traditional IRA',
+          account_bucket: 'tax_deferred',
+          booking_date: '2026-11-17',
+          tx_type: 'dividend',
+          description: 'DRIP reinvest BND',
+          rule: 'US_IRS_1091_30D+ES_ANTI_APLICACION_60D',
+          safe_after_date: '2027-01-17',
+        },
+      ],
+      safe_after_date: '2027-01-17',
+      status: 'wash_sale_blocked',
+      swap_candidates: ['AGG', 'SCHZ'],
+      estimated_tax_savings_usd: 742.5,
+      note: 'IRA wash-sale conflict (Rev. Rul. 2008-5).',
+    },
+  ],
+  warnings: [],
+  advisory_disclaimer: 'Informational planning estimate only — consult a qualified CPA.',
+};
+
+const SAMPLE_TAX_PLAN: TaxPlanSimulation = {
+  tax_year: 2026,
+  tax_residency_pack: 'US_ES',
+  fx_usd_per_eur: 1.14,
+  ytd_summary: {
+    realized_st_gain_usd: 600,
+    realized_lt_gain_usd: 1400,
+    dividends_usd: 850,
+    interest_usd: 210,
+    taxes_withheld_usd: 125,
+    ingested_tax_forms: [],
+  },
+  gain_harvest_candidates: [],
+  roth_conversion_plan: {
+    requested_conversion_usd: 0,
+    tax_deferred_balance_usd: 193860,
+    current_age: 42,
+    rmd_start_age: 73,
+    years_until_rmd: 31,
+    estimated_conversion_tax_usd: 0,
+    projected_annual_schedule: [],
+  },
+  asset_location_audit: [],
+  cross_border_watchpoints: [
+    {
+      code: 'FBAR',
+      jurisdiction: 'US',
+      severity: 'high',
+      triggered: true,
+      title: 'US FBAR (FinCEN Form 114) Foreign Accounts',
+      detail: 'Aggregate non-US accounts exceed $10,000.',
+      threshold_usd: 10000,
+      observed_usd: 125000,
+    },
+  ],
+  advisory_disclaimer: 'Informational planning estimate only — consult a qualified CPA.',
+};
+
 function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
     canMessage: true,
@@ -253,6 +377,8 @@ function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
       rebalancing: SAMPLE_REBAL,
       connections: SAMPLE_CONNECTIONS,
       analyst: SAMPLE_ANALYST,
+      tlh: SAMPLE_TLH,
+      tax_plan: SAMPLE_TAX_PLAN,
     })),
     sendMessage: vi.fn(async () => {}),
     updateModelContext: vi.fn(async () => {}),
@@ -426,6 +552,82 @@ describe('Financial Planner MCP App', () => {
     fireEvent.click(screen.getByRole('button', { name: /Discuss Analysis in Chat/i }));
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/Chat pane unavailable/i);
+    });
+  });
+
+  it('renders TaxTab on tax tab, syncs residency pack, and preserves user filters across currency toggles', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', net_worth: SAMPLE_NW }}
+      />,
+    );
+
+    // Switch to Tax & TLH tab -> fetches tax state and syncs tax_residency_pack from payload
+    fireEvent.click(screen.getByRole('tab', { name: /Tax & TLH/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Tax Planning & Tax-Loss Harvesting/i)).toBeInTheDocument();
+      expect(screen.getByText(/US 30d Blocked/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/IRA \/ Roth Permanent Disallowance Risk \(Rev\. Rul\. 2008-5\)/i),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Phase 3 Module/i)).not.toBeInTheDocument();
+
+    // Edit TaxTab controls and click Recalculate
+    const minLossInput = screen.getByLabelText(/Min Loss \(\$\)/i) as HTMLInputElement;
+    const residencySelect = screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement;
+    const rothInput = screen.getByLabelText(/Annual Roth Conversion/i) as HTMLInputElement;
+    const gainInput = screen.getByLabelText(/Gain Harvest Target/i) as HTMLInputElement;
+
+    expect(residencySelect.value).toBe('US_ES');
+    fireEvent.change(minLossInput, { target: { value: '1200' } });
+    fireEvent.change(residencySelect, { target: { value: 'US' } });
+    fireEvent.change(rothInput, { target: { value: '25000' } });
+    fireEvent.change(gainInput, { target: { value: '15000' } });
+    fireEvent.click(screen.getByRole('button', { name: /Recalculate/i }));
+
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'tax',
+          currency: 'USD',
+          filters: {
+            min_loss_usd: 1200,
+            min_loss_pct: 5,
+            tax_residency_pack: 'US',
+            roth_conversion_usd: 25000,
+            gain_harvest_target_usd: 15000,
+          },
+        }),
+      );
+    });
+
+    // User edits are NOT reset even though mock returns SAMPLE_TLH with US_ES
+    expect(residencySelect.value).toBe('US');
+    expect(minLossInput.value).toBe('1200');
+    expect(rothInput.value).toBe('25000');
+    expect(gainInput.value).toBe('15000');
+
+    // Toggle currency USD -> EUR preserves all edited taxFilters
+    fireEvent.click(screen.getByRole('button', { name: /EUR/i }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'tax',
+          currency: 'EUR',
+          filters: {
+            min_loss_usd: 1200,
+            min_loss_pct: 5,
+            tax_residency_pack: 'US',
+            roth_conversion_usd: 25000,
+            gain_harvest_target_usd: 15000,
+          },
+        }),
+      );
     });
   });
 });

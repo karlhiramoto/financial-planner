@@ -37,12 +37,15 @@ def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
     s = str(raw).strip()
     if not s or s in {"-", "--", "N/A", "n/a"}:
         return 0.0
+    for sym in ("$", "€", "£", "%", "USD", "EUR", "GBP", "\u00a0", " "):
+        s = s.replace(sym, "")
     negative = False
     if s.startswith("(") and s.endswith(")"):
         negative = True
         s = s[1:-1].strip()
-    for sym in ("$", "€", "£", "%", "USD", "EUR", "GBP", "\u00a0", " "):
-        s = s.replace(sym, "")
+    elif s.startswith("-(") and s.endswith(")"):
+        negative = True
+        s = s[2:-1].strip()
 
     if EU_THOUSANDS_DECIMAL_RE.match(s):
         s = s.replace(".", "").replace(",", ".")

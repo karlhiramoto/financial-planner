@@ -148,3 +148,181 @@ async def test_institution_config_url_validation_and_credentials_readiness(tmp_p
     assert inst["has_credentials"] is False
 
 
+def _make_minimal_pdf_bytes(lines: list[str]) -> bytes:
+    """Build a valid single-page PDF 1.4 document with Helvetica text for offline registry E2E testing."""
+    stream_lines = ["BT", "/F1 11 Tf", "50 760 Td", "15 TL"]
+    for idx, line in enumerate(lines):
+        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream_lines.append(f"({escaped}) Tj" if idx == 0 else f"T* ({escaped}) Tj")
+    stream_lines.append("ET")
+    stream_bytes = "\n".join(stream_lines).encode("latin-1")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+        ),
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        (
+            f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream\nendobj\n"
+        ),
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(buf)
+
+
+async def test_phase3_tax_tools_dashboard_state_and_pdf_ingestion(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+
+    # 1. analyze_tax_loss_harvesting MCP tool
+    tlh_res = await mcp.call_tool(
+        "analyze_tax_loss_harvesting",
+        {"min_loss_usd": 500.0, "min_loss_pct": 5.0, "tax_residency_pack": "US_ES"},
+    )
+    tlh = tlh_res.structured_content
+    assert tlh["tax_residency_pack"] == "US_ES"
+    assert tlh["summary"]["clean_harvestable_count"] == 1
+    assert tlh["summary"]["wash_sale_blocked_count"] == 1
+    by_ticker = {o["ticker"]: o for o in tlh["opportunities"]}
+    assert by_ticker["VNQ"]["status"] == "ready"
+    assert by_ticker["BND"]["status"] == "wash_sale_blocked"
+    assert by_ticker["BND"]["wash_sale_risk"] is True
+    assert by_ticker["BND"]["regla_antiaplicacion_risk"] is True
+
+    # 2. Ingest a real 1099-DIV PDF + an unrecognized PDF via ingest_documents -> registry.py dispatch
+    tax_pdf = runtime.imports_dir / "2026_Demo_1099-DIV.pdf"
+    tax_pdf.write_bytes(
+        _make_minimal_pdf_bytes(
+            [
+                "Form 1099-DIV Dividends and Distributions",
+                "Tax Year: 2026",
+                "Payer Name: Synthetic Clearing Corp",
+                "Box 1a Total ordinary dividends: $1,250.00",
+                "Box 1b Qualified dividends: $1,050.00",
+            ]
+        )
+    )
+    novel_pdf = runtime.imports_dir / "unrecognized_notice.pdf"
+    novel_pdf.write_bytes(_make_minimal_pdf_bytes(["General Account Notice", "No tax or mortgage figures."]))
+
+    ingest_res = await mcp.call_tool(
+        "ingest_documents",
+        {
+            "source": "gdrive",
+            "manifest": [
+                {
+                    "file_id": "DRIVE_1099_DIV_2026",
+                    "filename": tax_pdf.name,
+                    "mime_type": "application/pdf",
+                    "local_path": str(tax_pdf),
+                    "parser_hint": "auto",
+                },
+                {
+                    "file_id": "DRIVE_NOVEL_PDF",
+                    "filename": novel_pdf.name,
+                    "mime_type": "application/pdf",
+                    "local_path": str(novel_pdf),
+                    "parser_hint": "auto",
+                },
+            ],
+        },
+    )
+    assert ingest_res.structured_content["parsed"] == 1
+    assert ingest_res.structured_content["needs_review_count"] == 1
+    assert ingest_res.structured_content["errors"] == []
+
+    # 3. simulate_tax_plan MCP tool reflects the ingested 1099-DIV PDF and Roth conversion ladder
+    plan_res = await mcp.call_tool(
+        "simulate_tax_plan",
+        {"tax_year": 2026, "roth_conversion_usd": 25000.0, "gain_harvest_target_usd": 10000.0},
+    )
+    plan = plan_res.structured_content
+    assert plan["tax_year"] == 2026
+    assert plan["roth_conversion_plan"]["requested_conversion_usd"] == pytest.approx(25000.0)
+    assert len(plan["roth_conversion_plan"]["projected_annual_schedule"]) >= 1
+    forms = plan["ytd_summary"]["ingested_tax_forms"]
+    assert len(forms) == 1
+    assert forms[0]["form_type"] == "1099-DIV"
+    assert forms[0]["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
+
+    # 4. app_get_dashboard_state(tab="tax") forwards all tax filters cleanly
+    state_res = await mcp.call_tool(
+        "app_get_dashboard_state",
+        {
+            "tab": "tax",
+            "currency": "EUR",
+            "filters": {
+                "min_loss_usd": 500.0,
+                "min_loss_pct": 5.0,
+                "tax_residency_pack": "US",
+                "roth_conversion_usd": 20000.0,
+                "gain_harvest_target_usd": 5000.0,
+            },
+        },
+    )
+    state = state_res.structured_content
+    assert state["currency"] == "EUR"
+    assert state["tlh"]["tax_residency_pack"] == "US"
+    assert state["tax_plan"]["tax_residency_pack"] == "US"
+    assert state["tax_plan"]["roth_conversion_plan"]["requested_conversion_usd"] == pytest.approx(20000.0)
+
+    # 5. open_financial_dashboard(tab="tax") returns both tlh and tax_plan
+    dash_res = await mcp.call_tool("open_financial_dashboard", {"tab": "tax", "currency": "USD"})
+    assert "tlh" in dash_res.structured_content
+    assert "tax_plan" in dash_res.structured_content
+
+
+async def test_phase3_tax_tools_and_dashboard_reject_invalid_inputs(tmp_path: Path) -> None:
+    mcp, _ = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+
+    for bad_tlh_args in (
+        {"min_loss_usd": -500.0},
+        {"min_loss_pct": -1.0},
+        {"min_loss_pct": 105.0},
+        {"min_loss_usd": float("nan")},
+        {"tax_residency_pack": "INVALID"},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("analyze_tax_loss_harvesting", bad_tlh_args)
+
+    for bad_plan_args in (
+        {"tax_year": -5},
+        {"tax_year": 99999},
+        {"roth_conversion_usd": -25000.0},
+        {"gain_harvest_target_usd": -10000.0},
+        {"roth_conversion_usd": float("inf")},
+        {"tax_residency_pack": "BAD_PACK"},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("simulate_tax_plan", bad_plan_args)
+
+    for bad_filters in (
+        {"min_loss_usd": -100},
+        {"min_loss_pct": 120},
+        {"roth_conversion_usd": -500},
+        {"gain_harvest_target_usd": -1},
+        {"tax_year": 1800},
+        {"tax_year": "not-a-year"},
+        {"tax_residency_pack": "BOGUS"},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("app_get_dashboard_state", {"tab": "tax", "filters": bad_filters})
+
+
+
+
