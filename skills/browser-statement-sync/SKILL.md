@@ -1,0 +1,30 @@
+---
+name: browser-statement-sync
+description: Guided, human-in-the-loop browser statement download workflow for non-API/non-MCP financial institutions (e.g., T. Rowe Price, Vanguard 401k, ClickTrade, pensions, TreasuryDirect, or bank CSV/OFX exports). Strictly pauses for manual user authentication/MFA/CAPTCHA and ingests exported statements locally via `ingest_documents`.
+---
+
+# Browser Statement Download Fallback (Strictly Human-in-the-Loop)
+
+Use this workflow when a financial institution has no read-only API or official MCP connector (or the user prefers periodic statement exports).
+
+## Non-Negotiable Security & Privacy Guardrails
+1. **Zero Credential Exposure:** NEVER ask the user to type or paste passwords, PINs, MFA codes, or security answers into chat.
+2. **Zero Bot/CAPTCHA Bypass:** NEVER solve, click through, or attempt to bypass any CAPTCHA, Turnstile, or anti-bot verification. Pause immediately and ask the user to complete login/MFA/CAPTCHA directly in their visible browser pane.
+3. **Strictly Read-Only Navigation:** Navigate ONLY to **Accounts**, **Balances**, **Holdings**, **Activity / Transactions**, and **Statements / Export**. NEVER click Buy, Sell, Trade, Transfer, Wire, Pay, or Account Settings buttons.
+4. **VPN Check Before Opening Country-Restricted Portals:** Remind the user to confirm their VPN matches the institution's `country_group` (`US`, `ES`, `EU`) before navigating.
+
+## Procedure
+1. **Identify Target Portal & Imports Folder:**
+   - Call `get_connections_status()` to look up the institution's configured `portal_url`, `country_group`, and `${PLUGIN_DATA}/imports` path (`imports_dir`).
+   - Confirm VPN alignment if `require_vpn_match` is enabled.
+2. **Human Login & MFA Hand-Off:**
+   - Open `portal_url` in the browser (or let the user open it via the **Portal** button in the Connections tab).
+   - Pause and let the user sign in, complete 2FA/MFA, and solve any bot verification manually.
+3. **Export Read-Only Statements:**
+   - Once the user confirms they are logged in, guide or navigate strictly to the **Statements / Positions / Export** page.
+   - Prefer machine-readable formats in priority order: **OFX / QFX** → **CSV** (Holdings & Transactions) → **PDF** (Monthly Statement).
+   - Save downloaded files into `${PLUGIN_DATA}/imports/manual/<institution_id>/`.
+4. **Deduplicated Local Ingestion:**
+   - Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
+   - Report how many holdings/transactions were parsed, skipped as duplicates, or queued in `needs_review`.
+   - For any `needs_review` PDF, review the extracted preview with the user and commit structured values ONLY after explicit user confirmation via `record_parsed_statement(...)`.

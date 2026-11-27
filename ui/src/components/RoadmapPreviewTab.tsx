@@ -9,13 +9,6 @@ interface Props {
 }
 
 const TAB_DESCRIPTIONS: Record<string, { title: string; phase: string; summary: string; prompt: string }> = {
-  analyst: {
-    title: 'Portfolio Analyst & Benchmarks',
-    phase: 'Phase 2',
-    summary:
-      'Time-Weighted Return (TWR) & XIRR vs. S&P 500, Nasdaq-100, MSCI World, MSCI Europe & custom benchmarks, Underwater Drawdown chart, Sharpe/Sortino/Beta/Alpha, MER & Concentration X-Ray.',
-    prompt: 'Analyze my current holdings exposure, concentration, and how to compare against S&P 500 and Nasdaq-100.',
-  },
   tax: {
     title: 'Tax Planning & Tax-Loss Harvesting',
     phase: 'Phase 3',

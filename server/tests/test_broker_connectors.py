@@ -1,0 +1,455 @@
+"""Offline tests for ReadOnlyMcpClient and strictly read-only IBKR, Robinhood & Schwab connectors."""
+
+from __future__ import annotations
+
+import json
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import httpx
+import pytest
+
+from financial_planner.connectors.base import redact_secrets, validate_secure_endpoint_url
+from financial_planner.connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector, parse_ibkr_flex_xml
+from financial_planner.connectors.mcp_readonly_client import (
+    McpSessionProtocol,
+    ReadOnlyMcpClient,
+    ReadOnlyViolationError,
+    _build_mcp_http_client,
+    is_strictly_readonly_tool_name,
+)
+from financial_planner.connectors.robinhood import RobinhoodMcpConnector
+from financial_planner.connectors.schwab import SchwabApiConnector, SchwabMcpConnector
+from financial_planner.db.repository import LedgerRepository
+from financial_planner.main import create_server
+from financial_planner.secrets import MemorySecretStore
+
+
+class FakeMcpSession:
+    """In-memory mock MCP session for strictly offline broker MCP testing."""
+
+    def __init__(self, tools: list[str], responses: dict[str, Any]) -> None:
+        self._tools = tools
+        self._responses = responses
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def list_tools(self) -> list[str]:
+        return list(self._tools)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        self.calls.append((name, arguments or {}))
+        return self._responses.get(name, {})
+
+
+def _make_factory(session: FakeMcpSession):
+    @asynccontextmanager
+    async def _factory(url: str, headers: dict[str, str]) -> AsyncIterator[McpSessionProtocol]:
+        del url, headers
+        yield session
+
+    return _factory
+
+
+# ── 1. ReadOnlyMcpClient Double Read-Only Gate Tests ──────────────────────
+
+
+async def test_readonly_mcp_client_filters_write_tools_and_blocks_violations() -> None:
+    session = FakeMcpSession(
+        tools=[
+            "getAccounts",
+            "getPositions",
+            "get_order_history",
+            "place_order",
+            "submitLimitOrder",
+            "cancel_order",
+            "draft_order",
+            "initiate_transfer",
+            "buy_stock",
+            "initiate_pis_payment",
+        ],
+        responses={
+            "getAccounts": {"accounts": [{"account_id": "U100", "cash_balance": 2500.0}]},
+        },
+    )
+
+    # Even if a misconfigured caller accidentally listed `place_order`, gate 2 MUST strip it!
+    unsafe_allowlist = frozenset({"get_accounts", "get_positions", "get_order_history", "place_order"})
+    async with ReadOnlyMcpClient(
+        endpoint_url="https://broker.example.invalid/mcp",
+        allowed_tools=unsafe_allowlist,
+        access_token="synthetic-test-token",
+        session_factory=_make_factory(session),
+    ) as client:
+        permitted = await client.discover_readonly_tools()
+        assert set(permitted) == {"getAccounts", "getPositions", "get_order_history"}
+        assert "place_order" not in client.allowed_tools
+
+        # Allowed camelCase read tool works via normalized snake_case lookup
+        data = await client.call_readonly_tool("get_accounts")
+        assert data["accounts"][0]["account_id"] == "U100"
+        assert session.calls[-1][0] == "getAccounts"
+
+        # Blocking checks
+        for forbidden in ("place_order", "submitLimitOrder", "cancel_order", "buy_stock", "unknown_read_tool"):
+            with pytest.raises(ReadOnlyViolationError):
+                await client.call_readonly_tool(forbidden)
+
+        # Forbidden trading argument on an otherwise allowed read tool is also blocked
+        with pytest.raises(ReadOnlyViolationError):
+            await client.call_readonly_tool("get_positions", {"side": "buy"})
+        with pytest.raises(ReadOnlyViolationError):
+            await client.call_readonly_tool("get_positions", {"action": "buyToOpen"})
+
+    assert is_strictly_readonly_tool_name("get_order_history") is True
+    assert is_strictly_readonly_tool_name("place_limit_order") is False
+    assert is_strictly_readonly_tool_name("initiate_pis") is False
+
+    # URL validation blocks spoofed localhost domains, userinfo tricks, and plaintext HTTP
+    for bad_url in (
+        "http://localhost.attacker.com/mcp",
+        "http://localhost@attacker.com/mcp",
+        "http://127.0.0.1.attacker.com/mcp",
+        "https://user:pass@broker.example.invalid/mcp",
+        "http://broker.example.invalid/mcp",
+        "https://",
+    ):
+        with pytest.raises(ValueError):
+            validate_secure_endpoint_url(bad_url)
+
+    # Live MCP SDK compatibility check (B1 regression: httpx2.Timeout + 2-tuple TransportStreams)
+    mcp_http = _build_mcp_http_client({"Authorization": "Bearer synthetic-tok"})
+    assert isinstance(mcp_http.timeout.connect, (int, float))
+    assert "Timeout" in repr(mcp_http.timeout)
+    await mcp_http.aclose()
+
+
+def test_redact_secrets_strips_basic_auth_and_json_secrets() -> None:
+    raw = 'Header Authorization: Basic dXNlcjpwYXNz and {"client_secret": "s3cr3t", "access_token": "tok123"}'
+    redacted = redact_secrets(raw)
+    assert redacted is not None
+    assert "dXNlcjpwYXNz" not in redacted
+    assert "s3cr3t" not in redacted
+    assert "tok123" not in redacted
+
+
+# ── 2. IBKR Flex XML Connector & Polling Tests ────────────────────────────
+
+
+SAMPLE_IBKR_FLEX_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<FlexQueryResponse queryName="Portfolio" type="AF">
+  <FlexStatements count="1">
+    <FlexStatement accountId="U0001234" toDate="20261126">
+      <AccountInformation accountId="U0001234" acctAlias="Synthetic Taxable" currency="USD" accountType="Individual" />
+      <CashReport>
+        <CashReportCurrency currency="BASE_SUMMARY" endingCash="3450.50" />
+      </CashReport>
+      <OpenPositions>
+        <OpenPosition accountId="U0001234" symbol="VOO" description="Vanguard S&amp;P 500" assetCategory="STK" currency="USD" position="100" markPrice="560.0" positionValue="56000.0" costBasisMoney="48000.0" reportDate="20261126" levelOfDetail="SUMMARY" />
+        <OpenPosition accountId="U0001234" symbol="VOO" description="Vanguard S&amp;P 500" assetCategory="STK" currency="USD" position="60" markPrice="560.0" positionValue="33600.0" costBasisMoney="27000.0" openDateTime="20240115;093000" reportDate="20261126" levelOfDetail="LOT" />
+        <OpenPosition accountId="U0001234" symbol="VOO" description="Vanguard S&amp;P 500" assetCategory="STK" currency="USD" position="40" markPrice="560.0" positionValue="22400.0" costBasisMoney="21000.0" openDateTime="20250610;101500" reportDate="20261126" levelOfDetail="LOT" />
+      </OpenPositions>
+      <Trades>
+        <Trade accountId="U0001234" tradeID="TR9001" symbol="VOO" buySell="BUY" quantity="40" tradePrice="525.0" netCash="-21000.0" currency="USD" tradeDate="20250610" />
+      </Trades>
+      <CashTransactions>
+        <CashTransaction accountId="U0001234" transactionID="CT8001" symbol="VOO" type="Dividends" amount="215.40" currency="USD" dateTime="20260930" description="VOO Cash Dividend" />
+        <CashTransaction accountId="U0001234" transactionID="CT8002" type="Deposits/Withdrawals" amount="5000.00" currency="USD" dateTime="20260801" description="ACH Deposit" />
+        <CashTransaction accountId="U0001234" transactionID="CT8003" type="Deposits/Withdrawals" amount="-1500.00" currency="USD" dateTime="20261015" description="ACH Withdrawal" />
+      </CashTransactions>
+    </FlexStatement>
+  </FlexStatements>
+</FlexQueryResponse>
+"""
+
+
+async def test_ibkr_flex_polling_parsing_and_secret_redaction(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "ibkr.db")
+    secrets = MemorySecretStore()
+    secrets.set_secret("my_ibkr", "token", "SUPER_SECRET_FLEX_TOKEN_XYZ")
+
+    inst = {
+        "id": "my_ibkr",
+        "name": "Synthetic IBKR",
+        "connector_type": "ibkr_flex",
+        "country_group": "US",
+        "config": {"query_id": "999001", "base_url": "https://flex.example.invalid"},
+    }
+    repo.upsert_institution(inst)
+
+    poll_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_calls
+        assert request.method == "GET"
+        if request.url.path.endswith("/SendRequest"):
+            return httpx.Response(
+                200,
+                text=(
+                    "<FlexStatementResponse><Status>Success</Status>"
+                    "<ReferenceCode>REF777</ReferenceCode>"
+                    "<Url>https://flex.example.invalid/GetStatement</Url>"
+                    "</FlexStatementResponse>"
+                ),
+            )
+        poll_calls += 1
+        if poll_calls == 1:
+            return httpx.Response(
+                200,
+                text="<FlexStatementResponse><Status>Warn</Status><ErrorCode>1019</ErrorCode><ErrorMessage>Statement generation in progress</ErrorMessage></FlexStatementResponse>",
+            )
+        return httpx.Response(200, text=SAMPLE_IBKR_FLEX_XML)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    connector = IbkrFlexConnector(secrets, http_transport=httpx.MockTransport(handler), sleep_fn=no_sleep)
+    res = await connector.sync(inst, repo)
+    assert res.status == "ok"
+    assert poll_calls == 2
+    assert res.accounts_updated == 1
+    assert res.holdings_updated == 1  # SUMMARY row used; not double-counted with 2 LOT rows!
+    assert res.transactions_added == 4
+
+    tx_by_id = {t["external_tx_id"]: t for t in repo.list_transactions()}
+    assert tx_by_id["ibkr_cash_CT8002"]["tx_type"] == "deposit"
+    assert tx_by_id["ibkr_cash_CT8002"]["amount_local"] == 5000.0
+    assert tx_by_id["ibkr_cash_CT8003"]["tx_type"] == "withdrawal"
+    assert tx_by_id["ibkr_cash_CT8003"]["amount_local"] == -1500.0
+
+    holdings = repo.list_latest_holdings()
+    assert len(holdings) == 1
+    assert holdings[0]["normalized_ticker"] == "VOO"
+    assert holdings[0]["quantity"] == 100.0
+    assert holdings[0]["market_value_usd"] == 56000.0
+
+    lots = repo.list_open_tax_lots()
+    assert len(lots) == 2
+    assert sum(l["quantity"] for l in lots) == 100.0
+
+    # Re-sync is idempotent and does NOT duplicate open tax lots
+    poll_calls = 1
+    res2 = await connector.sync(inst, repo)
+    assert res2.status == "ok"
+    assert len(repo.list_open_tax_lots()) == 2
+
+    # XXE / DOCTYPE rejected defensively even past 2KB leading whitespace
+    with pytest.raises(ValueError, match="DOCTYPE"):
+        parse_ibkr_flex_xml((" " * 3000) + "<!DOCTYPE foo [<!ENTITY xxe 'bad'>]><FlexQueryResponse/>")
+
+    # Cross-origin <Url> redirect in SendRequest MUST be blocked before sending Flex token
+    def hijack_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "flex.example.invalid"
+        return httpx.Response(
+            200,
+            text=(
+                "<FlexStatementResponse><Status>Success</Status>"
+                "<ReferenceCode>REF777</ReferenceCode>"
+                "<Url>https://evil.example.invalid/steal</Url>"
+                "</FlexStatementResponse>"
+            ),
+        )
+
+    hijack_conn = IbkrFlexConnector(secrets, http_transport=httpx.MockTransport(hijack_handler), sleep_fn=no_sleep)
+    hijack_res = await hijack_conn.sync(inst, repo)
+    assert hijack_res.status == "error"
+    assert "not permitted" in (hijack_res.error or "")
+
+    # Token in query string is redacted on HTTP failure
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, request=request)
+
+    fail_conn = IbkrFlexConnector(secrets, http_transport=httpx.MockTransport(fail_handler), sleep_fn=no_sleep)
+    fail_res = await fail_conn.sync(inst, repo)
+    assert fail_res.status == "error"
+    assert fail_res.error is not None
+    assert "SUPER_SECRET_FLEX_TOKEN_XYZ" not in fail_res.error
+
+
+# ── 3. IBKR MCP, Robinhood MCP & Schwab MCP Tests ─────────────────────────
+
+
+async def test_broker_mcp_connectors_sync_readonly(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "mcp_brokers.db")
+    secrets = MemorySecretStore()
+
+    # Robinhood MCP with Agentic Account warning + mixed list/dict crypto merge
+    secrets.set_secret("my_rh", "oauth_token_json", json.dumps({"access_token": "rh-tok-123"}))
+    rh_inst = {"id": "my_rh", "name": "Synthetic Robinhood", "connector_type": "robinhood_mcp", "country_group": "US", "config": {}}
+    repo.upsert_institution(rh_inst)
+
+    rh_session = FakeMcpSession(
+        tools=["get_accounts", "get_positions", "get_crypto_holdings", "place_order", "create_agentic_order"],
+        responses={
+            "get_accounts": {"accounts": [{"account_id": "RH1", "name": "Individual (Agentic off)", "cash_balance": 500.0}]},
+            "get_positions": [{"account_id": "RH1", "symbol": "QQQ", "quantity": 10, "market_price": 500.0, "market_value": 5000.0}],
+            "get_crypto_holdings": {"holdings": [{"account_id": "RH1", "symbol": "BTC-USD", "quantity": 0.1, "market_price": 80000.0, "market_value": 8000.0}]},
+        },
+    )
+    rh_res = await RobinhoodMcpConnector(secrets, session_factory=_make_factory(rh_session)).sync(rh_inst, repo)
+    assert rh_res.status == "ok"
+    assert rh_res.holdings_updated == 2
+    assert any("Agentic Account" in w for w in rh_res.warnings)
+
+    # Re-sync after selling BTC-USD removes stale holding on the same date (S7 regression)
+    rh_session_after_sale = FakeMcpSession(
+        tools=["get_accounts", "get_positions"],
+        responses={
+            "get_accounts": {"accounts": [{"account_id": "RH1", "name": "Individual", "cash_balance": 8500.0}]},
+            "get_positions": [{"account_id": "RH1", "symbol": "QQQ", "quantity": 10, "market_price": 500.0, "market_value": 5000.0}],
+        },
+    )
+    rh_res2 = await RobinhoodMcpConnector(secrets, session_factory=_make_factory(rh_session_after_sale)).sync(rh_inst, repo)
+    assert rh_res2.status == "ok"
+    rh_holdings = [h["normalized_ticker"] for h in repo.list_latest_holdings() if h["institution_id"] == "my_rh"]
+    assert rh_holdings == ["QQQ"]
+
+    # IBKR MCP
+    secrets.set_secret("my_ibkr_mcp", "oauth_token_json", json.dumps({"access_token": "ibkr-tok"}))
+    ibkr_inst = {"id": "my_ibkr_mcp", "name": "Synthetic IBKR MCP", "connector_type": "ibkr_mcp", "country_group": "US", "config": {}}
+    repo.upsert_institution(ibkr_inst)
+    ibkr_session = FakeMcpSession(
+        tools=["getPortfolioAccounts", "getPortfolioPositions", "placeOrder"],
+        responses={
+            "getPortfolioAccounts": [{"accountId": "U99", "alias": "IBKR Main", "cash": 1200.0}],
+            "getPortfolioPositions": [{"accountId": "U99", "symbol": "VEA", "position": 200, "mktPrice": 50.0, "mktValue": 10000.0}],
+        },
+    )
+    ibkr_res = await IbkrMcpConnector(secrets, session_factory=_make_factory(ibkr_session)).sync(ibkr_inst, repo)
+    assert ibkr_res.status == "ok"
+    assert ibkr_res.holdings_updated == 1
+
+    # Schwab MCP without configured pilot mcp_url -> graceful needs_consent
+    secrets.set_secret("my_schwab_mcp", "oauth_token_json", json.dumps({"access_token": "sw-tok"}))
+    sw_inst = {"id": "my_schwab_mcp", "name": "Synthetic Schwab MCP", "connector_type": "schwab_mcp", "country_group": "US", "config": {}}
+    repo.upsert_institution(sw_inst)
+    sw_res = await SchwabMcpConnector(secrets).sync(sw_inst, repo)
+    assert sw_res.status == "needs_consent"
+
+
+# ── 4. Schwab Individual Dev API (GET-only + Token Refresh) Tests ─────────
+
+
+async def test_schwab_api_refreshes_token_and_uses_strictly_get_for_trader_endpoints(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "schwab.db")
+    secrets = MemorySecretStore()
+    secrets.set_secret("my_schwab", "client_id", "test-client-id")
+    secrets.set_secret("my_schwab", "client_secret", "test-client-secret")
+    secrets.set_secret(
+        "my_schwab",
+        "oauth_token_json",
+        json.dumps({"access_token": "expired-token", "refresh_token": "ref-tok-1", "expires_at": time.time() - 100}),
+    )
+
+    inst = {
+        "id": "my_schwab",
+        "name": "Synthetic Schwab",
+        "connector_type": "schwab_api",
+        "country_group": "US",
+        "config": {"api_base_url": "https://schwab.example.invalid"},
+    }
+    repo.upsert_institution(inst)
+
+    seen_requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/oauth/token":
+            assert request.method == "POST"
+            return httpx.Response(
+                200,
+                json={"access_token": "fresh-access-token", "refresh_token": "ref-tok-2", "expires_in": 1800},
+            )
+        # Every non-OAuth call MUST be strictly GET and NEVER hit /orders
+        assert request.method == "GET"
+        assert "/orders" not in request.url.path
+        assert request.headers.get("Authorization") == "Bearer fresh-access-token"
+
+        if request.url.path == "/trader/v1/accounts":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "securitiesAccount": {
+                            "type": "ROTH_IRA",
+                            "accountNumber": "99887766",
+                            "currentBalances": {"cashBalance": 1800.0},
+                            "positions": [
+                                {
+                                    "longQuantity": 150.0,
+                                    "shortQuantity": 0.0,
+                                    "averagePrice": 20.0,
+                                    "marketValue": 4500.0,
+                                    "instrument": {"symbol": "SCHG", "description": "Schwab Growth", "assetType": "ETF"},
+                                }
+                            ],
+                        }
+                    }
+                ],
+            )
+        if request.url.path == "/trader/v1/accounts/accountNumbers":
+            return httpx.Response(200, json=[{"accountNumber": "99887766", "hashValue": "HASH_ABC"}])
+        if request.url.path == "/trader/v1/accounts/HASH_ABC/transactions":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "activityId": 55501,
+                        "type": "DIVIDEND_OR_INTEREST",
+                        "tradeDate": "2026-10-15T00:00:00+0000",
+                        "netAmount": 85.25,
+                        "description": "SCHG Dividend",
+                        "transferItems": [{"instrument": {"symbol": "SCHG"}}],
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    connector = SchwabApiConnector(secrets, http_transport=httpx.MockTransport(handler))
+    res = await connector.sync(inst, repo)
+    assert res.status == "ok"
+    assert res.accounts_updated == 1
+    assert res.holdings_updated == 1
+    assert res.transactions_added == 1
+
+    # Refreshed token persisted cleanly without leaking client_secret into oauth_token_json
+    saved_raw = secrets.get_secret("my_schwab", "oauth_token_json")
+    assert saved_raw is not None
+    saved_tok = json.loads(saved_raw)
+    assert saved_tok["access_token"] == "fresh-access-token"
+    assert saved_tok["refresh_token"] == "ref-tok-2"
+    assert "client_secret" not in saved_tok
+
+    accts = repo.list_accounts()
+    assert len(accts) == 1
+    assert accts[0]["tax_bucket"] == "tax_free"
+    assert "7766" in accts[0]["name"]
+    assert "99887766" not in accts[0]["name"]  # Account number masked in display name
+
+    # Embedded client_secret migrates cleanly & invalid_grant returns needs_consent (S6 regression)
+    secrets2 = MemorySecretStore()
+    secrets2.set_secret(
+        "my_schwab",
+        "oauth_token_json",
+        json.dumps({
+            "access_token": "stale",
+            "refresh_token": "revoked-ref",
+            "client_id": "embedded-cid",
+            "client_secret": "embedded-csec",
+            "expires_at": time.time() - 50,
+        }),
+    )
+
+    def revoke_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "invalid_grant"}, request=request)
+
+    rev_res = await SchwabApiConnector(secrets2, http_transport=httpx.MockTransport(revoke_handler)).sync(inst, repo)
+    assert rev_res.status == "needs_consent"
+    assert secrets2.get_secret("my_schwab", "client_secret") == "embedded-csec"
+
+
+def test_server_orchestrator_registers_all_phase2_broker_connectors(tmp_path: Path) -> None:
+    _, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    registered = set(runtime.orchestrator.connectors.keys())
+    assert {"market_data", "ibkr_flex", "ibkr_mcp", "robinhood_mcp", "schwab_api", "schwab_mcp"} <= registered

@@ -432,6 +432,41 @@ class LedgerRepository:
         with self.connect() as c:
             c.execute(sql, params)
 
+    def list_transactions(
+        self,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        account_ids: list[str] | None = None,
+        tx_types: list[str] | None = None,
+        exclude_internal: bool = False,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start_date:
+            clauses.append("booking_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("booking_date <= ?")
+            params.append(end_date)
+        if account_ids:
+            placeholders = ",".join("?" for _ in account_ids)
+            clauses.append(f"account_id IN ({placeholders})")
+            params.extend(account_ids)
+        if tx_types:
+            placeholders = ",".join("?" for _ in tx_types)
+            clauses.append(f"tx_type IN ({placeholders})")
+            params.extend(tx_types)
+        if exclude_internal:
+            clauses.append("is_internal_transfer = 0")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM transactions {where} ORDER BY booking_date ASC, id ASC",  # noqa: S608
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def upsert_category_rule(
         self,
         pattern: str,
@@ -783,6 +818,25 @@ class LedgerRepository:
         if as_of == "missing":
             return amount_local, f"Missing FX rate for {ccy}/USD; temporarily valued at 1:1 until FX is synced."
         return amount_local * rate, None
+
+    def list_fx_rates(self, base_currency: str = "EUR", quote_currency: str = "USD") -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT as_of_date, rate, source FROM fx_rates
+                WHERE base_currency = ? AND quote_currency = ?
+                ORDER BY as_of_date ASC
+                """,
+                (base_currency.upper(), quote_currency.upper()),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_available_benchmarks(self) -> list[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT symbol FROM benchmark_prices ORDER BY symbol ASC"
+            ).fetchall()
+        return [str(r["symbol"]) for r in rows]
 
     def upsert_benchmark_price(
         self, symbol: str, as_of_date: str, adj_close: float, currency: str = "USD", source: str = "market_data"

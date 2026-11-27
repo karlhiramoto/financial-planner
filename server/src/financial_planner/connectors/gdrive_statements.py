@@ -13,21 +13,19 @@ Supports:
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import json
 import re
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from ..db.repository import LedgerRepository, parse_iso_utc, utc_now_iso
+from ..db.repository import LedgerRepository, parse_iso_utc
 from ..profile import GDriveFolderConfig
 from ..secrets import SecretStore
 from .market_data import normalize_ticker_for_yahoo
+from .statement_parsers.registry import dispatch_statement_parser
 
 MAX_PREVIEW_CHARS = 3000
 GDRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
@@ -74,183 +72,6 @@ def extract_pdf_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
         return "\n\n".join(chunks)[:max_chars]
     except Exception as exc:  # noqa: BLE001
         return f"[PDF text extraction unavailable: {exc}]"
-
-
-def _parse_float(raw: str | None) -> float:
-    if raw is None:
-        return 0.0
-    cleaned = str(raw).strip().replace(",", "").replace("$", "").replace("€", "").replace("%", "")
-    if cleaned.startswith("(") and cleaned.endswith(")"):
-        cleaned = "-" + cleaned[1:-1]
-    try:
-        return float(cleaned)
-    except ValueError:
-        return 0.0
-
-
-def _ensure_import_account(
-    repo: LedgerRepository,
-    account_id: str,
-    *,
-    account_type: str,
-    tax_bucket: str,
-    conn: sqlite3.Connection,
-) -> None:
-    existing = {a["id"] for a in repo.list_accounts(active_only=False, conn=conn)}
-    if account_id in existing:
-        return
-    repo.upsert_institution(
-        {
-            "id": "statement_imports",
-            "name": "Statement Imports (Drive / Local)",
-            "connector_type": "gdrive_folder",
-            "country_group": "GLOBAL",
-            "require_vpn_match": False,
-        },
-        conn=conn,
-    )
-    repo.upsert_account(
-        {
-            "id": account_id,
-            "institution_id": "statement_imports",
-            "name": account_id.replace("_", " ").title(),
-            "account_type": account_type,
-            "tax_bucket": tax_bucket,
-            "currency": "USD",
-        },
-        conn=conn,
-    )
-
-
-def _try_parse_generic_csv(
-    path: Path,
-    repo: LedgerRepository,
-    *,
-    document_id: int,
-    default_account_id: str | None,
-    fx_usd_per_eur: float,
-    conn: sqlite3.Connection,
-) -> tuple[str, dict[str, Any]] | None:
-    """Parse standard holding or transaction CSV exports inside an atomic transaction."""
-    raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
-    reader = csv.DictReader(io.StringIO(raw_text))
-    if not reader.fieldnames:
-        return None
-    headers = {h.strip().lower(): h for h in reader.fieldnames if h}
-
-    # Case 1: Holdings CSV (ticker/symbol + quantity/shares)
-    ticker_col = headers.get("ticker") or headers.get("symbol") or headers.get("stock / etf ticker symbol")
-    qty_col = headers.get("quantity") or headers.get("shares") or headers.get("quantity of units")
-    if ticker_col and qty_col:
-        price_col = headers.get("price") or headers.get("market_price") or headers.get("market price")
-        val_col = headers.get("market_value") or headers.get("market value") or headers.get("value")
-        cat_col = headers.get("category") or headers.get("asset_category") or headers.get("investment category")
-        ccy_col = headers.get("currency")
-        acct_col = headers.get("account") or headers.get("account_id")
-        cost_total_col = headers.get("cost_basis") or headers.get("total_cost_basis")
-        cost_unit_col = headers.get("cost base") or headers.get("avg_cost") or headers.get("unit_cost")
-
-        as_of = utc_now_iso()[:10]
-        count = 0
-        for row in reader:
-            raw_ticker = (row.get(ticker_col) or "").strip()
-            qty = _parse_float(row.get(qty_col))
-            if not raw_ticker or abs(qty) < 1e-9:
-                continue
-            acc_id = (row.get(acct_col) or "").strip() if acct_col else ""
-            acc_id = acc_id or default_account_id or "imported_holdings"
-            _ensure_import_account(repo, acc_id, account_type="taxable", tax_bucket="taxable", conn=conn)
-
-            ccy = ((row.get(ccy_col) or "USD").strip().upper()) if ccy_col else "USD"
-            price = _parse_float(row.get(price_col)) if price_col else 0.0
-            mv_local = _parse_float(row.get(val_col)) if val_col else qty * price
-            if price == 0.0 and qty != 0:
-                price = mv_local / qty
-
-            if cost_total_col:
-                cost_basis_local = _parse_float(row.get(cost_total_col))
-            elif cost_unit_col:
-                cost_basis_local = _parse_float(row.get(cost_unit_col)) * qty
-            else:
-                cost_basis_local = 0.0
-
-            mv_usd, _ = repo.convert_to_usd(mv_local, ccy)
-            mv_eur = mv_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else mv_usd
-
-            repo.upsert_holding(
-                {
-                    "account_id": acc_id,
-                    "as_of_date": as_of,
-                    "ticker": raw_ticker,
-                    "normalized_ticker": normalize_ticker_for_yahoo(raw_ticker),
-                    "asset_category": ((row.get(cat_col) or "").strip() if cat_col else "") or "Uncategorized",
-                    "currency": ccy,
-                    "quantity": qty,
-                    "cost_basis_local": round(cost_basis_local, 2),
-                    "market_price_local": round(price, 6),
-                    "market_value_local": round(mv_local, 2),
-                    "market_value_usd": round(mv_usd, 2),
-                    "market_value_eur": round(mv_eur, 2),
-                    "source": "csv_statement",
-                    "source_document_id": document_id,
-                },
-                conn=conn,
-            )
-            count += 1
-        if count > 0:
-            return "broker_csv_ofx", {"record_type": "holdings", "holdings_ingested": count}
-
-    # Case 2: Transactions CSV (date + amount)
-    date_col = headers.get("date") or headers.get("booking_date") or headers.get("transaction date")
-    amt_col = headers.get("amount") or headers.get("amount_local")
-    if date_col and amt_col:
-        desc_col = headers.get("description") or headers.get("memo") or headers.get("merchant")
-        merch_col = headers.get("merchant") or desc_col
-        ccy_col = headers.get("currency")
-        cat_col = headers.get("category")
-        acc_id = default_account_id or "imported_bank"
-        _ensure_import_account(repo, acc_id, account_type="checking", tax_bucket="cash", conn=conn)
-
-        # Deterministic per-day occurrence counter prevents duplicates across overlapping monthly statements!
-        day_seen: dict[tuple[str, str, str], int] = {}
-        count = 0
-        for row in reader:
-            dt = (row.get(date_col) or "").strip()
-            if not dt:
-                continue
-            amt = _parse_float(row.get(amt_col))
-            ccy = ((row.get(ccy_col) or "USD").strip().upper()) if ccy_col else "USD"
-            amt_usd, _ = repo.convert_to_usd(amt, ccy)
-            amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
-            merchant = (row.get(merch_col) or "").strip() if merch_col else ""
-            desc = (row.get(desc_col) or "").strip() if desc_col else merchant
-            sig = (dt[:10], f"{amt:.2f}", desc.lower())
-            occ = day_seen.get(sig, 0) + 1
-            day_seen[sig] = occ
-            ext_id = hashlib.sha256(f"{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{occ}".encode("utf-8")).hexdigest()[:24]
-            repo.upsert_transaction(
-                {
-                    "account_id": acc_id,
-                    "external_tx_id": ext_id,
-                    "booking_date": dt[:10],
-                    "amount_local": amt,
-                    "currency": ccy,
-                    "amount_usd": round(amt_usd, 2),
-                    "amount_eur": round(amt_eur, 2),
-                    "merchant": merchant,
-                    "description": desc,
-                    "category": ((row.get(cat_col) or "").strip() if cat_col else "") or "Uncategorized",
-                    "tx_type": "income" if amt > 0 else "spend",
-                    "source": "csv_statement",
-                    "source_document_id": document_id,
-                },
-                conn=conn,
-            )
-            count += 1
-        if count > 0:
-            return "bank_csv_ofx", {"record_type": "transactions", "transactions_ingested": count}
-
-    return None
 
 
 def ingest_document_manifest(
@@ -343,16 +164,16 @@ def ingest_document_manifest(
                         conn=conn,
                     )
 
-                parsed_result: tuple[str, dict[str, Any]] | None = None
-                if suffix == ".csv" or "csv" in mime_type:
-                    parsed_result = _try_parse_generic_csv(
-                        local_path,
-                        repo,
-                        document_id=doc_id,
-                        default_account_id=item.get("account_id") or item.get("institution_id"),
-                        fx_usd_per_eur=fx_rate,
-                        conn=conn,
-                    )
+                parsed_result = dispatch_statement_parser(
+                    local_path,
+                    repo,
+                    document_id=doc_id,
+                    parser_hint=str(item.get("parser_hint") or "auto"),
+                    mime_type=mime_type,
+                    default_account_id=item.get("account_id") or item.get("institution_id"),
+                    fx_usd_per_eur=fx_rate,
+                    conn=conn,
+                )
 
                 if parsed_result is not None:
                     parser_name, summary = parsed_result

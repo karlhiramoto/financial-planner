@@ -41,6 +41,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [instCountry, setInstCountry] = useState('US');
   const [instVpn, setInstVpn] = useState(true);
   const [instPortal, setInstPortal] = useState('');
+  const [instExtraConfig, setInstExtraConfig] = useState('');
 
   // OS Keyring secret form state (goes directly via app-only tool, never via LLM)
   const [credInst, setCredInst] = useState('');
@@ -115,6 +116,14 @@ export const ConnectionsTab: React.FC<Props> = ({
     if (!instId.trim() || !instName.trim()) return;
     setFeedback(null);
     try {
+      const extraCfg: Record<string, string> = {};
+      if (instExtraConfig.trim()) {
+        if (instConnector === 'ibkr_flex') {
+          extraCfg.query_id = instExtraConfig.trim();
+        } else if (instConnector.endsWith('_mcp')) {
+          extraCfg.mcp_url = instExtraConfig.trim();
+        }
+      }
       await bridge.callServerTool('app_add_institution', {
         payload: {
           id: instId.trim(),
@@ -123,11 +132,13 @@ export const ConnectionsTab: React.FC<Props> = ({
           country_group: instCountry,
           require_vpn_match: instCountry === 'GLOBAL' ? false : instVpn,
           portal_url: instPortal.trim() || null,
+          config: extraCfg,
         },
       });
       setInstId('');
       setInstName('');
       setInstPortal('');
+      setInstExtraConfig('');
       setFeedback({ kind: 'status', text: 'Institution saved to local ledger.' });
       await onRefresh();
     } catch (err) {
@@ -449,7 +460,10 @@ export const ConnectionsTab: React.FC<Props> = ({
               aria-label="Connector Type"
               className="fp-select"
               value={instConnector}
-              onChange={(e) => setInstConnector(e.target.value)}
+              onChange={(e) => {
+                setInstConnector(e.target.value);
+                setInstExtraConfig('');
+              }}
             >
               <option value="ibkr_flex">IBKR Flex Web Service (Read-Only)</option>
               <option value="ibkr_mcp">IBKR Official MCP (Read-Only Client)</option>
@@ -477,6 +491,22 @@ export const ConnectionsTab: React.FC<Props> = ({
               <option value="GLOBAL">Country: GLOBAL</option>
             </select>
           </div>
+          {(instConnector === 'ibkr_flex' || instConnector.endsWith('_mcp')) && (
+            <div className="fp-form-row">
+              <input
+                aria-label={instConnector === 'ibkr_flex' ? 'IBKR Flex Query ID' : 'Optional Custom MCP Endpoint URL'}
+                className="fp-input"
+                style={{ flex: 1 }}
+                placeholder={
+                  instConnector === 'ibkr_flex'
+                    ? 'IBKR Flex Query ID (e.g. 123456)'
+                    : 'Optional Remote MCP URL (required for schwab_mcp pilot)'
+                }
+                value={instExtraConfig}
+                onChange={(e) => setInstExtraConfig(e.target.value)}
+              />
+            </div>
+          )}
           <div className="fp-form-row">
             <input
               aria-label="Optional Portal URL"
@@ -519,7 +549,7 @@ export const ConnectionsTab: React.FC<Props> = ({
               aria-label="Credential Field Name"
               required
               className="fp-input"
-              placeholder="Field (token / access_url)"
+              placeholder="Field (token / oauth_token_json / client_id / access_url)"
               value={credField}
               onChange={(e) => setCredField(e.target.value)}
             />

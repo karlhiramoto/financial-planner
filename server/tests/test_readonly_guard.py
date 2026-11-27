@@ -144,3 +144,21 @@ def test_allows_readonly_financial_and_workspace_tools(tool_name: str, args: dic
 def test_fail_closed_on_malformed_json() -> None:
     res = run_guard("{not-valid-json")
     assert res["decision"] == "force_ask"
+
+
+def test_handles_utf8_non_ascii_payload_on_windows() -> None:
+    payload = {
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "edit_file",
+            "args": {"Replacement": "Total: €1,000,000 → +14.5% • Símbolo"},
+        },
+    }
+    proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT)],
+        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    res = json.loads(proc.stdout.decode("utf-8"))
+    assert res["decision"] == "allow"
