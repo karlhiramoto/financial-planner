@@ -9,13 +9,6 @@ interface Props {
 }
 
 const TAB_DESCRIPTIONS: Record<string, { title: string; phase: string; summary: string; prompt: string }> = {
-  spending: {
-    title: 'Multi-Currency Spending & Cash Flow',
-    phase: 'Phase 4',
-    summary:
-      'EU PSD2/XS2A (Enable Banking) + US SimpleFIN/Teller checking & credit card sync, internal transfer/FX deduplication, recurring subscription detection, and EUR/USD monthly burn rate.',
-    prompt: 'Help me set up EU PSD2 and US bank/credit-card feeds to track my monthly EUR and USD spending.',
-  },
   real_estate: {
     title: 'Real Estate (Primary Residence vs. Rentals)',
     phase: 'Phase 5',

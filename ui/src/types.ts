@@ -247,6 +247,11 @@ export type {
   TaxTabFilters,
 } from './components/TaxTab';
 
+export type {
+  SpendingAnalysisReport,
+  SpendingTabFilters,
+} from './components/SpendingTab';
+
 export interface HostBridge {
   canMessage: boolean;
   canUpdateContext: boolean;

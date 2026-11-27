@@ -18,6 +18,7 @@ import math
 import os
 import re
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -27,6 +28,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
+from .connectors.enable_banking import EnableBankingConnector
 from .connectors.gdrive_statements import (
     commit_reviewed_statement,
     ingest_document_manifest,
@@ -37,11 +39,14 @@ from .connectors.market_data import MarketDataConnector
 from .connectors.robinhood import RobinhoodMcpConnector
 from .connectors.schwab import SchwabApiConnector, SchwabMcpConnector
 from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tmoap_holdings_json
+from .connectors.simplefin import SimpleFinConnector
+from .connectors.teller import TellerConnector
 from .db.repository import LedgerRepository
 from .demo_seed import seed_demo_data
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from .engines.net_worth import compute_net_worth_summary
 from .engines.rebalancer import compute_rebalancing_plan
+from .engines.spending import analyze_spending as compute_spending_analysis
 from .engines.tax_planner import (
     analyze_tax_loss_harvesting as compute_tax_loss_harvesting,
     simulate_tax_plan as compute_tax_plan_simulation,
@@ -240,6 +245,9 @@ class AppRuntime:
         orch.register(RobinhoodMcpConnector(self.secrets))
         orch.register(SchwabApiConnector(self.secrets))
         orch.register(SchwabMcpConnector(self.secrets))
+        orch.register(EnableBankingConnector(self.secrets))
+        orch.register(SimpleFinConnector(self.secrets))
+        orch.register(TellerConnector(self.secrets))
         for custom_conn in self._connector_overrides:
             orch.register(custom_conn)
         return orch
@@ -291,10 +299,46 @@ def _load_dashboard_html() -> str:
     return FALLBACK_HTML
 
 
+SPENDING_WINDOW_DAYS: dict[str, int | None] = {
+    "30D": 30,
+    "90D": 90,
+    "6M": 183,
+    "12M": 365,
+    "ALL": None,
+}
+
+
+def _resolve_spending_window(
+    window: str | None = None,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Translate UI spending window ('30D','90D','6M','12M','ALL') or explicit ISO dates."""
+    s_clean = str(start_date).strip() if isinstance(start_date, str) and start_date.strip() else None
+    e_clean = str(end_date).strip() if isinstance(end_date, str) and end_date.strip() else None
+    if s_clean is not None or e_clean is not None:
+        return s_clean, e_clean
+    win = str(window or "90D").strip().upper()
+    if win not in SPENDING_WINDOW_DAYS:
+        raise ValueError(
+            f"Unsupported spending window '{win}'. Expected one of {list(SPENDING_WINDOW_DAYS.keys())}."
+        )
+    days = SPENDING_WINDOW_DAYS[win]
+    if days is None:
+        return None, None
+    today = date.today()
+    return (today - timedelta(days=days)).isoformat(), today.isoformat()
+
+
 def _credentials_present(inst: dict[str, Any], secrets: SecretStore) -> bool:
     connector_type = str(inst["connector_type"])
     inst_id = str(inst["id"])
     cfg = inst.get("config") or {}
+    if connector_type in {"market_data", "sheets_bootstrap", "manual", "browser_fallback"}:
+        return True
+    if connector_type == "simplefin":
+        return secrets.has_secret(inst_id, "access_url") or secrets.has_secret(inst_id, "setup_token")
     key_map: dict[str, tuple[str, str]] = {
         "ibkr_flex": (inst_id, "token"),
         "ibkr_mcp": (inst_id, "oauth_token_json"),
@@ -302,12 +346,9 @@ def _credentials_present(inst: dict[str, Any], secrets: SecretStore) -> bool:
         "schwab_api": (inst_id, "oauth_token_json"),
         "schwab_mcp": (inst_id, "oauth_token_json"),
         "enable_banking": (inst_id, "private_key_pem"),
-        "simplefin": (inst_id, "access_url"),
         "teller": (inst_id, "access_token"),
         "gdrive_folder": ("gdrive_oauth", "token_json"),
     }
-    if connector_type in {"market_data", "sheets_bootstrap", "manual", "browser_fallback"}:
-        return True
     pair = key_map.get(connector_type)
     if not pair or not secrets.has_secret(pair[0], pair[1]):
         return False
@@ -315,6 +356,14 @@ def _credentials_present(inst: dict[str, Any], secrets: SecretStore) -> bool:
         return bool(str(cfg.get("query_id") or "").strip())
     if connector_type == "schwab_mcp":
         return bool(str(cfg.get("mcp_url") or "").strip())
+    if connector_type == "enable_banking":
+        has_app_id = bool(str(cfg.get("application_id") or cfg.get("app_id") or "").strip()) or secrets.has_secret(
+            inst_id, "app_id"
+        )
+        has_session = bool(str(cfg.get("session_id") or "").strip()) or secrets.has_secret(inst_id, "session_id")
+        return has_app_id and has_session
+    if connector_type == "teller":
+        return secrets.has_secret(inst_id, "cert_pem") and secrets.has_secret(inst_id, "key_pem")
     return True
 
 
@@ -418,6 +467,17 @@ def create_server(
                 runtime.repo,
                 runtime.profile,
             )
+        elif tab == "spending":
+            s_start, s_end = _resolve_spending_window("90D")
+            structured["spending"] = compute_spending_analysis(
+                runtime.repo,
+                start_date=s_start,
+                end_date=s_end,
+                currency=active_ccy,
+                include_pending=False,
+                run_pipeline=True,
+                transaction_limit=100,
+            )
         totals = nw["totals"]
         summary_text = (
             f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}. "
@@ -516,6 +576,24 @@ def create_server(
             roth_conversion_usd=validated_roth,
             gain_harvest_target_usd=validated_gain,
             tax_residency_pack=tax_residency_pack,
+        )
+
+    @mcp.tool(name="analyze_spending", title="Analyze Multi-Currency Spending & Cash Flow")
+    def analyze_spending(
+        start_date: str | None = None,
+        end_date: str | None = None,
+        currency: str = "USD",
+        include_pending: bool = False,
+    ) -> dict[str, Any]:
+        """Categorize transactions, deduplicate internal/FX transfers, detect recurring charges, and compute burn/savings rates."""
+        return compute_spending_analysis(
+            runtime.repo,
+            start_date=start_date,
+            end_date=end_date,
+            currency=currency,
+            include_pending=include_pending,
+            run_pipeline=True,
+            transaction_limit=25,
         )
 
     @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
@@ -711,6 +789,37 @@ def create_server(
                 gain_harvest_target_usd=gain_harvest_target_usd,
                 tax_residency_pack=pack,
             )
+        elif tab == "spending":
+            raw_pending = f.get("include_pending")
+            if raw_pending is None:
+                include_pending = False
+            elif isinstance(raw_pending, bool):
+                include_pending = raw_pending
+            else:
+                raise ValueError("include_pending must be a boolean.")
+            raw_start = f.get("start_date")
+            raw_end = f.get("end_date")
+            if raw_start is not None and not isinstance(raw_start, str):
+                raise ValueError("start_date must be a YYYY-MM-DD string.")
+            if raw_end is not None and not isinstance(raw_end, str):
+                raise ValueError("end_date must be a YYYY-MM-DD string.")
+            raw_window = f.get("window")
+            if raw_window is not None and not isinstance(raw_window, str):
+                raise ValueError("window must be a string.")
+            s_start, s_end = _resolve_spending_window(
+                raw_window,
+                start_date=raw_start,
+                end_date=raw_end,
+            )
+            base_info["spending"] = compute_spending_analysis(
+                runtime.repo,
+                start_date=s_start,
+                end_date=s_end,
+                currency=active_ccy,
+                include_pending=include_pending,
+                run_pipeline=True,
+                transaction_limit=250,
+            )
         elif tab == "connections":
             base_info["connections"] = _build_connections_payload()
         else:
@@ -839,9 +948,37 @@ def create_server(
     @mcp.tool(name="app_update_category_rule", meta=APP_ONLY_META)
     def app_update_category_rule(pattern: str, category: str, tx_type: str | None = None) -> dict[str, Any]:
         """Persist a transaction categorization rule eagerly from the UI."""
-        if not pattern.strip() or not category.strip():
+        clean_pattern = pattern.strip()
+        clean_category = category.strip()
+        if not clean_pattern or not clean_category:
             raise ValueError("pattern and category cannot be empty.")
-        rule_id = runtime.repo.upsert_category_rule(pattern=pattern, category=category, tx_type=tx_type)
+        if len(clean_pattern) > 200:
+            raise ValueError("pattern must be <= 200 characters.")
+        try:
+            re.compile(clean_pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern '{clean_pattern}': {exc}") from exc
+        allowed_rule_tx_types = {
+            "spend",
+            "income",
+            "transfer",
+            "fx_conversion",
+            "fee",
+            "tax",
+            "property_expense",
+            "rent",
+        }
+        clean_tx_type = tx_type.strip().lower() if isinstance(tx_type, str) and tx_type.strip() else None
+        if clean_tx_type is not None and clean_tx_type not in allowed_rule_tx_types:
+            raise ValueError(
+                f"Unsupported tx_type '{clean_tx_type}' for category rule. "
+                f"Allowed values: {sorted(allowed_rule_tx_types)}."
+            )
+        rule_id = runtime.repo.upsert_category_rule(
+            pattern=clean_pattern,
+            category=clean_category,
+            tx_type=clean_tx_type,
+        )
         return {"status": "saved", "rule_id": rule_id}
 
     return mcp, runtime

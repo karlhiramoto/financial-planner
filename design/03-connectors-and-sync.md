@@ -68,16 +68,16 @@ Used to sync official remote broker MCP servers **only when triggered** (never a
 
 ### 4.1 European PSD2 / XS2A (`connectors/enable_banking.py`)
 - Provider: **Enable Banking** (FIN-FSA regulated AISP; free Restricted Production tier for personal accounts; replaces GoCardless Bank Account Data which closed new free signups).
-- Authentication: RS256 JWT signed with user's private RSA key stored in OS Keyring (`enable_banking:private_key_pem`).
-- Scope: **AIS only** (accounts, balances, booked/pending transactions for EU banks and PSD2-exposed credit cards). **Zero PIS code.**
-- Consent Lifecycle: Tracks `consent_expires_at` (up to 180 days per PSD2 RTS); Surfaces warning badge in **Connections** tab when `< 14 days` remain and provides a 1-click `app.openLink()` SCA re-authorization URL.
+- Authentication: RS256 JWT (`build_enable_banking_jwt`: `kid`, `iss="enablebanking.com"`, `aud="api.enablebanking.com"`, `iat`, `exp <= iat+3600`) signed with user's private RSA key stored in OS Keyring (`<inst_id>:private_key_pem`) and `config.application_id` (or `app_id` secret); API base validated via `validate_secure_endpoint_url`.
+- Scope: **AIS only** — strictly HTTP `GET` on `/sessions/{session_id}`, `/accounts/{uid}/balances`, and `/accounts/{uid}/transactions` (with `continuation_key` pagination capped at 20 pages, IBAN/digit masking, and negative credit-card debt balance convention). Exports `build_ais_authorization_payload(...)` (AIS-only, capped at 180 days). **Zero PIS or `/payments` code.**
+- Consent Lifecycle: Tracks `consent_expires_at` (`valid_until`, up to 180 days per PSD2 RTS), returns `status="needs_consent"` when expired or HTTP 401/403, adds warning when `< 14 days` remain, and surfaces warning badge in **Connections** tab with `app.openLink()` SCA re-authorization URL.
 
 ### 4.2 US Banks & Credit Cards (`connectors/simplefin.py` & `connectors/teller.py`)
 - **SimpleFIN Bridge (`simplefin`, Recommended Primary):**
-  - User claims a SimpleFIN Setup Token once; server exchanges it for the read-only Access URL and stores it in OS Keyring (`simplefin:access_url`).
-  - Calls `GET <access_url>/accounts?start-date=<epoch>` (strictly read-only), ingesting checking, savings, credit cards, and supported investment balances/transactions.
+  - `claim_simplefin_setup_token(setup_token, secret_store, inst_id)` decodes the Base64 HTTPS claim URL, POSTs once to exchange for a read-only Access URL, validates HTTPS, and stores it in OS Keyring (`<inst_id>:access_url`).
+  - Separates BasicAuth credentials from the clean HTTPS base URL (`httpx.BasicAuth`, never embedded in URLs/logs, scrubbed via `redact_secrets`) and calls strictly HTTP `GET <clean_base>/accounts?start-date=<epoch>`, normalizing checking, savings, credit cards, holdings, and pending transactions atomically.
 - **Teller.io (`teller`, Optional Alternative):**
-  - Mutual-TLS (`cert_pem` + `key_pem` + `access_token` in OS Keyring) calling `GET https://api.teller.io/accounts`, `/balances`, and `/transactions`.
+  - Mutual-TLS (`<inst_id>:cert_pem` + `<inst_id>:key_pem` loaded via ephemeral OS temp dir removed strictly in `finally:`, plus `<inst_id>:access_token` via `httpx.BasicAuth`) calling strictly HTTP `GET https://api.teller.io/accounts`, `/accounts/{id}/balances`, and `/accounts/{id}/transactions` (negative credit-card debt balance convention).
 
 ## 5. Linked Google Drive Statement Sync (`connectors/gdrive_statements.py`)
 

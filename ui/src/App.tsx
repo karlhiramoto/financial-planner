@@ -20,6 +20,7 @@ import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
 import { OverviewTab } from './components/OverviewTab';
 import { RoadmapPreviewTab } from './components/RoadmapPreviewTab';
+import { SpendingTab } from './components/SpendingTab';
 import { TaxTab } from './components/TaxTab';
 import {
   ConnectionsPayload,
@@ -28,6 +29,8 @@ import {
   NetWorthSummary,
   PortfolioPerformance,
   RebalancingPlan,
+  SpendingAnalysisReport,
+  SpendingTabFilters,
   TabId,
   TaxLossHarvestingReport,
   TaxPlanSimulation,
@@ -48,6 +51,7 @@ interface AppProps {
     analyst?: PortfolioPerformance;
     tlh?: TaxLossHarvestingReport;
     tax_plan?: TaxPlanSimulation;
+    spending?: SpendingAnalysisReport;
   };
 }
 
@@ -120,6 +124,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [analyst, setAnalyst] = useState<PortfolioPerformance | null>(initialState?.analyst || null);
   const [tlh, setTlh] = useState<TaxLossHarvestingReport | null>(initialState?.tlh || null);
   const [taxPlan, setTaxPlan] = useState<TaxPlanSimulation | null>(initialState?.tax_plan || null);
+  const [spending, setSpending] = useState<SpendingAnalysisReport | null>(initialState?.spending || null);
   const [previewMeta, setPreviewMeta] = useState<Record<string, unknown>>({});
   const [allocationFilters, setAllocationFilters] = useState<{
     contribution_usd: number;
@@ -145,6 +150,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       initialState?.tax_plan?.roth_conversion_plan?.requested_conversion_usd ?? 0,
     gain_harvest_target_usd: 0,
   });
+  const [spendingFilters, setSpendingFilters] = useState<SpendingTabFilters>({
+    window: '90D',
+    include_pending: initialState?.spending?.include_pending ?? false,
+  });
   const [canMessage, setCanMessage] = useState<boolean>(testBridge?.canMessage ?? false);
   const [canUpdateContext, setCanUpdateContext] = useState<boolean>(testBridge?.canUpdateContext ?? false);
   const [canOpenLinks, setCanOpenLinks] = useState<boolean>(testBridge?.canOpenLinks ?? false);
@@ -160,7 +169,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         initialState?.connections ||
         initialState?.analyst ||
         initialState?.tlh ||
-        initialState?.tax_plan,
+        initialState?.tax_plan ||
+        initialState?.spending,
     ),
   );
 
@@ -198,6 +208,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         ...prev,
         tax_residency_pack: prev.tax_residency_pack || plan.tax_residency_pack,
       }));
+    }
+    if (data.spending && typeof data.spending === 'object') {
+      const sp = data.spending as SpendingAnalysisReport;
+      setSpending(sp);
+      if (typeof sp.include_pending === 'boolean') {
+        setSpendingFilters((prev) => ({
+          ...prev,
+          include_pending: sp.include_pending,
+        }));
+      }
     }
     setPreviewMeta(data);
   }, []);
@@ -247,7 +267,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               ? { ...analystFilters }
               : tab === 'tax'
                 ? buildTaxFiltersArg(taxFilters)
-                : {});
+                : tab === 'spending'
+                  ? { ...spendingFilters }
+                  : {});
         const args: Record<string, unknown> = { tab, filters: effectiveFilters };
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
@@ -258,7 +280,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         setErrorBanner(`Unable to load ${tab} data: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [bridge, applyPayload, allocationFilters, analystFilters, taxFilters],
+    [bridge, applyPayload, allocationFilters, analystFilters, taxFilters, spendingFilters],
   );
 
   useEffect(() => {
@@ -489,11 +511,26 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           />
         )}
 
+        {activeTab === 'spending' && (
+          <SpendingTab
+            spending={spending}
+            currency={currency}
+            filters={spendingFilters}
+            bridge={bridge}
+            onChangeFilters={async (next) => {
+              setSpendingFilters(next);
+              await fetchTabState('spending', currency, { ...next });
+            }}
+            onRefresh={() => fetchTabState('spending', currency)}
+          />
+        )}
+
         {activeTab !== 'overview' &&
           activeTab !== 'allocation' &&
           activeTab !== 'connections' &&
           activeTab !== 'analyst' &&
-          activeTab !== 'tax' && (
+          activeTab !== 'tax' &&
+          activeTab !== 'spending' && (
             <RoadmapPreviewTab tab={activeTab} bridge={bridge} metadata={previewMeta} />
           )}
       </main>

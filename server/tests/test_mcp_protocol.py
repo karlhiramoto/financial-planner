@@ -324,5 +324,114 @@ async def test_phase3_tax_tools_and_dashboard_reject_invalid_inputs(tmp_path: Pa
             await mcp.call_tool("app_get_dashboard_state", {"tab": "tax", "filters": bad_filters})
 
 
+async def test_phase4_banking_connectors_spending_tool_and_dashboard_state(tmp_path: Path) -> None:
+    secrets = MemorySecretStore()
+    mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=secrets)
+
+    # 1. All Phase 4 banking connectors registered on orchestrator
+    registered = set(runtime.orchestrator.connectors.keys())
+    assert {"enable_banking", "simplefin", "teller"} <= registered
+
+    # 2. _credentials_present matches check_health() for enable_banking, simplefin, teller
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "id": "eb_es",
+                "name": "Enable Banking ES",
+                "connector_type": "enable_banking",
+                "country_group": "ES",
+                "config": {"application_id": "app-uuid-1"},
+            }
+        },
+    )
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "id": "sf_us",
+                "name": "SimpleFIN US",
+                "connector_type": "simplefin",
+                "country_group": "US",
+            }
+        },
+    )
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "id": "tl_us",
+                "name": "Teller US",
+                "connector_type": "teller",
+                "country_group": "US",
+            }
+        },
+    )
+
+    # Partial creds -> False
+    secrets.set_secret("eb_es", "private_key_pem", "synthetic-pem-placeholder")
+    secrets.set_secret("tl_us", "access_token", "tok")
+    secrets.set_secret("tl_us", "cert_pem", "cert")
+    st1 = await mcp.call_tool("get_connections_status", {})
+    by_id1 = {i["id"]: i for i in st1.structured_content["institutions"]}
+    assert by_id1["eb_es"]["has_credentials"] is False  # Missing session_id
+    assert by_id1["sf_us"]["has_credentials"] is False
+    assert by_id1["tl_us"]["has_credentials"] is False  # Missing key_pem
+
+    # Complete creds -> True
+    secrets.set_secret("eb_es", "session_id", "sess-123")
+    secrets.set_secret("sf_us", "setup_token", "c2V0dXA=")
+    secrets.set_secret("tl_us", "key_pem", "key")
+    st2 = await mcp.call_tool("get_connections_status", {})
+    by_id2 = {i["id"]: i for i in st2.structured_content["institutions"]}
+    assert by_id2["eb_es"]["has_credentials"] is True
+    assert by_id2["sf_us"]["has_credentials"] is True
+    assert by_id2["tl_us"]["has_credentials"] is True
+
+    # 3. analyze_spending MCP tool (respects transaction_limit=25 cap)
+    sp_res = await mcp.call_tool("analyze_spending", {"currency": "USD", "include_pending": False})
+    sp = sp_res.structured_content
+    assert sp["display_currency"] == "USD"
+    assert sp["summary"]["total_spend_usd"] > 0.0
+    assert sp["summary"]["internal_transfers_excluded_count"] >= 2
+    assert len(sp["transactions"]) <= 25
+    assert "advisory_disclaimer" in sp
+
+    # 4. app_get_dashboard_state(tab="spending") translates window & forwards include_pending
+    state_res = await mcp.call_tool(
+        "app_get_dashboard_state",
+        {"tab": "spending", "currency": "EUR", "filters": {"window": "6M", "include_pending": True}},
+    )
+    state_sp = state_res.structured_content["spending"]
+    assert state_sp["display_currency"] == "EUR"
+    assert state_sp["include_pending"] is True
+
+    # 5. open_financial_dashboard(tab="spending") includes spending payload
+    dash_res = await mcp.call_tool("open_financial_dashboard", {"tab": "spending", "currency": "USD"})
+    assert "spending" in dash_res.structured_content
+
+    # 6. Validation errors rejected cleanly
+    with pytest.raises(Exception):
+        await mcp.call_tool("app_get_dashboard_state", {"tab": "spending", "filters": {"window": "INVALID"}})
+    with pytest.raises(Exception):
+        await mcp.call_tool("analyze_spending", {"currency": "GBP"})
+    with pytest.raises(Exception):
+        await mcp.call_tool("app_update_category_rule", {"pattern": "[unclosed", "category": "Groceries"})
+    with pytest.raises(Exception):
+        await mcp.call_tool("app_update_category_rule", {"pattern": "a" * 201, "category": "Groceries"})
+    for forbidden_tx_type in ("buy", "sell", "dividend", "interest", "pending", "invalid"):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "app_update_category_rule",
+                {"pattern": "Demo", "category": "Groceries", "tx_type": forbidden_tx_type},
+            )
+    valid_rule = await mcp.call_tool(
+        "app_update_category_rule",
+        {"pattern": "Demo Transfer", "category": "Transfer", "tx_type": "transfer"},
+    )
+    assert valid_rule.structured_content["status"] == "saved"
+
+
+
 
 
