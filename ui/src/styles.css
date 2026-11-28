@@ -300,8 +300,9 @@ select:focus-visible {
   overflow-wrap: anywhere;
 }
 
-.fp-alert--row > .fp-btn {
-  flex-shrink: 0;
+.fp-alert--row > .fp-btn,
+.fp-alert--row > .fp-controls {
+  flex: 0 0 auto;
 }
 
 .fp-form-row {

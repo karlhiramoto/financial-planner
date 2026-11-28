@@ -1104,7 +1104,7 @@ describe('Financial Planner MCP App', () => {
 
     await waitFor(() => {
       const alert = screen.getByRole('alert');
-      expect(alert).toHaveTextContent(/Unable to load Portfolio Analyst data/i);
+      expect(alert).toHaveTextContent(/Unable to load Analyst data/i);
       expect(alert).toHaveTextContent(/missing analyst/i);
       expect(alert).toHaveTextContent(/restart/i);
     });
@@ -1243,5 +1243,38 @@ describe('Financial Planner MCP App', () => {
       expect(screen.getByText('$1,140,000')).toBeInTheDocument();
     });
     expect(callServerTool.mock.calls.filter(([n]) => n === 'load_demo_data')).toHaveLength(2);
+  });
+
+  it('keeps tab content visible (does not suppress empty loading) for unrelated action error banners', async () => {
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async (name: string) => {
+        if (name === 'load_demo_data') {
+          throw new Error('Disk busy');
+        }
+        return new Promise<Record<string, unknown>>(() => {});
+      }),
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', data_mode: 'live', net_worth: EMPTY_NW }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Dataset/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not load demo dataset: Disk busy/i);
+    });
+
+    // Switching to an unloaded tab while an action banner is active still shows that tab's loading state
+    // (suppressEmptyLoading only applies to active-tab payload/connection errors)
+    fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/Could not load demo dataset: Disk busy/i);
+    expect(screen.getByText(/Loading Portfolio Analyst/i)).toBeInTheDocument();
+
+    // User can dismiss the action error banner cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss error/i }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });

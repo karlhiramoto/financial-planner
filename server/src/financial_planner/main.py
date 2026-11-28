@@ -311,24 +311,23 @@ class AppRuntime:
     def activate_demo_mode(self, *, reset: bool = True) -> dict[str, int]:
         """Switch active view to isolated `demo_ledger.db` without touching live data."""
         demo_repo = self._demo_repo or LedgerRepository(self.data_dir / "demo_ledger.db")
-        needs_seed = reset or not is_demo_seed_current(demo_repo)
         created_profile = self._demo_profile is None
-        demo_profile = UserProfile() if (created_profile or needs_seed) else self._demo_profile
-        assert demo_profile is not None
-        if needs_seed:
-            counts = seed_demo_data(demo_repo, demo_profile)
-            self.ensure_default_global_sources(demo_repo)
-            self._demo_repo = demo_repo
-            self._demo_profile = demo_profile
-            self.demo = True
-            return counts
-        if created_profile:
-            ensure_demo_profile_defaults(demo_profile)
-        self.ensure_default_global_sources(demo_repo)
+        with demo_repo.immediate_transaction():
+            needs_seed = reset or not is_demo_seed_current(demo_repo)
+            demo_profile = UserProfile() if (created_profile or needs_seed) else self._demo_profile
+            assert demo_profile is not None
+            if needs_seed:
+                counts = seed_demo_data(demo_repo, demo_profile)
+                self.ensure_default_global_sources(demo_repo)
+            else:
+                if created_profile:
+                    ensure_demo_profile_defaults(demo_profile)
+                self.ensure_default_global_sources(demo_repo)
+                counts = {"institutions": len(demo_repo.list_institutions())}
         self._demo_repo = demo_repo
         self._demo_profile = demo_profile
         self.demo = True
-        return {"institutions": len(demo_repo.list_institutions())}
+        return counts
 
     def activate_live_mode(self) -> None:
         """Switch active view back to the user's private live `ledger.db`."""

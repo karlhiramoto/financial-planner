@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,10 +39,47 @@ class LedgerRepository:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._tx_local = threading.local()
         self._init_schema()
 
     @contextmanager
+    def immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Acquire a cross-process SQLite write lock (`BEGIN IMMEDIATE`) across nested repo calls.
+
+        Nested `immediate_transaction()` and `connect()` calls on the same thread reuse this
+        connection without SAVEPOINTs (so swallowed inner exceptions will not roll back partial
+        writes). Do not enter `immediate_transaction()` inside an active non-immediate `connect()`
+        block on the same thread, as that opens a second connection and contends on the write lock.
+        """
+        existing: sqlite3.Connection | None = getattr(self._tx_local, "conn", None)
+        if existing is not None:
+            yield existing
+            return
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 15000;")
+            conn.execute("BEGIN IMMEDIATE;")
+            self._tx_local.conn = conn
+            try:
+                yield conn
+                conn.execute("COMMIT;")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._tx_local.conn = None
+        finally:
+            conn.close()
+
+    @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
+        existing: sqlite3.Connection | None = getattr(self._tx_local, "conn", None)
+        if existing is not None:
+            yield existing
+            return
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")

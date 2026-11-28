@@ -98,16 +98,9 @@ const EXPECTED_TAB_KEYS: Record<TabId, readonly string[]> = {
   planning: ['accumulation', 'drawdown'],
 };
 
-const TAB_LABELS: Record<TabId, string> = {
-  overview: 'Overview',
-  allocation: 'Allocation',
-  connections: 'Connections',
-  analyst: 'Portfolio Analyst',
-  tax: 'Tax & TLH',
-  spending: 'Spending',
-  real_estate: 'Real Estate',
-  planning: 'Planning',
-};
+const TAB_LABELS: Record<TabId, string> = Object.fromEntries(
+  TABS.map((t) => [t.id, t.label]),
+) as Record<TabId, string>;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -167,6 +160,8 @@ export function extractStructured(result: unknown): Record<string, unknown> {
 
 interface ErrorBannerState {
   message: string;
+  source: 'payload' | 'action' | 'connection';
+  tab?: TabId;
   retryAction?: () => Promise<void>;
   retryLabel?: string;
 }
@@ -275,7 +270,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const requestSeqRef = useRef<number>(0);
   const activeTabRef = useRef<TabId>(activeTab);
   const currencyRef = useRef<CurrencyCode>(currency);
+  const currencyInitializedRef = useRef<boolean>(Boolean(initialState?.currency));
   const connectedRef = useRef<boolean>(Boolean(testBridge));
+  const serverToolsAvailableRef = useRef<boolean>(Boolean(testBridge));
   const planningUserEditedRef = useRef<boolean>(false);
   const receivedToolResultRef = useRef<boolean>(
     Boolean(
@@ -305,6 +302,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     }
     if (data.currency === 'USD' || data.currency === 'EUR') {
       currencyRef.current = data.currency;
+      currencyInitializedRef.current = true;
       setCurrency(data.currency);
     }
     if (data.data_mode === 'demo' || data.data_mode === 'live') setDataMode(data.data_mode);
@@ -435,7 +433,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     async (tab: TabId, ccy: CurrencyCode | null, filters?: Record<string, unknown>) => {
       const reqId = ++requestSeqRef.current;
       try {
-        setErrorBanner(null);
+        setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
         const effectiveFilters =
           filters ??
           (tab === 'allocation'
@@ -460,6 +458,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         if (missingKeys.length > 0) {
           setErrorBanner({
             message: buildIncompletePayloadMessage(tab, missingKeys),
+            source: 'payload',
+            tab,
             retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
             retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
           });
@@ -468,6 +468,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         if (reqId !== requestSeqRef.current) return;
         setErrorBanner({
           message: `Unable to load ${TAB_LABELS[tab]} data: ${err instanceof Error ? err.message : String(err)}`,
+          source: 'payload',
+          tab,
           retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
           retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
         });
@@ -486,18 +488,34 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
     // Register handlers BEFORE connecting so no host notifications are missed.
     mcpApp.ontoolinput = () => {
-      if (!disposed) setErrorBanner(null);
+      if (!disposed) setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
     };
     mcpApp.ontoolresult = (result) => {
       if (disposed) return;
-      requestSeqRef.current += 1;
       try {
         const parsed = extractStructured(result);
         const hasPayloadKeys = Object.keys(parsed).length > 0;
-        if (!hasPayloadKeys && !connectedRef.current) {
-          emptyToolResultBeforeConnect = true;
+        if (!hasPayloadKeys) {
+          if (!connectedRef.current) {
+            emptyToolResultBeforeConnect = true;
+            return;
+          }
+          receivedToolResultRef.current = true;
+          if (serverToolsAvailableRef.current) {
+            const effectiveCcy = currencyInitializedRef.current ? currencyRef.current : null;
+            void fetchTabStateRef.current(activeTabRef.current, effectiveCcy);
+            return;
+          }
+          requestSeqRef.current += 1;
+          const targetTab = activeTabRef.current;
+          setErrorBanner({
+            message: buildIncompletePayloadMessage(targetTab, [...EXPECTED_TAB_KEYS[targetTab]]),
+            source: 'payload',
+            tab: targetTab,
+          });
           return;
         }
+        requestSeqRef.current += 1;
         receivedToolResultRef.current = true;
         applyPayload(parsed);
         const targetTab: TabId = isTabId(parsed.active_tab) ? parsed.active_tab : activeTabRef.current;
@@ -505,17 +523,22 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         if (missingKeys.length > 0) {
           setErrorBanner({
             message: buildIncompletePayloadMessage(targetTab, missingKeys),
+            source: 'payload',
+            tab: targetTab,
             retryAction: () => fetchTabStateRef.current(targetTab, currencyRef.current),
             retryLabel: `Retry loading ${TAB_LABELS[targetTab]}`,
           });
         } else {
-          setErrorBanner(null);
+          setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
         }
       } catch (err) {
+        requestSeqRef.current += 1;
         receivedToolResultRef.current = true;
         const targetTab = activeTabRef.current;
         setErrorBanner({
           message: err instanceof Error ? err.message : String(err),
+          source: 'payload',
+          tab: targetTab,
           retryAction: () => fetchTabStateRef.current(targetTab, currencyRef.current),
           retryLabel: `Retry loading ${TAB_LABELS[targetTab]}`,
         });
@@ -539,6 +562,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
         const caps = mcpApp.getHostCapabilities() as Record<string, unknown> | undefined;
         const serverToolsAvailable = caps?.serverTools !== false;
+        serverToolsAvailableRef.current = serverToolsAvailable;
         setCanMessage(Boolean(caps?.message));
         setCanUpdateContext(Boolean(caps?.updateModelContext));
         setCanOpenLinks(Boolean(caps?.openLinks));
@@ -561,7 +585,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                 if (missingKeys.length > 0) {
                   setErrorBanner({
                     message: buildIncompletePayloadMessage(targetTab, missingKeys),
-                    retryAction: () => fetchTabStateRef.current(targetTab, currencyRef.current),
+                    source: 'payload',
+                    tab: targetTab,
+                    retryAction: () =>
+                      fetchTabStateRef.current(
+                        targetTab,
+                        currencyInitializedRef.current ? currencyRef.current : null,
+                      ),
                     retryLabel: `Retry loading ${TAB_LABELS[targetTab]}`,
                   });
                 }
@@ -570,7 +600,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               if (!disposed && !receivedToolResultRef.current && reqId === requestSeqRef.current) {
                 setErrorBanner({
                   message: `Unable to load ${TAB_LABELS[targetTab]} data: ${err instanceof Error ? err.message : String(err)}`,
-                  retryAction: () => fetchTabStateRef.current(targetTab, currencyRef.current),
+                  source: 'payload',
+                  tab: targetTab,
+                  retryAction: () =>
+                    fetchTabStateRef.current(
+                      targetTab,
+                      currencyInitializedRef.current ? currencyRef.current : null,
+                    ),
                   retryLabel: `Retry loading ${TAB_LABELS[targetTab]}`,
                 });
               }
@@ -578,6 +614,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           } else if (emptyToolResultBeforeConnect) {
             setErrorBanner({
               message: buildIncompletePayloadMessage(targetTab, [...EXPECTED_TAB_KEYS[targetTab]]),
+              source: 'payload',
+              tab: targetTab,
             });
           }
         }
@@ -586,6 +624,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         if (!disposed) {
           setErrorBanner({
             message: `Host connection failed: ${err instanceof Error ? err.message : String(err)}`,
+            source: 'connection',
           });
         }
       });
@@ -593,6 +632,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     return () => {
       disposed = true;
       connectedRef.current = false;
+      serverToolsAvailableRef.current = false;
       appRef.current = null;
       if (typeof mcpApp.close === 'function') {
         void mcpApp.close().catch(() => {});
@@ -622,6 +662,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const handleToggleCurrency = async (next: CurrencyCode) => {
     currencyRef.current = next;
+    currencyInitializedRef.current = true;
     setCurrency(next);
     if (connected && canCallServerTools) {
       await fetchTabState(activeTab, next);
@@ -638,6 +679,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     } catch (err) {
       setErrorBanner({
         message: `Could not load demo dataset: ${err instanceof Error ? err.message : String(err)}`,
+        source: 'action',
         retryAction: handleLoadDemo,
         retryLabel: 'Retry loading demo dataset',
       });
@@ -654,6 +696,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     } catch (err) {
       setErrorBanner({
         message: `Could not switch to live ledger: ${err instanceof Error ? err.message : String(err)}`,
+        source: 'action',
         retryAction: handleSwitchToLive,
         retryLabel: 'Retry switching to live ledger',
       });
@@ -669,7 +712,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     (activeTab === 'spending' && Boolean(spending)) ||
     (activeTab === 'real_estate' && Boolean(realEstate)) ||
     (activeTab === 'planning' && Boolean(accumulation || drawdown));
-  const suppressEmptyLoading = Boolean(errorBanner) && !activeTabHasData;
+  const isActiveTabLoadError =
+    errorBanner !== null &&
+    (errorBanner.source === 'connection' ||
+      (errorBanner.source === 'payload' && (errorBanner.tab === undefined || errorBanner.tab === activeTab)));
+  const showErrorBanner =
+    errorBanner !== null && (errorBanner.source !== 'payload' || isActiveTabLoadError);
+  const suppressEmptyLoading = isActiveTabLoadError && !activeTabHasData;
 
   return (
     <div className="fp-shell">
@@ -726,18 +775,33 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         aria-labelledby={`fp-tab-${activeTab}`}
         className="fp-main"
       >
-        {errorBanner && (
+        {showErrorBanner && errorBanner && (
           <div role="alert" className="fp-alert fp-alert--danger fp-alert--row">
             <span>{errorBanner.message}</span>
-            {connected && canCallServerTools && errorBanner.retryAction && (
-              <button
-                type="button"
-                className="fp-btn"
-                aria-label={errorBanner.retryLabel || 'Retry'}
-                onClick={() => void errorBanner.retryAction?.()}
-              >
-                Retry
-              </button>
+            {((connected && canCallServerTools && errorBanner.retryAction) ||
+              errorBanner.source === 'action') && (
+              <div className="fp-controls">
+                {connected && canCallServerTools && errorBanner.retryAction && (
+                  <button
+                    type="button"
+                    className="fp-btn"
+                    aria-label={errorBanner.retryLabel || 'Retry'}
+                    onClick={() => void errorBanner.retryAction?.()}
+                  >
+                    Retry
+                  </button>
+                )}
+                {errorBanner.source === 'action' && (
+                  <button
+                    type="button"
+                    className="fp-btn"
+                    aria-label="Dismiss error"
+                    onClick={() => setErrorBanner(null)}
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}

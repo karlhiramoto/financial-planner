@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import re
+import threading
 from pathlib import Path
 
 import pytest
 
+import financial_planner.main as main_mod
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.demo_seed import DEMO_SEED_VERSION
 from financial_planner.main import APP_URI, UI_DIST_HTML, create_server, default_data_dir, resolve_data_dir_arg
@@ -694,17 +697,122 @@ async def test_demo_mode_auto_refreshes_outdated_seed_and_preserves_current_seed
     assert wiped_rule is None
     assert [f.folder_id for f in runtime2.profile.gdrive_folders] == ["DEMO_FOLDER_RENTALS"]
 
-    # Higher/mismatched user_version (downgrade) and current version with empty accounts both auto-re-seed
+    # Newer user_version (e.g. another build sharing ${PLUGIN_DATA}) is preserved on reset=False;
+    # older user_version (< DEMO_SEED_VERSION) or empty accounts auto-re-seed cleanly
+    await mcp2.call_tool("app_update_category_rule", {"pattern": "Newer Build Rule", "category": "Travel"})
     runtime2.repo.set_user_version(DEMO_SEED_VERSION + 1)
     mcp3, runtime3 = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
-    assert runtime3.repo.get_user_version() == DEMO_SEED_VERSION
-    assert "AGG" in runtime3.repo.list_available_benchmarks()
+    assert runtime3.repo.get_user_version() == DEMO_SEED_VERSION + 1
+    with runtime3.repo.connect() as conn:
+        newer_rule = conn.execute("SELECT category FROM category_rules WHERE pattern = 'Newer Build Rule'").fetchone()
+    assert newer_rule is not None and newer_rule["category"] == "Travel"
 
-    runtime3.repo.clear_all_data()
-    assert runtime3.repo.get_user_version() == 0
-    runtime3.repo.set_user_version(DEMO_SEED_VERSION)
-    assert runtime3.repo.list_accounts(active_only=False) == []
-    await mcp3.call_tool("load_demo_data", {"reset": False})
-    assert len(runtime3.repo.list_accounts(active_only=False)) == 11
-    assert runtime3.repo.get_user_version() == DEMO_SEED_VERSION
+    runtime3.repo.set_user_version(DEMO_SEED_VERSION - 1)
+    mcp4, runtime4 = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+    assert runtime4.repo.get_user_version() == DEMO_SEED_VERSION
+    assert "AGG" in runtime4.repo.list_available_benchmarks()
+    with runtime4.repo.connect() as conn:
+        wiped_older = conn.execute("SELECT category FROM category_rules WHERE pattern = 'Newer Build Rule'").fetchone()
+    assert wiped_older is None
+
+    runtime4.repo.clear_all_data()
+    assert runtime4.repo.get_user_version() == 0
+    runtime4.repo.set_user_version(DEMO_SEED_VERSION)
+    assert runtime4.repo.list_accounts(active_only=False) == []
+    await mcp4.call_tool("load_demo_data", {"reset": False})
+    assert len(runtime4.repo.list_accounts(active_only=False)) == 11
+    assert runtime4.repo.get_user_version() == DEMO_SEED_VERSION
+
+
+def test_demo_seed_immediate_transaction_rollback_and_concurrent_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Mid-seed failure after clear_all_data() rolls back both DB rows & user_version and leaves runtime untouched
+    rb_dir = tmp_path / "rollback"
+    _, rb_runtime = create_server(data_dir=rb_dir, demo=False, secret_store=MemorySecretStore())
+    pre_repo = LedgerRepository(rb_dir / "demo_ledger.db")
+    pre_repo.upsert_institution(
+        {"id": "pre_inst", "name": "Preexisting", "connector_type": "manual", "country_group": "US"}
+    )
+    pre_repo.upsert_account(
+        {
+            "id": "pre_acct",
+            "institution_id": "pre_inst",
+            "name": "Preexisting Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 77.0,
+        }
+    )
+
+    real_seed = main_mod.seed_demo_data
+
+    def _failing_seed(repo: LedgerRepository, profile: object | None = None) -> dict[str, int]:
+        with repo.immediate_transaction():
+            repo.clear_all_data()
+            repo.upsert_institution(
+                {"id": "half_inst", "name": "Half", "connector_type": "manual", "country_group": "US"}
+            )
+            repo.set_user_version(DEMO_SEED_VERSION)
+            raise RuntimeError("simulated mid-seed crash")
+
+    monkeypatch.setattr(main_mod, "seed_demo_data", _failing_seed)
+    with pytest.raises(RuntimeError, match="simulated mid-seed crash"):
+        rb_runtime.activate_demo_mode(reset=False)
+    monkeypatch.setattr(main_mod, "seed_demo_data", real_seed)
+
+    assert rb_runtime.demo is False
+    assert rb_runtime._demo_repo is None
+    assert rb_runtime._demo_profile is None
+    assert pre_repo.get_user_version() == 0
+    assert {a["id"] for a in pre_repo.list_accounts(active_only=False)} == {"pre_acct"}
+
+    # 2. Concurrent runtimes activating an outdated v1 demo_ledger.db serialize via BEGIN IMMEDIATE (exactly 1 seed)
+    legacy_dir = tmp_path / "concurrent"
+    # Initialize an existing v1 ${PLUGIN_DATA} directory (live profile + legacy demo_ledger.db)
+    create_server(data_dir=legacy_dir, demo=False, secret_store=MemorySecretStore())
+    legacy_repo = LedgerRepository(legacy_dir / "demo_ledger.db")
+    legacy_repo.upsert_institution(
+        {"id": "legacy_inst", "name": "Legacy", "connector_type": "manual", "country_group": "US"}
+    )
+    legacy_repo.upsert_account(
+        {
+            "id": "legacy_acct",
+            "institution_id": "legacy_inst",
+            "name": "Legacy Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 50.0,
+        }
+    )
+
+    seed_counter_lock = threading.Lock()
+    seed_calls = 0
+
+    def _counting_seed(repo: LedgerRepository, profile: object | None = None) -> dict[str, int]:
+        nonlocal seed_calls
+        with seed_counter_lock:
+            seed_calls += 1
+        return real_seed(repo, profile)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(main_mod, "seed_demo_data", _counting_seed)
+
+    runtimes = [create_server(data_dir=legacy_dir, demo=False, secret_store=MemorySecretStore())[1] for _ in range(4)]
+    barrier = threading.Barrier(len(runtimes))
+
+    def _activate_worker(idx: int) -> tuple[int, int, bool]:
+        rt = runtimes[idx]
+        barrier.wait(timeout=5.0)
+        rt.activate_demo_mode(reset=False)
+        acct_ids = {a["id"] for a in rt.repo.list_accounts(active_only=False)}
+        return rt.repo.get_user_version(), len(acct_ids), "legacy_acct" not in acct_ids
+
+    with ThreadPoolExecutor(max_workers=len(runtimes)) as pool:
+        results = list(pool.map(_activate_worker, range(len(runtimes))))
+
+    assert results == [(DEMO_SEED_VERSION, 11, True)] * len(runtimes)
+    assert seed_calls == 1
+
 

@@ -167,16 +167,142 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/Unable to load Portfolio Analyst data/i);
+      expect(screen.getByRole('alert')).toHaveTextContent(/Unable to load Analyst data/i);
       expect(screen.getByRole('alert')).toHaveTextContent(/missing analyst/i);
     });
     expect(screen.queryByText(/Loading Portfolio Analyst/i)).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Retry loading Portfolio Analyst/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading Analyst/i }));
     await waitFor(() => {
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(screen.getByText(/Portfolio Analyst & Benchmarks/i)).toBeInTheDocument();
     });
+  });
+
+  it('auto-fetches state without showing an error when prose-only ontoolresult arrives after connect with serverTools enabled', async () => {
+    let resolveFallback!: (val: unknown) => void;
+    let firstCall = true;
+    const eurNw: NetWorthSummary = {
+      ...SAMPLE_NW,
+      display_currency: 'EUR',
+      totals: { ...SAMPLE_NW.totals, total_usd: 1368000, total_eur: 1200000, display_total: 1200000 },
+    };
+    mockState.callServerToolImpl = async () => {
+      if (firstCall) {
+        firstCall = false;
+        return new Promise((res) => {
+          resolveFallback = res;
+        });
+      }
+      return { structuredContent: { tab: 'overview', currency: 'EUR', net_worth: eurNw } };
+    };
+
+    render(<App />);
+    const inst = mockState.lastInstance!;
+
+    await waitFor(() => {
+      expect(inst.callServerTool).toHaveBeenCalledTimes(1);
+    });
+
+    // Prose-only ontoolresult arrives right after connect() before currency was initialized:
+    // must recover via app_get_dashboard_state WITHOUT forcing default 'USD' (omits currency)
+    act(() => {
+      inst.ontoolresult?.({
+        content: [{ type: 'text', text: 'Financial Planner opened on overview.' }],
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('€1,200,000')).toBeInTheDocument();
+    });
+    expect(inst.callServerTool).toHaveBeenLastCalledWith({
+      name: 'app_get_dashboard_state',
+      arguments: { tab: 'overview', filters: {} },
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Resolving the superseded initial fallback later must not clobber the recovered EUR state
+    await act(async () => {
+      resolveFallback({ structuredContent: { tab: 'overview', currency: 'USD', net_worth: SAMPLE_NW } });
+    });
+    expect(screen.getByText('€1,200,000')).toBeInTheDocument();
+  });
+
+  it('preserves unrelated action error banners across ontoolinput and complete ontoolresult, and allows dismissal', async () => {
+    const emptyNw: NetWorthSummary = {
+      ...SAMPLE_NW,
+      totals: {
+        total_usd: 0,
+        total_eur: 0,
+        display_total: 0,
+        brokers_usd: 0,
+        cash_usd: 0,
+        primary_residence_net_usd: 0,
+        rental_real_estate_net_usd: 0,
+        total_debt_usd: 0,
+      },
+    };
+    mockState.callServerToolImpl = async (req) => {
+      if (req.name === 'load_demo_data') {
+        return { isError: true, content: [{ type: 'text', text: 'Demo storage full' }] };
+      }
+      return { structuredContent: { tab: 'overview', currency: 'USD', data_mode: 'live', net_worth: emptyNw } };
+    };
+
+    render(<App />);
+    const inst = mockState.lastInstance!;
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Load Isolated Demo Dataset/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Dataset/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not load demo dataset: Demo storage full/i);
+    });
+
+    // Subsequent ontoolinput and complete ontoolresult must NOT erase the action failure banner
+    act(() => {
+      inst.ontoolinput?.({});
+      inst.ontoolresult?.({
+        structuredContent: { active_tab: 'overview', currency: 'USD', data_mode: 'live', net_worth: emptyNw },
+      });
+    });
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/Could not load demo dataset: Demo storage full/i);
+
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss error/i }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('hides tab-scoped payload errors when switching tabs under serverTools === false', async () => {
+    mockState.capabilities = { serverTools: false };
+    render(<App />);
+    const inst = mockState.lastInstance!;
+
+    await waitFor(() => {
+      expect(inst.connect).toHaveBeenCalledTimes(1);
+    });
+
+    // Host sends incomplete analyst tab payload (overview has net_worth, analyst is missing)
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: { active_tab: 'analyst', currency: 'USD', net_worth: SAMPLE_NW },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/missing analyst/i);
+    });
+
+    // Switching to Overview hides Analyst's payload alert and shows Overview cleanly
+    fireEvent.click(screen.getByRole('tab', { name: /Overview/i }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText('$1,140,000')).toBeInTheDocument();
+
+    // Switching back to Analyst restores its payload alert
+    fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/missing analyst/i);
   });
 
   it('flags prose-only ontoolresult after connect instead of hanging on Loading', async () => {
