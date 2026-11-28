@@ -99,6 +99,7 @@ Configured in `hooks.json`:
   - `teller:cert_pem`, `teller:key_pem`, `teller:access_token`
   - `gdrive_oauth:token_json`
 - Fallback for CI / headless tests ONLY: an injectable in-memory `MemorySecretStore` (never written to disk).
+- **Large Secret Chunking:** Because Windows Credential Manager enforces a 2,560-byte UTF-16LE blob limit per entry (`CredWrite`), `KeyringSecretStore` transparently splits secrets exceeding 2,048 UTF-16LE bytes (such as 2048/4096-bit RSA `.pem` keys or certificate chains, capped at 256 KB) into generation-scoped OS Keyring chunks (`{connector_id}:{field}::chunk:{gen}:{i}`) indexed by a SHA-256 verified JSON manifest stored at `{connector_id}:{field}`, keeping zero plaintext secrets on disk and performing atomic rotation/cleanup.
 - MCP tool responses MUST **redact** any secret value and return only boolean `has_credentials: true/false` and expiry metadata.
 
 ## 4. Open-Source Zero-Leak Protection

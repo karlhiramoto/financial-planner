@@ -1,6 +1,81 @@
-import React, { useState } from 'react';
-import { ExternalLink, FolderPlus, Globe, KeyRound, Plus, RefreshCw, Shield, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ExternalLink,
+  FileText,
+  FolderPlus,
+  Globe,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { ConnectionsPayload, HostBridge } from '../types';
+
+const MAX_PEM_FILE_BYTES = 256 * 1024;
+const PEM_BLOCK_RE = /-----BEGIN ([A-Z0-9][A-Z0-9 .-]*)-----[\s\S]+?-----END \1-----/;
+const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFD]/;
+const CREDENTIAL_FIELD_SUGGESTIONS = [
+  'token',
+  'private_key_pem',
+  'app_id',
+  'session_id',
+  'cert_pem',
+  'key_pem',
+  'access_token',
+  'access_url',
+  'setup_token',
+  'client_secret',
+  'oauth_token_json',
+  'token_json',
+] as const;
+
+function isPemCredentialField(field: string): boolean {
+  return field.trim().toLowerCase().endsWith('_pem');
+}
+
+function normalizePemText(raw: string): string {
+  return raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+}
+
+function formatByteSize(bytes: number): string {
+  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function readFileBytes(file: File): Promise<Uint8Array> {
+  if (typeof file.arrayBuffer === 'function') {
+    return file.arrayBuffer().then((buf) => new Uint8Array(buf));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new Error('Could not read file bytes.'));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read file.'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function decodePemBytes(bytes: Uint8Array): string {
+  // Handle UTF-16LE/BE BOMs (e.g. PowerShell Out-File defaults on Windows) and UTF-8 strictly.
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le', { fatal: true }).decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be', { fatal: true }).decode(bytes.subarray(2));
+  }
+  const utf8Bytes =
+    bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? bytes.subarray(3)
+      : bytes;
+  return new TextDecoder('utf-8', { fatal: true }).decode(utf8Bytes);
+}
 
 interface Props {
   connections: ConnectionsPayload | null;
@@ -49,6 +124,21 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [credInst, setCredInst] = useState('');
   const [credField, setCredField] = useState('token');
   const [credValue, setCredValue] = useState('');
+  const [pemFileMeta, setPemFileMeta] = useState<{ name: string; bytes: number } | null>(null);
+  const [readingPemFile, setReadingPemFile] = useState(false);
+  const [savingCredential, setSavingCredential] = useState(false);
+  const [credFeedback, setCredFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
+  const pemFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pemReadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pemReadSeqRef.current += 1;
+    };
+  }, []);
 
   if (!connections) {
     return (
@@ -153,24 +243,193 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const isPemField = isPemCredentialField(credField);
+
+  const handleCredFieldChange = (nextField: string) => {
+    const wasPem = isPemCredentialField(credField);
+    const nextIsPem = isPemCredentialField(nextField);
+    setCredField(nextField);
+
+    // Always cancel any in-flight PEM file read and detach loaded file metadata when changing field.
+    pemReadSeqRef.current += 1;
+    setReadingPemFile(false);
+    setPemFileMeta(null);
+    setCredFeedback(null);
+    if (pemFileInputRef.current) {
+      pemFileInputRef.current.value = '';
+    }
+
+    // Clear secret value when crossing masked/plaintext boundaries (prevents revealing a password
+    // token in plaintext textarea or hiding a private key inside password dots) or detaching a loaded file.
+    if (wasPem !== nextIsPem || pemFileMeta !== null) {
+      setCredValue('');
+    }
+  };
+
+  const handlePemFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    // Reset input immediately so re-selecting the same file still fires onChange.
+    e.target.value = '';
+    if (!file) return;
+
+    if (file.size === 0) {
+      setCredFeedback({ kind: 'error', text: `Selected file '${file.name}' is empty.` });
+      return;
+    }
+    if (file.size > MAX_PEM_FILE_BYTES) {
+      setCredFeedback({
+        kind: 'error',
+        text: `Selected file '${file.name}' exceeds the 256 KB limit for PEM credentials.`,
+      });
+      return;
+    }
+
+    const seq = ++pemReadSeqRef.current;
+    setReadingPemFile(true);
+    setCredFeedback(null);
+    try {
+      const bytes = await readFileBytes(file);
+      if (!mountedRef.current || pemReadSeqRef.current !== seq) return;
+
+      let decodedText: string;
+      try {
+        decodedText = decodePemBytes(bytes);
+      } catch {
+        setCredFeedback({
+          kind: 'error',
+          text: `Selected file '${file.name}' appears to be binary or invalid text (not a UTF-8/UTF-16 PEM file).`,
+        });
+        return;
+      }
+
+      if (DISALLOWED_CONTROL_RE.test(decodedText)) {
+        setCredFeedback({
+          kind: 'error',
+          text: `Selected file '${file.name}' appears to be binary (not a text PEM file).`,
+        });
+        return;
+      }
+
+      const normalized = normalizePemText(decodedText);
+      if (!normalized.trim()) {
+        setCredFeedback({
+          kind: 'error',
+          text: `Selected file '${file.name}' contains only whitespace.`,
+        });
+        return;
+      }
+
+      setCredValue(normalized);
+      setPemFileMeta({ name: file.name, bytes: file.size });
+      const hasPemBlock = PEM_BLOCK_RE.test(normalized);
+      if (!hasPemBlock) {
+        setCredFeedback({
+          kind: 'warn',
+          text: `Loaded '${file.name}', but it does not contain matching -----BEGIN ...----- / -----END ...----- PEM markers. Verify the contents before saving.`,
+        });
+      } else {
+        setCredFeedback({
+          kind: 'status',
+          text: `Loaded '${file.name}' (${formatByteSize(file.size)}) locally. Click Save to Keyring to store it securely.`,
+        });
+      }
+    } catch (err) {
+      if (!mountedRef.current || pemReadSeqRef.current !== seq) return;
+      setCredFeedback({
+        kind: 'error',
+        text: `Could not read PEM file '${file.name}': ${errMsg(err)}`,
+      });
+    } finally {
+      if (mountedRef.current && pemReadSeqRef.current === seq) {
+        setReadingPemFile(false);
+      }
+    }
+  };
+
+  const handlePemTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    pemReadSeqRef.current += 1;
+    setReadingPemFile(false);
+    setCredValue(e.target.value);
+    if (pemFileMeta) setPemFileMeta(null);
+    if (credFeedback) setCredFeedback(null);
+  };
+
+  const handleClearPem = () => {
+    pemReadSeqRef.current += 1;
+    setReadingPemFile(false);
+    setCredValue('');
+    setPemFileMeta(null);
+    setCredFeedback(null);
+    if (pemFileInputRef.current) {
+      pemFileInputRef.current.value = '';
+    }
+  };
+
   const handleStoreCredential = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!credInst.trim() || !credValue.trim()) return;
+    if (readingPemFile || savingCredential) return;
+    const trimmedInst = credInst.trim();
+    const trimmedField = credField.trim();
+    const normalizedValue = isPemCredentialField(trimmedField)
+      ? normalizePemText(credValue).trim()
+      : credValue.trim();
+    if (!trimmedInst || !trimmedField || !normalizedValue) {
+      setCredFeedback({
+        kind: 'error',
+        text: 'Institution slug, field name, and a non-empty secret value are all required.',
+      });
+      return;
+    }
+    if (new TextEncoder().encode(normalizedValue).length > MAX_PEM_FILE_BYTES) {
+      setCredFeedback({
+        kind: 'error',
+        text: 'Secret value exceeds the 256 KB maximum supported size.',
+      });
+      return;
+    }
+
+    pemReadSeqRef.current += 1;
+    setSavingCredential(true);
     setFeedback(null);
+    setCredFeedback(null);
+    let stored = false;
     try {
       await bridge.callServerTool('app_store_credential', {
-        connector_id: credInst.trim(),
-        field: credField.trim(),
-        value: credValue.trim(),
+        connector_id: trimmedInst,
+        field: trimmedField,
+        value: normalizedValue,
       });
+      stored = true;
+      if (!mountedRef.current) return;
       setCredValue('');
-      setFeedback({
+      setPemFileMeta(null);
+      if (pemFileInputRef.current) {
+        pemFileInputRef.current.value = '';
+      }
+      setCredFeedback({
         kind: 'status',
-        text: `Credential saved securely to OS Keyring for '${credInst.trim()}' (never sent to chat or git).`,
+        text: `Credential saved securely to OS Keyring for '${trimmedInst}' (${trimmedField}) — never sent to chat or git.`,
       });
-      await onRefresh();
     } catch (err) {
-      setFeedback({ kind: 'error', text: `Could not store credential: ${errMsg(err)}` });
+      if (!mountedRef.current) return;
+      setCredFeedback({ kind: 'error', text: `Could not store credential: ${errMsg(err)}` });
+    }
+
+    if (stored) {
+      try {
+        await onRefresh();
+      } catch (err) {
+        if (mountedRef.current) {
+          setCredFeedback({
+            kind: 'warn',
+            text: `Credential saved securely to OS Keyring for '${trimmedInst}' (${trimmedField}), but refreshing connection status failed: ${errMsg(err)}`,
+          });
+        }
+      }
+    }
+
+    if (mountedRef.current) {
+      setSavingCredential(false);
     }
   };
 
@@ -563,56 +822,130 @@ export const ConnectionsTab: React.FC<Props> = ({
         <form className="fp-card" onSubmit={handleStoreCredential}>
           <h3 className="fp-card-title">Store API Token in OS Keyring (Bypasses LLM)</h3>
           <p className="fp-kpi-sub" style={{ margin: 0 }}>
-            Tokens entered here go straight from this UI to your local OS Keyring via an app-only tool. The AI model never sees them.
+            Tokens and PEM keys entered or selected here go straight from this UI to your local OS Keyring via an app-only tool. The AI model never sees them. Use a <code>*_pem</code> field (e.g. <code>private_key_pem</code>) to paste PEM text or select a <code>.pem</code> file.
           </p>
           <div className="fp-form-row">
             <input
               aria-label="Credential Institution Slug"
               required
+              disabled={savingCredential}
               className="fp-input"
-              placeholder="Institution slug (e.g. my_ibkr)"
+              placeholder="Institution slug (e.g. openbank_es)"
               value={credInst}
               onChange={(e) => setCredInst(e.target.value)}
             />
             <input
               aria-label="Credential Field Name"
+              list="fp-cred-field-suggestions"
               required
+              disabled={savingCredential}
               className="fp-input"
               placeholder="Field (token / private_key_pem / cert_pem / key_pem / access_url / setup_token)"
               value={credField}
-              onChange={(e) => setCredField(e.target.value)}
+              onChange={(e) => handleCredFieldChange(e.target.value)}
             />
+            <datalist id="fp-cred-field-suggestions">
+              {CREDENTIAL_FIELD_SUGGESTIONS.map((fieldOpt) => (
+                <option key={fieldOpt} value={fieldOpt} />
+              ))}
+            </datalist>
           </div>
-          <div className="fp-form-row">
-            {credField.trim().toLowerCase().endsWith('_pem') ? (
-              <textarea
-                aria-label="Secret Value"
-                required
-                rows={4}
-                autoComplete="off"
-                spellCheck={false}
-                className="fp-input"
-                style={{ flex: 1, fontFamily: 'monospace' }}
-                placeholder="Paste multi-line PEM block (newlines preserved)"
-                value={credValue}
-                onChange={(e) => setCredValue(e.target.value)}
-              />
-            ) : (
+          {isPemField ? (
+            <>
+              <div className="fp-form-row">
+                <label
+                  className={`fp-btn fp-file-btn${readingPemFile || savingCredential ? ' fp-file-btn--disabled' : ''}`}
+                >
+                  <input
+                    ref={pemFileInputRef}
+                    type="file"
+                    accept=".pem,.key,.crt,.cer,.txt"
+                    className="fp-sr-only"
+                    disabled={readingPemFile || savingCredential}
+                    onChange={handlePemFileChange}
+                  />
+                  <Upload size={13} aria-hidden="true" />{' '}
+                  {readingPemFile ? 'Reading PEM file...' : 'Select PEM File'}
+                </label>
+                {pemFileMeta ? (
+                  <span className="fp-badge fp-badge--ok">
+                    <FileText size={12} aria-hidden="true" /> {pemFileMeta.name} ({formatByteSize(pemFileMeta.bytes)})
+                  </span>
+                ) : (
+                  <span className="fp-kpi-sub">
+                    Choose a local <code>.pem</code>/<code>.key</code>/<code>.crt</code> file or paste PEM contents below.
+                  </span>
+                )}
+                {(credValue || pemFileMeta) && (
+                  <button
+                    type="button"
+                    className="fp-btn"
+                    disabled={savingCredential}
+                    onClick={handleClearPem}
+                  >
+                    <X size={12} aria-hidden="true" /> Clear
+                  </button>
+                )}
+              </div>
+              <div className="fp-form-row">
+                <textarea
+                  aria-label="Secret Value"
+                  required
+                  disabled={savingCredential}
+                  rows={4}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="fp-input"
+                  style={{ flex: 1, fontFamily: 'monospace' }}
+                  placeholder="Paste multi-line PEM block here, or click Select PEM File above (newlines preserved)"
+                  value={credValue}
+                  onChange={handlePemTextChange}
+                />
+                <button
+                  type="submit"
+                  className="fp-btn fp-btn--primary"
+                  disabled={readingPemFile || savingCredential}
+                >
+                  <KeyRound size={13} aria-hidden="true" /> {savingCredential ? 'Saving...' : 'Save to Keyring'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="fp-form-row">
               <input
                 type="password"
                 aria-label="Secret Value"
                 required
+                disabled={savingCredential}
                 className="fp-input"
                 style={{ flex: 1 }}
                 placeholder="Secret token / URL"
                 value={credValue}
-                onChange={(e) => setCredValue(e.target.value)}
+                onChange={(e) => {
+                  setCredValue(e.target.value);
+                  if (credFeedback) setCredFeedback(null);
+                }}
               />
-            )}
-            <button type="submit" className="fp-btn fp-btn--primary">
-              <KeyRound size={13} aria-hidden="true" /> Save to Keyring
-            </button>
-          </div>
+              <button type="submit" className="fp-btn fp-btn--primary" disabled={savingCredential}>
+                <KeyRound size={13} aria-hidden="true" /> {savingCredential ? 'Saving...' : 'Save to Keyring'}
+              </button>
+            </div>
+          )}
+          {credFeedback && (
+            <div
+              role={credFeedback.kind === 'error' ? 'alert' : 'status'}
+              aria-live={credFeedback.kind === 'error' ? 'assertive' : 'polite'}
+              className={`fp-alert ${
+                credFeedback.kind === 'error'
+                  ? 'fp-alert--danger'
+                  : credFeedback.kind === 'warn'
+                    ? 'fp-alert--warn'
+                    : ''
+              }`}
+            >
+              {credFeedback.text}
+            </div>
+          )}
         </form>
       </div>
 

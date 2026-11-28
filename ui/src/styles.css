@@ -29,9 +29,44 @@ body {
 
 button:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+textarea:focus-visible {
   outline: 2px solid var(--fp-ring);
   outline-offset: 2px;
+}
+
+.fp-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.fp-file-btn {
+  position: relative;
+}
+
+.fp-file-btn:has(:focus-visible) {
+  outline: 2px solid var(--fp-ring);
+  outline-offset: 2px;
+}
+
+@supports not selector(:has(*)) {
+  .fp-file-btn:focus-within {
+    outline: 2px solid var(--fp-ring);
+    outline-offset: 2px;
+  }
+}
+
+.fp-file-btn--disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .fp-shell {

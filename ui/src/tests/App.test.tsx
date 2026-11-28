@@ -1000,6 +1000,256 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
+  it('loads a selected PEM file (normalizing BOM and CRLF), submits to OS Keyring, and supports clearing or manual edits', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: SAMPLE_CONNECTIONS }}
+      />,
+    );
+
+    // Non-PEM field does not show the PEM file picker
+    expect(screen.queryByLabelText(/Select PEM File/i)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Credential Institution Slug/i), { target: { value: 'openbank_es' } });
+    fireEvent.change(screen.getByLabelText(/Credential Field Name/i), { target: { value: 'private_key_pem' } });
+
+    const fileInput = screen.getByLabelText(/Select PEM File/i) as HTMLInputElement;
+    const rawPem = '\uFEFF-----BEGIN TEST KEY-----\r\nLINE-ONE-BODY\r\nLINE-TWO-BODY\r\n-----END TEST KEY-----\r\n';
+    const expectedPem = '-----BEGIN TEST KEY-----\nLINE-ONE-BODY\nLINE-TWO-BODY\n-----END TEST KEY-----';
+    const pemFile = new File([rawPem], 'openbank-app.pem', { type: 'application/x-pem-file' });
+
+    fireEvent.change(fileInput, { target: { files: [pemFile] } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/^openbank-app\.pem \(83 B\)$/i)).toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent(/Loaded 'openbank-app\.pem'/i);
+      expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toBe(`${expectedPem}\n`);
+    });
+
+    // Editing textarea manually removes stale loaded-filename badge; Clear resets textarea
+    fireEvent.change(screen.getByLabelText(/Secret Value/i), { target: { value: `${expectedPem}\nEDITED` } });
+    expect(screen.queryByText(/openbank-app\.pem/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Clear/i }));
+    expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toBe('');
+
+    // Re-selecting the same file works cleanly and submits normalized PEM to app_store_credential
+    fireEvent.change(fileInput, { target: { files: [pemFile] } });
+    await waitFor(() => {
+      expect(screen.getByText(/^openbank-app\.pem \(83 B\)$/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Save to Keyring/i }));
+
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_store_credential', {
+        connector_id: 'openbank_es',
+        field: 'private_key_pem',
+        value: expectedPem,
+      });
+      expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toBe('');
+      expect(screen.queryByText(/openbank-app\.pem/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it('rejects empty, whitespace, binary (NUL and non-NUL invalid UTF-8), and oversized PEM files while supporting UTF-16LE BOM and non-PEM warnings', async () => {
+    const bridge = makeBridge();
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: SAMPLE_CONNECTIONS }}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/Credential Institution Slug/i), { target: { value: 'openbank_es' } });
+    fireEvent.change(screen.getByLabelText(/Credential Field Name/i), { target: { value: 'private_key_pem' } });
+
+    const pemArea = screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement;
+    const pastedValue = '-----BEGIN TEST KEY-----\nEXISTING-BODY\n-----END TEST KEY-----';
+    fireEvent.change(pemArea, { target: { value: pastedValue } });
+
+    const fileInput = screen.getByLabelText(/Select PEM File/i) as HTMLInputElement;
+
+    // 1. Empty file rejected without clobbering existing pasted value
+    const emptyFile = new File([], 'empty.pem', { type: 'text/plain' });
+    fireEvent.change(fileInput, { target: { files: [emptyFile] } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/empty\.pem.*empty/i);
+    });
+    expect(pemArea.value).toBe(pastedValue);
+
+    // 2. Whitespace-only file rejected without clobbering existing value
+    const wsFile = new File(['   \r\n\t  '], 'blank.pem', { type: 'text/plain' });
+    fireEvent.change(fileInput, { target: { files: [wsFile] } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/contains only whitespace/i);
+    });
+    expect(pemArea.value).toBe(pastedValue);
+
+    // 3. Oversized (> 256 KB) file rejected without clobbering existing value
+    const hugeFile = new File(['x'.repeat(257 * 1024)], 'huge.pem', { type: 'text/plain' });
+    fireEvent.change(fileInput, { target: { files: [hugeFile] } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/exceeds the 256 KB limit/i);
+    });
+    expect(pemArea.value).toBe(pastedValue);
+
+    // 4. Binary file with NUL byte rejected without clobbering existing value
+    const binFile = new File(['PK\u0000binary-der-bytes'], 'keystore.p12', { type: 'application/octet-stream' });
+    fireEvent.change(fileInput, { target: { files: [binFile] } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/appears to be binary/i);
+    });
+    expect(pemArea.value).toBe(pastedValue);
+
+    // 5. Non-NUL invalid UTF-8 binary file (e.g. DER .cer bytes) rejected by strict decoder
+    const derBytes = new Uint8Array([0x30, 0x82, 0xc3, 0x28, 0xa0, 0xa1, 0xff]);
+    const derFile = new File([derBytes], 'cert.cer', { type: 'application/x-x509-ca-cert' });
+    fireEvent.change(fileInput, { target: { files: [derFile] } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/binary or invalid text/i);
+    });
+    expect(pemArea.value).toBe(pastedValue);
+
+    // 6. Windows UTF-16LE with BOM (PowerShell Out-File default) decodes cleanly as valid PEM
+    const utf16Text = '-----BEGIN TEST KEY-----\r\nWIN-UTF16-BODY\r\n-----END TEST KEY-----';
+    const utf16Bytes = new Uint8Array(2 + utf16Text.length * 2);
+    utf16Bytes[0] = 0xff;
+    utf16Bytes[1] = 0xfe;
+    for (let i = 0; i < utf16Text.length; i += 1) {
+      const code = utf16Text.charCodeAt(i);
+      utf16Bytes[2 + i * 2] = code & 0xff;
+      utf16Bytes[2 + i * 2 + 1] = code >> 8;
+    }
+    const utf16File = new File([utf16Bytes], 'win-utf16.pem', { type: 'application/x-pem-file' });
+    fireEvent.change(fileInput, { target: { files: [utf16File] } });
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/Loaded 'win-utf16\.pem'/i);
+      expect(pemArea.value).toBe('-----BEGIN TEST KEY-----\nWIN-UTF16-BODY\n-----END TEST KEY-----');
+    });
+
+    // 7. FileReader fallback (when File.arrayBuffer is absent) and read-error handling both work
+    const fallbackFile = new File(['-----BEGIN TEST KEY-----\nFALLBACK\n-----END TEST KEY-----'], 'fallback.pem');
+    Object.defineProperty(fallbackFile, 'arrayBuffer', { value: undefined });
+    fireEvent.change(fileInput, { target: { files: [fallbackFile] } });
+    await waitFor(() => {
+      expect(pemArea.value).toBe('-----BEGIN TEST KEY-----\nFALLBACK\n-----END TEST KEY-----');
+    });
+
+    const brokenFile = new File(['abc'], 'broken.pem');
+    Object.defineProperty(brokenFile, 'arrayBuffer', {
+      value: () => Promise.reject(new Error('Disk read error')),
+    });
+    fireEvent.change(fileInput, { target: { files: [brokenFile] } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not read PEM file 'broken\.pem': Disk read error/i);
+    });
+
+    // 8. Plain text file without matching PEM markers loads with a visible verification warning
+    const mismatchedFile = new File(['-----END TEST KEY-----\nBODY\n-----BEGIN TEST KEY-----'], 'notes.txt', {
+      type: 'text/plain',
+    });
+    fireEvent.change(fileInput, { target: { files: [mismatchedFile] } });
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/does not contain matching -----BEGIN/i);
+      expect(pemArea.value).toBe('-----END TEST KEY-----\nBODY\n-----BEGIN TEST KEY-----');
+    });
+  });
+
+  it('prevents cross-field secret disclosure, cancels PEM->PEM stale reads, enforces pasted size cap, and separates save vs refresh errors', async () => {
+    let failSave = true;
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async (name) => {
+        if (name === 'app_store_credential' && failSave) {
+          throw new Error('Keyring locked');
+        }
+        if (name === 'app_get_dashboard_state') {
+          throw new Error('Refresh timeout');
+        }
+        return { connections: SAMPLE_CONNECTIONS };
+      }),
+    });
+    const { unmount } = render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: SAMPLE_CONNECTIONS }}
+      />,
+    );
+
+    // 1. Typing a masked password token then switching to private_key_pem MUST clear value (no plaintext disclosure)
+    fireEvent.change(screen.getByLabelText(/Credential Institution Slug/i), { target: { value: 'openbank_es' } });
+    fireEvent.change(screen.getByLabelText(/Secret Value/i), { target: { value: 'super-secret-token' } });
+    fireEvent.change(screen.getByLabelText(/Credential Field Name/i), { target: { value: 'private_key_pem' } });
+    expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toBe('');
+
+    // 2. Loading a PEM file then switching back to token MUST clear value (no private key hidden in password field)
+    const pemFile = new File(['-----BEGIN TEST KEY-----\nLOADED\n-----END TEST KEY-----'], 'key.pem');
+    fireEvent.change(screen.getByLabelText(/Select PEM File/i), { target: { files: [pemFile] } });
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toContain('LOADED');
+    });
+    fireEvent.change(screen.getByLabelText(/Credential Field Name/i), { target: { value: 'token' } });
+    expect((screen.getByLabelText(/Secret Value/i) as HTMLInputElement).value).toBe('');
+
+    // 3. Switching PEM -> PEM (cert_pem -> key_pem) cancels an in-flight read cleanly
+    fireEvent.change(screen.getByLabelText(/Credential Field Name/i), { target: { value: 'cert_pem' } });
+    const deferred: { resolve?: (v: ArrayBuffer) => void } = {};
+    const slowFile = new File(['placeholder'], 'slow-cert.pem', { type: 'text/plain' });
+    Object.defineProperty(slowFile, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    });
+    fireEvent.change(screen.getByLabelText(/Select PEM File/i), { target: { files: [slowFile] } });
+    fireEvent.change(screen.getByLabelText(/Credential Field Name/i), { target: { value: 'key_pem' } });
+    deferred.resolve?.(new TextEncoder().encode('-----BEGIN TEST KEY-----\nSTALE\n-----END TEST KEY-----').buffer);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toBe('');
+
+    // 4. Pasting > 256 KB fails fast client-side without invoking app_store_credential
+    fireEvent.change(screen.getByLabelText(/Secret Value/i), { target: { value: 'A'.repeat(257 * 1024) } });
+    fireEvent.click(screen.getByRole('button', { name: /Save to Keyring/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/exceeds the 256 KB maximum/i);
+    });
+    expect(bridge.callServerTool).not.toHaveBeenCalledWith('app_store_credential', expect.anything());
+
+    // 5. Keyring save failure preserves value & shows alert; subsequent save success with refresh failure shows warning
+    const goodPem = '-----BEGIN TEST KEY-----\nGOOD\n-----END TEST KEY-----';
+    fireEvent.change(screen.getByLabelText(/Secret Value/i), { target: { value: goodPem } });
+    fireEvent.click(screen.getByRole('button', { name: /Save to Keyring/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not store credential: Keyring locked/i);
+    });
+    expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toBe(goodPem);
+
+    failSave = false;
+    fireEvent.click(screen.getByRole('button', { name: /Save to Keyring/i }));
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Secret Value/i) as HTMLTextAreaElement).value).toBe('');
+      expect(screen.getByRole('status')).toHaveTextContent(/Credential saved securely to OS Keyring/i);
+    });
+
+    // 6. Unmounting during an in-flight PEM file read exits silently without error
+    const unmountDeferred: { resolve?: (v: ArrayBuffer) => void } = {};
+    const unmountFile = new File(['placeholder'], 'unmount.pem');
+    Object.defineProperty(unmountFile, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          unmountDeferred.resolve = resolve;
+        }),
+    });
+    fireEvent.change(screen.getByLabelText(/Select PEM File/i), { target: { files: [unmountFile] } });
+    unmount();
+    unmountDeferred.resolve?.(new TextEncoder().encode('-----BEGIN TEST KEY-----\nAFTER\n-----END TEST KEY-----').buffer);
+    await Promise.resolve();
+  });
+
   it('renders live RealEstateTab and PlanningTab across all 8 tabs and preserves planningFilters on currency toggle', async () => {
     const bridge = makeBridge();
     render(
