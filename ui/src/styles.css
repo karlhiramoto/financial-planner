@@ -286,6 +286,25 @@ select:focus-visible {
   color: var(--fp-danger);
 }
 
+.fp-alert--row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fp-alert--row > span {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fp-alert--row > .fp-btn,
+.fp-alert--row > .fp-controls {
+  flex: 0 0 auto;
+}
+
 .fp-form-row {
   display: flex;
   flex-wrap: wrap;

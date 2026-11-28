@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { App, extractStructured } from '../App';
+import { App, extractStructured, getMissingTabKeys, isTabId } from '../App';
 import {
   AccumulationPlanReport,
   ConnectionsPayload,
@@ -1068,5 +1068,213 @@ describe('Financial Planner MCP App', () => {
         filters: {},
       });
     });
+  });
+
+  it('shows actionable error alert with Retry instead of hanging when a stale server omits tab payload keys', async () => {
+    let returnFullAnalyst = false;
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async (_name, args) => {
+        if (args?.tab === 'analyst' && !returnFullAnalyst) {
+          // Simulate an outdated Phase-1 MCP server falling through to its else branch
+          return {
+            tab: 'analyst',
+            currency: 'USD',
+            data_mode: 'demo',
+            net_worth: SAMPLE_NW,
+            benchmarks_available: ['^GSPC', '^NDX'],
+          };
+        }
+        return {
+          tab: String(args?.tab ?? 'overview'),
+          currency: 'USD',
+          data_mode: 'demo',
+          analyst: SAMPLE_ANALYST,
+        };
+      }),
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', net_worth: SAMPLE_NW }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+
+    await waitFor(() => {
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent(/Unable to load Analyst data/i);
+      expect(alert).toHaveTextContent(/missing analyst/i);
+      expect(alert).toHaveTextContent(/restart/i);
+    });
+    // Empty loading placeholder MUST NOT remain stuck beneath the error banner
+    expect(screen.queryByText(/Loading Portfolio Analyst/i)).not.toBeInTheDocument();
+
+    // Clicking Retry once the restarted server returns the analyst payload recovers cleanly
+    returnFullAnalyst = true;
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByText(/Portfolio Analyst & Benchmarks/i)).toBeInTheDocument();
+    });
+  });
+
+  it('flags partial multi-key tab responses while keeping the available section visible', async () => {
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async () => ({
+        tab: 'tax',
+        currency: 'USD',
+        tlh: SAMPLE_TLH,
+      })),
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', net_worth: SAMPLE_NW }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Tax & TLH/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/missing tax_plan/i);
+      expect(screen.getByText(/Tax Planning & Tax-Loss Harvesting/i)).toBeInTheDocument();
+    });
+  });
+
+  it('validates tab IDs and missing tab payload keys across non-object values', () => {
+    expect(isTabId('analyst')).toBe(true);
+    expect(isTabId('planning')).toBe(true);
+    expect(isTabId('nonexistent')).toBe(false);
+    expect(isTabId(null)).toBe(false);
+
+    expect(getMissingTabKeys('analyst', { analyst: null })).toEqual(['analyst']);
+    expect(getMissingTabKeys('analyst', { analyst: [] })).toEqual(['analyst']);
+    expect(getMissingTabKeys('analyst', { analyst: SAMPLE_ANALYST })).toEqual([]);
+    expect(getMissingTabKeys('planning', { accumulation: SAMPLE_ACCUMULATION })).toEqual(['drawdown']);
+    expect(
+      getMissingTabKeys('planning', {
+        accumulation: SAMPLE_ACCUMULATION,
+        drawdown: SAMPLE_DRAWDOWN,
+      }),
+    ).toEqual([]);
+
+    // extractStructured rejects non-plain-object JSON text and array structuredContent
+    expect(extractStructured({ content: [{ type: 'text', text: 'null' }] })).toEqual({});
+    expect(extractStructured({ content: [{ type: 'text', text: '[1, 2, 3]' }] })).toEqual({});
+    expect(extractStructured({ structuredContent: [1, 2, 3] })).toEqual({ structuredContent: [1, 2, 3] });
+    expect(extractStructured(['not', 'an', 'object'])).toEqual({});
+  });
+
+  it('ignores stale tab failures after switching tabs and recovers when RPC throws', async () => {
+    const deferred: { reject?: (reason: Error) => void } = {};
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async (_name, args) => {
+        if (args?.tab === 'analyst') {
+          return new Promise<Record<string, unknown>>((_resolve, reject) => {
+            deferred.reject = reject;
+          });
+        }
+        return {
+          tab: String(args?.tab ?? 'overview'),
+          currency: 'USD',
+          net_worth: SAMPLE_NW,
+          rebalancing: SAMPLE_REBAL,
+        };
+      }),
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', net_worth: SAMPLE_NW }}
+      />,
+    );
+
+    // Start slow Analyst request, then immediately switch to Allocation
+    fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Allocation/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/No Orders Placed/i)).toBeInTheDocument();
+    });
+
+    // Rejecting the stale Analyst request MUST NOT clobber Allocation with an error banner
+    deferred.reject?.(new Error('Stale Analyst failure'));
+    await Promise.resolve();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('binds Retry to load_demo_data when loading demo dataset fails instead of calling dashboard state', async () => {
+    let failOnce = true;
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'load_demo_data') {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('Disk busy');
+        }
+        return { status: 'seeded', data_mode: 'demo' };
+      }
+      return { net_worth: SAMPLE_NW };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', data_mode: 'live', net_worth: EMPTY_NW }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Dataset/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not load demo dataset: Disk busy/i);
+    });
+
+    const retryBtn = screen.getByRole('button', { name: /Retry loading demo dataset/i });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(callServerTool).toHaveBeenCalledWith('load_demo_data', { reset: true });
+      expect(screen.getByText('$1,140,000')).toBeInTheDocument();
+    });
+    expect(callServerTool.mock.calls.filter(([n]) => n === 'load_demo_data')).toHaveLength(2);
+  });
+
+  it('keeps tab content visible (does not suppress empty loading) for unrelated action error banners', async () => {
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async (name: string) => {
+        if (name === 'load_demo_data') {
+          throw new Error('Disk busy');
+        }
+        return new Promise<Record<string, unknown>>(() => {});
+      }),
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', data_mode: 'live', net_worth: EMPTY_NW }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Dataset/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not load demo dataset: Disk busy/i);
+    });
+
+    // Switching to an unloaded tab while an action banner is active still shows that tab's loading state
+    // (suppressEmptyLoading only applies to active-tab payload/connection errors)
+    fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/Could not load demo dataset: Disk busy/i);
+    expect(screen.getByText(/Loading Portfolio Analyst/i)).toBeInTheDocument();
+
+    // User can dismiss the action error banner cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss error/i }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });

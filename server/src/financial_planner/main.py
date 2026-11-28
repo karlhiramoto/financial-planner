@@ -42,7 +42,7 @@ from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tm
 from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
 from .db.repository import LedgerRepository
-from .demo_seed import seed_demo_data
+from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
 from .engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from .engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
@@ -310,16 +310,24 @@ class AppRuntime:
 
     def activate_demo_mode(self, *, reset: bool = True) -> dict[str, int]:
         """Switch active view to isolated `demo_ledger.db` without touching live data."""
-        if self._demo_repo is None:
-            self._demo_repo = LedgerRepository(self.data_dir / "demo_ledger.db")
-        if self._demo_profile is None or reset:
-            self._demo_profile = UserProfile()
+        demo_repo = self._demo_repo or LedgerRepository(self.data_dir / "demo_ledger.db")
+        created_profile = self._demo_profile is None
+        with demo_repo.immediate_transaction():
+            needs_seed = reset or not is_demo_seed_current(demo_repo)
+            demo_profile = UserProfile() if (created_profile or needs_seed) else self._demo_profile
+            assert demo_profile is not None
+            if needs_seed:
+                counts = seed_demo_data(demo_repo, demo_profile)
+                self.ensure_default_global_sources(demo_repo)
+            else:
+                if created_profile:
+                    ensure_demo_profile_defaults(demo_profile)
+                self.ensure_default_global_sources(demo_repo)
+                counts = {"institutions": len(demo_repo.list_institutions())}
+        self._demo_repo = demo_repo
+        self._demo_profile = demo_profile
         self.demo = True
-        if reset or not self._demo_repo.list_accounts(active_only=False):
-            counts = seed_demo_data(self._demo_repo, self._demo_profile)
-            self.ensure_default_global_sources(self._demo_repo)
-            return counts
-        return {"institutions": len(self._demo_repo.list_institutions())}
+        return counts
 
     def activate_live_mode(self) -> None:
         """Switch active view back to the user's private live `ledger.db`."""

@@ -14,6 +14,28 @@ from .db.repository import LedgerRepository, utc_now_iso
 from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
 
 DEMO_FX_USD_PER_EUR = 1.14
+# Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG)
+# so `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
+DEMO_SEED_VERSION = 2
+
+
+def ensure_demo_profile_defaults(profile: UserProfile | None, *, synced_at: str | None = None) -> None:
+    """Attach fictional demo Google Drive folder defaults to an in-memory demo profile."""
+    if profile is not None and not profile.gdrive_folders:
+        profile.gdrive_folders.append(
+            GDriveFolderConfig(
+                folder_id="DEMO_FOLDER_RENTALS",
+                label="Demo Rental Owner Statements",
+                recursive=True,
+                parser_hint="appfolio_pdf",
+                last_synced_at=synced_at or utc_now_iso(),
+            )
+        )
+
+
+def is_demo_seed_current(repo: LedgerRepository) -> bool:
+    """Return True when `demo_ledger.db` is at or newer than `DEMO_SEED_VERSION` and contains seeded accounts."""
+    return repo.get_user_version() >= DEMO_SEED_VERSION and bool(repo.list_accounts(active_only=False))
 
 
 def _quarter_dates_ending_before(ref: date, count: int = 23) -> list[str]:
@@ -39,11 +61,26 @@ def seed_demo_data(
     *,
     reference_date: date | None = None,
 ) -> dict[str, int]:
-    """Populate a clean, deterministic demo ledger (USD + EUR household)."""
+    """Populate a clean, deterministic demo ledger (USD + EUR household) atomically."""
+    now_iso = utc_now_iso()
+    with repo.immediate_transaction():
+        counts = _seed_demo_data_locked(repo, profile, reference_date=reference_date, now_iso=now_iso)
+    # Attach fictional Drive folder defaults strictly after SQLite commits (and only on in-memory demo profile)
+    ensure_demo_profile_defaults(profile, synced_at=now_iso)
+    return counts
+
+
+def _seed_demo_data_locked(
+    repo: LedgerRepository,
+    profile: UserProfile | None = None,
+    *,
+    reference_date: date | None = None,
+    now_iso: str,
+) -> dict[str, int]:
+    """Inner seeding implementation expected to run under `repo.immediate_transaction()`."""
     repo.clear_all_data()
     today = reference_date or date.today()
     as_of_str = today.isoformat()
-    now_iso = utc_now_iso()
 
     # 1. FX Rates (23 quarterly historical dates + current date)
     q_dates = _quarter_dates_ending_before(today, count=23)
@@ -385,17 +422,7 @@ def seed_demo_data(
             bench_prices[sym] = round(bench_prices[sym] * (1.0 + monthly_ret), 2)
             repo.upsert_benchmark_price(sym, d_str, bench_prices[sym], "USD", "demo")
 
-    # Note: demo_folders are returned / attached only on isolated demo profiles, never persisted to user's live profile.yaml
-    if profile is not None and not profile.gdrive_folders:
-        profile.gdrive_folders.append(
-            GDriveFolderConfig(
-                folder_id="DEMO_FOLDER_RENTALS",
-                label="Demo Rental Owner Statements",
-                recursive=True,
-                parser_hint="appfolio_pdf",
-                last_synced_at=now_iso,
-            )
-        )
+    repo.set_user_version(DEMO_SEED_VERSION)
 
     return {
         "institutions": len(institutions),
