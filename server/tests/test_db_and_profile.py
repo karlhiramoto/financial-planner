@@ -2,14 +2,63 @@
 
 from __future__ import annotations
 
+import json
+import threading
 from pathlib import Path
 
 import pytest
+from keyring.errors import KeyringError, PasswordDeleteError
 
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.demo_seed import seed_demo_data
 from financial_planner.profile import load_profile, parse_gdrive_folder_id, save_profile
-from financial_planner.secrets import MemorySecretStore
+from financial_planner.secrets import (
+    CHUNK_MANIFEST_FLAG,
+    MAX_SECRET_UTF8_BYTES,
+    KeyringSecretStore,
+    MemorySecretStore,
+)
+
+
+class _BoundedWinLikeKeyringBackend:
+    """Simulated Windows Credential Manager backend with strict 2,560-byte UTF-16LE blob cap."""
+
+    MAX_UTF16_BYTES = 2560
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], str] = {}
+        self.fail_on_write_index: int | None = None
+        self.read_error: Exception | None = None
+        self.read_error_on_key: str | None = None
+        self.delete_error: Exception | None = None
+        self.delete_error_on_key: str | None = None
+        self.delete_order: list[str] = []
+        self._write_calls = 0
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self._write_calls += 1
+        if self.fail_on_write_index is not None and self._write_calls == self.fail_on_write_index:
+            raise KeyringError("Simulated mid-write keyring failure")
+        if len(password.encode("utf-16-le")) > self.MAX_UTF16_BYTES:
+            raise KeyringError("CredWrite blob exceeds 2560 UTF-16LE bytes")
+        self.entries[(service, username)] = password
+
+    def get_password(self, service: str, username: str) -> str | None:
+        if self.read_error is not None and (
+            self.read_error_on_key is None or self.read_error_on_key == username
+        ):
+            raise self.read_error
+        return self.entries.get((service, username))
+
+    def delete_password(self, service: str, username: str) -> None:
+        self.delete_order.append(username)
+        if self.delete_error is not None and (
+            self.delete_error_on_key is None or self.delete_error_on_key == username
+        ):
+            raise self.delete_error
+        if (service, username) not in self.entries:
+            raise PasswordDeleteError("Not found")
+        del self.entries[(service, username)]
 
 
 def test_profile_roundtrip_and_drive_url_parsing(tmp_path: Path) -> None:
@@ -36,6 +85,252 @@ def test_memory_secret_store_lifecycle() -> None:
     assert store.get_secret("ibkr", "token") == "secret-123"
     store.delete_secret("ibkr", "token")
     assert not store.has_secret("ibkr", "token")
+
+
+def test_keyring_secret_store_chunks_large_pem_and_rotates_atomically() -> None:
+    backend = _BoundedWinLikeKeyringBackend()
+    store = KeyringSecretStore(service_name="test-svc", backend=backend)
+
+    # 1. Small secret stays in a single entry (backwards-compatible)
+    store.set_secret("openbank_es", "app_id", "app-uuid-1234")
+    assert store.get_secret("openbank_es", "app_id") == "app-uuid-1234"
+    assert list(backend.entries.keys()) == [("test-svc", "openbank_es:app_id")]
+
+    # 2. Large 4096-bit-sized synthetic PEM (~3,400 chars = 6,800 UTF-16LE bytes) chunks cleanly
+    large_pem = (
+        "-----BEGIN TEST KEY-----\n"
+        + "\n".join(f"{'A' * 63}{idx % 10}" for idx in range(52))
+        + "\n-----END TEST KEY-----"
+    )
+    assert len(large_pem.encode("utf-16-le")) > backend.MAX_UTF16_BYTES
+    store.set_secret("openbank_es", "private_key_pem", large_pem)
+    assert store.has_secret("openbank_es", "private_key_pem")
+    assert store.get_secret("openbank_es", "private_key_pem") == large_pem
+    assert len(backend.entries) > 2  # manifest + multiple chunks + app_id
+
+    # 3. Mid-write failure during rotation preserves previous secret and leaves zero orphan chunks
+    before_keys = set(backend.entries.keys())
+    rotated_pem = (
+        "-----BEGIN TEST KEY-----\n"
+        + "\n".join(f"{'B' * 63}{idx % 10}" for idx in range(52))
+        + "\n-----END TEST KEY-----"
+    )
+    backend._write_calls = 0
+    backend.fail_on_write_index = 2
+    with pytest.raises(KeyringError):
+        store.set_secret("openbank_es", "private_key_pem", rotated_pem)
+    backend.fail_on_write_index = None
+    assert store.get_secret("openbank_es", "private_key_pem") == large_pem
+    assert set(backend.entries.keys()) == before_keys
+
+    # 4. Final manifest write failure rolls back all newly written chunks cleanly
+    backend._write_calls = 0
+    backend.fail_on_write_index = 5  # 4 chunks + 1 manifest write
+    with pytest.raises(KeyringError):
+        store.set_secret("openbank_es", "private_key_pem", rotated_pem)
+    backend.fail_on_write_index = None
+    assert store.get_secret("openbank_es", "private_key_pem") == large_pem
+    assert set(backend.entries.keys()) == before_keys
+
+    # 5. Successful rotation replaces secret and deletes old generation chunks
+    store.set_secret("openbank_es", "private_key_pem", rotated_pem)
+    assert store.get_secret("openbank_es", "private_key_pem") == rotated_pem
+    chunk_entries = [k for _, k in backend.entries if "::chunk:" in k]
+    assert len(chunk_entries) == 4  # only the active generation's chunks remain
+
+    # 6. Tampered or missing chunk fails SHA-256 verification cleanly (never returns corrupted key)
+    tampered_key = chunk_entries[0]
+    original_chunk = backend.entries[("test-svc", tampered_key)]
+    backend.entries[("test-svc", tampered_key)] = "X" + original_chunk[1:]
+    assert store.get_secret("openbank_es", "private_key_pem") is None
+    assert not store.has_secret("openbank_es", "private_key_pem")
+    backend.entries[("test-svc", tampered_key)] = original_chunk
+    assert store.get_secret("openbank_es", "private_key_pem") == rotated_pem
+
+    del backend.entries[("test-svc", tampered_key)]
+    assert store.get_secret("openbank_es", "private_key_pem") is None
+    assert not store.has_secret("openbank_es", "private_key_pem")
+    backend.entries[("test-svc", tampered_key)] = original_chunk
+    assert store.get_secret("openbank_es", "private_key_pem") == rotated_pem
+
+    # 7. Clean delete removes chunks BEFORE manifest and leaves zero chunk residue
+    backend.delete_order.clear()
+    store.delete_secret("openbank_es", "private_key_pem")
+    assert not store.has_secret("openbank_es", "private_key_pem")
+    assert backend.delete_order[-1] == "openbank_es:private_key_pem"
+    assert all("::chunk:" in key for key in backend.delete_order[:-1])
+    assert list(backend.entries.keys()) == [("test-svc", "openbank_es:app_id")]
+
+
+def test_keyring_secret_store_propagates_read_and_delete_errors_and_serializes_threads() -> None:
+    backend = _BoundedWinLikeKeyringBackend()
+    store = KeyringSecretStore(service_name="test-svc", backend=backend)
+
+    large_pem = (
+        "-----BEGIN TEST KEY-----\n"
+        + "\n".join(f"{'P' * 63}{idx % 10}" for idx in range(52))
+        + "\n-----END TEST KEY-----"
+    )
+    rotated_pem = (
+        "-----BEGIN TEST KEY-----\n"
+        + "\n".join(f"{'Q' * 63}{idx % 10}" for idx in range(52))
+        + "\n-----END TEST KEY-----"
+    )
+    store.set_secret("openbank_es", "private_key_pem", large_pem)
+    snapshot = dict(backend.entries)
+
+    # 1. Read failure (including non-KeyringError like Windows pywintypes.error) fails closed in get_secret/has_secret
+    #    on both manifest reads and chunk reads
+    chunk_keys = sorted(k for _, k in backend.entries if "::chunk:" in k)
+    backend.read_error = RuntimeError("Keyring locked")
+    assert store.get_secret("openbank_es", "private_key_pem") is None
+    assert not store.has_secret("openbank_es", "private_key_pem")
+    backend.read_error_on_key = chunk_keys[0]
+    assert store.get_secret("openbank_es", "private_key_pem") is None
+    assert not store.has_secret("openbank_es", "private_key_pem")
+    backend.read_error_on_key = None
+
+    # 2. Read failure during delete_secret propagates and leaves manifest + chunks untouched (no orphans)
+    with pytest.raises(RuntimeError, match="Keyring locked"):
+        store.delete_secret("openbank_es", "private_key_pem")
+    assert backend.entries == snapshot
+
+    # 3. Read failure during rotation propagates and leaves keyring untouched
+    with pytest.raises(RuntimeError, match="Keyring locked"):
+        store.set_secret("openbank_es", "private_key_pem", rotated_pem)
+    assert backend.entries == snapshot
+    backend.read_error = None
+
+    # 4. Non-not-found delete error on a chunk preserves the manifest so retry can finish, and propagates
+    backend.delete_error = RuntimeError("Access denied on chunk")
+    backend.delete_error_on_key = chunk_keys[1]
+    with pytest.raises(RuntimeError, match="Access denied on chunk"):
+        store.delete_secret("openbank_es", "private_key_pem")
+    assert ("test-svc", "openbank_es:private_key_pem") in backend.entries  # manifest preserved for retry
+    # Retry once error clears deletes remaining chunk + manifest cleanly
+    backend.delete_error = None
+    backend.delete_error_on_key = None
+    store.delete_secret("openbank_es", "private_key_pem")
+    assert backend.entries == {}
+
+    # 5. Non-not-found delete error on base key propagates (e.g. SimpleFIN setup_token burn)
+    store.set_secret("sf_us", "setup_token", "one-time-tok")
+    backend.delete_error = RuntimeError("Access denied on base key")
+    with pytest.raises(RuntimeError, match="Access denied on base key"):
+        store.delete_secret("sf_us", "setup_token")
+    backend.delete_error = None
+    store.delete_secret("sf_us", "setup_token")
+    assert backend.entries == {}
+
+    # 6. Best-effort rollback / post-commit cleanup still ignores non-KeyringError without masking write errors
+    store.set_secret("openbank_es", "private_key_pem", large_pem)
+    backend._write_calls = 0
+    backend.fail_on_write_index = 2
+    backend.delete_error = RuntimeError("Simulated WinVault pywintypes rollback delete failure")
+    with pytest.raises(KeyringError, match="Simulated mid-write keyring failure"):
+        store.set_secret("openbank_es", "private_key_pem", rotated_pem)
+    backend.fail_on_write_index = None
+    store.set_secret("openbank_es", "private_key_pem", rotated_pem)
+    assert store.get_secret("openbank_es", "private_key_pem") == rotated_pem
+    backend.delete_error = None
+
+    # 7. Concurrent rotations in-process serialize cleanly under self._lock without orphaning chunks
+    concurrent_backend = _BoundedWinLikeKeyringBackend()
+    concurrent_store = KeyringSecretStore(service_name="test-svc", backend=concurrent_backend)
+    errors: list[Exception] = []
+
+    def _rotate(tag: str) -> None:
+        try:
+            for round_idx in range(6):
+                payload = f"-----BEGIN TEST KEY-----\n{(tag + str(round_idx)) * 1600}\n-----END TEST KEY-----"
+                concurrent_store.set_secret("openbank_es", "private_key_pem", payload)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_rotate, args=("A",))
+    t2 = threading.Thread(target=_rotate, args=("B",))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert not errors
+    assert concurrent_store.get_secret("openbank_es", "private_key_pem") is not None
+    concurrent_store.delete_secret("openbank_es", "private_key_pem")
+    assert concurrent_backend.entries == {}
+
+
+def test_keyring_secret_store_handles_boundaries_manifest_collision_unicode_and_size_cap() -> None:
+    backend = _BoundedWinLikeKeyringBackend()
+    store = KeyringSecretStore(service_name="test-svc", backend=backend)
+
+    # Exact 2048 UTF-16LE bytes (1024 ASCII chars) stays single-entry; 2050 bytes (1025 chars) chunks
+    exact_single = "S" * 1024
+    store.set_secret("inst", "exact_single", exact_single)
+    assert store.get_secret("inst", "exact_single") == exact_single
+    assert not any("exact_single::chunk:" in k for _, k in backend.entries)
+
+    just_chunked = "C" * 1025
+    store.set_secret("inst", "just_chunked", just_chunked)
+    assert store.get_secret("inst", "just_chunked") == just_chunked
+    assert sum(1 for _, k in backend.entries if "just_chunked::chunk:" in k) == 2
+
+    # Literal secrets matching the manifest prefilter (both valid and malformed JSON) round-trip cleanly
+    fake_manifest = json.dumps(
+        {CHUNK_MANIFEST_FLAG: True, "gen": "deadbeef", "count": 1, "sha256": "0" * 64},
+        separators=(",", ":"),
+    )
+    store.set_secret("inst", "weird", fake_manifest)
+    assert store.get_secret("inst", "weird") == fake_manifest
+
+    malformed_literal = '{"__fp_chunked_v1__": "not-a-valid-manifest'
+    store.set_secret("inst", "weird_malformed", malformed_literal)
+    assert store.get_secret("inst", "weird_malformed") == malformed_literal
+
+    # Corrupted, truncated, or future-version manifest directly in backend NEVER leaks raw JSON as a secret
+    backend.entries[("test-svc", "inst:corrupt_manifest")] = '{"__fp_chunked_v1__":true,"count":9999}'
+    assert store.get_secret("inst", "corrupt_manifest") is None
+    assert not store.has_secret("inst", "corrupt_manifest")
+
+    backend.entries[("test-svc", "inst:future_manifest")] = '{"__fp_chunked_v2__":true,"gen":"12345678"}'
+    assert store.get_secret("inst", "future_manifest") is None
+    assert not store.has_secret("inst", "future_manifest")
+
+    # Non-BMP 4-byte UTF-16 code points split cleanly within blob limit
+    emoji_secret = "\U0001F511" * 900  # 3,600 UTF-16LE bytes
+    store.set_secret("inst", "unicode_blob", emoji_secret)
+    assert store.get_secret("inst", "unicode_blob") == emoji_secret
+
+    # Overwriting chunked secret with small plain secret removes stale chunks
+    store.set_secret("inst", "unicode_blob", "small-token")
+    assert store.get_secret("inst", "unicode_blob") == "small-token"
+    assert not any("unicode_blob::chunk:" in k for _, k in backend.entries)
+
+    # Exact MAX_SECRET_UTF8_BYTES succeeds; +1 byte raises ValueError in both Keyring & Memory stores
+    exact_max = "M" * MAX_SECRET_UTF8_BYTES
+    store.set_secret("inst", "exact_max", exact_max)
+    assert store.get_secret("inst", "exact_max") == exact_max
+    with pytest.raises(ValueError, match="maximum supported size"):
+        store.set_secret("inst", "private_key_pem", "A" * (MAX_SECRET_UTF8_BYTES + 1))
+
+    mem = MemorySecretStore()
+    mem.set_secret("inst", "exact_max", exact_max)
+    assert mem.get_secret("inst", "exact_max") == exact_max
+    with pytest.raises(ValueError, match="maximum supported size"):
+        mem.set_secret("inst", "private_key_pem", "A" * (MAX_SECRET_UTF8_BYTES + 1))
+
+    # Reserved chunk key marker and ':' in connector_id rejected (prevents cross-secret chunk overwrite)
+    with pytest.raises(ValueError, match="reserved marker"):
+        store.set_secret("inst", "bad::chunk:field", "val")
+    with pytest.raises(ValueError, match="cannot contain ':'"):
+        store.set_secret("x:y:", "chunk:abcd1234:0", "overwrite-attempt")
+    with pytest.raises(ValueError, match="at least 512"):
+        KeyringSecretStore(service_name="test-svc", backend=backend, max_chunk_utf16_bytes=256)
+    with pytest.raises(ValueError, match="integer"):
+        KeyringSecretStore(service_name="test-svc", backend=backend, max_chunk_utf16_bytes=True)  # type: ignore[arg-type]
+
+    tiny_chunk_store = KeyringSecretStore(service_name="test-svc", backend=backend, max_chunk_utf16_bytes=512)
+    with pytest.raises(ValueError, match="too many keyring chunks"):
+        tiny_chunk_store.set_secret("inst", "huge_chunks", "Z" * (256 * 513))
 
 
 def test_demo_seed_populates_expected_entities(tmp_path: Path) -> None:

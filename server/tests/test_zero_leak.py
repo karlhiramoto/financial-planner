@@ -30,7 +30,7 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Personal OS user home path", re.compile(r"(?:[A-Za-z]:[/\\]Users[/\\]|/Users/|/home/)(?!your-user|example|runner|user\b)[a-zA-Z0-9._-]+")),
 ]
 
-FORBIDDEN_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx", ".pdf", ".ofx", ".qfx"}
+FORBIDDEN_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx", ".cer", ".der", ".pdf", ".ofx", ".qfx"}
 
 
 def _iter_repo_files() -> list[Path]:
