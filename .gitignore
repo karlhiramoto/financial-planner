@@ -52,6 +52,10 @@ ui/.vite/
 server/src/financial_planner/ui_dist/
 *.log
 
+# Playwright E2E artifacts
+ui/playwright-report/
+ui/test-results/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

@@ -75,14 +75,23 @@ npm run build
 
 ### Verify Everything (Run Before Every Review & Commit)
 ```powershell
-# Python unit, engine, connector, hook, docs-integrity, and zero-leak tests
+# Python unit, engine, connector, contract, hook, docs-integrity, and zero-leak tests
 cd server
 uv run pytest -v
 
-# UI unit tests and CSP single-file bundle check
+# UI unit tests, CSP single-file bundle check, and Playwright Chromium E2E all-tabs suite
 cd ..\ui
 npm run test -- --run
 npm run build
+npx playwright install chromium   # one-time browser binary install
+npm run test:e2e
+```
+
+### Interactive Local Demo-Data Harness
+Launch the isolated loopback-only MCP App Host Harness (`http://127.0.0.1:8765/`) to inspect all 8 tabs, Light/Dark themes, `aux_pane`/`global` surfaces, and SEP-1865 JSON-RPC traffic against synthetic demo data without touching `${PLUGIN_DATA}` or OS Keyring:
+```powershell
+cd ui
+npm run harness
 ```
 
 ### Fast UI Iteration (Dev Mode)

@@ -25,10 +25,13 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "respx>=0.21.1",
+    "starlette>=0.40.0",
+    "uvicorn>=0.30.0",
 ]
 
 [project.scripts]
 financial-planner-mcp = "financial_planner.main:cli"
+financial-planner-harness = "financial_planner.harness:cli"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/financial_planner"]

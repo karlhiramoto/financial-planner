@@ -1,0 +1,767 @@
+import { expect, test } from '@playwright/test';
+import type { TabId } from '../src/types';
+import {
+  StrictGuardHandle,
+  assertRechartsRendered,
+  assertTabHealthy,
+  attachStrictGuards,
+  mountDashboard,
+  resetHarness,
+  setVpnCountry,
+} from './helpers';
+
+const ALL_TABS: TabId[] = [
+  'overview',
+  'allocation',
+  'connections',
+  'analyst',
+  'tax',
+  'spending',
+  'real_estate',
+  'planning',
+];
+
+let guards: StrictGuardHandle;
+
+test.beforeEach(async ({ page, request }) => {
+  await resetHarness(request, { mode: 'demo', seed_extras: false, ip_country: 'US' });
+  guards = await attachStrictGuards(page);
+});
+
+test.afterEach(() => {
+  guards.assertClean();
+});
+
+test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
+  test('1. Bootstrap handshake works identically in Push and Pull launch modes', async ({ page }) => {
+    // Push launch: host calls open_financial_dashboard({}) and pushes ui/notifications/tool-result
+    const pushMount = await mountDashboard(page, { launch: 'push', surface: 'aux_pane', theme: 'light' });
+    await assertTabHealthy(pushMount.frame, 'overview');
+    await expect(pushMount.frame.getByText('Read-Only', { exact: true })).toBeVisible();
+    await expect(pushMount.frame.getByText('Demo Mode (Isolated)', { exact: true })).toBeVisible();
+    await expect(pushMount.frame.locator('#fp-panel-overview')).toContainText('$1,833,488');
+
+    const pushState = await pushMount.getState();
+    expect(pushState.launch).toBe('push');
+    expect(pushState.toolCalls.some((t) => t.name === 'open_financial_dashboard')).toBe(true);
+
+    // Pull launch: host skips pushing tool-result; app falls back to app_get_dashboard_state
+    const pullMount = await mountDashboard(page, { launch: 'pull', surface: 'aux_pane', theme: 'light' });
+    await assertTabHealthy(pullMount.frame, 'overview');
+    await expect(pullMount.frame.getByText('Read-Only', { exact: true })).toBeVisible();
+    await expect(pullMount.frame.getByText('Demo Mode (Isolated)', { exact: true })).toBeVisible();
+    await expect(pullMount.frame.locator('#fp-panel-overview')).toContainText('$1,833,488');
+
+    const pullState = await pullMount.getState();
+    expect(pullState.launch).toBe('pull');
+    expect(pullState.toolCalls.some((t) => t.name === 'app_get_dashboard_state')).toBe(true);
+    expect(pullState.toolCalls.some((t) => t.name === 'open_financial_dashboard')).toBe(false);
+  });
+
+  test('2. Overview tab renders 6 KPIs, 2 Recharts SVGs, USD/EUR toggle, and Discuss in Chat spy', async ({
+    page,
+  }) => {
+    const { frame, getState, clearEvents } = await mountDashboard(page);
+    await assertTabHealthy(frame, 'overview');
+
+    const panel = frame.locator('#fp-panel-overview');
+    for (const kpiTitle of [
+      'Total Net Worth',
+      'Brokers & Pensions',
+      'Cash & Banks',
+      'Primary Residence Equity',
+      'Rental RE Equity',
+      'Total Debt',
+    ]) {
+      await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
+    }
+
+    await expect(panel).toContainText('$1,833,488');
+    await expect(panel).toContainText('€1,608,323');
+    await expect(panel).toContainText('EUR/USD 1.1400');
+    await expect(panel).toContainText('Deduplicated shadow accounts excluded:');
+
+    await assertRechartsRendered(frame, 2);
+
+    // Toggle USD -> EUR and confirm converted KPI & chart title
+    await frame.getByRole('button', { name: 'EUR (€)' }).click();
+    await expect(frame.getByRole('button', { name: 'EUR (€)' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel.locator('.fp-kpi-value').first()).toHaveText('€1,608,323');
+    await expect(panel).toContainText('Net Worth History (EUR)');
+    await assertTabHealthy(frame, 'overview');
+
+    // Discuss in Chat spy captures ui/update-model-context and ui/message
+    await clearEvents();
+    await frame.getByRole('button', { name: /Discuss in Chat/i }).click();
+    await expect
+      .poll(async () => {
+        const s = await getState();
+        return { ctx: s.modelContexts.length, msgs: s.messages.length };
+      })
+      .toEqual({ ctx: 1, msgs: 1 });
+
+    const state = await getState();
+    expect(state.modelContexts[0].text).toContain('Net Worth (EUR): €1,608,323');
+    expect(state.messages[0].text).toContain('net worth breakdown');
+  });
+
+  test('3. Allocation tab renders BarChart, alerts, 6 categories, $15k recalc across 3 modes, and chat handoff', async ({
+    page,
+  }) => {
+    const { frame, getState, clearEvents } = await mountDashboard(page);
+    await frame.locator('#fp-tab-allocation').click();
+    await assertTabHealthy(frame, 'allocation');
+
+    const panel = frame.locator('#fp-panel-allocation');
+    await expect(panel.getByText('No Orders Placed', { exact: true })).toBeVisible();
+    await expect(panel).toContainText('Allocation Drift Alerts:');
+    await expect(panel).toContainText('Concentration Alert (ACME):');
+    await assertRechartsRendered(frame, 1);
+
+    for (const cat of [
+      'S&P 500',
+      'US Fixed Income',
+      'International Equity',
+      'European Equity',
+      'Growth',
+      'REIT',
+    ]) {
+      await expect(panel.locator('table tbody')).toContainText(cat);
+    }
+
+    // Recalculate with $15,000 across cash_only -> tax_advantaged_first -> full_tax_aware
+    const contribInput = frame.locator('#fp-rebal-contribution');
+    const modeSelect = frame.locator('#fp-rebal-mode');
+    const recalcBtn = frame.getByRole('button', { name: 'Recalculate Plan' });
+
+    const initialHeaderText = await panel.locator('.fp-card', { hasText: 'Read-Only Rebalancing Action Checklist' }).innerText();
+
+    await contribInput.fill('15000');
+    await modeSelect.selectOption('cash_only');
+    await clearEvents();
+    await recalcBtn.click();
+    await expect
+      .poll(async () => {
+        const calls = (await getState()).toolCalls;
+        return calls.some(
+          (c) =>
+            c.name === 'app_get_dashboard_state' &&
+            (c.arguments?.filters as Record<string, unknown> | undefined)?.contribution_usd === 15000 &&
+            (c.arguments?.filters as Record<string, unknown> | undefined)?.mode === 'cash_only',
+        );
+      })
+      .toBe(true);
+    await expect(
+      panel.locator('.fp-card', { hasText: 'Read-Only Rebalancing Action Checklist' }),
+    ).not.toHaveText(initialHeaderText);
+    await assertTabHealthy(frame, 'allocation');
+
+    await modeSelect.selectOption('tax_advantaged_first');
+    await clearEvents();
+    await recalcBtn.click();
+    await expect
+      .poll(async () =>
+        (await getState()).toolCalls.some(
+          (c) =>
+            c.name === 'app_get_dashboard_state' &&
+            (c.arguments?.filters as Record<string, unknown> | undefined)?.mode === 'tax_advantaged_first',
+        ),
+      )
+      .toBe(true);
+    await assertTabHealthy(frame, 'allocation');
+
+    await modeSelect.selectOption('full_tax_aware');
+    await clearEvents();
+    await recalcBtn.click();
+    await expect
+      .poll(async () =>
+        (await getState()).toolCalls.some(
+          (c) =>
+            c.name === 'app_get_dashboard_state' &&
+            (c.arguments?.filters as Record<string, unknown> | undefined)?.mode === 'full_tax_aware',
+        ),
+      )
+      .toBe(true);
+    await expect(panel.locator('table tbody')).toContainText('Sell');
+    await assertTabHealthy(frame, 'allocation');
+
+    // Discuss Plan in Chat
+    await clearEvents();
+    await frame.getByRole('button', { name: /Discuss Plan in Chat/i }).click();
+    await expect
+      .poll(async () => {
+        const s = await getState();
+        return { ctx: s.modelContexts.length, msgs: s.messages.length };
+      })
+      .toEqual({ ctx: 1, msgs: 1 });
+    const state = await getState();
+    expect(state.modelContexts[0].text).toContain('full_tax_aware');
+    expect(state.messages[0].text).toContain('full_tax_aware');
+  });
+
+  test('4. Connections tab verifies 7 institutions, Drive links, offline VPN sync, CRUD forms, Keyring, and Demo/Live round-trip', async ({
+    page,
+    request,
+  }) => {
+    const { frame, getState, clearEvents } = await mountDashboard(page);
+    await frame.locator('#fp-tab-connections').click();
+    await assertTabHealthy(frame, 'connections');
+
+    const panel = frame.locator('#fp-panel-connections');
+    await expect(panel).toContainText('Linked Financial Institutions (7)');
+    const instCard = panel.locator('.fp-card', { hasText: 'Linked Financial Institutions' });
+    await expect(instCard.locator('tbody tr')).toHaveCount(7);
+
+    // Linked demo Drive folder + recent AppFolio doc Open -> ui/open-link
+    await expect(panel).toContainText('DEMO_FOLDER_RENTALS');
+    await expect(panel).toContainText('Demo Rental Owner Statements');
+    const docsCard = panel.locator('.fp-card', { hasText: 'Recent Ingested Documents & Provenance' });
+    const appfolioRow = docsCard.locator('tbody tr', { hasText: 'Demo_Sunbelt_Owner_Statement.pdf' });
+    await expect(appfolioRow).toBeVisible();
+
+    await clearEvents();
+    await appfolioRow.getByRole('button', { name: /Open/i }).click();
+    await expect
+      .poll(async () => (await getState()).openedLinks.map((l) => l.url))
+      .toContain('https://drive.google.com/file/d/DEMO_DRIVE_FILE_001/view');
+
+    // Offline VPN pre-flight: fresh (<24h) US sources skip cleanly without Force refresh,
+    // then Force refresh under IP=DE triggers blocked_vpn + vpn_mismatch badges,
+    // and switching IP=US recovers cleanly to ok.
+    await setVpnCountry(request, 'DE');
+    await frame.getByRole('button', { name: /Sync US/i }).click();
+    await expect(panel.locator('[role="status"]')).toContainText('finished with status: ok');
+    await expect(panel.locator('[role="status"]')).toContainText('Detected IP: DE');
+
+    await frame.getByLabel(/Force refresh/i).check();
+    await frame.getByRole('button', { name: /Sync US/i }).click();
+    await expect(panel.locator('[role="status"]')).toContainText('blocked_vpn');
+    await expect(panel.locator('[role="status"]')).toContainText('Detected IP: DE');
+    await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText(
+      'vpn_mismatch',
+    );
+
+    await setVpnCountry(request, 'US');
+    await frame.getByRole('button', { name: /Sync US/i }).click();
+    await expect(panel.locator('[role="status"]')).toContainText('finished with status: ok');
+    await expect(panel.locator('[role="status"]')).toContainText('Detected IP: US');
+    await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText('ok');
+
+    // Add Drive folder error surfacing on bad ID, then valid Add & Unlink
+    const folderInput = frame.getByLabel('Google Drive folder URL or ID');
+    const folderLabelInput = frame.getByLabel('Folder Label');
+    const linkFolderBtn = frame.getByRole('button', { name: /Link Folder/i });
+
+    await folderInput.fill('bad');
+    await folderLabelInput.fill('Invalid Folder');
+    await linkFolderBtn.click();
+    await expect(panel.locator('[role="alert"]')).toContainText('Could not link Drive folder:');
+
+    await folderInput.fill('https://drive.google.com/drive/folders/DEMO_FOLDER_E2E_123456');
+    await folderLabelInput.fill('E2E Tax Statements');
+    await frame.getByLabel('Statement Parser Hint').selectOption('tax_doc_pdf');
+    await linkFolderBtn.click();
+    await expect(panel.locator('[role="status"]')).toContainText('Google Drive statement folder linked');
+    const newFolderRow = panel.locator('tbody tr', { hasText: 'DEMO_FOLDER_E2E_123456' });
+    await expect(newFolderRow).toBeVisible();
+
+    await newFolderRow.getByRole('button', { name: /Unlink/i }).click();
+    await expect(panel.locator('[role="status"]')).toContainText(
+      "Unlinked Google Drive folder 'DEMO_FOLDER_E2E_123456'",
+    );
+    await expect(panel.locator('tbody tr', { hasText: 'DEMO_FOLDER_E2E_123456' })).toHaveCount(0);
+
+    // Add Institution + Toggle Disable/Enable
+    await frame.getByLabel('Institution Slug', { exact: true }).fill('e2e_test_ibkr');
+    await frame.getByLabel('Institution Display Name').fill('E2E Test Broker');
+    await frame.getByLabel('Connector Type').selectOption('ibkr_flex');
+    await frame.getByLabel('Country / VPN Group').selectOption('US');
+    await frame.getByLabel('IBKR Flex Query ID').fill('998877');
+    await frame.getByRole('button', { name: /^Save$/i }).click();
+
+    await expect(panel).toContainText('Linked Financial Institutions (8)');
+    const newInstRow = instCard.locator('tbody tr', { hasText: 'E2E Test Broker' });
+    await expect(newInstRow).toBeVisible();
+    await expect(newInstRow).toContainText('Needs Setup');
+
+    await newInstRow.getByRole('button', { name: 'Disable' }).click();
+    await expect(newInstRow.getByRole('button', { name: 'Enable' })).toBeVisible();
+    await newInstRow.getByRole('button', { name: 'Enable' }).click();
+    await expect(newInstRow.getByRole('button', { name: 'Disable' })).toBeVisible();
+
+    // Store Credential (ephemeral MemorySecretStore only — never touches OS Keyring)
+    await frame.getByLabel('Credential Institution Slug').fill('e2e_test_ibkr');
+    await frame.getByLabel('Credential Field Name').fill('token');
+    await frame.getByLabel('Secret Value').fill('synthetic-e2e-token-value');
+    await frame.getByRole('button', { name: /Save to Keyring/i }).click();
+    await expect(panel.locator('[role="status"]')).toContainText(
+      "Credential saved securely to OS Keyring for 'e2e_test_ibkr'",
+    );
+    await expect(newInstRow).toContainText('Ready');
+    await assertTabHealthy(frame, 'connections');
+
+    // Switch to Live (empty onboarding) -> Load Isolated Demo Dataset round-trip
+    await frame.getByRole('button', { name: 'Switch to Live Ledger' }).click();
+    await expect(frame.getByText('Demo Mode (Isolated)')).toHaveCount(0);
+    await frame.locator('#fp-tab-overview').click();
+    await assertTabHealthy(frame, 'overview');
+    await expect(frame.locator('#fp-panel-overview')).toContainText('Welcome to Financial Planner');
+
+    await frame.getByRole('button', { name: /Load Isolated Demo Dataset/i }).click();
+    await expect(frame.getByText('Demo Mode (Isolated)', { exact: true })).toBeVisible();
+    await expect(frame.locator('#fp-panel-overview')).toContainText('$1,833,488');
+    await assertTabHealthy(frame, 'overview');
+  });
+
+  test('5. Analyst tab verifies 6 KPIs, ACME alert, 2 charts, timeframes, benchmarks, USD/EUR, and chat handoff', async ({
+    page,
+  }) => {
+    const { frame, getState, clearEvents } = await mountDashboard(page);
+    await frame.locator('#fp-tab-analyst').click();
+    await assertTabHealthy(frame, 'analyst');
+
+    const panel = frame.locator('#fp-panel-analyst');
+    for (const kpiTitle of [
+      'Time-Weighted Return (TWR)',
+      'Money-Weighted (XIRR)',
+      'CAGR (Annualized)',
+      'Sharpe / Sortino',
+      'Max Drawdown',
+      'Weighted MER / Yield',
+    ]) {
+      await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
+    }
+
+    await expect(panel).toContainText('Single-Stock Concentration Alert');
+    await expect(panel).toContainText('ACME');
+    await assertRechartsRendered(frame, 2);
+    await expect(panel).toContainText('Risk & Benchmark Comparison Table');
+    await expect(panel).toContainText('Currency Exposure');
+    await expect(panel).toContainText('Geography X-Ray');
+    await expect(panel).toContainText('Sector X-Ray');
+    await expect(panel).toContainText('Top Holdings X-Ray');
+
+    // Timeframe switch: 1Y -> 3Y -> ALL
+    const tfGroup = panel.getByRole('group', { name: 'Timeframe Selector' });
+    await expect(tfGroup.getByRole('button', { name: '1Y' })).toHaveAttribute('aria-pressed', 'true');
+
+    await tfGroup.getByRole('button', { name: '3Y' }).click();
+    await expect(tfGroup.getByRole('button', { name: '3Y' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel).toContainText('3Y annualized');
+
+    await tfGroup.getByRole('button', { name: 'ALL' }).click();
+    await expect(tfGroup.getByRole('button', { name: 'ALL' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel).toContainText('ALL annualized');
+    await assertTabHealthy(frame, 'analyst');
+
+    // Toggle 60/40 and MSCI World benchmarks
+    const benchGroup = panel.getByRole('group', { name: 'Benchmark Toggles' });
+    await benchGroup.getByRole('button', { name: '60/40' }).click();
+    await expect(benchGroup.getByRole('button', { name: '60/40' })).toHaveAttribute('aria-pressed', 'true');
+
+    await benchGroup.getByRole('button', { name: 'MSCI World' }).click();
+    await expect(benchGroup.getByRole('button', { name: 'MSCI World' })).toHaveAttribute('aria-pressed', 'true');
+
+    const benchTable = panel.locator('.fp-card', { hasText: 'Risk & Benchmark Comparison Table' });
+    await expect(benchTable).toContainText('60/40');
+    await expect(benchTable).toContainText('MSCI / Total World (VT)');
+
+    // USD -> EUR chart & display sync
+    await frame.getByRole('button', { name: 'EUR (€)' }).click();
+    await expect(panel).toContainText('Growth of 10,000 (EUR)');
+    await expect(panel).toContainText('Display EUR');
+    await assertRechartsRendered(frame, 2);
+
+    // Discuss Analysis in Chat
+    await clearEvents();
+    await frame.getByRole('button', { name: /Discuss Analysis in Chat/i }).click();
+    await expect
+      .poll(async () => {
+        const s = await getState();
+        return { ctx: s.modelContexts.length, msgs: s.messages.length };
+      })
+      .toEqual({ ctx: 1, msgs: 1 });
+    const state = await getState();
+    expect(state.modelContexts[0].text).toContain('Portfolio Analyst (ALL, EUR');
+    expect(state.messages[0].text).toContain('ALL portfolio performance');
+  });
+
+  test('6. Tax & TLH tab verifies VNQ/BND wash-sale conflict toggle, watchpoints, Roth/Gain/pack recalc, and 1099-DIV extras', async ({
+    page,
+    request,
+  }) => {
+    const { frame } = await mountDashboard(page);
+    await frame.locator('#fp-tab-tax').click();
+    await assertTabHealthy(frame, 'tax');
+
+    const panel = frame.locator('#fp-panel-tax');
+    for (const kpiTitle of [
+      'Clean Harvestable Loss',
+      'Est. Tax Savings',
+      'Wash-Sale Blocked Lots',
+      'YTD Dividends & Realized Gains',
+      'Tax-Deferred Balance & RMD',
+    ]) {
+      await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
+    }
+
+    const tlhCard = panel.locator('.fp-card', { hasText: 'Tax-Loss Harvesting Opportunities' });
+    const vnqRow = tlhCard.locator('tbody tr', { hasText: 'VNQ' }).first();
+    await expect(vnqRow).toContainText('Ready');
+
+    const bndRow = tlhCard.locator('tbody tr', { hasText: 'BND' }).first();
+    await expect(bndRow).toContainText('US 30d Blocked');
+    await expect(bndRow).toContainText('ES 60d Blocked');
+
+    // Rev. Rul. 2008-5 conflict expanded by default -> collapse -> expand
+    await expect(tlhCard).toContainText('Rev. Rul. 2008-5');
+    await tlhCard.getByRole('button', { name: 'Hide details for BND lot' }).click();
+    await expect(tlhCard).not.toContainText('Rev. Rul. 2008-5');
+    await tlhCard.getByRole('button', { name: 'Show details for BND lot' }).click();
+    await expect(tlhCard).toContainText('Rev. Rul. 2008-5');
+
+    // 3 triggered cross-border watchpoints + Asset Location Audit
+    const wpCard = panel.locator('.fp-card', { hasText: 'Cross-Border Watchpoints' });
+    await expect(wpCard).toContainText('3 Triggered');
+    await expect(wpCard).toContainText('FBAR');
+    await expect(wpCard).toContainText('PFIC');
+    await expect(wpCard).toContainText('MODELO_720');
+    await expect(panel.locator('.fp-card', { hasText: 'Asset Location Audit' }).locator('tbody tr').first()).toBeVisible();
+
+    // Recalculate with Roth=25000, Gain Harvest=10000, Pack=US -> verify persists across EUR toggle
+    await frame.locator('#fp-tax-residency').selectOption('US');
+    await frame.locator('#fp-tax-roth').fill('25000');
+    await frame.locator('#fp-tax-gain-target').fill('10000');
+    await frame.getByRole('button', { name: 'Recalculate' }).click();
+
+    await expect(panel).toContainText('Pack: US');
+    await expect(panel.locator('.fp-card', { hasText: 'Roth Conversion Ladder' })).toContainText('$25,000');
+    await expect(
+      panel.locator('.fp-card', { hasText: 'Roth Conversion Ladder' }).locator('tbody tr').first(),
+    ).toBeVisible();
+    await expect(
+      panel.locator('.fp-card', { hasText: 'Tax-Gain Harvesting Candidates' }),
+    ).toContainText('Target: $10,000');
+    await expect(
+      panel.locator('.fp-card', { hasText: 'Tax-Gain Harvesting Candidates' }).locator('tbody tr').first(),
+    ).toBeVisible();
+    await expect(bndRow).not.toContainText('ES 60d Blocked');
+
+    await frame.getByRole('button', { name: 'EUR (€)' }).click();
+    await expect(panel).toContainText('Pack: US');
+    await expect(panel.locator('.fp-card', { hasText: 'Roth Conversion Ladder' })).toContainText('€');
+    await assertTabHealthy(frame, 'tax');
+
+    // Extras seed: ingested 2026_Demo_1099-DIV.pdf row and ui/open-link
+    await resetHarness(request, { mode: 'demo', seed_extras: true, ip_country: 'US' });
+    const extrasMount = await mountDashboard(page, { tab: 'tax' });
+    await assertTabHealthy(extrasMount.frame, 'tax');
+    const taxFormsCard = extrasMount.frame
+      .locator('#fp-panel-tax .fp-card', { hasText: 'Ingested 1099 / 1098 Statements' });
+    const formRow = taxFormsCard.locator('tbody tr', { hasText: '2026_Demo_1099-DIV.pdf' });
+    await expect(formRow).toBeVisible();
+    await expect(formRow).toContainText('1099-DIV');
+
+    await extrasMount.clearEvents();
+    await formRow.getByRole('button', { name: /Open PDF/i }).click();
+    await expect
+      .poll(async () => (await extrasMount.getState()).openedLinks.map((l) => l.url))
+      .toContain('https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view');
+  });
+
+  test('7. Spending tab verifies KPIs, 2 BarCharts, windows, pending, transfers, search, and inline Category Rule', async ({
+    page,
+  }) => {
+    const { frame, getState, clearEvents } = await mountDashboard(page);
+    await frame.locator('#fp-tab-spending').click();
+    await assertTabHealthy(frame, 'spending');
+
+    const panel = frame.locator('#fp-panel-spending');
+    for (const kpiTitle of [
+      'Monthly Burn Rate',
+      'Monthly Income',
+      'Savings Rate',
+      'Recurring Monthly',
+      'Internal & FX Transfers Excluded',
+    ]) {
+      await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
+    }
+
+    await assertRechartsRendered(frame, 2);
+    await expect(panel.locator('.fp-card', { hasText: 'Recurring Subscriptions & Bills' })).toContainText(
+      'Demo Cloud Hosting',
+    );
+    const ccyCard = panel.locator('.fp-card', { hasText: 'Spend by Currency' });
+    await expect(ccyCard).toContainText('USD');
+    await expect(ccyCard).toContainText('EUR');
+
+    // Window switches: 30D -> 90D -> ALL + Include pending
+    const winGroup = panel.getByRole('group', { name: 'Spending Window Selector' });
+    await winGroup.getByRole('button', { name: '30D' }).click();
+    await expect(winGroup.getByRole('button', { name: '30D' })).toHaveAttribute('aria-pressed', 'true');
+    await winGroup.getByRole('button', { name: '90D' }).click();
+    await expect(winGroup.getByRole('button', { name: '90D' })).toHaveAttribute('aria-pressed', 'true');
+    await winGroup.getByRole('button', { name: 'ALL' }).click();
+    await expect(winGroup.getByRole('button', { name: 'ALL' })).toHaveAttribute('aria-pressed', 'true');
+
+    await clearEvents();
+    await panel.getByLabel('Include pending').check();
+    await expect
+      .poll(async () =>
+        (await getState()).toolCalls.some(
+          (c) =>
+            c.name === 'app_get_dashboard_state' &&
+            (c.arguments?.filters as Record<string, unknown> | undefined)?.include_pending === true,
+        ),
+      )
+      .toBe(true);
+    await assertTabHealthy(frame, 'spending');
+
+    // Show Internal Transfers reveals FX Wire Out / FX Wire In
+    const txCard = panel.locator('.fp-card', { hasText: 'Transactions & Inline Category Rule Editor' });
+    await expect(txCard.locator('tbody')).not.toContainText('FX Wire Out');
+    await panel.getByLabel(/Show Internal Transfers/i).check();
+    await expect(txCard.locator('tbody')).toContainText('FX Wire Out');
+    await expect(txCard.locator('tbody')).toContainText('FX Wire In');
+    await expect(txCard.locator('tbody')).toContainText('Internal / FX Transfer');
+
+    // Search filtering
+    const searchInput = panel.getByLabel('Search transactions');
+    await searchInput.fill('Supermarket');
+    await expect(txCard.locator('tbody')).toContainText('Demo Supermarket');
+    await expect(txCard.locator('tbody')).not.toContainText('Demo Employer Payroll');
+    await searchInput.fill('');
+
+    // Per-row Create Rule prefill + save via app_update_category_rule + active rule chip
+    await txCard.getByRole('button', { name: 'Create Rule for Demo Supermarket' }).first().click();
+    await expect(panel.getByLabel('Regex / Merchant Pattern')).toHaveValue('Demo Supermarket');
+    await expect(panel.getByLabel('Category', { exact: true })).toHaveValue('Groceries');
+
+    await panel.getByLabel('Category', { exact: true }).fill('Food & Groceries');
+    await panel.getByLabel('Rule Transaction Type').selectOption('spend');
+    await clearEvents();
+    await panel.getByRole('button', { name: /Save Rule/i }).click();
+
+    await expect
+      .poll(async () => (await getState()).toolCalls.some((c) => c.name === 'app_update_category_rule'))
+      .toBe(true);
+    await expect(panel.locator('[role="status"]')).toContainText("Saved rule 'Demo Supermarket'");
+    await expect(panel.getByLabel('Active Category Rules')).toContainText('Demo Supermarket → Food & Groceries');
+    await assertTabHealthy(frame, 'spending');
+  });
+
+  test('8. Real Estate tab verifies Primary Residence isolation, rentals, Checksum OK, Drive PDF open-link, USD/EUR, and chat', async ({
+    page,
+  }) => {
+    const { frame, getState, clearEvents } = await mountDashboard(page);
+    await frame.locator('#fp-tab-real_estate').click();
+    await assertTabHealthy(frame, 'real_estate');
+
+    const panel = frame.locator('#fp-panel-real_estate');
+    for (const kpiTitle of [
+      'Total Real Estate Value',
+      'Total Mortgage Debt',
+      'Primary Residence Equity',
+      'Rental Equity',
+      'Rental Annual NOI & Cap Rate',
+      'Rental Net Cash Flow & ROE',
+    ]) {
+      await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
+    }
+
+    await expect(panel.getByText('Primary Residence — Excluded from Rental NOI')).toBeVisible();
+    const primaryCard = panel.locator('.fp-card', { hasText: 'Primary Residence (1)' });
+    await expect(primaryCard).toContainText('Demo Primary Residence (Coast)');
+    await expect(primaryCard).toContainText('EUR');
+    await expect(primaryCard).toContainText(/\d{4}-\d{2}-\d{2}/);
+
+    const rentalsCard = panel.locator('.fp-card', { hasText: 'Rental Properties (2)' });
+    const managedCard = rentalsCard.locator('.fp-alert', { hasText: 'Demo Sunbelt Single-Family Rental' });
+    await expect(managedCard).toContainText('Managed (appfolio)');
+    await expect(managedCard).toContainText('Owner Statements');
+    await expect(managedCard).toContainText('Checksum OK');
+
+    const selfManagedCard = rentalsCard.locator('.fp-alert', { hasText: 'Demo City Apartment Rental' });
+    await expect(selfManagedCard).toContainText('Self-Managed');
+    await expect(selfManagedCard).toContainText('Estimated Targets');
+
+    // Click Drive source PDF -> ui/open-link
+    await clearEvents();
+    await managedCard.getByRole('button', { name: /Demo_Sunbelt_Owner_Statement\.pdf/i }).click();
+    await expect
+      .poll(async () => (await getState()).openedLinks.map((l) => l.url))
+      .toContain('https://drive.google.com/file/d/DEMO_DRIVE_FILE_001/view');
+
+    // USD -> EUR conversion
+    await frame.getByRole('button', { name: 'EUR (€)' }).click();
+    await expect(panel).toContainText('Display EUR');
+    await expect(panel.locator('.fp-kpi-value').first()).toContainText('€');
+    await assertTabHealthy(frame, 'real_estate');
+
+    // Discuss Real Estate in Chat
+    await clearEvents();
+    await frame.getByRole('button', { name: /Discuss Real Estate in Chat/i }).click();
+    await expect
+      .poll(async () => {
+        const s = await getState();
+        return { ctx: s.modelContexts.length, msgs: s.messages.length };
+      })
+      .toEqual({ ctx: 1, msgs: 1 });
+    const state = await getState();
+    expect(state.modelContexts[0].text).toContain('Real Estate Summary (EUR');
+    expect(state.messages[0].text).toContain('real estate portfolio');
+  });
+
+  test('9. Planning tab verifies Accumulation recalc, Drawdown Monte Carlo charts/stress tests, recalc, and client-side validation', async ({
+    page,
+  }) => {
+    const { frame, getState, clearEvents } = await mountDashboard(page);
+    await frame.locator('#fp-tab-planning').click();
+    await assertTabHealthy(frame, 'planning');
+
+    const panel = frame.locator('#fp-panel-planning');
+    await expect(panel.getByRole('button', { name: /Working Years Accumulation/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    for (const kpiTitle of [
+      'Current Investable',
+      'FI Target (Net of Rental)',
+      'Years to FI / FI Age',
+      'Coast-FI Target',
+      'Emergency Fund',
+    ]) {
+      await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
+    }
+
+    await expect(panel).toContainText('Monthly Surplus Savings Waterfall');
+    await expect(panel).toContainText('Mortgage Paydown vs. Invest Comparison');
+    await expect(panel).toContainText('RSU / Single-Stock Diversification Schedule');
+    await expect(panel).toContainText('ACME');
+    await assertRechartsRendered(frame, 1);
+
+    // Recalculate Accumulation with 4500 surplus and 500 extra mortgage
+    await frame.locator('#fp-plan-surplus').fill('4500');
+    await frame.locator('#fp-plan-extra-mtg').fill('500');
+    await panel.getByRole('button', { name: 'Recalculate' }).click();
+    await expect(panel).toContainText('Surplus: $4,500/mo');
+    await expect(panel).toContainText('Extra $500/mo');
+    await assertTabHealthy(frame, 'planning');
+
+    // Switch to Retirement Drawdown
+    await panel.getByRole('button', { name: /Retirement Drawdown/i }).click();
+    await expect(panel.getByRole('button', { name: /Retirement Drawdown/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await assertTabHealthy(frame, 'planning');
+
+    for (const kpiTitle of [
+      'Success Probability',
+      'Median Ending Balance (p50)',
+      'p10 Ending Balance',
+      'Initial Withdrawal Rate',
+      'Stressed FX & Payoffs',
+    ]) {
+      await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
+    }
+
+    await expect(panel).toContainText('Mortgage Payoff Cash-Flow Inflection Points:');
+    await assertRechartsRendered(frame, 2);
+
+    const stressCard = panel.locator('.fp-card', { hasText: 'Historical Sequence Stress Tests' });
+    await expect(stressCard.locator('tbody tr')).toHaveCount(4);
+    for (const yr of ['1966', '2000', '2008', '2022']) {
+      await expect(stressCard.locator('tbody')).toContainText(yr);
+    }
+
+    // Recalculate Drawdown with vpw, -10 FX stress, 500 runs
+    await frame.locator('#fp-plan-strategy').selectOption('vpw');
+    await frame.locator('#fp-plan-fx-stress').fill('-10');
+    await frame.locator('#fp-plan-runs').fill('500');
+    await clearEvents();
+    await panel.getByRole('button', { name: 'Run Simulation' }).click();
+
+    await expect
+      .poll(async () =>
+        (await getState()).toolCalls.some((c) => {
+          const flt = c.arguments?.filters as Record<string, unknown> | undefined;
+          return (
+            c.name === 'app_get_dashboard_state' &&
+            flt?.strategy === 'vpw' &&
+            flt?.fx_stress_pct === -10 &&
+            flt?.runs === 500
+          );
+        }),
+      )
+      .toBe(true);
+    // 1.14 * 0.90 = 1.0260
+    await expect(panel).toContainText('1.0260');
+    await assertTabHealthy(frame, 'planning');
+
+    // Client-side validation error: life_expectancy <= retirement_age (no server call)
+    await clearEvents();
+    await frame.locator('#fp-plan-ret-age').fill('65');
+    await frame.locator('#fp-plan-life-exp').fill('60');
+    await panel.getByRole('button', { name: 'Run Simulation' }).click();
+
+    await expect(panel.locator('[role="alert"]')).toContainText(
+      'Life expectancy must be greater than retirement age.',
+    );
+    expect((await getState()).toolCalls).toHaveLength(0);
+  });
+
+  test('10. Cross-cutting: ArrowRight keyboard cycling, live Light/Dark theme switch, and global surface mode', async ({
+    page,
+  }) => {
+    const { frame, setTheme } = await mountDashboard(page, {
+      surface: 'aux_pane',
+      theme: 'light',
+      launch: 'push',
+    });
+    await assertTabHealthy(frame, 'overview');
+
+    // Cycle through all 8 tabs via ArrowRight keyboard navigation
+    for (let i = 0; i < ALL_TABS.length; i += 1) {
+      const currentTab = ALL_TABS[i];
+      const nextTab = ALL_TABS[(i + 1) % ALL_TABS.length];
+      await frame.locator(`#fp-tab-${currentTab}`).focus();
+      await frame.locator(`#fp-tab-${currentTab}`).press('ArrowRight');
+      await assertTabHealthy(frame, nextTab);
+    }
+
+    // Live Light <-> Dark theme switching via host-context-changed
+    const htmlEl = frame.locator('html');
+    const bodyEl = frame.locator('body');
+
+    await expect(htmlEl).toHaveAttribute('data-theme', 'light');
+    const lightBg = await bodyEl.evaluate((el) => getComputedStyle(el).backgroundColor);
+
+    await setTheme('dark');
+    await expect(htmlEl).toHaveAttribute('data-theme', 'dark');
+    await expect
+      .poll(async () => bodyEl.evaluate((el) => getComputedStyle(el).backgroundColor))
+      .not.toBe(lightBg);
+
+    await setTheme('light');
+    await expect(htmlEl).toHaveAttribute('data-theme', 'light');
+    await expect
+      .poll(async () => bodyEl.evaluate((el) => getComputedStyle(el).backgroundColor))
+      .toBe(lightBg);
+
+    // Reload in surface=global: every chat-only button is hidden across all 8 tabs while data loads cleanly
+    const globalMount = await mountDashboard(page, {
+      surface: 'global',
+      theme: 'light',
+      launch: 'push',
+    });
+
+    for (const tabId of ALL_TABS) {
+      await globalMount.frame.locator(`#fp-tab-${tabId}`).click();
+      await assertTabHealthy(globalMount.frame, tabId);
+      await expect(globalMount.frame.getByRole('button', { name: /Discuss .*in Chat/i })).toHaveCount(0);
+      await expect(globalMount.frame.getByRole('button', { name: /Sync Drive Statements/i })).toHaveCount(0);
+    }
+  });
+});
