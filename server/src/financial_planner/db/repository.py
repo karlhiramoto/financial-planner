@@ -142,7 +142,13 @@ class LedgerRepository:
 
     # ── Institutions ──────────────────────────────────────────────────────
 
-    def upsert_institution(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
+    def upsert_institution(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+        preserve_null_portal_url: bool = True,
+    ) -> None:
         config_json = data.get("config_json")
         if not isinstance(config_json, str):
             config_json = json.dumps(config_json or {})
@@ -161,7 +167,12 @@ class LedgerRepository:
             data.get("portal_url"),
             config_json,
         )
-        sql = """
+        portal_update = (
+            "COALESCE(excluded.portal_url, institutions.portal_url)"
+            if preserve_null_portal_url
+            else "excluded.portal_url"
+        )
+        sql = f"""
             INSERT INTO institutions (
                 id, name, connector_type, country_group, require_vpn_match,
                 enabled, sync_cadence_hours, last_synced_at, last_sync_status,
@@ -174,7 +185,7 @@ class LedgerRepository:
                 require_vpn_match = excluded.require_vpn_match,
                 enabled = excluded.enabled,
                 sync_cadence_hours = excluded.sync_cadence_hours,
-                portal_url = COALESCE(excluded.portal_url, institutions.portal_url),
+                portal_url = {portal_update},
                 config_json = excluded.config_json
         """
         if conn is not None:
@@ -182,6 +193,149 @@ class LedgerRepository:
             return
         with self.connect() as c:
             c.execute(sql, params)
+
+    def get_institution(self, institution_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM institutions WHERE id = ?", (institution_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["config"] = json.loads(item.get("config_json") or "{}")
+        item["enabled"] = bool(item["enabled"])
+        item["require_vpn_match"] = bool(item["require_vpn_match"])
+        return item
+
+    def ensure_dedup_group_primaries(self, conn: sqlite3.Connection, groups: list[str] | set[str]) -> None:
+        """Ensure every affected `dedup_group` with at least one active account has an active primary."""
+        for group in sorted({str(g) for g in groups if g}):
+            has_primary = conn.execute(
+                """
+                SELECT 1 FROM accounts
+                WHERE dedup_group = ? AND is_dedup_primary = 1 AND active = 1
+                LIMIT 1
+                """,
+                (group,),
+            ).fetchone()
+            if not has_primary:
+                candidate = conn.execute(
+                    """
+                    SELECT id FROM accounts
+                    WHERE dedup_group = ? AND active = 1
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """,
+                    (group,),
+                ).fetchone()
+                if candidate:
+                    conn.execute(
+                        "UPDATE accounts SET is_dedup_primary = 1 WHERE id = ?",
+                        (candidate["id"],),
+                    )
+
+    def prepare_account_reactivation(self, conn: sqlite3.Connection, account_id: str) -> None:
+        """Maintain the unique active dedup-primary invariant before reactivating an inactive account.
+
+        If an inactive account still carries `is_dedup_primary = 1` in a `dedup_group` where another
+        member was promoted while it was inactive, demotes it to `is_dedup_primary = 0` so setting
+        `active = 1` never violates `idx_accounts_dedup_primary`. Conversely, if no active primary
+        exists in that group, promotes it to `is_dedup_primary = 1`.
+        """
+        row = conn.execute(
+            "SELECT dedup_group, is_dedup_primary, active FROM accounts WHERE id = ?",
+            (account_id,),
+        ).fetchone()
+        if not row or row["active"] or not row["dedup_group"]:
+            return
+        group = str(row["dedup_group"])
+        other_primary = conn.execute(
+            """
+            SELECT 1 FROM accounts
+            WHERE dedup_group = ? AND is_dedup_primary = 1 AND active = 1 AND id != ?
+            LIMIT 1
+            """,
+            (group, account_id),
+        ).fetchone()
+        if other_primary and row["is_dedup_primary"]:
+            conn.execute("UPDATE accounts SET is_dedup_primary = 0 WHERE id = ?", (account_id,))
+        elif not other_primary and not row["is_dedup_primary"]:
+            conn.execute("UPDATE accounts SET is_dedup_primary = 1 WHERE id = ?", (account_id,))
+
+    def deactivate_missing_institution_accounts(
+        self,
+        conn: sqlite3.Connection,
+        institution_id: str,
+        returned_account_ids: list[str],
+    ) -> int:
+        """Mark accounts under `institution_id` not in `returned_account_ids` inactive and promote dedup primaries."""
+        if not returned_account_ids:
+            return 0
+        placeholders = ",".join("?" for _ in returned_account_ids)
+        params: list[Any] = [institution_id, *returned_account_ids]
+        affected_groups = [
+            str(r["dedup_group"])
+            for r in conn.execute(
+                f"""
+                SELECT DISTINCT dedup_group FROM accounts
+                WHERE institution_id = ?
+                  AND id NOT IN ({placeholders})
+                  AND dedup_group IS NOT NULL
+                  AND is_dedup_primary = 1
+                  AND active = 1
+                """,  # noqa: S608
+                params,
+            ).fetchall()
+        ]
+        cur = conn.execute(
+            f"""
+            UPDATE accounts
+            SET active = 0
+            WHERE institution_id = ?
+              AND id NOT IN ({placeholders})
+              AND active = 1
+            """,  # noqa: S608
+            params,
+        )
+        self.ensure_dedup_group_primaries(conn, affected_groups)
+        return cur.rowcount
+
+    def delete_institution(self, institution_id: str) -> tuple[bool, int]:
+        """Delete an institution and its cascaded accounts atomically, returning (deleted, accounts_deleted).
+
+        If any deleted account was the active `is_dedup_primary = 1` representative of a `dedup_group`,
+        promotes another active account in that group inside the same transaction so the group stays
+        visible in net-worth totals.
+        """
+        with self.immediate_transaction() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM accounts WHERE institution_id = ?",
+                (institution_id,),
+            ).fetchone()
+            accounts_count = int(row[0]) if row else 0
+            affected_groups = [
+                str(r["dedup_group"])
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT dedup_group FROM accounts
+                    WHERE institution_id = ?
+                      AND dedup_group IS NOT NULL
+                      AND is_dedup_primary = 1
+                      AND active = 1
+                    """,
+                    (institution_id,),
+                ).fetchall()
+            ]
+            cur = conn.execute("DELETE FROM institutions WHERE id = ?", (institution_id,))
+            deleted = cur.rowcount > 0
+            if deleted:
+                self.ensure_dedup_group_primaries(conn, affected_groups)
+            return deleted, accounts_count if deleted else 0
+
+    def count_accounts_by_institution(self) -> dict[str, int]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT institution_id, COUNT(*) AS cnt FROM accounts GROUP BY institution_id"
+            ).fetchall()
+        return {str(r["institution_id"]): int(r["cnt"]) for r in rows}
 
     def set_institution_enabled(self, institution_id: str, enabled: bool) -> bool:
         with self.connect() as conn:

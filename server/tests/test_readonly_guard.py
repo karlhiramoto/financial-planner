@@ -131,6 +131,10 @@ def test_blocks_direct_shell_mutations_to_broker_and_pis_endpoints(cmd: str) -> 
     [
         ("mcp_financial_planner_get_net_worth_summary", {"currency": "USD"}),
         ("mcp_financial_planner_analyze_rebalancing", {"contribution_usd": 5000, "mode": "cash_only"}),
+        ("mcp_financial_planner_app_delete_institution", {"institution_id": "old_bank"}),
+        ("mcp_financial_planner_app_enable_banking_list_aspsps", {"country": "ES"}),
+        ("mcp_financial_planner_app_enable_banking_start_auth", {"institution_id": "openbank_es"}),
+        ("mcp_financial_planner_app_enable_banking_complete_auth", {"institution_id": "openbank_es"}),
         ("mcp_ibkr_get_positions", {}),
         ("run_command", {"CommandLine": "gsheets readonly read SHEET_ID 'Totals!A1:M50' --json"}),
         ("run_command", {"CommandLine": "gdrive readonly download FILE_ID --out /tmp/stmt.pdf"}),

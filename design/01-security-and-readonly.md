@@ -94,11 +94,11 @@ Configured in `hooks.json`:
   - `ibkr_mcp:oauth_token_json`
   - `robinhood_mcp:oauth_token_json`
   - `schwab_api:client_secret`, `schwab_api:oauth_token_json`
-  - `enable_banking:private_key_pem`, `enable_banking:app_id`
+  - `enable_banking:private_key_pem`, `enable_banking:app_id`, `enable_banking:redirect_url` (shared app-level defaults across all EU PSD2 bank rows), plus per-bank `<inst_id>:session_id` (and optional per-bank overrides `<inst_id>:private_key_pem`, `<inst_id>:app_id`, `<inst_id>:redirect_url`)
   - `simplefin:access_url`
   - `teller:cert_pem`, `teller:key_pem`, `teller:access_token`
   - `gdrive_oauth:token_json`
-- Fallback for CI / headless tests ONLY: an injectable in-memory `MemorySecretStore` (never written to disk).
+- Fallback for CI / headless tests AND Demo Mode isolation: an injectable in-memory `MemorySecretStore` (never written to disk). Switching into Demo Mode (`--demo` or `load_demo_data`) swaps `runtime.secrets` to an isolated `MemorySecretStore` so demo credential saves, authorizations, or deletions NEVER touch the live OS Keyring.
 - **Large Secret Chunking:** Because Windows Credential Manager enforces a 2,560-byte UTF-16LE blob limit per entry (`CredWrite`), `KeyringSecretStore` transparently splits secrets exceeding 2,048 UTF-16LE bytes (such as 2048/4096-bit RSA `.pem` keys or certificate chains, capped at 256 KB) into generation-scoped OS Keyring chunks (`{connector_id}:{field}::chunk:{gen}:{i}`) indexed by a SHA-256 verified JSON manifest stored at `{connector_id}:{field}`. Writes and deletes are serialized in-process via a lock; readers rely on generation-scoped chunk keys and SHA-256 verification so half-written secrets are never returned (a concurrent reader may transiently see `None` during rotation), and post-swap old-generation cleanup is best-effort (an abrupt crash between manifest update and old-chunk deletion can leave unreachable chunks). Persistent secrets stay inside OS Keyring (Teller mTLS is the sole ephemeral exception, writing a temporary cert/key dir removed strictly in `finally:` for `ssl.load_cert_chain`).
 - MCP tool responses MUST **redact** any secret value and return only boolean `has_credentials: true/false` and expiry metadata.
 

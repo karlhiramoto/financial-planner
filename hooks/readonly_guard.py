@@ -93,6 +93,10 @@ LOCAL_SAFE_TOOLS = {
     "app_remove_gdrive_folder",
     "app_add_institution",
     "app_toggle_institution",
+    "app_delete_institution",
+    "app_enable_banking_list_aspsps",
+    "app_enable_banking_start_auth",
+    "app_enable_banking_complete_auth",
     "app_store_credential",
     "app_update_category_rule",
 }

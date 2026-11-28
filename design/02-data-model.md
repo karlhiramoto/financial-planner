@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS institutions (
     last_sync_error TEXT,
     consent_expires_at TEXT,                 -- PSD2 180-day consent expiry or OAuth expiry
     portal_url TEXT,                         -- Official login URL for browser fallback / openLink
-    config_json TEXT NOT NULL DEFAULT '{}'   -- Non-secret connector metadata only
+    config_json TEXT NOT NULL DEFAULT '{}'   -- Non-secret connector metadata only (e.g. Enable Banking: application_id, aspsp_name, aspsp_country, redirect_url, tx_lookback_days; never session_id)
 );
 
 CREATE TABLE IF NOT EXISTS accounts (
@@ -324,6 +324,7 @@ When an asset appears in two sources (e.g., a private fixed-income note listed i
 1. Assign both accounts the same `dedup_group` string.
 2. Mark the authoritative live account `is_dedup_primary = 1` and the legacy/shadow account `is_dedup_primary = 0`.
 3. `engines/net_worth.py` sums only rows where `include_in_net_worth = 1 AND is_dedup_primary = 1`, ensuring zero double-counting while preserving historical auditability.
+4. When `delete_institution()` deletes an institution whose cascaded accounts include an active `is_dedup_primary = 1` member of a `dedup_group`, it promotes another active member in the same `dedup_group` inside the same `BEGIN IMMEDIATE` transaction so remaining accounts stay counted in Net Worth.
 
 ## 4. Anonymized Demo Seed (`server/src/financial_planner/demo_seed.py`)
 

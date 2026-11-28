@@ -15,9 +15,10 @@ import hashlib
 import re
 import secrets as py_secrets
 import time
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import jwt
@@ -28,6 +29,7 @@ from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endp
 from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_ENABLE_BANKING_API_BASE = "https://api.enablebanking.com"
+SHARED_ENABLE_BANKING_SECRET_ID = "enable_banking"
 MAX_PSD2_CONSENT_DAYS = 180
 CONSENT_EXPIRY_WARNING_DAYS = 14
 MAX_PAGINATION_PAGES = 20
@@ -35,6 +37,81 @@ DEFAULT_LOOKBACK_DAYS = 90
 
 BALANCE_PRIORITY = ("CLBD", "ITBD", "XPCD", "PRCD", "INFO", "OPBD")
 LONG_DIGIT_OR_IBAN_RE = re.compile(r"\b(?:[A-Z]{2}\d{2}[A-Z0-9]{10,30}|\d{6,})\b")
+APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{3,128}\Z")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+class EnableBankingAuthError(ValueError):
+    """Raised when Enable Banking rejects JWT/application credentials (HTTP 401/403)."""
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def validate_enable_banking_app_id(raw: str) -> str:
+    """Validate Enable Banking application_id (catches accidental parentheses/whitespace)."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        raise ValueError("Enable Banking application_id is required.")
+    if APP_ID_RE.fullmatch(cleaned) is None:
+        raise ValueError(
+            "Invalid Enable Banking application_id: contains unexpected characters "
+            "(check for stray parentheses or whitespace)."
+        )
+    return cleaned
+
+
+def validate_enable_banking_aspsp_name(raw: str) -> str:
+    """Validate an Enable Banking ASPSP/bank name (non-empty, <= 120 chars, no control characters)."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        raise ValueError("aspsp_name must be a non-empty bank/ASPSP name.")
+    if len(cleaned) > 120:
+        raise ValueError("aspsp_name must be <= 120 characters.")
+    if CONTROL_CHAR_RE.search(cleaned):
+        raise ValueError("aspsp_name cannot contain control characters.")
+    return cleaned
+
+
+def resolve_enable_banking_credentials(
+    secrets: SecretStore,
+    inst_id: str,
+    cfg: dict[str, Any],
+) -> tuple[str, str | None, str]:
+    """Resolve (app_id, private_key_pem, session_id) with shared `enable_banking` app fallback.
+
+    - `private_key_pem`: per-institution `<inst_id>:private_key_pem` first, else shared `enable_banking:private_key_pem`.
+    - `app_id`: `config.application_id` / `config.app_id`, else `<inst_id>:app_id`, else shared `enable_banking:app_id`.
+    - `session_id`: per-institution `<inst_id>:session_id` (keyring preferred) first, else legacy `config.session_id`.
+    """
+    is_shared = inst_id == SHARED_ENABLE_BANKING_SECRET_ID
+    private_key_pem = secrets.get_secret(inst_id, "private_key_pem")
+    if not private_key_pem and not is_shared:
+        private_key_pem = secrets.get_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem")
+
+    raw_app_id = (
+        cfg.get("application_id")
+        or cfg.get("app_id")
+        or secrets.get_secret(inst_id, "app_id")
+        or ("" if is_shared else (secrets.get_secret(SHARED_ENABLE_BANKING_SECRET_ID, "app_id") or ""))
+    )
+    app_id = str(raw_app_id or "").strip()
+
+    raw_session_id = secrets.get_secret(inst_id, "session_id") or cfg.get("session_id") or ""
+    session_id = str(raw_session_id).strip()
+    return app_id, private_key_pem, session_id
+
+
+def has_shared_enable_banking_credentials(secrets: SecretStore) -> dict[str, bool]:
+    """Report boolean presence of shared `enable_banking` app credentials (never returns secrets)."""
+    has_key = secrets.has_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem")
+    has_app = secrets.has_secret(SHARED_ENABLE_BANKING_SECRET_ID, "app_id")
+    return {
+        "has_private_key": has_key,
+        "has_app_id": has_app,
+        "ready": has_key and has_app,
+    }
 
 
 def _safe_float(raw: Any, default: float = 0.0) -> float:
@@ -61,22 +138,33 @@ def build_ais_authorization_payload(
     redirect_url: str,
     *,
     valid_days: int = MAX_PSD2_CONSENT_DAYS,
+    max_validity_seconds: int | None = None,
     state: str | None = None,
     psu_type: str = "personal",
 ) -> dict[str, Any]:
     """Build a strictly AIS-only Enable Banking `/auth` consent request payload (capped at 180 days)."""
-    name = str(aspsp_name or "").strip()
-    if not name:
-        raise ValueError("aspsp_name must be a non-empty bank/ASPSP name.")
+    name = validate_enable_banking_aspsp_name(aspsp_name)
     country = str(aspsp_country or "").strip().upper()
     if len(country) != 2 or not country.isalpha():
         raise ValueError("aspsp_country must be a 2-letter ISO-3166 country code (e.g. 'ES', 'DE').")
     if isinstance(valid_days, bool) or not isinstance(valid_days, int) or valid_days <= 0:
         raise ValueError("valid_days must be a positive integer.")
+    clean_psu_type = str(psu_type or "personal").strip().lower()
+    if clean_psu_type not in {"personal", "business"}:
+        raise ValueError("psu_type must be 'personal' or 'business'.")
 
     validated_redirect = validate_secure_endpoint_url(redirect_url, allow_localhost=True)
     capped_days = min(valid_days, MAX_PSD2_CONSENT_DAYS)
-    valid_until = (datetime.now(timezone.utc) + timedelta(days=capped_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    requested_seconds = capped_days * 86400
+    if max_validity_seconds is not None and max_validity_seconds > 0:
+        # Leave a 5-minute clock-skew margin below bank-declared maximum_consent_validity
+        # without ever exceeding max_validity_seconds even for short-lived caps (< 1h).
+        cap_sec = int(max_validity_seconds)
+        safe_max = max(60, cap_sec - 300) if cap_sec > 300 else cap_sec
+        effective_seconds = min(requested_seconds, safe_max)
+    else:
+        effective_seconds = requested_seconds
+    valid_until = (datetime.now(timezone.utc) + timedelta(seconds=effective_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     return {
         "access": {
@@ -90,7 +178,7 @@ def build_ais_authorization_payload(
         },
         "state": state or py_secrets.token_urlsafe(16),
         "redirect_url": validated_redirect,
-        "psu_type": psu_type,
+        "psu_type": clean_psu_type,
     }
 
 
@@ -102,9 +190,7 @@ def build_enable_banking_jwt(
     ttl_seconds: int = 3600,
 ) -> str:
     """Create a short-lived RS256 JWT for Enable Banking AIS REST API authentication."""
-    app_id = str(application_id or "").strip()
-    if not app_id:
-        raise ValueError("Enable Banking application_id is required.")
+    app_id = validate_enable_banking_app_id(application_id)
     if not private_key_pem or not private_key_pem.strip():
         raise ValueError("Enable Banking RSA private_key_pem is required.")
 
@@ -123,6 +209,274 @@ def build_enable_banking_jwt(
         headers={"kid": app_id},
     )
     return token.decode("utf-8") if isinstance(token, bytes) else str(token)
+
+
+def parse_enable_banking_callback(callback_url_or_query: str) -> tuple[str, str]:
+    """Extract required (code, state) from a pasted redirect callback URL or query string.
+
+    Always requires `state` alongside `code` so server-side CSRF verification can never be bypassed
+    by pasting a bare authorization code.
+    """
+    cleaned = str(callback_url_or_query or "").strip()
+    if not cleaned:
+        raise ValueError("Paste the full redirect callback URL (including ?code=...&state=...) from your browser.")
+
+    is_url_like = ("://" in cleaned) or ("?" in cleaned) or ("code=" in cleaned) or ("error=" in cleaned)
+    if not is_url_like:
+        raise ValueError(
+            "Paste the full redirect callback URL (with both 'code' and 'state' parameters) "
+            "rather than a bare code so CSRF state can be verified."
+        )
+
+    query = urlparse(cleaned).query if "://" in cleaned else cleaned.lstrip("?")
+    params = parse_qs(query, keep_blank_values=False)
+    err_vals = params.get("error")
+    if err_vals:
+        err_code = str(err_vals[0]).strip()[:64]
+        err_desc = str((params.get("error_description") or [""])[0]).strip()[:200]
+        detail = f"{err_code}: {err_desc}" if err_desc else err_code
+        raise ValueError(redact_secrets(f"Bank authorization failed ({detail})."))
+
+    code_vals = params.get("code")
+    code = str(code_vals[0]).strip() if code_vals else ""
+    if not code:
+        raise ValueError("Callback URL is missing the 'code' query parameter.")
+    state_vals = params.get("state")
+    state = str(state_vals[0]).strip() if state_vals else ""
+    if not state:
+        raise ValueError(
+            "Callback URL is missing the 'state' parameter. Paste the complete redirect URL from your browser."
+        )
+    if len(code) > 2048 or any(ch.isspace() for ch in code):
+        raise ValueError("Invalid authorization code format in callback URL.")
+    if len(state) > 512 or any(ch.isspace() for ch in state):
+        raise ValueError("Invalid 'state' parameter format in callback URL.")
+    return code, state
+
+
+async def list_enable_banking_aspsps(
+    application_id: str,
+    private_key_pem: str,
+    country: str = "ES",
+    *,
+    api_base_url: str = DEFAULT_ENABLE_BANKING_API_BASE,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch available AIS banks (ASPSPs) for an ISO-2 country via strictly read-only GET /aspsps."""
+    cc = str(country or "").strip().upper()
+    if len(cc) != 2 or not cc.isalpha():
+        raise ValueError("country must be a 2-letter ISO-3166 country code (e.g. 'ES', 'DE').")
+    api_base = validate_secure_endpoint_url(api_base_url, allow_localhost=True).rstrip("/")
+    token = build_enable_banking_jwt(application_id, private_key_pem)
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0, transport=http_transport) as client:
+            resp = await client.get(f"{api_base}/aspsps", headers=headers, params={"country": cc})
+            resp.raise_for_status()
+            body = resp.json()
+    except httpx.HTTPStatusError as exc:
+        msg = redact_secrets(
+            f"Enable Banking /aspsps returned HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+        )
+        if exc.response.status_code in {401, 403}:
+            raise EnableBankingAuthError(msg, status_code=exc.response.status_code) from exc
+        raise ValueError(msg) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(redact_secrets(f"Could not fetch Enable Banking ASPSPs: {type(exc).__name__}: {exc}")) from exc
+
+    raw_items = body.get("aspsps") if isinstance(body, dict) else (body if isinstance(body, list) else [])
+    normalized: list[dict[str, Any]] = []
+    for item in raw_items or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        raw_max = item.get("maximum_consent_validity")
+        max_sec = int(raw_max) if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and raw_max > 0 else None
+        max_days = max(1, min(MAX_PSD2_CONSENT_DAYS, max_sec // 86400)) if max_sec is not None else None
+        raw_psu = item.get("psu_types")
+        psu_types = [str(p).strip().lower() for p in raw_psu if str(p).strip()] if isinstance(raw_psu, list) else ["personal"]
+        normalized.append(
+            {
+                "name": name,
+                "country": str(item.get("country") or cc).upper(),
+                "maximum_consent_validity_seconds": max_sec,
+                "maximum_consent_validity_days": max_days,
+                "psu_types": psu_types or ["personal"],
+                "beta": bool(item.get("beta", False)),
+            }
+        )
+    normalized.sort(key=lambda x: x["name"].lower())
+    return normalized
+
+
+async def start_enable_banking_ais_auth(
+    application_id: str,
+    private_key_pem: str,
+    aspsp_name: str,
+    aspsp_country: str,
+    redirect_url: str,
+    *,
+    valid_days: int = MAX_PSD2_CONSENT_DAYS,
+    psu_type: str = "personal",
+    state: str | None = None,
+    api_base_url: str = DEFAULT_ENABLE_BANKING_API_BASE,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Initiate a strictly read-only AIS bank authorization via Enable Banking POST /auth."""
+    api_base = validate_secure_endpoint_url(api_base_url, allow_localhost=True).rstrip("/")
+    token = build_enable_banking_jwt(application_id, private_key_pem)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+    canonical_name = validate_enable_banking_aspsp_name(aspsp_name)
+    country = str(aspsp_country or "").strip().upper()
+    clean_psu_type = str(psu_type or "personal").strip().lower()
+    max_validity_seconds: int | None = None
+    max_consent_days: int | None = None
+
+    # Best-effort catalog lookup to normalize bank name casing, validate psu_type, and honor max consent cap.
+    if len(country) == 2 and country.isalpha():
+        try:
+            aspsps = await list_enable_banking_aspsps(
+                application_id,
+                private_key_pem,
+                country=country,
+                api_base_url=api_base,
+                http_transport=http_transport,
+            )
+            match = next((a for a in aspsps if a["name"].lower() == canonical_name.lower()), None)
+            if match:
+                canonical_name = match["name"]
+                max_validity_seconds = match["maximum_consent_validity_seconds"]
+                max_consent_days = match["maximum_consent_validity_days"]
+                supported_psu = match.get("psu_types") or []
+                if supported_psu and clean_psu_type not in supported_psu:
+                    raise ValueError(
+                        f"Bank '{canonical_name}' ({country}) supports psu_type {supported_psu}, not '{clean_psu_type}'."
+                    )
+        except EnableBankingAuthError:
+            raise
+        except ValueError as exc:
+            if "supports psu_type" in str(exc):
+                raise
+
+    payload = build_ais_authorization_payload(
+        canonical_name,
+        country,
+        redirect_url,
+        valid_days=valid_days,
+        max_validity_seconds=max_validity_seconds,
+        state=state,
+        psu_type=psu_type,
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0, transport=http_transport) as client:
+            resp = await client.post(f"{api_base}/auth", headers=headers, json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(
+            redact_secrets(f"Enable Banking /auth returned HTTP {exc.response.status_code}: {exc.response.text[:250]}")
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(redact_secrets(f"Enable Banking /auth failed: {type(exc).__name__}: {exc}")) from exc
+
+    raw_url = str((body.get("url") or body.get("redirect_url") or "") if isinstance(body, dict) else "").strip()
+    if not raw_url:
+        raise ValueError("Enable Banking /auth response did not include an authorization URL.")
+    auth_url = validate_secure_endpoint_url(raw_url, allow_localhost=False)
+
+    valid_until = payload["access"]["valid_until"]
+    eff_dt = parse_iso_utc(valid_until)
+    eff_days = max(1, (eff_dt - datetime.now(timezone.utc)).days + 1) if eff_dt else min(valid_days, MAX_PSD2_CONSENT_DAYS)
+    return {
+        "auth_url": auth_url,
+        "state": payload["state"],
+        "aspsp_name": payload["aspsp"]["name"],
+        "aspsp_country": payload["aspsp"]["country"],
+        "valid_until": valid_until,
+        "effective_valid_days": min(eff_days, MAX_PSD2_CONSENT_DAYS),
+        "max_consent_days": max_consent_days,
+    }
+
+
+async def exchange_enable_banking_session(
+    application_id: str,
+    private_key_pem: str,
+    code: str,
+    *,
+    api_base_url: str = DEFAULT_ENABLE_BANKING_API_BASE,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Exchange an AIS callback authorization code for a read-only Enable Banking session_id."""
+    clean_code = str(code or "").strip()
+    if not clean_code:
+        raise ValueError("Authorization code is required.")
+    api_base = validate_secure_endpoint_url(api_base_url, allow_localhost=True).rstrip("/")
+    token = build_enable_banking_jwt(application_id, private_key_pem)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0, transport=http_transport) as client:
+            resp = await client.post(f"{api_base}/sessions", headers=headers, json={"code": clean_code})
+            resp.raise_for_status()
+            body = resp.json()
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(
+            redact_secrets(
+                f"Enable Banking /sessions returned HTTP {exc.response.status_code}: {exc.response.text[:250]}"
+            )
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(redact_secrets(f"Enable Banking /sessions failed: {type(exc).__name__}: {exc}")) from exc
+
+    if not isinstance(body, dict):
+        raise ValueError("Enable Banking /sessions returned an unexpected response payload.")
+    session_id = str(body.get("session_id") or "").strip()
+    if not session_id:
+        raise ValueError("Enable Banking /sessions response did not contain a session_id.")
+
+    valid_until = (
+        (body.get("access") or {}).get("valid_until")
+        if isinstance(body.get("access"), dict)
+        else None
+    ) or body.get("valid_until")
+
+    accounts_summary: list[dict[str, str]] = []
+    for raw_acct in body.get("accounts") or []:
+        if not isinstance(raw_acct, dict):
+            continue
+        uid = str(raw_acct.get("uid") or raw_acct.get("id") or "").strip()
+        acct_id_obj = raw_acct.get("account_id") if isinstance(raw_acct.get("account_id"), dict) else {}
+        other_obj = acct_id_obj.get("other") if isinstance(acct_id_obj.get("other"), dict) else {}
+        raw_ident = str(
+            acct_id_obj.get("iban")
+            or other_obj.get("identification")
+            or raw_acct.get("iban")
+            or uid
+        )
+        masked_id = mask_account_identifier(raw_ident, prefix="acct") or "acct_****"
+        acct_type, _ = _classify_eb_account(raw_acct)
+        ccy = str(raw_acct.get("currency") or "EUR").upper()
+        accounts_summary.append({"masked_id": masked_id, "currency": ccy, "account_type": acct_type})
+
+    return {
+        "session_id": session_id,
+        "valid_until": str(valid_until) if valid_until else None,
+        "accounts_count": len(accounts_summary),
+        "accounts_summary": accounts_summary,
+    }
 
 
 def _classify_eb_account(raw_acct: dict[str, Any]) -> tuple[str, str]:
@@ -230,6 +584,161 @@ def _normalize_eb_transaction(
     }
 
 
+def _strip_ccy_suffix_from_name(name: str, ccy: str) -> str:
+    return re.sub(rf"\s*\({re.escape(ccy)}(?:\s*·\s*[0-9a-f]+|\s*#\d+)?\)\s*$", "", name, flags=re.IGNORECASE).strip()
+
+
+def _format_eb_account_name(
+    item: dict[str, Any],
+    *,
+    include_ccy: bool,
+    hash_tag: str | None = None,
+    dup_idx: int | None = None,
+) -> str:
+    ccy = str(item["acct_ccy"])
+    safe_name = str(item["safe_name"])
+    if dup_idx is not None:
+        return f"{safe_name} ({ccy} #{dup_idx})"
+    if hash_tag is not None:
+        return f"{safe_name} ({ccy} · {hash_tag})"
+    if include_ccy:
+        has_ccy_word = bool(re.search(rf"\b{re.escape(ccy)}\b", safe_name, re.IGNORECASE))
+        return safe_name if has_ccy_word else f"{safe_name} ({ccy})"
+    return safe_name
+
+
+def _assign_stable_eb_slugs(
+    inst_id: str,
+    prepared_accounts: list[dict[str, Any]],
+    existing_accts_by_id: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Assign stable local slugs per account independently of which sibling accounts appear in this sync.
+
+    Priority per `masked_slug` group:
+    1. Existing hashed ID `{slug}_{ccy}_{stable_hash8}` (or `_k` duplicate) in DB with matching currency.
+    2. Existing bare ID `{slug}` in DB ONLY when its stored currency matches (prevents a remaining USD
+       pocket from overwriting an existing bare EUR account when EUR disappears).
+    3. Existing currency-suffixed ID `{slug}_{ccy}` in DB with matching currency (prevents renaming an
+       existing `_usd` account when a second USD pocket opens).
+    4. Brand-new accounts: claim bare `{slug}` only if never used in DB; else `{slug}_{ccy}` if unused
+       and unique in this currency; else `{slug}_{ccy}_{stable_hash8}` (never colliding with reserved slugs).
+    """
+    grouped_by_slug: dict[str, list[dict[str, Any]]] = {}
+    for item in prepared_accounts:
+        grouped_by_slug.setdefault(item["masked_slug"], []).append(item)
+
+    prefix = f"{inst_id}:"
+    reserved_slugs: set[str] = set()
+    for acct_id, acct_row in existing_accts_by_id.items():
+        ext_id = str(acct_row.get("external_id") or "").strip()
+        if ext_id:
+            reserved_slugs.add(ext_id)
+        if acct_id.startswith(prefix):
+            reserved_slugs.add(acct_id[len(prefix):])
+
+    resolved_accounts: list[dict[str, Any]] = []
+    for masked_slug, group in grouped_by_slug.items():
+        ordered = sorted(
+            group,
+            key=lambda g: (0 if g["acct_ccy"] == "EUR" else 1, g["acct_ccy"], g["stable_hash8"]),
+        )
+        assigned: dict[int, tuple[str, str]] = {}
+        used_slugs: set[str] = set()
+
+        # Pass 1: Reclaim exact existing hashed IDs (including _2/_3 suffix if bank lacks identification_hash)
+        for idx, item in enumerate(ordered):
+            ccy = str(item["acct_ccy"])
+            base_hashed = f"{masked_slug}_{ccy.lower()}_{item['stable_hash8']}"
+            candidates = [base_hashed] + [f"{base_hashed}_{k}" for k in range(2, len(ordered) + 2)]
+            for cand_idx, cand_slug in enumerate(candidates):
+                if cand_slug in used_slugs:
+                    continue
+                existing_row = existing_accts_by_id.get(f"{inst_id}:{cand_slug}")
+                if existing_row is not None and str(existing_row.get("currency") or "").upper() == ccy:
+                    cand_name = (
+                        _format_eb_account_name(item, include_ccy=True, hash_tag=item["stable_hash8"][:4])
+                        if cand_idx == 0
+                        else _format_eb_account_name(item, include_ccy=True, dup_idx=cand_idx + 1)
+                    )
+                    assigned[idx] = (cand_slug, cand_name)
+                    used_slugs.add(cand_slug)
+                    reserved_slugs.add(cand_slug)
+                    break
+
+        # Pass 2: Reclaim existing bare `{masked_slug}` ONLY if stored currency matches
+        existing_bare = existing_accts_by_id.get(f"{inst_id}:{masked_slug}")
+        if existing_bare is not None and masked_slug not in used_slugs:
+            bare_ccy = str(existing_bare.get("currency") or "").upper()
+            bare_name_base = _strip_ccy_suffix_from_name(str(existing_bare.get("name") or ""), bare_ccy).lower()
+            matching = [i for i, it in enumerate(ordered) if i not in assigned and it["acct_ccy"] == bare_ccy]
+            if matching:
+                best_idx = next(
+                    (i for i in matching if ordered[i]["safe_name"].lower() == bare_name_base),
+                    matching[0],
+                )
+                assigned[best_idx] = (masked_slug, ordered[best_idx]["safe_name"])
+                used_slugs.add(masked_slug)
+                reserved_slugs.add(masked_slug)
+
+        # Pass 3: Reclaim existing `{masked_slug}_{ccy}` for matching currency
+        unassigned_by_ccy: dict[str, list[int]] = {}
+        for idx, item in enumerate(ordered):
+            if idx not in assigned:
+                unassigned_by_ccy.setdefault(str(item["acct_ccy"]), []).append(idx)
+        for ccy, idxs in unassigned_by_ccy.items():
+            ccy_slug = f"{masked_slug}_{ccy.lower()}"
+            if ccy_slug in used_slugs:
+                continue
+            existing_ccy = existing_accts_by_id.get(f"{inst_id}:{ccy_slug}")
+            if existing_ccy is not None and str(existing_ccy.get("currency") or "").upper() == ccy:
+                ccy_name_base = _strip_ccy_suffix_from_name(str(existing_ccy.get("name") or ""), ccy).lower()
+                best_idx = next(
+                    (i for i in idxs if ordered[i]["safe_name"].lower() == ccy_name_base),
+                    idxs[0],
+                )
+                assigned[best_idx] = (ccy_slug, _format_eb_account_name(ordered[best_idx], include_ccy=True))
+                used_slugs.add(ccy_slug)
+                reserved_slugs.add(ccy_slug)
+
+        # Pass 4: Assign deterministic IDs for brand-new accounts without touching any existing slug
+        remaining = [(idx, ordered[idx]) for idx in range(len(ordered)) if idx not in assigned]
+        if remaining and masked_slug not in reserved_slugs:
+            first_idx, first_item = remaining.pop(0)
+            assigned[first_idx] = (masked_slug, first_item["safe_name"])
+            used_slugs.add(masked_slug)
+            reserved_slugs.add(masked_slug)
+
+        rem_ccy_counts = Counter(str(item["acct_ccy"]) for _, item in remaining)
+        assigned_ccys = {str(ordered[i]["acct_ccy"]) for i in assigned}
+        for idx, item in remaining:
+            ccy = str(item["acct_ccy"])
+            ccy_slug = f"{masked_slug}_{ccy.lower()}"
+            if ccy_slug not in reserved_slugs and rem_ccy_counts[ccy] == 1 and ccy not in assigned_ccys:
+                candidate_slug = ccy_slug
+                candidate_name = _format_eb_account_name(item, include_ccy=True)
+            else:
+                candidate_slug = f"{masked_slug}_{ccy.lower()}_{item['stable_hash8']}"
+                candidate_name = _format_eb_account_name(item, include_ccy=True, hash_tag=item["stable_hash8"][:4])
+
+            if candidate_slug in reserved_slugs:
+                dup_idx = 2
+                while f"{candidate_slug}_{dup_idx}" in reserved_slugs:
+                    dup_idx += 1
+                candidate_slug = f"{candidate_slug}_{dup_idx}"
+                candidate_name = _format_eb_account_name(item, include_ccy=True, dup_idx=dup_idx)
+
+            assigned[idx] = (candidate_slug, candidate_name)
+            used_slugs.add(candidate_slug)
+            reserved_slugs.add(candidate_slug)
+            assigned_ccys.add(ccy)
+
+        for idx, item in enumerate(ordered):
+            final_slug, final_name = assigned[idx]
+            resolved_accounts.append({**item, "final_slug": final_slug, "final_name": final_name})
+
+    return resolved_accounts
+
+
 class EnableBankingConnector:
     """Strictly read-only (AIS-only) Enable Banking PSD2 / XS2A Open Banking connector."""
 
@@ -244,35 +753,28 @@ class EnableBankingConnector:
         self.secrets = secrets
         self._transport = http_transport
 
-    def _resolve_app_id(self, inst_id: str, cfg: dict[str, Any]) -> str:
-        return str(
-            cfg.get("application_id")
-            or cfg.get("app_id")
-            or self.secrets.get_secret(inst_id, "app_id")
-            or ""
-        ).strip()
+    @property
+    def http_transport(self) -> httpx.AsyncBaseTransport | None:
+        return self._transport
 
-    def _resolve_session_id(self, inst_id: str, cfg: dict[str, Any]) -> str:
-        return str(
-            cfg.get("session_id")
-            or self.secrets.get_secret(inst_id, "session_id")
-            or ""
-        ).strip()
+    def _resolve_credentials(self, inst_id: str, cfg: dict[str, Any]) -> tuple[str, str | None, str]:
+        return resolve_enable_banking_credentials(self.secrets, inst_id, cfg)
 
     async def check_health(self, institution: dict[str, Any]) -> HealthStatus:
         inst_id = str(institution["id"])
         cfg = institution.get("config") or {}
-        has_key = self.secrets.has_secret(inst_id, "private_key_pem")
-        app_id = self._resolve_app_id(inst_id, cfg)
-        session_id = self._resolve_session_id(inst_id, cfg)
+        app_id, private_key_pem, session_id = self._resolve_credentials(inst_id, cfg)
+        has_key = bool(private_key_pem)
         consent_exp = institution.get("consent_expires_at")
         exp_dt = parse_iso_utc(consent_exp)
         expired = exp_dt is not None and exp_dt <= datetime.now(timezone.utc)
 
         if not has_key or not app_id:
-            msg = "Store RSA 'private_key_pem' in OS Keyring and configure 'application_id'."
+            msg = (
+                "Store RSA 'private_key_pem' and 'app_id' in OS Keyring (under this slug or shared 'enable_banking')."
+            )
         elif not session_id:
-            msg = "Complete AIS SCA authorization and store 'session_id'."
+            msg = "Complete AIS SCA authorization to store 'session_id'."
         elif expired:
             msg = f"PSD2 AIS consent expired at {consent_exp}; re-authorize SCA consent."
         else:
@@ -295,15 +797,16 @@ class EnableBankingConnector:
         _ = force
         inst_id = str(institution["id"])
         cfg = institution.get("config") or {}
-        private_key_pem = self.secrets.get_secret(inst_id, "private_key_pem")
-        app_id = self._resolve_app_id(inst_id, cfg)
-        session_id = self._resolve_session_id(inst_id, cfg)
+        app_id, private_key_pem, session_id = self._resolve_credentials(inst_id, cfg)
 
         if not private_key_pem or not app_id:
             return SyncResult(
                 institution_id=inst_id,
                 status="needs_consent",
-                error="Enable Banking credentials missing ('private_key_pem' in OS Keyring and 'application_id').",
+                error=(
+                    "Enable Banking credentials missing ('private_key_pem' and 'app_id' in OS Keyring "
+                    "under this slug or shared 'enable_banking')."
+                ),
             )
         if not session_id:
             return SyncResult(
@@ -379,7 +882,16 @@ class EnableBankingConnector:
                             f"PSD2 AIS consent expires in {days_left} day(s) ({valid_until}); renew SCA authorization soon."
                         )
 
+                # 2. Pass 1: Fetch account balances (strictly read-only) so currency and stable identifiers
+                #    are resolved before assigning local_account_ids (disambiguating multi-currency pockets
+                #    sharing one IBAN, e.g. Revolut, without renaming primary accounts or breaking on renewal).
+                existing_accts_by_id = {
+                    str(a["id"]): a
+                    for a in repo.list_accounts(active_only=False)
+                    if str(a.get("institution_id") or "") == inst_id
+                }
                 raw_accounts = session_data.get("accounts") or []
+                prepared_accounts: list[dict[str, Any]] = []
                 for raw_acct in raw_accounts:
                     if not isinstance(raw_acct, dict):
                         continue
@@ -397,13 +909,26 @@ class EnableBankingConnector:
                         or uid
                     )
                     masked_slug = mask_account_identifier(raw_ident, prefix=inst_id) or f"{inst_id}_{uid[:8]}"
-                    local_account_id = f"{inst_id}:{masked_slug}"
 
                     account_type, tax_bucket = _classify_eb_account(raw_acct)
                     raw_name = str(raw_acct.get("name") or raw_acct.get("product") or f"EU {account_type.title()}").strip()
                     safe_name = _mask_text_account_numbers(raw_name) or f"EU {account_type.title()}"
 
-                    # 2. GET account balances (strictly read-only)
+                    # Persistent session-independent identifier (Enable Banking `identification_hash` survives
+                    # 180-day renewals even though session-scoped `uid` rotates on every new session).
+                    raw_id_hashes = raw_acct.get("identification_hashes")
+                    first_id_hash = (
+                        next((str(h).strip() for h in raw_id_hashes if str(h).strip()), "")
+                        if isinstance(raw_id_hashes, list)
+                        else ""
+                    )
+                    resource_id = str(raw_acct.get("resource_id") or "").strip()
+                    persistent_key = str(
+                        raw_acct.get("identification_hash")
+                        or first_id_hash
+                        or (resource_id if resource_id and resource_id != uid else "")
+                    ).strip()
+
                     bal_resp = await client.get(f"{api_base}/accounts/{safe_uid}/balances", headers=headers)
                     if bal_resp.status_code in {401, 403}:
                         return SyncResult(
@@ -415,21 +940,52 @@ class EnableBankingConnector:
                     balance_local, bal_ccy, bal_as_of = _extract_eb_balance(bal_resp.json(), account_type)
                     acct_ccy = str(raw_acct.get("currency") or bal_ccy or "EUR").upper()
 
+                    stable_disambiguator = persistent_key or f"{raw_ident}|{acct_ccy}|{account_type}|{safe_name}"
+                    stable_hash8 = hashlib.sha256(stable_disambiguator.encode("utf-8")).hexdigest()[:8]
+
+                    prepared_accounts.append(
+                        {
+                            "uid": uid,
+                            "safe_uid": safe_uid,
+                            "masked_slug": masked_slug,
+                            "account_type": account_type,
+                            "tax_bucket": tax_bucket,
+                            "safe_name": safe_name,
+                            "balance_local": balance_local,
+                            "acct_ccy": acct_ccy,
+                            "bal_as_of": bal_as_of,
+                            "stable_hash8": stable_hash8,
+                        }
+                    )
+
+                # Assign stable IDs per account using DB history + persistent identification_hash so
+                # disappearing accounts or newly added same-currency pockets never rename existing rows.
+                resolved_accounts = _assign_stable_eb_slugs(inst_id, prepared_accounts, existing_accts_by_id)
+
+                # 3. Pass 2: Fetch paginated transactions for each resolved unique account
+                for item in resolved_accounts:
+                    safe_uid = item["safe_uid"]
+                    acct_ccy = item["acct_ccy"]
+                    final_slug = item["final_slug"]
+                    final_name = item["final_name"]
+
+                    local_account_id = f"{inst_id}:{final_slug}"
                     accounts_to_persist.append(
                         {
                             "id": local_account_id,
                             "institution_id": inst_id,
-                            "external_id": masked_slug,
-                            "name": safe_name,
-                            "account_type": account_type,
-                            "tax_bucket": tax_bucket,
+                            "external_id": final_slug,
+                            "name": final_name,
+                            "account_type": item["account_type"],
+                            "tax_bucket": item["tax_bucket"],
                             "currency": acct_ccy,
-                            "balance_local": round(balance_local, 2),
-                            "balance_as_of": bal_as_of,
+                            "balance_local": round(item["balance_local"], 2),
+                            "balance_as_of": item["bal_as_of"],
+                            "active": True,
                         }
                     )
 
-                    # 3. GET paginated account transactions (cycle-safe + max MAX_PAGINATION_PAGES guard)
+                    # GET paginated account transactions (cycle-safe + max MAX_PAGINATION_PAGES guard)
                     continuation_key: str | None = None
                     seen_keys: set[str] = set()
                     pages_fetched = 0
@@ -477,17 +1033,22 @@ class EnableBankingConnector:
 
                     if cycle_detected:
                         warnings.append(
-                            f"Stopped pagination for '{safe_name}': repeated continuation_key cycle detected."
+                            f"Stopped pagination for '{final_name}': repeated continuation_key cycle detected."
                         )
                     elif continuation_key:
                         warnings.append(
-                            f"Reached max pagination limit ({MAX_PAGINATION_PAGES} pages) for account '{safe_name}'."
+                            f"Reached max pagination limit ({MAX_PAGINATION_PAGES} pages) for account '{final_name}'."
                         )
 
-            # 4. Persist atomically inside a single SQLite transaction
-            with repo.connect() as conn:
+            # 4. Persist atomically inside a single SQLite write transaction, preserving dedup-group
+            #    primary invariants on both reactivation and deactivation of unreturned stale accounts.
+            with repo.immediate_transaction() as conn:
+                returned_ids: list[str] = []
                 for acc in accounts_to_persist:
+                    repo.prepare_account_reactivation(conn, acc["id"])
                     repo.upsert_account(acc, conn=conn)
+                    returned_ids.append(acc["id"])
+                repo.deactivate_missing_institution_accounts(conn, inst_id, returned_ids)
                 for tx in txs_to_persist:
                     repo.upsert_transaction(tx, conn=conn)
 
