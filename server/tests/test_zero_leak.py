@@ -7,7 +7,17 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-EXCLUDED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "ui_dist", "dist"}
+EXCLUDED_DIRS = {
+    ".git",
+    ".venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    "ui_dist",
+    "dist",
+    "playwright-report",
+    "test-results",
+}
 TEXT_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".json", ".md", ".sql", ".yaml", ".yml", ".toml", ".css", ".html", ".svg"}
 
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [

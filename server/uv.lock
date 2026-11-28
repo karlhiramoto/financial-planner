@@ -1006,6 +1006,9 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "respx" },
+    { name = "starlette", version = "1.7.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "starlette", version = "1.10.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
@@ -1021,6 +1024,8 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "respx", marker = "extra == 'dev'", specifier = ">=0.21.1" },
+    { name = "starlette", marker = "extra == 'dev'", specifier = ">=0.40.0" },
+    { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.30.0" },
     { name = "yfinance", specifier = ">=0.2.54" },
 ]
 provides-extras = ["dev"]
