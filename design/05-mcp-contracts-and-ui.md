@@ -64,6 +64,7 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
   - When `message` is supported (`aux_pane` next to chat), shows **"Ask Advisor in Chat"** buttons (`app.sendMessage`) and **"Attach Context"** pills (`app.updateModelContext`).
   - When `message` is absent (`global` full-screen sidebar), hides chat-only action buttons gracefully and shows direct server-tool controls only.
 - Uses `app.openLink({ url })` for external OAuth consent URLs, portal login URLs, and clickable Google Drive source-document PDFs.
+- **Incomplete Tab-Payload Guard:** Validates every `app_get_dashboard_state` and `open_financial_dashboard` (`ontoolresult`) response against each tab's required payload keys (`overview: [net_worth]`, `allocation: [rebalancing]`, `connections: [connections]`, `analyst: [analyst]`, `tax: [tlh, tax_plan]`, `spending: [spending]`, `real_estate: [real_estate]`, `planning: [accumulation, drawdown]`). If any expected key is missing (e.g., when a stale MCP server binary serves a newly rebuilt `dashboard.html`), renders an explicit `role="alert"` banner with a **Retry** button and suppresses contradictory empty `"Loading..."` placeholders rather than hanging indefinitely.
 
 ### 3.2 Eight-Tab Layout
 1. **Overview (`OverviewTab.tsx`):** KPI strip (Net Worth in active USD/EUR toggle, Investable Portfolio, Cash, Primary Residence Equity, Rental RE Equity, Total Debt), Stacked Historical Net Worth chart (`recharts`), Asset Mix donut, Data Freshness banner, and *"Review Net Worth in Chat"* button.

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from financial_planner.db.repository import LedgerRepository
+from financial_planner.demo_seed import DEMO_SEED_VERSION
 from financial_planner.main import APP_URI, UI_DIST_HTML, create_server, default_data_dir, resolve_data_dir_arg
 from financial_planner.secrets import MemorySecretStore
 
@@ -599,7 +601,110 @@ async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingesti
             await mcp.call_tool("app_get_dashboard_state", {"tab": "planning", "filters": bad_filters})
 
 
+async def test_demo_mode_auto_refreshes_outdated_seed_and_preserves_current_seed(tmp_path: Path) -> None:
+    # Pre-populate a legacy Phase-1-like demo_ledger.db (user_version == 0, missing AGG benchmark)
+    legacy_demo_repo = LedgerRepository(tmp_path / "demo_ledger.db")
+    legacy_demo_repo.upsert_institution(
+        {"id": "legacy_inst", "name": "Legacy Demo", "connector_type": "manual", "country_group": "US"}
+    )
+    legacy_demo_repo.upsert_account(
+        {
+            "id": "legacy_acct",
+            "institution_id": "legacy_inst",
+            "name": "Legacy Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 100.0,
+        }
+    )
+    assert legacy_demo_repo.get_user_version() == 0
+    assert legacy_demo_repo.list_available_benchmarks() == []
 
+    # Also seed a live account in live ledger.db to verify zero cross-contamination
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    runtime.live_repo.upsert_institution(
+        {"id": "live_bank", "name": "Live Bank", "connector_type": "manual", "country_group": "US"}
+    )
+    runtime.live_repo.upsert_account(
+        {
+            "id": "live_acct",
+            "institution_id": "live_bank",
+            "name": "Live Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 54321.0,
+        }
+    )
 
+    # Switching to demo mode MUST detect user_version < DEMO_SEED_VERSION and auto-re-seed
+    sw_res = await mcp.call_tool("switch_data_mode", {"mode": "demo"})
+    assert sw_res.structured_content == {"status": "switched", "data_mode": "demo"}
+    assert runtime.repo.get_user_version() == DEMO_SEED_VERSION
+    assert "AGG" in runtime.repo.list_available_benchmarks()
+    assert len(runtime.repo.list_benchmark_prices("^GSPC")) == 72
+    assert [f.folder_id for f in runtime.profile.gdrive_folders] == ["DEMO_FOLDER_RENTALS"]
+    assert "legacy_acct" not in {a["id"] for a in runtime.repo.list_accounts(active_only=False)}
+    # Live ledger remains strictly untouched (user_version still 0 and live_acct intact)
+    assert runtime.live_repo.get_user_version() == 0
+    assert "live_acct" in {a["id"] for a in runtime.live_repo.list_accounts()}
 
+    # User customizations on a current demo DB are preserved across live <-> demo toggles
+    await mcp.call_tool("app_update_category_rule", {"pattern": "Demo Coffee", "category": "Dining"})
+    await mcp.call_tool("app_remove_gdrive_folder", {"folder_id": "DEMO_FOLDER_RENTALS"})
+    await mcp.call_tool("switch_data_mode", {"mode": "live"})
+    await mcp.call_tool("switch_data_mode", {"mode": "demo"})
+    with runtime.repo.connect() as conn:
+        rule_row = conn.execute("SELECT category FROM category_rules WHERE pattern = 'Demo Coffee'").fetchone()
+    assert rule_row is not None and rule_row["category"] == "Dining"
+    assert runtime.profile.gdrive_folders == []
+
+    # A fresh server attaching to the already-current demo_ledger.db initializes demo Drive defaults
+    # without wiping persisted demo DB rows
+    mcp2, runtime2 = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    await mcp2.call_tool("switch_data_mode", {"mode": "demo"})
+    assert runtime2.repo.get_user_version() == DEMO_SEED_VERSION
+    assert [f.folder_id for f in runtime2.profile.gdrive_folders] == ["DEMO_FOLDER_RENTALS"]
+    with runtime2.repo.connect() as conn:
+        rule_row2 = conn.execute("SELECT category FROM category_rules WHERE pattern = 'Demo Coffee'").fetchone()
+    assert rule_row2 is not None and rule_row2["category"] == "Dining"
+
+    # Repository user_version validation and clear_all_data reset
+    with pytest.raises(ValueError):
+        runtime2.repo.set_user_version(-1)
+    with pytest.raises(ValueError):
+        runtime2.repo.set_user_version(2_147_483_648)
+    with pytest.raises(ValueError):
+        runtime2.repo.set_user_version("2")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        runtime2.repo.set_user_version(True)  # type: ignore[arg-type]
+
+    # load_demo_data(reset=False) preserves customizations on current DB; reset=True wipes & restores defaults
+    await mcp2.call_tool("app_remove_gdrive_folder", {"folder_id": "DEMO_FOLDER_RENTALS"})
+    await mcp2.call_tool("load_demo_data", {"reset": False})
+    with runtime2.repo.connect() as conn:
+        preserved_rule = conn.execute("SELECT category FROM category_rules WHERE pattern = 'Demo Coffee'").fetchone()
+    assert preserved_rule is not None and preserved_rule["category"] == "Dining"
+    assert runtime2.profile.gdrive_folders == []
+
+    await mcp2.call_tool("load_demo_data", {"reset": True})
+    with runtime2.repo.connect() as conn:
+        wiped_rule = conn.execute("SELECT category FROM category_rules WHERE pattern = 'Demo Coffee'").fetchone()
+    assert wiped_rule is None
+    assert [f.folder_id for f in runtime2.profile.gdrive_folders] == ["DEMO_FOLDER_RENTALS"]
+
+    # Higher/mismatched user_version (downgrade) and current version with empty accounts both auto-re-seed
+    runtime2.repo.set_user_version(DEMO_SEED_VERSION + 1)
+    mcp3, runtime3 = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+    assert runtime3.repo.get_user_version() == DEMO_SEED_VERSION
+    assert "AGG" in runtime3.repo.list_available_benchmarks()
+
+    runtime3.repo.clear_all_data()
+    assert runtime3.repo.get_user_version() == 0
+    runtime3.repo.set_user_version(DEMO_SEED_VERSION)
+    assert runtime3.repo.list_accounts(active_only=False) == []
+    await mcp3.call_tool("load_demo_data", {"reset": False})
+    assert len(runtime3.repo.list_accounts(active_only=False)) == 11
+    assert runtime3.repo.get_user_version() == DEMO_SEED_VERSION
 

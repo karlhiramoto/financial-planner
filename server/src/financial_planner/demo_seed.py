@@ -14,6 +14,28 @@ from .db.repository import LedgerRepository, utc_now_iso
 from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
 
 DEMO_FX_USD_PER_EUR = 1.14
+# Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG)
+# so `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
+DEMO_SEED_VERSION = 2
+
+
+def ensure_demo_profile_defaults(profile: UserProfile | None, *, synced_at: str | None = None) -> None:
+    """Attach fictional demo Google Drive folder defaults to an in-memory demo profile."""
+    if profile is not None and not profile.gdrive_folders:
+        profile.gdrive_folders.append(
+            GDriveFolderConfig(
+                folder_id="DEMO_FOLDER_RENTALS",
+                label="Demo Rental Owner Statements",
+                recursive=True,
+                parser_hint="appfolio_pdf",
+                last_synced_at=synced_at or utc_now_iso(),
+            )
+        )
+
+
+def is_demo_seed_current(repo: LedgerRepository) -> bool:
+    """Return True when `demo_ledger.db` matches `DEMO_SEED_VERSION` and contains seeded accounts."""
+    return repo.get_user_version() == DEMO_SEED_VERSION and bool(repo.list_accounts(active_only=False))
 
 
 def _quarter_dates_ending_before(ref: date, count: int = 23) -> list[str]:
@@ -386,16 +408,8 @@ def seed_demo_data(
             repo.upsert_benchmark_price(sym, d_str, bench_prices[sym], "USD", "demo")
 
     # Note: demo_folders are returned / attached only on isolated demo profiles, never persisted to user's live profile.yaml
-    if profile is not None and not profile.gdrive_folders:
-        profile.gdrive_folders.append(
-            GDriveFolderConfig(
-                folder_id="DEMO_FOLDER_RENTALS",
-                label="Demo Rental Owner Statements",
-                recursive=True,
-                parser_hint="appfolio_pdf",
-                last_synced_at=now_iso,
-            )
-        )
+    ensure_demo_profile_defaults(profile, synced_at=now_iso)
+    repo.set_user_version(DEMO_SEED_VERSION)
 
     return {
         "institutions": len(institutions),

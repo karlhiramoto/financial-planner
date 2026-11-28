@@ -87,6 +87,20 @@ class LedgerRepository:
         with self.connect() as conn:
             for table in tables:
                 conn.execute(f"DELETE FROM {table}")  # noqa: S608
+            conn.execute("PRAGMA user_version = 0;")
+
+    def get_user_version(self) -> int:
+        """Read SQLite's built-in 32-bit `PRAGMA user_version` integer."""
+        with self.connect() as conn:
+            row = conn.execute("PRAGMA user_version;").fetchone()
+        return int(row[0]) if row else 0
+
+    def set_user_version(self, version: int) -> None:
+        """Write SQLite's built-in 32-bit `PRAGMA user_version` integer."""
+        if type(version) is not int or not (0 <= version <= 2_147_483_647):
+            raise ValueError("user_version must be an integer between 0 and 2147483647.")
+        with self.connect() as conn:
+            conn.execute(f"PRAGMA user_version = {int(version)};")
 
     # ── Institutions ──────────────────────────────────────────────────────
 
