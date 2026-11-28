@@ -45,6 +45,18 @@ def run_guard(payload: dict | str) -> dict:
         "mcp_bank_transfer_funds",
         "mcp_financial_planner_delete_account",
         "mcp_financial_planner_delete-account",
+        # C2 regression vectors: remote broker `app_*` and compound read-prefix bypasses MUST be denied!
+        "mcp_robinhood_app_create_order",
+        "mcp_ibkr_app_buy_stock",
+        "mcp_schwab_app_send_payment",
+        "mcp_ibkr_app_transfer_funds",
+        "mcp_enable_banking_app_open_position",
+        "mcp_ibkr_get_and_create_order",
+        "mcp_bank_simulate_then_send_wire",
+        "mcp_ibkr_list_and_buy_stock",
+        "mcp_ibkr_fetch_buy_stock",
+        "mcp_robinhood_get_sell_shares",
+        "mcp_financial_planner_app_create_order",
     ],
 )
 def test_blocks_financial_write_tools(tool_name: str) -> None:
@@ -131,6 +143,10 @@ def test_blocks_direct_shell_mutations_to_broker_and_pis_endpoints(cmd: str) -> 
     [
         ("mcp_financial_planner_get_net_worth_summary", {"currency": "USD"}),
         ("mcp_financial_planner_analyze_rebalancing", {"contribution_usd": 5000, "mode": "cash_only"}),
+        ("mcp_financial_planner_app_delete_institution", {"institution_id": "old_bank"}),
+        ("mcp_financial_planner_app_enable_banking_list_aspsps", {"country": "ES"}),
+        ("mcp_financial_planner_app_enable_banking_start_auth", {"institution_id": "openbank_es"}),
+        ("mcp_financial_planner_app_enable_banking_complete_auth", {"institution_id": "openbank_es"}),
         ("mcp_ibkr_get_positions", {}),
         ("run_command", {"CommandLine": "gsheets readonly read SHEET_ID 'Totals!A1:M50' --json"}),
         ("run_command", {"CommandLine": "gdrive readonly download FILE_ID --out /tmp/stmt.pdf"}),

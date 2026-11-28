@@ -5,6 +5,8 @@ import {
   FolderPlus,
   Globe,
   KeyRound,
+  Link2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -13,7 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ConnectionsPayload, HostBridge } from '../types';
+import { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
 
 const MAX_SECRET_UTF8_BYTES = 256 * 1024;
 const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
@@ -21,11 +23,13 @@ const PEM_BEGIN_LINE_RE = /^-----BEGIN ([A-Z0-9][A-Z0-9 .-]*)-----$/;
 const PEM_END_LINE_RE = /^-----END ([A-Z0-9][A-Z0-9 .-]*)-----$/;
 const PEM_PROC_TYPE_ENCRYPTED_RE = /^Proc-Type:\s*4,\s*ENCRYPTED\b/i;
 const CUSTOM_FIELD_OPTION = '__custom__';
+const NON_ASPSP_COUNTRY_GROUPS = new Set(['EU', 'US', 'GLOBAL']);
 
 const CREDENTIAL_FIELD_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'token', label: 'token (API / Flex Token)' },
   { value: 'private_key_pem', label: 'private_key_pem (Enable Banking RSA PEM)' },
   { value: 'app_id', label: 'app_id (Enable Banking App ID)' },
+  { value: 'redirect_url', label: 'redirect_url (Enable Banking Redirect URL)' },
   { value: 'session_id', label: 'session_id (Enable Banking Session ID)' },
   { value: 'cert_pem', label: 'cert_pem (Teller mTLS Cert PEM)' },
   { value: 'key_pem', label: 'key_pem (Teller mTLS Key PEM)' },
@@ -179,7 +183,8 @@ export const ConnectionsTab: React.FC<Props> = ({
   onLoadDemo,
   onSwitchToLive,
 }) => {
-  const [feedback, setFeedback] = useState<{ kind: 'status' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
+  const feedbackRef = useRef<HTMLDivElement | null>(null);
   const [forceSync, setForceSync] = useState(false);
   const [syncingScope, setSyncingScope] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
@@ -189,7 +194,27 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [folderLabel, setFolderLabel] = useState('');
   const [parserHint, setParserHint] = useState('auto');
 
-  // Add Institution form state
+  // Add / Edit Institution form state
+  const [editingInstId, setEditingInstId] = useState<string | null>(null);
+  const editingInstIdRef = useRef<string | null>(null);
+  const [savingInst, setSavingInst] = useState(false);
+  const savingInstRef = useRef(false);
+  const instFormSeqRef = useRef(0);
+  const [editingInitialCfg, setEditingInitialCfg] = useState<{
+    application_id: string;
+    aspsp_name: string;
+    aspsp_country: string;
+    redirect_url: string;
+    query_id: string;
+    mcp_url: string;
+  }>({
+    application_id: '',
+    aspsp_name: '',
+    aspsp_country: '',
+    redirect_url: '',
+    query_id: '',
+    mcp_url: '',
+  });
   const [instId, setInstId] = useState('');
   const [instName, setInstName] = useState('');
   const [instConnector, setInstConnector] = useState('ibkr_flex');
@@ -199,6 +224,50 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [instExtraConfig, setInstExtraConfig] = useState('');
   const [instEnableAppId, setInstEnableAppId] = useState('');
   const [instEnableSessionId, setInstEnableSessionId] = useState('');
+  const [instEnableAspspName, setInstEnableAspspName] = useState('');
+  const [instEnableAspspCountry, setInstEnableAspspCountry] = useState('');
+  const [instEnableRedirectUrl, setInstEnableRedirectUrl] = useState('');
+  const instNameInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Inline Delete Institution confirmation state (never uses window.confirm)
+  const [confirmDeleteInst, setConfirmDeleteInst] = useState<InstitutionItem | null>(null);
+  const [deleteCredsToo, setDeleteCredsToo] = useState(false);
+  const [deletingInst, setDeletingInst] = useState(false);
+  const deletingInstRef = useRef(false);
+  const deletePanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  // Inline Enable Banking AIS SCA Authorization panel state
+  const [authTargetInst, setAuthTargetInst] = useState<InstitutionItem | null>(null);
+  const authTargetIdRef = useRef<string | null>(null);
+  const authLoadSeqRef = useRef(0);
+  const authStartSeqRef = useRef(0);
+  const authCompleteSeqRef = useRef(0);
+  const [authAspspName, setAuthAspspName] = useState('');
+  const [authAspspCountry, setAuthAspspCountry] = useState('ES');
+  const [authRedirectUrl, setAuthRedirectUrl] = useState('');
+  const [authValidDays, setAuthValidDays] = useState('180');
+  const [authAvailableAspsps, setAuthAvailableAspsps] = useState<
+    Array<{ name: string; country: string; maximum_consent_validity_days: number | null }>
+  >([]);
+  const [loadingAspsps, setLoadingAspsps] = useState(false);
+  const loadingAspspsRef = useRef(false);
+  const [startingAuth, setStartingAuth] = useState(false);
+  const startingAuthRef = useRef(false);
+  const [completingAuth, setCompletingAuth] = useState(false);
+  const completingAuthRef = useRef(false);
+  const [authLinkData, setAuthLinkData] = useState<{
+    auth_url: string;
+    aspsp_name: string;
+    valid_until: string;
+    effective_valid_days: number;
+    max_consent_days: number | null;
+  } | null>(null);
+  const [authCallbackInput, setAuthCallbackInput] = useState('');
+  const [authFeedback, setAuthFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
+  const authPanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const authTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const ebAspspListId = useId();
 
   // OS Keyring secret form state (goes directly via app-only tool, never via LLM)
   const [credInst, setCredInst] = useState('');
@@ -291,15 +360,135 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const resetInstitutionForm = () => {
+    instFormSeqRef.current += 1;
+    editingInstIdRef.current = null;
+    setEditingInstId(null);
+    setEditingInitialCfg({
+      application_id: '',
+      aspsp_name: '',
+      aspsp_country: '',
+      redirect_url: '',
+      query_id: '',
+      mcp_url: '',
+    });
+    setInstId('');
+    setInstName('');
+    setInstConnector('ibkr_flex');
+    setInstCountry('US');
+    setInstVpn(true);
+    setInstPortal('');
+    setInstExtraConfig('');
+    setInstEnableAppId('');
+    setInstEnableSessionId('');
+    setInstEnableAspspName('');
+    setInstEnableAspspCountry('');
+    setInstEnableRedirectUrl('');
+  };
+
+  const startEditInstitution = (inst: InstitutionItem) => {
+    const cfg = inst.config || {};
+    const initAppId = String(cfg.application_id || cfg.app_id || '').trim();
+    const initAspspName = String(cfg.aspsp_name || '').trim();
+    const initAspspCountry = String(cfg.aspsp_country || '').trim().toUpperCase();
+    const initRedirectUrl = String(cfg.redirect_url || '').trim();
+    const initQueryId = String(cfg.query_id || '').trim();
+    const initMcpUrl = String(cfg.mcp_url || '').trim();
+
+    instFormSeqRef.current += 1;
+    editingInstIdRef.current = inst.id;
+    setEditingInstId(inst.id);
+    setEditingInitialCfg({
+      application_id: initAppId,
+      aspsp_name: initAspspName,
+      aspsp_country: initAspspCountry,
+      redirect_url: initRedirectUrl,
+      query_id: initQueryId,
+      mcp_url: initMcpUrl,
+    });
+    setInstId(inst.id);
+    setInstName(inst.name);
+    setInstConnector(inst.connector_type);
+    setInstCountry(inst.country_group);
+    setInstVpn(inst.country_group === 'GLOBAL' ? false : inst.require_vpn_match);
+    setInstPortal(inst.portal_url || '');
+    setInstEnableSessionId('');
+    if (inst.connector_type === 'enable_banking') {
+      setInstExtraConfig('');
+      setInstEnableAppId(initAppId);
+      setInstEnableAspspName(initAspspName);
+      setInstEnableAspspCountry(initAspspCountry);
+      setInstEnableRedirectUrl(initRedirectUrl);
+    } else {
+      setInstEnableAppId('');
+      setInstEnableAspspName('');
+      setInstEnableAspspCountry('');
+      setInstEnableRedirectUrl('');
+      if (inst.connector_type === 'ibkr_flex') {
+        setInstExtraConfig(initQueryId);
+      } else if (inst.connector_type.endsWith('_mcp')) {
+        setInstExtraConfig(initMcpUrl);
+      } else {
+        setInstExtraConfig('');
+      }
+    }
+    setConfirmDeleteInst(null);
+    setFeedback(null);
+    queueMicrotask(() => instNameInputRef.current?.focus());
+  };
+
   const handleAddInstitution = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!instId.trim() || !instName.trim()) return;
+    if (savingInstRef.current || !instId.trim() || !instName.trim()) return;
+    const isEditing = editingInstIdRef.current !== null;
+    const formSeq = instFormSeqRef.current;
+    const savedName = instName.trim();
+    savingInstRef.current = true;
+    setSavingInst(true);
     setFeedback(null);
     try {
-      const extraCfg: Record<string, string> = {};
-      if (instConnector === 'enable_banking') {
+      const extraCfg: Record<string, unknown> = {};
+      if (isEditing) {
+        // On edits, only transmit changed config keys so concurrent server-side updates
+        // (e.g. from start_auth) are merged cleanly rather than overwritten with stale copies.
+        if (instConnector === 'enable_banking') {
+          const nextAppId = instEnableAppId.trim();
+          const nextAspspName = instEnableAspspName.trim();
+          const nextAspspCountry = instEnableAspspCountry.trim().toUpperCase();
+          const nextRedirect = instEnableRedirectUrl.trim();
+          if (nextAppId !== editingInitialCfg.application_id) {
+            extraCfg.application_id = nextAppId;
+            extraCfg.app_id = null;
+          }
+          if (nextAspspName !== editingInitialCfg.aspsp_name) {
+            extraCfg.aspsp_name = nextAspspName;
+          }
+          if (nextAspspCountry !== editingInitialCfg.aspsp_country) {
+            extraCfg.aspsp_country = nextAspspCountry;
+          }
+          if (nextRedirect !== editingInitialCfg.redirect_url) {
+            extraCfg.redirect_url = nextRedirect;
+          }
+          if (instEnableSessionId.trim()) {
+            extraCfg.session_id = instEnableSessionId.trim();
+          }
+        } else if (instConnector === 'ibkr_flex') {
+          const nextQ = instExtraConfig.trim();
+          if (nextQ !== editingInitialCfg.query_id) {
+            extraCfg.query_id = nextQ;
+          }
+        } else if (instConnector.endsWith('_mcp')) {
+          const nextMcp = instExtraConfig.trim();
+          if (nextMcp !== editingInitialCfg.mcp_url) {
+            extraCfg.mcp_url = nextMcp;
+          }
+        }
+      } else if (instConnector === 'enable_banking') {
         if (instEnableAppId.trim()) extraCfg.application_id = instEnableAppId.trim();
         if (instEnableSessionId.trim()) extraCfg.session_id = instEnableSessionId.trim();
+        if (instEnableAspspName.trim()) extraCfg.aspsp_name = instEnableAspspName.trim();
+        if (instEnableAspspCountry.trim()) extraCfg.aspsp_country = instEnableAspspCountry.trim().toUpperCase();
+        if (instEnableRedirectUrl.trim()) extraCfg.redirect_url = instEnableRedirectUrl.trim();
       } else if (instExtraConfig.trim()) {
         if (instConnector === 'ibkr_flex') {
           extraCfg.query_id = instExtraConfig.trim();
@@ -307,27 +496,303 @@ export const ConnectionsTab: React.FC<Props> = ({
           extraCfg.mcp_url = instExtraConfig.trim();
         }
       }
-      await bridge.callServerTool('app_add_institution', {
-        payload: {
-          id: instId.trim(),
-          name: instName.trim(),
-          connector_type: instConnector,
-          country_group: instCountry,
-          require_vpn_match: instCountry === 'GLOBAL' ? false : instVpn,
-          portal_url: instPortal.trim() || null,
-          config: extraCfg,
-        },
+
+      const payload: Record<string, unknown> = {
+        mode: isEditing ? 'update' : 'create',
+        id: instId.trim(),
+        name: savedName,
+        connector_type: instConnector,
+        country_group: instCountry,
+        require_vpn_match: instCountry === 'GLOBAL' ? false : instVpn,
+        portal_url: instPortal.trim() || null,
+        config: extraCfg,
+      };
+      await bridge.callServerTool('app_add_institution', { payload });
+      if (!mountedRef.current) return;
+      // Only reset the form if the user did not switch to editing another institution mid-save
+      if (instFormSeqRef.current === formSeq) {
+        resetInstitutionForm();
+      }
+      setFeedback({
+        kind: 'status',
+        text: isEditing
+          ? `Institution '${savedName}' updated in local ledger.`
+          : 'Institution saved to local ledger.',
       });
-      setInstId('');
-      setInstName('');
-      setInstPortal('');
-      setInstExtraConfig('');
-      setInstEnableAppId('');
-      setInstEnableSessionId('');
-      setFeedback({ kind: 'status', text: 'Institution saved to local ledger.' });
       await onRefresh();
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({ kind: 'error', text: `Could not save institution: ${errMsg(err)}` });
+    } finally {
+      savingInstRef.current = false;
+      if (mountedRef.current) setSavingInst(false);
+    }
+  };
+
+  const openDeleteConfirm = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
+    deleteTriggerRef.current = triggerEl;
+    setConfirmDeleteInst(inst);
+    setDeleteCredsToo(false);
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    setAuthTargetInst(null);
+    queueMicrotask(() => deletePanelHeadingRef.current?.focus());
+  };
+
+  const closeDeleteConfirm = () => {
+    setConfirmDeleteInst(null);
+    setDeleteCredsToo(false);
+    queueMicrotask(() => {
+      deleteTriggerRef.current?.focus();
+      deleteTriggerRef.current = null;
+    });
+  };
+
+  const handleConfirmDeleteInstitution = async () => {
+    if (!confirmDeleteInst || deletingInstRef.current) return;
+    const target = confirmDeleteInst;
+    deletingInstRef.current = true;
+    setDeletingInst(true);
+    setFeedback(null);
+    try {
+      const res = await bridge.callServerTool('app_delete_institution', {
+        institution_id: target.id,
+        delete_credentials: deleteCredsToo,
+      });
+      if (!mountedRef.current) return;
+      if (editingInstIdRef.current === target.id) resetInstitutionForm();
+      if (authTargetIdRef.current === target.id) {
+        authTargetIdRef.current = null;
+        authLoadSeqRef.current += 1;
+        authStartSeqRef.current += 1;
+        authCompleteSeqRef.current += 1;
+        setAuthTargetInst(null);
+        setAuthLinkData(null);
+        setAuthFeedback(null);
+        setAuthAvailableAspsps([]);
+      }
+      setConfirmDeleteInst(null);
+      setDeleteCredsToo(false);
+      deleteTriggerRef.current = null;
+
+      if (res.status === 'not_found') {
+        setFeedback({
+          kind: 'warn',
+          text: `Institution '${target.name}' (${target.id}) was already deleted.`,
+        });
+      } else {
+        const removedAccts = Number(res.deleted_accounts || 0);
+        const resWarnings = Array.isArray(res.warnings)
+          ? res.warnings.map((w) => String(w)).filter(Boolean)
+          : [];
+        const credsDeleted = Boolean(res.credentials_deleted);
+        const sessionCleared = res.session_cleared !== false;
+        const baseText =
+          `Deleted institution '${target.name}' (${target.id})` +
+          (removedAccts > 0 ? ` and ${removedAccts} linked account(s).` : '.');
+        if (resWarnings.length > 0) {
+          setFeedback({
+            kind: 'warn',
+            text: `${baseText} Warnings: ${resWarnings.join('; ')}`,
+          });
+        } else {
+          setFeedback({
+            kind: 'status',
+            text:
+              baseText +
+              (credsDeleted
+                ? ' Standard OS Keyring credentials for this slug were also removed (custom-named fields, if any, must be cleared manually).'
+                : sessionCleared
+                  ? ' Any stored session_id for this slug was cleared.'
+                  : ''),
+          });
+        }
+      }
+      queueMicrotask(() => feedbackRef.current?.focus());
+      await onRefresh();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setFeedback({ kind: 'error', text: `Could not delete institution: ${errMsg(err)}` });
+    } finally {
+      deletingInstRef.current = false;
+      if (mountedRef.current) setDeletingInst(false);
+    }
+  };
+
+  const openEnableBankingAuth = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
+    const cfg = inst.config || {};
+    const cg = inst.country_group.trim().toUpperCase();
+    const defaultCc =
+      String(cfg.aspsp_country || '').trim().toUpperCase() ||
+      (cg.length === 2 && /^[A-Z]{2}$/.test(cg) && !NON_ASPSP_COUNTRY_GROUPS.has(cg) ? cg : 'ES');
+    authTriggerRef.current = triggerEl;
+    authTargetIdRef.current = inst.id;
+    // Invalidate any in-flight auth requests belonging to a previous institution
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(inst);
+    setAuthAspspName(String(cfg.aspsp_name || ''));
+    setAuthAspspCountry(defaultCc);
+    setAuthRedirectUrl(String(cfg.redirect_url || ''));
+    setAuthValidDays('180');
+    setAuthAvailableAspsps([]);
+    setAuthLinkData(null);
+    setAuthCallbackInput('');
+    setAuthFeedback(null);
+    setConfirmDeleteInst(null);
+    queueMicrotask(() => authPanelHeadingRef.current?.focus());
+  };
+
+  const closeEnableBankingAuth = () => {
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    setAuthLinkData(null);
+    setAuthFeedback(null);
+    setAuthAvailableAspsps([]);
+    queueMicrotask(() => {
+      authTriggerRef.current?.focus();
+      authTriggerRef.current = null;
+    });
+  };
+
+  const handleLoadAspsps = async () => {
+    if (!authTargetInst || loadingAspspsRef.current) return;
+    const reqInstId = authTargetInst.id;
+    const reqCountry = authAspspCountry.trim().toUpperCase() || 'ES';
+    const seq = ++authLoadSeqRef.current;
+    loadingAspspsRef.current = true;
+    setLoadingAspsps(true);
+    setAuthFeedback(null);
+    try {
+      const res = await bridge.callServerTool('app_enable_banking_list_aspsps', {
+        country: reqCountry,
+        institution_id: reqInstId,
+      });
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authLoadSeqRef.current !== seq) return;
+      const list = Array.isArray(res.aspsps)
+        ? (res.aspsps as Array<{ name: string; country: string; maximum_consent_validity_days: number | null }>)
+        : [];
+      setAuthAvailableAspsps(list);
+      setAuthFeedback({
+        kind: 'status',
+        text: `Loaded ${list.length} bank(s) for ${String(res.country || reqCountry).toUpperCase()}. Pick or type the bank name below.`,
+      });
+    } catch (err) {
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authLoadSeqRef.current !== seq) return;
+      setAuthFeedback({ kind: 'error', text: `Could not load banks: ${errMsg(err)}` });
+    } finally {
+      if (authLoadSeqRef.current === seq) {
+        loadingAspspsRef.current = false;
+        if (mountedRef.current) setLoadingAspsps(false);
+      }
+    }
+  };
+
+  const handleStartEnableBankingAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authTargetInst || startingAuthRef.current) return;
+    const daysNum = Number.parseInt(authValidDays, 10);
+    if (!Number.isFinite(daysNum) || daysNum < 1 || daysNum > 180) {
+      setAuthFeedback({ kind: 'error', text: 'Consent days must be an integer between 1 and 180.' });
+      return;
+    }
+    const reqInstId = authTargetInst.id;
+    const reqAspsp = authAspspName.trim();
+    const seq = ++authStartSeqRef.current;
+    startingAuthRef.current = true;
+    setStartingAuth(true);
+    setAuthFeedback(null);
+    try {
+      const res = await bridge.callServerTool('app_enable_banking_start_auth', {
+        institution_id: reqInstId,
+        aspsp_name: reqAspsp,
+        aspsp_country: authAspspCountry.trim().toUpperCase(),
+        redirect_url: authRedirectUrl.trim() || null,
+        valid_days: daysNum,
+      });
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authStartSeqRef.current !== seq) return;
+      const linkInfo = {
+        auth_url: String(res.auth_url || ''),
+        aspsp_name: String(res.aspsp_name || reqAspsp),
+        valid_until: String(res.valid_until || ''),
+        effective_valid_days: Number(res.effective_valid_days || daysNum),
+        max_consent_days:
+          typeof res.max_consent_days === 'number' ? res.max_consent_days : null,
+      };
+      setAuthLinkData(linkInfo);
+      setAuthAspspName(linkInfo.aspsp_name);
+      setAuthFeedback({
+        kind: 'status',
+        text:
+          `Bank login link ready for ${linkInfo.aspsp_name} (${linkInfo.effective_valid_days}d consent until ${linkInfo.valid_until.slice(0, 10)}). ` +
+          `Complete SCA in your browser, then paste the final redirect URL below.`,
+      });
+    } catch (err) {
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authStartSeqRef.current !== seq) return;
+      setAuthFeedback({ kind: 'error', text: `Could not start bank authorization: ${errMsg(err)}` });
+    } finally {
+      if (authStartSeqRef.current === seq) {
+        startingAuthRef.current = false;
+        if (mountedRef.current) setStartingAuth(false);
+      }
+    }
+  };
+
+  const handleCompleteEnableBankingAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authTargetInst || completingAuthRef.current || !authCallbackInput.trim()) return;
+    const reqInstId = authTargetInst.id;
+    const reqInstName = authTargetInst.name;
+    const seq = ++authCompleteSeqRef.current;
+    completingAuthRef.current = true;
+    setCompletingAuth(true);
+    setAuthFeedback(null);
+    try {
+      const res = await bridge.callServerTool('app_enable_banking_complete_auth', {
+        institution_id: reqInstId,
+        callback_url_or_code: authCallbackInput.trim(),
+      });
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authCompleteSeqRef.current !== seq) return;
+      const acctCount = Number(res.accounts_authorized || 0);
+      const exp = res.consent_expires_at ? String(res.consent_expires_at).slice(0, 10) : 'up to 180d';
+      authTargetIdRef.current = null;
+      setAuthCallbackInput('');
+      setAuthLinkData(null);
+      setAuthAvailableAspsps([]);
+      authTriggerRef.current = null;
+      setFeedback({
+        kind: 'status',
+        text: `Authorized '${reqInstName}' (${acctCount} account(s); consent valid until ${exp}). Session saved securely in OS Keyring.`,
+      });
+      setAuthTargetInst(null);
+      queueMicrotask(() => feedbackRef.current?.focus());
+      await onRefresh();
+    } catch (err) {
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authCompleteSeqRef.current !== seq) return;
+      setAuthFeedback({ kind: 'error', text: `Could not complete authorization: ${errMsg(err)}` });
+    } finally {
+      if (authCompleteSeqRef.current === seq) {
+        completingAuthRef.current = false;
+        if (mountedRef.current) setCompletingAuth(false);
+      }
     }
   };
 
@@ -707,9 +1172,17 @@ export const ConnectionsTab: React.FC<Props> = ({
         </div>
         {feedback && (
           <div
+            ref={feedbackRef}
+            tabIndex={-1}
             role={feedback.kind === 'error' ? 'alert' : 'status'}
-            aria-live="polite"
-            className={`fp-alert ${feedback.kind === 'error' ? 'fp-alert--danger' : ''}`}
+            aria-live={feedback.kind === 'error' ? undefined : 'polite'}
+            className={`fp-alert ${
+              feedback.kind === 'error'
+                ? 'fp-alert--danger'
+                : feedback.kind === 'warn'
+                  ? 'fp-alert--warn'
+                  : ''
+            }`}
           >
             {feedback.text}
           </div>
@@ -803,6 +1276,14 @@ export const ConnectionsTab: React.FC<Props> = ({
         <div className="fp-card-header">
           <h3 className="fp-card-title">Linked Financial Institutions ({connections.institutions.length})</h3>
           <div className="fp-form-row">
+            {connections.shared_enable_banking && (
+              <span
+                className={`fp-badge ${connections.shared_enable_banking.ready ? 'fp-badge--ok' : 'fp-badge--warn'}`}
+                title="Store private_key_pem and app_id once under slug 'enable_banking' to share across all EU PSD2 banks."
+              >
+                Shared Enable Banking Key: {connections.shared_enable_banking.ready ? 'Ready' : 'Not Set'}
+              </span>
+            )}
             {connections.data_mode === 'demo' && (
               <button type="button" className="fp-btn fp-btn--primary" disabled={busyAction} onClick={handleLiveSwitch}>
                 Switch to Live Ledger
@@ -829,11 +1310,18 @@ export const ConnectionsTab: React.FC<Props> = ({
             <tbody>
               {connections.institutions.map((inst) => {
                 const consentDays = daysUntil(inst.consent_expires_at);
+                const isBuiltInMarketData = inst.id === 'market_data_global';
                 return (
                   <tr key={inst.id}>
                     <td><span className="fp-badge">{inst.country_group}</span></td>
                     <td>
                       <strong>{inst.name}</strong>
+                      <div className="fp-kpi-sub">
+                        <code>{inst.id}</code>
+                        {typeof inst.accounts_count === 'number' && inst.accounts_count > 0
+                          ? ` · ${inst.accounts_count} acct${inst.accounts_count === 1 ? '' : 's'}`
+                          : ''}
+                      </div>
                       {inst.last_sync_error && <div className="fp-error-inline">{inst.last_sync_error}</div>}
                     </td>
                     <td><code>{inst.connector_type}</code></td>
@@ -865,10 +1353,40 @@ export const ConnectionsTab: React.FC<Props> = ({
                         {inst.has_credentials ? 'Ready' : 'Needs Setup'}
                       </span>
                     </td>
-                    <td style={{ display: 'flex', gap: 4 }}>
+                    <td style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {inst.connector_type === 'enable_banking' && (
+                        <button
+                          type="button"
+                          className="fp-btn fp-btn--primary"
+                          aria-label={`${inst.has_credentials ? 'Renew' : 'Authorize'} SCA for ${inst.name}`}
+                          onClick={(e) => openEnableBankingAuth(inst, e.currentTarget)}
+                        >
+                          <Link2 size={12} aria-hidden="true" /> {inst.has_credentials ? 'Renew SCA' : 'Authorize SCA'}
+                        </button>
+                      )}
+                      {!isBuiltInMarketData && (
+                        <button
+                          type="button"
+                          className="fp-btn"
+                          aria-label={`Edit ${inst.name}`}
+                          onClick={() => startEditInstitution(inst)}
+                        >
+                          <Pencil size={12} aria-hidden="true" /> Edit
+                        </button>
+                      )}
                       <button type="button" className="fp-btn" onClick={() => handleToggleInst(inst.id, !inst.enabled)}>
                         {inst.enabled ? 'Disable' : 'Enable'}
                       </button>
+                      {!isBuiltInMarketData && (
+                        <button
+                          type="button"
+                          className="fp-btn fp-btn--danger"
+                          aria-label={`Delete ${inst.name}`}
+                          onClick={(e) => openDeleteConfirm(inst, e.currentTarget)}
+                        >
+                          <Trash2 size={12} aria-hidden="true" /> Delete
+                        </button>
+                      )}
                       {inst.portal_url && bridge.canOpenLinks && (
                         <button type="button" className="fp-btn" onClick={() => handleOpenExternal(inst.portal_url!)}>
                           <ExternalLink size={12} aria-hidden="true" /> Portal
@@ -881,26 +1399,261 @@ export const ConnectionsTab: React.FC<Props> = ({
             </tbody>
           </table>
         </div>
+
+        {confirmDeleteInst && (
+          <div
+            role="region"
+            aria-label="Confirm Institution Deletion"
+            aria-busy={deletingInst || undefined}
+            className="fp-subpanel"
+            style={{ borderColor: 'var(--fp-danger)' }}
+          >
+            <div className="fp-card-header">
+              <h4
+                ref={deletePanelHeadingRef}
+                tabIndex={-1}
+                className="fp-card-title"
+                style={{ margin: 0 }}
+              >
+                Delete &ldquo;{confirmDeleteInst.name}&rdquo; (<code>{confirmDeleteInst.id}</code>)?
+              </h4>
+              <button
+                type="button"
+                className="fp-btn"
+                aria-label="Cancel deletion"
+                onClick={closeDeleteConfirm}
+              >
+                <X size={12} aria-hidden="true" /> Cancel
+              </button>
+            </div>
+            <p className="fp-muted" style={{ margin: 0 }}>
+              {(confirmDeleteInst.accounts_count ?? 0) > 0
+                ? `This permanently deletes ${confirmDeleteInst.accounts_count} linked account(s) and their synced holdings/transactions from the local SQLite ledger.`
+                : 'No synced accounts are linked to this institution.'}{' '}
+              Any stored <code>{confirmDeleteInst.id}:session_id</code> is always cleared so re-adding this slug will not inherit a prior session.
+            </p>
+            <label className="fp-kpi-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={deleteCredsToo}
+                onChange={(e) => setDeleteCredsToo(e.target.checked)}
+              />
+              Also delete standard OS Keyring credentials for <code>{confirmDeleteInst.id}</code>{' '}
+              {confirmDeleteInst.id === 'enable_banking' ? (
+                <span style={{ color: 'var(--fp-warning)' }}>
+                  (Keep unchecked if other EU banks share the &apos;enable_banking&apos; PEM key / App ID!)
+                </span>
+              ) : (
+                <span>
+                  (Other slugs never touch shared <code>enable_banking</code> keys; custom-named keyring fields are not auto-enumerated.)
+                </span>
+              )}
+            </label>
+            <div className="fp-form-row">
+              <button
+                type="button"
+                className="fp-btn fp-btn--danger"
+                disabled={deletingInst}
+                onClick={handleConfirmDeleteInstitution}
+              >
+                <Trash2 size={12} aria-hidden="true" /> {deletingInst ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+              <button type="button" className="fp-btn" disabled={deletingInst} onClick={closeDeleteConfirm}>
+                Keep Institution
+              </button>
+            </div>
+          </div>
+        )}
+
+        {authTargetInst && (
+          <div
+            role="region"
+            aria-label="Enable Banking AIS Authorization"
+            aria-busy={(loadingAspsps || startingAuth || completingAuth) || undefined}
+            className="fp-subpanel"
+          >
+            <div className="fp-card-header">
+              <h4
+                ref={authPanelHeadingRef}
+                tabIndex={-1}
+                className="fp-card-title"
+                style={{ margin: 0 }}
+              >
+                Enable Banking AIS Consent (Read-Only): {authTargetInst.name} (<code>{authTargetInst.id}</code>)
+              </h4>
+              <button
+                type="button"
+                className="fp-btn"
+                aria-label="Close authorization panel"
+                onClick={closeEnableBankingAuth}
+              >
+                <X size={12} aria-hidden="true" /> Close
+              </button>
+            </div>
+            <p className="fp-kpi-sub" style={{ margin: 0 }}>
+              Strictly Account Information Services (balances + transactions only — zero payments). Uses{' '}
+              <code>{authTargetInst.id}</code> credentials or falls back automatically to shared{' '}
+              <code>enable_banking</code> OS Keyring credentials.
+            </p>
+            <form className="fp-form-row" onSubmit={handleStartEnableBankingAuth}>
+              <input
+                aria-label="ASPSP Country"
+                required
+                maxLength={2}
+                className="fp-input"
+                style={{ width: 70 }}
+                placeholder="ES"
+                value={authAspspCountry}
+                onChange={(e) => {
+                  const nextCc = e.target.value.toUpperCase();
+                  setAuthAspspCountry(nextCc);
+                  setAuthAvailableAspsps([]);
+                }}
+              />
+              <button
+                type="button"
+                className="fp-btn"
+                disabled={loadingAspsps}
+                onClick={handleLoadAspsps}
+              >
+                {loadingAspsps ? 'Loading...' : 'Load Banks'}
+              </button>
+              <input
+                aria-label="ASPSP Bank Name"
+                list={ebAspspListId}
+                required
+                className="fp-input"
+                style={{ flex: '1 1 160px' }}
+                placeholder="Bank name (e.g. Openbank, Kutxabank, Revolut, N26, ING)"
+                value={authAspspName}
+                onChange={(e) => setAuthAspspName(e.target.value)}
+              />
+              <datalist id={ebAspspListId}>
+                {authAvailableAspsps.map((b) => (
+                  <option key={`${b.country}:${b.name}`} value={b.name} />
+                ))}
+              </datalist>
+              <input
+                aria-label="Allowed Redirect URL"
+                className="fp-input"
+                style={{ flex: '1 1 200px' }}
+                placeholder="Allowed Redirect URL (https://...)"
+                value={authRedirectUrl}
+                onChange={(e) => setAuthRedirectUrl(e.target.value)}
+              />
+              <input
+                type="number"
+                aria-label="Consent Days"
+                min={1}
+                max={180}
+                className="fp-input"
+                style={{ width: 80 }}
+                value={authValidDays}
+                onChange={(e) => setAuthValidDays(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="fp-btn fp-btn--primary"
+                disabled={startingAuth}
+              >
+                <Link2 size={13} aria-hidden="true" />{' '}
+                {startingAuth ? 'Generating...' : '1. Generate Bank Login Link'}
+              </button>
+            </form>
+
+            {authLinkData && (
+              <div className="fp-form-row">
+                {bridge.canOpenLinks && (
+                  <button
+                    type="button"
+                    className="fp-btn fp-btn--primary"
+                    onClick={() => handleOpenExternal(authLinkData.auth_url)}
+                  >
+                    <ExternalLink size={13} aria-hidden="true" /> Open Bank Login
+                  </button>
+                )}
+                <input
+                  type="text"
+                  readOnly
+                  aria-label="Bank Authorization URL"
+                  className="fp-input"
+                  style={{ flex: 1, fontFamily: 'monospace' }}
+                  value={authLinkData.auth_url}
+                />
+              </div>
+            )}
+
+            <form className="fp-form-row" onSubmit={handleCompleteEnableBankingAuth}>
+              <input
+                type="text"
+                aria-label="Enable Banking Callback URL"
+                required
+                autoComplete="off"
+                className="fp-input"
+                style={{ flex: 1 }}
+                placeholder="2. After approving at your bank, paste the full redirect URL (https://.../?code=...&state=...)"
+                value={authCallbackInput}
+                onChange={(e) => setAuthCallbackInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="fp-btn fp-btn--primary"
+                disabled={completingAuth}
+              >
+                <KeyRound size={13} aria-hidden="true" />{' '}
+                {completingAuth ? 'Saving Session...' : '2. Complete Authorization'}
+              </button>
+            </form>
+
+            <div role="status" aria-atomic="true">
+              {authFeedback && authFeedback.kind !== 'error' && (
+                <div className={`fp-alert ${authFeedback.kind === 'warn' ? 'fp-alert--warn' : ''}`}>
+                  {authFeedback.text}
+                </div>
+              )}
+            </div>
+            {authFeedback && authFeedback.kind === 'error' && (
+              <div role="alert" className="fp-alert fp-alert--danger">
+                {authFeedback.text}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="fp-grid-2">
-        <form className="fp-card" onSubmit={handleAddInstitution}>
-          <h3 className="fp-card-title">Add Institution</h3>
+        <form
+          className="fp-card"
+          aria-label={editingInstId ? 'Edit Institution' : 'Add Institution'}
+          onSubmit={handleAddInstitution}
+        >
+          <div className="fp-card-header">
+            <h3 className="fp-card-title">
+              {editingInstId ? `Edit Institution (${editingInstId})` : 'Add Institution'}
+            </h3>
+            {editingInstId && (
+              <button type="button" className="fp-btn" onClick={resetInstitutionForm}>
+                <X size={12} aria-hidden="true" /> Cancel Edit
+              </button>
+            )}
+          </div>
           <div className="fp-form-row">
             <input
               aria-label="Institution Slug"
               required
+              readOnly={editingInstId !== null}
               className="fp-input"
-              placeholder="Slug (e.g. my_ibkr)"
+              placeholder="Slug (e.g. openbank_es)"
               value={instId}
               onChange={(e) => setInstId(e.target.value)}
             />
             <input
+              ref={instNameInputRef}
               aria-label="Institution Display Name"
               required
               className="fp-input"
               style={{ flex: 1 }}
-              placeholder="Display Name"
+              placeholder="Display Name (e.g. Openbank Spain)"
               value={instName}
               onChange={(e) => setInstName(e.target.value)}
             />
@@ -908,6 +1661,7 @@ export const ConnectionsTab: React.FC<Props> = ({
           <div className="fp-form-row">
             <select
               aria-label="Connector Type"
+              disabled={editingInstId !== null}
               className="fp-select"
               value={instConnector}
               onChange={(e) => {
@@ -915,6 +1669,9 @@ export const ConnectionsTab: React.FC<Props> = ({
                 setInstExtraConfig('');
                 setInstEnableAppId('');
                 setInstEnableSessionId('');
+                setInstEnableAspspName('');
+                setInstEnableAspspCountry('');
+                setInstEnableRedirectUrl('');
               }}
             >
               <option value="ibkr_flex">IBKR Flex Web Service (Read-Only)</option>
@@ -941,6 +1698,9 @@ export const ConnectionsTab: React.FC<Props> = ({
               <option value="ES">Country: ES</option>
               <option value="EU">Country: EU</option>
               <option value="GLOBAL">Country: GLOBAL</option>
+              {!['US', 'ES', 'EU', 'GLOBAL'].includes(instCountry) && (
+                <option value={instCountry}>Country: {instCountry}</option>
+              )}
             </select>
           </div>
           {(instConnector === 'ibkr_flex' || instConnector.endsWith('_mcp')) && (
@@ -960,24 +1720,53 @@ export const ConnectionsTab: React.FC<Props> = ({
             </div>
           )}
           {instConnector === 'enable_banking' && (
-            <div className="fp-form-row">
-              <input
-                aria-label="Enable Banking Application ID"
-                className="fp-input"
-                style={{ flex: 1 }}
-                placeholder="Optional Enable Banking Application ID (UUID)"
-                value={instEnableAppId}
-                onChange={(e) => setInstEnableAppId(e.target.value)}
-              />
-              <input
-                aria-label="Enable Banking Session ID"
-                className="fp-input"
-                style={{ flex: 1 }}
-                placeholder="Optional Enable Banking Session ID"
-                value={instEnableSessionId}
-                onChange={(e) => setInstEnableSessionId(e.target.value)}
-              />
-            </div>
+            <>
+              <div className="fp-form-row">
+                <input
+                  aria-label="Enable Banking Bank Name"
+                  className="fp-input"
+                  style={{ flex: '1 1 150px' }}
+                  placeholder="Optional Bank / ASPSP Name (e.g. Openbank)"
+                  value={instEnableAspspName}
+                  onChange={(e) => setInstEnableAspspName(e.target.value)}
+                />
+                <input
+                  aria-label="Enable Banking Bank Country"
+                  maxLength={2}
+                  className="fp-input"
+                  style={{ width: 88 }}
+                  placeholder="Country (ES)"
+                  value={instEnableAspspCountry}
+                  onChange={(e) => setInstEnableAspspCountry(e.target.value.toUpperCase())}
+                />
+                <input
+                  aria-label="Enable Banking Redirect URL"
+                  className="fp-input"
+                  style={{ flex: '1 1 180px' }}
+                  placeholder="Optional Redirect URL (https://...)"
+                  value={instEnableRedirectUrl}
+                  onChange={(e) => setInstEnableRedirectUrl(e.target.value)}
+                />
+              </div>
+              <div className="fp-form-row">
+                <input
+                  aria-label="Enable Banking Application ID"
+                  className="fp-input"
+                  style={{ flex: 1 }}
+                  placeholder="Optional App ID (leave blank to use shared enable_banking:app_id)"
+                  value={instEnableAppId}
+                  onChange={(e) => setInstEnableAppId(e.target.value)}
+                />
+                <input
+                  aria-label="Enable Banking Session ID"
+                  className="fp-input"
+                  style={{ flex: 1 }}
+                  placeholder="Optional Session ID (or click Authorize SCA after saving)"
+                  value={instEnableSessionId}
+                  onChange={(e) => setInstEnableSessionId(e.target.value)}
+                />
+              </div>
+            </>
           )}
           <div className="fp-form-row">
             <input
@@ -997,8 +1786,9 @@ export const ConnectionsTab: React.FC<Props> = ({
               />
               Require VPN match
             </label>
-            <button type="submit" className="fp-btn fp-btn--primary">
-              <Plus size={13} aria-hidden="true" /> Save
+            <button type="submit" className="fp-btn fp-btn--primary" disabled={savingInst}>
+              <Plus size={13} aria-hidden="true" />{' '}
+              {savingInst ? 'Saving...' : editingInstId ? 'Save Changes' : 'Save'}
             </button>
           </div>
         </form>

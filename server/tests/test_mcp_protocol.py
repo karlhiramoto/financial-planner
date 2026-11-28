@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import re
 import threading
 from pathlib import Path
 
+import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 import financial_planner.main as main_mod
+from financial_planner.connectors.enable_banking import EnableBankingConnector
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.demo_seed import DEMO_SEED_VERSION
 from financial_planner.main import APP_URI, UI_DIST_HTML, create_server, default_data_dir, resolve_data_dir_arg
@@ -814,5 +819,648 @@ def test_demo_seed_immediate_transaction_rollback_and_concurrent_activation(
 
     assert results == [(DEMO_SEED_VERSION, 11, True)] * len(runtimes)
     assert seed_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+    captured_state: dict[str, str] = {}
+    captured_auth_bodies: list[dict[str, object]] = []
+    omit_session_valid_until = {"flag": False}
+
+    def eb_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/aspsps":
+            return httpx.Response(
+                200,
+                json={"aspsps": [{"name": "Openbank", "country": "ES", "maximum_consent_validity": 180 * 86400}]},
+            )
+        if request.method == "POST" and request.url.path == "/auth":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_state["state"] = body["state"]
+            captured_auth_bodies.append(body)
+            return httpx.Response(200, json={"url": "https://tilasto.enablebanking.example/sca/ob"})
+        if request.method == "POST" and request.url.path == "/sessions":
+            payload: dict[str, object] = {
+                "session_id": "sess-ob-live-1",
+                "accounts": [
+                    {"uid": "u1", "account_id": {"iban": "ES1800000000000000007296"}, "currency": "EUR", "cash_account_type": "CACC"}
+                ],
+            }
+            if not omit_session_valid_until["flag"]:
+                payload["access"] = {"valid_until": "2027-05-15T00:00:00Z"}
+            return httpx.Response(200, json=payload)
+        return httpx.Response(404)
+
+    secrets = MemorySecretStore()
+    eb_conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(eb_handler))
+    mcp, runtime = create_server(
+        data_dir=tmp_path,
+        demo=False,
+        secret_store=secrets,
+        connector_overrides=[eb_conn],
+    )
+
+    # 1. Invalid Enable Banking application_id, string booleans (S12), and control chars rejected
+    with pytest.raises(Exception, match="unexpected characters"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "id": "openbank_es",
+                    "name": "Openbank Spain",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"application_id": "app-uuid-123)"},
+                }
+            },
+        )
+    with pytest.raises(Exception, match="unexpected characters"):
+        await mcp.call_tool(
+            "app_store_credential",
+            {"connector_id": "enable_banking", "field": "app_id", "value": "app-uuid-123)"},
+        )
+    with pytest.raises(Exception, match="boolean"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "enabled": "false",
+                }
+            },
+        )
+    with pytest.raises(Exception, match="control characters"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"aspsp_name": "Openbank\x07"},
+                }
+            },
+        )
+
+    # 2. Store shared Enable Banking credentials ONCE under slug 'enable_banking'
+    await mcp.call_tool(
+        "app_store_credential",
+        {"connector_id": "enable_banking", "field": "private_key_pem", "value": priv_pem},
+    )
+    await mcp.call_tool(
+        "app_store_credential",
+        {"connector_id": "enable_banking", "field": "app_id", "value": "app-uuid-123"},
+    )
+    await mcp.call_tool(
+        "app_store_credential",
+        {"connector_id": "enable_banking", "field": "redirect_url", "value": "https://callback.example/"},
+    )
+
+    # 3. Create mode rejects duplicates (S8); update mode rejects connector_type change and merges server config (S7)
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "mode": "create",
+                "id": "openbank_es",
+                "name": "Openbank Draft",
+                "connector_type": "enable_banking",
+                "country_group": "EU",  # Tests S5: EU must NOT be passed to Enable Banking as country code!
+                "require_vpn_match": True,
+                "portal_url": "https://www.openbank.es",
+                "config": {"aspsp_name": "Openbank", "tx_lookback_days": 120},
+            }
+        },
+    )
+    with pytest.raises(Exception, match="already exists"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "openbank_es",
+                    "name": "Duplicate",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                }
+            },
+        )
+    with pytest.raises(Exception, match="Cannot change connector_type"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "update",
+                    "id": "openbank_es",
+                    "name": "Openbank Spain",
+                    "connector_type": "simplefin",
+                    "country_group": "ES",
+                }
+            },
+        )
+    # Even when mode is omitted, changing connector_type of an existing row is rejected
+    with pytest.raises(Exception, match="Cannot change connector_type"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "id": "openbank_es",
+                    "name": "Openbank Spain",
+                    "connector_type": "simplefin",
+                    "country_group": "ES",
+                }
+            },
+        )
+    # sync_cadence_hours rejects booleans and string ints
+    for bad_cadence in (True, "5", 0):
+        with pytest.raises(Exception, match="sync_cadence_hours"):
+            await mcp.call_tool(
+                "app_add_institution",
+                {
+                    "payload": {
+                        "mode": "update",
+                        "id": "openbank_es",
+                        "name": "Openbank Spain",
+                        "connector_type": "enable_banking",
+                        "country_group": "ES",
+                        "sync_cadence_hours": bad_cadence,
+                    }
+                },
+            )
+
+    await mcp.call_tool("app_toggle_institution", {"institution_id": "openbank_es", "enabled": False})
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "mode": "update",
+                "id": "openbank_es",
+                "name": "Openbank Spain",
+                "connector_type": "enable_banking",
+                "country_group": "EU",
+                "require_vpn_match": False,
+                "portal_url": None,
+                "config": {},  # Empty diff preserves existing aspsp_name & tx_lookback_days via server merge!
+            }
+        },
+    )
+    edited = runtime.repo.get_institution("openbank_es")
+    assert edited is not None
+    assert edited["name"] == "Openbank Spain"
+    assert edited["enabled"] is False
+    assert edited["portal_url"] is None
+    assert edited["config"]["aspsp_name"] == "Openbank"
+    assert edited["config"]["tx_lookback_days"] == 120
+
+    # 4. B3: Bare code rejected BOTH before and after start_auth; S2: keyring redirect_url NOT copied to config_json;
+    #    S5: country_group="EU" defaults aspsp_country to "ES"
+    with pytest.raises(Exception, match="full redirect callback URL"):
+        await mcp.call_tool(
+            "app_enable_banking_complete_auth",
+            {"institution_id": "openbank_es", "callback_url_or_code": "bareCodeNoPending"},
+        )
+
+    list_res = await mcp.call_tool("app_enable_banking_list_aspsps", {"country": "ES", "institution_id": "openbank_es"})
+    assert list_res.structured_content["aspsps"][0]["name"] == "Openbank"
+
+    start_res = await mcp.call_tool(
+        "app_enable_banking_start_auth",
+        {"institution_id": "openbank_es", "aspsp_name": "Openbank"},
+    )
+    assert start_res.structured_content["auth_url"].startswith("https://")
+    assert start_res.structured_content["aspsp_country"] == "ES"  # S5: defaulted from EU -> ES!
+    assert "state" not in start_res.structured_content
+    assert captured_auth_bodies[-1]["aspsp"] == {"name": "Openbank", "country": "ES"}
+    # S2: keyring-sourced redirect_url MUST NOT be copied into plaintext SQLite config_json!
+    inst_after_start = runtime.repo.get_institution("openbank_es")
+    assert inst_after_start is not None
+    assert "redirect_url" not in inst_after_start["config"]
+
+    # Bare code AFTER start_auth is still rejected (B3), along with mismatched/missing state
+    with pytest.raises(Exception, match="full redirect callback URL"):
+        await mcp.call_tool(
+            "app_enable_banking_complete_auth",
+            {"institution_id": "openbank_es", "callback_url_or_code": "bareCodeAfterStart"},
+        )
+    with pytest.raises(Exception, match="state"):
+        await mcp.call_tool(
+            "app_enable_banking_complete_auth",
+            {"institution_id": "openbank_es", "callback_url_or_code": "https://callback.example/?code=abc&state=wrong"},
+        )
+    with pytest.raises(Exception, match="missing the 'state'"):
+        await mcp.call_tool(
+            "app_enable_banking_complete_auth",
+            {"institution_id": "openbank_es", "callback_url_or_code": "https://callback.example/?code=abc"},
+        )
+
+    # S6: Renewal when /sessions omits valid_until falls back to start_auth valid_until AND clears needs_consent!
+    runtime.repo.update_institution_sync_state(
+        "openbank_es",
+        status="needs_consent",
+        error="Consent expired",
+        consent_expires_at="2020-01-01T00:00:00Z",
+    )
+    omit_session_valid_until["flag"] = True
+    comp_res = await mcp.call_tool(
+        "app_enable_banking_complete_auth",
+        {
+            "institution_id": "openbank_es",
+            "callback_url_or_code": f"https://callback.example/?code=validCode&state={captured_state['state']}",
+        },
+    )
+    assert comp_res.structured_content["status"] == "authorized"
+    assert comp_res.structured_content["accounts_authorized"] == 1
+    assert comp_res.structured_content["consent_expires_at"] == start_res.structured_content["valid_until"]
+    assert "ES1800000000000000007296" not in json.dumps(comp_res.structured_content)
+    assert secrets.get_secret("openbank_es", "session_id") == "sess-ob-live-1"
+
+    refreshed_ob = runtime.repo.get_institution("openbank_es")
+    assert refreshed_ob is not None
+    assert refreshed_ob["last_sync_status"] is None
+    assert refreshed_ob["last_sync_error"] is None
+    assert refreshed_ob["consent_expires_at"] == start_res.structured_content["valid_until"]
+
+    # S2: Model-facing get_connections_status allowlists config keys (no redirect_url/application_id/unknown);
+    #     App-only app_get_dashboard_state(tab="connections") includes UI-editable config keys.
+    with runtime.repo.connect() as conn:
+        conn.execute(
+            "UPDATE institutions SET config_json = ? WHERE id = ?",
+            (json.dumps({"aspsp_name": "Openbank", "aspsp_country": "ES", "application_id": "app-uuid-123", "redirect_url": "https://callback.example/", "custom_secret_like": "hidden"}), "openbank_es"),
+        )
+    st_model = await mcp.call_tool("get_connections_status", {})
+    assert st_model.structured_content["shared_enable_banking"]["ready"] is True
+    model_ob = {i["id"]: i for i in st_model.structured_content["institutions"]}["openbank_es"]
+    assert model_ob["has_credentials"] is True
+    assert set(model_ob["config"].keys()) <= {"aspsp_name", "aspsp_country", "query_id", "tx_lookback_days"}
+    assert "redirect_url" not in model_ob["config"]
+    assert "custom_secret_like" not in model_ob["config"]
+
+    st_ui = await mcp.call_tool("app_get_dashboard_state", {"tab": "connections"})
+    ui_ob = {i["id"]: i for i in st_ui.structured_content["connections"]["institutions"]}["openbank_es"]
+    assert ui_ob["config"]["application_id"] == "app-uuid-123"
+    assert ui_ob["config"]["redirect_url"] == "https://callback.example/"
+    assert "custom_secret_like" not in ui_ob["config"]
+
+    # 5. consume_pending_eb_auth TTL expiry, mode scoping (live vs demo), and 64-entry bounded eviction
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr(main_mod.time, "monotonic", lambda: fake_now["t"])
+    runtime.store_pending_eb_auth("mode_scoped_bank", "live_st_1", "2027-01-01T00:00:00Z")
+    runtime.demo = True
+    with pytest.raises(ValueError, match="No active Enable Banking authorization session"):
+        runtime.consume_pending_eb_auth("mode_scoped_bank", "live_st_1")
+    runtime.demo = False
+    assert runtime.consume_pending_eb_auth("mode_scoped_bank", "live_st_1") == "2027-01-01T00:00:00Z"
+
+    for idx in range(70):
+        fake_now["t"] += 0.1
+        runtime.store_pending_eb_auth(f"bank_{idx}", f"st_{idx}", "2027-01-01T00:00:00Z")
+    assert len(runtime._pending_eb_auth) == main_mod.MAX_PENDING_EB_AUTH_ENTRIES
+    assert (False, "bank_0") not in runtime._pending_eb_auth
+    assert (False, "bank_69") in runtime._pending_eb_auth
+    fake_now["t"] += main_mod.PENDING_EB_AUTH_TTL_SECONDS + 5.0
+    with pytest.raises(ValueError, match="expired"):
+        runtime.consume_pending_eb_auth("bank_69", "st_69")
+
+    # 6. Delete institution: protects market_data_global, cascades accounts+holdings+transactions,
+    #    promotes dedup_group primary (S9), clears session_id even when delete_credentials=False (S4) while preserving other keys
+    with pytest.raises(Exception, match="market_data_global"):
+        await mcp.call_tool("app_delete_institution", {"institution_id": "market_data_global"})
+
+    # Seed another institution sharing a dedup_group (openbank_es is primary, shadow_bank is secondary)
+    await mcp.call_tool(
+        "app_add_institution",
+        {"payload": {"mode": "create", "id": "shadow_bank", "name": "Shadow Bank", "connector_type": "manual", "country_group": "ES"}},
+    )
+    runtime.repo.upsert_account(
+        {
+            "id": "openbank_es:ob_7296",
+            "institution_id": "openbank_es",
+            "name": "Openbank Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "EUR",
+            "balance_local": 1000.0,
+            "dedup_group": "shared_cash_grp",
+            "is_dedup_primary": True,
+        }
+    )
+    runtime.repo.upsert_account(
+        {
+            "id": "shadow_bank:sh_7296",
+            "institution_id": "shadow_bank",
+            "name": "Shadow Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "EUR",
+            "balance_local": 1000.0,
+            "dedup_group": "shared_cash_grp",
+            "is_dedup_primary": False,
+        }
+    )
+    runtime.repo.upsert_holding(
+        {
+            "account_id": "openbank_es:ob_7296",
+            "as_of_date": "2026-06-15",
+            "ticker": "CASH:EUR",
+            "normalized_ticker": "CASH:EUR",
+            "name": "Euro Cash",
+            "asset_category": "Cash",
+            "currency": "EUR",
+            "quantity": 1000.0,
+            "cost_basis_local": 1000.0,
+            "market_price_local": 1.0,
+            "market_value_local": 1000.0,
+            "market_value_usd": 1150.0,
+            "market_value_eur": 1000.0,
+            "source": "test",
+        }
+    )
+    runtime.repo.upsert_transaction(
+        {
+            "account_id": "openbank_es:ob_7296",
+            "external_tx_id": "tx_ob_cascade_1",
+            "booking_date": "2026-06-14",
+            "amount_local": -25.0,
+            "currency": "EUR",
+            "merchant": "Coffee",
+            "source": "test",
+        }
+    )
+    secrets.set_secret("openbank_es", "token", "keep-when-false")
+
+    del_keep = await mcp.call_tool(
+        "app_delete_institution",
+        {"institution_id": "openbank_es", "delete_credentials": False},
+    )
+    assert del_keep.structured_content["status"] == "deleted"
+    assert del_keep.structured_content["deleted_accounts"] == 1
+    assert del_keep.structured_content["session_cleared"] is True
+    assert del_keep.structured_content["credentials_deleted"] is False
+    assert runtime.repo.get_institution("openbank_es") is None
+    # S4: session_id cleared, while other keyring secrets preserved when delete_credentials=False!
+    assert not secrets.has_secret("openbank_es", "session_id")
+    assert secrets.get_secret("openbank_es", "token") == "keep-when-false"
+    # Verify cascaded removal of holdings and transactions rows
+    with runtime.repo.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM holdings WHERE account_id = 'openbank_es:ob_7296'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM transactions WHERE account_id = 'openbank_es:ob_7296'").fetchone()[0] == 0
+    # S9: Remaining dedup_group member promoted to primary and counted in net worth!
+    promoted = [a for a in runtime.repo.list_accounts() if a["id"] == "shadow_bank:sh_7296"][0]
+    assert promoted["is_dedup_primary"] is True
+    nw = (await mcp.call_tool("get_net_worth_summary", {"currency": "EUR"})).structured_content
+    assert nw["totals"]["total_eur"] > 0.0
+
+    # Delete with delete_credentials=True removes standard fields for that slug, leaving shared enable_banking intact
+    secrets.set_secret("shadow_bank", "token", "remove-me")
+    del_wipe = await mcp.call_tool(
+        "app_delete_institution",
+        {"institution_id": "shadow_bank", "delete_credentials": True},
+    )
+    assert del_wipe.structured_content["credentials_deleted"] is True
+    assert not secrets.has_secret("shadow_bank", "token")
+    assert secrets.has_secret("enable_banking", "private_key_pem")
+    assert secrets.has_secret("enable_banking", "app_id")
+
+
+@pytest.mark.asyncio
+async def test_legacy_config_session_id_migration_and_demo_mode_keyring_isolation(tmp_path: Path) -> None:
+    """Regression test for B4 (legacy SQLite config.session_id preserved/migrated on startup & edit) and S1 (demo mode never touches live keyring)."""
+
+    class SpyLiveSecretStore:
+        """Non-MemorySecretStore stand-in for OS Keyring to assert zero writes/deletes during Demo Mode."""
+
+        def __init__(self) -> None:
+            self.data: dict[tuple[str, str], str] = {}
+            self.mutations: list[tuple[str, str, str]] = []
+
+        def set_secret(self, connector_id: str, field: str, value: str) -> None:
+            self.mutations.append(("set", connector_id, field))
+            self.data[(connector_id, field)] = value
+
+        def get_secret(self, connector_id: str, field: str) -> str | None:
+            return self.data.get((connector_id, field))
+
+        def delete_secret(self, connector_id: str, field: str) -> None:
+            self.mutations.append(("delete", connector_id, field))
+            self.data.pop((connector_id, field), None)
+
+        def has_secret(self, connector_id: str, field: str) -> bool:
+            return bool(self.data.get((connector_id, field)))
+
+    # 1. Pre-seed legacy SQLite row with plaintext config.session_id BEFORE server startup
+    pre_repo = LedgerRepository(tmp_path / "ledger.db")
+    pre_repo.upsert_institution(
+        {
+            "id": "legacy_eb_startup",
+            "name": "Legacy Startup Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "config_json": {"application_id": "app-legacy-1", "session_id": "sess-legacy-startup"},
+        }
+    )
+
+    spy_live = SpyLiveSecretStore()
+    spy_live.data[("enable_banking", "private_key_pem")] = "synthetic-pem"
+    spy_live.data[("demo_ibkr", "token")] = "real-live-token-never-touch"
+
+    # Launching directly in --demo mode MUST NOT touch live_secrets at all (zero mutations!)
+    _, demo_boot_rt = create_server(data_dir=tmp_path, demo=True, secret_store=spy_live)
+    assert spy_live.mutations == []
+    assert demo_boot_rt.live_secrets is spy_live
+    assert demo_boot_rt.secrets is not spy_live
+
+    # Launching in live mode migrates legacy_eb_startup config.session_id into live_secrets and strips SQLite
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=spy_live)
+    assert spy_live.get_secret("legacy_eb_startup", "session_id") == "sess-legacy-startup"
+    startup_row = runtime.live_repo.get_institution("legacy_eb_startup")
+    assert startup_row is not None
+    assert "session_id" not in startup_row["config"]
+
+    # 2. B4: Even if a legacy config.session_id row is inserted mid-run, editing it migrates & preserves session!
+    runtime.live_repo.upsert_institution(
+        {
+            "id": "legacy_eb_edit",
+            "name": "Legacy Edit Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "config_json": {"application_id": "app-legacy-2", "session_id": "sess-legacy-edit"},
+        }
+    )
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "mode": "update",
+                "id": "legacy_eb_edit",
+                "name": "Legacy Edit Bank Renamed",
+                "connector_type": "enable_banking",
+                "country_group": "ES",
+                "config": {},
+            }
+        },
+    )
+    assert spy_live.get_secret("legacy_eb_edit", "session_id") == "sess-legacy-edit"
+    edited_row = runtime.live_repo.get_institution("legacy_eb_edit")
+    assert edited_row is not None
+    assert "session_id" not in edited_row["config"]
+    st = await mcp.call_tool("get_connections_status", {})
+    by_id = {i["id"]: i for i in st.structured_content["institutions"]}
+    assert by_id["legacy_eb_edit"]["has_credentials"] is True
+
+    # 3. S1: Switching to Demo Mode isolates secrets completely — storing & deleting credentials NEVER touches live_secrets!
+    spy_live.mutations.clear()
+    await mcp.call_tool("load_demo_data", {"reset": True})
+    await mcp.call_tool("app_store_credential", {"connector_id": "demo_ibkr", "field": "token", "value": "demo-only-tok"})
+    await mcp.call_tool("app_delete_institution", {"institution_id": "demo_ibkr", "delete_credentials": True})
+    assert spy_live.mutations == []
+    assert spy_live.get_secret("demo_ibkr", "token") == "real-live-token-never-touch"
+
+
+@pytest.mark.asyncio
+async def test_deep_review_api_base_pinning_config_allowlist_reserved_slugs_and_retryable_csrf(
+    tmp_path: Path,
+) -> None:
+    """Regression tests for H1 (api_base_url pinning + config allowlist), M6 (save-time validation), H6 (reserved slugs), M11 (retryable /sessions 503)."""
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+    captured_state: dict[str, str] = {}
+    session_attempts = {"n": 0}
+
+    def eb_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/aspsps":
+            return httpx.Response(200, json={"aspsps": [{"name": "Openbank", "country": "ES"}]})
+        if request.method == "POST" and request.url.path == "/auth":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_state["state"] = body["state"]
+            return httpx.Response(200, json={"url": "https://tilasto.enablebanking.example/sca/ob"})
+        if request.method == "POST" and request.url.path == "/sessions":
+            session_attempts["n"] += 1
+            if session_attempts["n"] == 1:
+                return httpx.Response(503, text="Upstream bank timeout")
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": "sess-retry-ok",
+                    "access": {"valid_until": "2027-07-01T00:00:00.987654321+00:00"},
+                    "accounts": [],
+                },
+            )
+        return httpx.Response(404)
+
+    secrets = MemorySecretStore()
+    eb_conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(eb_handler))
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=secrets, connector_overrides=[eb_conn])
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "app-pin-1")
+    secrets.set_secret("enable_banking", "redirect_url", "https://callback.example/")
+
+    # H1: Reject attacker api_base_url & unknown config keys; M6: reject bad tx_lookback_days at save time
+    with pytest.raises(Exception, match="not permitted"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"api_base_url": "https://attacker.example"},
+                }
+            },
+        )
+    with pytest.raises(Exception, match="Unsupported config key"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"evil_unknown_key": "x"},
+                }
+            },
+        )
+    with pytest.raises(Exception, match="tx_lookback_days"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"tx_lookback_days": "abc"},
+                }
+            },
+        )
+
+    # H6: Cannot create new institution with reserved shared keyring slug `enable_banking` or `gdrive_oauth`
+    with pytest.raises(Exception, match="reserved"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "enable_banking",
+                    "name": "Shared Draft",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                }
+            },
+        )
+
+    # Create valid bank + a non-EB bank, plus pre-seed a legacy `enable_banking` row directly in SQLite
+    await mcp.call_tool(
+        "app_add_institution",
+        {"payload": {"mode": "create", "id": "openbank_es", "name": "Openbank", "connector_type": "enable_banking", "country_group": "ES"}},
+    )
+    await mcp.call_tool(
+        "app_add_institution",
+        {"payload": {"mode": "create", "id": "us_manual", "name": "US Manual", "connector_type": "manual", "country_group": "US"}},
+    )
+    # H1: list_aspsps rejects non-enable_banking institution_id
+    with pytest.raises(Exception, match="not 'enable_banking'"):
+        await mcp.call_tool("app_enable_banking_list_aspsps", {"country": "ES", "institution_id": "us_manual"})
+
+    # H6: Deleting legacy `enable_banking` row with delete_credentials=True is REFUSED while `openbank_es` exists!
+    runtime.repo.upsert_institution(
+        {"id": "enable_banking", "name": "Old Draft", "connector_type": "enable_banking", "country_group": "ES"}
+    )
+    with pytest.raises(Exception, match="Cannot delete shared 'enable_banking'"):
+        await mcp.call_tool("app_delete_institution", {"institution_id": "enable_banking", "delete_credentials": True})
+    assert secrets.has_secret("enable_banking", "private_key_pem")  # Shared key protected!
+    # Deleting legacy draft with delete_credentials=False succeeds cleanly and keeps shared key intact!
+    del_draft = await mcp.call_tool("app_delete_institution", {"institution_id": "enable_banking", "delete_credentials": False})
+    assert del_draft.structured_content["status"] == "deleted"
+    assert secrets.has_secret("enable_banking", "private_key_pem")
+
+    # M11 + M8: Transient HTTP 503 on /sessions releases pending CSRF state so immediate retry succeeds!
+    await mcp.call_tool("app_enable_banking_start_auth", {"institution_id": "openbank_es", "aspsp_name": "Openbank"})
+    cb_url = f"https://callback.example/?code=retryCode1&state={captured_state['state']}"
+    with pytest.raises(Exception, match="503"):
+        await mcp.call_tool("app_enable_banking_complete_auth", {"institution_id": "openbank_es", "callback_url_or_code": cb_url})
+    retry_res = await mcp.call_tool("app_enable_banking_complete_auth", {"institution_id": "openbank_es", "callback_url_or_code": cb_url})
+    assert retry_res.structured_content["status"] == "authorized"
+    assert retry_res.structured_content["consent_expires_at"] == "2027-07-01T00:00:00Z"
+    assert secrets.get_secret("openbank_es", "session_id") == "sess-retry-ok"
 
 

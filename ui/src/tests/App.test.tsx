@@ -1574,7 +1574,7 @@ describe('Financial Planner MCP App', () => {
 
   it('binds Retry to load_demo_data when loading demo dataset fails instead of calling dashboard state', async () => {
     let failOnce = true;
-    const callServerTool = vi.fn(async (name: string) => {
+    const callServerTool = vi.fn(async (name: string, _args?: Record<string, unknown>) => {
       if (name === 'load_demo_data') {
         if (failOnce) {
           failOnce = false;
@@ -1640,5 +1640,405 @@ describe('Financial Planner MCP App', () => {
     // User can dismiss the action error banner cleanly
     fireEvent.click(screen.getByRole('button', { name: /Dismiss error/i }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('supports Edit, inline-confirmed Delete (protecting market_data_global), and Enable Banking Authorize SCA flow in ConnectionsTab', async () => {
+    const richConnections: ConnectionsPayload = {
+      ...SAMPLE_CONNECTIONS,
+      shared_enable_banking: { has_private_key: true, has_app_id: true, ready: true },
+      institutions: [
+        {
+          id: 'market_data_global',
+          name: 'Daily Market Prices, FX & Benchmarks',
+          connector_type: 'market_data',
+          country_group: 'GLOBAL',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: true,
+        },
+        {
+          id: 'openbank_es',
+          name: 'Openbank Draft',
+          connector_type: 'enable_banking',
+          country_group: 'ES',
+          require_vpn_match: true,
+          enabled: false,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://www.openbank.es',
+          config: {
+            aspsp_name: 'Openbank',
+            aspsp_country: 'ES',
+            redirect_url: 'https://callback.example/',
+            tx_lookback_days: 120,
+          },
+          accounts_count: 2,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    };
+
+    const callServerTool = vi.fn(async (name: string, _args?: Record<string, unknown>) => {
+      if (name === 'app_enable_banking_list_aspsps') {
+        return {
+          country: 'ES',
+          aspsps: [{ name: 'Openbank', country: 'ES', maximum_consent_validity_days: 180 }],
+        };
+      }
+      if (name === 'app_enable_banking_start_auth') {
+        return {
+          institution_id: 'openbank_es',
+          auth_url: 'https://tilasto.enablebanking.example/sca/openbank',
+          aspsp_name: 'Openbank',
+          aspsp_country: 'ES',
+          valid_until: '2027-05-15T00:00:00Z',
+          effective_valid_days: 180,
+          max_consent_days: 180,
+        };
+      }
+      if (name === 'app_enable_banking_complete_auth') {
+        return {
+          status: 'authorized',
+          institution_id: 'openbank_es',
+          accounts_authorized: 2,
+          consent_expires_at: '2027-05-15T00:00:00Z',
+          has_credentials: true,
+        };
+      }
+      if (name === 'app_delete_institution') {
+        return { status: 'deleted', institution_id: 'openbank_es', deleted_accounts: 2, credentials_deleted: true };
+      }
+      return { connections: richConnections };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: richConnections }}
+      />,
+    );
+
+    // Shared Enable Banking readiness badge shown; built-in market_data_global hides Edit and Delete
+    expect(screen.getByText(/Shared Enable Banking Key: Ready/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Edit Daily Market Prices/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete Daily Market Prices/i })).not.toBeInTheDocument();
+
+    // 1. Edit openbank_es: slug readOnly, connector select disabled, portal_url cleared, mode='update', enabled omitted
+    fireEvent.click(screen.getByRole('button', { name: /Edit Openbank Draft/i }));
+    const editForm = screen.getByRole('form', { name: /Edit Institution/i });
+    const slugInput = within(editForm).getByLabelText(/^Institution Slug$/i) as HTMLInputElement;
+    expect(slugInput).toHaveAttribute('readonly');
+    expect(slugInput.value).toBe('openbank_es');
+    expect(within(editForm).getByLabelText(/Connector Type/i)).toBeDisabled();
+
+    fireEvent.change(within(editForm).getByLabelText(/Institution Display Name/i), {
+      target: { value: 'Openbank Spain' },
+    });
+    fireEvent.change(within(editForm).getByLabelText(/Optional Portal URL/i), { target: { value: '' } });
+    fireEvent.click(within(editForm).getByRole('button', { name: /Save Changes/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_add_institution', {
+        payload: expect.objectContaining({
+          mode: 'update',
+          id: 'openbank_es',
+          name: 'Openbank Spain',
+          portal_url: null,
+          config: {},
+        }),
+      });
+    });
+    const addCallArgs = callServerTool.mock.calls.find(([n]) => n === 'app_add_institution')?.[1];
+    expect(addCallArgs).toBeDefined();
+    expect((addCallArgs as { payload: Record<string, unknown> }).payload).not.toHaveProperty('enabled');
+
+    // 2. Enable Banking Authorize SCA flow: focus management, Load Banks, clear datalist on country change,
+    //    Generate Login Link -> Open Bank Login -> Complete Authorization
+    const authBtn = screen.getByRole('button', { name: /Authorize SCA for Openbank Draft/i });
+    fireEvent.click(authBtn);
+    const authPanel = screen.getByRole('region', { name: /Enable Banking AIS Authorization/i });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(within(authPanel).getByRole('heading'));
+    });
+
+    fireEvent.click(within(authPanel).getByRole('button', { name: /Load Banks/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_enable_banking_list_aspsps', {
+        country: 'ES',
+        institution_id: 'openbank_es',
+      });
+      expect(authPanel.querySelectorAll('datalist option')).toHaveLength(1);
+    });
+
+    // S16: Changing ASPSP Country clears stale datalist options
+    fireEvent.change(within(authPanel).getByLabelText(/ASPSP Country/i), { target: { value: 'DE' } });
+    expect(authPanel.querySelectorAll('datalist option')).toHaveLength(0);
+    fireEvent.change(within(authPanel).getByLabelText(/ASPSP Country/i), { target: { value: 'ES' } });
+
+    fireEvent.click(within(authPanel).getByRole('button', { name: /1\. Generate Bank Login Link/i }));
+    await waitFor(() => {
+      expect(within(authPanel).getByRole('button', { name: /Open Bank Login/i })).toBeInTheDocument();
+    });
+    fireEvent.click(within(authPanel).getByRole('button', { name: /Open Bank Login/i }));
+    expect(bridge.openLink).toHaveBeenCalledWith('https://tilasto.enablebanking.example/sca/openbank');
+
+    fireEvent.change(within(authPanel).getByLabelText(/Enable Banking Callback URL/i), {
+      target: { value: 'https://callback.example/?code=cbCode123&state=st1' },
+    });
+    fireEvent.click(within(authPanel).getByRole('button', { name: /2\. Complete Authorization/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_enable_banking_complete_auth', {
+        institution_id: 'openbank_es',
+        callback_url_or_code: 'https://callback.example/?code=cbCode123&state=st1',
+      });
+    });
+
+    // 3. Inline Delete confirmation: focus management on open & Cancel, then Confirm Delete
+    const deleteBtn = screen.getByRole('button', { name: /Delete Openbank Draft/i });
+    fireEvent.click(deleteBtn);
+    const delPanel = screen.getByRole('region', { name: /Confirm Institution Deletion/i });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(within(delPanel).getByRole('heading'));
+    });
+    fireEvent.click(within(delPanel).getByRole('button', { name: /Cancel deletion/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: /Confirm Institution Deletion/i })).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(deleteBtn);
+    });
+
+    fireEvent.click(deleteBtn);
+    const delPanel2 = screen.getByRole('region', { name: /Confirm Institution Deletion/i });
+    expect(delPanel2).toHaveTextContent(/2 linked account\(s\)/i);
+    const deleteCredsCheckbox = within(delPanel2).getByRole('checkbox') as HTMLInputElement;
+    expect(deleteCredsCheckbox.checked).toBe(false);
+    fireEvent.click(deleteCredsCheckbox);
+    expect(deleteCredsCheckbox.checked).toBe(true);
+
+    fireEvent.click(within(delPanel2).getByRole('button', { name: /Confirm Delete/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_delete_institution', {
+        institution_id: 'openbank_es',
+        delete_credentials: true,
+      });
+    });
+  });
+
+  it('surfaces auth errors via role=alert, defaults EU country_group to ES, and displays delete warnings honestly (S5, S15)', async () => {
+    const euConnections: ConnectionsPayload = {
+      ...SAMPLE_CONNECTIONS,
+      institutions: [
+        {
+          id: 'eu_bank_generic',
+          name: 'EU Generic Bank',
+          connector_type: 'enable_banking',
+          country_group: 'EU',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    };
+
+    const callServerTool = vi.fn(async (name: string, _args?: Record<string, unknown>) => {
+      if (name === 'app_enable_banking_start_auth') {
+        throw new Error('Enable Banking /auth returned HTTP 401');
+      }
+      if (name === 'app_enable_banking_complete_auth') {
+        throw new Error("Callback 'state' mismatch");
+      }
+      if (name === 'app_delete_institution') {
+        return {
+          status: 'deleted',
+          institution_id: 'eu_bank_generic',
+          deleted_accounts: 0,
+          credentials_deleted: false,
+          warnings: ["Could not delete keyring entry 'eu_bank_generic:token': KeyringLocked"],
+        };
+      }
+      return { connections: euConnections };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: euConnections }}
+      />,
+    );
+
+    // S5: country_group='EU' defaults ASPSP Country input to 'ES', NOT 'EU'
+    const authBtn = screen.getByRole('button', { name: /Authorize SCA for EU Generic Bank/i });
+    fireEvent.click(authBtn);
+    const authPanel = screen.getByRole('region', { name: /Enable Banking AIS Authorization/i });
+    expect((within(authPanel).getByLabelText(/ASPSP Country/i) as HTMLInputElement).value).toBe('ES');
+
+    // Start auth error renders in role="alert"
+    fireEvent.change(within(authPanel).getByLabelText(/ASPSP Bank Name/i), { target: { value: 'Openbank' } });
+    fireEvent.click(within(authPanel).getByRole('button', { name: /1\. Generate Bank Login Link/i }));
+    await waitFor(() => {
+      expect(within(authPanel).getByRole('alert')).toHaveTextContent(/HTTP 401/i);
+    });
+
+    // Complete auth error renders in role="alert"
+    fireEvent.change(within(authPanel).getByLabelText(/Enable Banking Callback URL/i), {
+      target: { value: 'https://callback.example/?code=abc&state=bad' },
+    });
+    fireEvent.click(within(authPanel).getByRole('button', { name: /2\. Complete Authorization/i }));
+    await waitFor(() => {
+      expect(within(authPanel).getByRole('alert')).toHaveTextContent(/state.*mismatch/i);
+    });
+
+    // Close auth panel restores focus to trigger button (S14)
+    fireEvent.click(within(authPanel).getByRole('button', { name: /Close authorization panel/i }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(authBtn);
+    });
+
+    // S15: Delete response with warnings displays warning banner and does NOT falsely claim removal
+    fireEvent.click(screen.getByRole('button', { name: /Delete EU Generic Bank/i }));
+    const delPanel = screen.getByRole('region', { name: /Confirm Institution Deletion/i });
+    fireEvent.click(within(delPanel).getByRole('checkbox'));
+    fireEvent.click(within(delPanel).getByRole('button', { name: /Confirm Delete/i }));
+
+    await waitFor(() => {
+      const warnEl = screen
+        .getAllByRole('status')
+        .find((el) => /Warnings:.*KeyringLocked/i.test(el.textContent || ''));
+      expect(warnEl).toBeTruthy();
+      expect(warnEl).toHaveClass('fp-alert--warn');
+      expect(warnEl).not.toHaveTextContent(/were also removed/i);
+    });
+  });
+
+  it('drops stale in-flight auth responses when switching institutions, handles delete not_found, and preserves custom country_group on Edit (H7, M9)', async () => {
+    const multiBankConnections: ConnectionsPayload = {
+      ...SAMPLE_CONNECTIONS,
+      institutions: [
+        {
+          id: 'bank_a_es',
+          name: 'Bank A Spain',
+          connector_type: 'enable_banking',
+          country_group: 'ES',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: { aspsp_name: 'BankA', aspsp_country: 'ES', redirect_url: 'https://callback.example/' },
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+        {
+          id: 'bank_b_de',
+          name: 'Bank B Germany',
+          connector_type: 'enable_banking',
+          country_group: 'DE',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: { aspsp_name: 'BankB', aspsp_country: 'DE', redirect_url: 'https://callback.example/' },
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    };
+
+    const deferredBankAStart: { resolve?: (v: Record<string, unknown>) => void } = {};
+    const callServerTool = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+      if (name === 'app_enable_banking_start_auth' && args?.institution_id === 'bank_a_es') {
+        return new Promise<Record<string, unknown>>((resolve) => {
+          deferredBankAStart.resolve = resolve;
+        });
+      }
+      if (name === 'app_delete_institution') {
+        return { status: 'not_found', institution_id: 'bank_a_es', deleted_accounts: 0, warnings: [] };
+      }
+      return { connections: multiBankConnections };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: multiBankConnections }}
+      />,
+    );
+
+    // 1. H7: Start auth for Bank A, double-click Guard prevents duplicate POST, then switch to Bank B before Bank A resolves!
+    fireEvent.click(screen.getByRole('button', { name: /Authorize SCA for Bank A Spain/i }));
+    const authPanelA = screen.getByRole('region', { name: /Enable Banking AIS Authorization/i });
+    const genBtn = within(authPanelA).getByRole('button', { name: /1\. Generate Bank Login Link/i });
+    fireEvent.click(genBtn);
+    fireEvent.click(genBtn);
+    expect(callServerTool.mock.calls.filter(([n]) => n === 'app_enable_banking_start_auth')).toHaveLength(1);
+
+    // Switch to Bank B while Bank A's request is still in-flight
+    fireEvent.click(screen.getByRole('button', { name: /Authorize SCA for Bank B Germany/i }));
+    const authPanelB = screen.getByRole('region', { name: /Enable Banking AIS Authorization/i });
+    expect(authPanelB).toHaveTextContent(/Bank B Germany/i);
+
+    // Resolving Bank A's stale start_auth MUST NOT leak Bank A's auth_url into Bank B's panel!
+    deferredBankAStart.resolve?.({
+      institution_id: 'bank_a_es',
+      auth_url: 'https://tilasto.enablebanking.example/sca/bank-a-stale',
+      aspsp_name: 'BankA',
+      aspsp_country: 'ES',
+      valid_until: '2027-06-01T00:00:00Z',
+      effective_valid_days: 180,
+      max_consent_days: 180,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(within(authPanelB).queryByDisplayValue(/bank-a-stale/i)).not.toBeInTheDocument();
+
+    // 2. Edit Bank B (country_group='DE') -> select MUST keep 'DE' instead of resetting to 'US'!
+    fireEvent.click(screen.getByRole('button', { name: /Edit Bank B Germany/i }));
+    const editForm = screen.getByRole('form', { name: /Edit Institution/i });
+    expect((within(editForm).getByLabelText(/Country \/ VPN Group/i) as HTMLSelectElement).value).toBe('DE');
+
+    // 3. M9: Delete returning status='not_found' shows honest warning instead of 'Deleted...'
+    fireEvent.click(screen.getByRole('button', { name: /Delete Bank A Spain/i }));
+    const delPanel = screen.getByRole('region', { name: /Confirm Institution Deletion/i });
+    fireEvent.click(within(delPanel).getByRole('button', { name: /Confirm Delete/i }));
+    await waitFor(() => {
+      const warnEl = screen
+        .getAllByRole('status')
+        .find((el) => /already deleted/i.test(el.textContent || ''));
+      expect(warnEl).toBeTruthy();
+      expect(warnEl).toHaveClass('fp-alert--warn');
+    });
   });
 });

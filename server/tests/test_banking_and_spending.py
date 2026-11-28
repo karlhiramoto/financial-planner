@@ -21,8 +21,16 @@ from cryptography.x509.oid import NameOID
 
 from financial_planner.connectors.base import SyncOrchestrator
 from financial_planner.connectors.enable_banking import (
+    EnableBankingAuthError,
     EnableBankingConnector,
     build_ais_authorization_payload,
+    exchange_enable_banking_session,
+    list_enable_banking_aspsps,
+    parse_enable_banking_callback,
+    start_enable_banking_ais_auth,
+    validate_enable_banking_api_base,
+    validate_enable_banking_app_id,
+    validate_enable_banking_aspsp_name,
 )
 from financial_planner.connectors.simplefin import (
     SimpleFinConnector,
@@ -300,6 +308,874 @@ async def test_enable_banking_rs256_jwt_pagination_consent_warning_and_zero_pis(
     bad_cfg_inst = {**repo.list_institutions()[0], "config": {"application_id": "app-demo-123", "session_id": "s1", "tx_lookback_days": "not_an_int"}}
     res_bad_cfg = await unauth_conn.sync(bad_cfg_inst, repo, force=True)
     assert res_bad_cfg.status == "error"
+
+
+@pytest.mark.asyncio
+async def test_enable_banking_shared_credentials_multicurrency_same_iban_and_ais_sca_flow(tmp_path: Path) -> None:
+    priv_pem, pub_pem = _generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_multi.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+
+    # 1. Application ID validator catches stray punctuation/whitespace (e.g. copied trailing ')')
+    assert validate_enable_banking_app_id("  app-uuid-1234  ") == "app-uuid-1234"
+    with pytest.raises(ValueError, match="unexpected characters"):
+        validate_enable_banking_app_id("app-uuid-1234)")
+    with pytest.raises(ValueError, match="unexpected characters"):
+        validate_enable_banking_app_id("app uuid 1234")
+
+    # 2. Store shared Enable Banking credentials ONCE under slug 'enable_banking'
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "shared-eb-app-001")
+
+    # 3. AIS ASPSP discovery + POST /auth (honoring 90-day bank max cap) + callback parser + POST /sessions
+    seen_auth_payloads: list[dict[str, object]] = []
+    seen_session_codes: list[str] = []
+
+    def sca_handler(request: httpx.Request) -> httpx.Response:
+        assert "/payment" not in request.url.path.lower()
+        raw_jwt = request.headers["Authorization"].split(" ", 1)[1]
+        assert jwt.get_unverified_header(raw_jwt)["kid"] == "shared-eb-app-001"
+        jwt.decode(raw_jwt, pub_pem, algorithms=["RS256"], audience="api.enablebanking.com", issuer="enablebanking.com")
+
+        if request.method == "GET" and request.url.path == "/aspsps":
+            return httpx.Response(
+                200,
+                json={
+                    "aspsps": [
+                        {"name": "Openbank", "country": "ES", "maximum_consent_validity": 90 * 86400, "psu_types": ["personal"]},
+                        {"name": "Revolut", "country": "ES", "maximum_consent_validity": 180 * 86400, "psu_types": ["personal"]},
+                    ]
+                },
+            )
+        if request.method == "POST" and request.url.path == "/auth":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_auth_payloads.append(body)
+            return httpx.Response(200, json={"url": "https://tilasto.enablebanking.example/sca/openbank"})
+        if request.method == "POST" and request.url.path == "/sessions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_session_codes.append(body["code"])
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": "sess-revolut-fresh",
+                    "access": {"valid_until": "2027-05-01T00:00:00Z"},
+                    "accounts": [
+                        {"uid": "u_eur", "account_id": {"iban": "ES8100000000000000001111"}, "currency": "EUR", "cash_account_type": "CACC"},
+                        {"uid": "u_usd", "account_id": {"iban": "ES8100000000000000001111"}, "currency": "USD", "cash_account_type": "CACC"},
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(sca_handler)
+    aspsps = await list_enable_banking_aspsps("shared-eb-app-001", priv_pem, country="es", http_transport=transport)
+    assert [a["name"] for a in aspsps] == ["Openbank", "Revolut"]
+    assert aspsps[0]["maximum_consent_validity_days"] == 90
+
+    auth_res = await start_enable_banking_ais_auth(
+        "shared-eb-app-001",
+        priv_pem,
+        "openbank",  # case-insensitive lookup canonicalizes to 'Openbank'
+        "es",
+        "https://callback.example/eb",
+        valid_days=180,
+        http_transport=transport,
+    )
+    assert auth_res["aspsp_name"] == "Openbank"
+    assert auth_res["effective_valid_days"] <= 90
+    assert auth_res["max_consent_days"] == 90
+    assert auth_res["auth_url"].startswith("https://")
+    assert seen_auth_payloads[0]["access"]["balances"] is True
+    assert seen_auth_payloads[0]["access"]["transactions"] is True
+
+    # Callback parsing: full URL with code+state succeeds; bare code, missing state, and errors are rejected
+    code, st = parse_enable_banking_callback("https://callback.example/eb?code=authCode99&state=stXYZ")
+    assert (code, st) == ("authCode99", "stXYZ")
+    q_code, q_st = parse_enable_banking_callback("?code=qCode1&state=qState2")
+    assert (q_code, q_st) == ("qCode1", "qState2")
+    with pytest.raises(ValueError, match="full redirect callback URL"):
+        parse_enable_banking_callback("bareCode123")
+    with pytest.raises(ValueError, match="missing the 'state'"):
+        parse_enable_banking_callback("https://callback.example/eb?code=onlyCode")
+    with pytest.raises(ValueError, match="access_denied"):
+        parse_enable_banking_callback("https://callback.example/eb?error=access_denied&error_description=User+cancelled")
+    long_desc = "X" * 400
+    with pytest.raises(ValueError) as long_err:
+        parse_enable_banking_callback(f"https://callback.example/eb?error=server_error&error_description={long_desc}")
+    assert len(str(long_err.value)) < 260
+    with pytest.raises(ValueError, match="missing the 'code'"):
+        parse_enable_banking_callback("https://callback.example/eb?state=onlyState")
+
+    # Short max_validity_seconds (< 1h and <= 300s) MUST never exceed bank cap (S10)
+    short_payload = build_ais_authorization_payload(
+        "Short Cap Bank", "ES", "https://callback.example/eb", valid_days=180, max_validity_seconds=1800
+    )
+    short_dt = datetime.fromisoformat(short_payload["access"]["valid_until"].replace("Z", "+00:00"))
+    assert 0 < (short_dt - datetime.now(timezone.utc)).total_seconds() <= 1800
+    tiny_payload = build_ais_authorization_payload(
+        "Tiny Cap Bank", "ES", "https://callback.example/eb", valid_days=180, max_validity_seconds=120
+    )
+    tiny_dt = datetime.fromisoformat(tiny_payload["access"]["valid_until"].replace("Z", "+00:00"))
+    assert 0 < (tiny_dt - datetime.now(timezone.utc)).total_seconds() <= 125
+
+    # aspsp_name control-char validation
+    with pytest.raises(ValueError, match="control characters"):
+        validate_enable_banking_aspsp_name("Openbank\x00ES")
+
+    # Auth error (HTTP 401) from /aspsps raises EnableBankingAuthError (S11) and does NOT fall through
+    with pytest.raises(EnableBankingAuthError) as auth_err:
+        await start_enable_banking_ais_auth(
+            "shared-eb-app-001",
+            priv_pem,
+            "Openbank",
+            "ES",
+            "https://callback.example/eb",
+            http_transport=httpx.MockTransport(lambda req: httpx.Response(401, text="Invalid JWT")),
+        )
+    assert auth_err.value.status_code == 401
+
+    # Unsupported psu_type for matched bank raises ValueError
+    with pytest.raises(ValueError, match="supports psu_type"):
+        await start_enable_banking_ais_auth(
+            "shared-eb-app-001",
+            priv_pem,
+            "BizOnly Bank",
+            "ES",
+            "https://callback.example/eb",
+            psu_type="personal",
+            http_transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={"aspsps": [{"name": "BizOnly Bank", "country": "ES", "psu_types": ["business"]}]},
+                )
+            ),
+        )
+
+    # Non-HTTPS /auth redirect URL from upstream MUST be rejected (allow_localhost=False)
+    for bad_auth_url in ("http://insecure.example/sca", "http://127.0.0.1:8080/sca"):
+        with pytest.raises(ValueError, match="HTTPS"):
+            await start_enable_banking_ais_auth(
+                "shared-eb-app-001",
+                priv_pem,
+                "Openbank",
+                "ES",
+                "https://callback.example/eb",
+                http_transport=httpx.MockTransport(
+                    lambda req, u=bad_auth_url: (
+                        httpx.Response(200, json={"aspsps": []})
+                        if req.url.path == "/aspsps"
+                        else httpx.Response(200, json={"url": u})
+                    )
+                ),
+            )
+
+    sess_res = await exchange_enable_banking_session("shared-eb-app-001", priv_pem, code, http_transport=transport)
+    assert sess_res["session_id"] == "sess-revolut-fresh"
+    assert sess_res["accounts_count"] == 2
+    assert "ES8100000000000000001111" not in json.dumps(sess_res)  # raw IBAN strictly masked!
+    assert seen_session_codes == ["authCode99"]
+
+    # 4. Sync Revolut multi-currency pockets sharing the SAME IBAN (EUR, USD, GBP, plus duplicate EUR!)
+    #    using ONLY shared `enable_banking` app_id + private_key_pem and per-bank `revolut_es:session_id`
+    repo.upsert_institution(
+        {
+            "id": "revolut_es",
+            "name": "Revolut Spain",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": {"aspsp_name": "Revolut", "aspsp_country": "ES"},
+        }
+    )
+    secrets.set_secret("revolut_es", "session_id", "sess-revolut-fresh")
+
+    shared_iban = "ES8100000000000000001111"
+
+    def revolut_sync_handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-revolut-fresh":
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-05-01T00:00:00Z"},
+                    "accounts": [
+                        {"uid": "rev_eur_1", "account_id": {"iban": shared_iban}, "currency": "EUR", "name": "Revolut Pocket"},
+                        {"uid": "rev_eur_2", "account_id": {"iban": shared_iban}, "currency": "EUR", "name": "Revolut Pocket"},
+                        {"uid": "rev_usd", "account_id": {"iban": shared_iban}, "currency": "USD", "name": "Revolut Pocket"},
+                        {"uid": "rev_gbp", "account_id": {"iban": shared_iban}, "currency": "GBP", "name": "Revolut Pocket"},
+                    ],
+                },
+            )
+        bal_map = {
+            "/accounts/rev_eur_1/balances": ("1200.00", "EUR"),
+            "/accounts/rev_eur_2/balances": ("350.00", "EUR"),
+            "/accounts/rev_usd/balances": ("800.00", "USD"),
+            "/accounts/rev_gbp/balances": ("420.00", "GBP"),
+        }
+        if p in bal_map:
+            amt, ccy = bal_map[p]
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": amt, "currency": ccy}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p.endswith("/transactions"):
+            uid_part = p.split("/")[2]
+            return httpx.Response(
+                200,
+                json={
+                    "transactions": [
+                        {
+                            "entry_reference": f"tx_{uid_part}",
+                            "booking_date": "2026-06-14",
+                            "transaction_amount": {"amount": "15.00", "currency": "EUR"},
+                            "credit_debit_indicator": "DBIT",
+                            "creditor": {"name": f"Shop {uid_part}"},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    rev_conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(revolut_sync_handler))
+    res_rev = await rev_conn.sync(repo.get_institution("revolut_es"), repo, force=True)  # type: ignore[arg-type]
+    assert res_rev.status == "ok"
+    assert res_rev.accounts_updated == 4
+    assert res_rev.transactions_added == 4
+
+    saved_accts = repo.list_accounts()
+    assert len(saved_accts) == 4  # ZERO collisions across same-IBAN pockets!
+    assert shared_iban not in json.dumps(saved_accts)
+    assert sorted(a["balance_local"] for a in saved_accts) == [350.0, 420.0, 800.0, 1200.0]
+    assert sorted(a["currency"] for a in saved_accts) == ["EUR", "EUR", "GBP", "USD"]
+    assert any("(USD)" in a["name"] for a in saved_accts)
+    assert any("(GBP)" in a["name"] for a in saved_accts)
+
+
+@pytest.mark.asyncio
+async def test_enable_banking_stable_primary_id_uid_rotation_and_stale_deactivation(tmp_path: Path) -> None:
+    """Regression test for B1 (no primary rename / no duplicate txs / stale deactivation) & B2 (identification_hash across uid rotation)."""
+    priv_pem, _ = _generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_stable.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "shared-eb-app-002")
+    secrets.set_secret("revolut_es", "session_id", "sess-stable-1")
+    repo.upsert_institution(
+        {
+            "id": "revolut_es",
+            "name": "Revolut Spain",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+
+    shared_iban = "ES8100000000000000001111"
+    phase = {"step": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-stable-1":
+            if phase["step"] == 1:
+                accts = [
+                    {
+                        "uid": "u_eur_s1",
+                        "identification_hash": "perm_hash_eur_main",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "EUR",
+                        "name": "Europe Main",
+                    }
+                ]
+            elif phase["step"] == 2:
+                # USD and GBP pockets open alongside existing EUR pocket
+                accts = [
+                    {
+                        "uid": "u_usd_s2",
+                        "identification_hash": "perm_hash_usd",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "USD",
+                        "name": "Europe Travel",
+                    },
+                    {
+                        "uid": "u_eur_s2",
+                        "identification_hash": "perm_hash_eur_main",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "EUR",
+                        "name": "Europe Main",
+                    },
+                    {
+                        "uid": "u_gbp_s2",
+                        "identification_hash": "perm_hash_gbp",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "GBP",
+                        "name": "Europe Travel",
+                    },
+                ]
+            elif phase["step"] == 3:
+                # GBP pocket removed; second EUR pocket added with persistent identification_hash
+                accts = [
+                    {
+                        "uid": "u_eur_a_s3",
+                        "identification_hash": "perm_hash_eur_main",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "EUR",
+                        "name": "Europe Main",
+                    },
+                    {
+                        "uid": "u_eur_b_s3",
+                        "identification_hash": "perm_hash_eur_vault",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "EUR",
+                        "name": "Europe Vault",
+                    },
+                    {
+                        "uid": "u_usd_s3",
+                        "identification_hash": "perm_hash_usd",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "USD",
+                        "name": "Europe Travel",
+                    },
+                ]
+            else:
+                # Step 4: 180-day renewal rotates EVERY uid AND reverses list order!
+                accts = [
+                    {
+                        "uid": "u_usd_renewed",
+                        "identification_hash": "perm_hash_usd",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "USD",
+                        "name": "Europe Travel",
+                    },
+                    {
+                        "uid": "u_eur_b_renewed",
+                        "identification_hash": "perm_hash_eur_vault",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "EUR",
+                        "name": "Europe Vault",
+                    },
+                    {
+                        "uid": "u_eur_a_renewed",
+                        "identification_hash": "perm_hash_eur_main",
+                        "account_id": {"iban": shared_iban},
+                        "currency": "EUR",
+                        "name": "Europe Main",
+                    },
+                ]
+            return httpx.Response(200, json={"access": {"valid_until": "2027-06-01T00:00:00Z"}, "accounts": accts})
+
+        if p.endswith("/balances"):
+            uid = p.split("/")[2]
+            if "usd" in uid:
+                amt, ccy = ("900.00", "USD")
+            elif "gbp" in uid:
+                amt, ccy = ("400.00", "GBP")
+            elif "eur_b" in uid:
+                amt, ccy = ("555.00" if phase["step"] == 4 else "500.00", "EUR")
+            else:
+                amt, ccy = ("1300.00" if phase["step"] == 4 else "1000.00", "EUR")
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": amt, "currency": ccy}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p.endswith("/transactions"):
+            uid = p.split("/")[2]
+            if "eur_a" in uid or uid in {"u_eur_s1", "u_eur_s2"}:
+                txs = [
+                    {
+                        "entry_reference": "tx_eur_shared_1",
+                        "booking_date": "2026-06-10",
+                        "transaction_amount": {"amount": "42.00", "currency": "EUR"},
+                        "credit_debit_indicator": "DBIT",
+                        "creditor": {"name": "Cafe Madrid"},
+                    }
+                ]
+            else:
+                txs = []
+            return httpx.Response(200, json={"transactions": txs})
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("revolut_es")
+    assert inst is not None
+
+    # Step 1: Single EUR account gets bare masked ID
+    assert (await conn.sync(inst, repo, force=True)).status == "ok"
+    accts1 = repo.list_accounts(active_only=True)
+    assert [a["id"] for a in accts1] == ["revolut_es:revolut_es_1111"]
+
+    # Step 2: USD + GBP appear -> EUR MUST retain bare ID and tx_eur_shared_1 MUST NOT duplicate!
+    phase["step"] = 2
+    assert (await conn.sync(inst, repo, force=True)).status == "ok"
+    accts2 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    assert set(accts2.keys()) == {
+        "revolut_es:revolut_es_1111",
+        "revolut_es:revolut_es_1111_usd",
+        "revolut_es:revolut_es_1111_gbp",
+    }
+    assert accts2["revolut_es:revolut_es_1111"]["currency"] == "EUR"
+    # Whole-word regex ensures "Europe Travel" still appends (USD) / (GBP)
+    assert "(USD)" in accts2["revolut_es:revolut_es_1111_usd"]["name"]
+    with repo.connect() as db:
+        tx_rows = db.execute("SELECT account_id, external_tx_id FROM transactions WHERE external_tx_id = 'tx_eur_shared_1'").fetchall()
+    assert len(tx_rows) == 1
+    assert tx_rows[0]["account_id"] == "revolut_es:revolut_es_1111"
+
+    # Step 3: GBP removed, second EUR pocket added -> GBP deactivated (active = 0)
+    phase["step"] = 3
+    assert (await conn.sync(inst, repo, force=True)).status == "ok"
+    active3 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    all3 = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    assert "revolut_es:revolut_es_1111_gbp" not in active3
+    assert all3["revolut_es:revolut_es_1111_gbp"]["active"] is False
+    assert len(active3) == 3
+    ids_before_renewal = set(active3.keys())
+
+    # Step 4: 180-day renewal rotates all UIDs and reverses order -> IDs MUST stay 100% identical!
+    phase["step"] = 4
+    assert (await conn.sync(inst, repo, force=True)).status == "ok"
+    active4 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    assert set(active4.keys()) == ids_before_renewal
+    assert sorted(a["balance_local"] for a in active4.values() if a["currency"] == "EUR") == [555.0, 1300.0]
+
+
+@pytest.mark.asyncio
+async def test_enable_banking_disappearing_eur_second_usd_and_dedup_reactivation(tmp_path: Path) -> None:
+    """Regression test for S-A (EUR disappears -> USD keeps _usd; second USD keeps first _usd) & S-B (dedup primary promotion on deactivation + clean reactivation without IntegrityError)."""
+    priv_pem, _ = _generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_sa_sb.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "shared-eb-app-003")
+    secrets.set_secret("revolut_es", "session_id", "sess-sasb-1")
+    repo.upsert_institution(
+        {
+            "id": "revolut_es",
+            "name": "Revolut Spain",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "manual_shadow",
+            "name": "Manual Shadow",
+            "connector_type": "manual",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+
+    shared_iban = "ES8100000000000000002222"
+    step = {"n": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-sasb-1":
+            if step["n"] == 1:
+                accts = [
+                    {"uid": "u_eur_1", "identification_hash": "ih_eur_1", "account_id": {"iban": shared_iban}, "currency": "EUR", "name": "Revolut Main"},
+                    {"uid": "u_usd_1", "identification_hash": "ih_usd_1", "account_id": {"iban": shared_iban}, "currency": "USD", "name": "Revolut USD"},
+                ]
+            elif step["n"] == 2:
+                # S-A Case 1: EUR disappears (only USD returned) -> USD MUST keep _usd, NEVER overwrite bare EUR!
+                accts = [
+                    {"uid": "u_usd_2", "identification_hash": "ih_usd_1", "account_id": {"iban": shared_iban}, "currency": "USD", "name": "Revolut USD"},
+                ]
+            else:
+                # S-A Case 2 + S-B: EUR returns (reactivation with dedup_group!) AND a SECOND USD pocket opens!
+                accts = [
+                    {"uid": "u_eur_3", "identification_hash": "ih_eur_1", "account_id": {"iban": shared_iban}, "currency": "EUR", "name": "Revolut Main"},
+                    {"uid": "u_usd_3a", "identification_hash": "ih_usd_1", "account_id": {"iban": shared_iban}, "currency": "USD", "name": "Revolut USD"},
+                    {"uid": "u_usd_3b", "identification_hash": "ih_usd_2", "account_id": {"iban": shared_iban}, "currency": "USD", "name": "Revolut USD Savings"},
+                ]
+            return httpx.Response(200, json={"access": {"valid_until": "2027-06-01T00:00:00Z"}, "accounts": accts})
+
+        if p.endswith("/balances"):
+            uid = p.split("/")[2]
+            if "eur" in uid:
+                amt, ccy = ("1000.00", "EUR")
+            elif "3b" in uid:
+                amt, ccy = ("250.00", "USD")
+            else:
+                amt, ccy = ("700.00", "USD")
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": amt, "currency": ccy}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p.endswith("/transactions"):
+            uid = p.split("/")[2]
+            if "usd_1" in uid or "usd_2" in uid or "usd_3a" in uid:
+                txs = [
+                    {
+                        "entry_reference": "tx_usd_orig_1",
+                        "booking_date": "2026-06-11",
+                        "transaction_amount": {"amount": "19.99", "currency": "USD"},
+                        "credit_debit_indicator": "DBIT",
+                        "creditor": {"name": "US Merchant"},
+                    }
+                ]
+            else:
+                txs = []
+            return httpx.Response(200, json={"transactions": txs})
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("revolut_es")
+    assert inst is not None
+
+    # Step 1: EUR (bare) + USD (_usd)
+    assert (await conn.sync(inst, repo, force=True)).status == "ok"
+    accts1 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    assert set(accts1.keys()) == {"revolut_es:revolut_es_2222", "revolut_es:revolut_es_2222_usd"}
+
+    # Assign bare EUR as is_dedup_primary=1 in dedup_group 'rev_eur_grp' with a shadow account in manual_shadow
+    with repo.connect() as db:
+        db.execute(
+            "UPDATE accounts SET dedup_group = 'rev_eur_grp', is_dedup_primary = 1 WHERE id = 'revolut_es:revolut_es_2222'"
+        )
+    repo.upsert_account(
+        {
+            "id": "manual_shadow:eur_shadow",
+            "institution_id": "manual_shadow",
+            "name": "Shadow EUR",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "EUR",
+            "balance_local": 1000.0,
+            "dedup_group": "rev_eur_grp",
+            "is_dedup_primary": False,
+        }
+    )
+
+    # Step 2: EUR disappears, ONLY USD returned ->
+    #   S-A: USD MUST stay on `revolut_es:revolut_es_2222_usd` (bare EUR keeps currency=EUR and is marked active=0!)
+    #   S-B: shadow EUR MUST be promoted to is_dedup_primary=1!
+    step["n"] = 2
+    assert (await conn.sync(inst, repo, force=True)).status == "ok"
+    all2 = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    assert all2["revolut_es:revolut_es_2222"]["currency"] == "EUR"
+    assert all2["revolut_es:revolut_es_2222"]["active"] is False
+    assert all2["revolut_es:revolut_es_2222_usd"]["currency"] == "USD"
+    assert all2["revolut_es:revolut_es_2222_usd"]["active"] is True
+    assert all2["manual_shadow:eur_shadow"]["is_dedup_primary"] is True
+    with repo.connect() as db:
+        usd_txs = db.execute("SELECT account_id FROM transactions WHERE external_tx_id = 'tx_usd_orig_1'").fetchall()
+    assert [r["account_id"] for r in usd_txs] == ["revolut_es:revolut_es_2222_usd"]
+
+    # Step 3: EUR reappears AND a 2nd USD pocket opens ->
+    #   S-B: Reactivating bare EUR MUST demote it to is_dedup_primary=0 (zero IntegrityError!) while shadow stays primary.
+    #   S-A: Original USD stays at `revolut_es:revolut_es_2222_usd` (zero tx duplication!) and ONLY the 2nd USD gets a hash suffix!
+    step["n"] = 3
+    res3 = await conn.sync(inst, repo, force=True)
+    assert res3.status == "ok"
+    active3 = {a["id"]: a for a in repo.list_accounts(active_only=True) if a["institution_id"] == "revolut_es"}
+    assert "revolut_es:revolut_es_2222" in active3
+    assert "revolut_es:revolut_es_2222_usd" in active3
+    assert len(active3) == 3
+    second_usd_ids = [aid for aid in active3 if aid.startswith("revolut_es:revolut_es_2222_usd_")]
+    assert len(second_usd_ids) == 1
+    assert active3["revolut_es:revolut_es_2222"]["is_dedup_primary"] is False
+    all3 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    assert all3["manual_shadow:eur_shadow"]["is_dedup_primary"] is True
+    with repo.connect() as db:
+        usd_txs3 = db.execute("SELECT account_id FROM transactions WHERE external_tx_id = 'tx_usd_orig_1'").fetchall()
+    assert [r["account_id"] for r in usd_txs3] == ["revolut_es:revolut_es_2222_usd"]
+
+
+@pytest.mark.asyncio
+async def test_enable_banking_real_sessions_shape_uid_only_identical_names_txs_balances_and_partial_429(
+    tmp_path: Path,
+) -> None:
+    """Comprehensive deep-review regression test covering C1, H1, H2, H3, H4, H5, M2, M3, M4, M5, M8."""
+    priv_pem, _ = _generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_deep.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "shared-eb-app-deep")
+    secrets.set_secret("revolut_es", "session_id", "sess-real-shape-1")
+    repo.upsert_institution(
+        {
+            "id": "revolut_es",
+            "name": "Revolut Spain",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+
+    # H1: api_base_url host pinning rejects untrusted hosts
+    assert validate_enable_banking_api_base("https://api.enablebanking.com/") == "https://api.enablebanking.com"
+    with pytest.raises(ValueError, match="not permitted"):
+        validate_enable_banking_api_base("https://attacker.example")
+    with pytest.raises(ValueError, match="HTTPS|not permitted"):
+        validate_enable_banking_api_base("http://127.0.0.1:8080")
+
+    shared_iban = "ES8100000000000000003333"
+    step = {"n": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-real-shape-1":
+            # C1: REAL Enable Banking GET /sessions/{id} shape — `accounts` is list[str] of UIDs,
+            # `accounts_data` maps uid -> identification_hash, metadata fetched via GET /accounts/{uid}/details!
+            # M8: nanosecond fractional timestamp normalized to UTC Z.
+            if step["n"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "access": {"valid_until": "2027-06-15T12:30:45.123456789+00:00"},
+                        "accounts": ["u_main_1", "u_twin_1", "u_vault_uid_only_1", "u_card_1"],
+                        "accounts_data": [
+                            {"uid": "u_main_1", "identification_hash": "ih_eur_main"},
+                            {"uid": "u_twin_1", "identification_hash": "ih_eur_twin"},
+                            {"uid": "u_vault_uid_only_1", "identification_hash": "ih_vault_no_iban"},
+                            {"uid": "u_card_1", "identification_hash": "ih_cc_1"},
+                        ],
+                    },
+                )
+            if step["n"] == 2:
+                # Step 2: 180-day renewal rotates EVERY uid, renames u_main -> "Renamed Main",
+                # drops pending -> booked, tests card ITAV-only & empty balance preservation!
+                return httpx.Response(
+                    200,
+                    json={
+                        "access": {"valid_until": "2027-09-01T00:00:00Z"},
+                        "accounts": ["u_twin_2", "u_main_2", "u_vault_uid_only_2", "u_card_2"],
+                        "accounts_data": [
+                            {"uid": "u_twin_2", "identification_hash": "ih_eur_twin"},
+                            {"uid": "u_main_2", "identification_hash": "ih_eur_main"},
+                            {"uid": "u_vault_uid_only_2", "identification_hash": "ih_vault_no_iban"},
+                            {"uid": "u_card_2", "identification_hash": "ih_cc_1"},
+                        ],
+                    },
+                )
+            if step["n"] == 3:
+                # Step 3 (M2 + Row-Takeover Guard): u_twin_3 hits HTTP 429 while a brand-new 3rd EUR pocket
+                # (u_third_3, ih_eur_third) appears on the SAME IBAN! Third MUST NOT take over Twin's bare row!
+                return httpx.Response(
+                    200,
+                    json={
+                        "access": {"valid_until": "2027-09-01T00:00:00Z"},
+                        "accounts": ["u_main_3", "u_twin_3", "u_third_3"],
+                        "accounts_data": [
+                            {"uid": "u_main_3", "identification_hash": "ih_eur_main"},
+                            {"uid": "u_twin_3", "identification_hash": "ih_eur_twin"},
+                            {"uid": "u_third_3", "identification_hash": "ih_eur_third"},
+                        ],
+                    },
+                )
+            if step["n"] == 35:
+                # Step 3.5: Twin recovers from 429 -> all 3 EUR pockets (main, twin, third) keep their own distinct IDs!
+                return httpx.Response(
+                    200,
+                    json={
+                        "access": {"valid_until": "2027-09-01T00:00:00Z"},
+                        "accounts": ["u_main_35", "u_twin_35", "u_third_35"],
+                        "accounts_data": [
+                            {"uid": "u_main_35", "identification_hash": "ih_eur_main"},
+                            {"uid": "u_twin_35", "identification_hash": "ih_eur_twin"},
+                            {"uid": "u_third_35", "identification_hash": "ih_eur_third"},
+                        ],
+                    },
+                )
+            # Step 4: Only u_main_4 returned (u_vault closed cleanly; verify M3 historical spending!)
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-09-01T00:00:00Z"},
+                    "accounts": ["u_main_4"],
+                    "accounts_data": [{"uid": "u_main_4", "identification_hash": "ih_eur_main"}],
+                },
+            )
+
+        # GET /accounts/{uid}/details
+        if p.endswith("/details"):
+            uid = p.split("/")[2]
+            if uid == "u_twin_3":
+                return httpx.Response(429, headers={"Retry-After": "60"}, text="Too Many Requests")
+            if uid.startswith("u_main"):
+                name = "Renamed Main" if step["n"] >= 2 else "Main"
+                return httpx.Response(200, json={"account_id": {"iban": shared_iban}, "currency": "EUR", "cash_account_type": "CACC", "name": name})
+            if uid.startswith("u_twin"):
+                # H3: IDENTICAL name "Main" in same currency EUR!
+                return httpx.Response(200, json={"account_id": {"iban": shared_iban}, "currency": "EUR", "cash_account_type": "CACC", "name": "Main"})
+            if uid.startswith("u_third"):
+                return httpx.Response(200, json={"account_id": {"iban": shared_iban}, "currency": "EUR", "cash_account_type": "CACC", "name": "Main"})
+            if uid.startswith("u_vault"):
+                # H2: UID-only vault with NO IBAN and NO other.identification!
+                return httpx.Response(200, json={"currency": "EUR", "cash_account_type": "SVGS", "name": "Holiday Vault"})
+            if uid.startswith("u_card"):
+                return httpx.Response(200, json={"account_id": {"other": {"identification": "4111222233339999"}}, "currency": "EUR", "cash_account_type": "CARD", "name": "Travel Card"})
+
+        # GET /accounts/{uid}/balances
+        if p.endswith("/balances"):
+            uid = p.split("/")[2]
+            if uid.startswith("u_main"):
+                # H5: Checking with ONLY ITAV available balance works properly!
+                return httpx.Response(
+                    200,
+                    json={"balances": [{"balance_type": "ITAV", "balance_amount": {"amount": "1500.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+                )
+            if uid.startswith("u_twin"):
+                # H5 Step 2: empty balances list MUST preserve Step 1's 400.00 balance (NOT zero it out!)
+                if step["n"] == 2:
+                    return httpx.Response(200, json={"balances": []})
+                return httpx.Response(
+                    200,
+                    json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "400.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+                )
+            if uid.startswith("u_third"):
+                return httpx.Response(
+                    200,
+                    json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "99.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+                )
+            if uid.startswith("u_vault"):
+                return httpx.Response(
+                    200,
+                    json={"balances": [{"balance_type": "CLAV", "balance_amount": {"amount": "750.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+                )
+            if uid.startswith("u_card"):
+                # H5: Step 1 returns real CLBD debt (-200); Step 2 returns ONLY ITAV (4800 remaining limit) -> MUST preserve -200!
+                if step["n"] == 2:
+                    return httpx.Response(
+                        200,
+                        json={"balances": [{"balance_type": "ITAV", "balance_amount": {"amount": "4800.00", "currency": "EUR"}}]},
+                    )
+                return httpx.Response(
+                    200,
+                    json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "200.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT"}]},
+                )
+
+        # GET /accounts/{uid}/transactions
+        if p.endswith("/transactions"):
+            uid = p.split("/")[2]
+            if uid.startswith("u_main"):
+                if step["n"] == 1:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "transactions": [
+                                # H4: Two identical same-day €3.50 coffees with NO entry_reference!
+                                {"booking_date": "2026-06-14", "transaction_amount": {"amount": "3.50", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Cafe Sol"}},
+                                {"booking_date": "2026-06-14", "transaction_amount": {"amount": "3.50", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Cafe Sol"}},
+                                # H4: Undated transaction -> MUST be skipped with warning, never dated today!
+                                {"transaction_amount": {"amount": "12.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Undated Shop"}},
+                                # M5: NaN amount -> skipped safely without crashing SQLite NOT NULL!
+                                {"booking_date": "2026-06-14", "transaction_amount": {"amount": "NaN", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Broken Feed"}},
+                                # H4: Pending transaction without entry_reference
+                                {"booking_date": "2026-06-15", "status": "PDNG", "transaction_amount": {"amount": "45.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Hotel Pending"}},
+                            ]
+                        },
+                    )
+                # Step 2+: Pending tx booked under real entry_reference -> old pending row MUST be purged!
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"booking_date": "2026-06-14", "transaction_amount": {"amount": "3.50", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Cafe Sol"}},
+                            {"booking_date": "2026-06-14", "transaction_amount": {"amount": "3.50", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Cafe Sol"}},
+                            {"entry_reference": "booked_hotel_1", "booking_date": "2026-06-15", "status": "BOOK", "transaction_amount": {"amount": "45.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Hotel Pending"}},
+                        ]
+                    },
+                )
+            if uid.startswith("u_vault"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_vault_1", "booking_date": "2026-06-12", "transaction_amount": {"amount": "90.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Airlines Vault"}},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"transactions": []})
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("revolut_es")
+    assert inst is not None
+
+    # Step 1: Real GET /sessions shape populates all 4 accounts!
+    res1 = await conn.sync(inst, repo, force=True)
+    assert res1.status == "ok"
+    assert res1.accounts_updated == 4
+    assert any("Skipped 2 transaction(s)" in w for w in res1.warnings)
+    # M8: Normalized nanosecond timestamp to canonical UTC Z
+    inst_after1 = repo.get_institution("revolut_es")
+    assert inst_after1 is not None and inst_after1["consent_expires_at"] == "2027-06-15T12:30:45Z"
+
+    accts1 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    assert len(accts1) == 4
+    main_id = next(aid for aid, a in accts1.items() if a["balance_local"] == 1500.0)
+    twin_id = next(aid for aid, a in accts1.items() if a["balance_local"] == 400.0)
+    vault_id = next(aid for aid, a in accts1.items() if a["balance_local"] == 750.0)
+    card_id = next(aid for aid, a in accts1.items() if a["balance_local"] == -200.0)
+    assert vault_id.startswith("revolut_es:revolut_es_ih_")  # H2: identification_hash base, not uid!
+
+    # H4: Both identical €3.50 coffees persisted (no collision!)
+    with repo.connect() as db:
+        coffees = db.execute("SELECT external_tx_id FROM transactions WHERE account_id = ? AND merchant = 'Cafe Sol'", (main_id,)).fetchall()
+        assert len(coffees) == 2
+
+    # M4: Mark vault excluded from net worth -> MUST survive Step 2 re-sync!
+    with repo.connect() as db:
+        db.execute("UPDATE accounts SET include_in_net_worth = 0 WHERE id = ?", (vault_id,))
+
+    # Step 2: 180-day UID rotation + rename + identical-name twin + card ITAV-only + empty twin balance + pending->booked!
+    step["n"] = 2
+    res2 = await conn.sync(inst, repo, force=True)
+    assert res2.status == "ok"
+    accts2 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    # H2 & H3: Exact same 4 IDs despite rotated UIDs, identical names, and renaming Main -> Renamed Main!
+    assert set(accts2.keys()) == {main_id, twin_id, vault_id, card_id}
+    assert accts2[main_id]["name"].startswith("Renamed Main")
+    assert accts2[twin_id]["balance_local"] == pytest.approx(400.0)  # H5: empty balances preserved 400!
+    assert accts2[card_id]["balance_local"] == pytest.approx(-200.0)  # H5: card ITAV-only preserved -200!
+    assert accts2[vault_id]["include_in_net_worth"] is False  # M4: preserved across sync!
+    assert any("available-limit" in w for w in res2.warnings)
+    assert any("no balances" in w for w in res2.warnings)
+
+    # H4: Pending hotel row purged cleanly once booked under entry_reference!
+    with repo.connect() as db:
+        hotel_rows = db.execute("SELECT tx_type, external_tx_id FROM transactions WHERE account_id = ? AND merchant = 'Hotel Pending'", (main_id,)).fetchall()
+        assert [(r["tx_type"], r["external_tx_id"]) for r in hotel_rows] == [("spend", "booked_hotel_1")]
+
+    # Step 3 (M2 + Row-Takeover Guard): u_twin_3 hits HTTP 429 (Retry-After: 60) while brand-new 3rd EUR pocket
+    # opens on the same IBAN -> Third MUST get a brand-new ID, NEVER taking over Twin's bare row!
+    twin_ext_before = accts2[twin_id]["external_id"]
+    step["n"] = 3
+    res3 = await conn.sync(inst, repo, force=True)
+    assert res3.status == "ok"
+    assert res3.accounts_updated == 2  # u_main_3 + u_third_3
+    assert any("429" in w and "Retry-After: 60" in w for w in res3.warnings)
+    active3 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    assert twin_id in active3 and vault_id in active3  # NOT deactivated on partial failure!
+    assert active3[twin_id]["balance_local"] == pytest.approx(400.0)  # Twin NOT overwritten by Third (99.0)!
+    assert active3[twin_id]["external_id"] == twin_ext_before
+    third_id = next(aid for aid, a in active3.items() if a["balance_local"] == 99.0)
+    assert third_id not in {main_id, twin_id, vault_id, card_id}
+
+    # Step 3.5: Twin recovers from 429 -> Main, Twin, and Third all retain their own distinct IDs!
+    step["n"] = 35
+    res35 = await conn.sync(inst, repo, force=True)
+    assert res35.status == "ok"
+    active35 = {a["id"]: a for a in repo.list_accounts(active_only=True)}
+    assert set(active35.keys()) == {main_id, twin_id, third_id}
+    assert active35[twin_id]["balance_local"] == pytest.approx(400.0)
+    assert active35[third_id]["balance_local"] == pytest.approx(99.0)
+
+    # Step 4 (M3): Clean sync returns only u_main -> u_vault deactivated, yet historical spending STILL includes u_vault's tx!
+    step["n"] = 4
+    res4 = await conn.sync(inst, repo, force=True)
+    assert res4.status == "ok"
+    assert vault_id not in {a["id"] for a in repo.list_accounts(active_only=True)}
+    spending_report = analyze_spending(repo, start_date="2026-06-01", end_date="2026-06-30", currency="EUR")
+    merchants = {t["merchant"] for t in spending_report["transactions"]}
+    assert "Airlines Vault" in merchants  # M3: Historical spending preserved after account deactivation!
 
 
 # ── SimpleFIN Bridge Tests ─────────────────────────────────────────────────

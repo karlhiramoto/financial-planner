@@ -108,6 +108,9 @@ export interface InstitutionItem {
   last_sync_error: string | null;
   consent_expires_at: string | null;
   portal_url: string | null;
+  config?: Record<string, unknown>;
+  accounts_count?: number;
+  has_session_id?: boolean;
   is_fresh_24h: boolean;
   has_credentials: boolean;
 }
@@ -139,6 +142,11 @@ export interface ConnectionsPayload {
   country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
   institutions: InstitutionItem[];
   institutions_by_country: Record<string, InstitutionItem[]>;
+  shared_enable_banking?: {
+    has_private_key: boolean;
+    has_app_id: boolean;
+    ready: boolean;
+  };
   gdrive_folders: GDriveFolderItem[];
   gdrive_standalone_oauth_configured: boolean;
   recent_documents: IngestedDocItem[];

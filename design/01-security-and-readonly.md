@@ -66,12 +66,12 @@ Configured in `hooks.json`:
 1. **Fail-Closed on Parse Error for Financial Tools:** If stdin is malformed JSON, return `{"decision": "force_ask", "reason": "readonly_guard could not parse hook payload"}` (never silently allow an unparsed payload).
 2. **Hard `deny` — Financial Execution / Order / Transfer / Payment Tool Names:**
    When `toolCall.name` (case-insensitive) belongs to a financial/broker/bank MCP namespace (matches `ibkr|schwab|robinhood|broker|bank|financial[_-]?planner|enable[_-]?banking|simplefin|teller|plaid|lunchflow`) OR any MCP tool (`mcp_` / `call_mcp_tool` where `ServerName` or `ToolName` matches):
-   - Extract effective tool name (`ToolName` when `name == "call_mcp_tool"`, else `name`).
-   - Hard `deny` if effective tool name matches regex (case-insensitive):
-     ```regex
-     (place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview)_?(order|trade|execution|instruction|option|transfer|wire|ach|sepa|payment|withdrawal|deposit)|^(buy|sell|short|cover|trade|order|transfer|withdraw|deposit|pay|initiate_pis|pis_)|_pis_|(delete|close|disable)_?account
-     ```
-   - Also inspect `args` values when `name == "call_mcp_tool"` for explicit write verbs on financial servers (`action` in `{"buy", "sell", "place_order", "submit_order", "transfer", "initiate_payment"}`).
+   - Extract effective tool name (`ToolName` when `name == "call_mcp_tool"`, else `name`), strip known financial server prefixes, and normalize to `snake_case`.
+   - Always hard-`deny` any tool containing an explicit `pis` token (`(^|[_-])pis([_-]|$)`), even on local planner namespaces.
+   - Verified local `financial-planner` tools (`is_local_planner and stripped_snake in LOCAL_SAFE_TOOLS`, including `app_*` UI tools) are explicitly allowlisted; `app_` is **never** treated as a generic read-only prefix on remote broker/bank servers (so e.g. `mcp_robinhood_app_create_order` or `mcp_ibkr_app_buy_stock` are hard-denied).
+   - Hard `deny` read-only-prefixed query tools (`get|list|read|fetch|describe|search|view|inspect|show|check|analyze|simulate|load`) if they contain any unambiguous mutating verb+noun (`place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|initiate|close|delete|disable` + up to 2 qualifiers + `order|orders|trade|trades|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account`) or any chained write verb (`(?:and|then)_(?:buy|sell|...|create|send|open|close)`), while preserving legitimate read queries like `get_open_positions` and `get_open_orders`.
+   - Hard `deny` all other non-read-only-prefixed financial tools matching the broad verb+noun regex (including `open`), chained write verbs, or start-anchored write verbs (`buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis`, checked both directly and after stripping any leading `app_`).
+   - Also inspect `args` values for non-allowlisted financial MCP calls (`action|side|order_action|order_type|operation|intent` in `FORBIDDEN_ACTION_VALUES`).
 3. **`force_ask` — Google Drive & Google Sheets Mutations via `run_command`:**
    When `toolCall.name == "run_command"`, inspect `args.CommandLine` (case-insensitive):
    - If command invokes `\b(gsheets|gdrive)\b.*\bmutate\b`, return:
@@ -94,11 +94,11 @@ Configured in `hooks.json`:
   - `ibkr_mcp:oauth_token_json`
   - `robinhood_mcp:oauth_token_json`
   - `schwab_api:client_secret`, `schwab_api:oauth_token_json`
-  - `enable_banking:private_key_pem`, `enable_banking:app_id`
+  - `enable_banking:private_key_pem`, `enable_banking:app_id`, `enable_banking:redirect_url` (shared app-level defaults across all EU PSD2 bank rows), plus per-bank `<inst_id>:session_id` (and optional per-bank overrides `<inst_id>:private_key_pem`, `<inst_id>:app_id`, `<inst_id>:redirect_url`)
   - `simplefin:access_url`
   - `teller:cert_pem`, `teller:key_pem`, `teller:access_token`
   - `gdrive_oauth:token_json`
-- Fallback for CI / headless tests ONLY: an injectable in-memory `MemorySecretStore` (never written to disk).
+- Fallback for CI / headless tests AND Demo Mode isolation: an injectable in-memory `MemorySecretStore` (never written to disk). Switching into Demo Mode (`--demo` or `load_demo_data`) swaps `runtime.secrets` to an isolated `MemorySecretStore` so demo credential saves, authorizations, or deletions NEVER touch the live OS Keyring.
 - **Large Secret Chunking:** Because Windows Credential Manager enforces a 2,560-byte UTF-16LE blob limit per entry (`CredWrite`), `KeyringSecretStore` transparently splits secrets exceeding 2,048 UTF-16LE bytes (such as 2048/4096-bit RSA `.pem` keys or certificate chains, capped at 256 KB) into generation-scoped OS Keyring chunks (`{connector_id}:{field}::chunk:{gen}:{i}`) indexed by a SHA-256 verified JSON manifest stored at `{connector_id}:{field}`. Writes and deletes are serialized in-process via a lock; readers rely on generation-scoped chunk keys and SHA-256 verification so half-written secrets are never returned (a concurrent reader may transiently see `None` during rotation), and post-swap old-generation cleanup is best-effort (an abrupt crash between manifest update and old-chunk deletion can leave unreachable chunks). Persistent secrets stay inside OS Keyring (Teller mTLS is the sole ephemeral exception, writing a temporary cert/key dir removed strictly in `finally:` for `ssl.load_cert_chain`).
 - MCP tool responses MUST **redact** any secret value and return only boolean `has_credentials: true/false` and expiry metadata.
 

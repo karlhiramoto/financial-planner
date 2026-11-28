@@ -21,25 +21,34 @@ FINANCIAL_NAMESPACE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Read-only prefix verbs that clearly indicate query/inspection tools (e.g. get_orders, get_open_positions)
+# Read-only prefix verbs that clearly indicate query/inspection tools (e.g. get_orders, get_open_positions).
+# NOTE: `app_` is deliberately NOT treated as a read-only prefix; local `app_*` tools are allowed ONLY via
+# explicit `(is_local_planner and name in LOCAL_SAFE_TOOLS)` verification.
 READONLY_TOOL_PREFIX_RE = re.compile(
-    r"^(?:(?:get|list|read|fetch|describe|search|view|inspect|show|check|analyze|simulate|load|app)(?:_|$)|open_financial_dashboard$)",
+    r"^(?:(?:get|list|read|fetch|describe|search|view|inspect|show|check|analyze|simulate|load)(?:_|$)|open_financial_dashboard$)",
     re.IGNORECASE,
 )
 
-# Unambiguous mutating verb + up to 2 qualifier tokens + financial noun (checked on snake_case)
+# Unambiguous mutating verb + up to 2 qualifier tokens + financial noun (checked on snake_case).
+# Excludes `open` alone so legitimate read queries like `get_open_positions` / `get_open_orders` are not blocked.
 UNAMBIGUOUS_VERB_NOUN_RE = re.compile(
-    r"(?:^|_)(?:place|submit|execute|confirm|modify|replace|cancel|draft|stage|initiate|delete|disable)"
+    r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|initiate|close|delete|disable|buy|sell|short|cover|withdraw)"
     r"(?:_[a-z0-9]+){0,2}_"
-    r"(?:order|orders|trade|trades|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
+    r"(?:order|orders|trade|trades|execution|instruction|option|position|positions|stock|stocks|share|shares|etf|funds|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
     re.IGNORECASE,
 )
 
-# Broader mutating verbs (including create/send/preview/open/close) for non-readonly-prefixed tools
+# Broader mutating verbs (also including `open`) for non-readonly-prefixed tools
 BROAD_VERB_NOUN_RE = re.compile(
     r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|initiate|open|close|delete|disable)"
     r"(?:_[a-z0-9]+){0,2}_"
     r"(?:order|orders|trade|trades|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
+    re.IGNORECASE,
+)
+
+# Chained write verbs inside compound names (e.g. get_and_create_order, simulate_then_send_wire, list_and_buy_stock)
+CHAINED_WRITE_VERB_RE = re.compile(
+    r"(?:^|_)(?:and|then)_(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|open|close|create|send|place|submit|execute|initiate|delete|disable)(?:_|$)",
     re.IGNORECASE,
 )
 
@@ -93,6 +102,10 @@ LOCAL_SAFE_TOOLS = {
     "app_remove_gdrive_folder",
     "app_add_institution",
     "app_toggle_institution",
+    "app_delete_institution",
+    "app_enable_banking_list_aspsps",
+    "app_enable_banking_start_auth",
+    "app_enable_banking_complete_auth",
     "app_store_credential",
     "app_update_category_rule",
 }
@@ -185,27 +198,38 @@ def _normalize_shell_cmd(cmd: str) -> str:
     return collapsed
 
 
-def _is_forbidden_financial_tool(effective_tool: str) -> bool:
+def _is_forbidden_financial_tool(effective_tool: str, *, is_local_planner: bool = False) -> bool:
     """Check whether a financial MCP tool name represents a mutating/trading operation."""
     short = effective_tool.split(":")[-1]
     stripped = SERVER_PREFIX_RE.sub("", short)
     norm_full = _camel_to_snake(short)
     norm_stripped = _camel_to_snake(stripped)
 
-    # Always deny explicit PIS markers
+    # Always deny explicit PIS markers (even on local planner namespace)
     for candidate in (short, stripped, norm_full, norm_stripped):
         if FORBIDDEN_PIS_RE.search(candidate):
             return True
 
-    # Clearly read-only prefixed tools (e.g. get_open_positions, get_open_orders, list_transfers):
-    # allow unless an unambiguous execution verb+noun combo is embedded.
-    if READONLY_TOOL_PREFIX_RE.search(norm_stripped):
-        return bool(UNAMBIGUOUS_VERB_NOUN_RE.search(norm_stripped))
+    # Verified local financial-planner tools (strictly read-only or local ledger/keyring UI helpers)
+    if is_local_planner and norm_stripped in LOCAL_SAFE_TOOLS:
+        return False
 
-    # Non-read-only tools: deny broad verb+(<=2 qualifiers)+noun combos or start-anchored write verbs.
+    # Clearly read-only prefixed query tools (e.g. get_open_positions, get_open_orders, list_transfers):
+    # allow ONLY if no unambiguous write verb+noun or chained write verb is embedded.
+    if READONLY_TOOL_PREFIX_RE.search(norm_stripped):
+        return bool(
+            UNAMBIGUOUS_VERB_NOUN_RE.search(norm_stripped)
+            or CHAINED_WRITE_VERB_RE.search(norm_stripped)
+        )
+
+    # Non-read-only tools (including any remote broker `app_*` tools):
+    # deny broad verb+(<=2 qualifiers)+noun combos, chained writes, or start-anchored write verbs.
+    norm_no_app = re.sub(r"^app_", "", norm_stripped)
     if BROAD_VERB_NOUN_RE.search(norm_stripped) or BROAD_VERB_NOUN_RE.search(norm_full):
         return True
-    if FORBIDDEN_START_VERB_RE.search(norm_stripped):
+    if CHAINED_WRITE_VERB_RE.search(norm_stripped) or CHAINED_WRITE_VERB_RE.search(norm_full):
+        return True
+    if FORBIDDEN_START_VERB_RE.search(norm_stripped) or FORBIDDEN_START_VERB_RE.search(norm_no_app):
         return True
 
     return False
@@ -230,7 +254,7 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
     if FINANCIAL_NAMESPACE_RE.search(namespace_text):
         stripped_snake = _camel_to_snake(SERVER_PREFIX_RE.sub("", effective_tool.split(":")[-1]))
 
-        if _is_forbidden_financial_tool(effective_tool):
+        if _is_forbidden_financial_tool(effective_tool, is_local_planner=is_local_planner):
             return {
                 "decision": "deny",
                 "reason": (

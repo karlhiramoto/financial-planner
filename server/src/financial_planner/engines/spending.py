@@ -181,10 +181,19 @@ def apply_categorization_and_dedup(
     if start_dt and end_dt and start_dt > end_dt:
         raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date}).")
 
+    # Include active primary accounts PLUS inactive primary accounts not superseded by an active
+    # primary in the same dedup_group so closing a standalone pocket never erases historical spending.
+    all_accounts = repo.list_accounts(active_only=False)
+    active_dedup_groups = {
+        str(a["dedup_group"])
+        for a in all_accounts
+        if a["active"] and a["is_dedup_primary"] and a.get("dedup_group")
+    }
     primary_accounts = {
         a["id"]: a
-        for a in repo.list_accounts(active_only=True)
+        for a in all_accounts
         if a["is_dedup_primary"]
+        and (a["active"] or not a.get("dedup_group") or str(a["dedup_group"]) not in active_dedup_groups)
     }
     fx_rows = repo.list_fx_rates("EUR", "USD")
     fx_dates = [str(r["as_of_date"]) for r in fx_rows]
@@ -541,10 +550,19 @@ def analyze_spending(
     fx_vals = [float(r["rate"]) for r in fx_rows]
     latest_fx, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
 
+    # Include active primary accounts PLUS inactive primary accounts not superseded by an active
+    # primary in the same dedup_group so closing a standalone pocket never erases historical spending.
+    all_accounts = repo.list_accounts(active_only=False)
+    active_dedup_groups = {
+        str(a["dedup_group"])
+        for a in all_accounts
+        if a["active"] and a["is_dedup_primary"] and a.get("dedup_group")
+    }
     primary_accounts = {
         a["id"]: a
-        for a in repo.list_accounts(active_only=True)
+        for a in all_accounts
         if a["is_dedup_primary"]
+        and (a["active"] or not a.get("dedup_group") or str(a["dedup_group"]) not in active_dedup_groups)
     }
     full_cadence_map = _resolve_full_history_recurring_cadence(repo, primary_accounts)
 
