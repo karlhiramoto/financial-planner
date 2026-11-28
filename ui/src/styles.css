@@ -239,12 +239,13 @@ textarea:focus-visible {
   cursor: pointer;
 }
 
-.fp-btn:hover:not(:disabled) {
+.fp-btn:hover:not(:disabled):not(.fp-file-btn--disabled):not([aria-disabled='true']) {
   border-color: var(--fp-accent);
   color: var(--fp-accent-strong);
 }
 
-.fp-btn:disabled {
+.fp-btn:disabled,
+.fp-btn[aria-disabled='true'] {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -255,7 +256,7 @@ textarea:focus-visible {
   color: #ffffff;
 }
 
-.fp-btn--primary:hover:not(:disabled) {
+.fp-btn--primary:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--fp-accent);
   border-color: var(--fp-accent);
   color: #ffffff;

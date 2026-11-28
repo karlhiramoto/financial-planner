@@ -14,6 +14,8 @@
 *.p12
 *.pfx
 *.crt
+*.cer
+*.der
 credentials.json
 token.json
 secrets.json
