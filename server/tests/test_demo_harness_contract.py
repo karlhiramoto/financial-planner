@@ -29,10 +29,13 @@ from httpx import ASGITransport
 
 from financial_planner.harness import (
     DASHBOARD_CSP,
+    HOST_SHELL_HTML,
     HarnessState,
     _format_harness_url,
     _is_tool_visible_to_app,
     _validate_loopback_host,
+    _validate_port,
+    cli,
     create_harness_app,
 )
 from financial_planner.main import create_server
@@ -1035,3 +1038,256 @@ def test_harness_close_unregisters_atexit_and_startup_failure_cleans_temp_dir(
 
     assert len(created_dirs) == 1
     assert not created_dirs[0].exists(), "Ephemeral temp dir must be cleaned up if startup fails"
+
+
+def test_harness_port_validation_and_cli_rejection() -> None:
+    assert _validate_port(1) == 1
+    assert _validate_port(8765) == 8765
+    assert _validate_port(65535) == 65535
+
+    for bad_port in (0, -1, 65536, 99999, True, False):
+        with pytest.raises(ValueError):
+            _validate_port(bad_port)  # type: ignore[arg-type]
+
+    for bad_argv in (["--port", "0"], ["--port", "-1"], ["--port", "65536"], ["--host", "0.0.0.0"]):
+        with pytest.raises(SystemExit) as exc_info:
+            cli(bad_argv)
+        assert exc_info.value.code == 2
+
+    with pytest.raises(ValueError):
+        create_harness_app(allow_fallback=True, host="0.0.0.0", port=8765)
+    with pytest.raises(ValueError):
+        create_harness_app(allow_fallback=True, host="127.0.0.1", port=0)
+
+
+async def test_harness_dns_rebinding_and_csrf_hardening() -> None:
+    # 1. Bound host+port mode (mirrors runtime cli() pinning)
+    app_bound, state_bound = create_harness_app(allow_fallback=True, host="127.0.0.1", port=8765)
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app_bound),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            # Valid loopback Host + matching Origin + Sec-Fetch-Site + JSON Content-Type -> 200
+            ok_same_origin = await client.post(
+                "/api/harness/config",
+                json={"ip_country": "US"},
+                headers={
+                    "Origin": "http://127.0.0.1:8765",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+            assert ok_same_origin.status_code == 200
+            assert ok_same_origin.json() == {"status": "updated", "ip_country": "US"}
+
+            ok_fetch_none = await client.post(
+                "/api/harness/reset",
+                content=json.dumps({"mode": "demo", "seed_extras": False}),
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Origin": "http://127.0.0.1:8765",
+                    "Sec-Fetch-Site": "none",
+                },
+            )
+            assert ok_fetch_none.status_code == 200
+
+            ok_tool = await client.post(
+                "/api/mcp/call-tool",
+                json={"name": "app_get_dashboard_state", "arguments": {"tab": "overview"}},
+                headers={
+                    "Origin": "http://127.0.0.1:8765",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
+            assert ok_tool.status_code == 200
+            assert ok_tool.json()["isError"] is False
+
+            # DNS rebinding & mismatched Host headers -> 403 on both GET and POST
+            for bad_host in (
+                "evil.example:8765",
+                "attacker.local:8765",
+                "127.0.0.1:9999",
+                "127.0.0.1",
+                "localhost:8765",
+                "[::1]:8765",
+            ):
+                get_res = await client.get("/api/harness/health", headers={"Host": bad_host})
+                assert get_res.status_code == 403, f"Expected 403 for GET Host={bad_host}"
+
+                post_res = await client.post(
+                    "/api/harness/config",
+                    json={"ip_country": "DE"},
+                    headers={"Host": bad_host},
+                )
+                assert post_res.status_code == 403, f"Expected 403 for POST Host={bad_host}"
+
+            # Cross-site simple POST (non-JSON Content-Type or missing Content-Type) -> 415
+            for api_path in ("/api/mcp/call-tool", "/api/harness/reset", "/api/harness/config"):
+                for ct in ("text/plain", "text/plain; charset=utf-8", "application/x-www-form-urlencoded"):
+                    resp_415 = await client.post(
+                        api_path,
+                        content=b'{"ip_country":"DE"}',
+                        headers={"Content-Type": ct},
+                    )
+                    assert resp_415.status_code == 415, f"Expected 415 for {api_path} Content-Type={ct}"
+
+                resp_missing_ct = await client.post(api_path)
+                assert resp_missing_ct.status_code == 415, f"Expected 415 for {api_path} missing Content-Type"
+
+            # Cross-origin Origin / Sec-Fetch-Site headers -> 403 across all POST /api/* routes
+            for api_path, payload in (
+                ("/api/mcp/call-tool", {"name": "app_get_dashboard_state", "arguments": {"tab": "overview"}}),
+                ("/api/harness/reset", {"mode": "demo", "seed_extras": False}),
+                ("/api/harness/config", {"ip_country": "DE"}),
+            ):
+                for bad_origin in (
+                    "https://evil.example",
+                    "null",
+                    "http://127.0.0.1:9999",
+                    "https://127.0.0.1:8765",
+                    "http://localhost:8765",
+                    "http://127.0.0.1:8765/",
+                ):
+                    r_orig = await client.post(api_path, json=payload, headers={"Origin": bad_origin})
+                    assert r_orig.status_code == 403, f"Expected 403 for {api_path} Origin={bad_origin}"
+
+                for bad_sfs in ("cross-site", "same-site"):
+                    r_sfs = await client.post(api_path, json=payload, headers={"Sec-Fetch-Site": bad_sfs})
+                    assert r_sfs.status_code == 403, f"Expected 403 for {api_path} Sec-Fetch-Site={bad_sfs}"
+    finally:
+        state_bound.close()
+
+    # 2. IPv6 bound host+port mode -> accepts exact [::1]:8765 + matching Origin
+    app_v6, state_v6 = create_harness_app(allow_fallback=True, host="::1", port=8765)
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app_v6),
+            base_url="http://[::1]:8765",
+        ) as client:
+            r_ok = await client.post(
+                "/api/harness/config",
+                json={"ip_country": "ES"},
+                headers={"Origin": "http://[::1]:8765", "Sec-Fetch-Site": "same-origin"},
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json() == {"status": "updated", "ip_country": "ES"}
+
+            r_bad = await client.get("/api/harness/health", headers={"Host": "127.0.0.1:8765"})
+            assert r_bad.status_code == 403
+    finally:
+        state_v6.close()
+
+    # 3. Unbound ASGI test mode (port=None) still rejects arbitrary non-loopback Host headers
+    app_unbound, state_unbound = create_harness_app(allow_fallback=True)
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app_unbound),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            for bad_host in ("evil.example", "attacker.local:8765", "127.0.0.1:0", "127.0.0.1:99999"):
+                res = await client.get("/api/harness/health", headers={"Host": bad_host})
+                assert res.status_code == 403, f"Expected 403 in unbound mode for Host={bad_host}"
+
+            for good_host in ("127.0.0.1:8765", "localhost:8765", "[::1]:8765", "localhost"):
+                res = await client.get("/api/harness/health", headers={"Host": good_host})
+                assert res.status_code == 200, f"Expected 200 in unbound mode for Host={good_host}"
+    finally:
+        state_unbound.close()
+
+
+async def test_harness_reset_seed_extras_requires_strict_json_boolean() -> None:
+    app, state = create_harness_app(allow_fallback=True)
+    try:
+        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+            for invalid_value in ("false", "true", "0", 1, 0, None, ["true"]):
+                resp = await client.post(
+                    "/api/harness/reset",
+                    json={"mode": "demo", "seed_extras": invalid_value},
+                )
+                assert resp.status_code == 400, f"Expected 400 for seed_extras={invalid_value!r}"
+                assert resp.json() == {"error": "seed_extras must be a JSON boolean."}
+    finally:
+        state.close()
+
+
+async def test_harness_scalar_visibility_and_malformed_types() -> None:
+    assert _is_tool_visible_to_app(SimpleNamespace(meta={"ui": {"visibility": "app"}})) is True
+    assert _is_tool_visible_to_app(SimpleNamespace(meta={"ui": {"visibility": "model"}})) is False
+    assert _is_tool_visible_to_app(SimpleNamespace(meta={"ui": {"visibility": "application"}})) is False
+    assert _is_tool_visible_to_app(SimpleNamespace(meta={"ui": {"visibility": []}})) is False
+    assert _is_tool_visible_to_app(SimpleNamespace(meta={"ui": {"visibility": 123}})) is False
+    assert _is_tool_visible_to_app(SimpleNamespace(meta={"ui": {"visibility": {"app": True}}})) is False
+
+    app, state = create_harness_app(allow_fallback=True)
+
+    @state.mcp.tool(name="_test_scalar_app_tool", meta={"ui": {"visibility": "app"}})
+    def _test_scalar_app_tool() -> dict[str, Any]:
+        return {"scalar_app": True}
+
+    @state.mcp.tool(name="_test_scalar_model_tool", meta={"ui": {"visibility": "model"}})
+    def _test_scalar_model_tool() -> dict[str, Any]:
+        return {"scalar_model": True}
+
+    try:
+        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+            ok = await client.post(
+                "/api/mcp/call-tool",
+                json={"name": "_test_scalar_app_tool", "arguments": {}, "caller": "app"},
+            )
+            assert ok.status_code == 200
+            assert ok.json()["structuredContent"]["scalar_app"] is True
+
+            denied = await client.post(
+                "/api/mcp/call-tool",
+                json={"name": "_test_scalar_model_tool", "arguments": {}, "caller": "app"},
+            )
+            assert denied.status_code == 403
+            assert denied.json()["isError"] is True
+    finally:
+        state.close()
+
+
+def test_harness_host_shell_ordering_and_error_handling_structure() -> None:
+    # 1. Push launch posts ui/notifications/tool-input BEFORE awaiting invokeServerTool
+    init_start = HOST_SHELL_HTML.index('if (method === "ui/notifications/initialized")')
+    init_end = HOST_SHELL_HTML.index('if (method === "tools/call")', init_start)
+    init_block = HOST_SHELL_HTML[init_start:init_end]
+
+    tool_input_idx = init_block.index('method: "ui/notifications/tool-input"')
+    invoke_idx = init_block.index('invokeServerTool("open_financial_dashboard"')
+    tool_result_idx = init_block.index('method: "ui/notifications/tool-result"')
+    assert tool_input_idx < invoke_idx < tool_result_idx, (
+        "Push mode must send ui/notifications/tool-input before awaiting invokeServerTool, "
+        "followed by ui/notifications/tool-result"
+    )
+    assert "finally {" in init_block and "state.initialized = true;" in init_block
+
+    # 2. invokeServerTool wraps fetch('/api/mcp/call-tool') in try/catch and checks !resp.ok
+    inv_start = HOST_SHELL_HTML.index("async function invokeServerTool(")
+    inv_end = HOST_SHELL_HTML.index("async function handleFrameMessage(", inv_start)
+    inv_block = HOST_SHELL_HTML[inv_start:inv_end]
+    try_idx = inv_block.index("try {")
+    fetch_idx = inv_block.index('await fetch("/api/mcp/call-tool"')
+    catch_idx = inv_block.index("} catch (err) {")
+    assert try_idx < fetch_idx < catch_idx
+    assert "if (!resp.ok)" in inv_block
+
+    # 3. VPN select change handler tracks lastVpnCountry, checks !resp.ok, and reverts on failure
+    vpn_start = HOST_SHELL_HTML.index('vpnSelect.addEventListener("change"')
+    vpn_end = HOST_SHELL_HTML.index("async function triggerReset(", vpn_start)
+    vpn_block = HOST_SHELL_HTML[vpn_start:vpn_end]
+    assert "let lastVpnCountry = vpnSelect.value;" in HOST_SHELL_HTML
+    assert "try {" in vpn_block and "if (!resp.ok)" in vpn_block
+    assert "vpnSelect.value = lastVpnCountry;" in vpn_block
+    assert "lastVpnCountry = nextValue;" in vpn_block
+
+    # 4. triggerReset checks !resp.ok and returns before clearEvents() / reloadFrame()
+    reset_start = HOST_SHELL_HTML.index("async function triggerReset(")
+    reset_end = HOST_SHELL_HTML.index('resetBtn.addEventListener("click"', reset_start)
+    reset_block = HOST_SHELL_HTML[reset_start:reset_end]
+    assert "try {" in reset_block and "if (!resp.ok)" in reset_block
+    ok_check_idx = reset_block.index("if (!resp.ok)")
+    clear_idx = reset_block.index("clearEvents();")
+    reload_idx = reset_block.index("reloadFrame();")
+    assert ok_check_idx < clear_idx < reload_idx
+    assert "return;" in reset_block[ok_check_idx:clear_idx]

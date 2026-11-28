@@ -28,9 +28,11 @@ from typing import Any, AsyncIterator
 import uvicorn
 from fastmcp import FastMCP
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .connectors.base import HealthStatus, IpCountryChecker, SyncResult
 from .db.repository import LedgerRepository
@@ -77,9 +79,170 @@ def _validate_loopback_host(host: str) -> str:
     return cleaned
 
 
+def _validate_port(port: int) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port!r}. --port must be an integer between 1 and 65535.")
+    return port
+
+
+def _format_host_for_url(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
 def _format_harness_url(host: str, port: int) -> str:
-    url_host = f"[{host}]" if ":" in host else host
+    url_host = _format_host_for_url(host)
     return f"http://{url_host}:{port}/"
+
+
+def _validate_request_host(
+    raw_host: str,
+    *,
+    bound_host: str | None = None,
+    bound_port: int | None = None,
+) -> str | None:
+    """Validate an HTTP Host header against bound loopback host/port; return normalized host or None."""
+    if not raw_host or any(ch.isspace() for ch in raw_host):
+        return None
+    normalized = raw_host.lower()
+
+    if bound_port is not None:
+        hosts = (bound_host,) if bound_host is not None else tuple(LOOPBACK_HOSTS)
+        allowed = {f"{_format_host_for_url(h)}:{bound_port}" for h in hosts}
+        if bound_port == 80:
+            allowed.update(_format_host_for_url(h) for h in hosts)
+        return normalized if normalized in allowed else None
+
+    allowed_names = (
+        {_format_host_for_url(bound_host)}
+        if bound_host is not None
+        else {_format_host_for_url(h) for h in LOOPBACK_HOSTS}
+    )
+
+    if normalized.startswith("["):
+        end_idx = normalized.find("]")
+        if end_idx == -1:
+            return None
+        host_part = normalized[: end_idx + 1]
+        rest = normalized[end_idx + 1 :]
+        if host_part not in allowed_names:
+            return None
+        if not rest:
+            return normalized
+        if not rest.startswith(":"):
+            return None
+        port_str = rest[1:]
+    else:
+        if ":" in normalized:
+            host_part, _, port_str = normalized.partition(":")
+            if ":" in port_str:
+                return None
+        else:
+            host_part, port_str = normalized, ""
+        if host_part not in allowed_names:
+            return None
+        if not port_str:
+            return normalized
+
+    if not port_str.isascii() or not port_str.isdigit() or port_str.startswith("0"):
+        return None
+    port_num = int(port_str)
+    if not (1 <= port_num <= 65535):
+        return None
+    return normalized
+
+
+class _LoopbackSecurityMiddleware:
+    """Enforce loopback Host pinning (anti-DNS-rebinding) and JSON/Origin CSRF defenses."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        bound_host: str | None = None,
+        bound_port: int | None = None,
+    ) -> None:
+        self.app = app
+        self.bound_host = bound_host
+        self.bound_port = bound_port
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        path = request.url.path
+
+        def _reject(message: str, status_code: int) -> JSONResponse:
+            payload: dict[str, Any] = {"error": message}
+            if path == "/api/mcp/call-tool":
+                payload["isError"] = True
+                payload["content"] = [{"type": "text", "text": message}]
+            return JSONResponse(
+                payload,
+                status_code=status_code,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        host_headers = request.headers.getlist("host")
+        if len(host_headers) != 1:
+            response = _reject("Invalid or missing Host header.", 403)
+            await response(scope, receive, send)
+            return
+
+        validated_host = _validate_request_host(
+            host_headers[0],
+            bound_host=self.bound_host,
+            bound_port=self.bound_port,
+        )
+        if validated_host is None:
+            response = _reject(
+                f"Rejected non-loopback or mismatched Host header '{host_headers[0]}'.",
+                403,
+            )
+            await response(scope, receive, send)
+            return
+
+        if request.method.upper() == "POST" and path.startswith("/api/"):
+            sec_fetch_values = request.headers.getlist("sec-fetch-site")
+            if len(sec_fetch_values) > 1 or (
+                len(sec_fetch_values) == 1
+                and sec_fetch_values[0].strip().lower() not in {"same-origin", "none"}
+            ):
+                response = _reject("Cross-site POST request rejected (Sec-Fetch-Site).", 403)
+                await response(scope, receive, send)
+                return
+
+            origin_values = request.headers.getlist("origin")
+            if len(origin_values) > 1:
+                response = _reject("Multiple Origin headers rejected.", 403)
+                await response(scope, receive, send)
+                return
+            if len(origin_values) == 1:
+                expected_origin = f"http://{validated_host}"
+                if origin_values[0].strip().lower() != expected_origin:
+                    response = _reject(
+                        f"Cross-origin POST rejected: Origin '{origin_values[0]}' does not match '{expected_origin}'.",
+                        403,
+                    )
+                    await response(scope, receive, send)
+                    return
+
+            content_types = request.headers.getlist("content-type")
+            if len(content_types) != 1:
+                response = _reject("Content-Type must be application/json.", 415)
+                await response(scope, receive, send)
+                return
+            media_type = content_types[0].split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                response = _reject(
+                    f"Unsupported Content-Type '{media_type}'. Expected application/json.",
+                    415,
+                )
+                await response(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
 
 
 def _normalize_ip_country(raw: Any) -> str | None:
@@ -213,6 +376,8 @@ def _is_tool_visible_to_app(tool: Any) -> bool:
     visibility = ui_meta.get("visibility")
     if visibility is None:
         return True
+    if isinstance(visibility, str):
+        return visibility == "app"
     if isinstance(visibility, (list, tuple, set)):
         return "app" in visibility
     return False
@@ -592,30 +757,72 @@ HOST_SHELL_HTML = """<!doctype html>
     }
 
     async function invokeServerTool(name, args, caller) {
-      const resp = await fetch("/api/mcp/call-tool", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          arguments: args && typeof args === "object" ? args : {},
-          caller
-        })
-      });
-      const payloadBytes = Number(resp.headers.get("X-FP-Payload-Bytes") || "0");
+      const normalizedArgs = args && typeof args === "object" ? args : {};
+      let status = 0;
+      let payloadBytes = 0;
       let data;
+
       try {
-        data = await resp.json();
+        const resp = await fetch("/api/mcp/call-tool", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            arguments: normalizedArgs,
+            caller
+          })
+        });
+        status = resp.status;
+        payloadBytes = Number(resp.headers.get("X-FP-Payload-Bytes") || "0");
+
+        let parsed = null;
+        try {
+          parsed = await resp.json();
+        } catch (parseErr) {
+          parsed = {
+            isError: true,
+            content: [{
+              type: "text",
+              text: resp.ok
+                ? "Invalid JSON from harness server: " + String(parseErr)
+                : `Harness server returned HTTP ${resp.status} (non-JSON): ${String(parseErr)}`
+            }]
+          };
+        }
+
+        if (!resp.ok) {
+          const hasContent =
+            parsed &&
+            typeof parsed === "object" &&
+            Array.isArray(parsed.content) &&
+            parsed.content.length > 0;
+          const errMsg =
+            parsed && typeof parsed === "object" && typeof parsed.error === "string"
+              ? parsed.error
+              : `Harness server returned HTTP ${resp.status}`;
+          data = hasContent
+            ? Object.assign({}, parsed, { isError: true })
+            : { isError: true, content: [{ type: "text", text: errMsg }] };
+        } else if (parsed && typeof parsed === "object") {
+          data = parsed;
+        } else {
+          data = {
+            isError: true,
+            content: [{ type: "text", text: "Unexpected non-object JSON payload from harness server." }]
+          };
+        }
       } catch (err) {
         data = {
           isError: true,
-          content: [{ type: "text", text: "Invalid JSON from harness server: " + String(err) }]
+          content: [{ type: "text", text: "Harness tool request failed: " + String(err) }]
         };
       }
+
       const entry = {
         name,
-        arguments: args && typeof args === "object" ? args : {},
+        arguments: normalizedArgs,
         caller,
-        status: resp.status,
+        status,
         isError: Boolean(data && data.isError),
         payloadBytes,
         timestamp: new Date().toISOString()
@@ -624,6 +831,7 @@ HOST_SHELL_HTML = """<!doctype html>
       recordTimeline("tools/call", {
         caller,
         name,
+        status,
         isError: entry.isError,
         payloadBytes
       });
@@ -658,26 +866,30 @@ HOST_SHELL_HTML = """<!doctype html>
 
       if (method === "ui/notifications/initialized") {
         recordTimeline("ui/notifications/initialized", { launch: state.launch });
-        if (state.launch === "push") {
-          const openArgs = {};
-          if (state.tab) openArgs.tab = state.tab;
-          if (state.currency) openArgs.currency = state.currency;
-          const toolResult = await invokeServerTool("open_financial_dashboard", openArgs, "host");
-          if (token !== activeRunToken) return;
-          postToFrame({
-            jsonrpc: "2.0",
-            method: "ui/notifications/tool-input",
-            params: { arguments: openArgs }
-          });
-          postToFrame({
-            jsonrpc: "2.0",
-            method: "ui/notifications/tool-result",
-            params: toolResult
-          });
+        try {
+          if (state.launch === "push") {
+            const openArgs = {};
+            if (state.tab) openArgs.tab = state.tab;
+            if (state.currency) openArgs.currency = state.currency;
+            postToFrame({
+              jsonrpc: "2.0",
+              method: "ui/notifications/tool-input",
+              params: { arguments: openArgs }
+            });
+            const toolResult = await invokeServerTool("open_financial_dashboard", openArgs, "host");
+            if (token !== activeRunToken) return;
+            postToFrame({
+              jsonrpc: "2.0",
+              method: "ui/notifications/tool-result",
+              params: toolResult
+            });
+          }
+        } finally {
+          if (token === activeRunToken) {
+            state.initialized = true;
+            syncChrome();
+          }
         }
-        if (token !== activeRunToken) return;
-        state.initialized = true;
-        syncChrome();
         return;
       }
 
@@ -871,25 +1083,73 @@ HOST_SHELL_HTML = """<!doctype html>
       setTheme(state.theme === "dark" ? "light" : "dark");
     });
 
+    let lastVpnCountry = vpnSelect.value;
+
     vpnSelect.addEventListener("change", async () => {
-      const val = vpnSelect.value || null;
-      await fetch("/api/harness/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ip_country: val })
-      });
-      recordTimeline("harness/config", { ip_country: val });
+      const nextValue = vpnSelect.value;
+      const val = nextValue || null;
+      try {
+        const resp = await fetch("/api/harness/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ip_country: val })
+        });
+        if (!resp.ok) {
+          let errDetail = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json();
+            if (errJson && typeof errJson.error === "string") errDetail = errJson.error;
+          } catch {
+            // ignore non-JSON error body
+          }
+          vpnSelect.value = lastVpnCountry;
+          recordTimeline("harness/config (error)", { ip_country: val, status: resp.status, error: errDetail });
+          return;
+        }
+        lastVpnCountry = nextValue;
+        recordTimeline("harness/config", { ip_country: val });
+      } catch (err) {
+        vpnSelect.value = lastVpnCountry;
+        recordTimeline("harness/config (error)", { ip_country: val, error: String(err) });
+      }
     });
 
     async function triggerReset(seedExtras) {
-      const ipCountry = vpnSelect.value || null;
-      await fetch("/api/harness/reset", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "demo", seed_extras: seedExtras, ip_country: ipCountry })
-      });
-      clearEvents();
-      reloadFrame();
+      const selectedVpn = vpnSelect.value;
+      const ipCountry = selectedVpn || null;
+      const boolSeedExtras = Boolean(seedExtras);
+      try {
+        const resp = await fetch("/api/harness/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "demo", seed_extras: boolSeedExtras, ip_country: ipCountry })
+        });
+        if (!resp.ok) {
+          let errDetail = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json();
+            if (errJson && typeof errJson.error === "string") errDetail = errJson.error;
+          } catch {
+            // ignore non-JSON error body
+          }
+          recordTimeline("harness/reset (error)", {
+            seed_extras: boolSeedExtras,
+            ip_country: ipCountry,
+            status: resp.status,
+            error: errDetail
+          });
+          return;
+        }
+        lastVpnCountry = selectedVpn;
+        clearEvents();
+        reloadFrame();
+      } catch (err) {
+        recordTimeline("harness/reset (error)", {
+          seed_extras: boolSeedExtras,
+          ip_country: ipCountry,
+          error: String(err)
+        });
+      }
     }
 
     resetBtn.addEventListener("click", () => {
@@ -993,8 +1253,16 @@ async def _seed_demo_extras(state: HarnessState) -> None:
     )
 
 
-def create_harness_app(*, allow_fallback: bool = False) -> tuple[Starlette, HarnessState]:
+def create_harness_app(
+    *,
+    allow_fallback: bool = False,
+    host: str | None = None,
+    port: int | None = None,
+) -> tuple[Starlette, HarnessState]:
     """Build an isolated Starlette MCP App host harness and its runtime state."""
+    validated_host = _validate_loopback_host(host) if host is not None else None
+    validated_port = _validate_port(port) if port is not None else None
+
     temp_dir = tempfile.TemporaryDirectory(prefix="fp-demo-harness-")
     secrets = MemorySecretStore()
     ip_checker = _StubIpCountryChecker(country="US")
@@ -1091,7 +1359,13 @@ def create_harness_app(*, allow_fallback: bool = False) -> tuple[Starlette, Harn
                 status_code=400,
             )
 
-        seed_extras = bool(body.get("seed_extras", False))
+        raw_seed_extras = body.get("seed_extras", False)
+        if not isinstance(raw_seed_extras, bool):
+            return JSONResponse(
+                {"error": "seed_extras must be a JSON boolean."},
+                status_code=400,
+            )
+        seed_extras = raw_seed_extras
         ip_raw = body["ip_country"] if "ip_country" in body else "US"
         try:
             ip_country = _normalize_ip_country(ip_raw)
@@ -1254,6 +1528,13 @@ def create_harness_app(*, allow_fallback: bool = False) -> tuple[Starlette, Harn
             Route("/app/dashboard.html", dashboard_html, methods=["GET"]),
             Route("/api/mcp/call-tool", call_tool, methods=["POST"]),
         ],
+        middleware=[
+            Middleware(
+                _LoopbackSecurityMiddleware,
+                bound_host=validated_host,
+                bound_port=validated_port,
+            )
+        ],
         lifespan=lifespan,
     )
     return app, state
@@ -1274,7 +1555,7 @@ def cli(argv: list[str] | None = None) -> None:
         "--port",
         type=int,
         default=8765,
-        help="TCP port to bind on loopback (default: 8765)",
+        help="TCP port to bind on loopback (1-65535, default: 8765)",
     )
     parser.add_argument(
         "--no-open",
@@ -1290,14 +1571,16 @@ def cli(argv: list[str] | None = None) -> None:
 
     try:
         host = _validate_loopback_host(args.host)
+        port = _validate_port(args.port)
     except ValueError as exc:
         parser.error(str(exc))
 
-    if not (0 <= args.port <= 65535):
-        parser.error("--port must be between 0 and 65535")
-
-    app, state = create_harness_app(allow_fallback=args.allow_fallback)
-    url = _format_harness_url(host, args.port)
+    app, state = create_harness_app(
+        allow_fallback=args.allow_fallback,
+        host=host,
+        port=port,
+    )
+    url = _format_harness_url(host, port)
 
     if not args.no_open:
         timer = threading.Timer(0.8, lambda: webbrowser.open(url))
@@ -1305,7 +1588,7 @@ def cli(argv: list[str] | None = None) -> None:
         timer.start()
 
     try:
-        uvicorn.run(app, host=host, port=args.port, log_level="warning")
+        uvicorn.run(app, host=host, port=port, log_level="warning")
     finally:
         state.close()
 
