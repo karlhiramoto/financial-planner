@@ -1325,3 +1325,142 @@ async def test_legacy_config_session_id_migration_and_demo_mode_keyring_isolatio
     assert spy_live.mutations == []
     assert spy_live.get_secret("demo_ibkr", "token") == "real-live-token-never-touch"
 
+
+@pytest.mark.asyncio
+async def test_deep_review_api_base_pinning_config_allowlist_reserved_slugs_and_retryable_csrf(
+    tmp_path: Path,
+) -> None:
+    """Regression tests for H1 (api_base_url pinning + config allowlist), M6 (save-time validation), H6 (reserved slugs), M11 (retryable /sessions 503)."""
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+    captured_state: dict[str, str] = {}
+    session_attempts = {"n": 0}
+
+    def eb_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/aspsps":
+            return httpx.Response(200, json={"aspsps": [{"name": "Openbank", "country": "ES"}]})
+        if request.method == "POST" and request.url.path == "/auth":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_state["state"] = body["state"]
+            return httpx.Response(200, json={"url": "https://tilasto.enablebanking.example/sca/ob"})
+        if request.method == "POST" and request.url.path == "/sessions":
+            session_attempts["n"] += 1
+            if session_attempts["n"] == 1:
+                return httpx.Response(503, text="Upstream bank timeout")
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": "sess-retry-ok",
+                    "access": {"valid_until": "2027-07-01T00:00:00.987654321+00:00"},
+                    "accounts": [],
+                },
+            )
+        return httpx.Response(404)
+
+    secrets = MemorySecretStore()
+    eb_conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(eb_handler))
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=secrets, connector_overrides=[eb_conn])
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "app-pin-1")
+    secrets.set_secret("enable_banking", "redirect_url", "https://callback.example/")
+
+    # H1: Reject attacker api_base_url & unknown config keys; M6: reject bad tx_lookback_days at save time
+    with pytest.raises(Exception, match="not permitted"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"api_base_url": "https://attacker.example"},
+                }
+            },
+        )
+    with pytest.raises(Exception, match="Unsupported config key"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"evil_unknown_key": "x"},
+                }
+            },
+        )
+    with pytest.raises(Exception, match="tx_lookback_days"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "openbank_es",
+                    "name": "Openbank",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                    "config": {"tx_lookback_days": "abc"},
+                }
+            },
+        )
+
+    # H6: Cannot create new institution with reserved shared keyring slug `enable_banking` or `gdrive_oauth`
+    with pytest.raises(Exception, match="reserved"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "enable_banking",
+                    "name": "Shared Draft",
+                    "connector_type": "enable_banking",
+                    "country_group": "ES",
+                }
+            },
+        )
+
+    # Create valid bank + a non-EB bank, plus pre-seed a legacy `enable_banking` row directly in SQLite
+    await mcp.call_tool(
+        "app_add_institution",
+        {"payload": {"mode": "create", "id": "openbank_es", "name": "Openbank", "connector_type": "enable_banking", "country_group": "ES"}},
+    )
+    await mcp.call_tool(
+        "app_add_institution",
+        {"payload": {"mode": "create", "id": "us_manual", "name": "US Manual", "connector_type": "manual", "country_group": "US"}},
+    )
+    # H1: list_aspsps rejects non-enable_banking institution_id
+    with pytest.raises(Exception, match="not 'enable_banking'"):
+        await mcp.call_tool("app_enable_banking_list_aspsps", {"country": "ES", "institution_id": "us_manual"})
+
+    # H6: Deleting legacy `enable_banking` row with delete_credentials=True is REFUSED while `openbank_es` exists!
+    runtime.repo.upsert_institution(
+        {"id": "enable_banking", "name": "Old Draft", "connector_type": "enable_banking", "country_group": "ES"}
+    )
+    with pytest.raises(Exception, match="Cannot delete shared 'enable_banking'"):
+        await mcp.call_tool("app_delete_institution", {"institution_id": "enable_banking", "delete_credentials": True})
+    assert secrets.has_secret("enable_banking", "private_key_pem")  # Shared key protected!
+    # Deleting legacy draft with delete_credentials=False succeeds cleanly and keeps shared key intact!
+    del_draft = await mcp.call_tool("app_delete_institution", {"institution_id": "enable_banking", "delete_credentials": False})
+    assert del_draft.structured_content["status"] == "deleted"
+    assert secrets.has_secret("enable_banking", "private_key_pem")
+
+    # M11 + M8: Transient HTTP 503 on /sessions releases pending CSRF state so immediate retry succeeds!
+    await mcp.call_tool("app_enable_banking_start_auth", {"institution_id": "openbank_es", "aspsp_name": "Openbank"})
+    cb_url = f"https://callback.example/?code=retryCode1&state={captured_state['state']}"
+    with pytest.raises(Exception, match="503"):
+        await mcp.call_tool("app_enable_banking_complete_auth", {"institution_id": "openbank_es", "callback_url_or_code": cb_url})
+    retry_res = await mcp.call_tool("app_enable_banking_complete_auth", {"institution_id": "openbank_es", "callback_url_or_code": cb_url})
+    assert retry_res.structured_content["status"] == "authorized"
+    assert retry_res.structured_content["consent_expires_at"] == "2027-07-01T00:00:00Z"
+    assert secrets.get_secret("openbank_es", "session_id") == "sess-retry-ok"
+
+

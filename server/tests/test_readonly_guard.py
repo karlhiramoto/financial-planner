@@ -45,6 +45,18 @@ def run_guard(payload: dict | str) -> dict:
         "mcp_bank_transfer_funds",
         "mcp_financial_planner_delete_account",
         "mcp_financial_planner_delete-account",
+        # C2 regression vectors: remote broker `app_*` and compound read-prefix bypasses MUST be denied!
+        "mcp_robinhood_app_create_order",
+        "mcp_ibkr_app_buy_stock",
+        "mcp_schwab_app_send_payment",
+        "mcp_ibkr_app_transfer_funds",
+        "mcp_enable_banking_app_open_position",
+        "mcp_ibkr_get_and_create_order",
+        "mcp_bank_simulate_then_send_wire",
+        "mcp_ibkr_list_and_buy_stock",
+        "mcp_ibkr_fetch_buy_stock",
+        "mcp_robinhood_get_sell_shares",
+        "mcp_financial_planner_app_create_order",
     ],
 )
 def test_blocks_financial_write_tools(tool_name: str) -> None:

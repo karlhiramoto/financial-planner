@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import secrets as py_secrets
 import sys
 import threading
 import time
@@ -37,11 +38,13 @@ from .connectors.enable_banking import (
     MAX_PSD2_CONSENT_DAYS,
     SHARED_ENABLE_BANKING_SECRET_ID,
     EnableBankingConnector,
+    EnableBankingSessionExchangeError,
     exchange_enable_banking_session,
     list_enable_banking_aspsps,
     parse_enable_banking_callback,
     resolve_enable_banking_credentials,
     start_enable_banking_ais_auth,
+    validate_enable_banking_api_base,
     validate_enable_banking_app_id,
     validate_enable_banking_aspsp_name,
 )
@@ -57,7 +60,7 @@ from .connectors.schwab import SchwabApiConnector, SchwabMcpConnector
 from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tmoap_holdings_json
 from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
-from .db.repository import LedgerRepository
+from .db.repository import LedgerRepository, normalize_iso_utc
 from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
 from .engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
@@ -114,11 +117,29 @@ DASHBOARD_META: dict[str, Any] = {
 }
 
 APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
-PENDING_EB_AUTH_TTL_SECONDS = 900.0
+PENDING_EB_AUTH_TTL_SECONDS = 1800.0
 MAX_PENDING_EB_AUTH_ENTRIES = 64
 NON_ASPSP_COUNTRY_GROUPS = frozenset({"EU", "US", "GLOBAL"})
+RESERVED_SHARED_CREDENTIAL_SLUGS = frozenset({SHARED_ENABLE_BANKING_SECRET_ID, "gdrive_oauth"})
 MODEL_PUBLIC_CONFIG_KEYS = frozenset({"aspsp_name", "aspsp_country", "query_id", "tx_lookback_days"})
 UI_EDITABLE_CONFIG_KEYS = MODEL_PUBLIC_CONFIG_KEYS | frozenset({"application_id", "app_id", "redirect_url", "mcp_url"})
+ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
+    "enable_banking": frozenset(
+        {"application_id", "app_id", "aspsp_name", "aspsp_country", "redirect_url", "tx_lookback_days", "api_base_url"}
+    ),
+    "ibkr_flex": frozenset({"query_id", "base_url", "api_base_url"}),
+    "ibkr_mcp": frozenset({"mcp_url", "oauth_token_url"}),
+    "robinhood_mcp": frozenset({"mcp_url", "oauth_token_url"}),
+    "schwab_api": frozenset({"base_url", "api_base_url", "oauth_token_url"}),
+    "schwab_mcp": frozenset({"mcp_url", "oauth_token_url"}),
+    "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
+    "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
+    "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
+    "browser_fallback": frozenset({"parser_hint"}),
+    "sheets_bootstrap": frozenset({"spreadsheet_label"}),
+    "market_data": frozenset(),
+    "manual": frozenset(),
+}
 KNOWN_INSTITUTION_SECRET_FIELDS: tuple[str, ...] = (
     "token",
     "private_key_pem",
@@ -307,7 +328,8 @@ class AppRuntime:
         self._ip_checker = ip_checker
         self._connector_overrides = list(connector_overrides or [])
         self._pending_eb_auth_lock = threading.Lock()
-        self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float]] = {}
+        # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
+        self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
 
         # Live storage (never wiped by demo mode!)
         self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
@@ -443,33 +465,57 @@ class AppRuntime:
         now = time.monotonic()
         key = (self.demo, institution_id)
         with self._pending_eb_auth_lock:
-            expired = [k for k, (_, _, exp) in self._pending_eb_auth.items() if exp <= now]
+            expired = [k for k, (_, _, exp, _) in self._pending_eb_auth.items() if exp <= now]
             for k in expired:
                 self._pending_eb_auth.pop(k, None)
             if len(self._pending_eb_auth) >= MAX_PENDING_EB_AUTH_ENTRIES and key not in self._pending_eb_auth:
                 oldest = min(self._pending_eb_auth.items(), key=lambda kv: kv[1][2])[0]
                 self._pending_eb_auth.pop(oldest, None)
-            self._pending_eb_auth[key] = (state, valid_until, now + PENDING_EB_AUTH_TTL_SECONDS)
+            self._pending_eb_auth[key] = (state, valid_until, now + PENDING_EB_AUTH_TTL_SECONDS, None)
 
-    def consume_pending_eb_auth(self, institution_id: str, received_state: str) -> str | None:
+    def acquire_pending_eb_auth(self, institution_id: str, received_state: str) -> tuple[str | None, str]:
+        """Verify CSRF state and lease the pending auth entry in-flight (blocks concurrent replay while allowing retry on timeout)."""
         now = time.monotonic()
         key = (self.demo, institution_id)
         with self._pending_eb_auth_lock:
-            expired = [k for k, (_, _, exp) in self._pending_eb_auth.items() if exp <= now]
+            expired = [k for k, (_, _, exp, _) in self._pending_eb_auth.items() if exp <= now]
             for k in expired:
                 self._pending_eb_auth.pop(k, None)
             entry = self._pending_eb_auth.get(key)
             if entry is None:
                 raise ValueError(
                     "No active Enable Banking authorization session found for this institution "
-                    "(or it expired after 15 minutes). Generate a fresh bank login link and try again."
+                    "(or it expired after 30 minutes). Generate a fresh bank login link and try again."
                 )
-            if not received_state or not hmac.compare_digest(received_state, entry[0]):
+            expected_state, valid_until, expires_at, active_lease = entry
+            if not received_state or not hmac.compare_digest(received_state, expected_state):
                 raise ValueError(
                     "Callback 'state' mismatch — make sure you pasted the redirect URL for this institution."
                 )
-            self._pending_eb_auth.pop(key, None)
-            return entry[1]
+            if active_lease is not None:
+                raise ValueError("Authorization completion is already in progress for this institution.")
+            lease_token = py_secrets.token_hex(8)
+            self._pending_eb_auth[key] = (expected_state, valid_until, expires_at, lease_token)
+            return valid_until, lease_token
+
+    def commit_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
+        key = (self.demo, institution_id)
+        with self._pending_eb_auth_lock:
+            entry = self._pending_eb_auth.get(key)
+            if entry is not None and entry[3] == lease_token:
+                self._pending_eb_auth.pop(key, None)
+
+    def release_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
+        key = (self.demo, institution_id)
+        with self._pending_eb_auth_lock:
+            entry = self._pending_eb_auth.get(key)
+            if entry is not None and entry[3] == lease_token:
+                self._pending_eb_auth[key] = (entry[0], entry[1], entry[2], None)
+
+    def consume_pending_eb_auth(self, institution_id: str, received_state: str) -> str | None:
+        valid_until, lease = self.acquire_pending_eb_auth(institution_id, received_state)
+        self.commit_pending_eb_auth(institution_id, lease)
+        return valid_until
 
     def clear_pending_eb_auth(self, institution_id: str) -> None:
         with self._pending_eb_auth_lock:
@@ -1345,16 +1391,6 @@ def create_server(
         mode = payload.get("mode")
         if mode is not None and mode not in {"create", "update"}:
             raise ValueError("mode must be 'create' or 'update'.")
-        existing = runtime.repo.get_institution(raw_id)
-        if mode == "create" and existing is not None:
-            raise ValueError(f"Institution '{raw_id}' already exists. Use Edit to update it or pick a different slug.")
-        if mode == "update" and existing is None:
-            raise ValueError(f"Institution '{raw_id}' not found.")
-        if existing is not None and connector_type != existing["connector_type"]:
-            raise ValueError(
-                f"Cannot change connector_type of existing institution '{raw_id}' "
-                f"from '{existing['connector_type']}' to '{connector_type}'."
-            )
 
         portal_url = _validate_portal_url(payload.get("portal_url"))
         raw_cfg = payload.get("config")
@@ -1363,104 +1399,162 @@ def create_server(
         if not isinstance(raw_cfg, dict):
             raise ValueError("Institution config must be a JSON object.")
 
-        # On updates, merge supplied config keys over the server's canonical config so concurrent
-        # metadata updates (e.g. from start_auth) are preserved while explicit empty/None values clear keys.
-        eb_session_to_store: str | None = None
-        if existing is not None:
-            cleaned_cfg: dict[str, Any] = dict(existing.get("config") or {})
-            if existing["connector_type"] == "enable_banking":
-                legacy_sess = str(cleaned_cfg.pop("session_id", "") or "").strip()
-                if legacy_sess and not runtime.secrets.has_secret(raw_id, "session_id"):
-                    eb_session_to_store = legacy_sess
-            for k, v in raw_cfg.items():
-                if connector_type == "enable_banking" and k == "session_id":
-                    sess_val = str(v or "").strip()
-                    if sess_val:
-                        eb_session_to_store = sess_val
-                    continue
-                if v is None or (isinstance(v, str) and not v.strip()):
-                    cleaned_cfg.pop(k, None)
-                else:
-                    cleaned_cfg[k] = v
-        else:
-            cleaned_cfg = {}
-            for k, v in raw_cfg.items():
-                if connector_type == "enable_banking" and k == "session_id":
-                    sess_val = str(v or "").strip()
-                    if sess_val:
-                        eb_session_to_store = sess_val
-                    continue
-                if v is not None and not (isinstance(v, str) and not v.strip()):
-                    cleaned_cfg[k] = v
-
-        for url_key in ("mcp_url", "base_url", "api_base_url", "oauth_token_url", "redirect_url"):
-            if cleaned_cfg.get(url_key):
-                cleaned_cfg[url_key] = validate_secure_endpoint_url(
-                    str(cleaned_cfg[url_key]), allow_localhost=True
-                )
-            elif url_key in cleaned_cfg:
-                cleaned_cfg.pop(url_key, None)
-
-        if connector_type == "enable_banking":
-            for app_key in ("application_id", "app_id"):
-                if cleaned_cfg.get(app_key):
-                    cleaned_cfg[app_key] = validate_enable_banking_app_id(str(cleaned_cfg[app_key]))
-                elif app_key in cleaned_cfg:
-                    cleaned_cfg.pop(app_key, None)
-            if cleaned_cfg.get("aspsp_country"):
-                cc = str(cleaned_cfg["aspsp_country"]).strip().upper()
-                if len(cc) != 2 or not cc.isalpha():
-                    raise ValueError("aspsp_country must be a 2-letter ISO-3166 country code (e.g. 'ES').")
-                cleaned_cfg["aspsp_country"] = cc
-            elif "aspsp_country" in cleaned_cfg:
-                cleaned_cfg.pop("aspsp_country", None)
-            if cleaned_cfg.get("aspsp_name"):
-                cleaned_cfg["aspsp_name"] = validate_enable_banking_aspsp_name(str(cleaned_cfg["aspsp_name"]))
-            elif "aspsp_name" in cleaned_cfg:
-                cleaned_cfg.pop("aspsp_name", None)
-            cleaned_cfg.pop("session_id", None)
+        allowed_keys = ALLOWED_CONFIG_KEYS_BY_CONNECTOR.get(connector_type, frozenset())
+        allowed_input_keys = allowed_keys | ({"session_id"} if connector_type == "enable_banking" else set())
+        unknown_keys = sorted(str(k) for k in raw_cfg.keys() if k not in allowed_input_keys)
+        if unknown_keys:
+            raise ValueError(
+                f"Unsupported config key(s) for connector '{connector_type}': {', '.join(unknown_keys)}."
+            )
 
         country_group = str(payload.get("country_group") or "GLOBAL").strip().upper()
-        if country_group == "GLOBAL":
-            require_vpn = False
-        elif "require_vpn_match" in payload:
-            require_vpn = _parse_strict_bool(payload["require_vpn_match"], field="require_vpn_match")
-        else:
-            require_vpn = bool(existing["require_vpn_match"]) if existing is not None else False
-
-        enabled_val = (
-            _parse_strict_bool(payload["enabled"], field="enabled")
-            if "enabled" in payload
-            else (bool(existing["enabled"]) if existing is not None else True)
-        )
         if "sync_cadence_hours" in payload:
             raw_cadence = payload["sync_cadence_hours"]
             if isinstance(raw_cadence, str):
                 raise ValueError("sync_cadence_hours must be an integer between 1 and 8760.")
-            cadence_val = _parse_int_range(
+            explicit_cadence: int | None = _parse_int_range(
                 raw_cadence, field="sync_cadence_hours", default=24, min_val=1, max_val=8760
             )
         else:
-            cadence_val = int(existing["sync_cadence_hours"]) if existing is not None else 24
+            explicit_cadence = None
 
-        # Persist keyring session before stripping/overwriting config_json so legacy sessions are never lost.
-        if eb_session_to_store:
-            runtime.secrets.set_secret(raw_id, "session_id", eb_session_to_store)
-
-        runtime.repo.upsert_institution(
-            {
-                "id": raw_id,
-                "name": name,
-                "connector_type": connector_type,
-                "country_group": country_group,
-                "require_vpn_match": require_vpn,
-                "enabled": enabled_val,
-                "sync_cadence_hours": cadence_val,
-                "portal_url": portal_url,
-                "config_json": json.dumps(cleaned_cfg),
-            },
-            preserve_null_portal_url=("portal_url" not in payload),
+        explicit_vpn = (
+            False
+            if country_group == "GLOBAL"
+            else (_parse_strict_bool(payload["require_vpn_match"], field="require_vpn_match") if "require_vpn_match" in payload else None)
         )
+        explicit_enabled = (
+            _parse_strict_bool(payload["enabled"], field="enabled") if "enabled" in payload else None
+        )
+
+        # Atomic read-merge-validate-write inside BEGIN IMMEDIATE (prevents concurrent clobber with start_auth/edits)
+        with runtime.repo.immediate_transaction() as conn:
+            existing = runtime.repo.get_institution(raw_id, conn=conn)
+            if mode == "create" and existing is not None:
+                raise ValueError(f"Institution '{raw_id}' already exists. Use Edit to update it or pick a different slug.")
+            if mode == "update" and existing is None:
+                raise ValueError(f"Institution '{raw_id}' not found.")
+            if existing is None and raw_id in RESERVED_SHARED_CREDENTIAL_SLUGS:
+                raise ValueError(
+                    f"Slug '{raw_id}' is reserved for shared OS Keyring credentials. "
+                    "Use a per-bank slug (e.g. 'openbank_es', 'revolut_es', 'kutxabank_es')."
+                )
+            if existing is not None and connector_type != existing["connector_type"]:
+                raise ValueError(
+                    f"Cannot change connector_type of existing institution '{raw_id}' "
+                    f"from '{existing['connector_type']}' to '{connector_type}'."
+                )
+
+            eb_session_to_store: str | None = None
+            if existing is not None:
+                cleaned_cfg: dict[str, Any] = dict(existing.get("config") or {})
+                if existing["connector_type"] == "enable_banking":
+                    legacy_sess = str(cleaned_cfg.pop("session_id", "") or "").strip()
+                    if legacy_sess and not runtime.secrets.has_secret(raw_id, "session_id"):
+                        eb_session_to_store = legacy_sess
+                for k, v in raw_cfg.items():
+                    if connector_type == "enable_banking" and k == "session_id":
+                        sess_val = str(v or "").strip()
+                        if sess_val:
+                            eb_session_to_store = sess_val
+                        continue
+                    if v is None or (isinstance(v, str) and not v.strip()):
+                        cleaned_cfg.pop(k, None)
+                    else:
+                        cleaned_cfg[k] = v
+            else:
+                cleaned_cfg = {}
+                for k, v in raw_cfg.items():
+                    if connector_type == "enable_banking" and k == "session_id":
+                        sess_val = str(v or "").strip()
+                        if sess_val:
+                            eb_session_to_store = sess_val
+                        continue
+                    if v is not None and not (isinstance(v, str) and not v.strip()):
+                        cleaned_cfg[k] = v
+
+            # Validate per-key types, URLs, and host constraints eagerly at save time
+            for url_key in ("mcp_url", "base_url", "api_base_url", "oauth_token_url", "redirect_url"):
+                if cleaned_cfg.get(url_key):
+                    if connector_type == "enable_banking" and url_key == "api_base_url":
+                        cleaned_cfg[url_key] = validate_enable_banking_api_base(str(cleaned_cfg[url_key]))
+                    else:
+                        cleaned_cfg[url_key] = validate_secure_endpoint_url(
+                            str(cleaned_cfg[url_key]), allow_localhost=True
+                        )
+                elif url_key in cleaned_cfg:
+                    cleaned_cfg.pop(url_key, None)
+
+            for days_key in ("tx_lookback_days", "lookback_days"):
+                if days_key in cleaned_cfg:
+                    raw_days = cleaned_cfg[days_key]
+                    if isinstance(raw_days, str) and not raw_days.strip():
+                        cleaned_cfg.pop(days_key, None)
+                    else:
+                        cleaned_cfg[days_key] = _parse_int_range(
+                            raw_days, field=days_key, default=90, min_val=1, max_val=730
+                        )
+
+            if "query_id" in cleaned_cfg:
+                qid = str(cleaned_cfg["query_id"]).strip()
+                if not qid or len(qid) > 64 or re.search(r"[\x00-\x1f\x7f-\x9f]", qid):
+                    raise ValueError("query_id must be a non-empty string (<= 64 chars, no control characters).")
+                cleaned_cfg["query_id"] = qid
+
+            if connector_type == "enable_banking":
+                for app_key in ("application_id", "app_id"):
+                    if cleaned_cfg.get(app_key):
+                        cleaned_cfg[app_key] = validate_enable_banking_app_id(str(cleaned_cfg[app_key]))
+                    elif app_key in cleaned_cfg:
+                        cleaned_cfg.pop(app_key, None)
+                if cleaned_cfg.get("aspsp_country"):
+                    cc = str(cleaned_cfg["aspsp_country"]).strip().upper()
+                    if len(cc) != 2 or not cc.isalpha():
+                        raise ValueError("aspsp_country must be a 2-letter ISO-3166 country code (e.g. 'ES').")
+                    cleaned_cfg["aspsp_country"] = cc
+                elif "aspsp_country" in cleaned_cfg:
+                    cleaned_cfg.pop("aspsp_country", None)
+                if cleaned_cfg.get("aspsp_name"):
+                    cleaned_cfg["aspsp_name"] = validate_enable_banking_aspsp_name(str(cleaned_cfg["aspsp_name"]))
+                elif "aspsp_name" in cleaned_cfg:
+                    cleaned_cfg.pop("aspsp_name", None)
+                cleaned_cfg.pop("session_id", None)
+
+            require_vpn = (
+                explicit_vpn
+                if explicit_vpn is not None
+                else (bool(existing["require_vpn_match"]) if existing is not None else False)
+            )
+            enabled_val = (
+                explicit_enabled
+                if explicit_enabled is not None
+                else (bool(existing["enabled"]) if existing is not None else True)
+            )
+            cadence_val = (
+                explicit_cadence
+                if explicit_cadence is not None
+                else (int(existing["sync_cadence_hours"]) if existing is not None else 24)
+            )
+
+            # Persist keyring session before stripping/overwriting config_json so legacy sessions are never lost.
+            if eb_session_to_store:
+                runtime.secrets.set_secret(raw_id, "session_id", eb_session_to_store)
+
+            runtime.repo.upsert_institution(
+                {
+                    "id": raw_id,
+                    "name": name,
+                    "connector_type": connector_type,
+                    "country_group": country_group,
+                    "require_vpn_match": require_vpn,
+                    "enabled": enabled_val,
+                    "sync_cadence_hours": cadence_val,
+                    "portal_url": portal_url,
+                    "config_json": json.dumps(cleaned_cfg),
+                },
+                conn=conn,
+                preserve_null_portal_url=("portal_url" not in payload),
+            )
         return {"status": "saved", "institution_id": raw_id}
 
     @mcp.tool(name="app_toggle_institution", meta=APP_ONLY_META)
@@ -1480,39 +1574,71 @@ def create_server(
             raise ValueError("institution_id is required.")
         if clean_id == "market_data_global":
             raise ValueError("Built-in 'market_data_global' cannot be deleted; disable it instead.")
+
+        existing = runtime.repo.get_institution(clean_id)
+        if existing is None:
+            return {
+                "status": "not_found",
+                "institution_id": clean_id,
+                "deleted_accounts": 0,
+                "session_cleared": False,
+                "credentials_deleted": False,
+                "custom_fields_not_enumerated": False,
+                "warnings": [],
+            }
+
+        # H6: Refuse deleting shared OS Keyring credentials for reserved slugs while dependent rows exist.
+        if delete_credentials and clean_id == SHARED_ENABLE_BANKING_SECRET_ID:
+            other_eb = [
+                i["id"]
+                for i in runtime.repo.list_institutions(enabled_only=False)
+                if i["connector_type"] == "enable_banking" and i["id"] != clean_id
+            ]
+            if other_eb:
+                raise ValueError(
+                    "Cannot delete shared 'enable_banking' OS Keyring credentials while other Enable Banking "
+                    f"institutions still exist ({', '.join(other_eb[:5])}). Uncheck 'Also delete credentials' "
+                    "or remove those institutions first."
+                )
+        if delete_credentials and clean_id == "gdrive_oauth" and runtime.profile.gdrive_folders:
+            raise ValueError(
+                "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
+            )
+
+        # M7: Clear per-institution session_id BEFORE committing DB deletion so re-creating the slug
+        # never silently inherits an old session (and track honestly whether session cleanup succeeded).
+        warnings: list[str] = []
+        session_cleared = True
+        try:
+            runtime.secrets.delete_secret(clean_id, "session_id")
+        except PasswordDeleteError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            session_cleared = False
+            warnings.append(f"Could not delete keyring entry '{clean_id}:session_id': {type(exc).__name__}")
+
         deleted, deleted_accounts = runtime.repo.delete_institution(clean_id)
         runtime.clear_pending_eb_auth(clean_id)
 
-        warnings: list[str] = []
-        if deleted:
-            # Always clear per-institution session_id so re-creating the same slug never inherits a stale session.
-            # Never touches shared `enable_banking:private_key_pem` or `app_id` unless delete_credentials=True.
-            try:
-                runtime.secrets.delete_secret(clean_id, "session_id")
-            except PasswordDeleteError:
-                pass
-            except Exception as exc:  # noqa: BLE001
-                warnings.append(f"Could not delete keyring entry '{clean_id}:session_id': {type(exc).__name__}")
-
-            if delete_credentials:
-                for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
-                    if field_name == "session_id":
-                        continue
-                    try:
-                        runtime.secrets.delete_secret(clean_id, field_name)
-                    except PasswordDeleteError:
-                        pass
-                    except Exception as exc:  # noqa: BLE001
-                        warnings.append(
-                            f"Could not delete keyring entry '{clean_id}:{field_name}': {type(exc).__name__}"
-                        )
+        if deleted and delete_credentials:
+            for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
+                if field_name == "session_id":
+                    continue
+                try:
+                    runtime.secrets.delete_secret(clean_id, field_name)
+                except PasswordDeleteError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    warnings.append(
+                        f"Could not delete keyring entry '{clean_id}:{field_name}': {type(exc).__name__}"
+                    )
         if deleted and deleted_accounts > 0:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return {
             "status": "deleted" if deleted else "not_found",
             "institution_id": clean_id,
             "deleted_accounts": deleted_accounts,
-            "session_cleared": bool(deleted),
+            "session_cleared": bool(deleted and session_cleared),
             "credentials_deleted": bool(deleted and delete_credentials and not warnings),
             "custom_fields_not_enumerated": bool(deleted and delete_credentials),
             "warnings": warnings,
@@ -1526,6 +1652,8 @@ def create_server(
         """List available Enable Banking AIS banks (ASPSPs) for a 2-letter EU country code."""
         inst_slug = str(institution_id or SHARED_ENABLE_BANKING_SECRET_ID).strip()
         inst = runtime.repo.get_institution(inst_slug) if institution_id else None
+        if inst is not None and inst["connector_type"] != "enable_banking":
+            raise ValueError(f"Institution '{inst_slug}' uses connector '{inst['connector_type']}', not 'enable_banking'.")
         cfg = (inst.get("config") or {}) if inst else {}
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, inst_slug, cfg)
         if not private_key_pem or not app_id:
@@ -1533,7 +1661,7 @@ def create_server(
                 "Enable Banking 'private_key_pem' and 'app_id' are required in OS Keyring "
                 "(store once under slug 'enable_banking' to share across all EU banks)."
             )
-        api_base = str(cfg.get("api_base_url") or DEFAULT_ENABLE_BANKING_API_BASE)
+        api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
         aspsps = await list_enable_banking_aspsps(
             app_id,
             private_key_pem,
@@ -1590,7 +1718,7 @@ def create_server(
             )
 
         bounded_days = _parse_int_range(valid_days, field="valid_days", default=MAX_PSD2_CONSENT_DAYS, min_val=1, max_val=MAX_PSD2_CONSENT_DAYS)
-        api_base = str(cfg.get("api_base_url") or DEFAULT_ENABLE_BANKING_API_BASE)
+        api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
         auth_res = await start_enable_banking_ais_auth(
             app_id,
             private_key_pem,
@@ -1603,34 +1731,33 @@ def create_server(
             http_transport=runtime.get_enable_banking_transport(),
         )
 
-        runtime.store_pending_eb_auth(clean_id, auth_res["state"], auth_res["valid_until"])
-
         # Re-read latest config_json inside an immediate write transaction so concurrent institution
-        # edits made during the network request are never clobbered. Only persist redirect_url when
-        # explicitly supplied by the caller (never copy a keyring-sourced redirect_url into SQLite).
+        # edits or deletions made during the network request are respected without leaving orphan state.
         validated_explicit_redirect = (
             validate_secure_endpoint_url(explicit_redirect, allow_localhost=True) if explicit_redirect else None
         )
         with runtime.repo.immediate_transaction() as conn:
             row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is not None:
-                latest_cfg = json.loads(row["config_json"] or "{}")
-                latest_cfg["aspsp_name"] = auth_res["aspsp_name"]
-                latest_cfg["aspsp_country"] = auth_res["aspsp_country"]
-                if validated_explicit_redirect is not None:
-                    latest_cfg["redirect_url"] = validated_explicit_redirect
-                latest_cfg.pop("session_id", None)
-                conn.execute(
-                    "UPDATE institutions SET config_json = ? WHERE id = ?",
-                    (json.dumps(latest_cfg), clean_id),
-                )
+            if row is None:
+                raise ValueError(f"Institution '{clean_id}' was deleted while starting authorization.")
+            latest_cfg = json.loads(row["config_json"] or "{}")
+            latest_cfg["aspsp_name"] = auth_res["aspsp_name"]
+            latest_cfg["aspsp_country"] = auth_res["aspsp_country"]
+            if validated_explicit_redirect is not None:
+                latest_cfg["redirect_url"] = validated_explicit_redirect
+            latest_cfg.pop("session_id", None)
+            conn.execute(
+                "UPDATE institutions SET config_json = ? WHERE id = ?",
+                (json.dumps(latest_cfg), clean_id),
+            )
+            runtime.store_pending_eb_auth(clean_id, auth_res["state"], normalize_iso_utc(auth_res["valid_until"]))
 
         return {
             "institution_id": clean_id,
             "auth_url": auth_res["auth_url"],
             "aspsp_name": auth_res["aspsp_name"],
             "aspsp_country": auth_res["aspsp_country"],
-            "valid_until": auth_res["valid_until"],
+            "valid_until": normalize_iso_utc(auth_res["valid_until"]) or auth_res["valid_until"],
             "effective_valid_days": auth_res["effective_valid_days"],
             "max_consent_days": auth_res["max_consent_days"],
         }
@@ -1654,32 +1781,43 @@ def create_server(
             raise ValueError("Enable Banking 'private_key_pem' and 'app_id' are missing.")
 
         code, received_state = parse_enable_banking_callback(callback_url_or_code)
-        fallback_valid_until = runtime.consume_pending_eb_auth(clean_id, received_state)
+        fallback_valid_until, lease_token = runtime.acquire_pending_eb_auth(clean_id, received_state)
 
-        api_base = str(cfg.get("api_base_url") or DEFAULT_ENABLE_BANKING_API_BASE)
-        session_res = await exchange_enable_banking_session(
-            app_id,
-            private_key_pem,
-            code,
-            api_base_url=api_base,
-            http_transport=runtime.get_enable_banking_transport(),
-        )
+        api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
+        try:
+            session_res = await exchange_enable_banking_session(
+                app_id,
+                private_key_pem,
+                code,
+                api_base_url=api_base,
+                http_transport=runtime.get_enable_banking_transport(),
+            )
+        except EnableBankingSessionExchangeError as exc:
+            if exc.retryable:
+                runtime.release_pending_eb_auth(clean_id, lease_token)
+            else:
+                runtime.commit_pending_eb_auth(clean_id, lease_token)
+            raise ValueError(str(exc)) from exc
+        except Exception:
+            runtime.release_pending_eb_auth(clean_id, lease_token)
+            raise
 
-        # Store session_id strictly in OS Keyring (never plaintext in SQLite config_json).
-        runtime.secrets.set_secret(clean_id, "session_id", session_res["session_id"])
-        effective_valid_until = session_res["valid_until"] or fallback_valid_until
+        runtime.commit_pending_eb_auth(clean_id, lease_token)
+
+        effective_valid_until = normalize_iso_utc(session_res["valid_until"]) or normalize_iso_utc(fallback_valid_until)
         with runtime.repo.immediate_transaction() as conn:
-            # Update consent/sync metadata without clobbering concurrent config_json edits;
-            # only touch config_json if a legacy plaintext session_id was still present.
+            # Verify institution still exists before writing session_id to keyring (prevents orphan secrets)
             row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is not None:
-                latest_cfg = json.loads(row["config_json"] or "{}")
-                if "session_id" in latest_cfg:
-                    latest_cfg.pop("session_id", None)
-                    conn.execute(
-                        "UPDATE institutions SET config_json = ? WHERE id = ?",
-                        (json.dumps(latest_cfg), clean_id),
-                    )
+            if row is None:
+                raise ValueError(f"Institution '{clean_id}' was deleted while completing authorization.")
+            runtime.secrets.set_secret(clean_id, "session_id", session_res["session_id"])
+            latest_cfg = json.loads(row["config_json"] or "{}")
+            if "session_id" in latest_cfg:
+                latest_cfg.pop("session_id", None)
+                conn.execute(
+                    "UPDATE institutions SET config_json = ? WHERE id = ?",
+                    (json.dumps(latest_cfg), clean_id),
+                )
             conn.execute(
                 """
                 UPDATE institutions

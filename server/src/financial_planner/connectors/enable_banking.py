@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import os
 import re
 import secrets as py_secrets
 import time
@@ -23,22 +25,28 @@ from urllib.parse import parse_qs, quote, urlparse
 import httpx
 import jwt
 
-from ..db.repository import LedgerRepository, parse_iso_utc, utc_now_iso
+from ..db.repository import LedgerRepository, normalize_iso_utc, parse_iso_utc, utc_now_iso
 from ..secrets import SecretStore
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_ENABLE_BANKING_API_BASE = "https://api.enablebanking.com"
+ENABLE_BANKING_ALLOWED_HOSTS: tuple[str, ...] = ("api.enablebanking.com",)
 SHARED_ENABLE_BANKING_SECRET_ID = "enable_banking"
 MAX_PSD2_CONSENT_DAYS = 180
 CONSENT_EXPIRY_WARNING_DAYS = 14
 MAX_PAGINATION_PAGES = 20
 DEFAULT_LOOKBACK_DAYS = 90
 
-BALANCE_PRIORITY = ("CLBD", "ITBD", "XPCD", "PRCD", "INFO", "OPBD")
-LONG_DIGIT_OR_IBAN_RE = re.compile(r"\b(?:[A-Z]{2}\d{2}[A-Z0-9]{10,30}|\d{6,})\b")
+BALANCE_PRIORITY_STANDARD = ("CLBD", "ITBD", "XPCD", "CLAV", "ITAV", "PRCD", "INFO", "OPBD")
+BALANCE_PRIORITY_CREDIT_CARD = ("CLBD", "ITBD", "XPCD", "PRCD", "INFO", "OPBD")
+AVAILABLE_BALANCE_TYPES = frozenset({"ITAV", "CLAV", "FWAV"})
+LONG_DIGIT_OR_IBAN_RE = re.compile(
+    r"\b(?:[A-Za-z]{2}\d{2}[A-Za-z0-9]{10,30}|(?!(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\b)\d{6,})\b"
+)
 APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{3,128}\Z")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+EBIH_PREFIX = "ebih:"
 
 
 class EnableBankingAuthError(ValueError):
@@ -47,6 +55,35 @@ class EnableBankingAuthError(ValueError):
     def __init__(self, message: str, *, status_code: int) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class EnableBankingSessionExchangeError(ValueError):
+    """Raised when POST /sessions fails, carrying whether the failure is transient/retryable."""
+
+    def __init__(self, message: str, *, retryable: bool, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
+
+
+def validate_enable_banking_api_base(url: str | None) -> str:
+    """Validate Enable Banking API base URL, pinning host to api.enablebanking.com.
+
+    Localhost is allowed ONLY when `FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE=1` is explicitly set
+    for local development or integration testing.
+    """
+    raw = str(url or DEFAULT_ENABLE_BANKING_API_BASE).strip() or DEFAULT_ENABLE_BANKING_API_BASE
+    allow_local = os.environ.get("FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE", "").strip() == "1"
+    allowed_hosts = (
+        ENABLE_BANKING_ALLOWED_HOSTS + ("127.0.0.1", "localhost", "::1")
+        if allow_local
+        else ENABLE_BANKING_ALLOWED_HOSTS
+    )
+    return validate_secure_endpoint_url(
+        raw,
+        allow_localhost=allow_local,
+        allowed_host_suffixes=allowed_hosts,
+    ).rstrip("/")
 
 
 def validate_enable_banking_app_id(raw: str) -> str:
@@ -118,9 +155,12 @@ def _safe_float(raw: Any, default: float = 0.0) -> float:
     if raw is None or isinstance(raw, bool):
         return default
     try:
-        return float(str(raw).replace(",", "").strip())
+        val = float(str(raw).replace(",", "").strip())
     except ValueError:
         return default
+    if not math.isfinite(val):
+        return default
+    return val
 
 
 def _mask_text_account_numbers(text: str) -> str:
@@ -266,7 +306,7 @@ async def list_enable_banking_aspsps(
     cc = str(country or "").strip().upper()
     if len(cc) != 2 or not cc.isalpha():
         raise ValueError("country must be a 2-letter ISO-3166 country code (e.g. 'ES', 'DE').")
-    api_base = validate_secure_endpoint_url(api_base_url, allow_localhost=True).rstrip("/")
+    api_base = validate_enable_banking_api_base(api_base_url)
     token = build_enable_banking_jwt(application_id, private_key_pem)
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
@@ -294,8 +334,15 @@ async def list_enable_banking_aspsps(
         if not name:
             continue
         raw_max = item.get("maximum_consent_validity")
-        max_sec = int(raw_max) if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) and raw_max > 0 else None
-        max_days = max(1, min(MAX_PSD2_CONSENT_DAYS, max_sec // 86400)) if max_sec is not None else None
+        max_sec = (
+            int(raw_max)
+            if isinstance(raw_max, (int, float))
+            and not isinstance(raw_max, bool)
+            and math.isfinite(raw_max)
+            and raw_max > 0
+            else None
+        )
+        max_days = (min(MAX_PSD2_CONSENT_DAYS, max_sec // 86400) if max_sec >= 86400 else 0) if max_sec is not None else None
         raw_psu = item.get("psu_types")
         psu_types = [str(p).strip().lower() for p in raw_psu if str(p).strip()] if isinstance(raw_psu, list) else ["personal"]
         normalized.append(
@@ -326,7 +373,7 @@ async def start_enable_banking_ais_auth(
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Initiate a strictly read-only AIS bank authorization via Enable Banking POST /auth."""
-    api_base = validate_secure_endpoint_url(api_base_url, allow_localhost=True).rstrip("/")
+    api_base = validate_enable_banking_api_base(api_base_url)
     token = build_enable_banking_jwt(application_id, private_key_pem)
     headers = {
         "Authorization": f"Bearer {token}",
@@ -419,7 +466,7 @@ async def exchange_enable_banking_session(
     clean_code = str(code or "").strip()
     if not clean_code:
         raise ValueError("Authorization code is required.")
-    api_base = validate_secure_endpoint_url(api_base_url, allow_localhost=True).rstrip("/")
+    api_base = validate_enable_banking_api_base(api_base_url)
     token = build_enable_banking_jwt(application_id, private_key_pem)
     headers = {
         "Authorization": f"Bearer {token}",
@@ -433,13 +480,21 @@ async def exchange_enable_banking_session(
             resp.raise_for_status()
             body = resp.json()
     except httpx.HTTPStatusError as exc:
-        raise ValueError(
+        status = exc.response.status_code
+        retryable = status == 429 or status >= 500
+        raise EnableBankingSessionExchangeError(
             redact_secrets(
-                f"Enable Banking /sessions returned HTTP {exc.response.status_code}: {exc.response.text[:250]}"
-            )
+                f"Enable Banking /sessions returned HTTP {status}: {exc.response.text[:250]}"
+            ) or f"Enable Banking /sessions returned HTTP {status}",
+            retryable=retryable,
+            status_code=status,
         ) from exc
     except Exception as exc:  # noqa: BLE001
-        raise ValueError(redact_secrets(f"Enable Banking /sessions failed: {type(exc).__name__}: {exc}")) from exc
+        raise EnableBankingSessionExchangeError(
+            redact_secrets(f"Enable Banking /sessions failed: {type(exc).__name__}: {exc}")
+            or "Enable Banking /sessions failed",
+            retryable=True,
+        ) from exc
 
     if not isinstance(body, dict):
         raise ValueError("Enable Banking /sessions returned an unexpected response payload.")
@@ -447,14 +502,20 @@ async def exchange_enable_banking_session(
     if not session_id:
         raise ValueError("Enable Banking /sessions response did not contain a session_id.")
 
-    valid_until = (
+    raw_valid_until = (
         (body.get("access") or {}).get("valid_until")
         if isinstance(body.get("access"), dict)
         else None
     ) or body.get("valid_until")
+    valid_until = normalize_iso_utc(str(raw_valid_until)) if raw_valid_until else None
 
     accounts_summary: list[dict[str, str]] = []
     for raw_acct in body.get("accounts") or []:
+        if isinstance(raw_acct, str):
+            uid_s = raw_acct.strip()
+            if uid_s:
+                accounts_summary.append({"masked_id": mask_account_identifier(uid_s, prefix="acct") or "acct_****", "currency": "EUR", "account_type": "checking"})
+            continue
         if not isinstance(raw_acct, dict):
             continue
         uid = str(raw_acct.get("uid") or raw_acct.get("id") or "").strip()
@@ -489,21 +550,55 @@ def _classify_eb_account(raw_acct: dict[str, Any]) -> tuple[str, str]:
     return "checking", "cash"
 
 
-def _extract_eb_balance(balances_payload: dict[str, Any], account_type: str) -> tuple[float, str, str]:
+def _extract_eb_balance(
+    balances_payload: dict[str, Any],
+    account_type: str,
+) -> tuple[float | None, str | None, str | None, str | None, str | None]:
+    """Select the safest balance for an account, returning (value, currency, as_of, balance_type, warning).
+
+    - Never uses available-limit balance types (`ITAV`/`CLAV`/`FWAV`) for `credit_card` accounts,
+      which represent remaining credit limit rather than debt owed.
+    - Returns `value=None` (preserving the prior stored balance) when the bank returns no usable balance.
+    """
     balances = balances_payload.get("balances") if isinstance(balances_payload, dict) else None
     if not isinstance(balances, list) or not balances:
-        return 0.0, "EUR", utc_now_iso()[:10]
+        return None, None, None, None, "Bank returned no balances; preserved previous stored balance."
 
     by_type: dict[str, dict[str, Any]] = {}
+    first_non_av: dict[str, Any] | None = None
+    first_any: dict[str, Any] | None = None
     for b in balances:
         if isinstance(b, dict):
+            if first_any is None:
+                first_any = b
             btype = str(b.get("balance_type") or "").upper()
             by_type.setdefault(btype, b)
+            if first_non_av is None and btype not in AVAILABLE_BALANCE_TYPES:
+                first_non_av = b
 
-    chosen = next((by_type[bt] for bt in BALANCE_PRIORITY if bt in by_type), balances[0])
+    if account_type == "credit_card":
+        chosen = next((by_type[bt] for bt in BALANCE_PRIORITY_CREDIT_CARD if bt in by_type), first_non_av)
+        if chosen is None:
+            fallback_ccy = str(((first_any or {}).get("balance_amount") or {}).get("currency") or "").upper() or None
+            return (
+                None,
+                fallback_ccy,
+                None,
+                None,
+                "Credit card returned only available-limit balances (ITAV/CLAV/FWAV); preserved previous stored balance.",
+            )
+    else:
+        chosen = next((by_type[bt] for bt in BALANCE_PRIORITY_STANDARD if bt in by_type), first_any)
+        if chosen is None:
+            return None, None, None, None, "Bank returned no valid balance entries; preserved previous stored balance."
+
+    chosen_type = str(chosen.get("balance_type") or "").upper() or None
     bal_amt = chosen.get("balance_amount") or {}
-    raw_val = _safe_float(bal_amt.get("amount"), 0.0)
-    ccy = str(bal_amt.get("currency") or "EUR").upper()
+    raw_val_str = bal_amt.get("amount")
+    raw_val = _safe_float(raw_val_str, float("nan"))
+    if not math.isfinite(raw_val):
+        return None, None, None, chosen_type, "Bank returned non-finite balance amount; preserved previous stored balance."
+    ccy = str(bal_amt.get("currency") or "").upper() or None
     cdi = str(chosen.get("credit_debit_indicator") or "").upper()
     as_of = str(chosen.get("reference_date") or chosen.get("last_change_date_time") or utc_now_iso())[:10]
 
@@ -515,7 +610,7 @@ def _extract_eb_balance(balances_payload: dict[str, Any], account_type: str) -> 
         val = -abs(raw_val)
     else:
         val = raw_val
-    return val, ccy, as_of
+    return val, ccy, as_of, chosen_type, None
 
 
 def _normalize_eb_transaction(
@@ -524,9 +619,12 @@ def _normalize_eb_transaction(
     account_id: str,
     account_currency: str,
     fx_usd_per_eur: float,
-) -> dict[str, Any]:
+    fallback_counts: Counter[str] | None = None,
+) -> dict[str, Any] | None:
     tx_amt = tx.get("transaction_amount") or {}
-    raw_val = _safe_float(tx_amt.get("amount"), 0.0)
+    raw_val = _safe_float(tx_amt.get("amount"), float("nan"))
+    if not math.isfinite(raw_val):
+        return None
     ccy = str(tx_amt.get("currency") or account_currency or "EUR").upper()
     cdi = str(tx.get("credit_debit_indicator") or "").upper()
     if cdi == "DBIT":
@@ -536,7 +634,15 @@ def _normalize_eb_transaction(
     else:
         amt_local = raw_val
 
-    booking_date = str(tx.get("booking_date") or tx.get("value_date") or utc_now_iso())[:10]
+    raw_date = str(tx.get("booking_date") or tx.get("value_date") or "").strip()[:10]
+    if not raw_date:
+        return None
+    try:
+        date.fromisoformat(raw_date)
+    except ValueError:
+        return None
+    booking_date = raw_date
+
     status_u = str(tx.get("status") or "").upper()
     is_pending = status_u in {"PDNG", "PENDING"}
 
@@ -563,7 +669,13 @@ def _normalize_eb_transaction(
         digest = hashlib.sha256(
             f"{account_id}|{booking_date}|{amt_local:.2f}|{ccy}|{merchant}|{description}".encode("utf-8")
         ).hexdigest()[:24]
-        ext_id = f"eb_{digest}"
+        base_ext_id = f"eb_{digest}"
+        if fallback_counts is not None:
+            fallback_counts[base_ext_id] += 1
+            occ = fallback_counts[base_ext_id]
+            ext_id = base_ext_id if occ == 1 else f"{base_ext_id}_{occ}"
+        else:
+            ext_id = base_ext_id
 
     amt_usd = amt_local if ccy == "USD" else (amt_local * fx_usd_per_eur if ccy == "EUR" else None)
     amt_eur = amt_local if ccy == "EUR" else ((amt_usd / fx_usd_per_eur) if (amt_usd is not None and fx_usd_per_eur > 0) else None)
@@ -607,14 +719,35 @@ def _format_eb_account_name(
     return safe_name
 
 
+def _extract_eb_persistent_tag(external_id: str | None) -> str | None:
+    raw = str(external_id or "").strip()
+    if not raw.startswith(EBIH_PREFIX):
+        return None
+    parts = raw.split(":", 2)
+    if len(parts) >= 2 and parts[1]:
+        return f"{EBIH_PREFIX}{parts[1]}"
+    return None
+
+
+def _extract_slug_from_external_id(external_id: str | None) -> str:
+    raw = str(external_id or "").strip()
+    if raw.startswith(EBIH_PREFIX):
+        parts = raw.split(":", 2)
+        return parts[2] if len(parts) == 3 else ""
+    return raw
+
+
 def _assign_stable_eb_slugs(
     inst_id: str,
     prepared_accounts: list[dict[str, Any]],
     existing_accts_by_id: dict[str, dict[str, Any]],
+    warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Assign stable local slugs per account independently of which sibling accounts appear in this sync.
 
     Priority per `masked_slug` group:
+    0. Exact persistent `identification_hash` tag stored in `accounts.external_id` (`ebih:<hash24>:<slug>`)
+       with matching currency — survives bank renames, identical pocket names, and 180-day UID rotation.
     1. Existing hashed ID `{slug}_{ccy}_{stable_hash8}` (or `_k` duplicate) in DB with matching currency.
     2. Existing bare ID `{slug}` in DB ONLY when its stored currency matches (prevents a remaining USD
        pocket from overwriting an existing bare EUR account when EUR disappears).
@@ -629,12 +762,17 @@ def _assign_stable_eb_slugs(
 
     prefix = f"{inst_id}:"
     reserved_slugs: set[str] = set()
+    existing_by_ih: dict[str, tuple[str, dict[str, Any]]] = {}
     for acct_id, acct_row in existing_accts_by_id.items():
-        ext_id = str(acct_row.get("external_id") or "").strip()
-        if ext_id:
-            reserved_slugs.add(ext_id)
-        if acct_id.startswith(prefix):
-            reserved_slugs.add(acct_id[len(prefix):])
+        row_slug = acct_id[len(prefix):] if acct_id.startswith(prefix) else _extract_slug_from_external_id(acct_row.get("external_id"))
+        if row_slug:
+            reserved_slugs.add(row_slug)
+        ext_slug = _extract_slug_from_external_id(acct_row.get("external_id"))
+        if ext_slug:
+            reserved_slugs.add(ext_slug)
+        ih_tag = _extract_eb_persistent_tag(acct_row.get("external_id"))
+        if ih_tag and row_slug and ih_tag not in existing_by_ih:
+            existing_by_ih[ih_tag] = (row_slug, acct_row)
 
     resolved_accounts: list[dict[str, Any]] = []
     for masked_slug, group in grouped_by_slug.items():
@@ -645,8 +783,30 @@ def _assign_stable_eb_slugs(
         assigned: dict[int, tuple[str, str]] = {}
         used_slugs: set[str] = set()
 
-        # Pass 1: Reclaim exact existing hashed IDs (including _2/_3 suffix if bank lacks identification_hash)
+        # Pass 0: Reclaim exact stored persistent `ebih:<hash24>` match (immune to renames & identical names!)
         for idx, item in enumerate(ordered):
+            ih_tag = item.get("ih_tag")
+            if not ih_tag or ih_tag not in existing_by_ih:
+                continue
+            matched_slug, matched_row = existing_by_ih[ih_tag]
+            ccy = str(item["acct_ccy"])
+            if matched_slug in used_slugs or str(matched_row.get("currency") or "").upper() != ccy:
+                continue
+            if matched_slug == masked_slug:
+                cand_name = item["safe_name"]
+            elif matched_slug == f"{masked_slug}_{ccy.lower()}":
+                cand_name = _format_eb_account_name(item, include_ccy=True)
+            else:
+                cand_name = _format_eb_account_name(item, include_ccy=True, hash_tag=item["stable_hash8"][:4])
+            assigned[idx] = (matched_slug, cand_name)
+            used_slugs.add(matched_slug)
+            reserved_slugs.add(matched_slug)
+
+        # Pass 1: Reclaim exact existing hashed IDs (ONLY for legacy rows without a stored `ebih:` tag —
+        # rows with a stored `ebih:` tag are owned exclusively by their Pass 0 persistent identity!)
+        for idx, item in enumerate(ordered):
+            if idx in assigned:
+                continue
             ccy = str(item["acct_ccy"])
             base_hashed = f"{masked_slug}_{ccy.lower()}_{item['stable_hash8']}"
             candidates = [base_hashed] + [f"{base_hashed}_{k}" for k in range(2, len(ordered) + 2)]
@@ -654,7 +814,11 @@ def _assign_stable_eb_slugs(
                 if cand_slug in used_slugs:
                     continue
                 existing_row = existing_accts_by_id.get(f"{inst_id}:{cand_slug}")
-                if existing_row is not None and str(existing_row.get("currency") or "").upper() == ccy:
+                if (
+                    existing_row is not None
+                    and _extract_eb_persistent_tag(existing_row.get("external_id")) is None
+                    and str(existing_row.get("currency") or "").upper() == ccy
+                ):
                     cand_name = (
                         _format_eb_account_name(item, include_ccy=True, hash_tag=item["stable_hash8"][:4])
                         if cand_idx == 0
@@ -665,22 +829,28 @@ def _assign_stable_eb_slugs(
                     reserved_slugs.add(cand_slug)
                     break
 
-        # Pass 2: Reclaim existing bare `{masked_slug}` ONLY if stored currency matches
+        # Pass 2: Reclaim existing bare `{masked_slug}` ONLY for legacy untagged rows whose currency matches
         existing_bare = existing_accts_by_id.get(f"{inst_id}:{masked_slug}")
-        if existing_bare is not None and masked_slug not in used_slugs:
+        if (
+            existing_bare is not None
+            and masked_slug not in used_slugs
+            and _extract_eb_persistent_tag(existing_bare.get("external_id")) is None
+        ):
             bare_ccy = str(existing_bare.get("currency") or "").upper()
             bare_name_base = _strip_ccy_suffix_from_name(str(existing_bare.get("name") or ""), bare_ccy).lower()
             matching = [i for i, it in enumerate(ordered) if i not in assigned and it["acct_ccy"] == bare_ccy]
             if matching:
-                best_idx = next(
-                    (i for i in matching if ordered[i]["safe_name"].lower() == bare_name_base),
-                    matching[0],
-                )
+                name_matches = [i for i in matching if ordered[i]["safe_name"].lower() == bare_name_base]
+                best_idx = name_matches[0] if name_matches else matching[0]
+                if len(matching) > 1 and len(name_matches) != 1 and warnings is not None:
+                    warnings.append(
+                        f"Matched legacy {bare_ccy} account '{masked_slug}' heuristically across multiple same-currency pockets."
+                    )
                 assigned[best_idx] = (masked_slug, ordered[best_idx]["safe_name"])
                 used_slugs.add(masked_slug)
                 reserved_slugs.add(masked_slug)
 
-        # Pass 3: Reclaim existing `{masked_slug}_{ccy}` for matching currency
+        # Pass 3: Reclaim existing `{masked_slug}_{ccy}` ONLY for legacy untagged rows whose currency matches
         unassigned_by_ccy: dict[str, list[int]] = {}
         for idx, item in enumerate(ordered):
             if idx not in assigned:
@@ -690,12 +860,18 @@ def _assign_stable_eb_slugs(
             if ccy_slug in used_slugs:
                 continue
             existing_ccy = existing_accts_by_id.get(f"{inst_id}:{ccy_slug}")
-            if existing_ccy is not None and str(existing_ccy.get("currency") or "").upper() == ccy:
+            if (
+                existing_ccy is not None
+                and _extract_eb_persistent_tag(existing_ccy.get("external_id")) is None
+                and str(existing_ccy.get("currency") or "").upper() == ccy
+            ):
                 ccy_name_base = _strip_ccy_suffix_from_name(str(existing_ccy.get("name") or ""), ccy).lower()
-                best_idx = next(
-                    (i for i in idxs if ordered[i]["safe_name"].lower() == ccy_name_base),
-                    idxs[0],
-                )
+                name_matches = [i for i in idxs if ordered[i]["safe_name"].lower() == ccy_name_base]
+                best_idx = name_matches[0] if name_matches else idxs[0]
+                if len(idxs) > 1 and len(name_matches) != 1 and warnings is not None:
+                    warnings.append(
+                        f"Matched legacy {ccy} account '{ccy_slug}' heuristically across multiple same-currency pockets."
+                    )
                 assigned[best_idx] = (ccy_slug, _format_eb_account_name(ordered[best_idx], include_ccy=True))
                 used_slugs.add(ccy_slug)
                 reserved_slugs.add(ccy_slug)
@@ -816,12 +992,12 @@ class EnableBankingConnector:
             )
 
         try:
-            api_base = validate_secure_endpoint_url(
-                str(cfg.get("api_base_url") or DEFAULT_ENABLE_BANKING_API_BASE),
-                allow_localhost=True,
-            ).rstrip("/")
+            api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
             token = build_enable_banking_jwt(app_id, private_key_pem)
-            lookback_days = max(1, min(int(cfg.get("tx_lookback_days") or DEFAULT_LOOKBACK_DAYS), 730))
+            raw_lb = cfg.get("tx_lookback_days")
+            if isinstance(raw_lb, bool):
+                raise ValueError("tx_lookback_days must be an integer between 1 and 730.")
+            lookback_days = max(1, min(int(raw_lb if raw_lb is not None else DEFAULT_LOOKBACK_DAYS), 730))
         except Exception as exc:  # noqa: BLE001
             return SyncResult(
                 institution_id=inst_id,
@@ -834,6 +1010,7 @@ class EnableBankingConnector:
         warnings: list[str] = []
         accounts_to_persist: list[dict[str, Any]] = []
         txs_to_persist: list[dict[str, Any]] = []
+        tx_fetch_ok_ids: list[str] = []
 
         fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
         safe_session = quote(session_id, safe="")
@@ -851,11 +1028,12 @@ class EnableBankingConnector:
                 sess_resp.raise_for_status()
                 session_data = sess_resp.json()
 
-                valid_until = (
+                raw_valid_until = (
                     (session_data.get("access") or {}).get("valid_until")
                     if isinstance(session_data.get("access"), dict)
                     else None
                 ) or session_data.get("valid_until")
+                valid_until = normalize_iso_utc(str(raw_valid_until)) if raw_valid_until else None
                 valid_dt = parse_iso_utc(valid_until)
                 now_utc = datetime.now(timezone.utc)
 
@@ -864,7 +1042,7 @@ class EnableBankingConnector:
                     with repo.connect() as conn:
                         conn.execute(
                             "UPDATE institutions SET consent_expires_at = ? WHERE id = ?",
-                            (str(valid_until), inst_id),
+                            (valid_until, inst_id),
                         )
 
                 if valid_dt is not None:
@@ -882,40 +1060,121 @@ class EnableBankingConnector:
                             f"PSD2 AIS consent expires in {days_left} day(s) ({valid_until}); renew SCA authorization soon."
                         )
 
-                # 2. Pass 1: Fetch account balances (strictly read-only) so currency and stable identifiers
-                #    are resolved before assigning local_account_ids (disambiguating multi-currency pockets
-                #    sharing one IBAN, e.g. Revolut, without renaming primary accounts or breaking on renewal).
+                # 2. Pass 1: Normalize account list from BOTH real Enable Banking `GET /sessions/{id}` shape
+                #    (`accounts`: list[str] of UIDs + `accounts_data`: list[{uid, identification_hash}] ->
+                #    `GET /accounts/{uid}/details`) AND inline account dicts, fetching balances per account
+                #    with per-account error isolation so a single HTTP 429/5xx does not abort other accounts.
                 existing_accts_by_id = {
                     str(a["id"]): a
                     for a in repo.list_accounts(active_only=False)
                     if str(a.get("institution_id") or "") == inst_id
                 }
-                raw_accounts = session_data.get("accounts") or []
-                prepared_accounts: list[dict[str, Any]] = []
-                for raw_acct in raw_accounts:
-                    if not isinstance(raw_acct, dict):
-                        continue
-                    uid = str(raw_acct.get("uid") or raw_acct.get("id") or "").strip()
-                    if not uid:
-                        continue
-                    safe_uid = quote(uid, safe="")
 
-                    acct_id_obj = raw_acct.get("account_id") if isinstance(raw_acct.get("account_id"), dict) else {}
-                    other_obj = acct_id_obj.get("other") if isinstance(acct_id_obj.get("other"), dict) else {}
-                    raw_ident = str(
-                        acct_id_obj.get("iban")
-                        or other_obj.get("identification")
-                        or raw_acct.get("iban")
-                        or uid
+                accounts_data_by_uid: dict[str, dict[str, Any]] = {}
+                raw_accounts_data = session_data.get("accounts_data")
+                if isinstance(raw_accounts_data, list):
+                    for ad in raw_accounts_data:
+                        if isinstance(ad, dict):
+                            ad_uid = str(ad.get("uid") or ad.get("id") or "").strip()
+                            if ad_uid:
+                                accounts_data_by_uid[ad_uid] = ad
+
+                account_entries: list[tuple[str, dict[str, Any] | None]] = []
+                seen_uids: set[str] = set()
+                for entry in session_data.get("accounts") or []:
+                    if isinstance(entry, str):
+                        u = entry.strip()
+                        if u and u not in seen_uids:
+                            seen_uids.add(u)
+                            account_entries.append((u, None))
+                    elif isinstance(entry, dict):
+                        u = str(entry.get("uid") or entry.get("id") or "").strip()
+                        if u and u not in seen_uids:
+                            seen_uids.add(u)
+                            account_entries.append((u, entry))
+                for ad_uid in accounts_data_by_uid:
+                    if ad_uid not in seen_uids:
+                        seen_uids.add(ad_uid)
+                        account_entries.append((ad_uid, None))
+
+                if not account_entries:
+                    warnings.append(
+                        "Enable Banking session returned 0 accessible accounts; verify bank consent or re-authorize SCA."
                     )
-                    masked_slug = mask_account_identifier(raw_ident, prefix=inst_id) or f"{inst_id}_{uid[:8]}"
 
-                    account_type, tax_bucket = _classify_eb_account(raw_acct)
-                    raw_name = str(raw_acct.get("name") or raw_acct.get("product") or f"EU {account_type.title()}").strip()
-                    safe_name = _mask_text_account_numbers(raw_name) or f"EU {account_type.title()}"
+                prepared_accounts: list[dict[str, Any]] = []
+                had_account_failures = False
+                failed_accounts_count = 0
 
-                    # Persistent session-independent identifier (Enable Banking `identification_hash` survives
-                    # 180-day renewals even though session-scoped `uid` rotates on every new session).
+                for uid, inline_acct in account_entries:
+                    safe_uid = quote(uid, safe="")
+                    ad_meta = accounts_data_by_uid.get(uid, {})
+                    has_inline_metadata = isinstance(inline_acct, dict) and any(
+                        inline_acct.get(k) for k in ("account_id", "iban", "currency", "name", "product", "cash_account_type")
+                    )
+
+                    try:
+                        if has_inline_metadata and inline_acct is not None:
+                            raw_acct: dict[str, Any] = {**ad_meta, **inline_acct}
+                        else:
+                            det_resp = await client.get(f"{api_base}/accounts/{safe_uid}/details", headers=headers)
+                            if det_resp.status_code in {401, 403}:
+                                return SyncResult(
+                                    institution_id=inst_id,
+                                    status="needs_consent",
+                                    error=f"Enable Banking rejected account details request (HTTP {det_resp.status_code}); re-authorize SCA.",
+                                )
+                            det_resp.raise_for_status()
+                            det_body = det_resp.json()
+                            if not isinstance(det_body, dict):
+                                det_body = {}
+                            raw_acct = {**ad_meta, **(inline_acct or {}), **det_body}
+                        # Always preserve persistent identification_hash from accounts_data if inline/details is null/empty
+                        if not raw_acct.get("identification_hash") and ad_meta.get("identification_hash"):
+                            raw_acct["identification_hash"] = ad_meta["identification_hash"]
+                        if not raw_acct.get("identification_hashes") and ad_meta.get("identification_hashes"):
+                            raw_acct["identification_hashes"] = ad_meta["identification_hashes"]
+
+                        bal_resp = await client.get(f"{api_base}/accounts/{safe_uid}/balances", headers=headers)
+                        if bal_resp.status_code in {401, 403}:
+                            return SyncResult(
+                                institution_id=inst_id,
+                                status="needs_consent",
+                                error=f"Enable Banking rejected balances request (HTTP {bal_resp.status_code}); re-authorize SCA.",
+                            )
+                        bal_resp.raise_for_status()
+                        bal_body = bal_resp.json()
+                    except httpx.HTTPStatusError as exc:
+                        status_code = exc.response.status_code
+                        failed_accounts_count += 1
+                        if status_code == 404:
+                            # Account gone/closed at bank: do not block deactivation of stale accounts.
+                            warnings.append(
+                                redact_secrets(f"Account uid={uid[:8]}... returned HTTP 404 (gone/closed at bank).")
+                                or "Account returned HTTP 404 (gone/closed at bank)."
+                            )
+                        else:
+                            had_account_failures = True
+                            retry_after = exc.response.headers.get("Retry-After")
+                            retry_note = f" (Retry-After: {retry_after})" if retry_after else ""
+                            warnings.append(
+                                redact_secrets(
+                                    f"Skipped account uid={uid[:8]}... due to HTTP {status_code}{retry_note}."
+                                )
+                                or f"Skipped account due to HTTP {status_code}."
+                            )
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        had_account_failures = True
+                        failed_accounts_count += 1
+                        warnings.append(
+                            redact_secrets(f"Skipped account uid={uid[:8]}... due to {type(exc).__name__}: {exc}")
+                            or f"Skipped account due to {type(exc).__name__}."
+                        )
+                        continue
+
+                    # Persistent session-independent identifier (extracted BEFORE slug base so UID-only
+                    # accounts such as Revolut vaults/cards stay stable across 180-day session renewals).
                     raw_id_hashes = raw_acct.get("identification_hashes")
                     first_id_hash = (
                         next((str(h).strip() for h in raw_id_hashes if str(h).strip()), "")
@@ -928,59 +1187,104 @@ class EnableBankingConnector:
                         or first_id_hash
                         or (resource_id if resource_id and resource_id != uid else "")
                     ).strip()
+                    ih_hash24 = hashlib.sha256(persistent_key.encode("utf-8")).hexdigest()[:24] if persistent_key else ""
+                    ih_tag = f"{EBIH_PREFIX}{ih_hash24}" if ih_hash24 else None
 
-                    bal_resp = await client.get(f"{api_base}/accounts/{safe_uid}/balances", headers=headers)
-                    if bal_resp.status_code in {401, 403}:
-                        return SyncResult(
-                            institution_id=inst_id,
-                            status="needs_consent",
-                            error=f"Enable Banking rejected balances request (HTTP {bal_resp.status_code}); re-authorize SCA.",
-                        )
-                    bal_resp.raise_for_status()
-                    balance_local, bal_ccy, bal_as_of = _extract_eb_balance(bal_resp.json(), account_type)
+                    account_type, tax_bucket = _classify_eb_account(raw_acct)
+                    raw_name = str(
+                        raw_acct.get("name")
+                        or raw_acct.get("product")
+                        or raw_acct.get("details")
+                        or f"EU {account_type.title()}"
+                    ).strip()
+                    safe_name = _mask_text_account_numbers(raw_name) or f"EU {account_type.title()}"
+
+                    balance_local, bal_ccy, bal_as_of, _bal_type, bal_warning = _extract_eb_balance(bal_body, account_type)
+                    if bal_warning:
+                        warnings.append(f"{safe_name}: {bal_warning}")
                     acct_ccy = str(raw_acct.get("currency") or bal_ccy or "EUR").upper()
 
-                    stable_disambiguator = persistent_key or f"{raw_ident}|{acct_ccy}|{account_type}|{safe_name}"
+                    acct_id_obj = raw_acct.get("account_id") if isinstance(raw_acct.get("account_id"), dict) else {}
+                    other_obj = acct_id_obj.get("other") if isinstance(acct_id_obj.get("other"), dict) else {}
+                    raw_ident = str(
+                        acct_id_obj.get("iban")
+                        or other_obj.get("identification")
+                        or raw_acct.get("iban")
+                        or ""
+                    ).strip()
+
+                    stable_disambiguator = persistent_key or f"{raw_ident or 'no_ident'}|{acct_ccy}|{account_type}|{safe_name}"
                     stable_hash8 = hashlib.sha256(stable_disambiguator.encode("utf-8")).hexdigest()[:8]
+
+                    if raw_ident:
+                        masked_slug = mask_account_identifier(raw_ident, prefix=inst_id) or f"{inst_id}_{stable_hash8}"
+                    elif ih_hash24:
+                        # UID-only account (no IBAN/BBAN): derive slug from persistent identification_hash, NEVER uid!
+                        masked_slug = f"{inst_id}_ih_{ih_hash24[:8]}"
+                    else:
+                        masked_slug = f"{inst_id}_acct_{stable_hash8}"
 
                     prepared_accounts.append(
                         {
                             "uid": uid,
                             "safe_uid": safe_uid,
                             "masked_slug": masked_slug,
+                            "ih_tag": ih_tag,
                             "account_type": account_type,
                             "tax_bucket": tax_bucket,
                             "safe_name": safe_name,
                             "balance_local": balance_local,
                             "acct_ccy": acct_ccy,
-                            "bal_as_of": bal_as_of,
+                            "bal_as_of": bal_as_of or utc_now_iso()[:10],
                             "stable_hash8": stable_hash8,
                         }
                     )
 
-                # Assign stable IDs per account using DB history + persistent identification_hash so
-                # disappearing accounts or newly added same-currency pockets never rename existing rows.
-                resolved_accounts = _assign_stable_eb_slugs(inst_id, prepared_accounts, existing_accts_by_id)
+                if account_entries and not prepared_accounts and failed_accounts_count > 0:
+                    return SyncResult(
+                        institution_id=inst_id,
+                        status="error",
+                        error=warnings[0] if warnings else "All accounts failed to sync.",
+                        warnings=warnings,
+                    )
 
-                # 3. Pass 2: Fetch paginated transactions for each resolved unique account
+                # Assign stable IDs per account using stored persistent identification_hash + DB history
+                resolved_accounts = _assign_stable_eb_slugs(
+                    inst_id, prepared_accounts, existing_accts_by_id, warnings=warnings
+                )
+
+                # 3. Pass 2: Fetch paginated transactions for each resolved unique account (isolated per account)
                 for item in resolved_accounts:
                     safe_uid = item["safe_uid"]
                     acct_ccy = item["acct_ccy"]
                     final_slug = item["final_slug"]
                     final_name = item["final_name"]
+                    ih_tag = item.get("ih_tag")
 
                     local_account_id = f"{inst_id}:{final_slug}"
+                    existing_acct = existing_accts_by_id.get(local_account_id)
+                    if item["balance_local"] is not None:
+                        effective_balance = round(float(item["balance_local"]), 2)
+                        effective_as_of = item["bal_as_of"]
+                    elif existing_acct is not None:
+                        effective_balance = round(float(existing_acct.get("balance_local") or 0.0), 2)
+                        effective_as_of = existing_acct.get("balance_as_of") or item["bal_as_of"]
+                    else:
+                        effective_balance = 0.0
+                        effective_as_of = item["bal_as_of"]
+
+                    stored_external_id = f"{ih_tag}:{final_slug}" if ih_tag else final_slug
                     accounts_to_persist.append(
                         {
                             "id": local_account_id,
                             "institution_id": inst_id,
-                            "external_id": final_slug,
+                            "external_id": stored_external_id,
                             "name": final_name,
                             "account_type": item["account_type"],
                             "tax_bucket": item["tax_bucket"],
                             "currency": acct_ccy,
-                            "balance_local": round(item["balance_local"], 2),
-                            "balance_as_of": item["bal_as_of"],
+                            "balance_local": effective_balance,
+                            "balance_as_of": effective_as_of,
                             "active": True,
                         }
                     )
@@ -990,47 +1294,82 @@ class EnableBankingConnector:
                     seen_keys: set[str] = set()
                     pages_fetched = 0
                     cycle_detected = False
-                    while pages_fetched < MAX_PAGINATION_PAGES:
-                        params: dict[str, str] = {"date_from": date_from_str}
-                        if continuation_key:
-                            params["continuation_key"] = continuation_key
-                        tx_resp = await client.get(
-                            f"{api_base}/accounts/{safe_uid}/transactions",
-                            headers=headers,
-                            params=params,
-                        )
-                        if tx_resp.status_code in {401, 403}:
-                            return SyncResult(
-                                institution_id=inst_id,
-                                status="needs_consent",
-                                error=f"Enable Banking rejected transactions request (HTTP {tx_resp.status_code}); re-authorize SCA.",
+                    account_txs: list[dict[str, Any]] = []
+                    fallback_counts: Counter[str] = Counter()
+                    skipped_undated = 0
+                    tx_failed = False
+
+                    try:
+                        while pages_fetched < MAX_PAGINATION_PAGES:
+                            params: dict[str, str] = {"date_from": date_from_str}
+                            if continuation_key:
+                                params["continuation_key"] = continuation_key
+                            tx_resp = await client.get(
+                                f"{api_base}/accounts/{safe_uid}/transactions",
+                                headers=headers,
+                                params=params,
                             )
-                        tx_resp.raise_for_status()
-                        tx_body = tx_resp.json()
-                        pages_fetched += 1
-
-                        for raw_tx in tx_body.get("transactions") or []:
-                            if isinstance(raw_tx, dict):
-                                txs_to_persist.append(
-                                    _normalize_eb_transaction(
-                                        raw_tx,
-                                        account_id=local_account_id,
-                                        account_currency=acct_ccy,
-                                        fx_usd_per_eur=fx_rate,
-                                    )
+                            if tx_resp.status_code in {401, 403}:
+                                return SyncResult(
+                                    institution_id=inst_id,
+                                    status="needs_consent",
+                                    error=f"Enable Banking rejected transactions request (HTTP {tx_resp.status_code}); re-authorize SCA.",
                                 )
+                            tx_resp.raise_for_status()
+                            tx_body = tx_resp.json()
+                            pages_fetched += 1
 
-                        next_key = str(tx_body.get("continuation_key") or "").strip()
-                        if not next_key:
-                            continuation_key = None
-                            break
-                        if next_key in seen_keys:
-                            cycle_detected = True
-                            continuation_key = None
-                            break
-                        seen_keys.add(next_key)
-                        continuation_key = next_key
+                            for raw_tx in tx_body.get("transactions") or []:
+                                if not isinstance(raw_tx, dict):
+                                    continue
+                                norm_tx = _normalize_eb_transaction(
+                                    raw_tx,
+                                    account_id=local_account_id,
+                                    account_currency=acct_ccy,
+                                    fx_usd_per_eur=fx_rate,
+                                    fallback_counts=fallback_counts,
+                                )
+                                if norm_tx is None:
+                                    skipped_undated += 1
+                                else:
+                                    account_txs.append(norm_tx)
 
+                            next_key = str(tx_body.get("continuation_key") or "").strip()
+                            if not next_key:
+                                continuation_key = None
+                                break
+                            if next_key in seen_keys:
+                                cycle_detected = True
+                                continuation_key = None
+                                break
+                            seen_keys.add(next_key)
+                            continuation_key = next_key
+                    except httpx.HTTPStatusError as exc:
+                        tx_failed = True
+                        retry_after = exc.response.headers.get("Retry-After")
+                        retry_note = f" (Retry-After: {retry_after})" if retry_after else ""
+                        warnings.append(
+                            redact_secrets(
+                                f"Transactions sync failed for '{final_name}' (HTTP {exc.response.status_code}{retry_note}); balance updated."
+                            )
+                            or f"Transactions sync failed for '{final_name}'."
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        tx_failed = True
+                        warnings.append(
+                            redact_secrets(
+                                f"Transactions sync failed for '{final_name}' ({type(exc).__name__}: {exc}); balance updated."
+                            )
+                            or f"Transactions sync failed for '{final_name}'."
+                        )
+
+                    if not tx_failed:
+                        tx_fetch_ok_ids.append(local_account_id)
+                        txs_to_persist.extend(account_txs)
+                    if skipped_undated > 0:
+                        warnings.append(
+                            f"Skipped {skipped_undated} transaction(s) with missing/invalid date or amount for '{final_name}'."
+                        )
                     if cycle_detected:
                         warnings.append(
                             f"Stopped pagination for '{final_name}': repeated continuation_key cycle detected."
@@ -1040,15 +1379,28 @@ class EnableBankingConnector:
                             f"Reached max pagination limit ({MAX_PAGINATION_PAGES} pages) for account '{final_name}'."
                         )
 
-            # 4. Persist atomically inside a single SQLite write transaction, preserving dedup-group
-            #    primary invariants on both reactivation and deactivation of unreturned stale accounts.
+            # 4. Persist atomically inside a single SQLite write transaction:
+            #    - Maintain dedup-group primary invariants on reactivation and deactivation
+            #    - Skip deactivating unreturned accounts when any account failed transiently (M2)
+            #    - Clear stale `pending` rows inside the lookback window before upserting fresh txs (H4)
             with repo.immediate_transaction() as conn:
                 returned_ids: list[str] = []
                 for acc in accounts_to_persist:
                     repo.prepare_account_reactivation(conn, acc["id"])
                     repo.upsert_account(acc, conn=conn)
                     returned_ids.append(acc["id"])
-                repo.deactivate_missing_institution_accounts(conn, inst_id, returned_ids)
+                if not had_account_failures:
+                    repo.deactivate_missing_institution_accounts(conn, inst_id, returned_ids)
+                for ok_acct_id in tx_fetch_ok_ids:
+                    conn.execute(
+                        """
+                        DELETE FROM transactions
+                        WHERE account_id = ?
+                          AND source = 'enable_banking'
+                          AND tx_type = 'pending'
+                        """,
+                        (ok_acct_id,),
+                    )
                 for tx in txs_to_persist:
                     repo.upsert_transaction(tx, conn=conn)
 

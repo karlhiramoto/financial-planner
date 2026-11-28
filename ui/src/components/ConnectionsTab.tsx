@@ -184,6 +184,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   onSwitchToLive,
 }) => {
   const [feedback, setFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
+  const feedbackRef = useRef<HTMLDivElement | null>(null);
   const [forceSync, setForceSync] = useState(false);
   const [syncingScope, setSyncingScope] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
@@ -195,6 +196,10 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   // Add / Edit Institution form state
   const [editingInstId, setEditingInstId] = useState<string | null>(null);
+  const editingInstIdRef = useRef<string | null>(null);
+  const [savingInst, setSavingInst] = useState(false);
+  const savingInstRef = useRef(false);
+  const instFormSeqRef = useRef(0);
   const [editingInitialCfg, setEditingInitialCfg] = useState<{
     application_id: string;
     aspsp_name: string;
@@ -228,11 +233,16 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [confirmDeleteInst, setConfirmDeleteInst] = useState<InstitutionItem | null>(null);
   const [deleteCredsToo, setDeleteCredsToo] = useState(false);
   const [deletingInst, setDeletingInst] = useState(false);
+  const deletingInstRef = useRef(false);
   const deletePanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   // Inline Enable Banking AIS SCA Authorization panel state
   const [authTargetInst, setAuthTargetInst] = useState<InstitutionItem | null>(null);
+  const authTargetIdRef = useRef<string | null>(null);
+  const authLoadSeqRef = useRef(0);
+  const authStartSeqRef = useRef(0);
+  const authCompleteSeqRef = useRef(0);
   const [authAspspName, setAuthAspspName] = useState('');
   const [authAspspCountry, setAuthAspspCountry] = useState('ES');
   const [authRedirectUrl, setAuthRedirectUrl] = useState('');
@@ -241,8 +251,11 @@ export const ConnectionsTab: React.FC<Props> = ({
     Array<{ name: string; country: string; maximum_consent_validity_days: number | null }>
   >([]);
   const [loadingAspsps, setLoadingAspsps] = useState(false);
+  const loadingAspspsRef = useRef(false);
   const [startingAuth, setStartingAuth] = useState(false);
+  const startingAuthRef = useRef(false);
   const [completingAuth, setCompletingAuth] = useState(false);
+  const completingAuthRef = useRef(false);
   const [authLinkData, setAuthLinkData] = useState<{
     auth_url: string;
     aspsp_name: string;
@@ -348,6 +361,8 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const resetInstitutionForm = () => {
+    instFormSeqRef.current += 1;
+    editingInstIdRef.current = null;
     setEditingInstId(null);
     setEditingInitialCfg({
       application_id: '',
@@ -380,6 +395,8 @@ export const ConnectionsTab: React.FC<Props> = ({
     const initQueryId = String(cfg.query_id || '').trim();
     const initMcpUrl = String(cfg.mcp_url || '').trim();
 
+    instFormSeqRef.current += 1;
+    editingInstIdRef.current = inst.id;
     setEditingInstId(inst.id);
     setEditingInitialCfg({
       application_id: initAppId,
@@ -422,8 +439,12 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   const handleAddInstitution = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!instId.trim() || !instName.trim()) return;
-    const isEditing = editingInstId !== null;
+    if (savingInstRef.current || !instId.trim() || !instName.trim()) return;
+    const isEditing = editingInstIdRef.current !== null;
+    const formSeq = instFormSeqRef.current;
+    const savedName = instName.trim();
+    savingInstRef.current = true;
+    setSavingInst(true);
     setFeedback(null);
     try {
       const extraCfg: Record<string, unknown> = {};
@@ -479,7 +500,7 @@ export const ConnectionsTab: React.FC<Props> = ({
       const payload: Record<string, unknown> = {
         mode: isEditing ? 'update' : 'create',
         id: instId.trim(),
-        name: instName.trim(),
+        name: savedName,
         connector_type: instConnector,
         country_group: instCountry,
         require_vpn_match: instCountry === 'GLOBAL' ? false : instVpn,
@@ -487,8 +508,11 @@ export const ConnectionsTab: React.FC<Props> = ({
         config: extraCfg,
       };
       await bridge.callServerTool('app_add_institution', { payload });
-      const savedName = instName.trim();
-      resetInstitutionForm();
+      if (!mountedRef.current) return;
+      // Only reset the form if the user did not switch to editing another institution mid-save
+      if (instFormSeqRef.current === formSeq) {
+        resetInstitutionForm();
+      }
       setFeedback({
         kind: 'status',
         text: isEditing
@@ -497,7 +521,11 @@ export const ConnectionsTab: React.FC<Props> = ({
       });
       await onRefresh();
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({ kind: 'error', text: `Could not save institution: ${errMsg(err)}` });
+    } finally {
+      savingInstRef.current = false;
+      if (mountedRef.current) setSavingInst(false);
     }
   };
 
@@ -505,6 +533,10 @@ export const ConnectionsTab: React.FC<Props> = ({
     deleteTriggerRef.current = triggerEl;
     setConfirmDeleteInst(inst);
     setDeleteCredsToo(false);
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
     setAuthTargetInst(null);
     queueMicrotask(() => deletePanelHeadingRef.current?.focus());
   };
@@ -519,8 +551,9 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const handleConfirmDeleteInstitution = async () => {
-    if (!confirmDeleteInst || deletingInst) return;
+    if (!confirmDeleteInst || deletingInstRef.current) return;
     const target = confirmDeleteInst;
+    deletingInstRef.current = true;
     setDeletingInst(true);
     setFeedback(null);
     try {
@@ -529,43 +562,61 @@ export const ConnectionsTab: React.FC<Props> = ({
         delete_credentials: deleteCredsToo,
       });
       if (!mountedRef.current) return;
-      if (editingInstId === target.id) resetInstitutionForm();
-      if (authTargetInst?.id === target.id) {
+      if (editingInstIdRef.current === target.id) resetInstitutionForm();
+      if (authTargetIdRef.current === target.id) {
+        authTargetIdRef.current = null;
+        authLoadSeqRef.current += 1;
+        authStartSeqRef.current += 1;
+        authCompleteSeqRef.current += 1;
         setAuthTargetInst(null);
         setAuthLinkData(null);
         setAuthFeedback(null);
+        setAuthAvailableAspsps([]);
       }
       setConfirmDeleteInst(null);
       setDeleteCredsToo(false);
       deleteTriggerRef.current = null;
-      const removedAccts = Number(res.deleted_accounts || 0);
-      const resWarnings = Array.isArray(res.warnings)
-        ? res.warnings.map((w) => String(w)).filter(Boolean)
-        : [];
-      const credsDeleted = Boolean(res.credentials_deleted);
-      const baseText =
-        `Deleted institution '${target.name}' (${target.id})` +
-        (removedAccts > 0 ? ` and ${removedAccts} linked account(s).` : '.');
-      if (resWarnings.length > 0) {
+
+      if (res.status === 'not_found') {
         setFeedback({
           kind: 'warn',
-          text: `${baseText} Warnings: ${resWarnings.join('; ')}`,
+          text: `Institution '${target.name}' (${target.id}) was already deleted.`,
         });
       } else {
-        setFeedback({
-          kind: 'status',
-          text:
-            baseText +
-            (credsDeleted
-              ? ' Standard OS Keyring credentials for this slug were also removed (custom-named fields, if any, must be cleared manually).'
-              : ' Any stored session_id for this slug was cleared.'),
-        });
+        const removedAccts = Number(res.deleted_accounts || 0);
+        const resWarnings = Array.isArray(res.warnings)
+          ? res.warnings.map((w) => String(w)).filter(Boolean)
+          : [];
+        const credsDeleted = Boolean(res.credentials_deleted);
+        const sessionCleared = res.session_cleared !== false;
+        const baseText =
+          `Deleted institution '${target.name}' (${target.id})` +
+          (removedAccts > 0 ? ` and ${removedAccts} linked account(s).` : '.');
+        if (resWarnings.length > 0) {
+          setFeedback({
+            kind: 'warn',
+            text: `${baseText} Warnings: ${resWarnings.join('; ')}`,
+          });
+        } else {
+          setFeedback({
+            kind: 'status',
+            text:
+              baseText +
+              (credsDeleted
+                ? ' Standard OS Keyring credentials for this slug were also removed (custom-named fields, if any, must be cleared manually).'
+                : sessionCleared
+                  ? ' Any stored session_id for this slug was cleared.'
+                  : ''),
+          });
+        }
       }
+      queueMicrotask(() => feedbackRef.current?.focus());
       await onRefresh();
     } catch (err) {
       if (!mountedRef.current) return;
       setFeedback({ kind: 'error', text: `Could not delete institution: ${errMsg(err)}` });
     } finally {
+      deletingInstRef.current = false;
       if (mountedRef.current) setDeletingInst(false);
     }
   };
@@ -577,6 +628,17 @@ export const ConnectionsTab: React.FC<Props> = ({
       String(cfg.aspsp_country || '').trim().toUpperCase() ||
       (cg.length === 2 && /^[A-Z]{2}$/.test(cg) && !NON_ASPSP_COUNTRY_GROUPS.has(cg) ? cg : 'ES');
     authTriggerRef.current = triggerEl;
+    authTargetIdRef.current = inst.id;
+    // Invalidate any in-flight auth requests belonging to a previous institution
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
     setAuthTargetInst(inst);
     setAuthAspspName(String(cfg.aspsp_name || ''));
     setAuthAspspCountry(defaultCc);
@@ -591,6 +653,16 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const closeEnableBankingAuth = () => {
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
     setAuthTargetInst(null);
     setAuthLinkData(null);
     setAuthFeedback(null);
@@ -602,53 +674,64 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const handleLoadAspsps = async () => {
-    if (!authTargetInst || loadingAspsps) return;
+    if (!authTargetInst || loadingAspspsRef.current) return;
+    const reqInstId = authTargetInst.id;
+    const reqCountry = authAspspCountry.trim().toUpperCase() || 'ES';
+    const seq = ++authLoadSeqRef.current;
+    loadingAspspsRef.current = true;
     setLoadingAspsps(true);
     setAuthFeedback(null);
     try {
       const res = await bridge.callServerTool('app_enable_banking_list_aspsps', {
-        country: authAspspCountry.trim().toUpperCase() || 'ES',
-        institution_id: authTargetInst.id,
+        country: reqCountry,
+        institution_id: reqInstId,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authLoadSeqRef.current !== seq) return;
       const list = Array.isArray(res.aspsps)
         ? (res.aspsps as Array<{ name: string; country: string; maximum_consent_validity_days: number | null }>)
         : [];
       setAuthAvailableAspsps(list);
       setAuthFeedback({
         kind: 'status',
-        text: `Loaded ${list.length} bank(s) for ${String(res.country || authAspspCountry).toUpperCase()}. Pick or type the bank name below.`,
+        text: `Loaded ${list.length} bank(s) for ${String(res.country || reqCountry).toUpperCase()}. Pick or type the bank name below.`,
       });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authLoadSeqRef.current !== seq) return;
       setAuthFeedback({ kind: 'error', text: `Could not load banks: ${errMsg(err)}` });
     } finally {
-      if (mountedRef.current) setLoadingAspsps(false);
+      if (authLoadSeqRef.current === seq) {
+        loadingAspspsRef.current = false;
+        if (mountedRef.current) setLoadingAspsps(false);
+      }
     }
   };
 
   const handleStartEnableBankingAuth = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authTargetInst || startingAuth) return;
+    if (!authTargetInst || startingAuthRef.current) return;
     const daysNum = Number.parseInt(authValidDays, 10);
     if (!Number.isFinite(daysNum) || daysNum < 1 || daysNum > 180) {
       setAuthFeedback({ kind: 'error', text: 'Consent days must be an integer between 1 and 180.' });
       return;
     }
+    const reqInstId = authTargetInst.id;
+    const reqAspsp = authAspspName.trim();
+    const seq = ++authStartSeqRef.current;
+    startingAuthRef.current = true;
     setStartingAuth(true);
     setAuthFeedback(null);
     try {
       const res = await bridge.callServerTool('app_enable_banking_start_auth', {
-        institution_id: authTargetInst.id,
-        aspsp_name: authAspspName.trim(),
+        institution_id: reqInstId,
+        aspsp_name: reqAspsp,
         aspsp_country: authAspspCountry.trim().toUpperCase(),
         redirect_url: authRedirectUrl.trim() || null,
         valid_days: daysNum,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authStartSeqRef.current !== seq) return;
       const linkInfo = {
         auth_url: String(res.auth_url || ''),
-        aspsp_name: String(res.aspsp_name || authAspspName.trim()),
+        aspsp_name: String(res.aspsp_name || reqAspsp),
         valid_until: String(res.valid_until || ''),
         effective_valid_days: Number(res.effective_valid_days || daysNum),
         max_consent_days:
@@ -663,41 +746,53 @@ export const ConnectionsTab: React.FC<Props> = ({
           `Complete SCA in your browser, then paste the final redirect URL below.`,
       });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authStartSeqRef.current !== seq) return;
       setAuthFeedback({ kind: 'error', text: `Could not start bank authorization: ${errMsg(err)}` });
     } finally {
-      if (mountedRef.current) setStartingAuth(false);
+      if (authStartSeqRef.current === seq) {
+        startingAuthRef.current = false;
+        if (mountedRef.current) setStartingAuth(false);
+      }
     }
   };
 
   const handleCompleteEnableBankingAuth = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authTargetInst || completingAuth || !authCallbackInput.trim()) return;
+    if (!authTargetInst || completingAuthRef.current || !authCallbackInput.trim()) return;
+    const reqInstId = authTargetInst.id;
+    const reqInstName = authTargetInst.name;
+    const seq = ++authCompleteSeqRef.current;
+    completingAuthRef.current = true;
     setCompletingAuth(true);
     setAuthFeedback(null);
     try {
       const res = await bridge.callServerTool('app_enable_banking_complete_auth', {
-        institution_id: authTargetInst.id,
+        institution_id: reqInstId,
         callback_url_or_code: authCallbackInput.trim(),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authCompleteSeqRef.current !== seq) return;
       const acctCount = Number(res.accounts_authorized || 0);
       const exp = res.consent_expires_at ? String(res.consent_expires_at).slice(0, 10) : 'up to 180d';
+      authTargetIdRef.current = null;
       setAuthCallbackInput('');
       setAuthLinkData(null);
       setAuthAvailableAspsps([]);
       authTriggerRef.current = null;
       setFeedback({
         kind: 'status',
-        text: `Authorized '${authTargetInst.name}' (${acctCount} account(s); consent valid until ${exp}). Session saved securely in OS Keyring.`,
+        text: `Authorized '${reqInstName}' (${acctCount} account(s); consent valid until ${exp}). Session saved securely in OS Keyring.`,
       });
       setAuthTargetInst(null);
+      queueMicrotask(() => feedbackRef.current?.focus());
       await onRefresh();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authCompleteSeqRef.current !== seq) return;
       setAuthFeedback({ kind: 'error', text: `Could not complete authorization: ${errMsg(err)}` });
     } finally {
-      if (mountedRef.current) setCompletingAuth(false);
+      if (authCompleteSeqRef.current === seq) {
+        completingAuthRef.current = false;
+        if (mountedRef.current) setCompletingAuth(false);
+      }
     }
   };
 
@@ -1077,8 +1172,10 @@ export const ConnectionsTab: React.FC<Props> = ({
         </div>
         {feedback && (
           <div
+            ref={feedbackRef}
+            tabIndex={-1}
             role={feedback.kind === 'error' ? 'alert' : 'status'}
-            aria-live="polite"
+            aria-live={feedback.kind === 'error' ? undefined : 'polite'}
             className={`fp-alert ${
               feedback.kind === 'error'
                 ? 'fp-alert--danger'
@@ -1356,12 +1453,12 @@ export const ConnectionsTab: React.FC<Props> = ({
               <button
                 type="button"
                 className="fp-btn fp-btn--danger"
-                aria-disabled={deletingInst || undefined}
+                disabled={deletingInst}
                 onClick={handleConfirmDeleteInstitution}
               >
                 <Trash2 size={12} aria-hidden="true" /> {deletingInst ? 'Deleting...' : 'Confirm Delete'}
               </button>
-              <button type="button" className="fp-btn" onClick={closeDeleteConfirm}>
+              <button type="button" className="fp-btn" disabled={deletingInst} onClick={closeDeleteConfirm}>
                 Keep Institution
               </button>
             </div>
@@ -1416,7 +1513,7 @@ export const ConnectionsTab: React.FC<Props> = ({
               <button
                 type="button"
                 className="fp-btn"
-                aria-disabled={loadingAspsps || undefined}
+                disabled={loadingAspsps}
                 onClick={handleLoadAspsps}
               >
                 {loadingAspsps ? 'Loading...' : 'Load Banks'}
@@ -1457,7 +1554,7 @@ export const ConnectionsTab: React.FC<Props> = ({
               <button
                 type="submit"
                 className="fp-btn fp-btn--primary"
-                aria-disabled={startingAuth || undefined}
+                disabled={startingAuth}
               >
                 <Link2 size={13} aria-hidden="true" />{' '}
                 {startingAuth ? 'Generating...' : '1. Generate Bank Login Link'}
@@ -1501,7 +1598,7 @@ export const ConnectionsTab: React.FC<Props> = ({
               <button
                 type="submit"
                 className="fp-btn fp-btn--primary"
-                aria-disabled={completingAuth || undefined}
+                disabled={completingAuth}
               >
                 <KeyRound size={13} aria-hidden="true" />{' '}
                 {completingAuth ? 'Saving Session...' : '2. Complete Authorization'}
@@ -1601,6 +1698,9 @@ export const ConnectionsTab: React.FC<Props> = ({
               <option value="ES">Country: ES</option>
               <option value="EU">Country: EU</option>
               <option value="GLOBAL">Country: GLOBAL</option>
+              {!['US', 'ES', 'EU', 'GLOBAL'].includes(instCountry) && (
+                <option value={instCountry}>Country: {instCountry}</option>
+              )}
             </select>
           </div>
           {(instConnector === 'ibkr_flex' || instConnector.endsWith('_mcp')) && (
@@ -1686,8 +1786,9 @@ export const ConnectionsTab: React.FC<Props> = ({
               />
               Require VPN match
             </label>
-            <button type="submit" className="fp-btn fp-btn--primary">
-              <Plus size={13} aria-hidden="true" /> {editingInstId ? 'Save Changes' : 'Save'}
+            <button type="submit" className="fp-btn fp-btn--primary" disabled={savingInst}>
+              <Plus size={13} aria-hidden="true" />{' '}
+              {savingInst ? 'Saving...' : editingInstId ? 'Save Changes' : 'Save'}
             </button>
           </div>
         </form>

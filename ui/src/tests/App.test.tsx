@@ -1932,4 +1932,113 @@ describe('Financial Planner MCP App', () => {
       expect(warnEl).not.toHaveTextContent(/were also removed/i);
     });
   });
+
+  it('drops stale in-flight auth responses when switching institutions, handles delete not_found, and preserves custom country_group on Edit (H7, M9)', async () => {
+    const multiBankConnections: ConnectionsPayload = {
+      ...SAMPLE_CONNECTIONS,
+      institutions: [
+        {
+          id: 'bank_a_es',
+          name: 'Bank A Spain',
+          connector_type: 'enable_banking',
+          country_group: 'ES',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: { aspsp_name: 'BankA', aspsp_country: 'ES', redirect_url: 'https://callback.example/' },
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+        {
+          id: 'bank_b_de',
+          name: 'Bank B Germany',
+          connector_type: 'enable_banking',
+          country_group: 'DE',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: { aspsp_name: 'BankB', aspsp_country: 'DE', redirect_url: 'https://callback.example/' },
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    };
+
+    const deferredBankAStart: { resolve?: (v: Record<string, unknown>) => void } = {};
+    const callServerTool = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+      if (name === 'app_enable_banking_start_auth' && args?.institution_id === 'bank_a_es') {
+        return new Promise<Record<string, unknown>>((resolve) => {
+          deferredBankAStart.resolve = resolve;
+        });
+      }
+      if (name === 'app_delete_institution') {
+        return { status: 'not_found', institution_id: 'bank_a_es', deleted_accounts: 0, warnings: [] };
+      }
+      return { connections: multiBankConnections };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: multiBankConnections }}
+      />,
+    );
+
+    // 1. H7: Start auth for Bank A, double-click Guard prevents duplicate POST, then switch to Bank B before Bank A resolves!
+    fireEvent.click(screen.getByRole('button', { name: /Authorize SCA for Bank A Spain/i }));
+    const authPanelA = screen.getByRole('region', { name: /Enable Banking AIS Authorization/i });
+    const genBtn = within(authPanelA).getByRole('button', { name: /1\. Generate Bank Login Link/i });
+    fireEvent.click(genBtn);
+    fireEvent.click(genBtn);
+    expect(callServerTool.mock.calls.filter(([n]) => n === 'app_enable_banking_start_auth')).toHaveLength(1);
+
+    // Switch to Bank B while Bank A's request is still in-flight
+    fireEvent.click(screen.getByRole('button', { name: /Authorize SCA for Bank B Germany/i }));
+    const authPanelB = screen.getByRole('region', { name: /Enable Banking AIS Authorization/i });
+    expect(authPanelB).toHaveTextContent(/Bank B Germany/i);
+
+    // Resolving Bank A's stale start_auth MUST NOT leak Bank A's auth_url into Bank B's panel!
+    deferredBankAStart.resolve?.({
+      institution_id: 'bank_a_es',
+      auth_url: 'https://tilasto.enablebanking.example/sca/bank-a-stale',
+      aspsp_name: 'BankA',
+      aspsp_country: 'ES',
+      valid_until: '2027-06-01T00:00:00Z',
+      effective_valid_days: 180,
+      max_consent_days: 180,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(within(authPanelB).queryByDisplayValue(/bank-a-stale/i)).not.toBeInTheDocument();
+
+    // 2. Edit Bank B (country_group='DE') -> select MUST keep 'DE' instead of resetting to 'US'!
+    fireEvent.click(screen.getByRole('button', { name: /Edit Bank B Germany/i }));
+    const editForm = screen.getByRole('form', { name: /Edit Institution/i });
+    expect((within(editForm).getByLabelText(/Country \/ VPN Group/i) as HTMLSelectElement).value).toBe('DE');
+
+    // 3. M9: Delete returning status='not_found' shows honest warning instead of 'Deleted...'
+    fireEvent.click(screen.getByRole('button', { name: /Delete Bank A Spain/i }));
+    const delPanel = screen.getByRole('region', { name: /Confirm Institution Deletion/i });
+    fireEvent.click(within(delPanel).getByRole('button', { name: /Confirm Delete/i }));
+    await waitFor(() => {
+      const warnEl = screen
+        .getAllByRole('status')
+        .find((el) => /already deleted/i.test(el.textContent || ''));
+      expect(warnEl).toBeTruthy();
+      expect(warnEl).toHaveClass('fp-alert--warn');
+    });
+  });
 });

@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS institutions (
     last_sync_error TEXT,
     consent_expires_at TEXT,                 -- PSD2 180-day consent expiry or OAuth expiry
     portal_url TEXT,                         -- Official login URL for browser fallback / openLink
-    config_json TEXT NOT NULL DEFAULT '{}'   -- Non-secret connector metadata only (e.g. Enable Banking: application_id, aspsp_name, aspsp_country, redirect_url, tx_lookback_days; never session_id)
+    config_json TEXT NOT NULL DEFAULT '{}'   -- Per-connector allowlisted & validated non-secret metadata only (e.g. Enable Banking: application_id, app_id, aspsp_name, aspsp_country, redirect_url, tx_lookback_days, pinned api_base_url; unknown keys rejected; never session_id)
 );
 
 CREATE TABLE IF NOT EXISTS accounts (
@@ -323,8 +323,8 @@ planning_assumptions:
 When an asset appears in two sources (e.g., a private fixed-income note listed in both a Cash tracker and a Portfolio tracker, or a broker migrated from Google Sheets bootstrap to live IBKR Flex sync):
 1. Assign both accounts the same `dedup_group` string.
 2. Mark the authoritative live account `is_dedup_primary = 1` and the legacy/shadow account `is_dedup_primary = 0`.
-3. `engines/net_worth.py` sums only rows where `include_in_net_worth = 1 AND is_dedup_primary = 1`, ensuring zero double-counting while preserving historical auditability.
-4. When `delete_institution()` deletes an institution whose cascaded accounts include an active `is_dedup_primary = 1` member of a `dedup_group`, it promotes another active member in the same `dedup_group` inside the same `BEGIN IMMEDIATE` transaction so remaining accounts stay counted in Net Worth.
+3. `engines/net_worth.py` sums only rows where `include_in_net_worth = 1 AND is_dedup_primary = 1`, ensuring zero double-counting while preserving historical auditability (`upsert_account` preserves user-configured `include_in_net_worth`, `dedup_group`, and `is_dedup_primary` across syncs unless explicitly supplied).
+4. When `delete_institution()` or sync deactivation (`deactivate_missing_institution_accounts()`) removes or deactivates an active `is_dedup_primary = 1` member of a `dedup_group`, `ensure_dedup_group_primaries()` promotes another active member inside the same `BEGIN IMMEDIATE` transaction (and `prepare_account_reactivation()` demotes reactivated members if another active primary exists). Standalone closed/inactive accounts remain included in historical spending analysis (`engines/spending.py`) unless superseded by an active primary in the same `dedup_group`.
 
 ## 4. Anonymized Demo Seed (`server/src/financial_planner/demo_seed.py`)
 
