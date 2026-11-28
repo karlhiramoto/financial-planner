@@ -6,7 +6,7 @@ import asyncio
 import re
 from pathlib import Path
 
-from financial_planner.main import create_server
+from financial_planner.main import SERVER_API_VERSION, create_server
 from financial_planner.secrets import MemorySecretStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -47,3 +47,30 @@ def test_every_registered_mcp_tool_is_documented_in_design_05(tmp_path: Path) ->
     design_05 = (DESIGN_DIR / "05-mcp-contracts-and-ui.md").read_text(encoding="utf-8")
     missing = sorted(name for name in tool_names if f"`{name}`" not in design_05 and f"`{name}(" not in design_05)
     assert not missing, f"Undocumented MCP tools in design/05-mcp-contracts-and-ui.md: {missing}"
+
+
+def test_ui_server_api_version_and_required_app_tools_match_server(tmp_path: Path) -> None:
+    mcp, _ = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    tools = asyncio.run(mcp.list_tools())
+    registered_app_tools = sorted(t.name for t in tools if t.name.startswith("app_"))
+
+    app_tsx = (REPO_ROOT / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
+    ver_match = re.search(r"export const EXPECTED_SERVER_API_VERSION\s*=\s*(\d+)\s*;", app_tsx)
+    assert ver_match is not None, "EXPECTED_SERVER_API_VERSION missing from ui/src/App.tsx"
+    assert int(ver_match.group(1)) == SERVER_API_VERSION
+
+    tools_block = re.search(
+        r"export const REQUIRED_APP_TOOLS\s*:\s*readonly string\[\]\s*=\s*\[([^\]]+)\];",
+        app_tsx,
+        re.DOTALL,
+    )
+    assert tools_block is not None, "REQUIRED_APP_TOOLS missing from ui/src/App.tsx"
+    ui_tools = sorted(re.findall(r"['\"](app_[a-z0-9_]+)['\"]", tools_block.group(1)))
+    assert ui_tools == registered_app_tools
+
+    # Also verify KNOWN_LOCAL_TOOL_RE stays synchronized with every non-app_* MCP tool
+    local_re_match = re.search(r"const KNOWN_LOCAL_TOOL_RE\s*=\s*/([^/]+)/;", app_tsx)
+    assert local_re_match is not None, "KNOWN_LOCAL_TOOL_RE missing from ui/src/App.tsx"
+    local_re = re.compile(local_re_match.group(1))
+    unmatched = sorted(t.name for t in tools if not local_re.match(t.name))
+    assert not unmatched, f"MCP tools missing from KNOWN_LOCAL_TOOL_RE in ui/src/App.tsx: {unmatched}"

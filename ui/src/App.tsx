@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   App as McpApp,
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import {
+  AlertTriangle,
   Building2,
   Compass,
   Landmark,
@@ -12,6 +13,7 @@ import {
   PieChart,
   Plug,
   Receipt,
+  RefreshCw,
   Scale,
   ShieldCheck,
 } from 'lucide-react';
@@ -158,12 +160,128 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
+export const EXPECTED_SERVER_API_VERSION = 2;
+
+export const REQUIRED_APP_TOOLS: readonly string[] = [
+  'app_get_dashboard_state',
+  'app_save_profile_settings',
+  'app_add_gdrive_folder',
+  'app_remove_gdrive_folder',
+  'app_add_institution',
+  'app_toggle_institution',
+  'app_delete_institution',
+  'app_enable_banking_list_aspsps',
+  'app_enable_banking_start_auth',
+  'app_enable_banking_complete_auth',
+  'app_store_credential',
+  'app_update_category_rule',
+];
+
+export const RESTART_SERVER_GUIDANCE =
+  'Restart "financial-planner_planner" in Antigravity MCP Servers settings (or reload the Antigravity window), then reopen this pane.';
+
+const MISSING_TOOL_NAMED_RE =
+  /(?:tool\s+["'`]?([a-z0-9_.-]+)["'`]?\s+not\s+found|unknown\s+tool(?:\s*:\s*|\s+)["'`]?([a-z0-9_.-]+)["'`]?|no\s+tool\s+named\s+["'`]?([a-z0-9_.-]+)["'`]?)/i;
+const METHOD_NOT_FOUND_RE = /\bmethod\s+not\s+found\b/i;
+const KNOWN_LOCAL_TOOL_RE =
+  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode)$/;
+
+function isLocalServerTool(name: string, attemptedTool?: string): boolean {
+  return Boolean(name) && (KNOWN_LOCAL_TOOL_RE.test(name) || (Boolean(attemptedTool) && name === attemptedTool));
+}
+
+export function extractMissingServerTool(err: unknown, fallbackToolName?: string): string | null {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const named = MISSING_TOOL_NAMED_RE.exec(msg);
+  if (named) {
+    const candidate = named[1] || named[2] || named[3] || '';
+    if (candidate && isLocalServerTool(candidate, fallbackToolName)) {
+      return candidate;
+    }
+    return null;
+  }
+  if (METHOD_NOT_FOUND_RE.test(msg)) {
+    if (fallbackToolName && KNOWN_LOCAL_TOOL_RE.test(fallbackToolName)) {
+      return fallbackToolName;
+    }
+    return null;
+  }
+  return null;
+}
+
+export function buildStaleServerMessage(reason: string): string {
+  return `MCP Server Restart Required: ${reason} ${RESTART_SERVER_GUIDANCE}`;
+}
+
+function findMissingRequiredTools(rawTools: unknown): string[] | null {
+  if (!Array.isArray(rawTools)) return null;
+  const available = new Set(rawTools.filter((t): t is string => typeof t === 'string'));
+  return REQUIRED_APP_TOOLS.filter((t) => !available.has(t));
+}
+
+export function detectStaleServerPayload(
+  data: Record<string, unknown>,
+  source: 'dashboard_state' | 'tool_result',
+): 'current' | 'unknown' | string {
+  const rawVer = data.server_api_version;
+  const missingTools = findMissingRequiredTools(data.server_app_tools);
+
+  if (rawVer !== undefined) {
+    if (typeof rawVer !== 'number' || !Number.isFinite(rawVer) || rawVer < EXPECTED_SERVER_API_VERSION) {
+      return buildStaleServerMessage(
+        `The running MCP server API (v${String(rawVer)}) is older than this dashboard UI (requires v${EXPECTED_SERVER_API_VERSION}).`,
+      );
+    }
+    if (missingTools && missingTools.length > 0) {
+      return buildStaleServerMessage(
+        `The running MCP server is missing required dashboard tool(s): ${missingTools.join(', ')}.`,
+      );
+    }
+    return 'current';
+  }
+
+  if (missingTools && missingTools.length > 0) {
+    return buildStaleServerMessage(
+      `The running MCP server is missing required dashboard tool(s): ${missingTools.join(', ')}.`,
+    );
+  }
+
+  // Real pre-v2 server responses always include `profile` on `app_get_dashboard_state`
+  // or all three core sections (`net_worth`, `rebalancing`, `connections`) on `open_financial_dashboard`.
+  const looksLikeLegacyDashboardState = source === 'dashboard_state' && isPlainObject(data.profile);
+  const looksLikeLegacyToolResult =
+    source === 'tool_result' &&
+    isPlainObject(data.net_worth) &&
+    isPlainObject(data.rebalancing) &&
+    isPlainObject(data.connections);
+
+  if (looksLikeLegacyDashboardState || looksLikeLegacyToolResult) {
+    return buildStaleServerMessage(
+      `The running MCP server predates dashboard API v${EXPECTED_SERVER_API_VERSION} and may be missing recently added tools.`,
+    );
+  }
+
+  return 'unknown';
+}
+
+function formatClockTime(d: Date): string {
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
 interface ErrorBannerState {
   message: string;
   source: 'payload' | 'action' | 'connection';
   tab?: TabId;
   retryAction?: () => Promise<void>;
   retryLabel?: string;
+}
+
+interface StaleServerNoticeState {
+  message: string;
+  missingTool?: string;
 }
 
 export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
@@ -265,9 +383,20 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [canCallServerTools, setCanCallServerTools] = useState<boolean>(Boolean(testBridge));
   const [connected, setConnected] = useState<boolean>(Boolean(testBridge));
   const [errorBanner, setErrorBanner] = useState<ErrorBannerState | null>(null);
+  const [staleServerNotice, setStaleServerNotice] = useState<StaleServerNoticeState | null>(null);
+  const [profileReloadWarning, setProfileReloadWarning] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [lastRefreshedAtByTab, setLastRefreshedAtByTab] = useState<Partial<Record<TabId, string>>>({});
 
+  const refreshDescId = useId();
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
   const appRef = useRef<McpApp | null>(null);
+  const mountedRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
+  const refreshReqIdRef = useRef<number | null>(null);
+  const isRefreshingRef = useRef<boolean>(false);
+  const staleServerNoticeRef = useRef<StaleServerNoticeState | null>(null);
+  const staleNoticeDismissedRef = useRef<boolean>(false);
   const activeTabRef = useRef<TabId>(activeTab);
   const currencyRef = useRef<CurrencyCode>(currency);
   const currencyInitializedRef = useRef<boolean>(Boolean(initialState?.currency));
@@ -289,11 +418,89 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     ),
   );
   const fetchTabStateRef = useRef<
-    (tab: TabId, ccy: CurrencyCode | null, filters?: Record<string, unknown>) => Promise<void>
+    (
+      tab: TabId,
+      ccy: CurrencyCode | null,
+      filters?: Record<string, unknown>,
+      options?: { manualRefresh?: boolean },
+    ) => Promise<void>
   >(async () => {});
 
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const clearManualRefresh = useCallback(() => {
+    refreshReqIdRef.current = null;
+    isRefreshingRef.current = false;
+    if (mountedRef.current) {
+      setIsRefreshing(false);
+    }
+  }, []);
+
+  const updateStaleServerNotice = useCallback((next: StaleServerNoticeState | null) => {
+    staleServerNoticeRef.current = next;
+    if (mountedRef.current) {
+      setStaleServerNotice(next);
+    }
+  }, []);
+
+  const markTabLoaded = useCallback((tab: TabId) => {
+    const now = formatClockTime(new Date());
+    if (mountedRef.current) {
+      setLastRefreshedAtByTab((prev) => ({ ...prev, [tab]: now }));
+    }
+  }, []);
+
+  const evaluateServerStatus = useCallback(
+    (data: Record<string, unknown>, source: 'dashboard_state' | 'tool_result') => {
+      const status = detectStaleServerPayload(data, source);
+      if (status === 'unknown') return;
+      if (status === 'current') {
+        const prev = staleServerNoticeRef.current;
+        if (prev?.missingTool) {
+          const tools = Array.isArray(data.server_app_tools) ? data.server_app_tools : null;
+          if (!tools || !tools.includes(prev.missingTool)) {
+            return;
+          }
+        }
+        staleNoticeDismissedRef.current = false;
+        if (prev !== null) {
+          updateStaleServerNotice(null);
+        }
+        return;
+      }
+      if (!staleNoticeDismissedRef.current && !staleServerNoticeRef.current?.missingTool) {
+        updateStaleServerNotice({ message: status });
+      }
+    },
+    [updateStaleServerNotice],
+  );
+
+  const reportMissingToolIfDetected = useCallback(
+    (err: unknown, attemptedTool: string): Error => {
+      const missingTool = extractMissingServerTool(err, attemptedTool);
+      const baseErr = err instanceof Error ? err : new Error(String(err));
+      if (!missingTool) {
+        return baseErr;
+      }
+      const staleMsg = buildStaleServerMessage(
+        `Tool "${missingTool}" is not registered on the running MCP server (the UI bundle is newer than the server process).`,
+      );
+      if (mountedRef.current) {
+        staleNoticeDismissedRef.current = false;
+        updateStaleServerNotice({ message: staleMsg, missingTool });
+      }
+      return baseErr;
+    },
+    [updateStaleServerNotice],
+  );
 
   const applyPayload = useCallback((data: Record<string, unknown>) => {
     if (isTabId(data.active_tab)) {
@@ -398,15 +605,30 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   }, []);
 
   const bridge: HostBridge = useMemo(() => {
-    if (testBridge) return testBridge;
+    if (testBridge) {
+      return {
+        ...testBridge,
+        callServerTool: async (name, args) => {
+          try {
+            return await testBridge.callServerTool(name, args);
+          } catch (err) {
+            throw reportMissingToolIfDetected(err, name);
+          }
+        },
+      };
+    }
     return {
       canMessage,
       canUpdateContext,
       canOpenLinks,
       callServerTool: async (name, args) => {
         if (!appRef.current) throw new Error('Host not connected');
-        const res = await appRef.current.callServerTool({ name, arguments: args });
-        return extractStructured(res);
+        try {
+          const res = await appRef.current.callServerTool({ name, arguments: args });
+          return extractStructured(res);
+        } catch (err) {
+          throw reportMissingToolIfDetected(err, name);
+        }
       },
       sendMessage: async (text) => {
         if (!appRef.current || !canMessage) return;
@@ -427,11 +649,24 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }
       },
     };
-  }, [testBridge, canMessage, canUpdateContext, canOpenLinks]);
+  }, [testBridge, canMessage, canUpdateContext, canOpenLinks, reportMissingToolIfDetected]);
 
   const fetchTabState = useCallback(
-    async (tab: TabId, ccy: CurrencyCode | null, filters?: Record<string, unknown>) => {
+    async (
+      tab: TabId,
+      ccy: CurrencyCode | null,
+      filters?: Record<string, unknown>,
+      options?: { manualRefresh?: boolean },
+    ) => {
       const reqId = ++requestSeqRef.current;
+      const isManual = Boolean(options?.manualRefresh);
+      if (isManual) {
+        refreshReqIdRef.current = reqId;
+        isRefreshingRef.current = true;
+        setIsRefreshing(true);
+      } else {
+        clearManualRefresh();
+      }
       try {
         setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
         const effectiveFilters =
@@ -452,8 +687,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         const args: Record<string, unknown> = { tab, filters: effectiveFilters };
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
-        if (reqId !== requestSeqRef.current) return;
+        if (!mountedRef.current || reqId !== requestSeqRef.current) return;
         applyPayload(data);
+        evaluateServerStatus(data, 'dashboard_state');
+        if (typeof data.profile_reload_warning === 'string' && data.profile_reload_warning.trim()) {
+          setProfileReloadWarning(data.profile_reload_warning);
+        } else {
+          setProfileReloadWarning(null);
+        }
         const missingKeys = getMissingTabKeys(tab, data);
         if (missingKeys.length > 0) {
           setErrorBanner({
@@ -463,9 +704,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
             retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
           });
+        } else {
+          markTabLoaded(tab);
         }
       } catch (err) {
-        if (reqId !== requestSeqRef.current) return;
+        if (!mountedRef.current || reqId !== requestSeqRef.current) return;
         setErrorBanner({
           message: `Unable to load ${TAB_LABELS[tab]} data: ${err instanceof Error ? err.message : String(err)}`,
           source: 'payload',
@@ -473,9 +716,24 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
           retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
         });
+      } finally {
+        if (refreshReqIdRef.current === reqId) {
+          clearManualRefresh();
+        }
       }
     },
-    [bridge, applyPayload, allocationFilters, analystFilters, taxFilters, spendingFilters, planningFilters],
+    [
+      bridge,
+      applyPayload,
+      clearManualRefresh,
+      evaluateServerStatus,
+      markTabLoaded,
+      allocationFilters,
+      analystFilters,
+      taxFilters,
+      spendingFilters,
+      planningFilters,
+    ],
   );
   fetchTabStateRef.current = fetchTabState;
 
@@ -507,6 +765,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             return;
           }
           requestSeqRef.current += 1;
+          clearManualRefresh();
           const targetTab = activeTabRef.current;
           setErrorBanner({
             message: buildIncompletePayloadMessage(targetTab, [...EXPECTED_TAB_KEYS[targetTab]]),
@@ -516,8 +775,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           return;
         }
         requestSeqRef.current += 1;
+        clearManualRefresh();
         receivedToolResultRef.current = true;
         applyPayload(parsed);
+        evaluateServerStatus(parsed, 'tool_result');
         const targetTab: TabId = isTabId(parsed.active_tab) ? parsed.active_tab : activeTabRef.current;
         const missingKeys = getMissingTabKeys(targetTab, parsed);
         if (missingKeys.length > 0) {
@@ -530,9 +791,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           });
         } else {
           setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
+          markTabLoaded(targetTab);
         }
       } catch (err) {
         requestSeqRef.current += 1;
+        clearManualRefresh();
         receivedToolResultRef.current = true;
         const targetTab = activeTabRef.current;
         setErrorBanner({
@@ -581,6 +844,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               if (!disposed && !receivedToolResultRef.current && reqId === requestSeqRef.current) {
                 const parsed = extractStructured(initial);
                 applyPayload(parsed);
+                evaluateServerStatus(parsed, 'dashboard_state');
+                if (typeof parsed.profile_reload_warning === 'string' && parsed.profile_reload_warning.trim()) {
+                  setProfileReloadWarning(parsed.profile_reload_warning);
+                }
                 const missingKeys = getMissingTabKeys(targetTab, parsed);
                 if (missingKeys.length > 0) {
                   setErrorBanner({
@@ -594,12 +861,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                       ),
                     retryLabel: `Retry loading ${TAB_LABELS[targetTab]}`,
                   });
+                } else {
+                  markTabLoaded(targetTab);
                 }
               }
             } catch (err) {
               if (!disposed && !receivedToolResultRef.current && reqId === requestSeqRef.current) {
+                const enriched = reportMissingToolIfDetected(err, 'app_get_dashboard_state');
                 setErrorBanner({
-                  message: `Unable to load ${TAB_LABELS[targetTab]} data: ${err instanceof Error ? err.message : String(err)}`,
+                  message: `Unable to load ${TAB_LABELS[targetTab]} data: ${enriched.message}`,
                   source: 'payload',
                   tab: targetTab,
                   retryAction: () =>
@@ -638,7 +908,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         void mcpApp.close().catch(() => {});
       }
     };
-  }, [testBridge, applyPayload]);
+  }, [testBridge, applyPayload, clearManualRefresh, evaluateServerStatus, markTabLoaded, reportMissingToolIfDetected]);
+
+  const handleRefresh = async () => {
+    if (!connectedRef.current || !serverToolsAvailableRef.current || isRefreshingRef.current) return;
+    staleNoticeDismissedRef.current = false;
+    const effectiveCcy = currencyInitializedRef.current ? currencyRef.current : null;
+    await fetchTabStateRef.current(activeTabRef.current, effectiveCcy, undefined, { manualRefresh: true });
+  };
 
   const handleSelectTab = async (tab: TabId) => {
     activeTabRef.current = tab;
@@ -720,6 +997,18 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     errorBanner !== null && (errorBanner.source !== 'payload' || isActiveTabLoadError);
   const suppressEmptyLoading = isActiveTabLoadError && !activeTabHasData;
 
+  const refreshDisabled = !connected || !canCallServerTools || isRefreshing;
+  const activeTabLastLoaded = lastRefreshedAtByTab[activeTab];
+  const refreshStatusDescription = !connected
+    ? 'Connecting to host…'
+    : !canCallServerTools
+      ? 'Refresh unavailable: host server tools disabled.'
+      : isRefreshing
+        ? `Reloading ${TAB_LABELS[activeTab]} data from local ledger.`
+        : activeTabLastLoaded
+          ? `Reload ${TAB_LABELS[activeTab]} data from local ledger (last loaded ${activeTabLastLoaded}).`
+          : `Reload ${TAB_LABELS[activeTab]} data from local ledger.`;
+
   return (
     <div className="fp-shell">
       <header className="fp-header">
@@ -730,23 +1019,47 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           </span>
           {dataMode === 'demo' && <span className="fp-badge fp-badge--warn">Demo Mode (Isolated)</span>}
         </div>
-        <div className="fp-controls" role="group" aria-label="Display Currency">
+        <div className="fp-header-actions">
           <button
+            ref={refreshButtonRef}
             type="button"
-            aria-pressed={currency === 'USD'}
-            className={`fp-btn ${currency === 'USD' ? 'fp-btn--primary' : ''}`}
-            onClick={() => handleToggleCurrency('USD')}
+            className="fp-btn"
+            aria-disabled={refreshDisabled}
+            aria-busy={isRefreshing}
+            aria-describedby={refreshDescId}
+            aria-label={
+              isRefreshing ? `Refreshing ${TAB_LABELS[activeTab]} data` : `Refresh ${TAB_LABELS[activeTab]} data`
+            }
+            title={refreshStatusDescription}
+            onClick={() => {
+              if (refreshDisabled) return;
+              void handleRefresh();
+            }}
           >
-            USD ($)
+            <RefreshCw size={13} aria-hidden="true" className={isRefreshing ? 'fp-spin' : undefined} />
+            {isRefreshing ? 'Refreshing…' : 'Refresh'}
           </button>
-          <button
-            type="button"
-            aria-pressed={currency === 'EUR'}
-            className={`fp-btn ${currency === 'EUR' ? 'fp-btn--primary' : ''}`}
-            onClick={() => handleToggleCurrency('EUR')}
-          >
-            EUR (€)
-          </button>
+          <span id={refreshDescId} className="fp-sr-only">
+            {refreshStatusDescription}
+          </span>
+          <div className="fp-controls" role="group" aria-label="Display Currency">
+            <button
+              type="button"
+              aria-pressed={currency === 'USD'}
+              className={`fp-btn ${currency === 'USD' ? 'fp-btn--primary' : ''}`}
+              onClick={() => handleToggleCurrency('USD')}
+            >
+              USD ($)
+            </button>
+            <button
+              type="button"
+              aria-pressed={currency === 'EUR'}
+              className={`fp-btn ${currency === 'EUR' ? 'fp-btn--primary' : ''}`}
+              onClick={() => handleToggleCurrency('EUR')}
+            >
+              EUR (€)
+            </button>
+          </div>
         </div>
       </header>
 
@@ -775,6 +1088,75 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         aria-labelledby={`fp-tab-${activeTab}`}
         className="fp-main"
       >
+        {staleServerNotice && (
+          <div
+            role="alert"
+            aria-atomic="true"
+            className="fp-alert fp-alert--warn fp-alert--row"
+            data-testid="stale-server-banner"
+          >
+            <span className="fp-alert-body">
+              <AlertTriangle size={14} aria-hidden="true" className="fp-alert-icon" />
+              <span>{staleServerNotice.message}</span>
+            </span>
+            <div className="fp-controls">
+              {connected && canCallServerTools && (
+                <button
+                  type="button"
+                  className="fp-btn"
+                  aria-disabled={isRefreshing}
+                  aria-busy={isRefreshing}
+                  aria-label="Re-check MCP server status"
+                  onClick={() => {
+                    if (isRefreshing) return;
+                    void handleRefresh();
+                  }}
+                >
+                  Re-check
+                </button>
+              )}
+              <button
+                type="button"
+                className="fp-btn"
+                aria-label="Dismiss server restart notice"
+                onClick={() => {
+                  staleNoticeDismissedRef.current = true;
+                  updateStaleServerNotice(null);
+                  refreshButtonRef.current?.focus();
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {profileReloadWarning && (
+          <div
+            role="status"
+            className="fp-alert fp-alert--warn fp-alert--row"
+            data-testid="profile-reload-warning"
+          >
+            <span className="fp-alert-body">
+              <AlertTriangle size={14} aria-hidden="true" className="fp-alert-icon" />
+              <span>{profileReloadWarning}</span>
+            </span>
+            <div className="fp-controls">
+              <button
+                type="button"
+                className="fp-btn"
+                aria-label="Dismiss profile warning"
+                onClick={() => {
+                  setProfileReloadWarning(null);
+                  refreshButtonRef.current?.focus();
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {showErrorBanner && errorBanner && (
           <div role="alert" className="fp-alert fp-alert--danger fp-alert--row">
             <span>{errorBanner.message}</span>

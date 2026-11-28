@@ -55,7 +55,7 @@ vi.mock('@modelcontextprotocol/ext-apps', () => {
   };
 });
 
-import { App } from '../App';
+import { App, EXPECTED_SERVER_API_VERSION, REQUIRED_APP_TOOLS } from '../App';
 
 const SAMPLE_NW: NetWorthSummary = {
   as_of_date: '2026-11-27',
@@ -419,5 +419,128 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
     });
     expect(screen.queryByRole('button', { name: /Retry/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/Loading Net Worth overview/i)).not.toBeInTheDocument();
+  });
+
+  it('marks header Refresh aria-disabled with accessible description when serverTools capability is false', async () => {
+    mockState.capabilities = { serverTools: false };
+    render(<App />);
+    const inst = mockState.lastInstance!;
+
+    await waitFor(() => {
+      expect(inst.connect).toHaveBeenCalledTimes(1);
+    });
+
+    const refreshBtn = screen.getByRole('button', { name: /Refresh Overview data/i });
+    expect(refreshBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(refreshBtn).toHaveAccessibleDescription(/Refresh unavailable: host server tools disabled/i);
+    fireEvent.click(refreshBtn);
+    expect(inst.callServerTool).not.toHaveBeenCalled();
+  });
+
+  it('detects legacy pre-v2 open_financial_dashboard ontoolresult, resets dismissal after current payload, and preserves missing-tool banner across tool_result without server_app_tools', async () => {
+    let mode: 'legacy' | 'current' | 'legacy_again' = 'legacy';
+    mockState.callServerToolImpl = async (req) => {
+      if (req.name === 'app_get_dashboard_state') {
+        const tab = req.arguments?.tab ?? 'overview';
+        const base: Record<string, unknown> = {
+          tab,
+          currency: 'USD',
+          profile: { base_currency: 'USD' },
+        };
+        if (mode === 'current') {
+          base.server_api_version = EXPECTED_SERVER_API_VERSION;
+          base.server_app_tools = [...REQUIRED_APP_TOOLS];
+        }
+        if (tab === 'analyst') {
+          base.analyst = SAMPLE_ANALYST;
+        } else {
+          base.net_worth = SAMPLE_NW;
+        }
+        return { structuredContent: base };
+      }
+      return { structuredContent: {} };
+    };
+
+    render(<App />);
+    const inst = mockState.lastInstance!;
+
+    await waitFor(() => {
+      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(/MCP Server Restart Required/i);
+    });
+
+    // Dismissing hides notice and switching tabs does not re-pop it
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss server restart notice/i }));
+    expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Portfolio Analyst & Benchmarks/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
+
+    // Receiving a current v2 payload resets dismissal state, so a subsequent legacy ontoolresult re-shows banner!
+    mode = 'current';
+    fireEvent.click(screen.getByRole('tab', { name: /Overview/i }));
+    await waitFor(() => {
+      expect(screen.getByText('$1,140,000')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
+
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          net_worth: SAMPLE_NW,
+          rebalancing: { categories: [] },
+          connections: { institutions: [] },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(/predates dashboard API v2/i);
+    });
+
+    // A runtime missing-tool failure is NOT cleared by an open_financial_dashboard tool_result lacking server_app_tools,
+    // and IS cleared once app_get_dashboard_state returns server_app_tools containing that tool.
+    mockState.callServerToolImpl = async (req) => {
+      if (req.name === 'app_get_dashboard_state' && mode === 'legacy_again') {
+        throw new Error('MCP error -32601: Method not found');
+      }
+      return {
+        structuredContent: {
+          tab: 'overview',
+          currency: 'USD',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          net_worth: SAMPLE_NW,
+        },
+      };
+    };
+    mode = 'legacy_again';
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Overview data/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(/Tool "app_get_dashboard_state"/i);
+    });
+
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'overview',
+          currency: 'USD',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          net_worth: SAMPLE_NW,
+        },
+      });
+    });
+    // Still present because tool_result lacked server_app_tools confirmation!
+    expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(/Tool "app_get_dashboard_state"/i);
+
+    mode = 'current';
+    fireEvent.click(screen.getByRole('button', { name: /Re-check MCP server status/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
+    });
   });
 });

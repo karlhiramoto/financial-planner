@@ -22,6 +22,7 @@ import secrets as py_secrets
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -81,12 +82,15 @@ from .profile import (
     ensure_private_dir,
     load_profile,
     parse_gdrive_folder_id,
-    save_profile,
+    parse_profile_bytes,
+    save_profile_with_bytes,
 )
 from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
+# Increment whenever app-only tool contracts or required dashboard payload fields change.
+SERVER_API_VERSION = 2
 
 ALLOWED_CONNECTOR_TYPES = {
     "ibkr_flex",
@@ -305,6 +309,14 @@ def _parse_strict_bool(raw: Any, *, field: str) -> bool:
     raise ValueError(f"{field} must be a boolean (true or false).")
 
 
+def _read_profile_bytes(data_dir: Path) -> bytes | None:
+    path = data_dir / "profile.yaml"
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
 class AppRuntime:
     """Holds live + isolated demo SQLite repos, profile, and OS Keyring secret store."""
 
@@ -328,12 +340,15 @@ class AppRuntime:
         self._ip_checker = ip_checker
         self._connector_overrides = list(connector_overrides or [])
         self._pending_eb_auth_lock = threading.Lock()
+        self._profile_lock = threading.Lock()
         # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
         self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
 
         # Live storage (never wiped by demo mode!)
         self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
         self.live_profile: UserProfile = load_profile(self.data_dir)
+        self._live_profile_bytes: bytes | None = _read_profile_bytes(self.data_dir)
+        self._last_profile_reload_warning: str | None = None
         if not self.live_repo.list_allocation_targets() and self.live_profile.allocation_targets:
             self.live_repo.replace_allocation_targets([t.model_dump() for t in self.live_profile.allocation_targets])
 
@@ -422,10 +437,76 @@ class AppRuntime:
             self._migrate_legacy_eb_sessions(self.live_repo, self.live_secrets)
             self._live_sessions_migrated = True
 
+    @property
+    def last_profile_reload_warning(self) -> str | None:
+        if self.demo:
+            return None
+        return self._last_profile_reload_warning
+
+    def _reload_live_profile_locked(self, *, strict: bool = False) -> bool:
+        """Reload live profile.yaml inside `_profile_lock` if modified externally."""
+        raw_bytes = _read_profile_bytes(self.data_dir)
+        if raw_bytes is None:
+            return False
+        if raw_bytes == self._live_profile_bytes:
+            self._last_profile_reload_warning = None
+            return False
+        try:
+            reloaded = parse_profile_bytes(raw_bytes, allow_empty=False)
+        except Exception as exc:  # noqa: BLE001
+            self._last_profile_reload_warning = (
+                f"Could not reload profile.yaml ({type(exc).__name__}: {exc}); keeping last valid profile."
+            )
+            if strict:
+                raise ValueError(
+                    f"profile.yaml on disk was modified but is currently invalid or empty ({exc}). "
+                    "Fix or finish saving profile.yaml before updating settings from the UI."
+                ) from exc
+            return False
+
+        prev_targets = [t.model_dump() for t in self.live_profile.allocation_targets]
+        new_targets = [t.model_dump() for t in reloaded.allocation_targets]
+        self.live_profile = reloaded
+        self._live_profile_bytes = raw_bytes
+        self._last_profile_reload_warning = None
+        if new_targets != prev_targets and new_targets:
+            self.live_repo.replace_allocation_targets(new_targets)
+        return True
+
     def save_active_profile(self) -> None:
         """Persist live profile.yaml (demo profile remains strictly in-memory)."""
         if not self.demo:
-            save_profile(self.data_dir, self.live_profile)
+            with self._profile_lock:
+                _, written_bytes = save_profile_with_bytes(self.data_dir, self.live_profile)
+                self._live_profile_bytes = written_bytes
+                self._last_profile_reload_warning = None
+
+    def reload_live_profile_if_changed(self) -> bool:
+        """Reload live profile.yaml from disk if modified externally (strictly local)."""
+        if self.demo:
+            return False
+        with self._profile_lock:
+            return self._reload_live_profile_locked(strict=False)
+
+    def mutate_active_profile(self, mutator: Callable[[UserProfile], UserProfile]) -> UserProfile:
+        """Atomically reload (in live mode), apply mutator, sync targets if changed, and persist."""
+        if self.demo:
+            current = self._demo_profile or UserProfile()
+            updated = mutator(current)
+            self._demo_profile = updated
+            return updated
+        with self._profile_lock:
+            self._reload_live_profile_locked(strict=True)
+            prev_targets = [t.model_dump() for t in self.live_profile.allocation_targets]
+            updated = mutator(self.live_profile)
+            new_targets = [t.model_dump() for t in updated.allocation_targets]
+            _, written_bytes = save_profile_with_bytes(self.data_dir, updated)
+            self.live_profile = updated
+            self._live_profile_bytes = written_bytes
+            self._last_profile_reload_warning = None
+            if new_targets != prev_targets and new_targets:
+                self.live_repo.replace_allocation_targets(new_targets)
+            return updated
 
     def _migrate_legacy_eb_sessions(self, target_repo: LedgerRepository, target_secrets: SecretStore) -> None:
         """Best-effort one-time migration of legacy SQLite `config.session_id` into OS Keyring."""
@@ -673,6 +754,12 @@ def create_server(
     )
 
     mcp = FastMCP("financial-planner")
+    registered_app_tools: list[str] = []
+
+    def _app_tool(name: str) -> Any:
+        if name not in registered_app_tools:
+            registered_app_tools.append(name)
+        return mcp.tool(name=name, meta=APP_ONLY_META)
 
     # ── UI Resource ───────────────────────────────────────────────────────
 
@@ -770,6 +857,7 @@ def create_server(
         All arguments are optional so Antigravity entrypoint launches work with `{}`.
         Returns a concise text summary for the LLM (`content`) and structured data for the UI.
         """
+        runtime.reload_live_profile_if_changed()
         active_ccy = (currency or runtime.profile.base_currency or "USD").upper()
         nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
         rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
@@ -778,6 +866,7 @@ def create_server(
             "active_tab": tab,
             "currency": active_ccy,
             "data_mode": "demo" if runtime.demo else "live",
+            "server_api_version": SERVER_API_VERSION,
             "net_worth": nw,
             "rebalancing": rebal,
             "connections": conns,
@@ -1121,13 +1210,14 @@ def create_server(
 
     # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
-    @mcp.tool(name="app_get_dashboard_state", meta=APP_ONLY_META)
+    @_app_tool("app_get_dashboard_state")
     def app_get_dashboard_state(
         tab: str = "overview",
         currency: str | None = None,
         filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Return full interactive payload for the requested MCP App tab."""
+        runtime.reload_live_profile_if_changed()
         f = filters or {}
         req_ccy = (currency or runtime.profile.base_currency or "USD").upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
@@ -1135,8 +1225,12 @@ def create_server(
             "tab": tab,
             "currency": active_ccy,
             "data_mode": "demo" if runtime.demo else "live",
+            "server_api_version": SERVER_API_VERSION,
+            "server_app_tools": sorted(registered_app_tools),
             "profile": runtime.profile.model_dump(mode="json"),
         }
+        if runtime.last_profile_reload_warning:
+            base_info["profile_reload_warning"] = runtime.last_profile_reload_warning
         if tab == "overview":
             base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
             base_info["holdings_count"] = len(runtime.repo.list_latest_holdings())
@@ -1313,36 +1407,39 @@ def create_server(
             base_info["tax_lots_count"] = len(runtime.repo.list_open_tax_lots())
         return base_info
 
-    @mcp.tool(name="app_save_profile_settings", meta=APP_ONLY_META)
+    @_app_tool("app_save_profile_settings")
     def app_save_profile_settings(section: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Persist validated profile edits eagerly from the MCP App UI into `${PLUGIN_DATA}/profile.yaml`."""
-        current_data = runtime.profile.model_dump(mode="json")
-        if section == "general":
-            for key in ("base_currency", "secondary_currency", "ip_preflight_enabled", "tax_residency_pack"):
-                if key in payload:
-                    val = str(payload[key]).upper() if key.endswith("currency") else payload[key]
-                    current_data[key] = val
-            validated = UserProfile.model_validate(current_data)
-        elif section == "allocation_targets":
-            targets = [AllocationTargetConfig.model_validate(item) for item in payload.get("targets", [])]
-            current_data["allocation_targets"] = [t.model_dump(mode="json") for t in targets]
-            validated = UserProfile.model_validate(current_data)
-            runtime.repo.replace_allocation_targets([t.model_dump() for t in targets])
-        elif section == "planning_assumptions":
-            assumptions = PlanningAssumptions.model_validate(payload)
-            current_data["planning_assumptions"] = assumptions.model_dump(mode="json")
-            validated = UserProfile.model_validate(current_data)
-        else:
+        if section not in {"general", "allocation_targets", "planning_assumptions"}:
             raise ValueError(f"Unsupported profile section: {section}")
 
-        if runtime.demo:
-            runtime._demo_profile = validated
-        else:
-            runtime.live_profile = validated
-            runtime.save_active_profile()
+        targets_to_sync: list[dict[str, Any]] | None = None
+
+        def _apply(profile: UserProfile) -> UserProfile:
+            nonlocal targets_to_sync
+            current_data = profile.model_dump(mode="json")
+            if section == "general":
+                for key in ("base_currency", "secondary_currency", "ip_preflight_enabled", "tax_residency_pack"):
+                    if key in payload:
+                        val = str(payload[key]).upper() if key.endswith("currency") else payload[key]
+                        current_data[key] = val
+                return UserProfile.model_validate(current_data)
+            if section == "allocation_targets":
+                targets = [AllocationTargetConfig.model_validate(item) for item in payload.get("targets", [])]
+                current_data["allocation_targets"] = [t.model_dump(mode="json") for t in targets]
+                validated = UserProfile.model_validate(current_data)
+                targets_to_sync = [t.model_dump() for t in targets]
+                return validated
+            assumptions = PlanningAssumptions.model_validate(payload)
+            current_data["planning_assumptions"] = assumptions.model_dump(mode="json")
+            return UserProfile.model_validate(current_data)
+
+        runtime.mutate_active_profile(_apply)
+        if targets_to_sync is not None and (runtime.demo or not targets_to_sync):
+            runtime.repo.replace_allocation_targets(targets_to_sync)
         return {"status": "saved", "section": section}
 
-    @mcp.tool(name="app_add_gdrive_folder", meta=APP_ONLY_META)
+    @_app_tool("app_add_gdrive_folder")
     def app_add_gdrive_folder(
         folder_url_or_id: str,
         label: str,
@@ -1359,23 +1456,33 @@ def create_server(
             parser_hint=parser_hint,
             recursive=recursive,
         )
-        runtime.profile.gdrive_folders = [
-            f for f in runtime.profile.gdrive_folders if f.folder_id != folder_id
-        ] + [new_cfg]
-        runtime.save_active_profile()
+
+        def _add_folder(profile: UserProfile) -> UserProfile:
+            data = profile.model_dump(mode="json")
+            existing = [f for f in profile.gdrive_folders if f.folder_id != folder_id]
+            data["gdrive_folders"] = [f.model_dump(mode="json") for f in existing] + [new_cfg.model_dump(mode="json")]
+            return UserProfile.model_validate(data)
+
+        runtime.mutate_active_profile(_add_folder)
         return {"status": "linked", "folder": new_cfg.model_dump()}
 
-    @mcp.tool(name="app_remove_gdrive_folder", meta=APP_ONLY_META)
+    @_app_tool("app_remove_gdrive_folder")
     def app_remove_gdrive_folder(folder_id: str) -> dict[str, Any]:
         """Unlink a Google Drive statement folder from `${PLUGIN_DATA}/profile.yaml`."""
-        before = len(runtime.profile.gdrive_folders)
-        runtime.profile.gdrive_folders = [
-            f for f in runtime.profile.gdrive_folders if f.folder_id != folder_id
-        ]
-        runtime.save_active_profile()
-        return {"status": "removed", "removed": before != len(runtime.profile.gdrive_folders)}
+        removed = False
 
-    @mcp.tool(name="app_add_institution", meta=APP_ONLY_META)
+        def _remove_folder(profile: UserProfile) -> UserProfile:
+            nonlocal removed
+            remaining = [f for f in profile.gdrive_folders if f.folder_id != folder_id]
+            removed = len(remaining) != len(profile.gdrive_folders)
+            data = profile.model_dump(mode="json")
+            data["gdrive_folders"] = [f.model_dump(mode="json") for f in remaining]
+            return UserProfile.model_validate(data)
+
+        runtime.mutate_active_profile(_remove_folder)
+        return {"status": "removed", "removed": removed}
+
+    @_app_tool("app_add_institution")
     def app_add_institution(payload: dict[str, Any]) -> dict[str, Any]:
         """Register or update a validated broker, bank, or portal institution in SQLite."""
         raw_id = str(payload.get("id") or "").strip().lower().replace(" ", "_")
@@ -1557,13 +1664,13 @@ def create_server(
             )
         return {"status": "saved", "institution_id": raw_id}
 
-    @mcp.tool(name="app_toggle_institution", meta=APP_ONLY_META)
+    @_app_tool("app_toggle_institution")
     def app_toggle_institution(institution_id: str, enabled: bool) -> dict[str, Any]:
         """Enable or disable a configured institution."""
         updated = runtime.repo.set_institution_enabled(institution_id, enabled)
         return {"status": "updated" if updated else "not_found", "institution_id": institution_id, "enabled": enabled}
 
-    @mcp.tool(name="app_delete_institution", meta=APP_ONLY_META)
+    @_app_tool("app_delete_institution")
     def app_delete_institution(
         institution_id: str,
         delete_credentials: bool = False,
@@ -1644,7 +1751,7 @@ def create_server(
             "warnings": warnings,
         }
 
-    @mcp.tool(name="app_enable_banking_list_aspsps", meta=APP_ONLY_META)
+    @_app_tool("app_enable_banking_list_aspsps")
     async def app_enable_banking_list_aspsps(
         country: str = "ES",
         institution_id: str | None = None,
@@ -1671,7 +1778,7 @@ def create_server(
         )
         return {"country": str(country or "ES").strip().upper(), "aspsps": aspsps}
 
-    @mcp.tool(name="app_enable_banking_start_auth", meta=APP_ONLY_META)
+    @_app_tool("app_enable_banking_start_auth")
     async def app_enable_banking_start_auth(
         institution_id: str,
         aspsp_name: str | None = None,
@@ -1762,7 +1869,7 @@ def create_server(
             "max_consent_days": auth_res["max_consent_days"],
         }
 
-    @mcp.tool(name="app_enable_banking_complete_auth", meta=APP_ONLY_META)
+    @_app_tool("app_enable_banking_complete_auth")
     async def app_enable_banking_complete_auth(
         institution_id: str,
         callback_url_or_code: str,
@@ -1838,7 +1945,7 @@ def create_server(
             "has_credentials": True,
         }
 
-    @mcp.tool(name="app_store_credential", meta=APP_ONLY_META)
+    @_app_tool("app_store_credential")
     def app_store_credential(connector_id: str, field: str, value: str) -> dict[str, Any]:
         """Store an API key or OAuth token directly into OS Keyring (never exposed to the LLM)."""
         clean_conn = connector_id.strip()
@@ -1853,7 +1960,7 @@ def create_server(
         runtime.secrets.set_secret(clean_conn, clean_field, clean_val)
         return {"status": "stored", "connector_id": clean_conn, "field": clean_field, "has_credentials": True}
 
-    @mcp.tool(name="app_update_category_rule", meta=APP_ONLY_META)
+    @_app_tool("app_update_category_rule")
     def app_update_category_rule(pattern: str, category: str, tx_type: str | None = None) -> dict[str, Any]:
         """Persist a transaction categorization rule eagerly from the UI."""
         clean_pattern = pattern.strip()

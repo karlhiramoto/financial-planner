@@ -1,6 +1,15 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { App, extractStructured, getMissingTabKeys, isTabId } from '../App';
+import {
+  App,
+  detectStaleServerPayload,
+  EXPECTED_SERVER_API_VERSION,
+  extractMissingServerTool,
+  extractStructured,
+  getMissingTabKeys,
+  isTabId,
+  REQUIRED_APP_TOOLS,
+} from '../App';
 import {
   AccumulationPlanReport,
   ConnectionsPayload,
@@ -2040,5 +2049,255 @@ describe('Financial Planner MCP App', () => {
       expect(warnEl).toBeTruthy();
       expect(warnEl).toHaveClass('fp-alert--warn');
     });
+  });
+
+  it('detects missing server tools and stale API versions accurately via helpers without false positives', () => {
+    expect(
+      extractMissingServerTool(
+        new Error(
+          '[permission_denied] permission_denied: tool "app_delete_institution" not found on mcp server "financial-planner_planner"',
+        ),
+        'app_delete_institution',
+      ),
+    ).toBe('app_delete_institution');
+    expect(extractMissingServerTool(new Error('Unknown tool: app_enable_banking_start_auth'))).toBe(
+      'app_enable_banking_start_auth',
+    );
+    expect(extractMissingServerTool(new Error('MCP error -32601: Method not found'), 'app_delete_institution')).toBe(
+      'app_delete_institution',
+    );
+    // Non-local / prose false positives MUST NOT trigger stale-server detection
+    expect(extractMissingServerTool(new Error('Unknown tool type for connector'), 'sync_sources')).toBeNull();
+    expect(extractMissingServerTool(new Error("tool 'get_positions' not found"), 'sync_sources')).toBeNull();
+    expect(extractMissingServerTool(new Error("Institution 'openbank_es' not found."))).toBeNull();
+    expect(extractMissingServerTool(new Error('Keyring locked'))).toBeNull();
+    expect(extractMissingServerTool(new Error('Method not found'))).toBeNull();
+
+    expect(
+      detectStaleServerPayload(
+        { server_api_version: EXPECTED_SERVER_API_VERSION, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        'dashboard_state',
+      ),
+    ).toBe('current');
+    expect(
+      detectStaleServerPayload(
+        { server_api_version: EXPECTED_SERVER_API_VERSION - 1, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        'dashboard_state',
+      ),
+    ).toMatch(/older than this dashboard UI/i);
+    expect(
+      detectStaleServerPayload(
+        {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: REQUIRED_APP_TOOLS.filter((t) => t !== 'app_delete_institution'),
+        },
+        'dashboard_state',
+      ),
+    ).toMatch(/missing required dashboard tool\(s\): app_delete_institution/i);
+    expect(detectStaleServerPayload({ profile: { base_currency: 'USD' } }, 'dashboard_state')).toMatch(
+      /predates dashboard API v2/i,
+    );
+    expect(
+      detectStaleServerPayload(
+        { net_worth: SAMPLE_NW, rebalancing: SAMPLE_REBAL, connections: SAMPLE_CONNECTIONS },
+        'tool_result',
+      ),
+    ).toMatch(/predates dashboard API v2/i);
+    expect(detectStaleServerPayload({ tab: 'overview', net_worth: SAMPLE_NW }, 'dashboard_state')).toBe('unknown');
+  });
+
+  it('refreshes active tab with aria-disabled focus retention, same-tick double-click guard, per-tab timestamps, tab-switch cancellation, and unmount safety', async () => {
+    const updatedRebal: RebalancingPlan = {
+      ...SAMPLE_REBAL,
+      contribution_usd: 15000,
+      mode: 'full_tax_aware',
+      total_value_usd: 125000,
+      post_trade_total_usd: 140000,
+    };
+    const deferredFirst: { resolve?: (val: Record<string, unknown>) => void } = {};
+    const deferredSecond: { resolve?: (val: Record<string, unknown>) => void } = {};
+    const deferredThird: { resolve?: (val: Record<string, unknown>) => void } = {};
+    let callCount = 0;
+    const callServerTool = vi.fn((name: string, args: Record<string, unknown>) => {
+      if (name === 'app_get_dashboard_state') {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            deferredFirst.resolve = resolve;
+          });
+        }
+        if (callCount === 2 && args.tab === 'allocation') {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            deferredSecond.resolve = resolve;
+          });
+        }
+        if (args.tab === 'overview') {
+          return Promise.resolve({
+            tab: 'overview',
+            currency: args.currency || 'EUR',
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            net_worth: SAMPLE_NW,
+          });
+        }
+        return new Promise<Record<string, unknown>>((resolve) => {
+          deferredThird.resolve = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    const { unmount } = render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'allocation',
+          currency: 'EUR',
+          rebalancing: { ...SAMPLE_REBAL, contribution_usd: 15000, mode: 'full_tax_aware' },
+        }}
+      />,
+    );
+
+    const refreshBtn = screen.getByRole('button', { name: /Refresh Allocation data/i });
+    refreshBtn.focus();
+    // Fire two clicks synchronously in the same act() to genuinely exercise isRefreshingRef guard
+    act(() => {
+      fireEvent.click(refreshBtn);
+      fireEvent.click(refreshBtn);
+    });
+
+    expect(callServerTool).toHaveBeenCalledTimes(1);
+    expect(callServerTool).toHaveBeenCalledWith('app_get_dashboard_state', {
+      tab: 'allocation',
+      currency: 'EUR',
+      filters: { contribution_usd: 15000, mode: 'full_tax_aware' },
+    });
+    // aria-disabled keeps focus on the Refresh button instead of dropping to <body>
+    expect(refreshBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(refreshBtn).toHaveAttribute('aria-busy', 'true');
+    expect(refreshBtn).toHaveTextContent('Refreshing…');
+    expect(document.activeElement).toBe(refreshBtn);
+
+    await act(async () => {
+      deferredFirst.resolve?.({
+        tab: 'allocation',
+        currency: 'EUR',
+        server_api_version: EXPECTED_SERVER_API_VERSION,
+        server_app_tools: [...REQUIRED_APP_TOOLS],
+        rebalancing: updatedRebal,
+      });
+    });
+
+    await waitFor(() => {
+      expect(refreshBtn).toHaveAttribute('aria-disabled', 'false');
+      expect(refreshBtn).toHaveTextContent('Refresh');
+    });
+    expect(refreshBtn.getAttribute('title')).toMatch(/last loaded \d{2}:\d{2}:\d{2}/i);
+
+    // Start a second refresh on Allocation, then immediately switch tabs to Overview before it settles:
+    // Refresh MUST immediately clear its busy state and stale Allocation response must NOT clobber Overview!
+    fireEvent.click(refreshBtn);
+    expect(refreshBtn).toHaveAttribute('aria-busy', 'true');
+    fireEvent.click(screen.getByRole('tab', { name: /Overview/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Refresh Overview data/i })).toHaveAttribute('aria-busy', 'false');
+    });
+    // Per-tab timestamp: switching back to Connections (never loaded) does NOT show Allocation/Overview timestamp
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/i }));
+    const connRefreshBtn = screen.getByRole('button', { name: /Refresh Connections data/i });
+    expect(connRefreshBtn.getAttribute('title')).not.toMatch(/last loaded/i);
+
+    // Resolve stale Allocation refresh + start pending refresh then unmount (zero warnings/errors)
+    await act(async () => {
+      deferredSecond.resolve?.({
+        tab: 'allocation',
+        currency: 'EUR',
+        rebalancing: updatedRebal,
+      });
+    });
+    fireEvent.click(connRefreshBtn);
+    unmount();
+    await act(async () => {
+      deferredThird.resolve?.({
+        tab: 'connections',
+        currency: 'EUR',
+        connections: SAMPLE_CONNECTIONS,
+      });
+    });
+  });
+
+  it('surfaces stale-server restart banner on missing app_delete_institution error, restores focus on Dismiss, displays profile_reload_warning, and clears after Re-check succeeds', async () => {
+    let serverRestarted = false;
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_delete_institution') {
+        throw new Error(
+          '[permission_denied] permission_denied: tool "app_delete_institution" not found on mcp server "financial-planner_planner"',
+        );
+      }
+      if (name === 'app_get_dashboard_state') {
+        if (!serverRestarted) {
+          return {
+            tab: 'connections',
+            currency: 'USD',
+            profile: { base_currency: 'USD' },
+            connections: SAMPLE_CONNECTIONS,
+          };
+        }
+        return {
+          tab: 'connections',
+          currency: 'USD',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          profile: { base_currency: 'USD' },
+          profile_reload_warning: 'Could not reload profile.yaml (YAMLError); keeping last valid profile.',
+          connections: SAMPLE_CONNECTIONS,
+        };
+      }
+      return {};
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', currency: 'USD', connections: SAMPLE_CONNECTIONS }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Delete Demo Global Broker/i }));
+    const delPanel = screen.getByRole('region', { name: /Confirm Institution Deletion/i });
+    fireEvent.click(within(delPanel).getByRole('button', { name: /Confirm Delete/i }));
+
+    await waitFor(() => {
+      const staleBanner = screen.getByTestId('stale-server-banner');
+      expect(staleBanner).toHaveAttribute('aria-atomic', 'true');
+      expect(staleBanner).toHaveTextContent(/MCP Server Restart Required/i);
+      expect(staleBanner).toHaveTextContent(/app_delete_institution/i);
+      expect(staleBanner).toHaveTextContent(/Restart "financial-planner_planner"/i);
+    });
+
+    // Dismiss hides banner and restores focus cleanly to the top-header Refresh button
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss server restart notice/i }));
+    expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /Refresh Connections data/i }));
+
+    // Clicking Refresh re-checks and shows stale banner again while server is still legacy
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Connections data/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(/predates dashboard API v2/i);
+    });
+
+    // Once MCP server restarts and returns v2 + all required app tools, Re-check clears the stale banner
+    // and surfaces any profile_reload_warning cleanly as a dismissible status notice
+    serverRestarted = true;
+    fireEvent.click(screen.getByRole('button', { name: /Re-check MCP server status/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
+      expect(screen.getByTestId('profile-reload-warning')).toHaveTextContent(/Could not reload profile\.yaml/i);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss profile warning/i }));
+    expect(screen.queryByTestId('profile-reload-warning')).not.toBeInTheDocument();
   });
 });

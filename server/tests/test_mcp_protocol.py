@@ -1464,3 +1464,85 @@ async def test_deep_review_api_base_pinning_config_allowlist_reserved_slugs_and_
     assert secrets.get_secret("openbank_es", "session_id") == "sess-retry-ok"
 
 
+async def test_server_api_version_app_tools_and_live_profile_reload(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    tools = await mcp.list_tools()
+    expected_app_tools = sorted(t.name for t in tools if t.name.startswith("app_"))
+
+    # 1. open_financial_dashboard exposes server_api_version without leaking hidden app-only tool names
+    dash_res = await mcp.call_tool("open_financial_dashboard", {})
+    assert dash_res.structured_content["server_api_version"] == main_mod.SERVER_API_VERSION
+    assert "server_app_tools" not in dash_res.structured_content
+
+    # 2. app_get_dashboard_state exposes server_api_version and exact registered app-only tool list
+    state_res = await mcp.call_tool("app_get_dashboard_state", {"tab": "overview"})
+    assert state_res.structured_content["server_api_version"] == main_mod.SERVER_API_VERSION
+    assert state_res.structured_content["server_app_tools"] == expected_app_tools
+    assert state_res.structured_content["currency"] == "USD"
+    assert "profile_reload_warning" not in state_res.structured_content
+
+    # 3. External same-length edit to live profile.yaml (USD -> EUR) reloads cleanly on Refresh
+    profile_path = tmp_path / "profile.yaml"
+    original_text = profile_path.read_text(encoding="utf-8")
+    assert "base_currency: USD" in original_text
+    profile_path.write_text(original_text.replace("base_currency: USD", "base_currency: EUR", 1), encoding="utf-8")
+
+    refreshed = await mcp.call_tool("app_get_dashboard_state", {"tab": "overview"})
+    assert refreshed.structured_content["currency"] == "EUR"
+    assert refreshed.structured_content["profile"]["base_currency"] == "EUR"
+    assert "profile_reload_warning" not in refreshed.structured_content
+
+    # 4. B2: Empty, comment-only, and invalid profile.yaml writes MUST NOT reset live profile to defaults
+    for bad_content in ("", "   \n# editor truncating file\n", ":::not valid yaml::: ["):
+        profile_path.write_text(bad_content, encoding="utf-8")
+        still_ok = await mcp.call_tool("app_get_dashboard_state", {"tab": "overview"})
+        assert still_ok.structured_content["currency"] == "EUR"
+        assert "profile_reload_warning" in still_ok.structured_content
+        assert "keeping last valid profile" in still_ok.structured_content["profile_reload_warning"]
+
+    # Refuses UI save while profile.yaml on disk is invalid/empty instead of overwriting it
+    with pytest.raises(Exception, match="invalid or empty"):
+        await mcp.call_tool("app_save_profile_settings", {"section": "general", "payload": {"tax_residency_pack": "US"}})
+
+    # 5. UTF-16LE BOM and UTF-8 BOM encoded edits reload cleanly (Windows PowerShell Out-File compatibility)
+    utf16_text = original_text.replace("tax_residency_pack: US_ES", "tax_residency_pack: ES", 1)
+    profile_path.write_bytes(b"\xff\xfe" + utf16_text.encode("utf-16-le"))
+    reloaded_u16 = await mcp.call_tool("app_get_dashboard_state", {"tab": "overview"})
+    assert reloaded_u16.structured_content["profile"]["tax_residency_pack"] == "ES"
+    assert "profile_reload_warning" not in reloaded_u16.structured_content
+
+    # 6. B1: UI save AFTER an external edit (without clicking Refresh first) MUST preserve the external edit!
+    ext_edit = original_text.replace("base_currency: USD", "base_currency: EUR", 1)
+    profile_path.write_bytes(b"\xef\xbb\xbf" + ext_edit.encode("utf-8"))
+    await mcp.call_tool("app_add_gdrive_folder", {"folder_url_or_id": "1EXTERNALPRESERVED123", "label": "External Test"})
+    assert runtime.live_profile.base_currency == "EUR"
+    assert [f.folder_id for f in runtime.live_profile.gdrive_folders] == ["1EXTERNALPRESERVED123"]
+    # Server's own save must NOT trigger a spurious reload on the next check
+    assert runtime.reload_live_profile_if_changed() is False
+
+    # 7. B3: External edit to allocation_targets syncs SQLite targets used by rebalancer
+    updated_targets_text = (
+        profile_path.read_text(encoding="utf-8").replace("target_pct: 30.0", "target_pct: 40.0", 1).replace(
+            "target_pct: 20.0", "target_pct: 10.0", 1
+        )
+    )
+    profile_path.write_text(updated_targets_text, encoding="utf-8")
+    alloc_state = await mcp.call_tool("app_get_dashboard_state", {"tab": "allocation"})
+    cats = {c["category"]: c["target_pct"] for c in alloc_state.structured_content["rebalancing"]["categories"]}
+    assert cats["S&P 500"] == 40.0
+    assert cats["International Equity"] == 10.0
+
+    # 8. Restoring original valid profile.yaml reloads via open_financial_dashboard too
+    profile_path.write_text(original_text, encoding="utf-8")
+    restored = await mcp.call_tool("open_financial_dashboard", {})
+    assert restored.structured_content["currency"] == "USD"
+
+    # 9. Demo mode remains isolated from live profile.yaml edits
+    await mcp.call_tool("load_demo_data", {"reset": True})
+    profile_path.write_text(original_text.replace("base_currency: USD", "base_currency: EUR", 1), encoding="utf-8")
+    demo_state = await mcp.call_tool("app_get_dashboard_state", {"tab": "overview"})
+    assert demo_state.structured_content["data_mode"] == "demo"
+    assert demo_state.structured_content["profile"]["base_currency"] == "USD"
+    assert runtime.reload_live_profile_if_changed() is False
+
+
