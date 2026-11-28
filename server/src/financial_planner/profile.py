@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -146,6 +148,35 @@ class UserProfile(BaseModel):
     planning_assumptions: PlanningAssumptions = Field(default_factory=PlanningAssumptions)
 
 
+def decode_profile_bytes(raw_bytes: bytes) -> str:
+    """Decode profile.yaml bytes strictly, supporting UTF-8 (with/without BOM) and UTF-16 BOMs."""
+    if raw_bytes.startswith(b"\xff\xfe"):
+        return raw_bytes[2:].decode("utf-16-le")
+    if raw_bytes.startswith(b"\xfe\xff"):
+        return raw_bytes[2:].decode("utf-16-be")
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes[3:].decode("utf-8")
+    return raw_bytes.decode("utf-8")
+
+
+def parse_profile_bytes(raw_bytes: bytes, *, allow_empty: bool = False) -> UserProfile:
+    """Parse and validate `profile.yaml` bytes strictly without mutating disk."""
+    text = decode_profile_bytes(raw_bytes)
+    if not text.strip():
+        if allow_empty:
+            return UserProfile()
+        raise ValueError("profile.yaml is empty")
+    raw = yaml.safe_load(text)
+    if raw is None:
+        if allow_empty:
+            raw = {}
+        else:
+            raise ValueError("profile.yaml contains no YAML document")
+    if not isinstance(raw, dict):
+        raise ValueError("profile.yaml root must be a YAML mapping")
+    return UserProfile.model_validate(raw)
+
+
 def load_profile(data_dir: Path) -> UserProfile:
     """Load private profile.yaml from `${PLUGIN_DATA}` or create default profile."""
     data_dir = ensure_private_dir(data_dir)
@@ -154,16 +185,35 @@ def load_profile(data_dir: Path) -> UserProfile:
         profile = UserProfile()
         save_profile(data_dir, profile)
         return profile
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return UserProfile.model_validate(raw)
+    return parse_profile_bytes(path.read_bytes(), allow_empty=True)
+
+
+def save_profile_with_bytes(data_dir: Path, profile: UserProfile) -> tuple[Path, bytes]:
+    """Persist private profile.yaml atomically inside `${PLUGIN_DATA}` and return (path, written_bytes)."""
+    data_dir = ensure_private_dir(data_dir)
+    path = data_dir / "profile.yaml"
+    tmp_path = data_dir / f"profile.yaml.{os.getpid()}.{threading.get_ident()}.tmp"
+    dumped_bytes = yaml.safe_dump(profile.model_dump(mode="json"), sort_keys=False).encode("utf-8")
+    tmp_path.write_bytes(dumped_bytes)
+    try:
+        for attempt in range(4):
+            try:
+                tmp_path.replace(path)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return path, dumped_bytes
 
 
 def save_profile(data_dir: Path, profile: UserProfile) -> Path:
     """Persist private profile.yaml atomically inside `${PLUGIN_DATA}`."""
-    data_dir = ensure_private_dir(data_dir)
-    path = data_dir / "profile.yaml"
-    tmp_path = data_dir / "profile.yaml.tmp"
-    dumped = yaml.safe_dump(profile.model_dump(mode="json"), sort_keys=False)
-    tmp_path.write_text(dumped, encoding="utf-8")
-    tmp_path.replace(path)
+    path, _ = save_profile_with_bytes(data_dir, profile)
     return path

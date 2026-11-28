@@ -14,6 +14,10 @@
   --fp-font: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
 }
 
+:root[data-theme='dark'] {
+  --fp-warning: var(--color-text-warning, #f59e0b);
+}
+
 * {
   box-sizing: border-box;
 }
@@ -131,6 +135,32 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.fp-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+@keyframes fp-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.fp-spin {
+  animation: fp-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fp-spin {
+    animation: none;
+  }
 }
 
 .fp-tabs {
@@ -336,6 +366,8 @@ textarea:focus-visible {
 
 .fp-alert--warn {
   border-color: var(--fp-warning);
+  background: var(--fp-bg-soft);
+  background: color-mix(in srgb, var(--fp-warning) 10%, var(--fp-bg));
 }
 
 .fp-alert--danger {
@@ -355,6 +387,18 @@ textarea:focus-visible {
   flex: 1 1 200px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.fp-alert-body {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.fp-alert-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--fp-warning);
 }
 
 .fp-alert--row > .fp-btn,
