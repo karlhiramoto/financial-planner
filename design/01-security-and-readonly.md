@@ -14,7 +14,7 @@ The Financial Planner handles sensitive personal wealth data and connects to liv
 ### Layer 1 — Upstream API & Scope Minimization
 - **IBKR Flex Web Service:** Static read-only report token — zero trading endpoints exist.
 - **IBKR Official MCP (`api.ibkr.com/v1/api/mcp-public`):** Never opt into Autonomous Trading; client enforces read-only tool allowlist.
-- **Robinhood Official MCP (`agent.robinhood.com/mcp/trading`):** User never opens/funds a Robinhood Agentic Account; client enforces read-only tool allowlist.
+- **Robinhood Official MCP (`agent.robinhood.com/mcp/trading`):** Client pins MCP and OAuth discovery/DCR/token URLs to official Robinhood hosts (`agent.robinhood.com`, `robinhood.com`, `api.robinhood.com`), validates loopback `redirect_uri` + PKCE (`S256`) + CSRF `state` + RFC 9207 `iss`, enforces a strict read-only tool allowlist (`get_*` only), and instructs the user to leave any Robinhood MCP / Agentic sub-account unfunded ($0) with Trade Approvals ON in the Robinhood app.
 - **Charles Schwab:** Developer API connector implements only HTTP `GET` routes; Official MCP client enforces read-only tool allowlist.
 - **Enable Banking (EU PSD2/XS2A):** Requests AIS (`Account Information Services`) permissions exclusively; never registers or calls PIS (`Payment Initiation Services`) endpoints.
 - **SimpleFIN Bridge:** Protocol is structurally read-only.
@@ -69,8 +69,8 @@ Configured in `hooks.json`:
    - Extract effective tool name (`ToolName` when `name == "call_mcp_tool"`, else `name`), strip known financial server prefixes, and normalize to `snake_case`.
    - Always hard-`deny` any tool containing an explicit `pis` token (`(^|[_-])pis([_-]|$)`), even on local planner namespaces.
    - Verified local `financial-planner` tools (`is_local_planner and stripped_snake in LOCAL_SAFE_TOOLS`, including `app_*` UI tools) are explicitly allowlisted; `app_` is **never** treated as a generic read-only prefix on remote broker/bank servers (so e.g. `mcp_robinhood_app_create_order` or `mcp_ibkr_app_buy_stock` are hard-denied).
-   - Hard `deny` read-only-prefixed query tools (`get|list|read|fetch|describe|search|view|inspect|show|check|analyze|simulate|load`) if they contain any unambiguous mutating verb+noun (`place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|initiate|close|delete|disable` + up to 2 qualifiers + `order|orders|trade|trades|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account`) or any chained write verb (`(?:and|then)_(?:buy|sell|...|create|send|open|close)`), while preserving legitimate read queries like `get_open_positions` and `get_open_orders`.
-   - Hard `deny` all other non-read-only-prefixed financial tools matching the broad verb+noun regex (including `open`), chained write verbs, or start-anchored write verbs (`buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis`, checked both directly and after stripping any leading `app_`).
+   - Hard `deny` read-only-prefixed query tools (`get|list|read|fetch|describe|search|view|inspect|show|check|analyze|simulate|load`) if they contain any unambiguous mutating verb+noun (`place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|close|delete|disable|buy|sell|short|cover|withdraw` + up to 2 qualifiers + `order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|stock|stocks|share|shares|etf|funds|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account`) or any chained write verb (`(?:and|then)_(?:buy|sell|...|create|send|open|close|exercise|review|approve|decline)`), while preserving legitimate read queries like `get_open_positions` and `get_open_orders`.
+   - Hard `deny` all other non-read-only-prefixed financial tools matching the broad verb+noun regex (including `open`, `review`, `exercise`, `approve`, `decline`), chained write verbs, or start-anchored write verbs (`buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis|exercise|approve|decline`, checked both directly and after stripping any leading `app_`).
    - Also inspect `args` values for non-allowlisted financial MCP calls (`action|side|order_action|order_type|operation|intent` in `FORBIDDEN_ACTION_VALUES`).
 3. **`force_ask` — Google Drive & Google Sheets Mutations via `run_command`:**
    When `toolCall.name == "run_command"`, inspect `args.CommandLine` (case-insensitive):
@@ -80,7 +80,7 @@ Configured in `hooks.json`:
 4. **Default `allow`:** All other tools (including all `financial-planner` read-only tools, `gsheets readonly`, `gdrive readonly`, standard workspace dev tools) return `{"decision": "allow"}`.
 
 ### Layer 3 — Local MCP Server Read-Only Implementation
-- `server/src/financial_planner/` contains zero HTTP `POST`/`PUT`/`DELETE` calls to trading or payment endpoints (only OAuth token exchange, IBKR Flex read-only report request, and Enable Banking AIS consent creation).
+- `server/src/financial_planner/` contains zero HTTP `POST`/`PUT`/`DELETE` calls to trading or payment endpoints (only OAuth 2.0/2.1 token exchange & RFC 7591 Dynamic Client Registration, IBKR Flex read-only report request, and Enable Banking AIS consent creation).
 - `connectors/mcp_readonly_client.py` enforces a **positive allowlist** per upstream broker MCP server AND applies the same denylist regex as a second check before calling any remote MCP tool.
 
 ### Layer 4 — Runtime Advisor Guardrails (`rules/AGENTS.md`)
@@ -92,7 +92,7 @@ Configured in `hooks.json`:
 - Key naming convention: `"{connector_id}:{field}"`, e.g.:
   - `ibkr_flex:token`
   - `ibkr_mcp:oauth_token_json`
-  - `robinhood_mcp:oauth_token_json`
+  - `robinhood_mcp:oauth_token_json`, `robinhood_mcp:client_id` (or per-institution `<inst_id>:oauth_token_json` + `<inst_id>:client_id`)
   - `schwab_api:client_secret`, `schwab_api:oauth_token_json`
   - `enable_banking:private_key_pem`, `enable_banking:app_id`, `enable_banking:redirect_url` (shared app-level defaults across all EU PSD2 bank rows), plus per-bank `<inst_id>:session_id` (and optional per-bank overrides `<inst_id>:private_key_pem`, `<inst_id>:app_id`, `<inst_id>:redirect_url`)
   - `simplefin:access_url`

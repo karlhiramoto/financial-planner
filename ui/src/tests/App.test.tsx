@@ -2094,15 +2094,16 @@ describe('Financial Planner MCP App', () => {
         'dashboard_state',
       ),
     ).toMatch(/missing required dashboard tool\(s\): app_delete_institution/i);
+    const expectedVersionRe = new RegExp(`predates dashboard API v${EXPECTED_SERVER_API_VERSION}`, 'i');
     expect(detectStaleServerPayload({ profile: { base_currency: 'USD' } }, 'dashboard_state')).toMatch(
-      /predates dashboard API v2/i,
+      expectedVersionRe,
     );
     expect(
       detectStaleServerPayload(
         { net_worth: SAMPLE_NW, rebalancing: SAMPLE_REBAL, connections: SAMPLE_CONNECTIONS },
         'tool_result',
       ),
-    ).toMatch(/predates dashboard API v2/i);
+    ).toMatch(expectedVersionRe);
     expect(detectStaleServerPayload({ tab: 'overview', net_worth: SAMPLE_NW }, 'dashboard_state')).toBe('unknown');
   });
 
@@ -2285,7 +2286,9 @@ describe('Financial Planner MCP App', () => {
     // Clicking Refresh re-checks and shows stale banner again while server is still legacy
     fireEvent.click(screen.getByRole('button', { name: /Refresh Connections data/i }));
     await waitFor(() => {
-      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(/predates dashboard API v2/i);
+      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(
+        new RegExp(`predates dashboard API v${EXPECTED_SERVER_API_VERSION}`, 'i'),
+      );
     });
 
     // Once MCP server restarts and returns v2 + all required app tools, Re-check clears the stale banner

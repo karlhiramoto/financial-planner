@@ -499,7 +499,9 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
       });
     });
     await waitFor(() => {
-      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(/predates dashboard API v2/i);
+      expect(screen.getByTestId('stale-server-banner')).toHaveTextContent(
+        new RegExp(`predates dashboard API v${EXPECTED_SERVER_API_VERSION}`, 'i'),
+      );
     });
 
     // A runtime missing-tool failure is NOT cleared by an open_financial_dashboard tool_result lacking server_app_tools,

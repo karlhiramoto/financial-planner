@@ -129,7 +129,14 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       {
         value: 'robinhood_mcp',
         headingRe: /Next Steps to Link: Robinhood Official MCP/i,
-        mustContain: [/agent\.robinhood\.com\/mcp\/trading/i, /oauth_token_json/i, /Never create or fund a Robinhood Agentic Account/i],
+        mustContain: [
+          /agent\.robinhood\.com\/mcp\/trading/i,
+          /Authorize OAuth/i,
+          /oauth_token_json/i,
+          /unfunded \(\$0\)/i,
+          /Trade approvals ON/i,
+        ],
+        setupUrl: 'https://robinhood.com/us/en/support/articles/agentic-trading-overview/#ConnectyourAIagent',
       },
       {
         value: 'enable_banking',

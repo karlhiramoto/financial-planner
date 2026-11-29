@@ -375,7 +375,7 @@ export function getInstitutionLinkingGuide(
         title: 'Robinhood Official MCP',
         postureBadge: 'On-Demand MCP · Read-Only Allowlist',
         summary:
-          'Connects on demand to Robinhood’s official remote MCP endpoint using a strict read-only allowlist that rejects all trade/order tools.',
+          'Connects on demand to Robinhood’s official remote MCP endpoint (equities, options, crypto, tax lots, and optional Robinhood Banking/Credit Card) using OAuth 2.1 PKCE + Dynamic Client Registration and a strict read-only allowlist.',
         steps: [
           [
             'Leave the Remote MCP URL blank to use ',
@@ -387,18 +387,18 @@ export function getInstitutionLinkingGuide(
             '.',
           ],
           [
-            'Complete OAuth 2.1 PKCE authorization to obtain your token JSON containing ',
-            { code: 'access_token' },
-            '.',
+            'Click ',
+            { strong: 'Authorize OAuth' },
+            ' on your Robinhood row in the table above to run the built-in OAuth 2.1 PKCE login flow (or manually store ',
+            { code: 'oauth_token_json' },
+            ' in OS Keyring under slug ',
+            { code: slugDisplay },
+            ').',
           ],
           [
-            'In ',
-            { strong: 'Store API Token in OS Keyring' },
-            ', save the JSON under slug ',
-            { code: slugDisplay },
-            ' and field ',
-            { code: 'oauth_token_json' },
-            '.',
+            'Complete Robinhood sign-in and mobile 2FA, copy the ',
+            { code: 'http://localhost:8766/callback?code=...&state=...' },
+            ' URL from your browser address bar, and paste it into Step 2 to save refreshable tokens straight into OS Keyring.',
           ],
           [
             'Connect your US VPN (if enabled) and click ',
@@ -407,7 +407,7 @@ export function getInstitutionLinkingGuide(
           ],
         ],
         keyringShortcuts: [
-          { slugMode: 'institution', field: 'oauth_token_json', label: 'oauth_token_json' },
+          { slugMode: 'institution', field: 'oauth_token_json', label: 'oauth_token_json', optional: true },
         ],
         countryHint: usCountryHint,
         reservedSlugWarning,
@@ -415,8 +415,14 @@ export function getInstitutionLinkingGuide(
           tone: 'warn',
           segments: [
             { strong: 'Safety requirement:' },
-            ' Never create or fund a Robinhood Agentic Account. Financial Planner blocks all order/trade tools and only reads balances, positions, and history.',
+            ' Financial Planner blocks all order/trade tools and reads balances, positions, tax lots, and history only. If Robinhood prompts you to open an MCP / Agentic sub-account during onboarding, leave it unfunded ($0) and toggle ',
+            { strong: 'Trade approvals ON' },
+            ' in the Robinhood app (MCP account → Agent Settings → Safety Controls).',
           ],
+        },
+        setupLink: {
+          label: 'Open Robinhood Agentic Trading Docs',
+          url: 'https://robinhood.com/us/en/support/articles/agentic-trading-overview/#ConnectyourAIagent',
         },
       };
 

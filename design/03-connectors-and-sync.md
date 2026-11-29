@@ -39,9 +39,9 @@ Executed by `SyncOrchestrator.run_sync(country=None, institution_ids=None, force
 Used to sync official remote broker MCP servers **only when triggered** (never at Antigravity startup):
 - Transport: MCP Streamable HTTP (`mcp.client.streamable_http`) + OAuth 2.1 PKCE tokens persisted in OS Keyring.
 - **Double Read-Only Gate:**
-  1. Discovers remote tools via `list_tools()`.
+  1. Discovers remote tools (and optional `inputSchema` parameter definitions via `list_tool_definitions` when supported) via `list_tools()`.
   2. Intersects discovered tools against a per-broker **explicit read-only allowlist** AND rejects any tool matching the write/order regex from `design/01-security-and-readonly.md`.
-  3. Calls only account/balance/position/transaction read tools, normalizes outputs into `accounts`, `holdings`, and `tax_lots`, and closes the session immediately.
+  3. Calls only account/balance/position/lot/transaction read tools, normalizes outputs into `accounts`, `holdings`, `tax_lots`, and `transactions`, and closes the session immediately.
 
 ### 3.2 Interactive Brokers (`connectors/ibkr.py`)
 - **Mode A — `ibkr_flex` (Primary, Zero Order Endpoints):**
@@ -53,9 +53,15 @@ Used to sync official remote broker MCP servers **only when triggered** (never a
 
 ### 3.3 Robinhood (`connectors/robinhood.py`)
 - **Mode — `robinhood_mcp` (Official Remote MCP):**
-  - Endpoint: `https://agent.robinhood.com/mcp/trading` (OAuth 2.1 + PKCE) via `mcp_readonly_client.py`.
-  - Reads accounts, positions, balances, and order history into local SQLite.
-  - Safety requirement documented in Connections UI & setup: **Never create or fund a Robinhood Agentic Account**; client refuses any order/trade tool.
+  - Endpoint: `https://agent.robinhood.com/mcp/trading` (host-pinned to `agent.robinhood.com`, localhost allowed only with `FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE=1`) via `mcp_readonly_client.py`.
+  - **Built-In OAuth 2.1 PKCE (`S256`) + Dynamic Client Registration (RFC 7591):**
+    - Discovers metadata via RFC 9728 (`/.well-known/oauth-protected-resource/mcp/trading`) and RFC 8414 (`/.well-known/oauth-authorization-server/mcp/trading`), pinning discovered `authorization_endpoint` (`https://robinhood.com/oauth`), `registration_endpoint` (`https://agent.robinhood.com/oauth/trading/register`), and `token_endpoint` (`https://api.robinhood.com/oauth2/token/`) strictly to official Robinhood hosts (`agent.robinhood.com`, `robinhood.com`, `api.robinhood.com`).
+    - Registers a public PKCE client (`token_endpoint_auth_method="none"`) against a validated loopback redirect URI (`http://localhost:8766/callback` by default, reusing `<inst_id>:client_id` when the redirect URI matches) via `start_robinhood_oauth_auth`, and exchanges the full callback URL via `exchange_robinhood_oauth_code` with constant-time CSRF `state` verification, RFC 9207 `iss` verification, and two-phase in-flight leasing (`app_robinhood_start_auth` / `app_robinhood_complete_auth`).
+    - Persists `oauth_token_json` and `client_id` directly in OS Keyring, proactively refreshes expired access tokens via `refresh_robinhood_oauth_token` (plus single retry on HTTP 401, including `ExceptionGroup`-wrapped 401s), and returns `status="needs_consent"` if refresh tokens are absent or revoked (400/401/403).
+  - **Read-Only Tool Allowlist & Normalization:**
+    - Official read-only allowlist covers brokerage accounts & uninvested cash (`get_accounts`, `get_portfolio`, `get_realized_pnl`, `get_pnl_trade_history`), equities & tax lots (`get_equity_positions`, `get_equity_tax_lots`, `get_equity_orders`), crypto & tax lots (`get_crypto_positions`, `get_crypto_tax_lots`, `get_crypto_orders`), options (`get_option_positions`, `get_option_orders`), optional Robinhood Banking & Credit Card (`get_bank_accounts`, `get_banking_transactions`, `get_credit_card_account` using owed balance only with negative debt convention, `get_credit_transactions`), plus backward-compatible generic aliases (`get_account`, `get_balances`, `get_positions`, `get_holdings`, `get_crypto_holdings`, `get_order_history`, `get_orders`, `get_dividends`, `get_transfers`, `get_transactions`).
+    - Uses `ReadOnlyMcpClient` `inputSchema` discovery to populate required `account_number`/`symbol` query parameters (tagging queried account IDs onto returned payloads and querying actual held `(account, symbol)` pairs for tax lots), isolates optional tool failures with warnings, fails closed if zero allowlisted tools are discovered, skips canceled/expired/open orders, stores per-contract option prices (excluded from Yahoo equity quoting in `market_data.py`), masks raw account numbers in display names, and never double-counts total equity as cash.
+  - Safety requirement documented in Connections UI & setup: **Leave any Robinhood MCP / Agentic sub-account unfunded ($0) and toggle Trade approvals ON** in the Robinhood app (`MCP account -> Agent Settings -> Safety Controls`); client hard-refuses every order/trade/review/preview/exercise/mutation tool.
 
 ### 3.4 Charles Schwab (`connectors/schwab.py`)
 - **Mode A — `schwab_api` (Individual Developer API, GA):**

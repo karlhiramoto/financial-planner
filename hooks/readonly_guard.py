@@ -32,29 +32,29 @@ READONLY_TOOL_PREFIX_RE = re.compile(
 # Unambiguous mutating verb + up to 2 qualifier tokens + financial noun (checked on snake_case).
 # Excludes `open` alone so legitimate read queries like `get_open_positions` / `get_open_orders` are not blocked.
 UNAMBIGUOUS_VERB_NOUN_RE = re.compile(
-    r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|initiate|close|delete|disable|buy|sell|short|cover|withdraw)"
+    r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|close|delete|disable|buy|sell|short|cover|withdraw)"
     r"(?:_[a-z0-9]+){0,2}_"
-    r"(?:order|orders|trade|trades|execution|instruction|option|position|positions|stock|stocks|share|shares|etf|funds|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
+    r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|stock|stocks|share|shares|etf|funds|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
     re.IGNORECASE,
 )
 
-# Broader mutating verbs (also including `open`) for non-readonly-prefixed tools
+# Broader mutating verbs (also including `open`, `review`, `exercise`, `approve`, `decline`) for non-readonly-prefixed tools
 BROAD_VERB_NOUN_RE = re.compile(
-    r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|initiate|open|close|delete|disable)"
+    r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|open|close|delete|disable)"
     r"(?:_[a-z0-9]+){0,2}_"
-    r"(?:order|orders|trade|trades|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
+    r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
     re.IGNORECASE,
 )
 
 # Chained write verbs inside compound names (e.g. get_and_create_order, simulate_then_send_wire, list_and_buy_stock)
 CHAINED_WRITE_VERB_RE = re.compile(
-    r"(?:^|_)(?:and|then)_(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|open|close|create|send|place|submit|execute|initiate|delete|disable)(?:_|$)",
+    r"(?:^|_)(?:and|then)_(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|open|close|create|send|place|submit|execute|exercise|review|approve|decline|initiate|delete|disable)(?:_|$)",
     re.IGNORECASE,
 )
 
 # Standalone start-anchored write verbs on financial tools (checked after stripping server prefix)
 FORBIDDEN_START_VERB_RE = re.compile(
-    r"^(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis)(?:_|$)",
+    r"^(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis|exercise|approve|decline)(?:_|$)",
     re.IGNORECASE,
 )
 
@@ -106,6 +106,8 @@ LOCAL_SAFE_TOOLS = {
     "app_enable_banking_list_aspsps",
     "app_enable_banking_start_auth",
     "app_enable_banking_complete_auth",
+    "app_robinhood_start_auth",
+    "app_robinhood_complete_auth",
     "app_store_credential",
     "app_update_category_rule",
 }

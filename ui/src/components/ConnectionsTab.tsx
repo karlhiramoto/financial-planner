@@ -49,7 +49,7 @@ const CREDENTIAL_FIELD_OPTIONS: ReadonlyArray<{ value: string; label: string }> 
   { value: 'access_token', label: 'access_token (Teller Access Token)' },
   { value: 'access_url', label: 'access_url (SimpleFIN Access URL)' },
   { value: 'setup_token', label: 'setup_token (SimpleFIN Setup Token)' },
-  { value: 'client_id', label: 'client_id (Schwab Client ID)' },
+  { value: 'client_id', label: 'client_id (OAuth Client ID)' },
   { value: 'client_secret', label: 'client_secret (Schwab Client Secret)' },
   { value: 'oauth_token_json', label: 'oauth_token_json (OAuth Token JSON)' },
   { value: 'token_json', label: 'token_json (Drive OAuth JSON)' },
@@ -293,6 +293,29 @@ export const ConnectionsTab: React.FC<Props> = ({
   const authTriggerRef = useRef<HTMLButtonElement | null>(null);
   const ebAspspListId = useId();
 
+  // Inline Robinhood Official MCP OAuth 2.1 PKCE + DCR panel state
+  const [rhAuthTargetInst, setRhAuthTargetInst] = useState<InstitutionItem | null>(null);
+  const rhAuthTargetIdRef = useRef<string | null>(null);
+  const rhAuthStartSeqRef = useRef(0);
+  const rhAuthCompleteSeqRef = useRef(0);
+  const rhOpenLinkSeqRef = useRef(0);
+  const [rhRedirectUrl, setRhRedirectUrl] = useState('http://localhost:8766/callback');
+  const [rhStartingAuth, setRhStartingAuth] = useState(false);
+  const rhStartingAuthRef = useRef(false);
+  const [rhCompletingAuth, setRhCompletingAuth] = useState(false);
+  const rhCompletingAuthRef = useRef(false);
+  const [rhAuthLinkData, setRhAuthLinkData] = useState<{
+    auth_url: string;
+    redirect_uri: string;
+    mcp_url: string;
+    registered_new_client: boolean;
+    safety_reminder: string;
+  } | null>(null);
+  const [rhCallbackInput, setRhCallbackInput] = useState('');
+  const [rhAuthFeedback, setRhAuthFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
+  const rhAuthPanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const rhAuthTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   // OS Keyring secret form state (goes directly via app-only tool, never via LLM)
   const [credInst, setCredInst] = useState('');
   const [credFieldMode, setCredFieldMode] = useState('token');
@@ -325,6 +348,34 @@ export const ConnectionsTab: React.FC<Props> = ({
     setShowCredSecret(false);
     guideLinkSeqRef.current += 1;
     setGuideLinkError(null);
+    // Reset mode-scoped OAuth panels when switching Live <-> Demo mode
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    setAuthLinkData(null);
+    setAuthFeedback(null);
+    setAuthAvailableAspsps([]);
+    rhAuthTargetIdRef.current = null;
+    rhAuthStartSeqRef.current += 1;
+    rhAuthCompleteSeqRef.current += 1;
+    rhOpenLinkSeqRef.current += 1;
+    rhStartingAuthRef.current = false;
+    rhCompletingAuthRef.current = false;
+    setRhStartingAuth(false);
+    setRhCompletingAuth(false);
+    setRhAuthTargetInst(null);
+    setRhAuthLinkData(null);
+    setRhCallbackInput('');
+    setRhAuthFeedback(null);
+    rhAuthTriggerRef.current = null;
   }, [connections?.data_mode]);
 
   useEffect(() => {
@@ -584,6 +635,22 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const resetRobinhoodAuthState = () => {
+    rhAuthTargetIdRef.current = null;
+    rhAuthStartSeqRef.current += 1;
+    rhAuthCompleteSeqRef.current += 1;
+    rhOpenLinkSeqRef.current += 1;
+    rhStartingAuthRef.current = false;
+    rhCompletingAuthRef.current = false;
+    setRhStartingAuth(false);
+    setRhCompletingAuth(false);
+    setRhAuthTargetInst(null);
+    setRhAuthLinkData(null);
+    setRhCallbackInput('');
+    setRhAuthFeedback(null);
+    rhAuthTriggerRef.current = null;
+  };
+
   const openDeleteConfirm = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
     deleteTriggerRef.current = triggerEl;
     setConfirmDeleteInst(inst);
@@ -593,6 +660,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     authStartSeqRef.current += 1;
     authCompleteSeqRef.current += 1;
     setAuthTargetInst(null);
+    resetRobinhoodAuthState();
     queueMicrotask(() => deletePanelHeadingRef.current?.focus());
   };
 
@@ -627,6 +695,9 @@ export const ConnectionsTab: React.FC<Props> = ({
         setAuthLinkData(null);
         setAuthFeedback(null);
         setAuthAvailableAspsps([]);
+      }
+      if (rhAuthTargetIdRef.current === target.id) {
+        resetRobinhoodAuthState();
       }
       setConfirmDeleteInst(null);
       setDeleteCredsToo(false);
@@ -704,6 +775,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setAuthCallbackInput('');
     setAuthFeedback(null);
     setConfirmDeleteInst(null);
+    resetRobinhoodAuthState();
     queueMicrotask(() => authPanelHeadingRef.current?.focus());
   };
 
@@ -848,6 +920,136 @@ export const ConnectionsTab: React.FC<Props> = ({
         completingAuthRef.current = false;
         if (mountedRef.current) setCompletingAuth(false);
       }
+    }
+  };
+
+  const openRobinhoodAuth = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
+    const cfg = inst.config || {};
+    const defaultRedirect = String(cfg.redirect_url || '').trim() || 'http://localhost:8766/callback';
+    rhAuthTriggerRef.current = triggerEl;
+    rhAuthTargetIdRef.current = inst.id;
+    rhAuthStartSeqRef.current += 1;
+    rhAuthCompleteSeqRef.current += 1;
+    rhOpenLinkSeqRef.current += 1;
+    rhStartingAuthRef.current = false;
+    rhCompletingAuthRef.current = false;
+    setRhStartingAuth(false);
+    setRhCompletingAuth(false);
+    setRhAuthTargetInst(inst);
+    setRhRedirectUrl(defaultRedirect);
+    setRhAuthLinkData(null);
+    setRhCallbackInput('');
+    setRhAuthFeedback(null);
+    setConfirmDeleteInst(null);
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    queueMicrotask(() => rhAuthPanelHeadingRef.current?.focus());
+  };
+
+  const closeRobinhoodAuth = () => {
+    const triggerToRestore = rhAuthTriggerRef.current;
+    resetRobinhoodAuthState();
+    queueMicrotask(() => {
+      triggerToRestore?.focus();
+    });
+  };
+
+  const handleStartRobinhoodAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rhAuthTargetInst || rhStartingAuthRef.current) return;
+    const reqInstId = rhAuthTargetInst.id;
+    const seq = ++rhAuthStartSeqRef.current;
+    rhStartingAuthRef.current = true;
+    setRhStartingAuth(true);
+    setRhAuthFeedback(null);
+    try {
+      const res = await bridge.callServerTool('app_robinhood_start_auth', {
+        institution_id: reqInstId,
+        redirect_url: rhRedirectUrl.trim() || null,
+      });
+      if (!mountedRef.current || rhAuthTargetIdRef.current !== reqInstId || rhAuthStartSeqRef.current !== seq) return;
+      const linkInfo = {
+        auth_url: String(res.auth_url || ''),
+        redirect_uri: String(res.redirect_uri || rhRedirectUrl.trim() || 'http://localhost:8766/callback'),
+        mcp_url: String(res.mcp_url || 'https://agent.robinhood.com/mcp/trading'),
+        registered_new_client: Boolean(res.registered_new_client),
+        safety_reminder: String(res.safety_reminder || ''),
+      };
+      setRhAuthLinkData(linkInfo);
+      setRhRedirectUrl(linkInfo.redirect_uri);
+      setRhCallbackInput('');
+      setRhAuthFeedback({
+        kind: 'status',
+        text:
+          `Robinhood OAuth PKCE link ready (redirect: ${linkInfo.redirect_uri}). ` +
+          `Sign in, approve 2FA in the Robinhood app, then copy the full redirect URL from your browser address bar and paste it in Step 2 below.`,
+      });
+    } catch (err) {
+      if (!mountedRef.current || rhAuthTargetIdRef.current !== reqInstId || rhAuthStartSeqRef.current !== seq) return;
+      setRhAuthFeedback({ kind: 'error', text: `Could not start Robinhood authorization: ${errMsg(err)}` });
+    } finally {
+      if (rhAuthStartSeqRef.current === seq) {
+        rhStartingAuthRef.current = false;
+        if (mountedRef.current) setRhStartingAuth(false);
+      }
+    }
+  };
+
+  const handleCompleteRobinhoodAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rhAuthTargetInst || rhCompletingAuthRef.current || !rhCallbackInput.trim()) return;
+    const reqInstId = rhAuthTargetInst.id;
+    const reqInstName = rhAuthTargetInst.name;
+    const reqCountry = (rhAuthTargetInst.country_group || 'US').trim().toUpperCase();
+    const seq = ++rhAuthCompleteSeqRef.current;
+    rhCompletingAuthRef.current = true;
+    setRhCompletingAuth(true);
+    setRhAuthFeedback(null);
+    try {
+      const res = await bridge.callServerTool('app_robinhood_complete_auth', {
+        institution_id: reqInstId,
+        callback_url: rhCallbackInput.trim(),
+      });
+      if (!mountedRef.current || rhAuthTargetIdRef.current !== reqInstId || rhAuthCompleteSeqRef.current !== seq) return;
+      const hasRefresh = Boolean(res.has_refresh_token);
+      resetRobinhoodAuthState();
+      setFeedback({
+        kind: 'status',
+        text:
+          `Authorized '${reqInstName}' via Robinhood Official MCP OAuth 2.1 PKCE` +
+          (hasRefresh ? ' (auto-refresh enabled).' : '.') +
+          ` Tokens saved securely in OS Keyring. Connect your matching VPN (if enabled) and click Sync ${reqCountry}.`,
+      });
+      queueMicrotask(() => feedbackRef.current?.focus());
+      await onRefresh();
+    } catch (err) {
+      if (!mountedRef.current || rhAuthTargetIdRef.current !== reqInstId || rhAuthCompleteSeqRef.current !== seq) return;
+      setRhAuthFeedback({ kind: 'error', text: `Could not complete Robinhood authorization: ${errMsg(err)}` });
+    } finally {
+      if (rhAuthCompleteSeqRef.current === seq) {
+        rhCompletingAuthRef.current = false;
+        if (mountedRef.current) setRhCompletingAuth(false);
+      }
+    }
+  };
+
+  const handleOpenRobinhoodLogin = async (url: string) => {
+    const reqInstId = rhAuthTargetIdRef.current;
+    const seq = ++rhOpenLinkSeqRef.current;
+    try {
+      await bridge.openLink(url);
+    } catch (err) {
+      if (!mountedRef.current || rhAuthTargetIdRef.current !== reqInstId || rhOpenLinkSeqRef.current !== seq) return;
+      setRhAuthFeedback({ kind: 'error', text: `Could not open Robinhood login link: ${errMsg(err)}` });
     }
   };
 
@@ -1503,6 +1705,16 @@ export const ConnectionsTab: React.FC<Props> = ({
                           <Link2 size={12} aria-hidden="true" /> {inst.has_credentials ? 'Renew SCA' : 'Authorize SCA'}
                         </button>
                       )}
+                      {inst.connector_type === 'robinhood_mcp' && (
+                        <button
+                          type="button"
+                          className="fp-btn fp-btn--primary"
+                          aria-label={`${inst.has_credentials ? 'Re-authorize' : 'Authorize'} Robinhood OAuth for ${inst.name}`}
+                          onClick={(e) => openRobinhoodAuth(inst, e.currentTarget)}
+                        >
+                          <Link2 size={12} aria-hidden="true" /> {inst.has_credentials ? 'Re-Authorize' : 'Authorize OAuth'}
+                        </button>
+                      )}
                       {!isBuiltInMarketData && (
                         <button
                           type="button"
@@ -1754,6 +1966,124 @@ export const ConnectionsTab: React.FC<Props> = ({
             {authFeedback && authFeedback.kind === 'error' && (
               <div role="alert" className="fp-alert fp-alert--danger">
                 {authFeedback.text}
+              </div>
+            )}
+          </div>
+        )}
+
+        {rhAuthTargetInst && (
+          <div
+            role="region"
+            aria-label="Robinhood Official MCP OAuth Authorization"
+            aria-busy={(rhStartingAuth || rhCompletingAuth) || undefined}
+            className="fp-subpanel"
+          >
+            <div className="fp-card-header">
+              <h4
+                ref={rhAuthPanelHeadingRef}
+                tabIndex={-1}
+                className="fp-card-title"
+                style={{ margin: 0 }}
+              >
+                Robinhood Official MCP OAuth (Read-Only): {rhAuthTargetInst.name} (<code>{rhAuthTargetInst.id}</code>)
+              </h4>
+              <button
+                type="button"
+                className="fp-btn"
+                aria-label="Close Robinhood authorization panel"
+                onClick={closeRobinhoodAuth}
+              >
+                <X size={12} aria-hidden="true" /> Close
+              </button>
+            </div>
+            <p className="fp-guide-note fp-guide-note--warn" style={{ margin: 0 }}>
+              <strong>Safety checklist:</strong> Financial Planner enforces a strict read-only tool allowlist (zero
+              order/trade calls). If Robinhood prompts you to open a dedicated MCP / Agentic sub-account during login,
+              keep it <strong>unfunded ($0)</strong> and toggle <strong>Trade approvals ON</strong> in the Robinhood app
+              (MCP account → Agent Settings → Safety Controls).
+            </p>
+            <form className="fp-form-row" onSubmit={handleStartRobinhoodAuth}>
+              <input
+                type="text"
+                aria-label="Robinhood OAuth Redirect URL"
+                className="fp-input"
+                style={{ flex: '1 1 240px', fontFamily: 'monospace' }}
+                placeholder="http://localhost:8766/callback"
+                value={rhRedirectUrl}
+                onChange={(e) => setRhRedirectUrl(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="fp-btn fp-btn--primary"
+                disabled={rhStartingAuth}
+              >
+                <Link2 size={13} aria-hidden="true" />{' '}
+                {rhStartingAuth ? 'Registering & Generating...' : '1. Generate Robinhood Login Link'}
+              </button>
+            </form>
+
+            {rhAuthLinkData && (
+              <>
+                <div className="fp-form-row">
+                  {bridge.canOpenLinks && (
+                    <button
+                      type="button"
+                      className="fp-btn fp-btn--primary"
+                      onClick={() => handleOpenRobinhoodLogin(rhAuthLinkData.auth_url)}
+                    >
+                      <ExternalLink size={13} aria-hidden="true" /> Open Robinhood Login
+                    </button>
+                  )}
+                  <input
+                    type="text"
+                    readOnly
+                    aria-label="Robinhood Authorization URL"
+                    className="fp-input"
+                    style={{ flex: 1, fontFamily: 'monospace' }}
+                    value={rhAuthLinkData.auth_url}
+                  />
+                </div>
+                <p className="fp-kpi-sub" style={{ margin: 0 }}>
+                  After signing in and approving 2FA in the Robinhood mobile app, your browser will redirect to{' '}
+                  <code>{rhAuthLinkData.redirect_uri}?code=...&amp;state=...</code> (a &ldquo;site can&rsquo;t be
+                  reached&rdquo; page is normal). Copy the full URL from your browser&rsquo;s address bar and paste it
+                  below.
+                </p>
+              </>
+            )}
+
+            <form className="fp-form-row" onSubmit={handleCompleteRobinhoodAuth}>
+              <input
+                type="text"
+                aria-label="Robinhood OAuth Callback URL"
+                required
+                autoComplete="off"
+                className="fp-input"
+                style={{ flex: 1 }}
+                placeholder="2. Paste the full redirect URL (http://localhost:8766/callback?code=...&state=...)"
+                value={rhCallbackInput}
+                onChange={(e) => setRhCallbackInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="fp-btn fp-btn--primary"
+                disabled={rhCompletingAuth}
+              >
+                <KeyRound size={13} aria-hidden="true" />{' '}
+                {rhCompletingAuth ? 'Exchanging Tokens...' : '2. Complete Authorization'}
+              </button>
+            </form>
+
+            <div role="status" aria-atomic="true">
+              {rhAuthFeedback && rhAuthFeedback.kind !== 'error' && (
+                <div className={`fp-alert ${rhAuthFeedback.kind === 'warn' ? 'fp-alert--warn' : ''}`}>
+                  {rhAuthFeedback.text}
+                </div>
+              )}
+            </div>
+            {rhAuthFeedback && rhAuthFeedback.kind === 'error' && (
+              <div role="alert" className="fp-alert fp-alert--danger">
+                {rhAuthFeedback.text}
               </div>
             )}
           </div>
