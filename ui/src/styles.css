@@ -413,6 +413,24 @@ textarea:focus-visible {
   align-items: center;
 }
 
+.fp-secret-input-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.fp-input--mono {
+  font-family: monospace;
+}
+
+.fp-btn--icon {
+  justify-content: center;
+  padding: 6px 8px;
+  flex: 0 0 auto;
+}
+
 .fp-muted {
   color: var(--fp-text-muted);
 }

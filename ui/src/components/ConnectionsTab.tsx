@@ -1,6 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   FolderPlus,
   Globe,
@@ -275,6 +277,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [customFieldDraft, setCustomFieldDraft] = useState('');
   const [committedCustomField, setCommittedCustomField] = useState('');
   const [credValue, setCredValue] = useState('');
+  const [showCredSecret, setShowCredSecret] = useState(false);
   const [previousPemValue, setPreviousPemValue] = useState<string | null>(null);
   const [pemFileMeta, setPemFileMeta] = useState<{ name: string; bytes: number } | null>(null);
   const [readingPemFile, setReadingPemFile] = useState(false);
@@ -284,8 +287,13 @@ export const ConnectionsTab: React.FC<Props> = ({
   const activeReaderRef = useRef<FileReader | null>(null);
   const pemReadSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const credValueInputId = useId();
   const credStatusId = useId();
   const credErrorId = useId();
+
+  useEffect(() => {
+    setShowCredSecret(false);
+  }, [connections?.data_mode]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -808,6 +816,7 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   const applyFieldTransition = (clearValue: boolean) => {
     cancelInFlightPemRead();
+    setShowCredSecret(false);
     setPemFileMeta(null);
     setPreviousPemValue(null);
     setCredFeedback(null);
@@ -834,6 +843,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     const wasPem = isPemCredentialField(committedCustomField);
     const nextIsPem = isPemCredentialField(trimmed);
     setCommittedCustomField(trimmed);
+    setShowCredSecret(false);
     if (wasPem !== nextIsPem || pemFileMeta !== null) {
       applyFieldTransition(true);
     }
@@ -1051,6 +1061,7 @@ export const ConnectionsTab: React.FC<Props> = ({
       stored = true;
       if (!mountedRef.current) return;
       setCredValue('');
+      setShowCredSecret(false);
       setPemFileMeta(null);
       setPreviousPemValue(null);
       if (pemFileInputRef.current) {
@@ -1093,6 +1104,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const handleDemoSwitch = async () => {
+    setShowCredSecret(false);
     setBusyAction(true);
     setFeedback(null);
     try {
@@ -1109,6 +1121,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const handleLiveSwitch = async () => {
+    setShowCredSecret(false);
     setBusyAction(true);
     setFeedback(null);
     try {
@@ -1902,9 +1915,11 @@ export const ConnectionsTab: React.FC<Props> = ({
                   readOnly={savingCredential}
                   rows={4}
                   autoComplete="off"
+                  autoCapitalize="off"
+                  autoCorrect="off"
                   spellCheck={false}
-                  className="fp-input"
-                  style={{ flex: 1, fontFamily: 'monospace' }}
+                  className="fp-input fp-input--mono"
+                  style={{ flex: 1 }}
                   placeholder="Paste multi-line PEM block here, or click Select PEM File above (newlines preserved)"
                   value={credValue}
                   onChange={handlePemTextChange}
@@ -1920,28 +1935,56 @@ export const ConnectionsTab: React.FC<Props> = ({
             </>
           ) : (
             <div className="fp-form-row">
-              <input
-                type="password"
-                aria-label="Secret Value"
-                aria-invalid={credFeedback?.kind === 'error' ? true : undefined}
-                aria-describedby={
-                  credFeedback?.kind === 'error'
-                    ? credErrorId
-                    : credFeedback
-                      ? credStatusId
-                      : undefined
-                }
-                required
-                readOnly={savingCredential}
-                className="fp-input"
-                style={{ flex: 1 }}
-                placeholder="Secret token / URL"
-                value={credValue}
-                onChange={(e) => {
-                  setCredValue(e.target.value);
-                  if (credFeedback) setCredFeedback(null);
-                }}
-              />
+              <div className="fp-secret-input-wrap">
+                <input
+                  id={credValueInputId}
+                  type={showCredSecret ? 'text' : 'password'}
+                  aria-label="Secret Value"
+                  aria-invalid={credFeedback?.kind === 'error' ? true : undefined}
+                  aria-describedby={
+                    credFeedback?.kind === 'error'
+                      ? credErrorId
+                      : credFeedback
+                        ? credStatusId
+                        : undefined
+                  }
+                  required
+                  readOnly={savingCredential}
+                  autoComplete="new-password"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  className="fp-input fp-input--mono"
+                  style={{ flex: 1, minWidth: 0 }}
+                  placeholder="Secret token / URL"
+                  value={credValue}
+                  onChange={(e) => {
+                    setCredValue(e.target.value);
+                    if (credFeedback) setCredFeedback(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--icon"
+                  aria-label="Show secret"
+                  aria-pressed={showCredSecret}
+                  aria-controls={credValueInputId}
+                  aria-disabled={savingCredential || undefined}
+                  title="Show secret"
+                  onClick={() => {
+                    if (savingCredential) return;
+                    setShowCredSecret((v) => !v);
+                  }}
+                >
+                  {showCredSecret ? (
+                    <EyeOff size={14} aria-hidden="true" />
+                  ) : (
+                    <Eye size={14} aria-hidden="true" />
+                  )}
+                </button>
+              </div>
               <button
                 type="submit"
                 className="fp-btn fp-btn--primary"
