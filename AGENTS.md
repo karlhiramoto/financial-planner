@@ -43,6 +43,7 @@ Read the relevant spec(s) before designing, implementing, or rebuilding any comp
 ```text
 financial-planner/
 ├── AGENTS.md                   # This file (Master rebuild & contributor guide)
+├── rebuild.py                  # Cross-platform setup & post-pull rebuild script (Windows/macOS/Linux)
 ├── design/                     # Complete clean-room rebuild specs (00..06)
 ├── plugin.json                 # Antigravity plugin manifest (name, logo, 3 suggestedPrompts)
 ├── mcp_config.json             # Local stdio MCP server launcher (uses ${PLUGIN_ROOT}, ${PLUGIN_DATA})
@@ -55,13 +56,27 @@ financial-planner/
 └── ui/                         # React + Vite + @modelcontextprotocol/ext-apps single-file MCP App + vitest suite
 ```
 
-## 4. Exact Build, Test & Verification Commands (Windows PowerShell / Cross-Platform)
+## 4. Exact Build, Test & Verification Commands (Windows, macOS, Linux)
 
 ### Prerequisites
 - Python 3.10+ and `uv` (`uv --version`)
 - Node.js 20+ and `npm` (`node --version`)
 
-### Install & Build
+### One-Command Cross-Platform Setup & Post-Pull Rebuild
+```bash
+# New install or post-git-pull rebuild (Windows / macOS / Linux; also works via `python3 rebuild.py`, `./rebuild.py`, or `uv run rebuild.py`)
+python rebuild.py
+
+# Common workflows
+python rebuild.py --pull                    # `git pull --ff-only` then rebuild
+python rebuild.py --test                    # Rebuild + offline pytest & vitest suites
+python rebuild.py --install-browsers --e2e  # Rebuild + Playwright Chromium all-tabs E2E suite
+python rebuild.py --clean                   # Clean local .venv/node_modules/build outputs (never touches ${PLUGIN_DATA})
+python rebuild.py --register                # Safely register checkout in ~/.gemini/config/plugins.json
+python rebuild.py --check-only              # Read-only toolchain, bundle & registration check
+```
+
+### Manual Install & Build Commands
 ```powershell
 # 1. Python server environment
 cd server

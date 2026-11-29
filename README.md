@@ -34,7 +34,32 @@ It pairs a local Python MCP server + SQLite ledger with an interactive **Antigra
 
 ## Quick Start
 
-### 1. Build the MCP App UI and Install Server Dependencies
+### 1. Setup (New Install) or Rebuild After `git pull`
+
+Run the cross-platform root rebuild script (Windows, macOS, and Linux; requires Python 3.10+, `uv`, and Node.js 20+):
+
+```bash
+# Windows / macOS / Linux (new install or right after `git pull`)
+python rebuild.py
+
+# Or on macOS / Linux directly, or anywhere `uv` is installed:
+python3 rebuild.py
+./rebuild.py
+uv run rebuild.py
+```
+
+Common flags:
+
+```bash
+python rebuild.py --pull                  # Run `git pull --ff-only`, then rebuild
+python rebuild.py --register              # Also register this checkout in ~/.gemini/config/plugins.json
+python rebuild.py --test                  # Rebuild + run offline pytest & vitest suites
+python rebuild.py --install-browsers --e2e  # Rebuild + install Chromium + run Playwright E2E suite
+python rebuild.py --clean                 # Wipe local .venv/node_modules/build artifacts (never touches ${PLUGIN_DATA})
+python rebuild.py --check-only            # Read-only check of toolchains, built bundle, and registration
+```
+
+Manual equivalent commands (if you prefer running each step yourself):
 
 ```powershell
 # Install Python server dependencies
@@ -42,7 +67,7 @@ cd server
 uv sync --extra dev
 
 # Build the single-file MCP App dashboard bundle
-cd ..\ui
+cd ../ui
 npm ci
 npm run build
 ```
@@ -53,7 +78,7 @@ Start the server with `--demo` or invoke `load_demo_data` from chat / the Connec
 
 ### 3. Register Globally in Antigravity
 
-Add an entry to `~/.gemini/config/plugins.json` pointing at the parent folder of this repository with `include_only`:
+Run `python rebuild.py --register` (which safely merges this checkout into `~/.gemini/config/plugins.json` without overwriting existing entries), or add an entry manually pointing at the parent folder of this repository with `include_only`:
 
 ```json
 {
