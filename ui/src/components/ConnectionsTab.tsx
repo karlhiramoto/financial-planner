@@ -1,11 +1,13 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   ExternalLink,
   Eye,
   EyeOff,
   FileText,
   FolderPlus,
   Globe,
+  Info,
   KeyRound,
   Link2,
   Pencil,
@@ -18,6 +20,15 @@ import {
   X,
 } from 'lucide-react';
 import { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
+import {
+  CONNECTOR_TYPE_OPTIONS,
+  GuideSegment,
+  KeyringShortcut,
+  RESERVED_SHARED_SLUGS,
+  getInstitutionLinkingGuide,
+  normalizeInstitutionSlugPreview,
+  resolveKeyringShortcutSlug,
+} from './institutionGuides';
 
 const MAX_SECRET_UTF8_BYTES = 256 * 1024;
 const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
@@ -38,10 +49,19 @@ const CREDENTIAL_FIELD_OPTIONS: ReadonlyArray<{ value: string; label: string }> 
   { value: 'access_token', label: 'access_token (Teller Access Token)' },
   { value: 'access_url', label: 'access_url (SimpleFIN Access URL)' },
   { value: 'setup_token', label: 'setup_token (SimpleFIN Setup Token)' },
+  { value: 'client_id', label: 'client_id (Schwab Client ID)' },
   { value: 'client_secret', label: 'client_secret (Schwab Client Secret)' },
   { value: 'oauth_token_json', label: 'oauth_token_json (OAuth Token JSON)' },
   { value: 'token_json', label: 'token_json (Drive OAuth JSON)' },
 ];
+
+function renderGuideSegments(segments: ReadonlyArray<GuideSegment>): React.ReactNode {
+  return segments.map((seg, idx) => {
+    if (typeof seg === 'string') return <React.Fragment key={idx}>{seg}</React.Fragment>;
+    if ('code' in seg) return <code key={idx}>{seg.code}</code>;
+    return <strong key={idx}>{seg.strong}</strong>;
+  });
+}
 
 function isPemCredentialField(field: string): boolean {
   return field.trim().toLowerCase().endsWith('_pem');
@@ -229,6 +249,8 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [instEnableAspspName, setInstEnableAspspName] = useState('');
   const [instEnableAspspCountry, setInstEnableAspspCountry] = useState('');
   const [instEnableRedirectUrl, setInstEnableRedirectUrl] = useState('');
+  const [guideLinkError, setGuideLinkError] = useState<string | null>(null);
+  const guideLinkSeqRef = useRef(0);
   const instNameInputRef = useRef<HTMLInputElement | null>(null);
 
   // Inline Delete Institution confirmation state (never uses window.confirm)
@@ -284,16 +306,37 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [savingCredential, setSavingCredential] = useState(false);
   const [credFeedback, setCredFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
   const pemFileInputRef = useRef<HTMLInputElement | null>(null);
+  const credInstInputRef = useRef<HTMLInputElement | null>(null);
+  const credValueInputRef = useRef<HTMLInputElement | null>(null);
+  const credPemTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [credFocusRequest, setCredFocusRequest] = useState<{
+    target: 'slug' | 'secret' | 'pem';
+    seq: number;
+  } | null>(null);
   const activeReaderRef = useRef<FileReader | null>(null);
   const pemReadSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const linkingGuideHeadingId = useId();
   const credValueInputId = useId();
   const credStatusId = useId();
   const credErrorId = useId();
 
   useEffect(() => {
     setShowCredSecret(false);
+    guideLinkSeqRef.current += 1;
+    setGuideLinkError(null);
   }, [connections?.data_mode]);
+
+  useEffect(() => {
+    if (!credFocusRequest) return;
+    if (credFocusRequest.target === 'slug') {
+      credInstInputRef.current?.focus();
+    } else if (credFocusRequest.target === 'pem') {
+      credPemTextareaRef.current?.focus();
+    } else {
+      credValueInputRef.current?.focus();
+    }
+  }, [credFocusRequest]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -392,6 +435,8 @@ export const ConnectionsTab: React.FC<Props> = ({
     setInstEnableAspspName('');
     setInstEnableAspspCountry('');
     setInstEnableRedirectUrl('');
+    guideLinkSeqRef.current += 1;
+    setGuideLinkError(null);
   };
 
   const startEditInstitution = (inst: InstitutionItem) => {
@@ -442,6 +487,8 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
     setConfirmDeleteInst(null);
     setFeedback(null);
+    guideLinkSeqRef.current += 1;
+    setGuideLinkError(null);
     queueMicrotask(() => instNameInputRef.current?.focus());
   };
 
@@ -849,6 +896,64 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const handlePreFillKeyring = (shortcut: KeyringShortcut) => {
+    if (savingCredential) return;
+    const targetSlug = resolveKeyringShortcutSlug(shortcut, instId, editingInstId !== null);
+    const isKnownOption = CREDENTIAL_FIELD_OPTIONS.some((opt) => opt.value === shortcut.field);
+    const prevSlug = credInst.trim();
+    const prevIsReservedForInstShortcut =
+      shortcut.slugMode === 'institution' &&
+      editingInstId === null &&
+      !targetSlug &&
+      Boolean(prevSlug) &&
+      RESERVED_SHARED_SLUGS.has(normalizeInstitutionSlugPreview(prevSlug));
+    const prevField =
+      credFieldMode === CUSTOM_FIELD_OPTION
+        ? customFieldDraft.trim() || committedCustomField.trim()
+        : credFieldMode.trim();
+    const slugChanged =
+      prevIsReservedForInstShortcut || (Boolean(targetSlug) && targetSlug !== prevSlug);
+    const modeChanged = credFieldMode === CUSTOM_FIELD_OPTION && isKnownOption;
+    const customCommittedMismatch =
+      credFieldMode === CUSTOM_FIELD_OPTION && shortcut.field !== committedCustomField.trim();
+    const fieldChanged = shortcut.field !== prevField || modeChanged || customCommittedMismatch;
+
+    if (targetSlug) {
+      setCredInst(targetSlug);
+    } else if (prevIsReservedForInstShortcut) {
+      setCredInst('');
+    }
+    const effectiveSlug = targetSlug || (prevIsReservedForInstShortcut ? '' : prevSlug);
+
+    if (isKnownOption) {
+      setCredFieldMode(shortcut.field);
+      setCustomFieldDraft('');
+      setCommittedCustomField('');
+    } else {
+      setCredFieldMode(CUSTOM_FIELD_OPTION);
+      setCustomFieldDraft(shortcut.field);
+      setCommittedCustomField(shortcut.field);
+    }
+
+    if (slugChanged || fieldChanged) {
+      applyFieldTransition(true);
+    }
+
+    const hintText = effectiveSlug
+      ? `Pre-filled OS Keyring for '${effectiveSlug}' (${shortcut.field}). Enter or select the secret value and click Save to Keyring.`
+      : `Pre-filled field '${shortcut.field}'. Enter your institution slug (matching Add Institution) and secret value, then click Save to Keyring.`;
+    if (slugChanged || fieldChanged || (!credValue.trim() && !credFeedback)) {
+      setCredFeedback({ kind: 'status', text: hintText });
+    }
+
+    const focusTarget: 'slug' | 'secret' | 'pem' = !effectiveSlug
+      ? 'slug'
+      : isPemCredentialField(shortcut.field)
+        ? 'pem'
+        : 'secret';
+    setCredFocusRequest((prev) => ({ target: focusTarget, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
   const handlePemFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     // Reset input immediately so re-selecting the same file still fires onChange.
@@ -1142,6 +1247,17 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const handleOpenGuideLink = async (url: string) => {
+    const seq = ++guideLinkSeqRef.current;
+    setGuideLinkError(null);
+    try {
+      await bridge.openLink(url);
+    } catch (err) {
+      if (!mountedRef.current || guideLinkSeqRef.current !== seq) return;
+      setGuideLinkError(`Could not open link: ${errMsg(err)}`);
+    }
+  };
+
   const handleTriggerDriveSyncChat = async () => {
     if (!bridge.canMessage) return;
     try {
@@ -1152,6 +1268,16 @@ export const ConnectionsTab: React.FC<Props> = ({
       setFeedback({ kind: 'error', text: `Could not trigger chat sync: ${errMsg(err)}` });
     }
   };
+
+  const linkingGuide = getInstitutionLinkingGuide(instConnector, {
+    slug: instId,
+    countryGroup: instCountry,
+    countryGroupCodes: Object.keys(connections.country_groups),
+    isEditing: editingInstId !== null,
+    sharedEnableBanking: connections.shared_enable_banking,
+    gdriveStandaloneOauthConfigured: connections.gdrive_standalone_oauth_configured,
+    importsDir: connections.imports_dir,
+  });
 
   return (
     <>
@@ -1685,17 +1811,18 @@ export const ConnectionsTab: React.FC<Props> = ({
                 setInstEnableAspspName('');
                 setInstEnableAspspCountry('');
                 setInstEnableRedirectUrl('');
+                guideLinkSeqRef.current += 1;
+                setGuideLinkError(null);
               }}
             >
-              <option value="ibkr_flex">IBKR Flex Web Service (Read-Only)</option>
-              <option value="ibkr_mcp">IBKR Official MCP (Read-Only Client)</option>
-              <option value="schwab_api">Schwab Dev API (GET-Only)</option>
-              <option value="schwab_mcp">Schwab Official MCP (Read-Only Client)</option>
-              <option value="robinhood_mcp">Robinhood Official MCP (Read-Only Client)</option>
-              <option value="enable_banking">Enable Banking (EU PSD2/XS2A AIS)</option>
-              <option value="simplefin">SimpleFIN Bridge (US Banks & Cards)</option>
-              <option value="teller">Teller.io (US Banks mTLS)</option>
-              <option value="browser_fallback">Browser Statement Download Portal</option>
+              {CONNECTOR_TYPE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+              {!CONNECTOR_TYPE_OPTIONS.some((opt) => opt.value === instConnector) && (
+                <option value={instConnector}>{instConnector}</option>
+              )}
             </select>
             <select
               aria-label="Country / VPN Group"
@@ -1804,6 +1931,103 @@ export const ConnectionsTab: React.FC<Props> = ({
               {savingInst ? 'Saving...' : editingInstId ? 'Save Changes' : 'Save'}
             </button>
           </div>
+          <section
+            aria-labelledby={linkingGuideHeadingId}
+            className="fp-subpanel fp-linking-guide"
+          >
+            <div className="fp-card-header fp-guide-header">
+              <h4 id={linkingGuideHeadingId} className="fp-guide-heading">
+                <Info size={13} aria-hidden="true" /> Next Steps to Link: {linkingGuide.title}
+              </h4>
+              <span className="fp-badge fp-badge--readonly">{linkingGuide.postureBadge}</span>
+            </div>
+            <p className="fp-kpi-sub" style={{ margin: 0 }}>
+              {linkingGuide.summary}
+            </p>
+            {linkingGuide.reservedSlugWarning && (
+              <p className="fp-guide-note fp-guide-note--warn">
+                {renderGuideSegments(linkingGuide.reservedSlugWarning)}
+              </p>
+            )}
+            {linkingGuide.countryHint && (
+              <p className="fp-guide-note">
+                {renderGuideSegments(linkingGuide.countryHint)}
+              </p>
+            )}
+            <ol className="fp-guide-steps">
+              {linkingGuide.steps.map((step, idx) => (
+                <li key={idx}>{renderGuideSegments(step)}</li>
+              ))}
+            </ol>
+            {linkingGuide.safetyNote && (
+              <p
+                className={`fp-guide-note ${
+                  linkingGuide.safetyNote.tone === 'warn' ? 'fp-guide-note--warn' : ''
+                }`}
+              >
+                {renderGuideSegments(linkingGuide.safetyNote.segments)}
+              </p>
+            )}
+            {(linkingGuide.keyringShortcuts.length > 0 ||
+              (linkingGuide.setupLink && bridge.canOpenLinks)) && (
+              <div className="fp-form-row fp-guide-actions">
+                {linkingGuide.keyringShortcuts.map((sc) => {
+                  const targetSlug = resolveKeyringShortcutSlug(sc, instId, editingInstId !== null);
+                  const ariaTarget = targetSlug
+                    ? `${targetSlug} field ${sc.field}`
+                    : `field ${sc.field}`;
+                  const ariaStatus =
+                    sc.status === 'set'
+                      ? ' (already set)'
+                      : sc.status === 'stored'
+                        ? ' (stored)'
+                        : sc.optional
+                          ? ' (optional)'
+                          : '';
+                  const visibleStatus =
+                    sc.status === 'set'
+                      ? ' (set)'
+                      : sc.status === 'stored'
+                        ? ' (stored)'
+                        : sc.optional
+                          ? ' (optional)'
+                          : '';
+                  return (
+                    <button
+                      key={`${sc.slugMode}:${sc.field}`}
+                      type="button"
+                      className="fp-btn"
+                      aria-disabled={savingCredential || undefined}
+                      aria-label={`Pre-fill OS Keyring for ${ariaTarget}${ariaStatus}`}
+                      onClick={() => handlePreFillKeyring(sc)}
+                    >
+                      {sc.status === 'set' ? (
+                        <CheckCircle2 size={12} aria-hidden="true" />
+                      ) : (
+                        <KeyRound size={12} aria-hidden="true" />
+                      )}{' '}
+                      Pre-fill: {sc.label}
+                      {visibleStatus}
+                    </button>
+                  );
+                })}
+                {linkingGuide.setupLink && bridge.canOpenLinks && (
+                  <button
+                    type="button"
+                    className="fp-btn"
+                    onClick={() => handleOpenGuideLink(linkingGuide.setupLink!.url)}
+                  >
+                    <ExternalLink size={12} aria-hidden="true" /> {linkingGuide.setupLink.label}
+                  </button>
+                )}
+              </div>
+            )}
+            {guideLinkError && linkingGuide.setupLink && bridge.canOpenLinks && (
+              <div role="alert" className="fp-alert fp-alert--danger">
+                {guideLinkError}
+              </div>
+            )}
+          </section>
         </form>
 
         <form className="fp-card" aria-label="Store Credential in OS Keyring" onSubmit={handleStoreCredential}>
@@ -1813,6 +2037,7 @@ export const ConnectionsTab: React.FC<Props> = ({
           </p>
           <div className="fp-form-row">
             <input
+              ref={credInstInputRef}
               aria-label="Credential Institution Slug"
               required
               readOnly={savingCredential}
@@ -1902,6 +2127,7 @@ export const ConnectionsTab: React.FC<Props> = ({
               </div>
               <div className="fp-form-row">
                 <textarea
+                  ref={credPemTextareaRef}
                   aria-label="Secret Value"
                   aria-invalid={credFeedback?.kind === 'error' ? true : undefined}
                   aria-describedby={
@@ -1937,6 +2163,7 @@ export const ConnectionsTab: React.FC<Props> = ({
             <div className="fp-form-row">
               <div className="fp-secret-input-wrap">
                 <input
+                  ref={credValueInputRef}
                   id={credValueInputId}
                   type={showCredSecret ? 'text' : 'password'}
                   aria-label="Secret Value"

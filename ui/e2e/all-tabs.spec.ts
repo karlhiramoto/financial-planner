@@ -228,23 +228,24 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     // Offline VPN pre-flight: fresh (<24h) US sources skip cleanly without Force refresh,
     // then Force refresh under IP=DE triggers blocked_vpn + vpn_mismatch badges,
     // and switching IP=US recovers cleanly to ok.
+    const syncCard = panel.locator('.fp-card', { hasText: 'VPN-Safe On-Demand Sync' });
     await setVpnCountry(request, 'DE');
     await frame.getByRole('button', { name: /Sync US/i }).click();
-    await expect(panel.locator('[role="status"]')).toContainText('finished with status: ok');
-    await expect(panel.locator('[role="status"]')).toContainText('Detected IP: DE');
+    await expect(syncCard.locator('[role="status"]')).toContainText('finished with status: ok');
+    await expect(syncCard.locator('[role="status"]')).toContainText('Detected IP: DE');
 
     await frame.getByLabel(/Force refresh/i).check();
     await frame.getByRole('button', { name: /Sync US/i }).click();
-    await expect(panel.locator('[role="status"]')).toContainText('blocked_vpn');
-    await expect(panel.locator('[role="status"]')).toContainText('Detected IP: DE');
+    await expect(syncCard.locator('[role="status"]')).toContainText('blocked_vpn');
+    await expect(syncCard.locator('[role="status"]')).toContainText('Detected IP: DE');
     await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText(
       'vpn_mismatch',
     );
 
     await setVpnCountry(request, 'US');
     await frame.getByRole('button', { name: /Sync US/i }).click();
-    await expect(panel.locator('[role="status"]')).toContainText('finished with status: ok');
-    await expect(panel.locator('[role="status"]')).toContainText('Detected IP: US');
+    await expect(syncCard.locator('[role="status"]')).toContainText('finished with status: ok');
+    await expect(syncCard.locator('[role="status"]')).toContainText('Detected IP: US');
     await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText('ok');
 
     // Add Drive folder error surfacing on bad ID, then valid Add & Unlink
@@ -255,29 +256,48 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await folderInput.fill('bad');
     await folderLabelInput.fill('Invalid Folder');
     await linkFolderBtn.click();
-    await expect(panel.locator('[role="alert"]')).toContainText('Could not link Drive folder:');
+    await expect(syncCard.locator('[role="alert"]')).toContainText('Could not link Drive folder:');
 
     await folderInput.fill('https://drive.google.com/drive/folders/DEMO_FOLDER_E2E_123456');
     await folderLabelInput.fill('E2E Tax Statements');
     await frame.getByLabel('Statement Parser Hint').selectOption('tax_doc_pdf');
     await linkFolderBtn.click();
-    await expect(panel.locator('[role="status"]')).toContainText('Google Drive statement folder linked');
+    await expect(syncCard.locator('[role="status"]')).toContainText('Google Drive statement folder linked');
     const newFolderRow = panel.locator('tbody tr', { hasText: 'DEMO_FOLDER_E2E_123456' });
     await expect(newFolderRow).toBeVisible();
 
     await newFolderRow.getByRole('button', { name: /Unlink/i }).click();
-    await expect(panel.locator('[role="status"]')).toContainText(
+    await expect(syncCard.locator('[role="status"]')).toContainText(
       "Unlinked Google Drive folder 'DEMO_FOLDER_E2E_123456'",
     );
     await expect(panel.locator('tbody tr', { hasText: 'DEMO_FOLDER_E2E_123456' })).toHaveCount(0);
 
-    // Add Institution + Toggle Disable/Enable
-    await frame.getByLabel('Institution Slug', { exact: true }).fill('e2e_test_ibkr');
-    await frame.getByLabel('Institution Display Name').fill('E2E Test Broker');
-    await frame.getByLabel('Connector Type').selectOption('ibkr_flex');
-    await frame.getByLabel('Country / VPN Group').selectOption('US');
-    await frame.getByLabel('IBKR Flex Query ID').fill('998877');
-    await frame.getByRole('button', { name: /^Save$/i }).click();
+    // Add Institution contextual linking explainer updates dynamically per selected connector
+    const addForm = frame.getByRole('form', { name: 'Add Institution' });
+    const credForm = frame.getByRole('form', { name: 'Store Credential in OS Keyring' });
+    await addForm.getByLabel('Connector Type').selectOption('enable_banking');
+    await expect(
+      addForm.getByRole('region', { name: /Next Steps to Link: Enable Banking/i }),
+    ).toContainText('Authorize SCA');
+    await addForm.getByLabel('Connector Type').selectOption('browser_fallback');
+    await expect(
+      addForm.getByRole('region', { name: /Next Steps to Link: Browser Statement Download Portal/i }),
+    ).toContainText('no OS Keyring credential is needed');
+
+    // Add Institution + Toggle Disable/Enable + Pre-fill Keyring shortcut
+    await addForm.getByLabel('Institution Slug', { exact: true }).fill('e2e_test_ibkr');
+    await addForm.getByLabel('Institution Display Name').fill('E2E Test Broker');
+    await addForm.getByLabel('Connector Type').selectOption('ibkr_flex');
+    const ibkrGuide = addForm.getByRole('region', { name: /Next Steps to Link: IBKR Flex Web Service/i });
+    await expect(ibkrGuide).toContainText('e2e_test_ibkr');
+    await ibkrGuide.getByRole('button', { name: /Pre-fill OS Keyring for e2e_test_ibkr field token/i }).click();
+    await expect(credForm.getByLabel('Credential Institution Slug')).toHaveValue('e2e_test_ibkr');
+    await expect(credForm.getByLabel('Credential Field Name')).toHaveValue('token');
+    await expect(credForm.getByLabel('Secret Value')).toBeFocused();
+
+    await addForm.getByLabel('Country / VPN Group').selectOption('US');
+    await addForm.getByLabel('IBKR Flex Query ID').fill('998877');
+    await addForm.getByRole('button', { name: /^Save$/i }).click();
 
     await expect(panel).toContainText('Linked Financial Institutions (8)');
     const newInstRow = instCard.locator('tbody tr', { hasText: 'E2E Test Broker' });
@@ -289,12 +309,12 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await newInstRow.getByRole('button', { name: 'Enable' }).click();
     await expect(newInstRow.getByRole('button', { name: 'Disable' })).toBeVisible();
 
-    // Store Credential (ephemeral MemorySecretStore only — never touches OS Keyring)
-    await frame.getByLabel('Credential Institution Slug').fill('e2e_test_ibkr');
-    await frame.getByLabel('Credential Field Name').fill('token');
-    await frame.getByLabel('Secret Value').fill('synthetic-e2e-token-value');
-    await frame.getByRole('button', { name: /Save to Keyring/i }).click();
-    await expect(panel.locator('[role="status"]')).toContainText(
+    // Store Credential directly using the Pre-filled slug/field (verifying Save did not clobber them)
+    await expect(credForm.getByLabel('Credential Institution Slug')).toHaveValue('e2e_test_ibkr');
+    await expect(credForm.getByLabel('Credential Field Name')).toHaveValue('token');
+    await credForm.getByLabel('Secret Value').fill('synthetic-e2e-token-value');
+    await credForm.getByRole('button', { name: /Save to Keyring/i }).click();
+    await expect(credForm.locator('[role="status"]')).toContainText(
       "Credential saved securely to OS Keyring for 'e2e_test_ibkr'",
     );
     await expect(newInstRow).toContainText('Ready');
