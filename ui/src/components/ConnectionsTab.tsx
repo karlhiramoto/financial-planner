@@ -24,7 +24,9 @@ import {
   CONNECTOR_TYPE_OPTIONS,
   GuideSegment,
   KeyringShortcut,
+  RESERVED_SHARED_SLUGS,
   getInstitutionLinkingGuide,
+  normalizeInstitutionSlugPreview,
   resolveKeyringShortcutSlug,
 } from './institutionGuides';
 
@@ -247,6 +249,8 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [instEnableAspspName, setInstEnableAspspName] = useState('');
   const [instEnableAspspCountry, setInstEnableAspspCountry] = useState('');
   const [instEnableRedirectUrl, setInstEnableRedirectUrl] = useState('');
+  const [guideLinkError, setGuideLinkError] = useState<string | null>(null);
+  const guideLinkSeqRef = useRef(0);
   const instNameInputRef = useRef<HTMLInputElement | null>(null);
 
   // Inline Delete Institution confirmation state (never uses window.confirm)
@@ -319,6 +323,8 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   useEffect(() => {
     setShowCredSecret(false);
+    guideLinkSeqRef.current += 1;
+    setGuideLinkError(null);
   }, [connections?.data_mode]);
 
   useEffect(() => {
@@ -429,6 +435,8 @@ export const ConnectionsTab: React.FC<Props> = ({
     setInstEnableAspspName('');
     setInstEnableAspspCountry('');
     setInstEnableRedirectUrl('');
+    guideLinkSeqRef.current += 1;
+    setGuideLinkError(null);
   };
 
   const startEditInstitution = (inst: InstitutionItem) => {
@@ -479,6 +487,8 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
     setConfirmDeleteInst(null);
     setFeedback(null);
+    guideLinkSeqRef.current += 1;
+    setGuideLinkError(null);
     queueMicrotask(() => instNameInputRef.current?.focus());
   };
 
@@ -891,15 +901,30 @@ export const ConnectionsTab: React.FC<Props> = ({
     const targetSlug = resolveKeyringShortcutSlug(shortcut, instId, editingInstId !== null);
     const isKnownOption = CREDENTIAL_FIELD_OPTIONS.some((opt) => opt.value === shortcut.field);
     const prevSlug = credInst.trim();
+    const prevIsReservedForInstShortcut =
+      shortcut.slugMode === 'institution' &&
+      editingInstId === null &&
+      !targetSlug &&
+      Boolean(prevSlug) &&
+      RESERVED_SHARED_SLUGS.has(normalizeInstitutionSlugPreview(prevSlug));
     const prevField =
       credFieldMode === CUSTOM_FIELD_OPTION
         ? customFieldDraft.trim() || committedCustomField.trim()
         : credFieldMode.trim();
-    const slugChanged = targetSlug !== prevSlug;
+    const slugChanged =
+      prevIsReservedForInstShortcut || (Boolean(targetSlug) && targetSlug !== prevSlug);
     const modeChanged = credFieldMode === CUSTOM_FIELD_OPTION && isKnownOption;
-    const fieldChanged = shortcut.field !== prevField || modeChanged;
+    const customCommittedMismatch =
+      credFieldMode === CUSTOM_FIELD_OPTION && shortcut.field !== committedCustomField.trim();
+    const fieldChanged = shortcut.field !== prevField || modeChanged || customCommittedMismatch;
 
-    setCredInst(targetSlug);
+    if (targetSlug) {
+      setCredInst(targetSlug);
+    } else if (prevIsReservedForInstShortcut) {
+      setCredInst('');
+    }
+    const effectiveSlug = targetSlug || (prevIsReservedForInstShortcut ? '' : prevSlug);
+
     if (isKnownOption) {
       setCredFieldMode(shortcut.field);
       setCustomFieldDraft('');
@@ -914,14 +939,14 @@ export const ConnectionsTab: React.FC<Props> = ({
       applyFieldTransition(true);
     }
 
-    const hintText = targetSlug
-      ? `Pre-filled OS Keyring for '${targetSlug}' (${shortcut.field}). Enter or select the secret value and click Save to Keyring.`
+    const hintText = effectiveSlug
+      ? `Pre-filled OS Keyring for '${effectiveSlug}' (${shortcut.field}). Enter or select the secret value and click Save to Keyring.`
       : `Pre-filled field '${shortcut.field}'. Enter your institution slug (matching Add Institution) and secret value, then click Save to Keyring.`;
     if (slugChanged || fieldChanged || (!credValue.trim() && !credFeedback)) {
       setCredFeedback({ kind: 'status', text: hintText });
     }
 
-    const focusTarget: 'slug' | 'secret' | 'pem' = !targetSlug
+    const focusTarget: 'slug' | 'secret' | 'pem' = !effectiveSlug
       ? 'slug'
       : isPemCredentialField(shortcut.field)
         ? 'pem'
@@ -1222,6 +1247,17 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const handleOpenGuideLink = async (url: string) => {
+    const seq = ++guideLinkSeqRef.current;
+    setGuideLinkError(null);
+    try {
+      await bridge.openLink(url);
+    } catch (err) {
+      if (!mountedRef.current || guideLinkSeqRef.current !== seq) return;
+      setGuideLinkError(`Could not open link: ${errMsg(err)}`);
+    }
+  };
+
   const handleTriggerDriveSyncChat = async () => {
     if (!bridge.canMessage) return;
     try {
@@ -1236,6 +1272,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const linkingGuide = getInstitutionLinkingGuide(instConnector, {
     slug: instId,
     countryGroup: instCountry,
+    countryGroupCodes: Object.keys(connections.country_groups),
     isEditing: editingInstId !== null,
     sharedEnableBanking: connections.shared_enable_banking,
     gdriveStandaloneOauthConfigured: connections.gdrive_standalone_oauth_configured,
@@ -1774,6 +1811,8 @@ export const ConnectionsTab: React.FC<Props> = ({
                 setInstEnableAspspName('');
                 setInstEnableAspspCountry('');
                 setInstEnableRedirectUrl('');
+                guideLinkSeqRef.current += 1;
+                setGuideLinkError(null);
               }}
             >
               {CONNECTOR_TYPE_OPTIONS.map((opt) => (
@@ -1937,11 +1976,22 @@ export const ConnectionsTab: React.FC<Props> = ({
                   const ariaTarget = targetSlug
                     ? `${targetSlug} field ${sc.field}`
                     : `field ${sc.field}`;
-                  const ariaStatus = sc.alreadySet
-                    ? ' (already set)'
-                    : sc.optional
-                      ? ' (optional)'
-                      : '';
+                  const ariaStatus =
+                    sc.status === 'set'
+                      ? ' (already set)'
+                      : sc.status === 'stored'
+                        ? ' (stored)'
+                        : sc.optional
+                          ? ' (optional)'
+                          : '';
+                  const visibleStatus =
+                    sc.status === 'set'
+                      ? ' (set)'
+                      : sc.status === 'stored'
+                        ? ' (stored)'
+                        : sc.optional
+                          ? ' (optional)'
+                          : '';
                   return (
                     <button
                       key={`${sc.slugMode}:${sc.field}`}
@@ -1951,13 +2001,13 @@ export const ConnectionsTab: React.FC<Props> = ({
                       aria-label={`Pre-fill OS Keyring for ${ariaTarget}${ariaStatus}`}
                       onClick={() => handlePreFillKeyring(sc)}
                     >
-                      {sc.alreadySet ? (
+                      {sc.status === 'set' ? (
                         <CheckCircle2 size={12} aria-hidden="true" />
                       ) : (
                         <KeyRound size={12} aria-hidden="true" />
                       )}{' '}
                       Pre-fill: {sc.label}
-                      {sc.alreadySet ? ' (set)' : sc.optional ? ' (optional)' : ''}
+                      {visibleStatus}
                     </button>
                   );
                 })}
@@ -1965,11 +2015,16 @@ export const ConnectionsTab: React.FC<Props> = ({
                   <button
                     type="button"
                     className="fp-btn"
-                    onClick={() => handleOpenExternal(linkingGuide.setupLink!.url)}
+                    onClick={() => handleOpenGuideLink(linkingGuide.setupLink!.url)}
                   >
                     <ExternalLink size={12} aria-hidden="true" /> {linkingGuide.setupLink.label}
                   </button>
                 )}
+              </div>
+            )}
+            {guideLinkError && linkingGuide.setupLink && bridge.canOpenLinks && (
+              <div role="alert" className="fp-alert fp-alert--danger">
+                {guideLinkError}
               </div>
             )}
           </section>

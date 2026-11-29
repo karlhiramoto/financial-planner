@@ -24,7 +24,7 @@ export interface KeyringShortcut {
   field: string;
   label: string;
   optional?: boolean;
-  alreadySet?: boolean;
+  status?: 'set' | 'stored';
 }
 
 export interface SetupExternalLink {
@@ -35,6 +35,7 @@ export interface SetupExternalLink {
 export interface LinkingGuideContext {
   slug: string;
   countryGroup: string;
+  countryGroupCodes?: string[];
   isEditing: boolean;
   sharedEnableBanking?: {
     has_private_key: boolean;
@@ -87,6 +88,36 @@ function buildManualImportPath(importsDir: string | undefined, slugDisplay: stri
   }
   const sep = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
   return `${trimmed}${sep}manual${sep}${slugDisplay}${sep}`;
+}
+
+function buildEuSyncActionSegments(country: string, countryGroupCodes?: string[]): GuideSegment[] {
+  if (country !== 'US' && country !== 'GLOBAL') {
+    return [{ strong: `Sync ${country}` }];
+  }
+  const euCodes = (countryGroupCodes || [])
+    .map((c) => c.trim().toUpperCase())
+    .filter((c) => Boolean(c) && c !== 'US' && c !== 'GLOBAL');
+  const uniqueEuCodes = Array.from(new Set(euCodes));
+  if (uniqueEuCodes.length === 0) {
+    return [{ strong: 'Sync ES' }, ' or ', { strong: 'Sync EU' }];
+  }
+  const prioritized = [
+    ...['ES', 'EU'].filter((code) => uniqueEuCodes.includes(code)),
+    ...uniqueEuCodes.filter((code) => code !== 'ES' && code !== 'EU'),
+  ].slice(0, 3);
+  if (prioritized.length === 1) {
+    return [{ strong: `Sync ${prioritized[0]}` }];
+  }
+  if (prioritized.length === 2) {
+    return [{ strong: `Sync ${prioritized[0]}` }, ' or ', { strong: `Sync ${prioritized[1]}` }];
+  }
+  return [
+    { strong: `Sync ${prioritized[0]}` },
+    ', ',
+    { strong: `Sync ${prioritized[1]}` },
+    ', or ',
+    { strong: `Sync ${prioritized[2]}` },
+  ];
 }
 
 export function getInstitutionLinkingGuide(
@@ -391,8 +422,12 @@ export function getInstitutionLinkingGuide(
 
     case 'enable_banking': {
       const eb = ctx.sharedEnableBanking;
-      const appIdReady = Boolean(eb?.ready || (eb?.has_app_id && !eb?.has_private_key));
-      const keyReady = Boolean(eb?.has_private_key);
+      const appIdStatus: 'set' | 'stored' | undefined = eb?.ready
+        ? 'set'
+        : eb?.has_app_id && !eb?.has_private_key
+          ? 'stored'
+          : undefined;
+      const keyStatus: 'set' | undefined = eb?.has_private_key ? 'set' : undefined;
       let sharedSetupStep: GuideSegment[];
 
       if (eb?.ready) {
@@ -524,7 +559,7 @@ export function getInstitutionLinkingGuide(
           ],
           [
             'Click ',
-            { strong: `Sync ${country === 'US' || country === 'GLOBAL' ? 'ES/EU' : country}` },
+            ...buildEuSyncActionSegments(country, ctx.countryGroupCodes),
             ' at the top of this tab to pull balances and transactions (renew SCA every ~180 days when alerted).',
           ],
         ],
@@ -533,13 +568,13 @@ export function getInstitutionLinkingGuide(
             slugMode: 'shared_enable_banking',
             field: 'app_id',
             label: 'enable_banking · app_id',
-            alreadySet: appIdReady,
+            status: appIdStatus,
           },
           {
             slugMode: 'shared_enable_banking',
             field: 'private_key_pem',
             label: 'enable_banking · private_key_pem',
-            alreadySet: keyReady,
+            status: keyStatus,
           },
           {
             slugMode: 'shared_enable_banking',
@@ -775,7 +810,7 @@ export function getInstitutionLinkingGuide(
             field: 'token_json',
             label: 'gdrive_oauth · token_json',
             optional: true,
-            alreadySet: Boolean(ctx.gdriveStandaloneOauthConfigured),
+            status: ctx.gdriveStandaloneOauthConfigured ? 'set' : undefined,
           },
         ],
         reservedSlugWarning,

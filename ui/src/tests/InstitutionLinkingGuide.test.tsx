@@ -192,9 +192,12 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     const countrySelect = within(addForm).getByLabelText(/Country \/ VPN Group/i);
 
     // Selecting Enable Banking while Country is still US surfaces EU country tip
+    // and derives the sync action label from actual country_groups (never nonexistent "Sync ES/EU")
     fireEvent.change(connectorSelect, { target: { value: 'enable_banking' } });
     let guideRegion = within(addForm).getByRole('region', { name: /Next Steps to Link: Enable Banking/i });
     expect(guideRegion).toHaveTextContent(/Country \/ VPN Group is currently US — switch it to ES or EU/i);
+    expect(guideRegion).toHaveTextContent(/Click Sync ES at the top of this tab/i);
+    expect(guideRegion).not.toHaveTextContent(/Sync ES\/EU/i);
 
     // Switching Country to ES clears the country tip
     fireEvent.change(countrySelect, { target: { value: 'ES' } });
@@ -209,16 +212,23 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     expect(guideRegion).not.toHaveTextContent(/enable_banking:session_id/i);
 
     // On a per-institution connector (ibkr_flex), reserved slug does NOT pre-fill 'enable_banking'
+    // and preserves any existing keyring slug rather than wiping it
     fireEvent.change(connectorSelect, { target: { value: 'ibkr_flex' } });
     const ibkrGuide = within(addForm).getByRole('region', { name: /Next Steps to Link: IBKR Flex Web Service/i });
     expect(ibkrGuide).toHaveTextContent(/Slug enable_banking is reserved/i);
     expect(ibkrGuide).toHaveTextContent(/under slug <your-slug> and field token/i);
     const credForm = screen.getByRole('form', { name: /Store Credential in OS Keyring/i });
     const credSlug = within(credForm).getByLabelText(/Credential Institution Slug/i) as HTMLInputElement;
-    fireEvent.change(credSlug, { target: { value: 'stale_slug' } });
+    // With empty keyring slug, reserved Add slug leaves credSlug empty & focuses credSlug
+    expect(credSlug.value).toBe('');
     fireEvent.click(within(ibkrGuide).getByRole('button', { name: /Pre-fill OS Keyring for field token/i }));
     expect(credSlug.value).toBe('');
     expect(document.activeElement).toBe(credSlug);
+    // With an existing keyring slug already typed, reserved Add slug preserves it instead of overwriting or blanking
+    fireEvent.change(credSlug, { target: { value: 'existing_ibkr' } });
+    fireEvent.click(within(ibkrGuide).getByRole('button', { name: /Pre-fill OS Keyring for field token/i }));
+    expect(credSlug.value).toBe('existing_ibkr');
+    expect(document.activeElement).toBe(within(credForm).getByLabelText(/Secret Value/i));
 
     // Switch back to enable_banking + type normal slug with spaces -> normalizes live and clears warning
     fireEvent.change(connectorSelect, { target: { value: 'enable_banking' } });
@@ -317,7 +327,7 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     });
   });
 
-  it('pre-fills OS Keyring slug & field safely, clears/re-masks secrets on switch, and focuses the right input', async () => {
+  it('pre-fills OS Keyring slug & field safely, preserves existing slug when Add slug is empty, clears/re-masks on slug or field switch, and focuses the right input', async () => {
     render(
       <App
         testBridge={makeBridge()}
@@ -332,45 +342,70 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     const addForm = screen.getByRole('form', { name: /Add Institution/i });
     const credForm = screen.getByRole('form', { name: /Store Credential in OS Keyring/i });
 
-    // Seed an existing secret & reveal it under an older slug to verify cross-slug secret wipe & re-mask
     const credSlug = within(credForm).getByLabelText(/Credential Institution Slug/i) as HTMLInputElement;
     const credField = within(credForm).getByLabelText(/^Credential Field Name$/i) as HTMLSelectElement;
-    const secretInput = within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement;
-    fireEvent.change(credSlug, { target: { value: 'old_broker' } });
-    fireEvent.change(secretInput, { target: { value: 'old-secret-do-not-leak' } });
-    fireEvent.click(within(credForm).getByRole('button', { name: /Show secret/i }));
-    expect(secretInput.type).toBe('text');
 
-    // 1. Clicking Pre-fill with empty Add Institution slug clears stale credSlug & focuses credSlug
+    // 1. When both Add slug and Keyring slug are empty, Pre-fill selects field and focuses credSlug
     fireEvent.click(within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for field token/i }));
     await waitFor(() => {
       expect(credSlug.value).toBe('');
       expect(credField.value).toBe('token');
-      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).value).toBe('');
-      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).type).toBe('password');
       expect(document.activeElement).toBe(credSlug);
     });
 
-    // 2. Typing a slug in Add Institution and clicking Pre-fill for schwab_api client_id populates slug+field & focuses Secret Value
-    fireEvent.change(within(addForm).getByLabelText(/Institution Slug/i), { target: { value: 'My Schwab' } });
+    // 2. When user already typed a slug & secret in Keyring and Add slug is blank:
+    //    - clicking Pre-fill for the SAME field preserves BOTH slug and secret value
+    fireEvent.change(credSlug, { target: { value: 'schwab_main' } });
+    fireEvent.change(within(credForm).getByLabelText(/Secret Value/i), { target: { value: 'keep-this-token' } });
+    fireEvent.click(within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for field token/i }));
+    await waitFor(() => {
+      expect(credSlug.value).toBe('schwab_main');
+      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).value).toBe('keep-this-token');
+      expect(document.activeElement).toBe(within(credForm).getByLabelText(/Secret Value/i));
+    });
+
+    //    - clicking Pre-fill for a DIFFERENT field (client_id) keeps credSlug='schwab_main', switches field,
+    //      clears & re-masks old field secret, and focuses Secret Value (NOT jumping to an empty slug input)
+    fireEvent.change(credField, { target: { value: 'oauth_token_json' } });
+    fireEvent.change(within(credForm).getByLabelText(/Secret Value/i), {
+      target: { value: '{"access_token":"abc"}' },
+    });
+    fireEvent.click(within(credForm).getByRole('button', { name: /Show secret/i }));
+    expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).type).toBe('text');
+
     fireEvent.change(within(addForm).getByLabelText(/Connector Type/i), { target: { value: 'schwab_api' } });
+    fireEvent.click(within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for field client_id \(optional\)/i }));
+    await waitFor(() => {
+      expect(credSlug.value).toBe('schwab_main');
+      expect(credField.value).toBe('client_id');
+      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).value).toBe('');
+      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).type).toBe('password');
+      expect(document.activeElement).toBe(within(credForm).getByLabelText(/Secret Value/i));
+    });
+
+    // 3. Typing a DIFFERENT non-empty slug in Add Institution updates credSlug, clears & re-masks secret, and focuses Secret Value
+    fireEvent.change(within(credForm).getByLabelText(/Secret Value/i), { target: { value: 'old-client-id' } });
+    fireEvent.click(within(credForm).getByRole('button', { name: /Show secret/i }));
+    fireEvent.change(within(addForm).getByLabelText(/Institution Slug/i), { target: { value: 'My Schwab' } });
     fireEvent.click(
-      within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for my_schwab field client_id/i }),
+      within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for my_schwab field client_id \(optional\)/i }),
     );
     await waitFor(() => {
       expect(credSlug.value).toBe('my_schwab');
       expect(credField.value).toBe('client_id');
+      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).value).toBe('');
+      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).type).toBe('password');
       expect(document.activeElement).toBe(within(credForm).getByLabelText(/Secret Value/i));
     });
 
     // Preserve in-progress secret value if clicking the exact same shortcut again
     fireEvent.change(within(credForm).getByLabelText(/Secret Value/i), { target: { value: 'in-progress-client-id' } });
     fireEvent.click(
-      within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for my_schwab field client_id/i }),
+      within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for my_schwab field client_id \(optional\)/i }),
     );
     expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).value).toBe('in-progress-client-id');
 
-    // 3. Switching to Enable Banking and clicking Pre-fill for private_key_pem switches to PEM textarea, clears prior secret, and focuses textarea
+    // 4. Switching to Enable Banking and clicking Pre-fill for private_key_pem switches to PEM textarea, clears prior secret, and focuses textarea
     fireEvent.change(within(addForm).getByLabelText(/Connector Type/i), { target: { value: 'enable_banking' } });
     fireEvent.click(
       within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for enable_banking field private_key_pem/i }),
@@ -383,20 +418,169 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       expect((pemArea as HTMLTextAreaElement).value).toBe('');
       expect(document.activeElement).toBe(pemArea);
     });
+
+    // 5. After setting up shared 'enable_banking', switching to a per-institution connector with empty Add slug
+    //    MUST clear reserved 'enable_banking' from credSlug (never leaking a per-institution token into enable_banking:token)
+    fireEvent.change(within(credForm).getByLabelText(/Secret Value/i), { target: { value: 'SHARED-KEY-DRAFT' } });
+    fireEvent.change(within(addForm).getByLabelText(/Institution Slug/i), { target: { value: '' } });
+    fireEvent.change(within(addForm).getByLabelText(/Connector Type/i), { target: { value: 'ibkr_flex' } });
+    fireEvent.click(within(addForm).getByRole('button', { name: /Pre-fill OS Keyring for field token/i }));
+    await waitFor(() => {
+      expect(credSlug.value).toBe('');
+      expect(credField.value).toBe('token');
+      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).value).toBe('');
+      expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).type).toBe('password');
+      expect(within(credForm).getByRole('status')).toHaveTextContent(/Enter your institution slug/i);
+      expect(document.activeElement).toBe(credSlug);
+    });
+  });
+
+  it('surfaces guide setup portal link errors inline and clears them on retry success, connector switch, Edit/Cancel Edit, and Demo/Live switch', async () => {
+    const deferredReject: { reject?: (err: Error) => void } = {};
+    let mode: 'fail' | 'succeed' | 'defer' = 'fail';
+    const openLink = vi.fn(async () => {
+      if (mode === 'fail') {
+        throw new Error('Host denied external URL');
+      }
+      if (mode === 'succeed') {
+        return;
+      }
+      return new Promise<void>((_, reject) => {
+        deferredReject.reject = reject;
+      });
+    });
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'switch_data_mode') {
+        return { status: 'switched', data_mode: 'live' };
+      }
+      if (name === 'app_get_dashboard_state') {
+        return {
+          tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: makeConnections({ data_mode: 'live' }),
+        };
+      }
+      return {};
+    });
+
+    render(
+      <App
+        testBridge={makeBridge({ openLink, callServerTool })}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'demo',
+          connections: makeConnections({ data_mode: 'demo' }),
+        }}
+      />,
+    );
+
+    const addForm = screen.getByRole('form', { name: /Add Institution/i });
+    const ibkrGuide = within(addForm).getByRole('region', { name: /Next Steps to Link: IBKR Flex Web Service/i });
+    fireEvent.click(within(ibkrGuide).getByRole('button', { name: /Open IBKR Client Portal/i }));
+
+    await waitFor(() => {
+      expect(within(ibkrGuide).getByRole('alert')).toHaveTextContent(/Could not open link: Host denied external URL/i);
+    });
+
+    // A subsequent successful openLink clears the inline error on the same connector
+    mode = 'succeed';
+    fireEvent.click(within(ibkrGuide).getByRole('button', { name: /Open IBKR Client Portal/i }));
+    await waitFor(() => {
+      expect(within(ibkrGuide).queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    // Trigger error again -> clicking Edit clears it, then triggering in Edit mode -> Cancel Edit clears it
+    mode = 'fail';
+    fireEvent.click(within(ibkrGuide).getByRole('button', { name: /Open IBKR Client Portal/i }));
+    await waitFor(() => {
+      expect(within(ibkrGuide).getByRole('alert')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Edit Demo Global Broker/i }));
+    const editForm = screen.getByRole('form', { name: /Edit Institution/i });
+    const editGuide = within(editForm).getByRole('region', { name: /Next Steps to Link: IBKR Flex Web Service/i });
+    expect(within(editGuide).queryByRole('alert')).not.toBeInTheDocument();
+
+    fireEvent.click(within(editGuide).getByRole('button', { name: /Open IBKR Client Portal/i }));
+    await waitFor(() => {
+      expect(within(editGuide).getByRole('alert')).toBeInTheDocument();
+    });
+    fireEvent.click(within(editForm).getByRole('button', { name: /Cancel Edit/i }));
+    expect(within(screen.getByRole('form', { name: /Add Institution/i })).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Switching Connector Type clears the previous inline link error
+    const addFormAgain = screen.getByRole('form', { name: /Add Institution/i });
+    fireEvent.click(within(addFormAgain).getByRole('button', { name: /Open IBKR Client Portal/i }));
+    await waitFor(() => {
+      expect(within(addFormAgain).getByRole('alert')).toBeInTheDocument();
+    });
+    fireEvent.change(within(addFormAgain).getByLabelText(/Connector Type/i), { target: { value: 'schwab_api' } });
+    const schwabGuide = within(addFormAgain).getByRole('region', {
+      name: /Next Steps to Link: Schwab Individual Developer API/i,
+    });
+    expect(within(schwabGuide).queryByRole('alert')).not.toBeInTheDocument();
+
+    // A stale rejection from an earlier click does not bleed into a newly selected connector
+    mode = 'defer';
+    fireEvent.click(within(schwabGuide).getByRole('button', { name: /Open Schwab Developer Portal/i }));
+    fireEvent.change(within(addFormAgain).getByLabelText(/Connector Type/i), { target: { value: 'teller' } });
+    const tellerGuide = within(addFormAgain).getByRole('region', { name: /Next Steps to Link: Teller\.io/i });
+    deferredReject.reject?.(new Error('Stale Schwab link failure'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(within(tellerGuide).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Switching Demo -> Live clears any visible guideLinkError
+    mode = 'fail';
+    fireEvent.click(within(tellerGuide).getByRole('button', { name: /Open Teller\.io/i }));
+    await waitFor(() => {
+      expect(within(tellerGuide).getByRole('alert')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    await waitFor(() => {
+      expect(within(tellerGuide).queryByRole('alert')).not.toBeInTheDocument();
+    });
   });
 
   it('adapts Enable Banking guidance to live shared_enable_banking readiness states and hides external links when canOpenLinks is false', () => {
     const readyGuide = getInstitutionLinkingGuide('enable_banking', {
       slug: 'openbank_es',
       countryGroup: 'ES',
+      countryGroupCodes: ['GLOBAL', 'US', 'ES', 'EU'],
       isEditing: false,
       sharedEnableBanking: { has_private_key: true, has_app_id: true, ready: true },
     });
     expect(readyGuide.steps[0].map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong)).join('')).toMatch(
       /already stored in OS Keyring — skip shared key setup/i,
     );
-    expect(readyGuide.keyringShortcuts.find((s) => s.field === 'app_id')?.alreadySet).toBe(true);
-    expect(readyGuide.keyringShortcuts.find((s) => s.field === 'private_key_pem')?.alreadySet).toBe(true);
+    expect(readyGuide.keyringShortcuts.find((s) => s.field === 'app_id')?.status).toBe('set');
+    expect(readyGuide.keyringShortcuts.find((s) => s.field === 'private_key_pem')?.status).toBe('set');
+
+    // Multi-EU country_groups with US selected renders "Sync ES or Sync EU" (never "Sync ES/EU")
+    const usMultiEuGuide = getInstitutionLinkingGuide('enable_banking', {
+      slug: 'openbank_es',
+      countryGroup: 'US',
+      countryGroupCodes: ['GLOBAL', 'US', 'ES', 'EU'],
+      isEditing: false,
+    });
+    const usMultiEuStep4 = usMultiEuGuide.steps[3]
+      .map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong))
+      .join('');
+    expect(usMultiEuStep4).toMatch(/Click Sync ES or Sync EU at the top of this tab/i);
+    expect(usMultiEuStep4).not.toMatch(/Sync ES\/EU/i);
+
+    // 3+ non-US/GLOBAL groups prioritize ES & EU even when UK appears earlier in key order
+    const multiRegionGuide = getInstitutionLinkingGuide('enable_banking', {
+      slug: 'openbank_es',
+      countryGroup: 'US',
+      countryGroupCodes: ['GLOBAL', 'US', 'UK', 'ES', 'EU'],
+      isEditing: false,
+    });
+    const multiRegionStep4 = multiRegionGuide.steps[3]
+      .map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong))
+      .join('');
+    expect(multiRegionStep4).toMatch(/Click Sync ES, Sync EU, or Sync UK at the top of this tab/i);
 
     const invalidAppIdGuide = getInstitutionLinkingGuide('enable_banking', {
       slug: 'openbank_es',
@@ -407,9 +591,10 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     expect(
       invalidAppIdGuide.steps[0].map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong)).join(''),
     ).toMatch(/app_id looks invalid/i);
-    expect(invalidAppIdGuide.keyringShortcuts.find((s) => s.field === 'app_id')?.alreadySet).toBe(false);
-    expect(invalidAppIdGuide.keyringShortcuts.find((s) => s.field === 'private_key_pem')?.alreadySet).toBe(true);
+    expect(invalidAppIdGuide.keyringShortcuts.find((s) => s.field === 'app_id')?.status).toBeUndefined();
+    expect(invalidAppIdGuide.keyringShortcuts.find((s) => s.field === 'private_key_pem')?.status).toBe('set');
 
+    // Unverified app_id (has_app_id without private_key_pem) renders neutral 'stored' instead of verified 'set'
     const missingKeyGuide = getInstitutionLinkingGuide('enable_banking', {
       slug: 'openbank_es',
       countryGroup: 'ES',
@@ -419,6 +604,8 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     expect(
       missingKeyGuide.steps[0].map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong)).join(''),
     ).toMatch(/uploading your RSA private_key_pem/i);
+    expect(missingKeyGuide.keyringShortcuts.find((s) => s.field === 'app_id')?.status).toBe('stored');
+    expect(missingKeyGuide.keyringShortcuts.find((s) => s.field === 'private_key_pem')?.status).toBeUndefined();
 
     const missingAppGuide = getInstitutionLinkingGuide('enable_banking', {
       slug: 'openbank_es',
@@ -429,8 +616,37 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     expect(
       missingAppGuide.steps[0].map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong)).join(''),
     ).toMatch(/saving your Enable Banking app_id/i);
+    expect(missingAppGuide.keyringShortcuts.find((s) => s.field === 'app_id')?.status).toBeUndefined();
+    expect(missingAppGuide.keyringShortcuts.find((s) => s.field === 'private_key_pem')?.status).toBe('set');
 
-    // When bridge.canOpenLinks is false, no external Open button is rendered
+    // Render with unverified app_id only -> shows "(stored)" in both visible text and aria-label
+    const { unmount } = render(
+      <App
+        testBridge={makeBridge()}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          connections: makeConnections({
+            shared_enable_banking: { has_private_key: false, has_app_id: true, ready: false },
+          }),
+        }}
+      />,
+    );
+    const storedAddForm = screen.getByRole('form', { name: /Add Institution/i });
+    fireEvent.change(within(storedAddForm).getByLabelText(/Connector Type/i), {
+      target: { value: 'enable_banking' },
+    });
+    const storedGuideRegion = within(storedAddForm).getByRole('region', {
+      name: /Next Steps to Link: Enable Banking/i,
+    });
+    expect(
+      within(storedGuideRegion).getByRole('button', {
+        name: /Pre-fill OS Keyring for enable_banking field app_id \(stored\)/i,
+      }),
+    ).toHaveTextContent(/\(stored\)/i);
+    unmount();
+
+    // When bridge.canOpenLinks is false and ready=true, shows "(set)"/"(already set)" and hides Open button
     render(
       <App
         testBridge={makeBridge({ canOpenLinks: false })}
@@ -513,7 +729,7 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       isEditing: true,
       gdriveStandaloneOauthConfigured: true,
     });
-    expect(gdriveGuide.keyringShortcuts[0]?.alreadySet).toBe(true);
+    expect(gdriveGuide.keyringShortcuts[0]?.status).toBe('set');
 
     // Pure fallback coverage for remaining connector types + unknown connector
     for (const extraType of ['gdrive_folder', 'sheets_bootstrap', 'market_data', 'future_connector']) {
