@@ -2300,4 +2300,140 @@ describe('Financial Planner MCP App', () => {
     fireEvent.click(screen.getByRole('button', { name: /Dismiss profile warning/i }));
     expect(screen.queryByTestId('profile-reload-warning')).not.toBeInTheDocument();
   });
+
+  it('toggles OS Keyring secret visibility via eye icon and auto-remasks on field switch, custom field rename, mode switch, and successful save', async () => {
+    // Simulates a server-side validation error (e.g. validate_enable_banking_app_id) on first save
+    let failFirstSave = true;
+    const deferredSave: { resolve?: (v: Record<string, unknown>) => void } = {};
+    let holdSave = false;
+    let currentMode: 'demo' | 'live' = 'demo';
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_store_credential') {
+        if (failFirstSave) throw new Error('Invalid App ID format');
+        if (holdSave) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            deferredSave.resolve = resolve;
+          });
+        }
+        return { status: 'stored', has_credentials: true };
+      }
+      if (name === 'switch_data_mode') {
+        currentMode = 'live';
+        return { status: 'switched', data_mode: 'live' };
+      }
+      if (name === 'app_get_dashboard_state') {
+        return {
+          tab: 'connections',
+          currency: 'USD',
+          data_mode: currentMode,
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: { ...SAMPLE_CONNECTIONS, data_mode: currentMode },
+        };
+      }
+      return {};
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', currency: 'USD', data_mode: 'demo', connections: SAMPLE_CONNECTIONS }}
+      />,
+    );
+
+    const credForm = screen.getByRole('form', { name: /Store Credential in OS Keyring/i });
+    const secretInput = within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement;
+    const toggleBtn = within(credForm).getByRole('button', { name: /Show secret/i });
+
+    // 1. Masked by default with autofill/spellcheck hardening and consistent APG toggle ARIA wiring
+    expect(secretInput.type).toBe('password');
+    expect(secretInput).toHaveAttribute('autocomplete', 'new-password');
+    expect(secretInput).toHaveAttribute('autocapitalize', 'off');
+    expect(secretInput).toHaveAttribute('autocorrect', 'off');
+    expect(secretInput).toHaveAttribute('spellcheck', 'false');
+    expect(secretInput).toHaveAttribute('data-1p-ignore', 'true');
+    expect(secretInput).toHaveAttribute('data-lpignore', 'true');
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(toggleBtn).toHaveAttribute('aria-controls', secretInput.id);
+    expect(toggleBtn).toHaveAttribute('title', 'Show secret');
+
+    // 2. Clicking eye button reveals secret without submitting the form, and clicking again re-masks
+    fireEvent.change(within(credForm).getByLabelText(/Credential Institution Slug/i), {
+      target: { value: 'enable_banking' },
+    });
+    fireEvent.change(secretInput, { target: { value: 'synthetic-app-id-1234' } });
+    fireEvent.click(toggleBtn);
+    expect(secretInput.type).toBe('text');
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(toggleBtn).toHaveAttribute('title', 'Show secret');
+    expect(callServerTool).not.toHaveBeenCalledWith('app_store_credential', expect.anything());
+
+    fireEvent.click(toggleBtn);
+    expect(secretInput.type).toBe('password');
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // 3. Switching credential field (and renaming a custom non-PEM field on blur) auto-remasks; PEM mode hides eye button
+    fireEvent.click(toggleBtn);
+    expect(secretInput.type).toBe('text');
+    fireEvent.change(within(credForm).getByLabelText(/Credential Field Name/i), { target: { value: '__custom__' } });
+    const customInput = within(credForm).getByLabelText(/Custom Credential Field Name/i);
+    fireEvent.change(customInput, { target: { value: 'api_key' } });
+    fireEvent.blur(customInput);
+    fireEvent.change(within(credForm).getByLabelText(/Secret Value/i), { target: { value: 'custom-secret-1' } });
+    fireEvent.click(within(credForm).getByRole('button', { name: /Show secret/i }));
+    expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).type).toBe('text');
+    // Renaming custom field api_key -> app_secret (same non-PEM mode) still auto-remasks on commit
+    fireEvent.change(customInput, { target: { value: 'app_secret' } });
+    fireEvent.blur(customInput);
+    expect((within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement).type).toBe('password');
+    expect(within(credForm).getByRole('button', { name: /Show secret/i })).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.change(within(credForm).getByLabelText(/^Credential Field Name$/i), { target: { value: 'private_key_pem' } });
+    expect(within(credForm).queryByRole('button', { name: /Show secret/i })).not.toBeInTheDocument();
+
+    // Switch back to app_id and reveal to verify save error keeps visibility while successful save re-masks
+    fireEvent.change(within(credForm).getByLabelText(/^Credential Field Name$/i), { target: { value: 'app_id' } });
+    const appInput = within(credForm).getByLabelText(/Secret Value/i) as HTMLInputElement;
+    const appToggle = within(credForm).getByRole('button', { name: /Show secret/i });
+    fireEvent.change(appInput, { target: { value: 'bad-id-typo' } });
+    fireEvent.click(appToggle);
+    expect(appInput.type).toBe('text');
+
+    // 4. Failed save preserves revealed text so user can fix typo
+    fireEvent.submit(credForm);
+    await waitFor(() => {
+      expect(within(credForm).getByRole('alert')).toHaveTextContent(/Invalid App ID format/i);
+    });
+    expect(appInput.type).toBe('text');
+    expect(appToggle).toHaveAttribute('aria-pressed', 'true');
+
+    // 5. While saving, toggle is aria-disabled (ignores clicks) and on success clears + re-masks
+    failFirstSave = false;
+    holdSave = true;
+    fireEvent.change(appInput, { target: { value: '11111111-2222-3333-4444-555555555555' } });
+    fireEvent.click(within(credForm).getByRole('button', { name: /Save to Keyring/i }));
+    expect(appToggle).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(appToggle);
+    expect(appInput.type).toBe('text'); // Ignored while saving
+
+    await act(async () => {
+      deferredSave.resolve?.({ status: 'stored', has_credentials: true });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await waitFor(() => {
+      expect(appInput.value).toBe('');
+      expect(appInput.type).toBe('password');
+      expect(appToggle).toHaveAttribute('aria-pressed', 'false');
+    });
+
+    // 6. Switching demo -> live mode re-masks immediately before the async switch even finishes
+    fireEvent.click(appToggle);
+    expect(appInput.type).toBe('text');
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    expect(appInput.type).toBe('password');
+    await waitFor(() => {
+      expect(appToggle).toHaveAttribute('aria-pressed', 'false');
+    });
+  });
 });
