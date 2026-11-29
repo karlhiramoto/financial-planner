@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -56,7 +56,18 @@ from .connectors.gdrive_statements import (
 )
 from .connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector
 from .connectors.market_data import MarketDataConnector
-from .connectors.robinhood import RobinhoodMcpConnector
+from .connectors.mcp_readonly_client import load_oauth_token_json
+from .connectors.robinhood import (
+    ROBINHOOD_DEFAULT_REDIRECT_URI,
+    RobinhoodMcpConnector,
+    RobinhoodTokenExchangeError,
+    exchange_robinhood_oauth_code,
+    parse_robinhood_callback,
+    start_robinhood_oauth_auth,
+    validate_robinhood_mcp_url,
+    validate_robinhood_oauth_url,
+    validate_robinhood_redirect_uri,
+)
 from .connectors.schwab import SchwabApiConnector, SchwabMcpConnector
 from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tmoap_holdings_json
 from .connectors.simplefin import SimpleFinConnector
@@ -90,7 +101,7 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 2
+SERVER_API_VERSION = 3
 
 ALLOWED_CONNECTOR_TYPES = {
     "ibkr_flex",
@@ -123,6 +134,8 @@ DASHBOARD_META: dict[str, Any] = {
 APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
 PENDING_EB_AUTH_TTL_SECONDS = 1800.0
 MAX_PENDING_EB_AUTH_ENTRIES = 64
+PENDING_RH_AUTH_TTL_SECONDS = 1800.0
+MAX_PENDING_RH_AUTH_ENTRIES = 64
 NON_ASPSP_COUNTRY_GROUPS = frozenset({"EU", "US", "GLOBAL"})
 RESERVED_SHARED_CREDENTIAL_SLUGS = frozenset({SHARED_ENABLE_BANKING_SECRET_ID, "gdrive_oauth"})
 MODEL_PUBLIC_CONFIG_KEYS = frozenset({"aspsp_name", "aspsp_country", "query_id", "tx_lookback_days"})
@@ -133,7 +146,7 @@ ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     ),
     "ibkr_flex": frozenset({"query_id", "base_url", "api_base_url"}),
     "ibkr_mcp": frozenset({"mcp_url", "oauth_token_url"}),
-    "robinhood_mcp": frozenset({"mcp_url", "oauth_token_url"}),
+    "robinhood_mcp": frozenset({"mcp_url", "oauth_token_url", "redirect_url"}),
     "schwab_api": frozenset({"base_url", "api_base_url", "oauth_token_url"}),
     "schwab_mcp": frozenset({"mcp_url", "oauth_token_url"}),
     "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
@@ -340,9 +353,12 @@ class AppRuntime:
         self._ip_checker = ip_checker
         self._connector_overrides = list(connector_overrides or [])
         self._pending_eb_auth_lock = threading.Lock()
+        self._pending_rh_auth_lock = threading.Lock()
         self._profile_lock = threading.Lock()
         # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
         self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
+        # Maps (demo_mode, institution_id) -> pending Robinhood OAuth PKCE/DCR state dict
+        self._pending_rh_auth: dict[tuple[bool, str], dict[str, Any]] = {}
 
         # Live storage (never wiped by demo mode!)
         self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
@@ -425,6 +441,9 @@ class AppRuntime:
             with self._pending_eb_auth_lock:
                 for k in [k for k in self._pending_eb_auth if k[0]]:
                     self._pending_eb_auth.pop(k, None)
+            with self._pending_rh_auth_lock:
+                for k in [k for k in self._pending_rh_auth if k[0]]:
+                    self._pending_rh_auth.pop(k, None)
         self._demo_repo = demo_repo
         self._demo_profile = demo_profile
         self.demo = True
@@ -601,6 +620,124 @@ class AppRuntime:
     def clear_pending_eb_auth(self, institution_id: str) -> None:
         with self._pending_eb_auth_lock:
             self._pending_eb_auth.pop((self.demo, institution_id), None)
+
+    def get_robinhood_http_transport(self) -> Any | None:
+        for custom_conn in self._connector_overrides:
+            if isinstance(custom_conn, RobinhoodMcpConnector) and custom_conn._http_transport is not None:
+                return custom_conn._http_transport
+        return None
+
+    def store_pending_rh_auth(
+        self,
+        institution_id: str,
+        *,
+        state: str,
+        code_verifier: str,
+        client_id: str,
+        redirect_uri: str,
+        token_endpoint: str,
+        issuer: str,
+        resource: str,
+        iss_supported: bool = False,
+        demo: bool | None = None,
+    ) -> None:
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            expired = [k for k, v in self._pending_rh_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_rh_auth.pop(k, None)
+            if len(self._pending_rh_auth) >= MAX_PENDING_RH_AUTH_ENTRIES and key not in self._pending_rh_auth:
+                oldest = min(self._pending_rh_auth.items(), key=lambda kv: kv[1]["expires_monotonic"])[0]
+                self._pending_rh_auth.pop(oldest, None)
+            self._pending_rh_auth[key] = {
+                "state": state,
+                "code_verifier": code_verifier,
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "token_endpoint": token_endpoint,
+                "issuer": issuer,
+                "resource": resource,
+                "iss_supported": bool(iss_supported),
+                "expires_monotonic": now + PENDING_RH_AUTH_TTL_SECONDS,
+                "in_flight_lease_token": None,
+            }
+
+    def acquire_pending_rh_auth(
+        self,
+        institution_id: str,
+        received_state: str,
+        received_iss: str | None = None,
+        *,
+        demo: bool | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Verify CSRF state + RFC 9207 issuer and lease the pending Robinhood OAuth session."""
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            expired = [k for k, v in self._pending_rh_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_rh_auth.pop(k, None)
+            entry = self._pending_rh_auth.get(key)
+            if entry is None:
+                raise ValueError(
+                    "No active Robinhood OAuth session found for this institution "
+                    "(or it expired after 30 minutes). Generate a fresh Robinhood login link and try again."
+                )
+            if not received_state or not hmac.compare_digest(received_state, str(entry["state"])):
+                raise ValueError(
+                    "Callback 'state' mismatch — make sure you pasted the redirect URL from this Robinhood login session."
+                )
+            expected_iss = str(entry.get("issuer") or "").rstrip("/")
+            if entry.get("iss_supported") and expected_iss and not received_iss:
+                raise ValueError(
+                    "Callback URL is missing required 'iss' parameter advertised by Robinhood OAuth metadata. "
+                    "Make sure you copied the full redirect URL without truncating query parameters."
+                )
+            if received_iss and expected_iss:
+                if not hmac.compare_digest(received_iss.rstrip("/"), expected_iss):
+                    raise ValueError(
+                        "Callback 'iss' (issuer) mismatch — refusing authorization response from unexpected issuer."
+                    )
+            if entry["in_flight_lease_token"] is not None:
+                raise ValueError("Robinhood authorization completion is already in progress for this institution.")
+            lease_token = py_secrets.token_hex(8)
+            entry["in_flight_lease_token"] = lease_token
+            return dict(entry), lease_token
+
+    def commit_pending_rh_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            entry = self._pending_rh_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                self._pending_rh_auth.pop(key, None)
+
+    def release_pending_rh_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            entry = self._pending_rh_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                entry["in_flight_lease_token"] = None
+
+    def clear_pending_rh_auth(self, institution_id: str) -> None:
+        with self._pending_rh_auth_lock:
+            self._pending_rh_auth.pop((self.demo, institution_id), None)
 
     def ensure_default_global_sources(self, target_repo: LedgerRepository | None = None) -> None:
         r = target_repo or self.repo
@@ -1585,6 +1722,12 @@ def create_server(
                 if cleaned_cfg.get(url_key):
                     if connector_type == "enable_banking" and url_key == "api_base_url":
                         cleaned_cfg[url_key] = validate_enable_banking_api_base(str(cleaned_cfg[url_key]))
+                    elif connector_type == "robinhood_mcp" and url_key == "mcp_url":
+                        cleaned_cfg[url_key] = validate_robinhood_mcp_url(str(cleaned_cfg[url_key]))
+                    elif connector_type == "robinhood_mcp" and url_key == "oauth_token_url":
+                        cleaned_cfg[url_key] = validate_robinhood_oauth_url(str(cleaned_cfg[url_key]))
+                    elif connector_type == "robinhood_mcp" and url_key == "redirect_url":
+                        cleaned_cfg[url_key] = validate_robinhood_redirect_uri(str(cleaned_cfg[url_key]))
                     else:
                         cleaned_cfg[url_key] = validate_secure_endpoint_url(
                             str(cleaned_cfg[url_key]), allow_localhost=True
@@ -1726,6 +1869,7 @@ def create_server(
 
         deleted, deleted_accounts = runtime.repo.delete_institution(clean_id)
         runtime.clear_pending_eb_auth(clean_id)
+        runtime.clear_pending_rh_auth(clean_id)
 
         if deleted and delete_credentials:
             for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
@@ -1943,6 +2087,172 @@ def create_server(
             "accounts_summary": session_res["accounts_summary"],
             "consent_expires_at": effective_valid_until,
             "has_credentials": True,
+        }
+
+    @_app_tool("app_robinhood_start_auth")
+    async def app_robinhood_start_auth(
+        institution_id: str,
+        redirect_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a strictly read-only Robinhood Official MCP OAuth 2.1 PKCE + DCR handshake."""
+        clean_id = str(institution_id or "").strip()
+        # Snapshot mode-scoped handles before any await so Demo <-> Live switches never cross boundaries.
+        mode_demo = runtime.demo
+        target_repo = runtime.repo
+        target_secrets = runtime.secrets
+
+        inst = target_repo.get_institution(clean_id)
+        if not inst:
+            raise ValueError(f"Institution '{clean_id}' not found.")
+        if inst["connector_type"] != "robinhood_mcp":
+            raise ValueError(
+                f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'robinhood_mcp'."
+            )
+
+        cfg = dict(inst.get("config") or {})
+        mcp_url = validate_robinhood_mcp_url(cfg.get("mcp_url"))
+        token_url_override = (
+            validate_robinhood_oauth_url(str(cfg["oauth_token_url"])) if cfg.get("oauth_token_url") else None
+        )
+        explicit_redirect = str(redirect_url or "").strip()
+        raw_redirect = explicit_redirect or str(cfg.get("redirect_url") or "").strip() or ROBINHOOD_DEFAULT_REDIRECT_URI
+        validated_redirect = validate_robinhood_redirect_uri(raw_redirect)
+
+        # Reuse a dynamically registered client_id ONLY when the bundle explicitly proves which redirect_uri it was bound to.
+        existing_bundle = load_oauth_token_json(target_secrets, clean_id) or {}
+        existing_client_id = str(existing_bundle.get("client_id") or "").strip()
+        existing_redirect = str(existing_bundle.get("redirect_uri") or "").strip()
+
+        auth_res = await start_robinhood_oauth_auth(
+            mcp_url=mcp_url,
+            redirect_uri=validated_redirect,
+            existing_client_id=existing_client_id or None,
+            existing_redirect_uri=existing_redirect or None,
+            token_endpoint_override=token_url_override,
+            http_transport=runtime.get_robinhood_http_transport(),
+        )
+
+        # Verify institution still exists in the originating mode and atomically persist optional redirect_url + PKCE state
+        with target_repo.immediate_transaction() as conn:
+            row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Institution '{clean_id}' was deleted while starting Robinhood authorization.")
+            if explicit_redirect:
+                latest_cfg = json.loads(row["config_json"] or "{}")
+                latest_cfg["redirect_url"] = validated_redirect
+                conn.execute(
+                    "UPDATE institutions SET config_json = ? WHERE id = ?",
+                    (json.dumps(latest_cfg), clean_id),
+                )
+            runtime.store_pending_rh_auth(
+                clean_id,
+                state=auth_res["state"],
+                code_verifier=auth_res["code_verifier"],
+                client_id=auth_res["client_id"],
+                redirect_uri=auth_res["redirect_uri"],
+                token_endpoint=auth_res["token_endpoint"],
+                issuer=auth_res["issuer"],
+                resource=auth_res["resource"],
+                iss_supported=bool(auth_res.get("iss_supported", False)),
+                demo=mode_demo,
+            )
+
+        return {
+            "institution_id": clean_id,
+            "auth_url": auth_res["auth_url"],
+            "redirect_uri": auth_res["redirect_uri"],
+            "mcp_url": auth_res["resource"],
+            "registered_new_client": bool(auth_res["registered_new_client"]),
+            "safety_reminder": (
+                "During Robinhood onboarding, leave any Robinhood MCP / Agentic account unfunded ($0) "
+                "and turn Trade Approvals ON in the Robinhood app under MCP account -> Agent Settings -> Safety Controls."
+            ),
+        }
+
+    @_app_tool("app_robinhood_complete_auth")
+    async def app_robinhood_complete_auth(
+        institution_id: str,
+        callback_url: str,
+    ) -> dict[str, Any]:
+        """Complete a Robinhood Official MCP OAuth 2.1 PKCE exchange and store tokens in OS Keyring."""
+        clean_id = str(institution_id or "").strip()
+        # Snapshot mode-scoped handles before any await so Demo <-> Live switches never leak secrets or leases.
+        mode_demo = runtime.demo
+        target_repo = runtime.repo
+        target_secrets = runtime.secrets
+
+        inst = target_repo.get_institution(clean_id)
+        if not inst:
+            raise ValueError(f"Institution '{clean_id}' not found.")
+        if inst["connector_type"] != "robinhood_mcp":
+            raise ValueError(
+                f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'robinhood_mcp'."
+            )
+
+        code, received_state, received_iss = parse_robinhood_callback(callback_url)
+        pending, lease_token = runtime.acquire_pending_rh_auth(
+            clean_id, received_state, received_iss, demo=mode_demo
+        )
+
+        try:
+            token_bundle = await exchange_robinhood_oauth_code(
+                token_endpoint=str(pending["token_endpoint"]),
+                code=code,
+                code_verifier=str(pending["code_verifier"]),
+                client_id=str(pending["client_id"]),
+                redirect_uri=str(pending["redirect_uri"]),
+                resource=str(pending["resource"]),
+                issuer=str(pending["issuer"]),
+                http_transport=runtime.get_robinhood_http_transport(),
+            )
+        except RobinhoodTokenExchangeError as exc:
+            if exc.retryable:
+                runtime.release_pending_rh_auth(clean_id, lease_token, demo=mode_demo)
+            else:
+                runtime.commit_pending_rh_auth(clean_id, lease_token, demo=mode_demo)
+            raise ValueError(str(exc)) from exc
+        except Exception:
+            runtime.release_pending_rh_auth(clean_id, lease_token, demo=mode_demo)
+            raise
+
+        runtime.commit_pending_rh_auth(clean_id, lease_token, demo=mode_demo)
+
+        has_refresh = bool(str(token_bundle.get("refresh_token") or "").strip())
+        raw_exp = token_bundle.get("expires_at")
+        exp_iso = (
+            datetime.fromtimestamp(float(raw_exp), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if isinstance(raw_exp, (int, float))
+            and not isinstance(raw_exp, bool)
+            and math.isfinite(float(raw_exp))
+            and float(raw_exp) > 0
+            else None
+        )
+        # Only track consent_expires_at in DB when no refresh_token is available
+        consent_exp_for_db = None if has_refresh else exp_iso
+
+        with target_repo.immediate_transaction() as conn:
+            row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Institution '{clean_id}' was deleted while completing Robinhood authorization.")
+            target_secrets.set_secret(clean_id, "oauth_token_json", json.dumps(token_bundle))
+            target_secrets.set_secret(clean_id, "client_id", str(pending["client_id"]))
+            conn.execute(
+                """
+                UPDATE institutions
+                SET consent_expires_at = ?,
+                    last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                    last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                WHERE id = ?
+                """,
+                (consent_exp_for_db, clean_id),
+            )
+
+        return {
+            "status": "authorized",
+            "institution_id": clean_id,
+            "has_credentials": True,
+            "has_refresh_token": has_refresh,
+            "expires_at": exp_iso,
         }
 
     @_app_tool("app_store_credential")

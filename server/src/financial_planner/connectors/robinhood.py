@@ -1,30 +1,137 @@
 """Strictly Read-Only Robinhood Official MCP Connector (`robinhood_mcp`).
 
 Connects strictly on demand to Robinhood's official remote MCP endpoint
-(`https://agent.robinhood.com/mcp/trading`) using OAuth 2.1 PKCE tokens from OS Keyring
-and enforces the Double Read-Only Gate via `ReadOnlyMcpClient`.
+(`https://agent.robinhood.com/mcp/trading`) using OAuth 2.1 + PKCE (`S256`) +
+Dynamic Client Registration (RFC 7591) tokens persisted in OS Keyring, and
+enforces the Double Read-Only Gate via `ReadOnlyMcpClient`.
 
-Safety invariant (`design/03-connectors-and-sync.md#3.3`):
-Never creates, funds, or places orders through a Robinhood Agentic Account.
+Safety invariants (`design/01-security-and-readonly.md`, `design/03-connectors-and-sync.md#3.3`):
+- Never calls any order, trade, review/preview, exercise, watchlist, alert, or
+  settings mutation tool.
+- Pins OAuth discovery, registration, authorization, token, and MCP URLs to
+  official Robinhood hosts (`agent.robinhood.com`, `robinhood.com`,
+  `api.robinhood.com`) unless `FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE=1`.
+- Recommends keeping any Robinhood Agentic / MCP sub-account unfunded ($0) with
+  Trade Approvals enabled in the Robinhood mobile app.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import secrets as py_secrets
+import time
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
-from ..db.repository import LedgerRepository
+import httpx
+
+from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
 from ..secrets import SecretStore
-from .base import HealthStatus, SyncResult, redact_secrets
-from .ibkr import _extract_list, _persist_broker_snapshot, normalize_generic_broker_mcp_payload
+from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
+from .ibkr import (
+    _extract_list,
+    _map_ibkr_asset_category,
+    _normalize_ibkr_date,
+    _persist_broker_snapshot,
+)
+from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
 
-ROBINHOOD_MCP_DEFAULT_URL = "https://agent.robinhood.com/mcp/trading"
 
+def _safe_float(raw: Any, default: float = 0.0) -> float:
+    """Parse finite numeric values safely, rejecting booleans, NaN, and Infinity."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(str(raw).replace(",", "").strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    return val
+
+
+def _parse_bool_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw == 1
+    return str(raw or "").strip().lower() in {"true", "1", "yes"}
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+WRITE_SCOPE_RE = re.compile(r"(?:^|[:._-])(write|trade|trading|order|orders|execute|admin|transfer|payment|pis)(?:$|[:._-])", re.IGNORECASE)
+
+
+def _select_readonly_scopes(scopes: list[str]) -> list[str]:
+    """Filter discovered OAuth scopes to avoid auto-requesting future write/trading scopes."""
+    cleaned = [s.strip() for s in scopes if s and s.strip()]
+    if not cleaned:
+        return [ROBINHOOD_DEFAULT_SCOPE]
+    if ROBINHOOD_DEFAULT_SCOPE in cleaned and len(cleaned) == 1:
+        return [ROBINHOOD_DEFAULT_SCOPE]
+    safe = [s for s in cleaned if not WRITE_SCOPE_RE.search(s)]
+    if safe:
+        return safe
+    return [ROBINHOOD_DEFAULT_SCOPE]
+
+ROBINHOOD_MCP_DEFAULT_URL = "https://agent.robinhood.com/mcp/trading"
+ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT = "https://robinhood.com/oauth"
+ROBINHOOD_DEFAULT_REGISTRATION_ENDPOINT = "https://agent.robinhood.com/oauth/trading/register"
+ROBINHOOD_DEFAULT_TOKEN_ENDPOINT = "https://api.robinhood.com/oauth2/token/"
+ROBINHOOD_DEFAULT_ISSUER = "https://agent.robinhood.com/mcp/trading"
+ROBINHOOD_DEFAULT_SCOPE = "internal"
+ROBINHOOD_DEFAULT_REDIRECT_URI = "http://localhost:8766/callback"
+ROBINHOOD_CLIENT_NAME = "Financial Planner (Read-Only)"
+
+ROBINHOOD_MCP_ALLOWED_HOSTS: tuple[str, ...] = ("agent.robinhood.com",)
+ROBINHOOD_OAUTH_ALLOWED_HOSTS: tuple[str, ...] = (
+    "agent.robinhood.com",
+    "robinhood.com",
+    "api.robinhood.com",
+)
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+MAX_TAX_LOT_SYMBOL_QUERIES = 50
+MAX_PER_ACCOUNT_QUERIES = 20
+
+# Strictly read-only Robinhood Official MCP tool allowlist.
+# Every entry MUST start with `get_` and carry zero mutating semantics.
+# Includes both Robinhood's documented Trading MCP tool names and backward-compatible generic aliases.
 ROBINHOOD_READONLY_ALLOWLIST: frozenset[str] = frozenset(
     {
+        # Official Robinhood Trading MCP — Account, portfolio & P&L
         "get_accounts",
-        "get_account",
         "get_portfolio",
+        "get_realized_pnl",
+        "get_pnl_trade_history",
+        # Official Robinhood Trading MCP — Equities & tax lots
+        "get_equity_positions",
+        "get_equity_tax_lots",
+        "get_equity_orders",
+        # Official Robinhood Trading MCP — Crypto & tax lots
+        "get_crypto_positions",
+        "get_crypto_tax_lots",
+        "get_crypto_orders",
+        # Official Robinhood Trading MCP — Options
+        "get_option_positions",
+        "get_option_orders",
+        # Official Robinhood Trading MCP — Banking & Credit Card (read-only)
+        "get_bank_accounts",
+        "get_banking_transactions",
+        "get_credit_card_account",
+        "get_credit_transactions",
+        # Backward-compatible generic read-only aliases
+        "get_account",
         "get_balances",
         "get_positions",
         "get_holdings",
@@ -37,9 +144,1227 @@ ROBINHOOD_READONLY_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+FILLED_ORDER_STATES: frozenset[str] = frozenset({"filled", "executed", "completed", "settled", "partially_filled"})
+IGNORED_ORDER_STATES: frozenset[str] = frozenset(
+    {
+        "canceled",
+        "cancelled",
+        "rejected",
+        "failed",
+        "voided",
+        "expired",
+        "unconfirmed",
+        "queued",
+        "confirmed",
+        "pending",
+        "pending_cancel",
+        "canceling",
+        "open",
+        "new",
+        "placed",
+        "working",
+        "accepted",
+        "payable",
+    }
+)
+
+
+class RobinhoodTokenExchangeError(ValueError):
+    """Raised when OAuth authorization-code exchange fails, tracking whether retry is safe."""
+
+    def __init__(self, message: str, *, retryable: bool, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
+
+
+class _RobinhoodConsentRequired(RuntimeError):
+    """Raised when Robinhood OAuth tokens are missing, expired without refresh, or revoked."""
+
+
+def _allow_local_robinhood_hosts() -> bool:
+    return os.environ.get("FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE", "").strip() == "1"
+
+
+def validate_robinhood_mcp_url(url: str | None) -> str:
+    """Validate and host-pin the Robinhood remote MCP URL to `agent.robinhood.com`."""
+    raw = str(url or ROBINHOOD_MCP_DEFAULT_URL).strip() or ROBINHOOD_MCP_DEFAULT_URL
+    allow_local = _allow_local_robinhood_hosts()
+    allowed = ROBINHOOD_MCP_ALLOWED_HOSTS + ("127.0.0.1", "localhost", "::1") if allow_local else ROBINHOOD_MCP_ALLOWED_HOSTS
+    return validate_secure_endpoint_url(
+        raw,
+        allow_localhost=allow_local,
+        allowed_host_suffixes=allowed,
+    ).rstrip("/")
+
+
+def validate_robinhood_oauth_url(url: str) -> str:
+    """Validate and host-pin Robinhood OAuth endpoints (auth, DCR register, token)."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("Robinhood OAuth endpoint URL is required.")
+    allow_local = _allow_local_robinhood_hosts()
+    allowed = (
+        ROBINHOOD_OAUTH_ALLOWED_HOSTS + ("127.0.0.1", "localhost", "::1")
+        if allow_local
+        else ROBINHOOD_OAUTH_ALLOWED_HOSTS
+    )
+    return validate_secure_endpoint_url(
+        raw,
+        allow_localhost=allow_local,
+        allowed_host_suffixes=allowed,
+    )
+
+
+def validate_robinhood_redirect_uri(url: str | None) -> str:
+    """Validate a loopback OAuth redirect URI (RFC 8252) accepted by Robinhood Trading MCP."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ROBINHOOD_DEFAULT_REDIRECT_URI
+    if CONTROL_CHAR_RE.search(raw):
+        raise ValueError("Redirect URL cannot contain control characters.")
+    parsed = urlparse(raw)
+    if parsed.scheme != "http":
+        raise ValueError("Robinhood MCP redirect URL must use loopback HTTP (e.g. http://localhost:8766/callback).")
+    if parsed.username or parsed.password:
+        raise ValueError("Redirect URL must not contain embedded credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Redirect URL must not include query parameters or fragments.")
+    host = (parsed.hostname or "").lower()
+    if host not in LOOPBACK_HOSTS:
+        raise ValueError("Robinhood MCP redirect URL host must be localhost, 127.0.0.1, or ::1.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Redirect URL has an invalid port number.") from exc
+    if port is None or port < 1 or port > 65535:
+        raise ValueError("Robinhood MCP redirect URL must specify an explicit port (1-65535), e.g. http://localhost:8766/callback.")
+    path = parsed.path or "/callback"
+    if not path.startswith("/"):
+        path = f"/{path}"
+    formatted_host = f"[{host}]" if ":" in host else host
+    return f"http://{formatted_host}:{port}{path}"
+
+
+def generate_pkce_pair() -> tuple[str, str]:
+    """Generate an RFC 7636 PKCE (code_verifier, S256 code_challenge) pair."""
+    verifier = py_secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _origin_and_path(url: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = parsed.path.rstrip("/")
+    return origin, path
+
+
+async def _fetch_well_known_json(
+    client: httpx.AsyncClient,
+    urls: list[str],
+) -> dict[str, Any] | None:
+    for candidate in urls:
+        try:
+            resp = await client.get(candidate, headers={"Accept": "application/json"}, follow_redirects=False)
+        except httpx.HTTPError:
+            continue
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+async def discover_robinhood_oauth_metadata(
+    mcp_url: str = ROBINHOOD_MCP_DEFAULT_URL,
+    *,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Discover and host-pin Robinhood OAuth 2.1 metadata via RFC 9728 + RFC 8414."""
+    clean_mcp = validate_robinhood_mcp_url(mcp_url)
+    mcp_origin, mcp_path = _origin_and_path(clean_mcp)
+
+    prm_urls: list[str] = []
+    if mcp_path:
+        prm_urls.append(f"{mcp_origin}/.well-known/oauth-protected-resource{mcp_path}")
+    prm_urls.append(f"{mcp_origin}/.well-known/oauth-protected-resource")
+
+    async with httpx.AsyncClient(timeout=15.0, transport=http_transport) as client:
+        prm = await _fetch_well_known_json(client, prm_urls)
+
+        resource = clean_mcp
+        auth_server_url = clean_mcp
+        prm_scopes: list[str] = []
+        if prm:
+            raw_res = str(prm.get("resource") or "").strip()
+            if raw_res:
+                resource = validate_robinhood_mcp_url(raw_res)
+            raw_servers = prm.get("authorization_servers")
+            if isinstance(raw_servers, list) and raw_servers:
+                first_server = str(raw_servers[0] or "").strip()
+                if first_server:
+                    auth_server_url = validate_robinhood_oauth_url(first_server).rstrip("/")
+            if isinstance(prm.get("scopes_supported"), list):
+                prm_scopes = [str(s).strip() for s in prm["scopes_supported"] if str(s).strip()]
+
+        as_origin, as_path = _origin_and_path(auth_server_url)
+        asm_urls: list[str] = []
+        if as_path:
+            asm_urls.append(f"{as_origin}/.well-known/oauth-authorization-server{as_path}")
+        asm_urls.append(f"{as_origin}/.well-known/oauth-authorization-server")
+        asm = await _fetch_well_known_json(client, asm_urls)
+
+    # Validate EVERY discovered endpoint against pinned Robinhood hosts (never swallow ValueError!)
+    if asm:
+        methods = asm.get("code_challenge_methods_supported")
+        if isinstance(methods, list) and methods and "S256" not in [str(m) for m in methods]:
+            raise ValueError("Robinhood OAuth server does not advertise PKCE S256 support.")
+        auth_endpoint = validate_robinhood_oauth_url(
+            str(asm.get("authorization_endpoint") or ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT)
+        )
+        reg_endpoint = validate_robinhood_oauth_url(
+            str(asm.get("registration_endpoint") or ROBINHOOD_DEFAULT_REGISTRATION_ENDPOINT)
+        )
+        token_endpoint = validate_robinhood_oauth_url(
+            str(asm.get("token_endpoint") or ROBINHOOD_DEFAULT_TOKEN_ENDPOINT)
+        )
+        issuer = validate_robinhood_oauth_url(
+            str(asm.get("issuer") or auth_server_url or ROBINHOOD_DEFAULT_ISSUER)
+        ).rstrip("/")
+        asm_scopes = [str(s).strip() for s in (asm.get("scopes_supported") or []) if str(s).strip()]
+        scopes = _select_readonly_scopes(asm_scopes or prm_scopes)
+        iss_supported = _parse_bool_flag(asm.get("authorization_response_iss_parameter_supported", False))
+    else:
+        auth_endpoint = validate_robinhood_oauth_url(ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT)
+        reg_endpoint = validate_robinhood_oauth_url(ROBINHOOD_DEFAULT_REGISTRATION_ENDPOINT)
+        token_endpoint = validate_robinhood_oauth_url(ROBINHOOD_DEFAULT_TOKEN_ENDPOINT)
+        issuer = validate_robinhood_oauth_url(ROBINHOOD_DEFAULT_ISSUER).rstrip("/")
+        scopes = _select_readonly_scopes(prm_scopes)
+        iss_supported = False
+
+    return {
+        "resource": resource,
+        "issuer": issuer,
+        "authorization_endpoint": auth_endpoint,
+        "registration_endpoint": reg_endpoint,
+        "token_endpoint": token_endpoint,
+        "scope": " ".join(scopes),
+        "authorization_response_iss_parameter_supported": iss_supported,
+    }
+
+
+async def register_robinhood_oauth_client(
+    registration_endpoint: str,
+    redirect_uri: str,
+    *,
+    client_name: str = ROBINHOOD_CLIENT_NAME,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """Register a public PKCE OAuth client with Robinhood via RFC 7591 Dynamic Client Registration."""
+    reg_url = validate_robinhood_oauth_url(registration_endpoint)
+    clean_redirect = validate_robinhood_redirect_uri(redirect_uri)
+
+    payload = {
+        "client_name": client_name,
+        "redirect_uris": [clean_redirect],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0, transport=http_transport) as client:
+            resp = await client.post(
+                reg_url,
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+                json=payload,
+                follow_redirects=False,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(
+            redact_secrets(
+                f"Robinhood OAuth client registration returned HTTP {exc.response.status_code}: {exc.response.text[:250]}"
+            )
+            or f"Robinhood OAuth client registration returned HTTP {exc.response.status_code}"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            redact_secrets(f"Robinhood OAuth client registration failed: {type(exc).__name__}: {exc}")
+            or "Robinhood OAuth client registration failed"
+        ) from exc
+
+    if not isinstance(body, dict):
+        raise ValueError("Robinhood OAuth client registration returned an unexpected payload.")
+    client_id = str(body.get("client_id") or "").strip()
+    if not client_id:
+        raise ValueError("Robinhood OAuth client registration response did not contain a client_id.")
+    return client_id
+
+
+async def start_robinhood_oauth_auth(
+    *,
+    mcp_url: str = ROBINHOOD_MCP_DEFAULT_URL,
+    redirect_uri: str | None = None,
+    existing_client_id: str | None = None,
+    existing_redirect_uri: str | None = None,
+    token_endpoint_override: str | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Start a strictly read-only Robinhood MCP OAuth 2.1 PKCE + DCR handshake."""
+    clean_mcp = validate_robinhood_mcp_url(mcp_url)
+    clean_redirect = validate_robinhood_redirect_uri(redirect_uri)
+    meta = await discover_robinhood_oauth_metadata(clean_mcp, http_transport=http_transport)
+    token_endpoint = (
+        validate_robinhood_oauth_url(token_endpoint_override)
+        if token_endpoint_override and token_endpoint_override.strip()
+        else meta["token_endpoint"]
+    )
+
+    reuse_client = (
+        bool(existing_client_id and existing_client_id.strip())
+        and bool(existing_redirect_uri and existing_redirect_uri.strip() == clean_redirect)
+    )
+    if reuse_client:
+        client_id = str(existing_client_id).strip()
+        registered_new_client = False
+    else:
+        client_id = await register_robinhood_oauth_client(
+            meta["registration_endpoint"],
+            clean_redirect,
+            http_transport=http_transport,
+        )
+        registered_new_client = True
+
+    code_verifier, code_challenge = generate_pkce_pair()
+    state = py_secrets.token_urlsafe(24)
+
+    params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": clean_redirect,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+        "scope": meta["scope"],
+        "resource": meta["resource"],
+    }
+    sep = "&" if "?" in meta["authorization_endpoint"] else "?"
+    auth_url = validate_robinhood_oauth_url(f"{meta['authorization_endpoint']}{sep}{urlencode(params)}")
+
+    return {
+        "auth_url": auth_url,
+        "state": state,
+        "code_verifier": code_verifier,
+        "client_id": client_id,
+        "registered_new_client": registered_new_client,
+        "redirect_uri": clean_redirect,
+        "token_endpoint": token_endpoint,
+        "issuer": meta["issuer"],
+        "resource": meta["resource"],
+        "scope": meta["scope"],
+        "iss_supported": bool(meta.get("authorization_response_iss_parameter_supported", False)),
+    }
+
+
+def parse_robinhood_callback(callback_url: str) -> tuple[str, str, str | None]:
+    """Parse (code, state, iss) strictly from a full OAuth redirect URL.
+
+    Rejects bare codes missing `state` so CSRF protection can never be bypassed.
+    """
+    raw = str(callback_url or "").strip()
+    if not raw:
+        raise ValueError("Paste the full redirect URL from your browser address bar.")
+    if CONTROL_CHAR_RE.search(raw):
+        raise ValueError("Callback URL contains invalid control characters.")
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        raise ValueError(
+            "Paste the full redirect URL (starting with http://localhost:...) including both 'code' and 'state' parameters."
+        )
+    parsed = urlparse(raw)
+    qs = parse_qs(parsed.query, keep_blank_values=False)
+
+    err_vals = qs.get("error")
+    if err_vals:
+        err_code = str(err_vals[0]).strip()
+        err_desc = str((qs.get("error_description") or [""])[0]).strip()
+        detail = f"{err_code}: {err_desc}" if err_desc else err_code
+        raise ValueError(redact_secrets(f"Robinhood OAuth returned an error ({detail}).") or "Robinhood OAuth error.")
+
+    code_vals = qs.get("code") or []
+    state_vals = qs.get("state") or []
+    if len(code_vals) != 1 or not code_vals[0].strip():
+        raise ValueError("Redirect URL must contain a single non-empty 'code' query parameter.")
+    if len(state_vals) != 1 or not state_vals[0].strip():
+        raise ValueError("Redirect URL must contain a single non-empty 'state' query parameter for CSRF verification.")
+
+    iss_vals = qs.get("iss") or []
+    if len(iss_vals) > 1:
+        raise ValueError("Redirect URL contains duplicate 'iss' parameters.")
+    iss = iss_vals[0].strip() if iss_vals and iss_vals[0].strip() else None
+    return code_vals[0].strip(), state_vals[0].strip(), iss
+
+
+def _compute_expires_at(raw_expires_in: Any) -> float | None:
+    if raw_expires_in is None or isinstance(raw_expires_in, bool):
+        return None
+    try:
+        secs = float(raw_expires_in)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(secs) or secs <= 0:
+        return None
+    return round(time.time() + secs, 3)
+
+
+def _expires_at_to_iso(expires_at: float | None) -> str | None:
+    if expires_at is None or not math.isfinite(expires_at) or expires_at <= 0:
+        return None
+    return datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def exchange_robinhood_oauth_code(
+    *,
+    token_endpoint: str,
+    code: str,
+    code_verifier: str,
+    client_id: str,
+    redirect_uri: str,
+    resource: str = ROBINHOOD_MCP_DEFAULT_URL,
+    issuer: str = ROBINHOOD_DEFAULT_ISSUER,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Exchange an OAuth 2.1 authorization code + PKCE verifier for Robinhood MCP tokens."""
+    tok_url = validate_robinhood_oauth_url(token_endpoint)
+    clean_redirect = validate_robinhood_redirect_uri(redirect_uri)
+    clean_resource = validate_robinhood_mcp_url(resource)
+    clean_code = str(code or "").strip()
+    clean_verifier = str(code_verifier or "").strip()
+    clean_client_id = str(client_id or "").strip()
+    if not clean_code or not clean_verifier or not clean_client_id:
+        raise ValueError("Authorization code, PKCE verifier, and client_id are all required.")
+
+    form_data = {
+        "grant_type": "authorization_code",
+        "code": clean_code,
+        "redirect_uri": clean_redirect,
+        "client_id": clean_client_id,
+        "code_verifier": clean_verifier,
+        "resource": clean_resource,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0, transport=http_transport) as client:
+            resp = await client.post(
+                tok_url,
+                headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+                data=form_data,
+                follow_redirects=False,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        retryable = status == 429 or status >= 500
+        raise RobinhoodTokenExchangeError(
+            redact_secrets(
+                f"Robinhood OAuth token exchange returned HTTP {status}: {exc.response.text[:250]}"
+            )
+            or f"Robinhood OAuth token exchange returned HTTP {status}",
+            retryable=retryable,
+            status_code=status,
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise RobinhoodTokenExchangeError(
+            redact_secrets(f"Robinhood OAuth token exchange failed: {type(exc).__name__}: {exc}")
+            or "Robinhood OAuth token exchange failed",
+            retryable=True,
+        ) from exc
+
+    if not isinstance(body, dict):
+        raise RobinhoodTokenExchangeError("Robinhood OAuth token endpoint returned an unexpected payload.", retryable=False)
+    access_token = str(body.get("access_token") or "").strip()
+    if not access_token:
+        raise RobinhoodTokenExchangeError("Robinhood OAuth token response did not include an access_token.", retryable=False)
+
+    refresh_token = str(body.get("refresh_token") or "").strip()
+    expires_at = _compute_expires_at(body.get("expires_in"))
+    bundle: dict[str, Any] = {
+        "access_token": access_token,
+        "token_type": str(body.get("token_type") or "Bearer").strip() or "Bearer",
+        "scope": str(body.get("scope") or ROBINHOOD_DEFAULT_SCOPE).strip(),
+        "client_id": clean_client_id,
+        "redirect_uri": clean_redirect,
+        "token_endpoint": tok_url,
+        "resource": clean_resource,
+        "issuer": str(issuer or ROBINHOOD_DEFAULT_ISSUER).strip(),
+        "obtained_at": utc_now_iso(),
+    }
+    if refresh_token:
+        bundle["refresh_token"] = refresh_token
+    if expires_at is not None:
+        bundle["expires_at"] = expires_at
+    return bundle
+
+
+async def refresh_robinhood_oauth_token(
+    *,
+    token_endpoint: str,
+    refresh_token: str,
+    client_id: str | None = None,
+    resource: str = ROBINHOOD_MCP_DEFAULT_URL,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Refresh a Robinhood MCP OAuth access token using a stored refresh_token."""
+    tok_url = validate_robinhood_oauth_url(token_endpoint)
+    clean_refresh = str(refresh_token or "").strip()
+    if not clean_refresh:
+        raise _RobinhoodConsentRequired("Robinhood OAuth refresh_token is missing; re-authorize Robinhood OAuth.")
+
+    form_data: dict[str, str] = {
+        "grant_type": "refresh_token",
+        "refresh_token": clean_refresh,
+    }
+    if client_id and client_id.strip():
+        form_data["client_id"] = client_id.strip()
+    if resource and resource.strip():
+        form_data["resource"] = validate_robinhood_mcp_url(resource)
+
+    async with httpx.AsyncClient(timeout=20.0, transport=http_transport) as client:
+        resp = await client.post(
+            tok_url,
+            headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+            data=form_data,
+            follow_redirects=False,
+        )
+    if resp.status_code in {400, 401, 403}:
+        raise _RobinhoodConsentRequired(
+            f"Robinhood OAuth refresh rejected (HTTP {resp.status_code}); re-authorize Robinhood in Connections."
+        )
+    resp.raise_for_status()
+    body = resp.json()
+    if not isinstance(body, dict):
+        raise RuntimeError("Robinhood OAuth refresh response was not a JSON object.")
+    new_access = str(body.get("access_token") or "").strip()
+    if not new_access:
+        raise RuntimeError("Robinhood OAuth refresh response missing access_token.")
+
+    out: dict[str, Any] = {
+        "access_token": new_access,
+        "refresh_token": str(body.get("refresh_token") or clean_refresh).strip(),
+        "token_type": str(body.get("token_type") or "Bearer").strip() or "Bearer",
+        "refreshed_at": utc_now_iso(),
+    }
+    if body.get("scope"):
+        out["scope"] = str(body["scope"]).strip()
+    expires_at = _compute_expires_at(body.get("expires_in"))
+    if expires_at is not None:
+        out["expires_at"] = expires_at
+    return out
+
+
+# ── Normalization Helpers for Robinhood Trading MCP Tool Payloads ───────────
+
+
+def _is_unauthorized_error(exc: BaseException) -> bool:
+    """Detect HTTP 401 / invalid_token errors even when wrapped inside an ExceptionGroup or httpx2."""
+    resp = getattr(exc, "response", None)
+    if resp is not None and getattr(resp, "status_code", None) == 401:
+        return True
+    sub_excs = getattr(exc, "exceptions", None)
+    if isinstance(sub_excs, tuple):
+        if any(_is_unauthorized_error(sub) for sub in sub_excs):
+            return True
+    if exc.__cause__ is not None and _is_unauthorized_error(exc.__cause__):
+        return True
+    if exc.__context__ is not None and exc.__context__ is not exc.__cause__ and _is_unauthorized_error(exc.__context__):
+        return True
+    msg = str(exc).lower()
+    # Deliberately exclude bare "unauthorized" so optional tool entitlement errors
+    # (e.g. "User is unauthorized for Robinhood Banking") do not abort brokerage sync.
+    return any(tok in msg for tok in ("401 unauthorized", "http 401", "status 401", "invalid_token", "token expired"))
+
+
+def _mask_suffix(raw_id: str) -> str:
+    digits = re.sub(r"[^A-Za-z0-9]", "", str(raw_id or ""))
+    if len(digits) >= 4:
+        return f"...{digits[-4:]}"
+    return digits or "acct"
+
+
+def _map_robinhood_account_type(raw_type: str | None, raw_name: str | None = None) -> tuple[str, str]:
+    combined = f"{raw_type or ''} {raw_name or ''}".lower()
+    if "credit" in combined and "card" in combined:
+        return "credit_card", "debt"
+    if "roth" in combined:
+        return "roth_ira", "tax_free"
+    if "ira" in combined or "retirement" in combined or "401" in combined:
+        return "traditional_ira", "tax_deferred"
+    if "saving" in combined:
+        return "savings", "cash"
+    if "checking" in combined or "spending" in combined or "bank" in combined:
+        return "checking", "cash"
+    return "taxable", "taxable"
+
+
+def _extract_uninvested_cash(row: dict[str, Any]) -> float | None:
+    """Extract uninvested cash balance from a Robinhood account or portfolio object.
+
+    Deliberately excludes total equity / portfolio_value / buying_power (which include
+    holdings or margin) so `net_worth.py` never double-counts securities.
+    """
+    for key in (
+        "cash_balance",
+        "cash",
+        "portfolio_cash",
+        "uninvested_cash",
+        "withdrawable_cash",
+        "cash_available_for_withdrawal",
+        "settled_cash",
+        "unsettled_cash",
+    ):
+        val = row.get(key)
+        if val is not None and val != "":
+            if isinstance(val, dict):
+                val = val.get("amount") if val.get("amount") is not None else val.get("value")
+            if val is not None and val != "":
+                return _safe_float(val)
+    balances_nested = row.get("balances")
+    if isinstance(balances_nested, dict):
+        return _extract_uninvested_cash(balances_nested)
+    return None
+
+
+def _normalize_crypto_ticker(raw_symbol: str) -> str:
+    cleaned = str(raw_symbol or "").strip().upper().replace("/", "-")
+    if not cleaned:
+        return ""
+    if "-" not in cleaned and not cleaned.startswith(("CASH:", "MANUAL:")):
+        return f"{cleaned}-USD"
+    return normalize_ticker_for_yahoo(cleaned)
+
+
+def _extract_option_kind(pos: dict[str, Any]) -> str:
+    """Extract CALL/PUT type, checking option_type/put_call before generic `type` (which on Robinhood may be long/short)."""
+    for key in ("option_type", "put_call", "contract_type", "type"):
+        raw = str(pos.get(key) or "").strip().upper()
+        if raw in {"CALL", "C", "PUT", "P"}:
+            return "CALL" if raw.startswith("C") else "PUT"
+    return ""
+
+
+def _format_option_ticker(pos: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (ticker, normalized_ticker, display_name) for an option position."""
+    occ = str(pos.get("occ_symbol") or pos.get("option_symbol") or "").strip().upper()
+    underlying = str(
+        pos.get("chain_symbol")
+        or pos.get("underlying_symbol")
+        or pos.get("symbol")
+        or pos.get("ticker")
+        or ""
+    ).strip().upper()
+    exp = str(pos.get("expiration_date") or pos.get("expiry") or "").strip()[:10]
+    opt_type = _extract_option_kind(pos)
+    opt_letter = "C" if opt_type == "CALL" else ("P" if opt_type == "PUT" else "")
+    strike = _safe_float(pos.get("strike_price") or pos.get("strike"))
+    if occ:
+        label = str(pos.get("name") or pos.get("description") or f"{underlying or occ} {exp} {opt_type} {strike:g}".strip())
+        return occ, occ, label
+    if underlying:
+        strike_tok = f"{strike:g}" if strike > 0 else "0"
+        synth = f"OPT:{underlying}:{exp or 'NA'}:{opt_letter or 'O'}:{strike_tok}"
+        label = f"{underlying} {exp} {opt_type or 'OPTION'} ${strike_tok}".strip()
+        return synth, synth, label
+    return "", "", ""
+
+
+def _parse_money(raw: Any) -> float:
+    if isinstance(raw, dict):
+        raw = raw.get("amount") if raw.get("amount") is not None else raw.get("value")
+    return _safe_float(raw)
+
+
+def _normalize_robinhood_payloads(
+    *,
+    raw_accounts: Any,
+    raw_portfolios: list[Any],
+    raw_balances: Any,
+    raw_equity_positions: list[Any],
+    raw_crypto_positions: list[Any],
+    raw_option_positions: list[Any],
+    raw_equity_lots: list[Any],
+    raw_crypto_lots: list[Any],
+    raw_orders: list[Any],
+    raw_bank_accounts: Any,
+    raw_bank_transactions: list[Any],
+    raw_credit_accounts: Any,
+    raw_credit_transactions: list[Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Normalize all read-only Robinhood MCP payloads into canonical ledger records."""
+    today_str = utc_now_iso()[:10]
+    warnings: list[str] = []
+
+    acct_rows = _extract_list(raw_accounts, "accounts", "data", "items", "results")
+    if isinstance(raw_accounts, dict) and not acct_rows and any(
+        k in raw_accounts for k in ("account_number", "account_id", "id", "cash", "cash_balance")
+    ):
+        acct_rows = [raw_accounts]
+
+    # Map portfolio / balance payloads by account_number/account_id (or "default")
+    cash_by_acct: dict[str, float] = {}
+    for bal_src in [raw_balances, *raw_portfolios]:
+        if isinstance(bal_src, dict):
+            nested_list = _extract_list(bal_src, "portfolios", "balances", "accounts", "data", "items")
+            candidates = nested_list if nested_list else [bal_src]
+        elif isinstance(bal_src, list):
+            candidates = [x for x in bal_src if isinstance(x, dict)]
+        else:
+            candidates = []
+        for item in candidates:
+            cid = str(item.get("account_number") or item.get("account_id") or item.get("accountId") or "default").strip()
+            cash_val = _extract_uninvested_cash(item)
+            if cash_val is not None:
+                cash_by_acct[cid] = cash_val
+
+    accounts_by_ext: dict[str, dict[str, Any]] = {}
+    agentic_detected = False
+    agentic_funded = False
+
+    for idx, row in enumerate(acct_rows):
+        ext_id = str(
+            row.get("account_number")
+            or row.get("account_id")
+            or row.get("accountId")
+            or row.get("id")
+            or f"rh_acct_{idx + 1}"
+        ).strip()
+        raw_type = str(row.get("brokerage_account_type") or row.get("account_type") or row.get("type") or "")
+        raw_name = str(row.get("name") or row.get("nickname") or row.get("alias") or row.get("label") or "")
+        acct_type, tax_bucket = _map_robinhood_account_type(raw_type, raw_name)
+
+        row_cash = _extract_uninvested_cash(row)
+        if row_cash is None:
+            row_cash = cash_by_acct.get(ext_id, cash_by_acct.get("default", 0.0) if len(acct_rows) == 1 else 0.0)
+
+        row_text = f"{raw_type} {raw_name} {row.get('subtype', '')}".lower()
+        if "agentic" in row_text or "mcp" in re.split(r"[^a-z0-9]+", row_text) or _parse_bool_flag(row.get("is_agentic")):
+            agentic_detected = True
+            total_val = _parse_money(row.get("equity") or row.get("portfolio_value") or row.get("total_value"))
+            if abs(row_cash) > 0.01 or abs(total_val) > 0.01:
+                agentic_funded = True
+
+        # Mask raw account numbers so full numbers are never echoed verbosely in display names
+        if raw_name and ext_id not in raw_name:
+            display_name = raw_name if raw_name.lower().startswith("robinhood") else f"Robinhood {raw_name}"
+        else:
+            type_label = raw_type.replace("_", " ").title() if raw_type else "Brokerage"
+            display_name = f"Robinhood {type_label} ({_mask_suffix(ext_id)})"
+
+        accounts_by_ext[ext_id] = {
+            "external_id": ext_id,
+            "name": display_name,
+            "account_type": acct_type,
+            "tax_bucket": tax_bucket,
+            "currency": str(row.get("currency") or "USD").upper(),
+            "balance_local": round(float(row_cash), 2),
+            "balance_as_of": today_str,
+        }
+
+    default_broker_ext = next(iter(accounts_by_ext.keys()), "primary")
+
+    # Optional Robinhood Banking accounts (`get_bank_accounts`)
+    bank_rows = _extract_list(raw_bank_accounts, "accounts", "bank_accounts", "data", "items", "results")
+    if isinstance(raw_bank_accounts, dict) and not bank_rows and any(
+        k in raw_bank_accounts for k in ("account_id", "id", "balance", "current_balance")
+    ):
+        bank_rows = [raw_bank_accounts]
+    default_bank_ext: str | None = None
+    for idx, brow in enumerate(bank_rows):
+        bext_raw = str(brow.get("account_id") or brow.get("id") or brow.get("account_number") or f"rh_bank_{idx + 1}").strip()
+        bext = bext_raw if bext_raw.startswith("bank_") else f"bank_{bext_raw}"
+        if default_bank_ext is None:
+            default_bank_ext = bext
+        btype_raw = str(brow.get("account_type") or brow.get("type") or "checking").lower()
+        b_acct_type = "savings" if "saving" in btype_raw else "checking"
+        bal = _parse_money(
+            brow.get("current_balance")
+            if brow.get("current_balance") is not None
+            else (brow.get("balance") if brow.get("balance") is not None else brow.get("available_balance"))
+        )
+        raw_bname = str(brow.get("name") or brow.get("nickname") or "").strip()
+        # Mask raw account digits if echoed inside bank display name
+        if raw_bname and (len(bext_raw) < 5 or bext_raw not in raw_bname):
+            bname = f"{raw_bname} ({_mask_suffix(bext_raw)})" if _mask_suffix(bext_raw) not in raw_bname else raw_bname
+        else:
+            bname = f"Robinhood {b_acct_type.title()} ({_mask_suffix(bext_raw)})"
+        accounts_by_ext[bext] = {
+            "external_id": bext,
+            "name": bname,
+            "account_type": b_acct_type,
+            "tax_bucket": "cash",
+            "currency": str(brow.get("currency") or "USD").upper(),
+            "balance_local": round(bal, 2),
+            "balance_as_of": today_str,
+        }
+
+    # Optional Robinhood Credit Card account (`get_credit_card_account`)
+    cc_rows = _extract_list(raw_credit_accounts, "accounts", "credit_card_accounts", "cards", "data", "items")
+    if isinstance(raw_credit_accounts, dict) and not cc_rows and any(
+        k in raw_credit_accounts
+        for k in ("account_id", "id", "current_balance", "balance", "statement_balance", "card_id")
+    ):
+        cc_rows = [raw_credit_accounts]
+    default_cc_ext: str | None = None
+    for idx, crow in enumerate(cc_rows):
+        cext = str(crow.get("account_id") or crow.get("id") or crow.get("card_id") or f"rh_cc_{idx + 1}").strip()
+        if not cext.startswith("cc_"):
+            cext = f"cc_{cext}"
+        if default_cc_ext is None:
+            default_cc_ext = cext
+        # Strictly use owed balance (current_balance / balance / statement_balance), NEVER available_credit/credit_limit.
+        raw_owed = None
+        for bkey in ("current_balance", "balance", "statement_balance", "amount_owed"):
+            if crow.get(bkey) is not None and crow.get(bkey) != "":
+                raw_owed = _parse_money(crow.get(bkey))
+                break
+        if raw_owed is None:
+            warnings.append("Robinhood Credit Card returned no current/statement balance; recorded $0.00.")
+            cc_balance = 0.0
+        else:
+            # Debt convention: negative local balance for credit_card owed balance
+            cc_balance = -abs(raw_owed) if raw_owed != 0.0 else 0.0
+        cname = str(crow.get("name") or "Robinhood Gold Card").strip()
+        accounts_by_ext[cext] = {
+            "external_id": cext,
+            "name": cname,
+            "account_type": "credit_card",
+            "tax_bucket": "debt",
+            "currency": str(crow.get("currency") or "USD").upper(),
+            "balance_local": round(cc_balance, 2),
+            "balance_as_of": today_str,
+        }
+
+    # Holdings aggregation by (account_external_id, normalized_ticker) to prevent UNIQUE collisions
+    agg_holdings: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _merge_holding(item: dict[str, Any]) -> None:
+        key = (item["account_external_id"], item["normalized_ticker"])
+        if key not in agg_holdings:
+            agg_holdings[key] = item
+            return
+        prev = agg_holdings[key]
+        prev["quantity"] = round(float(prev["quantity"]) + float(item["quantity"]), 8)
+        prev["cost_basis_local"] = round(float(prev["cost_basis_local"]) + float(item["cost_basis_local"]), 2)
+        prev["market_value_local"] = round(float(prev["market_value_local"]) + float(item["market_value_local"]), 2)
+        if abs(prev["quantity"]) > 1e-9 and prev["market_value_local"] != 0.0:
+            prev["market_price_local"] = round(prev["market_value_local"] / prev["quantity"], 6)
+
+    # 1) Equity positions
+    for pos in raw_equity_positions:
+        sym = str(pos.get("symbol") or pos.get("ticker") or pos.get("instrument_symbol") or "").strip().upper()
+        qty = _safe_float(
+            pos.get("quantity")
+            if pos.get("quantity") is not None
+            else (pos.get("shares") if pos.get("shares") is not None else pos.get("position"))
+        )
+        if not sym or abs(qty) < 1e-9:
+            continue
+        ccy = str(pos.get("currency") or "USD").upper()
+        price = _parse_money(
+            pos.get("market_price")
+            or pos.get("last_trade_price")
+            or pos.get("current_price")
+            or pos.get("price")
+            or pos.get("mark_price")
+        )
+        mv = _parse_money(pos.get("market_value") or pos.get("equity") or pos.get("value")) or (qty * price)
+        if price == 0.0 and abs(qty) > 1e-9:
+            price = mv / qty
+        cost_total = _parse_money(pos.get("cost_basis") or pos.get("total_cost") or pos.get("total_cost_basis"))
+        avg_cost = _parse_money(pos.get("average_buy_price") or pos.get("avg_cost") or pos.get("average_cost"))
+        if cost_total == 0.0 and avg_cost > 0.0:
+            cost_total = avg_cost * qty
+        ext_acct = str(pos.get("account_number") or pos.get("account_id") or pos.get("accountId") or default_broker_ext).strip()
+        norm_sym = normalize_ticker_for_yahoo(sym)
+        asset_cat = str(pos.get("asset_category") or _map_ibkr_asset_category(pos.get("asset_class") or "STK", ccy))
+        _merge_holding(
+            {
+                "account_external_id": ext_acct,
+                "as_of_date": today_str,
+                "ticker": sym,
+                "normalized_ticker": norm_sym,
+                "name": str(pos.get("name") or pos.get("description") or sym).strip(),
+                "asset_category": asset_cat,
+                "currency": ccy,
+                "quantity": qty,
+                "cost_basis_local": round(cost_total, 2),
+                "market_price_local": round(price, 6),
+                "market_value_local": round(mv, 2),
+            }
+        )
+
+    # 2) Crypto positions
+    for pos in raw_crypto_positions:
+        raw_sym = str(
+            pos.get("symbol")
+            or pos.get("currency_code")
+            or pos.get("asset_code")
+            or pos.get("currency_pair")
+            or pos.get("ticker")
+            or ""
+        ).strip()
+        qty = _safe_float(
+            pos.get("quantity")
+            if pos.get("quantity") is not None
+            else (pos.get("quantity_available") if pos.get("quantity_available") is not None else pos.get("amount"))
+        )
+        if not raw_sym or abs(qty) < 1e-9:
+            continue
+        norm_sym = _normalize_crypto_ticker(raw_sym)
+        ccy = str(pos.get("currency") or "USD").upper()
+        price = _parse_money(pos.get("market_price") or pos.get("mark_price") or pos.get("price") or pos.get("current_price"))
+        mv = _parse_money(pos.get("market_value") or pos.get("equity") or pos.get("value")) or (qty * price)
+        if price == 0.0 and abs(qty) > 1e-9:
+            price = mv / qty
+        cost_total = _parse_money(pos.get("cost_basis") or pos.get("direct_cost_basis") or pos.get("total_cost"))
+        avg_cost = _parse_money(pos.get("average_buy_price") or pos.get("avg_cost") or pos.get("average_cost"))
+        if cost_total == 0.0 and avg_cost > 0.0:
+            cost_total = avg_cost * qty
+        ext_acct = str(pos.get("account_number") or pos.get("account_id") or pos.get("accountId") or default_broker_ext).strip()
+        _merge_holding(
+            {
+                "account_external_id": ext_acct,
+                "as_of_date": today_str,
+                "ticker": norm_sym,
+                "normalized_ticker": norm_sym,
+                "name": str(pos.get("name") or pos.get("currency_name") or norm_sym).strip(),
+                "asset_category": str(pos.get("asset_category") or "Crypto"),
+                "currency": ccy,
+                "quantity": qty,
+                "cost_basis_local": round(cost_total, 2),
+                "market_price_local": round(price, 6),
+                "market_value_local": round(mv, 2),
+            }
+        )
+
+    # 3) Options positions (open positions only; skip zero/closed)
+    for pos in raw_option_positions:
+        qty_raw = _safe_float(pos.get("quantity"))
+        if abs(qty_raw) < 1e-9:
+            continue
+        raw_type_field = str(pos.get("type") or "").strip().lower()
+        side = str(
+            pos.get("position_type")
+            or pos.get("side")
+            or (raw_type_field if raw_type_field in {"long", "short"} else "long")
+        ).lower()
+        signed_qty = -abs(qty_raw) if "short" in side else qty_raw
+        ticker, norm_ticker, label = _format_option_ticker(pos)
+        if not ticker:
+            continue
+        mult = _safe_float(pos.get("trade_value_multiplier"), 100.0) or 100.0
+        mark_px = _parse_money(pos.get("mark_price") or pos.get("market_price") or pos.get("price"))
+        mv = _parse_money(pos.get("market_value") or pos.get("equity"))
+        if mv == 0.0 and mark_px != 0.0:
+            mv = signed_qty * mark_px * mult
+        elif signed_qty < 0 and mv > 0:
+            # Short option position represents a liability (negative net value)
+            mv = -abs(mv)
+        # Store per-contract market_price_local so `quantity * market_price_local == market_value_local`
+        # stays exact across _merge_holding and daily MarketDataConnector carry-forward.
+        contract_price = abs(mv / signed_qty) if mv != 0.0 else abs(mark_px * mult)
+        avg_px = _parse_money(pos.get("average_price") or pos.get("average_open_price"))
+        cost_total = _parse_money(pos.get("cost_basis") or pos.get("total_cost"))
+        if cost_total == 0.0 and avg_px != 0.0:
+            # Robinhood average_price may be per-contract ($100 multiplier already applied) or per-share;
+            # pick the scaling closer to market_value magnitude when market_value is available.
+            per_contract_cost = abs(avg_px) * abs(signed_qty)
+            per_share_cost = abs(avg_px) * abs(signed_qty) * mult
+            if mv != 0.0 and abs(per_share_cost - abs(mv)) < abs(per_contract_cost - abs(mv)):
+                cost_total = per_share_cost
+            else:
+                cost_total = per_contract_cost
+            if signed_qty < 0:
+                cost_total = -cost_total
+        ext_acct = str(pos.get("account_number") or pos.get("account_id") or pos.get("accountId") or default_broker_ext).strip()
+        _merge_holding(
+            {
+                "account_external_id": ext_acct,
+                "as_of_date": today_str,
+                "ticker": ticker,
+                "normalized_ticker": norm_ticker,
+                "name": label,
+                "asset_category": "Options",
+                "currency": str(pos.get("currency") or "USD").upper(),
+                "quantity": signed_qty,
+                "cost_basis_local": round(cost_total, 2),
+                "market_price_local": round(contract_price, 6),
+                "market_value_local": round(mv, 2),
+            }
+        )
+
+    # Ensure primary brokerage account exists if positions were returned without get_accounts
+    if not accounts_by_ext and (agg_holdings or cash_by_acct):
+        accounts_by_ext[default_broker_ext] = {
+            "external_id": default_broker_ext,
+            "name": "Robinhood Primary Account",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": round(cash_by_acct.get("default", 0.0), 2),
+            "balance_as_of": today_str,
+        }
+
+    # 4) Open Tax Lots (equities + crypto)
+    tax_lots: list[dict[str, Any]] = []
+    for is_crypto, lot_list in ((False, raw_equity_lots), (True, raw_crypto_lots)):
+        for lot in lot_list:
+            raw_sym = str(
+                lot.get("symbol")
+                or lot.get("ticker")
+                or lot.get("asset_code")
+                or lot.get("currency_code")
+                or lot.get("currency_pair")
+                or ""
+            ).strip()
+            qty = _safe_float(lot.get("quantity") if lot.get("quantity") is not None else lot.get("open_quantity"))
+            if not raw_sym or qty <= 0:
+                continue
+            norm_sym = _normalize_crypto_ticker(raw_sym) if is_crypto else normalize_ticker_for_yahoo(raw_sym)
+            acq_raw = str(
+                lot.get("acquired_date")
+                or lot.get("acquisition_date")
+                or lot.get("open_date")
+                or lot.get("purchase_date")
+                or lot.get("created_at")
+                or today_str
+            )
+            acq_date = _normalize_ibkr_date(acq_raw)
+            cb_total = _parse_money(lot.get("cost_basis") or lot.get("total_cost_basis") or lot.get("cost_basis_total"))
+            if cb_total == 0.0:
+                unit_cost = _parse_money(lot.get("cost_basis_per_share") or lot.get("unit_cost") or lot.get("price"))
+                cb_total = unit_cost * qty
+            ext_acct = str(lot.get("account_number") or lot.get("account_id") or lot.get("accountId") or default_broker_ext).strip()
+            tax_lots.append(
+                {
+                    "account_external_id": ext_acct,
+                    "normalized_ticker": norm_sym,
+                    "acquired_date": acq_date,
+                    "quantity": qty,
+                    "cost_basis_local": round(cb_total, 2),
+                    "currency": str(lot.get("currency") or "USD").upper(),
+                    "fx_rate_at_acquisition": 1.0,
+                }
+            )
+
+    # 5) Transactions: filled brokerage/crypto/option orders + banking + credit card
+    transactions: list[dict[str, Any]] = []
+    seen_tx_ids: set[str] = set()
+
+    def _add_tx(tx_row: dict[str, Any]) -> None:
+        ext_tx_id = tx_row["external_tx_id"]
+        if ext_tx_id in seen_tx_ids:
+            return
+        seen_tx_ids.add(ext_tx_id)
+        transactions.append(tx_row)
+
+    for order in raw_orders:
+        source_tool = str(order.get("_source_tool") or "").strip().lower()
+        state = str(order.get("state") or order.get("status") or "").strip().lower()
+        if state and state in IGNORED_ORDER_STATES and state not in FILLED_ORDER_STATES:
+            continue
+        dt = _normalize_ibkr_date(
+            str(
+                order.get("executed_at")
+                or order.get("paid_at")
+                or order.get("last_transaction_at")
+                or order.get("updated_at")
+                or order.get("created_at")
+                or order.get("date")
+                or order.get("booking_date")
+                or today_str
+            )
+        )
+        sym = str(
+            order.get("symbol")
+            or order.get("ticker")
+            or order.get("chain_symbol")
+            or order.get("currency_pair")
+            or order.get("asset_code")
+            or ""
+        ).strip().upper()
+        default_side = (
+            "dividend"
+            if source_tool == "get_dividends"
+            else ("transfer" if source_tool == "get_transfers" else "trade")
+        )
+        side = str(
+            order.get("side")
+            or order.get("type")
+            or order.get("tx_type")
+            or order.get("direction")
+            or default_side
+        ).lower()
+        qty = _safe_float(order.get("cumulative_quantity") or order.get("filled_quantity") or order.get("quantity"))
+        avg_px = _parse_money(order.get("average_price") or order.get("executed_price") or order.get("price"))
+        raw_amt = _parse_money(
+            order.get("executed_notional")
+            or order.get("rounded_executed_notional")
+            or order.get("processed_premium")
+            or order.get("premium")
+            or order.get("net_amount")
+            or order.get("total")
+            or order.get("amount")
+        )
+        if raw_amt == 0.0 and qty != 0.0 and avg_px != 0.0:
+            mult = 100.0 if source_tool == "get_option_orders" else 1.0
+            raw_amt = qty * avg_px * mult
+
+        if source_tool == "get_dividends" or "div" in side:
+            tx_type, cat = "dividend", "Dividends"
+            amt = abs(raw_amt)
+        elif source_tool == "get_transfers" or any(k in side for k in ("deposit", "withdraw", "ach", "wire", "transfer")):
+            tx_type = "withdrawal" if (raw_amt < 0 or "withdraw" in side) else "deposit"
+            cat = "Transfer"
+            amt = -abs(raw_amt) if tx_type == "withdrawal" else abs(raw_amt)
+        elif "buy" in side or side == "debit":
+            tx_type, cat = "buy", "Investment"
+            amt = -abs(raw_amt)
+        elif "sell" in side or side == "credit":
+            tx_type, cat = "sell", "Investment"
+            amt = abs(raw_amt)
+        elif "interest" in side:
+            tx_type, cat = "interest", "Interest"
+            amt = abs(raw_amt)
+        else:
+            tx_type, cat = "trade", "Investment"
+            amt = raw_amt
+
+        ext_acct = str(order.get("account_number") or order.get("account_id") or order.get("accountId") or default_broker_ext).strip()
+        raw_oid = str(order.get("id") or order.get("order_id") or order.get("transaction_id") or "").strip()
+        if not raw_oid:
+            raw_oid = hashlib.sha256(f"rh_order:{ext_acct}:{dt}:{sym}:{amt}:{tx_type}:{qty}".encode()).hexdigest()[:24]
+        fallback_desc = f"{tx_type.upper()} {qty:g} {sym}".strip() if qty else f"{tx_type.upper()} {sym}".strip()
+        _add_tx(
+            {
+                "account_external_id": ext_acct,
+                "external_tx_id": f"robinhood_{raw_oid}",
+                "booking_date": dt,
+                "amount_local": round(amt, 2),
+                "currency": str(order.get("currency") or "USD").upper(),
+                "merchant": sym or "Robinhood Activity",
+                "description": str(order.get("description") or fallback_desc),
+                "category": cat,
+                "tx_type": tx_type,
+            }
+        )
+
+    for btx in raw_bank_transactions:
+        dt = _normalize_ibkr_date(str(btx.get("date") or btx.get("booking_date") or btx.get("posted_at") or btx.get("created_at") or today_str))
+        raw_amt = _parse_money(btx.get("amount"))
+        direction = str(btx.get("direction") or btx.get("credit_debit") or btx.get("type") or "").lower()
+        if "debit" in direction or "purchase" in direction or "withdraw" in direction or "fee" in direction:
+            amt = -abs(raw_amt)
+        elif "credit" in direction or "deposit" in direction or "refund" in direction:
+            amt = abs(raw_amt)
+        else:
+            amt = raw_amt
+        tx_kind = str(btx.get("type") or btx.get("category") or "").lower()
+        if "transfer" in tx_kind or "ach" in tx_kind:
+            tx_type = "transfer"
+        elif "fee" in tx_kind:
+            tx_type = "fee"
+        elif amt > 0:
+            tx_type = "income"
+        else:
+            tx_type = "spend"
+        bext_raw = str(btx.get("account_id") or btx.get("account_number") or "").strip()
+        bext = (bext_raw if bext_raw.startswith("bank_") else f"bank_{bext_raw}") if bext_raw else (default_bank_ext or default_broker_ext)
+        merch = str(btx.get("merchant") or btx.get("merchant_name") or btx.get("description") or "Robinhood Banking").strip()
+        raw_tid = str(btx.get("id") or btx.get("transaction_id") or "").strip()
+        if not raw_tid:
+            raw_tid = hashlib.sha256(f"rh_bank:{bext}:{dt}:{amt}:{merch}".encode()).hexdigest()[:24]
+        _add_tx(
+            {
+                "account_external_id": bext,
+                "external_tx_id": f"robinhood_bank_{raw_tid}",
+                "booking_date": dt,
+                "amount_local": round(amt, 2),
+                "currency": str(btx.get("currency") or "USD").upper(),
+                "merchant": merch,
+                "description": str(btx.get("description") or merch).strip(),
+                "category": str(btx.get("category") or "Uncategorized").strip(),
+                "tx_type": tx_type,
+            }
+        )
+
+    for ctx in raw_credit_transactions:
+        dt = _normalize_ibkr_date(str(ctx.get("date") or ctx.get("transaction_date") or ctx.get("posted_at") or ctx.get("created_at") or today_str))
+        raw_amt = _parse_money(ctx.get("amount"))
+        tx_kind = str(ctx.get("type") or ctx.get("transaction_type") or "").lower()
+        # Credit card purchases are negative cashflow (spend); refunds/payments/rewards are positive
+        if any(k in tx_kind for k in ("payment", "transfer")):
+            tx_type, cat = "transfer", "Credit Card Payment"
+            amt = abs(raw_amt)
+        elif any(k in tx_kind for k in ("refund", "credit", "reward", "cashback")):
+            tx_type, cat = "income", str(ctx.get("category") or "Refund / Reward")
+            amt = abs(raw_amt)
+        elif any(k in tx_kind for k in ("fee", "interest")):
+            tx_type, cat = "fee", "Fees & Interest"
+            amt = -abs(raw_amt)
+        else:
+            tx_type, cat = "spend", str(ctx.get("category") or "Uncategorized")
+            amt = -abs(raw_amt) if raw_amt > 0 else raw_amt
+        cext_raw = str(ctx.get("account_id") or ctx.get("card_id") or "").strip()
+        cext = (cext_raw if cext_raw.startswith("cc_") else f"cc_{cext_raw}") if cext_raw else (default_cc_ext or default_broker_ext)
+        merch = str(ctx.get("merchant") or ctx.get("merchant_name") or ctx.get("description") or "Robinhood Credit Card").strip()
+        raw_tid = str(ctx.get("id") or ctx.get("transaction_id") or "").strip()
+        if not raw_tid:
+            raw_tid = hashlib.sha256(f"rh_cc:{cext}:{dt}:{amt}:{merch}".encode()).hexdigest()[:24]
+        _add_tx(
+            {
+                "account_external_id": cext,
+                "external_tx_id": f"robinhood_cc_{raw_tid}",
+                "booking_date": dt,
+                "amount_local": round(amt, 2),
+                "currency": str(ctx.get("currency") or "USD").upper(),
+                "merchant": merch,
+                "description": str(ctx.get("description") or merch).strip(),
+                "category": cat,
+                "tx_type": tx_type,
+            }
+        )
+
+    if agentic_detected:
+        if agentic_funded:
+            warnings.append(
+                "Funded Robinhood Agentic / MCP Account detected; Financial Planner enforces strictly read-only "
+                "sync and strongly recommends keeping Agentic Accounts unfunded ($0) with Trade Approvals ON."
+            )
+        else:
+            warnings.append(
+                "Robinhood Agentic Account detected; Financial Planner enforces strictly read-only "
+                "sync and recommends keeping Agentic Accounts unfunded ($0) with Trade Approvals ON."
+            )
+
+    parsed = {
+        "accounts": list(accounts_by_ext.values()),
+        "holdings": list(agg_holdings.values()),
+        "tax_lots": tax_lots,
+        "transactions": transactions,
+    }
+    return parsed, warnings
+
+
+# ── Connector Class ─────────────────────────────────────────────────────────
+
 
 class RobinhoodMcpConnector:
-    """Strictly read-only Robinhood Official Remote MCP connector."""
+    """Strictly read-only Robinhood Official Remote MCP connector with OAuth 2.1 PKCE + refresh."""
 
     connector_type = "robinhood_mcp"
 
@@ -48,23 +1373,428 @@ class RobinhoodMcpConnector:
         secrets: SecretStore,
         *,
         session_factory: SessionFactory | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.secrets = secrets
         self._session_factory = session_factory
+        self._http_transport = http_transport
 
     async def check_health(self, institution: dict[str, Any]) -> HealthStatus:
         inst_id = institution["id"]
-        has_tok = self.secrets.has_secret(inst_id, "oauth_token_json")
+        token_data = load_oauth_token_json(self.secrets, inst_id)
+        has_access = bool(str((token_data or {}).get("access_token") or "").strip())
+        has_refresh = bool(str((token_data or {}).get("refresh_token") or "").strip())
+        has_tok = has_access or has_refresh
+        exp_val = (token_data or {}).get("expires_at")
+        exp_iso = (
+            None
+            if has_refresh
+            else (_expires_at_to_iso(float(exp_val)) if _is_finite_number(exp_val) else None)
+        )
         return HealthStatus(
             institution_id=inst_id,
             ok=has_tok,
             has_credentials=has_tok,
+            consent_expires_at=exp_iso,
             message=(
-                "Robinhood Official MCP ready (strict read-only allowlist; keep Agentic Account unfunded)."
+                "Robinhood Official MCP ready (strict read-only allowlist; keep MCP/Agentic account unfunded with Trade Approvals ON)."
                 if has_tok
-                else "Store OAuth 2.1 'oauth_token_json' in OS Keyring."
+                else "Click 'Authorize OAuth' in Connections (or store 'oauth_token_json' in OS Keyring)."
             ),
         )
+
+    async def _ensure_access_token(
+        self,
+        inst_id: str,
+        token_data: dict[str, Any],
+        *,
+        mcp_url: str,
+        token_url_override: str | None = None,
+        force_refresh: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        access_token = str(token_data.get("access_token") or "").strip()
+        refresh_token = str(token_data.get("refresh_token") or "").strip()
+        raw_exp = token_data.get("expires_at")
+        expires_at = float(raw_exp) if _is_finite_number(raw_exp) else 0.0
+
+        needs_refresh = force_refresh or (not access_token) or (expires_at > 0 and time.time() >= expires_at - 60)
+        if not needs_refresh:
+            return access_token, token_data
+
+        if not refresh_token:
+            if access_token and not force_refresh:
+                return access_token, token_data
+            raise _RobinhoodConsentRequired(
+                "Robinhood OAuth access token expired and no refresh_token is stored; re-authorize Robinhood in Connections."
+            )
+
+        tok_endpoint = validate_robinhood_oauth_url(
+            str(token_url_override or token_data.get("token_endpoint") or ROBINHOOD_DEFAULT_TOKEN_ENDPOINT)
+        )
+        client_id = str(token_data.get("client_id") or self.secrets.get_secret(inst_id, "client_id") or "").strip() or None
+        resource = str(token_data.get("resource") or mcp_url)
+
+        refreshed = await refresh_robinhood_oauth_token(
+            token_endpoint=tok_endpoint,
+            refresh_token=refresh_token,
+            client_id=client_id,
+            resource=resource,
+            http_transport=self._http_transport,
+        )
+        updated_bundle = {
+            **token_data,
+            **refreshed,
+            "token_endpoint": tok_endpoint,
+            "resource": resource,
+        }
+        # Avoid preserving a stale expired expires_at if the refresh response omitted expires_in
+        if "expires_at" not in refreshed:
+            updated_bundle.pop("expires_at", None)
+        if client_id:
+            updated_bundle["client_id"] = client_id
+        self.secrets.set_secret(inst_id, "oauth_token_json", json.dumps(updated_bundle))
+        return str(updated_bundle["access_token"]), updated_bundle
+
+    async def _call_tool_safely(
+        self,
+        client: ReadOnlyMcpClient,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        warnings: list[str],
+        *,
+        optional: bool = True,
+    ) -> Any:
+        try:
+            return await client.call_readonly_tool(tool_name, arguments or {})
+        except Exception as exc:  # noqa: BLE001
+            if _is_unauthorized_error(exc) or not optional:
+                raise
+            warnings.append(f"Optional Robinhood tool '{tool_name}' skipped: {redact_secrets(str(exc))}")
+            return None
+
+    async def _call_per_account_or_global(
+        self,
+        client: ReadOnlyMcpClient,
+        tool_name: str,
+        account_numbers: list[str],
+        warnings: list[str],
+        *,
+        optional: bool = True,
+    ) -> list[tuple[str | None, Any]]:
+        req = client.tool_required_params(tool_name)
+        acct_param = next((p for p in ("account_number", "account_id", "accountId", "card_id") if p in req), None)
+        unmet_req = req - ({acct_param} if acct_param else set()) - {"limit", "cursor", "page", "offset"}
+        if unmet_req:
+            if optional:
+                warnings.append(f"Skipped optional Robinhood tool '{tool_name}' (requires parameters: {sorted(req)}).")
+                return []
+        if acct_param and account_numbers:
+            out: list[tuple[str | None, Any]] = []
+            for acct_num in account_numbers[:MAX_PER_ACCOUNT_QUERIES]:
+                res = await self._call_tool_safely(client, tool_name, {acct_param: acct_num}, warnings, optional=optional)
+                if res is not None:
+                    out.append((acct_num, res))
+            return out
+        if acct_param and not account_numbers and optional:
+            return []
+        res = await self._call_tool_safely(client, tool_name, {}, warnings, optional=optional)
+        return [(None, res)] if res is not None else []
+
+    @staticmethod
+    def _tag_account_on_items(
+        items: list[dict[str, Any]],
+        fallback_acct: str | None,
+        *,
+        source_tool: str | None = None,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in items:
+            enriched = dict(item)
+            if fallback_acct and not (
+                enriched.get("account_number")
+                or enriched.get("account_id")
+                or enriched.get("accountId")
+                or enriched.get("card_id")
+            ):
+                enriched["account_number"] = fallback_acct
+                enriched["account_id"] = fallback_acct
+            if source_tool:
+                enriched["_source_tool"] = source_tool
+            out.append(enriched)
+        return out
+
+    async def _call_tax_lots_tool(
+        self,
+        client: ReadOnlyMcpClient,
+        tool_name: str,
+        account_symbol_pairs: list[tuple[str | None, str]],
+        account_numbers: list[str],
+        warnings: list[str],
+    ) -> list[dict[str, Any]]:
+        req = client.tool_required_params(tool_name)
+        sym_param = next((p for p in ("symbol", "ticker", "currency_pair", "asset_code") if p in req), None)
+        acct_param = next((p for p in ("account_number", "account_id", "accountId") if p in req), None)
+        unmet_req = req - ({sym_param} if sym_param else set()) - ({acct_param} if acct_param else set()) - {"limit", "cursor", "page", "offset"}
+        if unmet_req:
+            warnings.append(f"Skipped optional Robinhood tool '{tool_name}' (requires parameters: {sorted(req)}).")
+            return []
+
+        raw_batches: list[tuple[str | None, str | None, Any]] = []
+        if sym_param and acct_param:
+            # Query only the actual (account_number, symbol) pairs held instead of a Cartesian product
+            queried_pairs: list[tuple[str, str]] = []
+            seen_pairs: set[tuple[str, str]] = set()
+            for acct_num, sym in account_symbol_pairs:
+                if acct_num and sym and (acct_num, sym) not in seen_pairs:
+                    seen_pairs.add((acct_num, sym))
+                    queried_pairs.append((acct_num, sym))
+                elif not acct_num and sym and account_numbers:
+                    for fallback_a in account_numbers[:MAX_PER_ACCOUNT_QUERIES]:
+                        if (fallback_a, sym) not in seen_pairs:
+                            seen_pairs.add((fallback_a, sym))
+                            queried_pairs.append((fallback_a, sym))
+            for acct_num, sym in queried_pairs[:MAX_TAX_LOT_SYMBOL_QUERIES]:
+                res = await self._call_tool_safely(
+                    client, tool_name, {sym_param: sym, acct_param: acct_num}, warnings, optional=True
+                )
+                if res is not None:
+                    raw_batches.append((sym, acct_num, res))
+        elif sym_param:
+            unique_syms = sorted({sym for _, sym in account_symbol_pairs if sym})
+            for sym in unique_syms[:MAX_TAX_LOT_SYMBOL_QUERIES]:
+                res = await self._call_tool_safely(client, tool_name, {sym_param: sym}, warnings, optional=True)
+                if res is not None:
+                    raw_batches.append((sym, None, res))
+        elif acct_param and account_numbers:
+            for acct_num in account_numbers[:MAX_PER_ACCOUNT_QUERIES]:
+                res = await self._call_tool_safely(client, tool_name, {acct_param: acct_num}, warnings, optional=True)
+                if res is not None:
+                    raw_batches.append((None, acct_num, res))
+        elif not acct_param:
+            res = await self._call_tool_safely(client, tool_name, {}, warnings, optional=True)
+            if res is not None:
+                raw_batches.append((None, None, res))
+
+        lots: list[dict[str, Any]] = []
+        for fallback_sym, fallback_acct, payload in raw_batches:
+            for item in _extract_list(payload, "tax_lots", "lots", "open_lots", "data", "items", "results"):
+                enriched = dict(item)
+                if fallback_sym and not (
+                    enriched.get("symbol") or enriched.get("ticker") or enriched.get("asset_code") or enriched.get("currency_code")
+                ):
+                    enriched["symbol"] = fallback_sym
+                if fallback_acct and not (enriched.get("account_number") or enriched.get("account_id")):
+                    enriched["account_number"] = fallback_acct
+                lots.append(enriched)
+        return lots
+
+    async def _pull_remote_snapshot(
+        self,
+        *,
+        endpoint: str,
+        access_token: str,
+    ) -> tuple[dict[str, Any], list[str]]:
+        warnings: list[str] = []
+        async with ReadOnlyMcpClient(
+            endpoint_url=endpoint,
+            allowed_tools=ROBINHOOD_READONLY_ALLOWLIST,
+            access_token=access_token,
+            session_factory=self._session_factory,
+        ) as client:
+            await client.discover_readonly_tools()
+            available = client.discovered_normalized_tools
+            if not available:
+                raise RuntimeError(
+                    "Robinhood MCP server exposed zero allowlisted read-only tools; verify the MCP URL and authorization scopes."
+                )
+
+            # 1. Accounts
+            acct_tool = next((t for t in ("get_accounts", "get_account") if t in available), None)
+            raw_accounts: Any = (
+                await self._call_tool_safely(client, acct_tool, {}, warnings, optional=False) if acct_tool else []
+            )
+            discovered_acct_rows = _extract_list(raw_accounts, "accounts", "data", "items", "results")
+            if isinstance(raw_accounts, dict) and not discovered_acct_rows and any(
+                k in raw_accounts for k in ("account_number", "account_id", "id")
+            ):
+                discovered_acct_rows = [raw_accounts]
+            account_numbers = [
+                str(r.get("account_number") or r.get("account_id") or r.get("accountId") or r.get("id")).strip()
+                for r in discovered_acct_rows
+                if r.get("account_number") or r.get("account_id") or r.get("accountId") or r.get("id")
+            ]
+
+            # 2. Portfolio & Balances (cash only; inject queried account_number if omitted in payload)
+            raw_portfolios: list[Any] = []
+            if "get_portfolio" in available:
+                for fallback_acct, batch in await self._call_per_account_or_global(
+                    client, "get_portfolio", account_numbers, warnings, optional=True
+                ):
+                    if isinstance(batch, dict):
+                        nested = _extract_list(batch, "portfolios", "balances", "accounts", "data", "items")
+                        if nested:
+                            raw_portfolios.extend(self._tag_account_on_items(nested, fallback_acct))
+                        else:
+                            raw_portfolios.extend(self._tag_account_on_items([batch], fallback_acct))
+                    elif isinstance(batch, list):
+                        raw_portfolios.extend(
+                            self._tag_account_on_items([x for x in batch if isinstance(x, dict)], fallback_acct)
+                        )
+            raw_balances: Any = (
+                await self._call_tool_safely(client, "get_balances", {}, warnings, optional=True)
+                if "get_balances" in available
+                else {}
+            )
+
+            # 3. Equity positions
+            eq_tool = next((t for t in ("get_equity_positions", "get_positions", "get_holdings") if t in available), None)
+            raw_equity_positions: list[dict[str, Any]] = []
+            if eq_tool:
+                for fallback_acct, batch in await self._call_per_account_or_global(
+                    client, eq_tool, account_numbers, warnings, optional=True
+                ):
+                    extracted = _extract_list(batch, "positions", "equity_positions", "holdings", "data", "items", "results")
+                    raw_equity_positions.extend(self._tag_account_on_items(extracted, fallback_acct))
+
+            # 4. Crypto positions
+            crypto_tool = next((t for t in ("get_crypto_positions", "get_crypto_holdings") if t in available), None)
+            raw_crypto_positions: list[dict[str, Any]] = []
+            if crypto_tool:
+                for fallback_acct, batch in await self._call_per_account_or_global(
+                    client, crypto_tool, account_numbers, warnings, optional=True
+                ):
+                    extracted = _extract_list(batch, "positions", "crypto_positions", "holdings", "data", "items", "results")
+                    raw_crypto_positions.extend(self._tag_account_on_items(extracted, fallback_acct))
+
+            # 5. Options positions
+            raw_option_positions: list[dict[str, Any]] = []
+            if "get_option_positions" in available:
+                for fallback_acct, batch in await self._call_per_account_or_global(
+                    client, "get_option_positions", account_numbers, warnings, optional=True
+                ):
+                    extracted = _extract_list(batch, "positions", "option_positions", "data", "items", "results")
+                    raw_option_positions.extend(self._tag_account_on_items(extracted, fallback_acct))
+
+            # 6. Open Tax Lots (equities + crypto) — query actual held (account, symbol) pairs only
+            eq_pairs: list[tuple[str | None, str]] = [
+                (
+                    str(p.get("account_number") or p.get("account_id") or p.get("accountId") or "").strip() or None,
+                    str(p.get("symbol") or p.get("ticker") or p.get("instrument_symbol") or "").strip().upper(),
+                )
+                for p in raw_equity_positions
+                if p.get("symbol") or p.get("ticker") or p.get("instrument_symbol")
+            ]
+            crypto_pairs: list[tuple[str | None, str]] = [
+                (
+                    str(p.get("account_number") or p.get("account_id") or p.get("accountId") or "").strip() or None,
+                    str(
+                        p.get("symbol")
+                        or p.get("currency_code")
+                        or p.get("asset_code")
+                        or p.get("currency_pair")
+                        or p.get("ticker")
+                        or ""
+                    ).strip().upper(),
+                )
+                for p in raw_crypto_positions
+                if p.get("symbol") or p.get("currency_code") or p.get("asset_code") or p.get("currency_pair") or p.get("ticker")
+            ]
+            raw_equity_lots = (
+                await self._call_tax_lots_tool(client, "get_equity_tax_lots", eq_pairs, account_numbers, warnings)
+                if "get_equity_tax_lots" in available
+                else []
+            )
+            raw_crypto_lots = (
+                await self._call_tax_lots_tool(client, "get_crypto_tax_lots", crypto_pairs, account_numbers, warnings)
+                if "get_crypto_tax_lots" in available
+                else []
+            )
+
+            # 7. Orders / Activity (filled orders, dividends, transfers)
+            raw_orders: list[dict[str, Any]] = []
+            order_tools = [
+                t
+                for t in (
+                    "get_equity_orders",
+                    "get_crypto_orders",
+                    "get_option_orders",
+                    "get_transactions",
+                    "get_dividends",
+                    "get_transfers",
+                    "get_order_history",
+                    "get_orders",
+                )
+                if t in available
+            ]
+            # Avoid redundant generic aliases when official order tools are present
+            if any(t in order_tools for t in ("get_equity_orders", "get_crypto_orders", "get_option_orders")):
+                order_tools = [t for t in order_tools if t not in {"get_order_history", "get_orders"}]
+            for otool in order_tools:
+                for fallback_acct, batch in await self._call_per_account_or_global(
+                    client, otool, account_numbers, warnings, optional=True
+                ):
+                    extracted = _extract_list(batch, "orders", "transactions", "dividends", "transfers", "data", "items", "results")
+                    raw_orders.extend(self._tag_account_on_items(extracted, fallback_acct, source_tool=otool))
+
+            # 8. Optional Robinhood Banking & Credit Card accounts + transactions
+            raw_bank_accounts: Any = None
+            raw_bank_txs: list[dict[str, Any]] = []
+            if "get_bank_accounts" in available:
+                raw_bank_accounts = await self._call_tool_safely(
+                    client, "get_bank_accounts", {}, warnings, optional=True
+                )
+            if "get_banking_transactions" in available and raw_bank_accounts:
+                bank_list = _extract_list(raw_bank_accounts, "accounts", "bank_accounts", "data", "items", "results") or (
+                    [raw_bank_accounts] if isinstance(raw_bank_accounts, dict) else []
+                )
+                bank_ids = [
+                    str(b.get("account_id") or b.get("id") or b.get("account_number")).strip()
+                    for b in bank_list
+                    if isinstance(b, dict) and (b.get("account_id") or b.get("id") or b.get("account_number"))
+                ]
+                for fallback_acct, batch in await self._call_per_account_or_global(
+                    client, "get_banking_transactions", bank_ids, warnings, optional=True
+                ):
+                    extracted = _extract_list(batch, "transactions", "data", "items", "results")
+                    raw_bank_txs.extend(self._tag_account_on_items(extracted, fallback_acct))
+
+            raw_cc_accounts: Any = None
+            raw_cc_txs: list[dict[str, Any]] = []
+            if "get_credit_card_account" in available:
+                raw_cc_accounts = await self._call_tool_safely(
+                    client, "get_credit_card_account", {}, warnings, optional=True
+                )
+            if "get_credit_transactions" in available and raw_cc_accounts:
+                cc_list = _extract_list(raw_cc_accounts, "accounts", "credit_card_accounts", "cards", "data", "items") or (
+                    [raw_cc_accounts] if isinstance(raw_cc_accounts, dict) else []
+                )
+                cc_ids = [
+                    str(c.get("account_id") or c.get("id") or c.get("card_id")).strip()
+                    for c in cc_list
+                    if isinstance(c, dict) and (c.get("account_id") or c.get("id") or c.get("card_id"))
+                ]
+                for fallback_acct, batch in await self._call_per_account_or_global(
+                    client, "get_credit_transactions", cc_ids, warnings, optional=True
+                ):
+                    extracted = _extract_list(batch, "transactions", "data", "items", "results")
+                    raw_cc_txs.extend(self._tag_account_on_items(extracted, fallback_acct))
+
+        parsed, norm_warnings = _normalize_robinhood_payloads(
+            raw_accounts=raw_accounts,
+            raw_portfolios=raw_portfolios,
+            raw_balances=raw_balances,
+            raw_equity_positions=raw_equity_positions,
+            raw_crypto_positions=raw_crypto_positions,
+            raw_option_positions=raw_option_positions,
+            raw_equity_lots=raw_equity_lots,
+            raw_crypto_lots=raw_crypto_lots,
+            raw_orders=raw_orders,
+            raw_bank_accounts=raw_bank_accounts,
+            raw_bank_transactions=raw_bank_txs,
+            raw_credit_accounts=raw_cc_accounts,
+            raw_credit_transactions=raw_cc_txs,
+        )
+        return parsed, [*warnings, *norm_warnings]
 
     async def sync(
         self,
@@ -75,68 +1805,92 @@ class RobinhoodMcpConnector:
         del force
         inst_id = institution["id"]
         token_data = load_oauth_token_json(self.secrets, inst_id)
-        access_token = str((token_data or {}).get("access_token") or "").strip()
-        if not access_token:
+        if not token_data or not (
+            str(token_data.get("access_token") or "").strip() or str(token_data.get("refresh_token") or "").strip()
+        ):
             return SyncResult(
                 institution_id=inst_id,
                 status="needs_consent",
                 warnings=[
-                    "Robinhood Official MCP requires 'oauth_token_json' (with access_token) in OS Keyring. "
-                    "Safety reminder: keep Robinhood Agentic Account unfunded/disabled."
+                    "Robinhood Official MCP requires OAuth authorization. Click 'Authorize OAuth' in Connections "
+                    "(or store 'oauth_token_json' in OS Keyring). Safety reminder: keep any Robinhood MCP / Agentic "
+                    "account unfunded ($0) with Trade Approvals ON."
                 ],
             )
 
         cfg = institution.get("config") or {}
-        endpoint = str(cfg.get("mcp_url") or ROBINHOOD_MCP_DEFAULT_URL)
-        warnings: list[str] = []
-
         try:
-            async with ReadOnlyMcpClient(
-                endpoint_url=endpoint,
-                allowed_tools=ROBINHOOD_READONLY_ALLOWLIST,
-                access_token=access_token,
-                session_factory=self._session_factory,
-            ) as client:
-                await client.discover_readonly_tools()
-                available = client.discovered_normalized_tools
-                acct_tool = next((t for t in ("get_accounts", "get_account", "get_portfolio") if t in available), None)
-                pos_tool = next((t for t in ("get_positions", "get_holdings") if t in available), None)
-                bal_tool = next((t for t in ("get_balances",) if t in available), None)
-                tx_tool = next((t for t in ("get_transactions", "get_dividends", "get_order_history") if t in available), None)
+            endpoint = validate_robinhood_mcp_url(cfg.get("mcp_url"))
+            token_url_override = (
+                validate_robinhood_oauth_url(str(cfg["oauth_token_url"])) if cfg.get("oauth_token_url") else None
+            )
+            access_token, active_bundle = await self._ensure_access_token(
+                inst_id,
+                token_data,
+                mcp_url=endpoint,
+                token_url_override=token_url_override,
+            )
 
-                raw_accounts = await client.call_readonly_tool(acct_tool) if acct_tool else []
-                raw_positions = await client.call_readonly_tool(pos_tool) if pos_tool else []
-                raw_balances = await client.call_readonly_tool(bal_tool) if bal_tool else {}
-                raw_txs = await client.call_readonly_tool(tx_tool) if tx_tool else []
+            try:
+                parsed, warnings = await self._pull_remote_snapshot(endpoint=endpoint, access_token=access_token)
+            except Exception as first_exc:  # noqa: BLE001
+                if _is_unauthorized_error(first_exc) and str(active_bundle.get("refresh_token") or "").strip():
+                    access_token, active_bundle = await self._ensure_access_token(
+                        inst_id,
+                        active_bundle,
+                        mcp_url=endpoint,
+                        token_url_override=token_url_override,
+                        force_refresh=True,
+                    )
+                    try:
+                        parsed, warnings = await self._pull_remote_snapshot(
+                            endpoint=endpoint, access_token=access_token
+                        )
+                    except Exception as retry_exc:  # noqa: BLE001
+                        if _is_unauthorized_error(retry_exc):
+                            raise _RobinhoodConsentRequired(
+                                "Robinhood MCP returned HTTP 401 after token refresh; re-authorize Robinhood in Connections."
+                            ) from retry_exc
+                        raise
+                elif _is_unauthorized_error(first_exc):
+                    raise _RobinhoodConsentRequired(
+                        "Robinhood MCP returned HTTP 401 Unauthorized; re-authorize Robinhood in Connections."
+                    ) from first_exc
+                else:
+                    raise
 
-                if "get_crypto_holdings" in available:
-                    crypto_payload = await client.call_readonly_tool("get_crypto_holdings")
-                    raw_positions = [
-                        *_extract_list(raw_positions, "positions", "holdings", "data", "items"),
-                        *_extract_list(crypto_payload, "holdings", "positions", "data", "items"),
-                    ]
-
-            # Safety advisory if an Agentic Account is present in discovered accounts
-            acct_text = str(raw_accounts).lower()
-            if "agentic" in acct_text:
-                warnings.append(
-                    "Robinhood Agentic Account detected; Financial Planner enforces strictly read-only "
-                    "sync and recommends keeping Agentic Accounts unfunded."
+            # Only set consent_expires_at when no refresh_token exists; short-lived access tokens
+            # with a refresh_token renew automatically and should not show false "Consent Expired" warnings.
+            has_refresh = bool(str(active_bundle.get("refresh_token") or "").strip())
+            exp_val = active_bundle.get("expires_at")
+            exp_iso = (
+                None
+                if has_refresh
+                else (
+                    normalize_iso_utc(_expires_at_to_iso(float(exp_val)))
+                    if _is_finite_number(exp_val)
+                    else None
+                )
+            )
+            with repo.connect() as conn:
+                conn.execute(
+                    "UPDATE institutions SET consent_expires_at = ? WHERE id = ?",
+                    (exp_iso, inst_id),
                 )
 
-            parsed = normalize_generic_broker_mcp_payload(
-                broker_prefix="Robinhood",
-                raw_accounts=raw_accounts,
-                raw_positions=raw_positions,
-                raw_balances=raw_balances,
-                raw_transactions=raw_txs,
-            )
             return _persist_broker_snapshot(
                 repo,
                 inst_id=inst_id,
                 source_tag="robinhood_mcp",
                 parsed=parsed,
                 extra_warnings=warnings,
+            )
+        except _RobinhoodConsentRequired as exc:
+            return SyncResult(
+                institution_id=inst_id,
+                status="needs_consent",
+                error=redact_secrets(str(exc)),
+                warnings=[redact_secrets(str(exc)) or "Re-authorize Robinhood OAuth in Connections."],
             )
         except Exception as exc:  # noqa: BLE001
             return SyncResult(

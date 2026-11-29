@@ -22,7 +22,7 @@ EXCHANGE_SUFFIX_MAP = {
 }
 
 STRIP_PREFIXES = {"MUTF", "NYSE", "NASDAQ", "NYSEARCA", "BATS", "ARCA", "AMEX"}
-PRESERVE_PREFIXES = ("CASH:", "MANUAL:", "TR-")
+PRESERVE_PREFIXES = ("CASH:", "MANUAL:", "TR-", "OPT:")
 
 
 def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
@@ -147,10 +147,13 @@ class MarketDataConnector:
                 warnings.append(f"Benchmark {sym} skipped: {exc}")
 
         # 3. Refresh Latest Holding Prices (preserving ALL holdings per updated account!)
+        # Options contracts are excluded from Yahoo equity quoting because Yahoo returns
+        # per-share premiums while holdings store contract quantities and contract values.
         unique_symbols = {
             h["normalized_ticker"]: normalize_ticker_for_yahoo(h["normalized_ticker"])
             for h in holdings
             if not h["normalized_ticker"].startswith(PRESERVE_PREFIXES)
+            and str(h.get("asset_category") or "").strip().lower() != "options"
         }
         fetched_prices: dict[str, float] = {}
         for norm_ticker, yahoo_sym in unique_symbols.items():
@@ -172,17 +175,22 @@ class MarketDataConnector:
                 if h["account_id"] not in accounts_to_advance:
                     continue
                 norm = h["normalized_ticker"]
+                is_option = str(h.get("asset_category") or "").strip().lower() == "options"
                 if norm in fetched_prices:
                     price_local = fetched_prices[norm]
                     src = "market_data"
                     updated_holdings += 1
+                    mv_local = float(h["quantity"]) * price_local
                 else:
                     price_local = float(h["market_price_local"])
                     src = h["source"]
-                    if not norm.startswith(PRESERVE_PREFIXES):
+                    mv_local = (
+                        float(h["market_value_local"])
+                        if is_option and float(h.get("market_value_local") or 0.0) != 0.0
+                        else float(h["quantity"]) * price_local
+                    )
+                    if not norm.startswith(PRESERVE_PREFIXES) and not is_option:
                         warnings.append(f"Carried forward {norm} at prior price {price_local:.4f}")
-
-                mv_local = float(h["quantity"]) * price_local
                 mv_usd, fx_warn = repo.convert_to_usd(mv_local, h["currency"])
                 if fx_warn:
                     warnings.append(fx_warn)

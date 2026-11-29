@@ -29,13 +29,13 @@ READONLY_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 UNAMBIGUOUS_WRITE_RE = re.compile(
-    r"(?:^|_)(?:place|submit|execute|confirm|modify|replace|cancel|draft|stage|initiate|delete|disable|create|send|open|close)"
+    r"(?:^|_)(?:place|submit|execute|confirm|modify|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|delete|disable|create|send|open|close)"
     r"(?:_[a-z0-9]+){0,2}_"
-    r"(?:order|orders|trade|trades|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
+    r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
     re.IGNORECASE,
 )
 START_WRITE_VERB_RE = re.compile(
-    r"^(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis|place|submit|cancel|modify|draft|execute)(?:_|$)",
+    r"^(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis|place|submit|cancel|modify|draft|execute|exercise|approve|decline)(?:_|$)",
     re.IGNORECASE,
 )
 PIS_MARKER_RE = re.compile(r"(^|[_-])pis([_-]|$)", re.IGNORECASE)
@@ -171,6 +171,19 @@ class _LiveStreamableHttpSession:
         tools = getattr(resp, "tools", resp) or []
         return [str(getattr(t, "name", t)) for t in tools]
 
+    async def list_tool_definitions(self) -> list[tuple[str, dict[str, Any]]]:
+        resp = await self._session.list_tools()
+        tools = getattr(resp, "tools", resp) or []
+        out: list[tuple[str, dict[str, Any]]] = []
+        for t in tools:
+            name = str(getattr(t, "name", t))
+            raw_schema = getattr(t, "inputSchema", None)
+            if raw_schema is None and isinstance(t, dict):
+                raw_schema = t.get("inputSchema")
+            schema = dict(raw_schema) if isinstance(raw_schema, dict) else {}
+            out.append((name, schema))
+        return out
+
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         return await self._session.call_tool(name, arguments or {})
 
@@ -245,6 +258,7 @@ class ReadOnlyMcpClient:
         self._session: McpSessionProtocol | None = None
         self._cm: Any = None
         self._discovered_name_map: dict[str, str] = {}
+        self._discovered_schemas: dict[str, dict[str, Any]] = {}
 
     async def __aenter__(self) -> ReadOnlyMcpClient:
         self._cm = self._session_factory(self.endpoint_url, dict(self._headers))
@@ -277,13 +291,18 @@ class ReadOnlyMcpClient:
         """List remote tools and return ONLY the strictly read-only allowlisted subset."""
         if self._session is None:
             raise RuntimeError("ReadOnlyMcpClient must be used inside an `async with` context.")
-        raw_tools = await self._session.list_tools()
+        if hasattr(self._session, "list_tool_definitions"):
+            raw_defs = await self._session.list_tool_definitions()
+        else:
+            raw_defs = [(name, {}) for name in await self._session.list_tools()]
         self._discovered_name_map = {}
+        self._discovered_schemas = {}
         permitted: list[str] = []
-        for raw_name in raw_tools:
+        for raw_name, schema in raw_defs:
             norm = _to_snake(raw_name.split(":")[-1])
             if is_strictly_readonly_tool_name(raw_name) and norm in self.allowed_tools:
                 self._discovered_name_map[norm] = raw_name
+                self._discovered_schemas[norm] = dict(schema) if isinstance(schema, dict) else {}
                 permitted.append(raw_name)
         return permitted
 
@@ -291,6 +310,15 @@ class ReadOnlyMcpClient:
     def discovered_normalized_tools(self) -> set[str]:
         """Normalized snake_case names of discovered allowlisted read-only tools."""
         return set(self._discovered_name_map.keys())
+
+    def tool_required_params(self, tool_name: str) -> set[str]:
+        """Return required parameter names declared by the remote tool's inputSchema (if known)."""
+        norm = _to_snake(tool_name.split(":")[-1])
+        schema = self._discovered_schemas.get(norm) or {}
+        req = schema.get("required")
+        if isinstance(req, list):
+            return {str(p) for p in req if isinstance(p, str)}
+        return set()
 
     async def call_readonly_tool(
         self,
