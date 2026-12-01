@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 _LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
 
 
@@ -111,7 +111,17 @@ class LedgerRepository:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(ddl)
-            conn.execute(
+        # Idempotent v1 -> v2 migration serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
+        with self.immediate_transaction() as tx_conn:
+            tx_cols = {
+                str(row["name"])
+                for row in tx_conn.execute("PRAGMA table_info(transactions)").fetchall()
+            }
+            if "category_locked" not in tx_cols:
+                tx_conn.execute(
+                    "ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0"
+                )
+            tx_conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (CURRENT_SCHEMA_VERSION, utc_now_iso()),
             )
@@ -649,6 +659,7 @@ class LedgerRepository:
             data.get("merchant"),
             data.get("description"),
             data.get("category", "Uncategorized"),
+            int(bool(data.get("category_locked", False))),
             data.get("tx_type", "spend"),
             int(bool(data.get("is_internal_transfer", False))),
             data.get("transfer_pair_tx_id"),
@@ -660,10 +671,10 @@ class LedgerRepository:
         sql = """
             INSERT INTO transactions (
                 account_id, external_tx_id, booking_date, amount_local, currency,
-                amount_usd, amount_eur, merchant, description, category, tx_type,
-                is_internal_transfer, transfer_pair_tx_id, is_recurring,
+                amount_usd, amount_eur, merchant, description, category, category_locked,
+                tx_type, is_internal_transfer, transfer_pair_tx_id, is_recurring,
                 property_id, source, source_document_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, external_tx_id) DO UPDATE SET
                 booking_date = excluded.booking_date,
                 amount_local = excluded.amount_local,
@@ -672,10 +683,17 @@ class LedgerRepository:
                 merchant = COALESCE(excluded.merchant, transactions.merchant),
                 description = COALESCE(excluded.description, transactions.description),
                 category = CASE
+                    WHEN transactions.category_locked = 1 THEN transactions.category
                     WHEN transactions.category = 'Uncategorized' THEN excluded.category
                     ELSE transactions.category
                 END,
-                tx_type = excluded.tx_type,
+                tx_type = CASE
+                    WHEN transactions.category_locked = 1
+                         AND transactions.tx_type != 'pending'
+                         AND excluded.tx_type NOT IN ('buy', 'sell', 'dividend', 'interest')
+                    THEN transactions.tx_type
+                    ELSE excluded.tx_type
+                END,
                 source_document_id = COALESCE(excluded.source_document_id, transactions.source_document_id)
         """
         if conn is not None:
@@ -719,29 +737,283 @@ class LedgerRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_category_rule(
+        self,
+        rule_id: int,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM category_rules WHERE id = ?"
+        if conn is not None:
+            row = conn.execute(sql, (rule_id,)).fetchone()
+        else:
+            with self.connect() as c:
+                row = c.execute(sql, (rule_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_category_rules(
+        self,
+        *,
+        enabled_only: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        where = "WHERE enabled = 1" if enabled_only else ""
+        sql = f"SELECT id, pattern, category, tx_type, property_id, priority, enabled FROM category_rules {where} ORDER BY priority ASC, id ASC"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_category_rule(
+        self,
+        pattern: str,
+        category: str,
+        *,
+        tx_type: str | None = None,
+        priority: int | None = None,
+        rule_id: int | None = None,
+        enabled: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Insert or update a category rule case-insensitively, returning `(rule_id, previous_rule_snapshot)`."""
+
+        def _exec(c: sqlite3.Connection) -> tuple[int, dict[str, Any] | None]:
+            if rule_id is not None:
+                existing = c.execute(
+                    "SELECT * FROM category_rules WHERE id = ?",
+                    (rule_id,),
+                ).fetchone()
+                if not existing:
+                    raise ValueError(f"Category rule {rule_id} not found.")
+                conflict = c.execute(
+                    "SELECT id FROM category_rules WHERE LOWER(pattern) = LOWER(?) AND id != ?",
+                    (pattern, rule_id),
+                ).fetchone()
+                if conflict:
+                    raise ValueError(f"A category rule with pattern '{pattern}' already exists.")
+                eff_priority = int(existing["priority"]) if priority is None else int(priority)
+                c.execute(
+                    """
+                    UPDATE category_rules
+                    SET pattern = ?, category = ?, tx_type = ?, priority = ?, enabled = ?
+                    WHERE id = ?
+                    """,
+                    (pattern, category, tx_type, eff_priority, int(bool(enabled)), rule_id),
+                )
+                return int(rule_id), dict(existing)
+
+            existing = c.execute(
+                "SELECT * FROM category_rules WHERE LOWER(pattern) = LOWER(?) ORDER BY priority ASC, id ASC LIMIT 1",
+                (pattern,),
+            ).fetchone()
+            if existing:
+                eff_priority = int(existing["priority"]) if priority is None else int(priority)
+                c.execute(
+                    """
+                    UPDATE category_rules
+                    SET pattern = ?, category = ?, tx_type = ?, priority = ?, enabled = ?
+                    WHERE id = ?
+                    """,
+                    (pattern, category, tx_type, eff_priority, int(bool(enabled)), existing["id"]),
+                )
+                return int(existing["id"]), dict(existing)
+
+            eff_priority = 100 if priority is None else int(priority)
+            cur = c.execute(
+                """
+                INSERT INTO category_rules(pattern, category, tx_type, priority, enabled)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (pattern, category, tx_type, eff_priority, int(bool(enabled))),
+            )
+            return int(cur.lastrowid), None
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
+
     def upsert_category_rule(
         self,
         pattern: str,
         category: str,
         tx_type: str | None = None,
-        priority: int = 100,
+        priority: int | None = None,
     ) -> int:
-        with self.connect() as conn:
-            existing = conn.execute(
-                "SELECT id FROM category_rules WHERE pattern = ?",
-                (pattern,),
-            ).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE category_rules SET category = ?, tx_type = ?, priority = ?, enabled = 1 WHERE id = ?",
-                    (category, tx_type, priority, existing["id"]),
-                )
-                return int(existing["id"])
-            cur = conn.execute(
-                "INSERT INTO category_rules(pattern, category, tx_type, priority, enabled) VALUES (?, ?, ?, ?, 1)",
-                (pattern, category, tx_type, priority),
+        saved_id, _ = self.save_category_rule(
+            pattern=pattern,
+            category=category,
+            tx_type=tx_type,
+            priority=priority,
+            enabled=True,
+        )
+        return saved_id
+
+    def delete_category_rule(
+        self,
+        rule_id: int,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        """Delete a category rule by ID, returning the deleted row snapshot or None if missing."""
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any] | None:
+            row = c.execute("SELECT * FROM category_rules WHERE id = ?", (rule_id,)).fetchone()
+            if not row:
+                return None
+            c.execute("DELETE FROM category_rules WHERE id = ?", (rule_id,))
+            return dict(row)
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
+
+    def categorize_transactions(
+        self,
+        transaction_ids: list[int],
+        category: str,
+        *,
+        tx_type: str | None = None,
+        lock: bool = True,
+        banking_account_types: set[str] | frozenset[str],
+        protected_tx_types: set[str] | frozenset[str],
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update category (and optional non-pending tx_type) on banking transactions."""
+        unique_ids: list[int] = []
+        seen: set[int] = set()
+        for tid in transaction_ids:
+            if tid not in seen:
+                seen.add(tid)
+                unique_ids.append(tid)
+        if not unique_ids:
+            raise ValueError("transaction_ids must contain at least one transaction ID.")
+        if category.strip().lower() == "uncategorized" and lock:
+            raise ValueError(
+                "Cannot lock 'Uncategorized'; pass lock=False to unlock for automatic rules, or pick a category such as 'Other'."
             )
-            return int(cur.lastrowid)
+
+        placeholders = ",".join("?" for _ in unique_ids)
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            rows = c.execute(
+                f"""
+                SELECT t.id, t.tx_type, t.is_internal_transfer, a.account_type
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.id IN ({placeholders})
+                """,  # noqa: S608
+                unique_ids,
+            ).fetchall()
+            by_id = {int(r["id"]): dict(r) for r in rows}
+            missing = [tid for tid in unique_ids if tid not in by_id]
+            if missing:
+                raise ValueError(f"Transaction(s) not found: {missing[:10]}")
+
+            for tid in unique_ids:
+                row = by_id[tid]
+                acc_type = str(row.get("account_type") or "").lower()
+                cur_type = str(row.get("tx_type") or "spend").strip().lower()
+                if acc_type not in banking_account_types or cur_type in protected_tx_types:
+                    raise ValueError(
+                        f"Transaction {tid} belongs to a protected brokerage/investment record and cannot be categorized here."
+                    )
+
+            skipped_pending = 0
+            lock_int = int(bool(lock))
+            for tid in unique_ids:
+                row = by_id[tid]
+                cur_type = str(row.get("tx_type") or "spend").strip().lower()
+                is_paired_internal = bool(row.get("is_internal_transfer"))
+                if tx_type is not None:
+                    if cur_type == "pending":
+                        skipped_pending += 1
+                        c.execute(
+                            "UPDATE transactions SET category = ?, category_locked = ? WHERE id = ?",
+                            (category, lock_int, tid),
+                        )
+                    elif is_paired_internal:
+                        c.execute(
+                            "UPDATE transactions SET category = ?, category_locked = ? WHERE id = ?",
+                            (category, lock_int, tid),
+                        )
+                    else:
+                        c.execute(
+                            "UPDATE transactions SET category = ?, category_locked = ?, tx_type = ? WHERE id = ?",
+                            (category, lock_int, tx_type, tid),
+                        )
+                else:
+                    c.execute(
+                        "UPDATE transactions SET category = ?, category_locked = ? WHERE id = ?",
+                        (category, lock_int, tid),
+                    )
+            return {
+                "updated_count": len(unique_ids),
+                "skipped_pending_tx_type_count": skipped_pending,
+            }
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
+
+    def list_distinct_transaction_categories(
+        self,
+        *,
+        banking_account_types: set[str] | frozenset[str],
+        account_ids: set[str] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[str]:
+        """Return sorted distinct non-empty category names across primary banking transactions and enabled rules."""
+        acc_placeholders = ",".join("?" for _ in banking_account_types)
+        acc_params: list[Any] = sorted(banking_account_types)
+
+        def _exec(c: sqlite3.Connection) -> list[str]:
+            if account_ids is not None and not account_ids:
+                tx_rows: list[Any] = []
+            else:
+                acct_clause = ""
+                query_params = list(acc_params)
+                if account_ids is not None:
+                    sorted_ids = sorted(account_ids)
+                    id_placeholders = ",".join("?" for _ in sorted_ids)
+                    acct_clause = f"AND t.account_id IN ({id_placeholders})"
+                    query_params.extend(sorted_ids)
+                tx_rows = c.execute(
+                    f"""
+                    SELECT DISTINCT TRIM(t.category) AS cat
+                    FROM transactions t
+                    JOIN accounts a ON a.id = t.account_id
+                    WHERE LOWER(a.account_type) IN ({acc_placeholders})
+                      {acct_clause}
+                      AND t.category IS NOT NULL
+                      AND TRIM(t.category) != ''
+                    """,  # noqa: S608
+                    query_params,
+                ).fetchall()
+            rule_rows = c.execute(
+                """
+                SELECT DISTINCT TRIM(category) AS cat
+                FROM category_rules
+                WHERE enabled = 1
+                  AND category IS NOT NULL
+                  AND TRIM(category) != ''
+                """
+            ).fetchall()
+            cats = {
+                str(r["cat"])
+                for r in (*tx_rows, *rule_rows)
+                if str(r["cat"]).strip() and str(r["cat"]).strip().lower() != "uncategorized"
+            }
+            return sorted(cats, key=lambda s: s.lower())
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
 
     # ── Properties, Mortgages & Cashflows ─────────────────────────────────
 

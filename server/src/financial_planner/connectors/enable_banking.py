@@ -1391,16 +1391,33 @@ class EnableBankingConnector:
                     returned_ids.append(acc["id"])
                 if not had_account_failures:
                     repo.deactivate_missing_institution_accounts(conn, inst_id, returned_ids)
+                incoming_ext_ids_by_acct: dict[str, set[str]] = {}
+                for tx in txs_to_persist:
+                    ext_id = tx.get("external_tx_id")
+                    if ext_id:
+                        incoming_ext_ids_by_acct.setdefault(str(tx["account_id"]), set()).add(str(ext_id))
+
                 for ok_acct_id in tx_fetch_ok_ids:
-                    conn.execute(
-                        """
-                        DELETE FROM transactions
-                        WHERE account_id = ?
-                          AND source = 'enable_banking'
-                          AND tx_type = 'pending'
-                        """,
-                        (ok_acct_id,),
-                    )
+                    incoming_id_set = incoming_ext_ids_by_acct.get(ok_acct_id, set())
+                    stale_pending_ids = [
+                        int(row["id"])
+                        for row in conn.execute(
+                            """
+                            SELECT id, external_tx_id
+                            FROM transactions
+                            WHERE account_id = ?
+                              AND source = 'enable_banking'
+                              AND tx_type = 'pending'
+                            """,
+                            (ok_acct_id,),
+                        ).fetchall()
+                        if not row["external_tx_id"] or str(row["external_tx_id"]) not in incoming_id_set
+                    ]
+                    if stale_pending_ids:
+                        conn.executemany(
+                            "DELETE FROM transactions WHERE id = ?",
+                            [(tx_id,) for tx_id in stale_pending_ids],
+                        )
                 for tx in txs_to_persist:
                     repo.upsert_transaction(tx, conn=conn)
 

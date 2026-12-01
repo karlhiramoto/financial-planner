@@ -21,10 +21,27 @@ from bisect import bisect_right
 from datetime import date, timedelta
 from typing import Any
 
+try:
+    import re._parser as _re_parser  # type: ignore[import-not-found]
+except ImportError:  # Python 3.10 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+
 from ..db.repository import LedgerRepository
 
 VALID_CURRENCIES = {"USD", "EUR"}
 BROKERAGE_PROTECTED_TX_TYPES = {"buy", "sell", "dividend", "interest"}
+ALLOWED_RULE_TX_TYPES: frozenset[str] = frozenset(
+    {
+        "spend",
+        "income",
+        "transfer",
+        "fx_conversion",
+        "fee",
+        "tax",
+        "property_expense",
+        "rent",
+    }
+)
 EXCLUDED_LIVING_TX_TYPES = {
     "buy",
     "sell",
@@ -40,6 +57,34 @@ BANKING_ACCOUNT_TYPES = {"checking", "savings", "credit_card", "cash", "other"}
 TRANSFER_WINDOW_DAYS = 3
 FX_TOLERANCE_REL = 0.03
 RECURRING_VARIANCE_MAX = 0.15
+MAX_GROUP_TX_IDS = 100
+
+STANDARD_SPENDING_CATEGORIES: tuple[str, ...] = (
+    "Groceries",
+    "Dining",
+    "Housing",
+    "Utilities",
+    "Transport",
+    "Travel",
+    "Shopping",
+    "Subscriptions",
+    "Healthcare",
+    "Insurance",
+    "Home Improvement",
+    "Entertainment",
+    "Fitness",
+    "Personal Care",
+    "Education",
+    "Childcare",
+    "Pets",
+    "Gifts & Donations",
+    "Taxes",
+    "Fees",
+    "Salary",
+    "Rental Income",
+    "Transfer",
+    "Other",
+)
 
 ADVISORY_DISCLAIMER = (
     "Spending, cash-flow, and savings-rate metrics are deterministic estimates derived from local synced "
@@ -47,53 +92,325 @@ ADVISORY_DISCLAIMER = (
     "before making budgeting or tax decisions."
 )
 
+# Ordered from most specific to broadest; only applied to non-locked `Uncategorized` banking rows
+# when no user-defined `category_rules` pattern matches.
 BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     (
-        re.compile(r"\b(supermarket|grocery|groceries|mercadona|carrefour|whole\s*foods|trader\s*joe|kroger|costco|lidl|aldi)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:supermarket|supermercado|grocery|groceries|mercadona|carrefour|whole\s*foods|"
+            r"trader\s*joe'?s?|kroger|costco|lidl|aldi|alcampo|eroski|consum|hipercor|caprabo|"
+            r"bonpreu|ahorramas|supermercados\s+dia|dia\s+market|safeway|publix|wegmans|h-e-b|"
+            r"sprouts\s+farmers|fruteria|frutería|carniceria|carnicería|pescaderia|pescadería)\b",
+            re.IGNORECASE,
+        ),
         "Groceries",
         None,
     ),
     (
-        re.compile(r"\b(restaurant|cafe|coffee|starbucks|uber\s*eats|doordash|glovo|bistro|bakery|dining)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:restaurant|restaurante|cafe|café|cafeteria|cafetería|coffee|starbucks|"
+            r"uber\s*eats|doordash|grubhub|glovo|just\s*eat|deliveroo|bistro|bakery|"
+            r"panaderia|panadería|pasteleria|pastelería|dining|pizzeria|pizzería|tapas|"
+            r"cerveceria|cervecería|bar\s+restaurante|mcdonald'?s?|burger\s*king|chipotle|sweetgreen)\b",
+            re.IGNORECASE,
+        ),
         "Dining",
         None,
     ),
     (
-        re.compile(r"\b(cloud|hosting|netflix|spotify|icloud|apple\.com/bill|github|subscription|saas|aws|gcp)\b", re.IGNORECASE),
+        re.compile(
+            r"(?:\b(?:cloud|hosting|netflix|spotify|icloud|apple\.com/bill|github|subscription|"
+            r"saas|aws|gcp|openai|anthropic|chatgpt|hbo\s*max|max\.com|disney\s*plus|"
+            r"youtube\s*premium|prime\s*video|audible|dropbox|1password|notion|figma|adobe|"
+            r"microsoft\s*365|google\s*one|linkedin\s*premium)\b|\bdisney\+(?!\w))",
+            re.IGNORECASE,
+        ),
         "Subscriptions",
         None,
     ),
     (
-        re.compile(r"\b(airline|iberia|delta|united|airbnb|hotel|uber|lyft|renfe|metro|train|flight|travel)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:uber(?!\s*eats)|lyft|cabify|bolt|taxi|metro|emt|tmb|cercanias|cercanías|"
+            r"bicing|parking|aparcamiento|estacionamiento|peaje|autopista|toll|ezpass|fastrak|"
+            r"repsol(?!\s+luz)|cepsa|galp|moeve|shell\s+(?:oil|service|station|gas|fuel)|chevron|exxon|"
+            r"mobil|texaco|bp\s+(?:station|oil|gas|fuel|service|estacion|estación|spain|españa)|"
+            r"gasolinera|estacion\s+de\s+servicio|estación\s+de\s+servicio|fuel|gas\s*station|"
+            r"supercharger|ionity|iberdrola\s+recarga)\b",
+            re.IGNORECASE,
+        ),
+        "Transport",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:airline|airlines|iberia|vueling|ryanair|easyjet|delta\s+air(?:lines)?|"
+            r"united\s+air(?:lines)?|american\s+airlines|lufthansa|airbnb|booking\.com|"
+            r"expedia|hotel|renfe|ouigo|iryo|amtrak|train|flight|travel)\b",
+            re.IGNORECASE,
+        ),
         "Travel",
         None,
     ),
     (
-        re.compile(r"\b(electric|water|gas|internet|fiber|telefonica|movistar|vodafone|comcast|verizon|utility|utilities)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:electric|electricidad|water|agua|canal\s*isabel|agbar|emasa|"
+            r"gas\s*natural|naturgy|iberdrola(?!\s+recarga)|endesa|repsol\s+luz|totalenergies|"
+            r"holaluz|internet|fiber|fibra|telefonica|telefónica|movistar|vodafone|"
+            r"orange\s+(?:espana|españa|spain|telecom|fibra|movil|móvil)|masmovil|másmóvil|"
+            r"digi\s+spain|pepephone|o2\s+(?:fibra|movil|móvil|spain|telefonica)|comcast|xfinity|"
+            r"verizon|at&t|t-mobile|spectrum|pg&e|coned|duke\s*energy|utility|utilities|gas)\b",
+            re.IGNORECASE,
+        ),
         "Utilities",
         None,
     ),
     (
-        re.compile(r"\b(pharmacy|farmacia|clinic|hospital|dental|doctor|medical|health)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:pharmacy|farmacia|parafarmacia|cvs|walgreens|clinic|clinica|clínica|"
+            r"hospital|dental|dentista|doctor|medical|medico|médico|healthcare|health|sanitas|adeslas|"
+            r"asisa|dkv|quironsalud|quirónsalud|optica|óptica|fisioterapia|labcorp|quest\s*diag)\b",
+            re.IGNORECASE,
+        ),
         "Healthcare",
         None,
     ),
     (
-        re.compile(r"\b(mortgage|hoa|rent|property\s*tax|landlord)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:insurance|seguro|seguros|mapfre|mutua\s*madrilena|mutua\s*madrileña|"
+            r"allianz|axa|zurich|linea\s*directa|línea\s*directa|geico|progressive|"
+            r"state\s*farm|allstate|lemonade|usaa)\b",
+            re.IGNORECASE,
+        ),
+        "Insurance",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:mortgage|hipoteca|hoa|comunidad\s*de\s*propietarios|rent|alquiler|"
+            r"property\s*tax|ibi|landlord)\b",
+            re.IGNORECASE,
+        ),
         "Housing",
         None,
     ),
     (
-        re.compile(r"\b(payroll|salary|direct\s*deposit|nomina|nómina)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:leroy\s*merlin|bricomart|obramat|bricodepot|brico\s*depot|home\s*depot|"
+            r"lowe'?s|ace\s*hardware|ferreteria|ferretería|bauhaus)\b",
+            re.IGNORECASE,
+        ),
+        "Home Improvement",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:gym|gimnasio|fitness|pilates|yoga|crossfit|peloton|basic-fit|vivagym|"
+            r"mcfit|holmes\s*place|equinox|planet\s*fitness|decathlon)\b",
+            re.IGNORECASE,
+        ),
+        "Fitness",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:cinema|cine|cinesa|yelmo|kinepolis|ticketmaster|entradas\.com|"
+            r"theater|theatre|teatro|concert|concierto|museum|museo|playstation|xbox|"
+            r"nintendo|steampowered|steam\s*games|bowling)\b",
+            re.IGNORECASE,
+        ),
+        "Entertainment",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:barber|barberia|barbería|peluqueria|peluquería|salon|salón|spa|"
+            r"sephora|druni|primor|douglas|estetica|estética)\b",
+            re.IGNORECASE,
+        ),
+        "Personal Care",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:tuition|university|universidad|colegio|school|escuela|academia|"
+            r"coursera|udemy|duolingo|bookstore|libreria|librería|casa\s*del\s*libro|fnac)\b",
+            re.IGNORECASE,
+        ),
+        "Education",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:irs|us\s*treasury|agencia\s*tributaria|aeat|hacienda|tax\s*payment|"
+            r"suma\s*gestion|suma\s*gestión)\b",
+            re.IGNORECASE,
+        ),
+        "Taxes",
+        None,
+    ),
+    (
+        re.compile(
+            r"\b(?:bank\s*fee|comision|comisión|maintenance\s*fee|wire\s*fee|atm\s*fee|"
+            r"overdraft|annual\s*fee|foreign\s*transaction\s*fee)\b",
+            re.IGNORECASE,
+        ),
+        "Fees",
+        None,
+    ),
+    (
+        re.compile(r"\b(?:payroll|salary|direct\s*deposit|nomina|nómina)\b", re.IGNORECASE),
         "Salary",
         "income",
     ),
     (
-        re.compile(r"\b(amazon|target|ikea|el\s*corte\s*ingles|zara|apple\s*store)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:amazon|amzn|target|walmart|ikea|el\s*corte\s*ingles|el\s*corte\s*inglés|"
+            r"zara|mango|massimo\s*dutti|uniqlo|h&m|primark|pull&bear|bershka|stradivarius|"
+            r"apple\s*store|mediamarkt|pccomponentes|best\s*buy|etsy|ebay)\b",
+            re.IGNORECASE,
+        ),
         "Shopping",
         None,
     ),
 ]
+
+_REGEX_META_RE = re.compile(r"([\\.^$*+?{}\[\]|()])")
+_TRIAGE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"compra\s+tarj\.?(?:\s+[\*\dxX]+)?|"
+    r"pago\s+(?:con\s+)?tarjeta(?:\s+[\*\dxX]+)?|"
+    r"pago\s+m[oó]vil(?:\s+[\*\dxX]+)?|"
+    r"pos\s+(?:debit|purchase|withdrawal)(?:\s+[\*\dxX#]+)?|"
+    r"(?:debit|credit)\s+card\s+purchase(?:\s+[\*\dxX#]+)?|"
+    r"card\s+purchase(?:\s+[\*\dxX#]+)?|"
+    r"ach\s+(?:debit|credit|withdrawal)(?:\s+[\*\dxX#]+)?|"
+    r"recibo\s+|"
+    r"(?:sq|tst|sp|pp|paypal)\s*\*\s*"
+    r")[\s:\-\.]*",
+    re.IGNORECASE,
+)
+_TRIAGE_STORE_NUM_RE = re.compile(r"#\s*\d+")
+_TRIAGE_MASKED_DIGITS_RE = re.compile(r"\*{2,}\d+")
+_TRIAGE_DATE_RE = re.compile(r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b")
+_TRIAGE_LONG_NUM_RE = re.compile(r"\b\d{4,}\b")
+
+_COMMON_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "this",
+        "that",
+        "your",
+        "los",
+        "las",
+        "del",
+        "una",
+        "uno",
+        "por",
+        "para",
+        "con",
+        "sin",
+        "san",
+        "via",
+        "de",
+        "la",
+        "el",
+        "en",
+        "al",
+        "un",
+        "of",
+        "to",
+        "in",
+        "at",
+        "by",
+        "on",
+        "or",
+        "an",
+        "my",
+        "no",
+        "si",
+        "sl",
+        "sa",
+        "slu",
+        "llc",
+        "inc",
+        "ltd",
+        "co",
+        "corp",
+        "com",
+        "es",
+        "us",
+        "eu",
+        "pay",
+        "pos",
+        "ach",
+        "atm",
+        "chk",
+        "ref",
+        "inv",
+        "card",
+        "debit",
+        "credit",
+        "pago",
+        "compra",
+        "tarj",
+        "tarjeta",
+        "shop",
+        "store",
+    }
+)
+
+_MAX_REGEX_BOUNDED_REPEAT = 100
+
+
+def _assert_safe_regex_ast(parsed: Any, *, in_repeat: bool = False) -> None:
+    """Reject ReDoS-prone constructs (nested quantifiers, backreferences, huge bounded repeats)."""
+    for op, av in parsed:
+        op_name = str(op)
+        if op_name in {"GROUPREF", "GROUPREF_EXISTS"}:
+            raise ValueError("Backreferences (\\1..\\9) are not allowed in category rule patterns.")
+        if op_name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+            _min_c, max_c, subpattern = av
+            is_unbounded_or_multi = max_c == _re_parser.MAXREPEAT or int(max_c) > 1
+            if max_c != _re_parser.MAXREPEAT and int(max_c) > _MAX_REGEX_BOUNDED_REPEAT:
+                raise ValueError(
+                    f"Repeat count {{{_min_c},{max_c}}} exceeds maximum allowed ({_MAX_REGEX_BOUNDED_REPEAT})."
+                )
+            if in_repeat and is_unbounded_or_multi:
+                raise ValueError(
+                    "Nested quantifiers (e.g. (a+)+) are not allowed in category rule patterns."
+                )
+            _assert_safe_regex_ast(subpattern, in_repeat=in_repeat or is_unbounded_or_multi)
+        elif op_name == "SUBPATTERN":
+            _assert_safe_regex_ast(av[3], in_repeat=in_repeat)
+        elif op_name == "ATOMIC_GROUP":
+            _assert_safe_regex_ast(av, in_repeat=in_repeat)
+        elif op_name == "BRANCH":
+            for branch in av[1]:
+                _assert_safe_regex_ast(branch, in_repeat=in_repeat)
+        elif op_name in {"ASSERT", "ASSERT_NOT"}:
+            _assert_safe_regex_ast(av[1], in_repeat=in_repeat)
+
+
+def compile_safe_category_regex(pattern: str) -> re.Pattern[str]:
+    """Validate and compile a case-insensitive category regex while blocking ReDoS-prone syntax."""
+    clean = str(pattern or "").strip()
+    if not clean:
+        raise ValueError("pattern cannot be empty.")
+    if len(clean) > 200:
+        raise ValueError("pattern must be <= 200 characters.")
+    try:
+        parsed = _re_parser.parse(clean, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex pattern '{clean}': {exc}") from exc
+    _assert_safe_regex_ast(parsed)
+    try:
+        return re.compile(clean, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex pattern '{clean}': {exc}") from exc
 
 
 def _parse_strict_iso_date(name: str, raw: str | None) -> date | None:
@@ -127,6 +444,310 @@ def _normalize_merchant_key(raw: str | None) -> str:
     s = re.sub(r"[^a-z\s]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
+
+
+def _escape_regex_readable(text: str) -> str:
+    """Escape regex metacharacters while keeping literal spaces readable for human rule editing."""
+    return _REGEX_META_RE.sub(r"\\\1", text)
+
+
+def _normalize_triage_merchant(merchant: str | None, description: str | None) -> tuple[str, str, str]:
+    """Return `(group_key, display_name, clean_phrase)` for grouping uncategorized merchants."""
+    raw = str(merchant or description or "").strip()
+    if not raw:
+        return "__unknown__", "(No merchant / description)", ""
+
+    cleaned = raw
+    for _ in range(3):
+        stripped = _TRIAGE_PREFIX_RE.sub("", cleaned).strip()
+        if not stripped or stripped == cleaned:
+            break
+        cleaned = stripped
+
+    cleaned = _TRIAGE_STORE_NUM_RE.sub(" ", cleaned)
+    cleaned = _TRIAGE_MASKED_DIGITS_RE.sub(" ", cleaned)
+    cleaned = _TRIAGE_DATE_RE.sub(" ", cleaned)
+    cleaned = _TRIAGE_LONG_NUM_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -*#/:,._")
+    if not cleaned:
+        cleaned = raw
+
+    tokens = re.findall(r"[^\W\d_]+", cleaned.lower(), flags=re.UNICODE)
+    group_key = " ".join(tokens) if tokens else cleaned.lower()
+    display_name = cleaned if len(cleaned) <= 64 else f"{cleaned[:61].rstrip()}..."
+    return group_key, display_name, cleaned
+
+
+def _is_distinctive_token(word: str) -> bool:
+    return len(word) >= 4 and word.lower() not in _COMMON_STOPWORDS
+
+
+def _wrap_word_boundary(escaped_token: str, raw_token: str) -> str:
+    prefix = r"\b" if raw_token and raw_token[0].isalnum() else ""
+    suffix = r"\b" if raw_token and raw_token[-1].isalnum() else ""
+    return f"{prefix}{escaped_token}{suffix}"
+
+
+def _build_group_suggested_pattern(items: list[dict[str, Any]], clean_phrase: str) -> str:
+    """Build a safe, specific regex pattern verified to match every transaction in an uncategorized group.
+
+    Never emits overly broad short/stopword patterns (e.g. 'LA', 'THE', 'DE'); returns '' when no
+    safe high-precision pattern matches the group so the user can use 'Only These' or the Regex editor.
+    """
+    haystacks = [
+        f"{it.get('merchant') or ''} {it.get('description') or ''}".strip()
+        for it in items
+    ]
+    if not haystacks or not all(haystacks):
+        return ""
+
+    phrase = clean_phrase.strip()
+    if len(phrase) > 60:
+        words = phrase.split()
+        phrase = " ".join(words[:4]) if len(words) > 4 else phrase[:60].strip()
+
+    all_words = re.findall(r"[^\W\d_]+", phrase, flags=re.UNICODE)
+    distinctive_words = [w for w in all_words if _is_distinctive_token(w)]
+    if not distinctive_words:
+        # No safe distinctive token exists (e.g. 'LA 24H' or 'THE CO') — avoid broad auto-rule
+        return ""
+
+    candidates: list[str] = []
+    if phrase:
+        escaped = _escape_regex_readable(phrase)
+        if len(all_words) >= 2:
+            candidates.append(escaped)
+            candidates.append(r"[\s\-_/]+".join(_escape_regex_readable(w) for w in phrase.split()))
+        elif len(all_words) == 1 and _is_distinctive_token(all_words[0]):
+            candidates.append(_wrap_word_boundary(escaped, phrase))
+
+    if len(distinctive_words) >= 2:
+        bounded = r".{0,24}?".join(
+            _wrap_word_boundary(_escape_regex_readable(w), w) for w in distinctive_words[:4]
+        )
+        if bounded not in candidates:
+            candidates.append(bounded)
+    elif len(distinctive_words) == 1 and len(distinctive_words[0]) >= 5:
+        single_word = distinctive_words[0]
+        single_pat = _wrap_word_boundary(_escape_regex_readable(single_word), single_word)
+        if single_pat not in candidates:
+            candidates.append(single_pat)
+
+    for cand in candidates:
+        if not cand or len(cand) > 200:
+            continue
+        try:
+            compiled = compile_safe_category_regex(cand)
+        except ValueError:
+            continue
+        if all(compiled.search(h) for h in haystacks):
+            return cand
+    return ""
+
+
+def _primary_accounts_map(repo: LedgerRepository) -> dict[str, dict[str, Any]]:
+    """Return active primary accounts plus non-superseded inactive primary accounts."""
+    all_accounts = repo.list_accounts(active_only=False)
+    active_dedup_groups = {
+        str(a["dedup_group"])
+        for a in all_accounts
+        if a["active"] and a["is_dedup_primary"] and a.get("dedup_group")
+    }
+    return {
+        a["id"]: a
+        for a in all_accounts
+        if a["is_dedup_primary"]
+        and (a["active"] or not a.get("dedup_group") or str(a["dedup_group"]) not in active_dedup_groups)
+    }
+
+
+def build_available_categories(
+    repo: LedgerRepository,
+    *,
+    primary_accounts: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Return canonical spending categories followed by any custom primary-ledger/rule categories."""
+    acct_map = primary_accounts if primary_accounts is not None else _primary_accounts_map(repo)
+    existing = repo.list_distinct_transaction_categories(
+        banking_account_types=BANKING_ACCOUNT_TYPES,
+        account_ids=set(acct_map.keys()),
+    )
+    seen_lower = {c.lower() for c in STANDARD_SPENDING_CATEGORIES}
+    extras = [c for c in existing if c.lower() not in seen_lower]
+    return [*STANDARD_SPENDING_CATEGORIES, *extras]
+
+
+def reset_rule_matched_transactions(
+    repo: LedgerRepository,
+    *,
+    old_pattern: str,
+    old_category: str,
+    old_tx_type: str | None = None,
+    old_property_id: str | None = None,
+) -> int:
+    """Reset non-locked primary banking transactions previously matched by an edited/deleted rule."""
+    try:
+        pat = compile_safe_category_regex(old_pattern)
+    except ValueError:
+        return 0
+
+    primary_accounts = _primary_accounts_map(repo)
+    banking_ids = {
+        aid
+        for aid, acc in primary_accounts.items()
+        if str(acc.get("account_type") or "").lower() in BANKING_ACCOUNT_TYPES
+    }
+    if not banking_ids:
+        return 0
+
+    norm_old_tx_type = (
+        old_tx_type.strip().lower()
+        if isinstance(old_tx_type, str) and old_tx_type.strip()
+        else None
+    )
+    reset_count = 0
+    with repo.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, account_id, merchant, description, category, tx_type, property_id, amount_local
+            FROM transactions
+            WHERE category_locked = 0
+              AND category = ?
+            """,
+            (old_category,),
+        ).fetchall()
+        for r in rows:
+            if r["account_id"] not in banking_ids:
+                continue
+            cur_type = str(r["tx_type"] or "spend").strip().lower()
+            if cur_type in BROKERAGE_PROTECTED_TX_TYPES:
+                continue
+            haystack = f"{r['merchant'] or ''} {r['description'] or ''}".strip()
+            if not haystack or not pat.search(haystack):
+                continue
+            new_type = cur_type
+            if norm_old_tx_type and cur_type == norm_old_tx_type and cur_type != "pending":
+                new_type = "income" if float(r["amount_local"] or 0.0) > 0.0 else "spend"
+            new_prop = None if (old_property_id and r["property_id"] == old_property_id) else r["property_id"]
+            conn.execute(
+                "UPDATE transactions SET category = 'Uncategorized', tx_type = ?, property_id = ? WHERE id = ?",
+                (new_type, new_prop, r["id"]),
+            )
+            reset_count += 1
+    return reset_count
+
+
+def preview_category_rule(
+    repo: LedgerRepository,
+    *,
+    pattern: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    include_pending: bool = False,
+    sample_limit: int = 5,
+) -> dict[str, Any]:
+    """Preview which primary banking transactions in a window match a regex pattern without mutating data."""
+    clean_pattern = str(pattern or "").strip()
+    start_dt = _parse_strict_iso_date("start_date", start_date)
+    end_dt = _parse_strict_iso_date("end_date", end_date)
+    if start_dt and end_dt and start_dt > end_dt:
+        raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date}).")
+    if isinstance(sample_limit, bool) or not isinstance(sample_limit, int) or sample_limit < 1 or sample_limit > 25:
+        raise ValueError("sample_limit must be an integer between 1 and 25.")
+
+    def _invalid(msg: str) -> dict[str, Any]:
+        return {
+            "valid": False,
+            "error": msg,
+            "pattern": clean_pattern,
+            "match_count": 0,
+            "uncategorized_match_count": 0,
+            "already_categorized_match_count": 0,
+            "locked_match_count": 0,
+            "sample_matches": [],
+        }
+
+    if not clean_pattern:
+        return _invalid("Enter a regex or merchant pattern to test.")
+    try:
+        compiled = compile_safe_category_regex(clean_pattern)
+    except ValueError as exc:
+        return _invalid(str(exc))
+
+    primary_accounts = _primary_accounts_map(repo)
+    raw_txs = repo.list_transactions(start_date=start_date, end_date=end_date)
+
+    unlocked_matches: list[dict[str, Any]] = []
+    uncategorized_count = 0
+    already_categorized_count = 0
+    locked_count = 0
+
+    for tx in raw_txs:
+        acc = primary_accounts.get(tx["account_id"])
+        if acc is None:
+            continue
+        acc_type = str(acc.get("account_type") or "").lower()
+        cur_type = str(tx.get("tx_type") or "spend").strip().lower()
+        if acc_type not in BANKING_ACCOUNT_TYPES or cur_type in BROKERAGE_PROTECTED_TX_TYPES:
+            continue
+        if cur_type == "pending" and not include_pending:
+            continue
+        haystack = f"{tx.get('merchant') or ''} {tx.get('description') or ''}".strip()
+        if not haystack or not compiled.search(haystack):
+            continue
+
+        if int(tx.get("category_locked") or 0) == 1:
+            locked_count += 1
+            continue
+
+        cat = str(tx.get("category") or "Uncategorized")
+        is_uncat = cat.strip() == "" or cat.strip().lower() == "uncategorized"
+        if is_uncat:
+            uncategorized_count += 1
+        else:
+            already_categorized_count += 1
+
+        unlocked_matches.append(
+            {
+                "id": int(tx["id"]),
+                "booking_date": str(tx.get("booking_date") or "")[:10],
+                "account_name": str(acc.get("name") or ""),
+                "merchant": str(tx.get("merchant") or ""),
+                "description": str(tx.get("description") or ""),
+                "category": cat or "Uncategorized",
+                "tx_type": cur_type,
+                "amount_local": round(float(tx.get("amount_local") or 0.0), 2),
+                "currency": str(tx.get("currency") or acc.get("currency") or "USD").upper(),
+                "_is_uncat": is_uncat,
+            }
+        )
+
+    # Show uncategorized samples first (most recent within each bucket)
+    uncat_samples = sorted(
+        [m for m in unlocked_matches if m["_is_uncat"]],
+        key=lambda m: (m["booking_date"], m["id"]),
+        reverse=True,
+    )
+    cat_samples = sorted(
+        [m for m in unlocked_matches if not m["_is_uncat"]],
+        key=lambda m: (m["booking_date"], m["id"]),
+        reverse=True,
+    )
+    samples = [
+        {k: v for k, v in m.items() if k != "_is_uncat"}
+        for m in (uncat_samples + cat_samples)[:sample_limit]
+    ]
+
+    return {
+        "valid": True,
+        "error": None,
+        "pattern": clean_pattern,
+        "match_count": len(unlocked_matches),
+        "uncategorized_match_count": uncategorized_count,
+        "already_categorized_match_count": already_categorized_count,
+        "locked_match_count": locked_count,
+        "sample_matches": samples,
+    }
 
 
 def _lookup_nearest_fx(
@@ -181,20 +802,7 @@ def apply_categorization_and_dedup(
     if start_dt and end_dt and start_dt > end_dt:
         raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date}).")
 
-    # Include active primary accounts PLUS inactive primary accounts not superseded by an active
-    # primary in the same dedup_group so closing a standalone pocket never erases historical spending.
-    all_accounts = repo.list_accounts(active_only=False)
-    active_dedup_groups = {
-        str(a["dedup_group"])
-        for a in all_accounts
-        if a["active"] and a["is_dedup_primary"] and a.get("dedup_group")
-    }
-    primary_accounts = {
-        a["id"]: a
-        for a in all_accounts
-        if a["is_dedup_primary"]
-        and (a["active"] or not a.get("dedup_group") or str(a["dedup_group"]) not in active_dedup_groups)
-    }
+    primary_accounts = _primary_accounts_map(repo)
     fx_rows = repo.list_fx_rates("EUR", "USD")
     fx_dates = [str(r["as_of_date"]) for r in fx_rows]
     fx_vals = [float(r["rate"]) for r in fx_rows]
@@ -223,13 +831,13 @@ def apply_categorization_and_dedup(
             try:
                 compiled_rules.append(
                     (
-                        re.compile(str(r["pattern"]), re.IGNORECASE),
+                        compile_safe_category_regex(str(r["pattern"])),
                         str(r["category"]),
                         str(r["tx_type"]).strip().lower() if r["tx_type"] else None,
                         str(r["property_id"]) if r["property_id"] else None,
                     )
                 )
-            except re.error:
+            except ValueError:
                 continue
 
         clauses: list[str] = []
@@ -264,6 +872,10 @@ def apply_categorization_and_dedup(
 
             # Strictly protect brokerage accounts and investment tx types (preserves wash-sale ledger!)
             if acc_type not in BANKING_ACCOUNT_TYPES or cur_type in BROKERAGE_PROTECTED_TX_TYPES:
+                continue
+
+            # Preserve explicit one-off manual categorizations
+            if int(tx.get("category_locked") or 0) == 1:
                 continue
 
             haystack = f"{tx.get('merchant') or ''} {tx.get('description') or ''}".strip()
@@ -528,6 +1140,8 @@ def analyze_spending(
     include_pending: bool = False,
     run_pipeline: bool = True,
     transaction_limit: int = 25,
+    category_filter: str | None = None,
+    uncategorized_group_limit: int = 50,
 ) -> dict[str, Any]:
     """Analyze multi-currency banking & credit card spending, burn rate, savings rate, and recurring charges."""
     display_currency = str(currency or "USD").strip().upper()
@@ -541,6 +1155,22 @@ def analyze_spending(
 
     if isinstance(transaction_limit, bool) or not isinstance(transaction_limit, int) or transaction_limit < 1:
         raise ValueError("transaction_limit must be an integer >= 1.")
+    if (
+        isinstance(uncategorized_group_limit, bool)
+        or not isinstance(uncategorized_group_limit, int)
+        or uncategorized_group_limit < 1
+    ):
+        raise ValueError("uncategorized_group_limit must be an integer >= 1.")
+
+    clean_category_filter: str | None = None
+    if category_filter is not None:
+        if not isinstance(category_filter, str):
+            raise ValueError("category_filter must be a string.")
+        stripped_cat = category_filter.strip()
+        if len(stripped_cat) > 80:
+            raise ValueError("category_filter must be <= 80 characters.")
+        if stripped_cat:
+            clean_category_filter = stripped_cat
 
     if run_pipeline:
         apply_categorization_and_dedup(repo, start_date=start_date, end_date=end_date)
@@ -550,20 +1180,7 @@ def analyze_spending(
     fx_vals = [float(r["rate"]) for r in fx_rows]
     latest_fx, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
 
-    # Include active primary accounts PLUS inactive primary accounts not superseded by an active
-    # primary in the same dedup_group so closing a standalone pocket never erases historical spending.
-    all_accounts = repo.list_accounts(active_only=False)
-    active_dedup_groups = {
-        str(a["dedup_group"])
-        for a in all_accounts
-        if a["active"] and a["is_dedup_primary"] and a.get("dedup_group")
-    }
-    primary_accounts = {
-        a["id"]: a
-        for a in all_accounts
-        if a["is_dedup_primary"]
-        and (a["active"] or not a.get("dedup_group") or str(a["dedup_group"]) not in active_dedup_groups)
-    }
+    primary_accounts = _primary_accounts_map(repo)
     full_cadence_map = _resolve_full_history_recurring_cadence(repo, primary_accounts)
 
     raw_txs = repo.list_transactions(start_date=start_date, end_date=end_date)
@@ -578,6 +1195,10 @@ def analyze_spending(
 
     total_spend_usd = 0.0
     total_spend_eur = 0.0
+    total_spend_tx_count = 0
+    uncat_spend_usd = 0.0
+    uncat_spend_eur = 0.0
+    uncat_tx_count = 0
     total_income_usd = 0.0
     total_income_eur = 0.0
     internal_transfers_excluded_count = 0
@@ -588,6 +1209,7 @@ def analyze_spending(
     by_currency_agg: dict[str, dict[str, float]] = {}
     monthly_agg: dict[str, dict[str, float]] = {}
     recurring_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    uncat_groups_agg: dict[str, dict[str, Any]] = {}
     display_transactions: list[dict[str, Any]] = []
     effective_dates: list[date] = []
 
@@ -597,6 +1219,7 @@ def analyze_spending(
         tx_type = str(tx.get("tx_type") or "spend").lower()
         is_internal = bool(tx.get("is_internal_transfer"))
         is_recurring = bool(tx.get("is_recurring"))
+        is_locked = bool(tx.get("category_locked"))
 
         if tx_type in BROKERAGE_PROTECTED_TX_TYPES:
             continue
@@ -621,21 +1244,28 @@ def analyze_spending(
         if not is_banking_acct and not is_internal:
             continue
 
+        raw_cat = str(tx.get("category") or "").strip()
+        effective_cat = raw_cat if raw_cat else "Uncategorized"
+        merchant_str = str(tx.get("merchant") or "")
+        desc_str = str(tx.get("description") or "")
+
         display_transactions.append(
             {
                 "id": int(tx["id"]),
                 "account_id": str(tx["account_id"]),
                 "account_name": str(acc["name"]),
                 "booking_date": booking_date,
-                "merchant": str(tx.get("merchant") or ""),
-                "description": str(tx.get("description") or ""),
-                "category": str(tx.get("category") or "Uncategorized"),
+                "merchant": merchant_str,
+                "description": desc_str,
+                "category": effective_cat,
+                "category_locked": is_locked,
                 "tx_type": tx_type,
                 "amount_local": round(amt_local, 2),
                 "currency": ccy,
                 "amount_usd": round(amt_usd, 2),
                 "amount_eur": round(amt_eur, 2),
                 "is_internal_transfer": is_internal,
+                "transfer_pair_tx_id": int(tx["transfer_pair_tx_id"]) if tx.get("transfer_pair_tx_id") is not None else None,
                 "is_recurring": is_recurring,
             }
         )
@@ -677,10 +1307,11 @@ def analyze_spending(
             spend_eur = abs(amt_eur)
             total_spend_usd += spend_usd
             total_spend_eur += spend_eur
+            total_spend_tx_count += 1
             m_entry["spend_usd"] += spend_usd
             m_entry["spend_eur"] += spend_eur
 
-            cat = str(tx.get("category") or "Uncategorized")
+            cat = effective_cat
             c_entry = by_category_agg.setdefault(cat, {"usd": 0.0, "eur": 0.0, "count": 0})
             c_entry["usd"] += spend_usd
             c_entry["eur"] += spend_eur
@@ -689,6 +1320,37 @@ def analyze_spending(
             ccy_entry = by_currency_agg.setdefault(ccy, {"local": 0.0, "usd": 0.0})
             ccy_entry["local"] += abs(amt_local)
             ccy_entry["usd"] += spend_usd
+
+            if cat.lower() == "uncategorized":
+                uncat_spend_usd += spend_usd
+                uncat_spend_eur += spend_eur
+                uncat_tx_count += 1
+                g_key, g_display, g_clean = _normalize_triage_merchant(merchant_str, desc_str)
+                g_entry = uncat_groups_agg.setdefault(
+                    g_key,
+                    {
+                        "group_key": g_key,
+                        "display_name": g_display,
+                        "clean_phrase": g_clean,
+                        "total_usd": 0.0,
+                        "total_eur": 0.0,
+                        "items": [],
+                        "currencies": set(),
+                        "accounts": set(),
+                    },
+                )
+                g_entry["total_usd"] += spend_usd
+                g_entry["total_eur"] += spend_eur
+                g_entry["currencies"].add(ccy)
+                g_entry["accounts"].add(str(acc["name"]))
+                g_entry["items"].append(
+                    {
+                        "id": int(tx["id"]),
+                        "booking_date": booking_date,
+                        "merchant": merchant_str,
+                        "description": desc_str,
+                    }
+                )
 
             if is_recurring:
                 mkey = _normalize_merchant_key(tx.get("merchant") or tx.get("description")) or f"tx_{tx['id']}"
@@ -792,19 +1454,90 @@ def analyze_spending(
     recurring_charges.sort(key=lambda r: (-r["annualized_usd"], r["merchant"]))
     recurring_monthly_usd = sum(r["annualized_usd"] / 12.0 for r in recurring_charges)
 
+    # Full-window Uncategorized Triage summary & ranked merchant groups (never truncated by transaction_limit)
+    uncat_groups_all: list[dict[str, Any]] = []
+    for g in uncat_groups_agg.values():
+        g_items = sorted(g["items"], key=lambda it: (it["booking_date"], it["id"]), reverse=True)
+        latest_item = g_items[0]
+        all_tx_ids = [int(it["id"]) for it in g_items]
+        suggested_pattern = _build_group_suggested_pattern(g_items, g["clean_phrase"])
+        uncat_groups_all.append(
+            {
+                "group_key": g["group_key"],
+                "display_name": g["display_name"],
+                "sample_merchant": latest_item["merchant"],
+                "sample_description": latest_item["description"],
+                "suggested_pattern": suggested_pattern,
+                "tx_count": len(g_items),
+                "tx_ids": all_tx_ids[:MAX_GROUP_TX_IDS],
+                "tx_ids_truncated": len(all_tx_ids) > MAX_GROUP_TX_IDS,
+                "total_usd": round(g["total_usd"], 2),
+                "total_eur": round(g["total_eur"], 2),
+                "share_of_uncategorized_pct": round(
+                    (g["total_usd"] / uncat_spend_usd * 100.0) if uncat_spend_usd > 0.0 else 0.0,
+                    2,
+                ),
+                "latest_date": latest_item["booking_date"],
+                "currencies": sorted(g["currencies"]),
+                "accounts": sorted(g["accounts"]),
+            }
+        )
+    uncat_groups_all.sort(key=lambda grp: (-grp["total_usd"], -grp["tx_count"], grp["display_name"].lower()))
+    uncategorized_groups = uncat_groups_all[:uncategorized_group_limit]
+    uncategorized_summary = {
+        "total_usd": round(uncat_spend_usd, 2),
+        "total_eur": round(uncat_spend_eur, 2),
+        "share_pct": round((uncat_spend_usd / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0, 2),
+        "tx_count": uncat_tx_count,
+        "group_count": len(uncat_groups_all),
+        "total_spend_tx_count": total_spend_tx_count,
+        "categorized_tx_count": max(0, total_spend_tx_count - uncat_tx_count),
+        "categorized_pct": round(
+            ((total_spend_usd - uncat_spend_usd) / total_spend_usd * 100.0)
+            if total_spend_usd > 0.0
+            else 100.0,
+            1,
+        ),
+    }
+
     display_transactions.sort(key=lambda t: (t["booking_date"], t["id"]), reverse=True)
     transactions_total_count = len(display_transactions)
-    capped_transactions = display_transactions[:transaction_limit]
+    if clean_category_filter is not None:
+        cat_filter_lower = clean_category_filter.lower()
+        is_transfer_filter = cat_filter_lower in {"transfer", "fx conversion", "fx_conversion"}
+        if is_transfer_filter:
+            filtered_list = [
+                t
+                for t in display_transactions
+                if t["category"].strip().lower() == cat_filter_lower
+            ]
+        elif cat_filter_lower == "uncategorized":
+            # Strictly match living-spend outflows so filtered count reconciles with uncategorized_summary.tx_count
+            living_spend_tx_types = {"spend", "fee", "tax", "property_expense"} | (
+                {"pending"} if include_pending else set()
+            )
+            filtered_list = [
+                t
+                for t in display_transactions
+                if not t["is_internal_transfer"]
+                and t["tx_type"] in living_spend_tx_types
+                and t["amount_local"] < 0.0
+                and t["category"].strip().lower() == "uncategorized"
+            ]
+        else:
+            filtered_list = [
+                t
+                for t in display_transactions
+                if not t["is_internal_transfer"]
+                and t["tx_type"] not in EXCLUDED_LIVING_TX_TYPES
+                and t["category"].strip().lower() == cat_filter_lower
+            ]
+    else:
+        filtered_list = display_transactions
+    transactions_filtered_count = len(filtered_list)
+    capped_transactions = filtered_list[:transaction_limit]
 
-    with repo.connect() as conn:
-        rule_rows = conn.execute(
-            """
-            SELECT id, pattern, category, tx_type, priority
-            FROM category_rules
-            WHERE enabled = 1
-            ORDER BY priority ASC, id ASC
-            """
-        ).fetchall()
+    rule_rows = repo.list_category_rules(enabled_only=True)
     category_rules = [
         {
             "id": int(r["id"]),
@@ -815,6 +1548,7 @@ def analyze_spending(
         }
         for r in rule_rows
     ]
+    available_categories = build_available_categories(repo, primary_accounts=primary_accounts)
 
     return {
         "start_date": eff_start_dt.isoformat(),
@@ -824,6 +1558,7 @@ def analyze_spending(
         "fx_usd_per_eur": round(latest_fx, 6),
         "fx_as_of": fx_as_of,
         "include_pending": bool(include_pending),
+        "active_category_filter": clean_category_filter,
         "summary": {
             "total_spend_usd": round(total_spend_usd, 2),
             "total_spend_eur": round(total_spend_eur, 2),
@@ -844,8 +1579,12 @@ def analyze_spending(
         "by_currency": by_currency,
         "monthly_trend": monthly_trend,
         "recurring_charges": recurring_charges,
+        "uncategorized_summary": uncategorized_summary,
+        "uncategorized_groups": uncategorized_groups,
+        "available_categories": available_categories,
         "transactions": capped_transactions,
         "transactions_total_count": transactions_total_count,
+        "transactions_filtered_count": transactions_filtered_count,
         "category_rules": category_rules,
         "warnings": warnings,
         "advisory_disclaimer": ADVISORY_DISCLAIMER,

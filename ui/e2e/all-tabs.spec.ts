@@ -489,8 +489,9 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       .toContain('https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view');
   });
 
-  test('7. Spending tab verifies KPIs, 2 BarCharts, windows, pending, transfers, search, and inline Category Rule', async ({
+  test('7. Spending tab verifies KPIs, 2 BarCharts, windows, pending, transfers, search, rule CRUD, and Uncategorized triage', async ({
     page,
+    request,
   }) => {
     const { frame, getState, clearEvents } = await mountDashboard(page);
     await frame.locator('#fp-tab-spending').click();
@@ -552,10 +553,13 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(txCard.locator('tbody')).not.toContainText('Demo Employer Payroll');
     await searchInput.fill('');
 
-    // Per-row Create Rule prefill + save via app_update_category_rule + active rule chip
+    // Per-row Create Rule prefill + Test preview + save via app_update_category_rule + active rule chip
     await txCard.getByRole('button', { name: 'Create Rule for Demo Supermarket' }).first().click();
     await expect(panel.getByLabel('Regex / Merchant Pattern')).toHaveValue('Demo Supermarket');
     await expect(panel.getByLabel('Category', { exact: true })).toHaveValue('Groceries');
+
+    await panel.getByRole('button', { name: 'Test Rule Pattern' }).click();
+    await expect(panel).toContainText(/Pattern preview/i);
 
     await panel.getByLabel('Category', { exact: true }).fill('Food & Groceries');
     await panel.getByLabel('Rule Transaction Type').selectOption('spend');
@@ -565,9 +569,52 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect
       .poll(async () => (await getState()).toolCalls.some((c) => c.name === 'app_update_category_rule'))
       .toBe(true);
-    await expect(panel.locator('[role="status"]')).toContainText("Saved rule 'Demo Supermarket'");
+    await expect(panel.locator('[role="status"]').first()).toContainText("Saved rule 'Demo Supermarket'");
     await expect(panel.getByLabel('Active Category Rules')).toContainText('Demo Supermarket → Food & Groceries');
     await assertTabHealthy(frame, 'spending');
+
+    // Extras seed: Uncategorized Spending Triage -> Save Rule -> Inline Override -> Rule Delete
+    await resetHarness(request, { mode: 'demo', seed_extras: true, ip_country: 'US' });
+    const extrasMount = await mountDashboard(page, { tab: 'spending' });
+    await assertTabHealthy(extrasMount.frame, 'spending');
+
+    const ePanel = extrasMount.frame.locator('#fp-panel-spending');
+    const triage = ePanel.getByRole('region', { name: 'Uncategorized Spending Triage' });
+    await expect(triage).toBeVisible();
+    await expect(triage).toContainText('Demo Artisan Workshop');
+    await expect(triage).toContainText('2 txs');
+    await expect(triage).toContainText('Demo Bizum Friend Split');
+
+    // 1. Save Rule from Triage for Demo Artisan Workshop -> Home Improvement
+    await triage.getByLabel('Triage category for Demo Artisan Workshop').selectOption('Home Improvement');
+    await triage.getByRole('button', { name: 'Save Rule for Demo Artisan Workshop' }).click();
+    await expect(triage.locator('[role="status"]')).toContainText(
+      "Saved rule 'Demo Artisan Workshop' → 'Home Improvement'",
+    );
+    await expect(triage.locator('.fp-triage-list')).not.toContainText('Demo Artisan Workshop');
+    await expect(ePanel.getByLabel('Active Category Rules')).toContainText(
+      'Demo Artisan Workshop → Home Improvement',
+    );
+
+    // 2. Filter Uncategorized Only -> inline categorize Demo Bizum Friend Split as Gifts & Donations
+    await ePanel.getByRole('button', { name: /Uncategorized Only/i }).click();
+    const eTxCard = ePanel.locator('.fp-card', { hasText: 'Transactions & Inline Category Rule Editor' });
+    await expect(eTxCard.locator('tbody')).toContainText('Demo Bizum Friend Split');
+    await eTxCard.getByLabel('Category for Demo Bizum Friend Split').selectOption('Gifts & Donations');
+
+    // Triage disappears once 100% categorized!
+    await expect(ePanel.getByRole('region', { name: 'Uncategorized Spending Triage' })).toHaveCount(0);
+    await expect(eTxCard).toContainText('100% Categorized');
+
+    // 3. Delete Demo Artisan Workshop rule with inline confirmation -> recategorizes those 2 txs back to Uncategorized
+    const rulesBox = ePanel.getByLabel('Active Category Rules');
+    await rulesBox.getByRole('button', { name: 'Delete rule Demo Artisan Workshop' }).click();
+    await rulesBox.getByRole('button', { name: 'Confirm delete rule Demo Artisan Workshop' }).click();
+    await expect(rulesBox).not.toContainText('Demo Artisan Workshop');
+    await expect(ePanel.getByRole('region', { name: 'Uncategorized Spending Triage' })).toContainText(
+      'Demo Artisan Workshop',
+    );
+    await assertTabHealthy(extrasMount.frame, 'spending');
   });
 
   test('8. Real Estate tab verifies Primary Residence isolation, rentals, Checksum OK, Drive PDF open-link, USD/EUR, and chat', async ({

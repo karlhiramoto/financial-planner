@@ -538,4 +538,485 @@ describe('SpendingTab', () => {
     expect(screen.getByText('€2,000')).toBeInTheDocument();
     expect(screen.getAllByText('-€140.50').length).toBeGreaterThanOrEqual(1);
   });
+
+  it('renders Uncategorized Spending Triage queue and supports Save Rule, Only These, Custom category, and Suggest Rules in Chat', async () => {
+    const bridge = makeBridge();
+    const onRefresh = vi.fn(async () => {});
+    const onChangeFilters = vi.fn(async () => {});
+
+    const uncatSpending: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      by_category: [
+        ...SAMPLE_SPENDING.by_category,
+        {
+          category: 'Uncategorized',
+          total_usd: 342,
+          total_eur: 300,
+          monthly_avg_usd: 114,
+          share_pct: 2.3,
+          tx_count: 3,
+        },
+      ],
+      uncategorized_summary: {
+        total_usd: 342,
+        total_eur: 300,
+        share_pct: 2.3,
+        tx_count: 3,
+        group_count: 2,
+        total_spend_tx_count: 38,
+        categorized_tx_count: 35,
+        categorized_pct: 97.7,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'demo artisan workshop',
+          display_name: 'Demo Artisan Workshop',
+          sample_merchant: 'COMPRA TARJ. 4921 Demo Artisan Workshop #412',
+          sample_description: 'COMPRA TARJ. 4921 Demo Artisan Workshop #412 MADRID',
+          suggested_pattern: 'Demo Artisan Workshop',
+          tx_count: 2,
+          tx_ids: [101, 102],
+          tx_ids_truncated: false,
+          total_usd: 228,
+          total_eur: 200,
+          share_of_uncategorized_pct: 66.7,
+          latest_date: '2026-11-25',
+          currencies: ['EUR'],
+          accounts: ['Demo Spain Checking'],
+        },
+        {
+          group_key: 'demo bizum friend split',
+          display_name: 'Demo Bizum Friend Split',
+          sample_merchant: 'Demo Bizum Friend Split',
+          sample_description: 'BIZUM ENVIADO A DEMO FRIEND',
+          suggested_pattern: 'Demo Bizum Friend Split',
+          tx_count: 1,
+          tx_ids: [103],
+          tx_ids_truncated: false,
+          total_usd: 114,
+          total_eur: 100,
+          share_of_uncategorized_pct: 33.3,
+          latest_date: '2026-11-22',
+          currencies: ['EUR'],
+          accounts: ['Demo Spain Checking'],
+        },
+      ],
+      available_categories: ['Groceries', 'Dining', 'Home Improvement', 'Gifts & Donations', 'Transfer'],
+    };
+
+    render(
+      <SpendingTab
+        spending={uncatSpending}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={bridge}
+        onChangeFilters={onChangeFilters}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    expect(screen.getByRole('region', { name: /Uncategorized Spending Triage/i })).toBeInTheDocument();
+    expect(screen.getByText(/97\.7% of living spend categorized/i)).toBeInTheDocument();
+
+    // 1. Save Rule for Demo Artisan Workshop
+    fireEvent.change(screen.getByLabelText('Triage category for Demo Artisan Workshop'), {
+      target: { value: 'Home Improvement' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Rule for Demo Artisan Workshop' }));
+
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        pattern: 'Demo Artisan Workshop',
+        category: 'Home Improvement',
+        tx_type: null,
+      });
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. Only These with custom category for Demo Bizum Friend Split
+    fireEvent.change(screen.getByLabelText('Triage category for Demo Bizum Friend Split'), {
+      target: { value: '__custom__' },
+    });
+    fireEvent.change(screen.getByLabelText('Triage custom category for Demo Bizum Friend Split'), {
+      target: { value: 'Family Split' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Categorize only these for Demo Bizum Friend Split' }));
+
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [103],
+        category: 'Family Split',
+        tx_type: null,
+        lock: true,
+      });
+      expect(onRefresh).toHaveBeenCalledTimes(2);
+    });
+
+    // 3. Suggest Rules in Chat handoff
+    fireEvent.click(screen.getByRole('button', { name: /Suggest Rules in Chat/i }));
+    await waitFor(() => {
+      expect(bridge.updateModelContext).toHaveBeenCalledTimes(1);
+      expect(bridge.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    // 4. Filter Uncategorized triggers server-side category filter
+    fireEvent.click(screen.getByRole('button', { name: /Filter Uncategorized/i }));
+    await waitFor(() => {
+      expect(onChangeFilters).toHaveBeenCalledWith({
+        window: '90D',
+        include_pending: false,
+        category: 'Uncategorized',
+      });
+    });
+  });
+
+  it('hides Suggest Rules in Chat when canMessage is false', () => {
+    const uncatSpending: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      uncategorized_summary: {
+        total_usd: 100,
+        total_eur: 88,
+        share_pct: 1.0,
+        tx_count: 1,
+        group_count: 1,
+        total_spend_tx_count: 10,
+        categorized_tx_count: 9,
+        categorized_pct: 90.0,
+      },
+    };
+    render(
+      <SpendingTab
+        spending={uncatSpending}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ canMessage: false })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /Suggest Rules in Chat/i })).not.toBeInTheDocument();
+  });
+
+  it('supports inline row categorization, custom row category, Manual unlock, Transfer toggle, and bulk categorization', async () => {
+    const bridge = makeBridge();
+    const onRefresh = vi.fn(async () => {});
+    const withLocked: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      transactions: [
+        { ...SAMPLE_SPENDING.transactions[0], category_locked: true },
+        { ...SAMPLE_SPENDING.transactions[1], category: 'Uncategorized', category_locked: false },
+      ],
+    };
+
+    render(
+      <SpendingTab
+        spending={withLocked}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={bridge}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // Inline row select immediately calls app_categorize_transactions
+    fireEvent.change(screen.getByLabelText('Category for Fiber Internet Co'), {
+      target: { value: 'Utilities' },
+    });
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [2],
+        category: 'Utilities',
+        tx_type: null,
+        lock: true,
+      });
+    });
+
+    // Inline row + Custom... flow (Escape cancels, Enter / Save commits)
+    fireEvent.change(screen.getByLabelText('Category for Fiber Internet Co'), {
+      target: { value: '__custom__' },
+    });
+    const customInput = screen.getByLabelText('Custom category for Fiber Internet Co');
+    fireEvent.keyDown(customInput, { key: 'Escape' });
+    expect(screen.queryByLabelText('Custom category for Fiber Internet Co')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Category for Fiber Internet Co'), {
+      target: { value: '__custom__' },
+    });
+    fireEvent.change(screen.getByLabelText('Custom category for Fiber Internet Co'), {
+      target: { value: 'Home Fiber' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save custom category for Fiber Internet Co' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [2],
+        category: 'Home Fiber',
+        tx_type: null,
+        lock: true,
+      });
+    });
+
+    // Unlock Manual override on Mercadona (also resets tx_type to baseline spend)
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock automatic rules for Mercadona' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [1],
+        category: 'Uncategorized',
+        tx_type: 'spend',
+        lock: false,
+      });
+    });
+
+    // Mark row as Transfer
+    fireEvent.click(screen.getByRole('button', { name: 'Mark Fiber Internet Co as transfer' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [2],
+        category: 'Transfer',
+        tx_type: 'transfer',
+        lock: true,
+      });
+    });
+
+    // Bulk multi-select prunes hidden rows when client search filters one out
+    fireEvent.click(screen.getByLabelText('Select Mercadona'));
+    fireEvent.click(screen.getByLabelText('Select Fiber Internet Co'));
+    fireEvent.change(screen.getByLabelText('Search transactions'), { target: { value: 'Mercadona' } });
+    expect(screen.getByText(/1 transaction selected/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Search transactions'), { target: { value: '' } });
+
+    fireEvent.click(screen.getByLabelText('Select Fiber Internet Co'));
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Shopping' } });
+    fireEvent.click(screen.getByRole('button', { name: /Apply to 2/i }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [1, 2],
+        category: 'Shopping',
+        tx_type: null,
+        lock: true,
+      });
+    });
+  });
+
+  it('shows internal transfer rows when Transfer category filter is active and unlocks on Restore', async () => {
+    const bridge = makeBridge();
+    const onRefresh = vi.fn(async () => {});
+    const transferReport: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      active_category_filter: 'Transfer',
+      transactions: [
+        SAMPLE_SPENDING.transactions[2], // is_internal_transfer: true
+        {
+          id: 4,
+          account_id: 'demo_us_bank',
+          account_name: 'Demo US Checking',
+          booking_date: '2026-11-12',
+          merchant: 'Unmatched Brokerage Wire',
+          description: 'Wire out',
+          category: 'Transfer',
+          category_locked: true,
+          tx_type: 'transfer',
+          amount_local: -500.0,
+          currency: 'USD',
+          amount_usd: -500.0,
+          amount_eur: -438.6,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+      ],
+    };
+
+    render(
+      <SpendingTab
+        spending={transferReport}
+        currency="USD"
+        filters={{ window: '90D', include_pending: false, category: 'Transfer' }}
+        bridge={bridge}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // Paired internal transfer is visible without manually toggling Show Internal Transfers
+    expect(screen.getByText('Wise FX Transfer')).toBeInTheDocument();
+    expect(screen.getByText('Unmatched Brokerage Wire')).toBeInTheDocument();
+
+    // Restore on manual Transfer row reverts to Uncategorized + spend + lock:false
+    fireEvent.click(screen.getByRole('button', { name: 'Restore Unmatched Brokerage Wire to living spend' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [4],
+        category: 'Uncategorized',
+        tx_type: 'spend',
+        lock: false,
+      });
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('ignores stale app_preview_category_rule responses when pattern changes mid-flight', async () => {
+    const deferred: { resolve: ((val: Record<string, unknown>) => void) | null } = { resolve: null };
+    const callServerTool = vi.fn(
+      () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    );
+    render(
+      <SpendingTab
+        spending={SAMPLE_SPENDING}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    const patternInput = screen.getByLabelText(/Regex \/ Merchant Pattern/i);
+    const testBtn = screen.getByRole('button', { name: 'Test Rule Pattern' });
+    fireEvent.change(patternInput, { target: { value: 'OldPattern' } });
+    fireEvent.click(testBtn);
+    expect(testBtn).toBeDisabled();
+    // User edits pattern before preview resolves -> Test button immediately recovers (never stuck)
+    fireEvent.change(patternInput, { target: { value: 'NewPattern' } });
+    expect(testBtn).toBeEnabled();
+    expect(deferred.resolve).not.toBeNull();
+    deferred.resolve?.({
+      valid: true,
+      error: null,
+      pattern: 'OldPattern',
+      match_count: 9,
+      uncategorized_match_count: 9,
+      already_categorized_match_count: 0,
+      locked_match_count: 0,
+      sample_matches: [],
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/Matches 9/i)).not.toBeInTheDocument();
+    expect(testBtn).toBeEnabled();
+  });
+
+  it('supports rule Test preview, Edit existing rule with rule_id, and inline-confirmed Delete rule', async () => {
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_preview_category_rule') {
+        return {
+          valid: true,
+          error: null,
+          pattern: 'mercadona|carrefour',
+          match_count: 3,
+          uncategorized_match_count: 2,
+          already_categorized_match_count: 1,
+          locked_match_count: 0,
+          sample_matches: [
+            {
+              id: 1,
+              booking_date: '2026-11-24',
+              account_name: 'Demo Spain Checking',
+              merchant: 'Mercadona',
+              description: 'Mercadona Supermarket',
+              category: 'Uncategorized',
+              tx_type: 'spend',
+              amount_local: -140.5,
+              currency: 'EUR',
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    });
+    const bridge = makeBridge({ callServerTool });
+    const onRefresh = vi.fn(async () => {});
+
+    render(
+      <SpendingTab
+        spending={SAMPLE_SPENDING}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={bridge}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 1. Edit existing rule -> Test preview -> Update Rule with rule_id
+    fireEvent.click(screen.getByRole('button', { name: 'Edit rule mercadona|carrefour' }));
+    expect(screen.getByText(/Editing Rule #10/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Test Rule Pattern' }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_preview_category_rule', {
+        pattern: 'mercadona|carrefour',
+        window: '90D',
+        include_pending: false,
+      });
+      expect(screen.getByText(/2 Uncategorized, 1 already categorized/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/^Category$/i), { target: { value: 'Supermarkets' } });
+    fireEvent.click(screen.getByRole('button', { name: /Update Rule/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        pattern: 'mercadona|carrefour',
+        category: 'Supermarkets',
+        tx_type: 'spend',
+        rule_id: 10,
+        priority: 10,
+      });
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. Two-step inline-confirmed Delete Rule
+    fireEvent.click(screen.getByRole('button', { name: 'Delete rule mercadona|carrefour' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm delete rule mercadona|carrefour' }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_delete_category_rule', {
+        rule_id: 10,
+        recategorize: true,
+      });
+      expect(onRefresh).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('triggers server-side category filter via Uncategorized Only button, dropdown, and Top Categories clicks', async () => {
+    const onChangeFilters = vi.fn(async () => {});
+    render(
+      <SpendingTab
+        spending={SAMPLE_SPENDING}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge()}
+        onChangeFilters={onChangeFilters}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Uncategorized Only/i }));
+    await waitFor(() => {
+      expect(onChangeFilters).toHaveBeenCalledWith({
+        window: '90D',
+        include_pending: false,
+        category: 'Uncategorized',
+      });
+    });
+
+    fireEvent.change(screen.getByLabelText('Filter by Category'), { target: { value: 'Dining' } });
+    await waitFor(() => {
+      expect(onChangeFilters).toHaveBeenCalledWith({
+        window: '90D',
+        include_pending: false,
+        category: 'Dining',
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Housing' }));
+    await waitFor(() => {
+      expect(onChangeFilters).toHaveBeenCalledWith({
+        window: '90D',
+        include_pending: false,
+        category: 'Housing',
+      });
+    });
+  });
 });

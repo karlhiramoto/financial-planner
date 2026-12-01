@@ -78,6 +78,17 @@ function buildTaxFiltersArg(f: TaxTabFilters): Record<string, unknown> {
   return out;
 }
 
+function buildSpendingFiltersArg(f: SpendingTabFilters): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    window: f.window,
+    include_pending: f.include_pending,
+  };
+  if (f.category && f.category.trim()) {
+    out.category = f.category.trim();
+  }
+  return out;
+}
+
 const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   { id: 'overview', label: 'Overview', icon: <Landmark size={13} aria-hidden="true" /> },
   { id: 'allocation', label: 'Allocation', icon: <PieChart size={13} aria-hidden="true" /> },
@@ -160,7 +171,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 3;
+export const EXPECTED_SERVER_API_VERSION = 4;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -177,6 +188,9 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_robinhood_complete_auth',
   'app_store_credential',
   'app_update_category_rule',
+  'app_delete_category_rule',
+  'app_categorize_transactions',
+  'app_preview_category_rule',
 ];
 
 export const RESTART_SERVER_GUIDANCE =
@@ -549,12 +563,18 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     if (isPlainObject(data.spending)) {
       const sp = data.spending as unknown as SpendingAnalysisReport;
       setSpending(sp);
-      if (typeof sp.include_pending === 'boolean') {
-        setSpendingFilters((prev) => ({
-          ...prev,
-          include_pending: sp.include_pending,
-        }));
-      }
+      setSpendingFilters((prev) => {
+        const next: SpendingTabFilters = {
+          window: prev.window,
+          include_pending: typeof sp.include_pending === 'boolean' ? sp.include_pending : prev.include_pending,
+        };
+        if (typeof sp.active_category_filter === 'string' && sp.active_category_filter.trim()) {
+          next.category = sp.active_category_filter.trim();
+        } else if (sp.active_category_filter === undefined && prev.category) {
+          next.category = prev.category;
+        }
+        return next;
+      });
     }
     if (isPlainObject(data.real_estate)) {
       setRealEstate(data.real_estate as unknown as RealEstateSummaryReport);
@@ -680,7 +700,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               : tab === 'tax'
                 ? buildTaxFiltersArg(taxFilters)
                 : tab === 'spending'
-                  ? { ...spendingFilters }
+                  ? buildSpendingFiltersArg(spendingFilters)
                   : tab === 'planning'
                     ? planningUserEditedRef.current
                       ? { ...planningFilters }
@@ -953,8 +973,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('load_demo_data', { reset: true });
       planningUserEditedRef.current = false;
+      const clearedSpending = { window: spendingFilters.window, include_pending: spendingFilters.include_pending };
+      setSpendingFilters(clearedSpending);
       setDataMode('demo');
-      await fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+      await fetchTabStateRef.current(
+        activeTabRef.current,
+        currencyRef.current,
+        activeTabRef.current === 'spending' ? clearedSpending : undefined,
+      );
     } catch (err) {
       setErrorBanner({
         message: `Could not load demo dataset: ${err instanceof Error ? err.message : String(err)}`,
@@ -970,8 +996,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('switch_data_mode', { mode: 'live' });
       planningUserEditedRef.current = false;
+      const clearedSpending = { window: spendingFilters.window, include_pending: spendingFilters.include_pending };
+      setSpendingFilters(clearedSpending);
       setDataMode('live');
-      await fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+      await fetchTabStateRef.current(
+        activeTabRef.current,
+        currencyRef.current,
+        activeTabRef.current === 'spending' ? clearedSpending : undefined,
+      );
     } catch (err) {
       setErrorBanner({
         message: `Could not switch to live ledger: ${err instanceof Error ? err.message : String(err)}`,
@@ -1252,7 +1284,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             bridge={bridge}
             onChangeFilters={async (next) => {
               setSpendingFilters(next);
-              await fetchTabState('spending', currency, { ...next });
+              await fetchTabState('spending', currency, buildSpendingFiltersArg(next));
             }}
             onRefresh={() => fetchTabState('spending', currency)}
           />

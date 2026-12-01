@@ -110,6 +110,9 @@ LOCAL_SAFE_TOOLS = {
     "app_robinhood_complete_auth",
     "app_store_credential",
     "app_update_category_rule",
+    "app_delete_category_rule",
+    "app_categorize_transactions",
+    "app_preview_category_rule",
 }
 
 WORKSPACE_MUTATE_CMD_RE = re.compile(

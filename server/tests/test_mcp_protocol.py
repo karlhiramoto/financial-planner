@@ -1546,3 +1546,233 @@ async def test_server_api_version_app_tools_and_live_profile_reload(tmp_path: Pa
     assert runtime.reload_live_profile_if_changed() is False
 
 
+async def test_spending_categorization_app_tools_validation_and_brokerage_protection(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+
+    # Insert synthetic uncategorized banking rows + a pending row into isolated demo DB
+    runtime.repo.upsert_transaction(
+        {
+            "account_id": "demo_eu_checking",
+            "external_tx_id": "test_uncat_1",
+            "booking_date": "2026-11-20",
+            "amount_local": -75.0,
+            "currency": "EUR",
+            "merchant": "COMPRA TARJ. 1111 Demo Ceramic Studio #10",
+            "category": "Uncategorized",
+            "tx_type": "spend",
+            "source": "test",
+        }
+    )
+    runtime.repo.upsert_transaction(
+        {
+            "account_id": "demo_eu_checking",
+            "external_tx_id": "test_uncat_pend",
+            "booking_date": "2026-11-21",
+            "amount_local": -35.0,
+            "currency": "EUR",
+            "merchant": "Demo Pending Merchant",
+            "category": "Uncategorized",
+            "tx_type": "pending",
+            "source": "test",
+        }
+    )
+    tx_by_ext = {t["external_tx_id"]: t for t in runtime.repo.list_transactions()}
+    uncat_id = int(tx_by_ext["test_uncat_1"]["id"])
+    pend_id = int(tx_by_ext["test_uncat_pend"]["id"])
+    brokerage_buy_id = int(tx_by_ext["demo_ira_bnd_drip"]["id"])
+
+    # 1. Brokerage buy transaction MUST be strictly rejected by app_categorize_transactions
+    with pytest.raises(Exception, match="protected brokerage"):
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {"transaction_ids": [brokerage_buy_id], "category": "Shopping"},
+        )
+
+    # 2. Invalid args rejected cleanly
+    for bad_cat_args in (
+        {"transaction_ids": [], "category": "Dining"},
+        {"transaction_ids": [True], "category": "Dining"},
+        {"transaction_ids": [999999], "category": "Dining"},
+        {"transaction_ids": [uncat_id], "category": "   "},
+        {"transaction_ids": [uncat_id], "category": "Bad\nCat"},
+        {"transaction_ids": [uncat_id], "category": "Dining", "tx_type": "buy"},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("app_categorize_transactions", bad_cat_args)
+
+    # 3. Categorizing pending row preserves tx_type='pending' even when tx_type='spend' is passed
+    pend_res = await mcp.call_tool(
+        "app_categorize_transactions",
+        {"transaction_ids": [pend_id], "category": "Shopping", "tx_type": "spend", "lock": True},
+    )
+    assert pend_res.structured_content["updated_count"] == 1
+    assert pend_res.structured_content["skipped_pending_tx_type_count"] == 1
+    refreshed_pend = next(t for t in runtime.repo.list_transactions() if int(t["id"]) == pend_id)
+    assert refreshed_pend["category"] == "Shopping"
+    assert refreshed_pend["tx_type"] == "pending"
+    assert refreshed_pend["category_locked"] == 1
+
+    # 4. Preview + Save rule + Edit rule (pattern change resets stale match) + Delete rule (recategorize)
+    prev = (
+        await mcp.call_tool("app_preview_category_rule", {"pattern": "Demo Ceramic Studio", "window": "ALL"})
+    ).structured_content
+    assert prev["valid"] is True
+    assert prev["match_count"] == 1
+    assert prev["uncategorized_match_count"] == 1
+
+    saved = (
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {"pattern": "Demo Ceramic Studio", "category": "Home Improvement"},
+        )
+    ).structured_content
+    assert saved["status"] == "saved"
+    assert saved["categorized_count"] >= 1
+    rule_id = int(saved["rule_id"])
+
+    # Edit rule to a different pattern -> old matched non-locked row resets to Uncategorized
+    edited = (
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {"rule_id": rule_id, "pattern": "Different Merchant XYZ", "category": "Home Improvement"},
+        )
+    ).structured_content
+    assert edited["rule_id"] == rule_id
+    after_edit = next(t for t in runtime.repo.list_transactions() if int(t["id"]) == uncat_id)
+    assert after_edit["category"] == "Uncategorized"
+
+    # Re-edit back, then delete with recategorize=True
+    await mcp.call_tool(
+        "app_update_category_rule",
+        {"rule_id": rule_id, "pattern": "Demo Ceramic Studio", "category": "Home Improvement"},
+    )
+    deleted = (
+        await mcp.call_tool("app_delete_category_rule", {"rule_id": rule_id, "recategorize": True})
+    ).structured_content
+    assert deleted["status"] == "deleted"
+    assert deleted["reset_count"] == 1
+    after_del = next(t for t in runtime.repo.list_transactions() if int(t["id"]) == uncat_id)
+    assert after_del["category"] == "Uncategorized"
+
+    # Missing rule_id rejected cleanly
+    with pytest.raises(Exception, match="not found"):
+        await mcp.call_tool("app_delete_category_rule", {"rule_id": 99999})
+
+    # 5. Manual categorize + unlock lets new rule reclaim the transaction
+    await mcp.call_tool(
+        "app_categorize_transactions",
+        {"transaction_ids": [uncat_id], "category": "Gifts & Donations", "lock": True},
+    )
+    await mcp.call_tool(
+        "app_update_category_rule",
+        {"pattern": "Demo Ceramic Studio", "category": "Home Improvement"},
+    )
+    locked_row = next(t for t in runtime.repo.list_transactions() if int(t["id"]) == uncat_id)
+    assert locked_row["category"] == "Gifts & Donations"
+
+    unlock_res = (
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {"transaction_ids": [uncat_id], "category": "Uncategorized", "lock": False},
+        )
+    ).structured_content
+    assert unlock_res["locked"] is False
+    assert unlock_res["recategorized_count"] >= 1
+    unlocked_row = next(t for t in runtime.repo.list_transactions() if int(t["id"]) == uncat_id)
+    assert unlocked_row["category"] == "Home Improvement"
+    assert unlocked_row["category_locked"] == 0
+
+    # 6. app_get_dashboard_state(tab="spending", filters={"category": "Home Improvement"}) works cleanly
+    state = (
+        await mcp.call_tool(
+            "app_get_dashboard_state",
+            {"tab": "spending", "filters": {"window": "ALL", "category": "Home Improvement"}},
+        )
+    ).structured_content
+    assert state["spending"]["active_category_filter"] == "Home Improvement"
+    assert state["spending"]["transactions_filtered_count"] == 1
+    assert state["spending"]["transactions"][0]["id"] == uncat_id
+
+    # 7. Locking 'Uncategorized' rejected; Transfer -> Restore (lock=False) -> Save Rule works seamlessly
+    with pytest.raises(Exception, match="Cannot lock 'Uncategorized'"):
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {"transaction_ids": [uncat_id], "category": "Uncategorized", "lock": True},
+        )
+
+    await mcp.call_tool(
+        "app_categorize_transactions",
+        {"transaction_ids": [uncat_id], "category": "Transfer", "tx_type": "transfer", "lock": True},
+    )
+    # Restore with lock=False allows existing rule to reclaim it immediately
+    await mcp.call_tool(
+        "app_categorize_transactions",
+        {"transaction_ids": [uncat_id], "category": "Uncategorized", "tx_type": "spend", "lock": False},
+    )
+    restored_row = next(t for t in runtime.repo.list_transactions() if int(t["id"]) == uncat_id)
+    assert restored_row["tx_type"] == "spend"
+    assert restored_row["category"] == "Home Improvement"
+    assert restored_row["category_locked"] == 0
+
+    # 8. Mixed valid + brokerage batch rolls back atomically; > 500 IDs rejected
+    with pytest.raises(Exception, match="protected brokerage"):
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {"transaction_ids": [uncat_id, brokerage_buy_id], "category": "Dining", "lock": True},
+        )
+    still_home = next(t for t in runtime.repo.list_transactions() if int(t["id"]) == uncat_id)
+    assert still_home["category"] == "Home Improvement"
+
+    with pytest.raises(Exception, match="500"):
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {"transaction_ids": list(range(1, 502)), "category": "Dining"},
+        )
+
+    # 9. Case-insensitive rule upsert preserves custom priority; edit conflict & ReDoS rejected
+    pri_res = (
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {"pattern": "priority_pattern", "category": "Dining", "priority": 15},
+        )
+    ).structured_content
+    pri_rule_id = int(pri_res["rule_id"])
+    upsert_ci = (
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {"pattern": "PRIORITY_PATTERN", "category": "Groceries"},
+        )
+    ).structured_content
+    assert upsert_ci["rule_id"] == pri_rule_id
+    saved_rule = runtime.repo.get_category_rule(pri_rule_id)
+    assert saved_rule is not None
+    assert saved_rule["priority"] == 15
+    assert saved_rule["category"] == "Groceries"
+
+    other_rule_id = int(
+        (
+            await mcp.call_tool(
+                "app_update_category_rule",
+                {"pattern": "another_pattern", "category": "Travel"},
+            )
+        ).structured_content["rule_id"]
+    )
+    with pytest.raises(Exception, match="already exists"):
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {"rule_id": other_rule_id, "pattern": "priority_pattern", "category": "Travel"},
+        )
+    with pytest.raises(Exception, match="Nested quantifiers"):
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {"pattern": "(a+)+b", "category": "Dining"},
+        )
+    for bad_priority in (0, 10001):
+        with pytest.raises(Exception, match="priority"):
+            await mcp.call_tool(
+                "app_update_category_rule",
+                {"pattern": "valid_pat", "category": "Dining", "priority": bad_priority},
+            )
+
+
+
