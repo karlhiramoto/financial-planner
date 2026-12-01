@@ -545,4 +545,138 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
       expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
     });
   });
+
+  it('disables country sync buttons when host serverTools capability is false and clears in-flight sync on host ontoolresult data_mode switch', async () => {
+    const sampleConnections = {
+      data_mode: 'live' as const,
+      imports_dir: '/tmp/imports',
+      ip_preflight_enabled: true,
+      country_groups: {
+        US: { label: 'United States', expected_ip_countries: ['US'] },
+      },
+      institutions: [
+        {
+          id: 'ibkr_us',
+          name: 'IBKR US',
+          connector_type: 'ibkr_flex',
+          country_group: 'US',
+          require_vpn_match: true,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'pending',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          accounts_count: 1,
+          is_fresh_24h: false,
+          has_credentials: true,
+        },
+      ],
+      institutions_by_country: {},
+      gdrive_folders: [],
+      gdrive_standalone_oauth_configured: false,
+      recent_documents: [],
+    };
+
+    // Case 1: serverTools=false disables Sync buttons with clear explanatory title
+    mockState.capabilities = { message: false, updateModelContext: false, openLinks: false, serverTools: false };
+    const { unmount } = render(<App />);
+    const instDisabled = mockState.lastInstance!;
+    await waitFor(() => expect(instDisabled.connect).toHaveBeenCalledTimes(1));
+    act(() => {
+      instDisabled.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          connections: sampleConnections,
+        },
+      });
+    });
+    const disabledSyncBtn = await screen.findByRole('button', { name: /Sync US \(United States\)/i });
+    expect(disabledSyncBtn).toBeDisabled();
+    expect(disabledSyncBtn).toHaveAttribute('title', expect.stringMatching(/server tools are not connected/i));
+    unmount();
+
+    // Case 2: Host-pushed ontoolresult changing data_mode mid-sync clears drawer and drops stale result
+    mockState.capabilities = { message: true, updateModelContext: true, openLinks: true, serverTools: true };
+    let resolveSync!: (value: unknown) => void;
+    const syncPromise = new Promise<unknown>((resolve) => {
+      resolveSync = resolve;
+    });
+    mockState.callServerToolImpl = async (req) => {
+      if (req.name === 'sync_sources') return syncPromise;
+      return {
+        structuredContent: {
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: sampleConnections,
+        },
+      };
+    };
+
+    render(<App />);
+    const instActive = mockState.lastInstance!;
+    await waitFor(() => expect(instActive.connect).toHaveBeenCalledTimes(1));
+    act(() => {
+      instActive.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          connections: sampleConnections,
+        },
+      });
+    });
+
+    const liveSyncBtn = await screen.findByRole('button', { name: /Sync US \(United States\)/i });
+    fireEvent.click(liveSyncBtn);
+    expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'running');
+
+    // Host switches mode to demo mid-sync via ontoolresult
+    act(() => {
+      instActive.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'demo',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          connections: { ...sampleConnections, data_mode: 'demo' },
+        },
+      });
+    });
+    expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument();
+
+    // Stale live sync resolution must be ignored
+    await act(async () => {
+      resolveSync({
+        structuredContent: {
+          overall_status: 'ok',
+          detected_ip_country: 'US',
+          results: [
+            {
+              institution_id: 'ibkr_us',
+              status: 'ok',
+              accounts_updated: 1,
+              holdings_updated: 0,
+              transactions_added: 0,
+              documents_ingested: 0,
+              warnings: [],
+              error: null,
+              synced_at: '2026-12-01T20:00:00Z',
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument();
+  });
 });

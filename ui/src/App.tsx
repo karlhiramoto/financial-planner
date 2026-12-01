@@ -24,6 +24,7 @@ import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
 import { SpendingTab } from './components/SpendingTab';
+import { SyncStatusDrawer, parseSyncResponse } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
 import {
   AccumulationPlanReport,
@@ -38,6 +39,8 @@ import {
   RebalancingPlan,
   SpendingAnalysisReport,
   SpendingTabFilters,
+  SyncSessionState,
+  SyncTargetPreview,
   TabId,
   TaxLossHarvestingReport,
   TaxPlanSimulation,
@@ -389,6 +392,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [profileReloadWarning, setProfileReloadWarning] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [lastRefreshedAtByTab, setLastRefreshedAtByTab] = useState<Partial<Record<TabId, string>>>({});
+  const [syncSession, setSyncSession] = useState<SyncSessionState | null>(null);
+  const [syncDrawerExpanded, setSyncDrawerExpanded] = useState<boolean>(true);
 
   const refreshDescId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -401,6 +406,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const staleNoticeDismissedRef = useRef<boolean>(false);
   const activeTabRef = useRef<TabId>(activeTab);
   const currencyRef = useRef<CurrencyCode>(currency);
+  const dataModeRef = useRef<'demo' | 'live'>(dataMode);
+  const connectionsRef = useRef<ConnectionsPayload | null>(connections);
+  const syncSeqRef = useRef<number>(0);
+  const syncInFlightRef = useRef<boolean>(false);
+  const syncTriggerRef = useRef<HTMLButtonElement | null>(null);
   const currencyInitializedRef = useRef<boolean>(Boolean(initialState?.currency));
   const connectedRef = useRef<boolean>(Boolean(testBridge));
   const serverToolsAvailableRef = useRef<boolean>(Boolean(testBridge));
@@ -430,12 +440,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
+  dataModeRef.current = dataMode;
+  connectionsRef.current = connections;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  const clearSyncSession = useCallback(() => {
+    syncSeqRef.current += 1;
+    syncInFlightRef.current = false;
+    syncTriggerRef.current = null;
+    if (mountedRef.current) {
+      setSyncSession(null);
+    }
   }, []);
 
   const clearManualRefresh = useCallback(() => {
@@ -504,24 +525,35 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     [updateStaleServerNotice],
   );
 
-  const applyPayload = useCallback((data: Record<string, unknown>) => {
-    if (isTabId(data.active_tab)) {
-      activeTabRef.current = data.active_tab;
-      setActiveTab(data.active_tab);
-    }
-    if (data.currency === 'USD' || data.currency === 'EUR') {
-      currencyRef.current = data.currency;
-      currencyInitializedRef.current = true;
-      setCurrency(data.currency);
-    }
-    if (data.data_mode === 'demo' || data.data_mode === 'live') setDataMode(data.data_mode);
-    if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
-    if (isPlainObject(data.rebalancing)) {
-      const r = data.rebalancing as unknown as RebalancingPlan;
-      setRebalancing(r);
-      setAllocationFilters({ contribution_usd: r.contribution_usd, mode: r.mode });
-    }
-    if (isPlainObject(data.connections)) setConnections(data.connections as unknown as ConnectionsPayload);
+  const applyPayload = useCallback(
+    (data: Record<string, unknown>) => {
+      if (isTabId(data.active_tab)) {
+        activeTabRef.current = data.active_tab;
+        setActiveTab(data.active_tab);
+      }
+      if (data.currency === 'USD' || data.currency === 'EUR') {
+        currencyRef.current = data.currency;
+        currencyInitializedRef.current = true;
+        setCurrency(data.currency);
+      }
+      if (data.data_mode === 'demo' || data.data_mode === 'live') {
+        if (data.data_mode !== dataModeRef.current) {
+          dataModeRef.current = data.data_mode;
+          clearSyncSession();
+        }
+        setDataMode(data.data_mode);
+      }
+      if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
+      if (isPlainObject(data.rebalancing)) {
+        const r = data.rebalancing as unknown as RebalancingPlan;
+        setRebalancing(r);
+        setAllocationFilters({ contribution_usd: r.contribution_usd, mode: r.mode });
+      }
+      if (isPlainObject(data.connections)) {
+        const conn = data.connections as unknown as ConnectionsPayload;
+        connectionsRef.current = conn;
+        setConnections(conn);
+      }
     if (isPlainObject(data.analyst)) {
       const perf = data.analyst as unknown as PortfolioPerformance;
       setAnalyst(perf);
@@ -604,7 +636,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }));
       }
     }
-  }, []);
+    },
+    [clearSyncSession],
+  );
 
   const bridge: HostBridge = useMemo(() => {
     if (testBridge) {
@@ -953,6 +987,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('load_demo_data', { reset: true });
       planningUserEditedRef.current = false;
+      dataModeRef.current = 'demo';
+      clearSyncSession();
       setDataMode('demo');
       await fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
     } catch (err) {
@@ -970,6 +1006,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('switch_data_mode', { mode: 'live' });
       planningUserEditedRef.current = false;
+      dataModeRef.current = 'live';
+      clearSyncSession();
       setDataMode('live');
       await fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
     } catch (err) {
@@ -981,6 +1019,162 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       });
     }
   };
+
+  const handleRunCountrySync = useCallback(
+    async (country: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
+      if (syncInFlightRef.current) {
+        return;
+      }
+      const conn = connectionsRef.current;
+      const countryCode = country.trim();
+      const countryUpper = countryCode.toUpperCase();
+      const matchedGroupEntry = Object.entries(conn?.country_groups ?? {}).find(
+        ([code]) => code.trim().toUpperCase() === countryUpper,
+      );
+      const countryLabel = matchedGroupEntry?.[1]?.label ?? countryCode;
+      const ipPreflightEnabled = Boolean(conn?.ip_preflight_enabled);
+
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        const now = Date.now();
+        const seq = ++syncSeqRef.current;
+        syncTriggerRef.current = triggerEl ?? null;
+        setSyncSession({
+          id: seq,
+          phase: 'error',
+          country: countryCode,
+          countryLabel,
+          force,
+          ipPreflightEnabled,
+          startedAtMs: now,
+          finishedAtMs: now,
+          targets: [],
+          overallStatus: null,
+          detectedIpCountry: null,
+          results: [],
+          errorMessage: !connectedRef.current
+            ? 'Sync unavailable: dashboard is not connected to the MCP host.'
+            : 'Sync unavailable: host server tools are disabled.',
+        });
+        setSyncDrawerExpanded(true);
+        return;
+      }
+
+      const targets: SyncTargetPreview[] = (conn?.institutions ?? [])
+        .filter((inst) => inst.enabled && inst.country_group.trim().toUpperCase() === countryUpper)
+        .map((inst) => ({
+          institution_id: inst.id,
+          name: inst.name,
+          connector_type: inst.connector_type,
+          is_fresh_24h: inst.is_fresh_24h,
+          require_vpn_match: inst.require_vpn_match,
+          has_credentials: inst.has_credentials,
+        }));
+
+      const seq = ++syncSeqRef.current;
+      const startMode = dataModeRef.current;
+      const startedAtMs = Date.now();
+      syncInFlightRef.current = true;
+      syncTriggerRef.current = triggerEl ?? null;
+
+      setSyncSession({
+        id: seq,
+        phase: 'running',
+        country: countryCode,
+        countryLabel,
+        force,
+        ipPreflightEnabled,
+        startedAtMs,
+        finishedAtMs: null,
+        targets,
+        overallStatus: null,
+        detectedIpCountry: null,
+        results: [],
+        errorMessage: null,
+      });
+      setSyncDrawerExpanded(true);
+
+      let shouldRefresh = false;
+      try {
+        const res = await bridge.callServerTool('sync_sources', {
+          country: countryCode,
+          force,
+        });
+        if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
+          return;
+        }
+        const parsed = parseSyncResponse(res);
+        const finishedAtMs = Date.now();
+        syncInFlightRef.current = false;
+        setSyncSession((prev) =>
+          prev && prev.id === seq
+            ? {
+                ...prev,
+                phase: 'completed',
+                finishedAtMs,
+                overallStatus: parsed.overallStatus,
+                detectedIpCountry: parsed.detectedIpCountry,
+                results: parsed.results,
+                errorMessage: null,
+              }
+            : prev,
+        );
+        shouldRefresh = true;
+      } catch (err) {
+        if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
+          return;
+        }
+        const finishedAtMs = Date.now();
+        syncInFlightRef.current = false;
+        setSyncSession((prev) =>
+          prev && prev.id === seq
+            ? {
+                ...prev,
+                phase: 'error',
+                finishedAtMs,
+                errorMessage: err instanceof Error ? err.message : String(err),
+              }
+            : prev,
+        );
+      } finally {
+        if (syncSeqRef.current === seq) {
+          syncInFlightRef.current = false;
+        }
+      }
+
+      if (
+        shouldRefresh &&
+        mountedRef.current &&
+        syncSeqRef.current === seq &&
+        dataModeRef.current === startMode
+      ) {
+        const effectiveCcy = currencyInitializedRef.current ? currencyRef.current : null;
+        await fetchTabStateRef.current(activeTabRef.current, effectiveCcy);
+      }
+    },
+    [bridge],
+  );
+
+  const handleDismissSyncDrawer = useCallback(() => {
+    if (syncInFlightRef.current) return;
+    setSyncSession(null);
+    const trigger = syncTriggerRef.current;
+    syncTriggerRef.current = null;
+    queueMicrotask(() => {
+      if (trigger && trigger.isConnected && !trigger.disabled) {
+        trigger.focus();
+      } else {
+        refreshButtonRef.current?.focus();
+      }
+    });
+  }, []);
+
+  const institutionNames = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const inst of connections?.institutions ?? []) {
+      map[inst.id] = inst.name;
+    }
+    return map;
+  }, [connections]);
 
   const activeTabHasData =
     (activeTab === 'overview' && Boolean(netWorth)) ||
@@ -1210,6 +1404,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           <ConnectionsTab
             connections={connections}
             bridge={bridge}
+            canSync={connected && canCallServerTools}
+            syncingCountry={syncSession?.phase === 'running' ? syncSession.country : null}
+            onSyncCountry={handleRunCountrySync}
             onRefresh={() => fetchTabState('connections', currency)}
             onLoadDemo={handleLoadDemo}
             onSwitchToLive={handleSwitchToLive}
@@ -1277,6 +1474,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           />
         )}
       </main>
+
+      {syncSession && (
+        <SyncStatusDrawer
+          session={syncSession}
+          expanded={syncDrawerExpanded}
+          institutionNames={institutionNames}
+          onToggleExpanded={() => setSyncDrawerExpanded((v) => !v)}
+          onDismiss={handleDismissSyncDrawer}
+        />
+      )}
     </div>
   );
 };

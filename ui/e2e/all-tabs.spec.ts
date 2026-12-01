@@ -225,28 +225,52 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       .poll(async () => (await getState()).openedLinks.map((l) => l.url))
       .toContain('https://drive.google.com/file/d/DEMO_DRIVE_FILE_001/view');
 
-    // Offline VPN pre-flight: fresh (<24h) US sources skip cleanly without Force refresh,
-    // then Force refresh under IP=DE triggers blocked_vpn + vpn_mismatch badges,
-    // and switching IP=US recovers cleanly to ok.
+    // Offline VPN pre-flight: fresh (<24h) US sources skip cleanly without Force refresh
+    // inside the sticky bottom Sync Status Drawer, then Force refresh under IP=DE triggers
+    // VPN Blocked + vpn_mismatch badges, and switching IP=US recovers cleanly to Synced + ok.
     const syncCard = panel.locator('.fp-card', { hasText: 'VPN-Safe On-Demand Sync' });
+    const syncDrawer = frame.getByTestId('sync-status-drawer');
     await setVpnCountry(request, 'DE');
     await frame.getByRole('button', { name: /Sync US/i }).click();
-    await expect(syncCard.locator('[role="status"]')).toContainText('finished with status: ok');
-    await expect(syncCard.locator('[role="status"]')).toContainText('Detected IP: DE');
+    await expect(syncDrawer).toHaveAttribute('data-sync-phase', 'completed');
+    await expect(syncDrawer).toHaveAttribute('data-sync-tone', 'info');
+    await expect(syncDrawer.locator('[role="status"]')).toContainText('all sources fresh (<24h)');
+    await expect(syncDrawer.getByTestId('sync-detected-ip')).toHaveText('IP: DE');
+    await expect(syncDrawer.getByTestId('sync-drawer-body')).toContainText('Skipped (<24h)');
 
     await frame.getByLabel(/Force refresh/i).check();
     await frame.getByRole('button', { name: /Sync US/i }).click();
-    await expect(syncCard.locator('[role="status"]')).toContainText('blocked_vpn');
-    await expect(syncCard.locator('[role="status"]')).toContainText('Detected IP: DE');
+    await expect(syncDrawer).toHaveAttribute('data-sync-phase', 'completed');
+    await expect(syncDrawer).toHaveAttribute('data-sync-tone', 'danger');
+    await expect(syncDrawer.locator('[role="alert"]')).toContainText('blocked by VPN');
+    await expect(syncDrawer.getByTestId('sync-detected-ip')).toHaveText('IP: DE');
+    await expect(syncDrawer.getByTestId('sync-drawer-body')).toContainText('VPN Blocked');
     await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText(
       'vpn_mismatch',
     );
 
     await setVpnCountry(request, 'US');
     await frame.getByRole('button', { name: /Sync US/i }).click();
-    await expect(syncCard.locator('[role="status"]')).toContainText('finished with status: ok');
-    await expect(syncCard.locator('[role="status"]')).toContainText('Detected IP: US');
+    await expect(syncDrawer).toHaveAttribute('data-sync-phase', 'completed');
+    await expect(syncDrawer).toHaveAttribute('data-sync-tone', 'ok');
+    await expect(syncDrawer.locator('[role="status"]')).toContainText('Sync US complete');
+    await expect(syncDrawer.getByTestId('sync-detected-ip')).toHaveText('IP: US');
+    await expect(syncDrawer.getByTestId('sync-drawer-body')).toContainText('Synced');
     await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText('ok');
+
+    // Sync Status Drawer persists across tab switches, collapses/expands, and dismisses cleanly
+    await frame.getByRole('tab', { name: 'Overview' }).click();
+    await assertTabHealthy(frame, 'overview');
+    await expect(syncDrawer).toBeVisible();
+    await expect(syncDrawer).toContainText('Sync US complete');
+    await syncDrawer.getByRole('button', { name: 'Collapse sync details' }).click();
+    await expect(syncDrawer.getByTestId('sync-drawer-body')).toHaveCount(0);
+    await syncDrawer.getByRole('button', { name: 'Expand sync details' }).click();
+    await expect(syncDrawer.getByTestId('sync-drawer-body')).toBeVisible();
+    await syncDrawer.getByRole('button', { name: 'Dismiss sync status' }).click();
+    await expect(syncDrawer).toHaveCount(0);
+    await frame.getByRole('tab', { name: 'Connections' }).click();
+    await assertTabHealthy(frame, 'connections');
 
     // Add Drive folder error surfacing on bad ID, then valid Add & Unlink
     const folderInput = frame.getByLabel('Google Drive folder URL or ID');
