@@ -187,6 +187,7 @@ interface Props {
   connections: ConnectionsPayload | null;
   bridge: HostBridge;
   canSync: boolean;
+  syncPending: boolean;
   syncingCountry: string | null;
   onSyncCountry: (
     country: string,
@@ -209,6 +210,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   connections,
   bridge,
   canSync,
+  syncPending,
   syncingCountry,
   onSyncCountry,
   onRefresh,
@@ -1495,12 +1497,14 @@ export const ConnectionsTab: React.FC<Props> = ({
                 key={code}
                 type="button"
                 className={`fp-btn ${code === 'GLOBAL' ? 'fp-btn--primary' : ''}`}
-                disabled={!canSync || syncingCountry !== null}
+                disabled={!canSync || syncPending || syncingCountry !== null}
                 aria-busy={isSyncingThis || undefined}
                 title={
                   !canSync
                     ? 'Sync unavailable: host server tools are not connected.'
-                    : undefined
+                    : syncPending && syncingCountry === null
+                      ? 'Waiting for the previous sync request to finish.'
+                      : undefined
                 }
                 onClick={(e) => runCountrySync(code, e.currentTarget)}
               >
@@ -1518,6 +1522,11 @@ export const ConnectionsTab: React.FC<Props> = ({
             Force refresh (&lt;24h)
           </label>
         </div>
+        {syncPending && syncingCountry === null && (
+          <p className="fp-kpi-sub" role="status" style={{ margin: 0 }}>
+            Waiting for the previous sync request to finish…
+          </p>
+        )}
         {feedback && (
           <div
             ref={feedbackRef}

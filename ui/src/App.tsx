@@ -394,6 +394,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [lastRefreshedAtByTab, setLastRefreshedAtByTab] = useState<Partial<Record<TabId, string>>>({});
   const [syncSession, setSyncSession] = useState<SyncSessionState | null>(null);
   const [syncDrawerExpanded, setSyncDrawerExpanded] = useState<boolean>(true);
+  const [isSyncRequestPending, setIsSyncRequestPending] = useState<boolean>(false);
 
   const refreshDescId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -409,7 +410,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const dataModeRef = useRef<'demo' | 'live'>(dataMode);
   const connectionsRef = useRef<ConnectionsPayload | null>(connections);
   const syncSeqRef = useRef<number>(0);
-  const syncInFlightRef = useRef<boolean>(false);
+  const syncSessionRunningRef = useRef<boolean>(false);
+  const pendingSyncCountRef = useRef<number>(0);
   const syncTriggerRef = useRef<HTMLButtonElement | null>(null);
   const currencyInitializedRef = useRef<boolean>(Boolean(initialState?.currency));
   const connectedRef = useRef<boolean>(Boolean(testBridge));
@@ -452,7 +454,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const clearSyncSession = useCallback(() => {
     syncSeqRef.current += 1;
-    syncInFlightRef.current = false;
+    syncSessionRunningRef.current = false;
     syncTriggerRef.current = null;
     if (mountedRef.current) {
       setSyncSession(null);
@@ -1022,7 +1024,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const handleRunCountrySync = useCallback(
     async (country: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
-      if (syncInFlightRef.current) {
+      if (pendingSyncCountRef.current > 0) {
         return;
       }
       const conn = connectionsRef.current;
@@ -1037,6 +1039,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (!connectedRef.current || !serverToolsAvailableRef.current) {
         const now = Date.now();
         const seq = ++syncSeqRef.current;
+        syncSessionRunningRef.current = false;
         syncTriggerRef.current = triggerEl ?? null;
         setSyncSession({
           id: seq,
@@ -1073,28 +1076,31 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       const seq = ++syncSeqRef.current;
       const startMode = dataModeRef.current;
       const startedAtMs = Date.now();
-      syncInFlightRef.current = true;
-      syncTriggerRef.current = triggerEl ?? null;
-
-      setSyncSession({
-        id: seq,
-        phase: 'running',
-        country: countryCode,
-        countryLabel,
-        force,
-        ipPreflightEnabled,
-        startedAtMs,
-        finishedAtMs: null,
-        targets,
-        overallStatus: null,
-        detectedIpCountry: null,
-        results: [],
-        errorMessage: null,
-      });
-      setSyncDrawerExpanded(true);
-
       let shouldRefresh = false;
+
+      pendingSyncCountRef.current += 1;
       try {
+        setIsSyncRequestPending(true);
+        syncSessionRunningRef.current = true;
+        syncTriggerRef.current = triggerEl ?? null;
+
+        setSyncSession({
+          id: seq,
+          phase: 'running',
+          country: countryCode,
+          countryLabel,
+          force,
+          ipPreflightEnabled,
+          startedAtMs,
+          finishedAtMs: null,
+          targets,
+          overallStatus: null,
+          detectedIpCountry: null,
+          results: [],
+          errorMessage: null,
+        });
+        setSyncDrawerExpanded(true);
+
         const res = await bridge.callServerTool('sync_sources', {
           country: countryCode,
           force,
@@ -1102,9 +1108,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
           return;
         }
+        // The server call resolved and may have already mutated the local ledger even if
+        // the response payload is incomplete/prose-only, so always refresh the active tab.
+        shouldRefresh = true;
         const parsed = parseSyncResponse(res);
         const finishedAtMs = Date.now();
-        syncInFlightRef.current = false;
+        syncSessionRunningRef.current = false;
         setSyncSession((prev) =>
           prev && prev.id === seq
             ? {
@@ -1118,13 +1127,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               }
             : prev,
         );
-        shouldRefresh = true;
       } catch (err) {
         if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
           return;
         }
         const finishedAtMs = Date.now();
-        syncInFlightRef.current = false;
+        syncSessionRunningRef.current = false;
         setSyncSession((prev) =>
           prev && prev.id === seq
             ? {
@@ -1136,8 +1144,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             : prev,
         );
       } finally {
+        pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
+        if (pendingSyncCountRef.current === 0 && mountedRef.current) {
+          setIsSyncRequestPending(false);
+        }
         if (syncSeqRef.current === seq) {
-          syncInFlightRef.current = false;
+          syncSessionRunningRef.current = false;
         }
       }
 
@@ -1155,7 +1167,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   );
 
   const handleDismissSyncDrawer = useCallback(() => {
-    if (syncInFlightRef.current) return;
+    if (syncSessionRunningRef.current) return;
     setSyncSession(null);
     const trigger = syncTriggerRef.current;
     syncTriggerRef.current = null;
@@ -1172,6 +1184,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     const map: Record<string, string> = {};
     for (const inst of connections?.institutions ?? []) {
       map[inst.id] = inst.name;
+    }
+    return map;
+  }, [connections]);
+
+  const institutionConnectors = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const inst of connections?.institutions ?? []) {
+      map[inst.id] = inst.connector_type;
     }
     return map;
   }, [connections]);
@@ -1405,6 +1425,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             connections={connections}
             bridge={bridge}
             canSync={connected && canCallServerTools}
+            syncPending={isSyncRequestPending}
             syncingCountry={syncSession?.phase === 'running' ? syncSession.country : null}
             onSyncCountry={handleRunCountrySync}
             onRefresh={() => fetchTabState('connections', currency)}
@@ -1480,6 +1501,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           session={syncSession}
           expanded={syncDrawerExpanded}
           institutionNames={institutionNames}
+          institutionConnectors={institutionConnectors}
           onToggleExpanded={() => setSyncDrawerExpanded((v) => !v)}
           onDismiss={handleDismissSyncDrawer}
         />

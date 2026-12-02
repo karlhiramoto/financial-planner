@@ -4,6 +4,8 @@ import { App, EXPECTED_SERVER_API_VERSION, REQUIRED_APP_TOOLS } from '../App';
 import {
   deriveSyncTone,
   formatSyncDuration,
+  isManualConnectorType,
+  isManualOnlyResult,
   parseSyncResponse,
 } from '../components/SyncStatusDrawer';
 import { ConnectionsPayload, HostBridge, NetWorthSummary, SyncSessionState } from '../types';
@@ -384,6 +386,79 @@ describe('SyncStatusDrawer pure helpers', () => {
     ).toBe('ok');
   });
 
+  it('distinguishes manual/no-driver connectors from real auth errors in isManualOnlyResult and deriveSyncTone', () => {
+    expect(isManualConnectorType('browser_fallback')).toBe(true);
+    expect(isManualConnectorType('manual')).toBe(true);
+    expect(isManualConnectorType('sheets_bootstrap')).toBe(true);
+    expect(isManualConnectorType('gdrive_folder')).toBe(true);
+    expect(isManualConnectorType('ibkr_flex')).toBe(false);
+
+    const manualNoDriver = {
+      institution_id: 'trowe',
+      status: 'needs_consent' as const,
+      accounts_updated: 0,
+      holdings_updated: 0,
+      transactions_added: 0,
+      documents_ingested: 0,
+      warnings: [
+        "Connector driver 'browser_fallback' is not yet active in this phase or requires statement/browser sync.",
+      ],
+      error: null,
+      synced_at: '',
+    };
+    const manualWithRealError = {
+      ...manualNoDriver,
+      error: 'OAuth token revoked',
+    };
+    const realAuthNeeded = {
+      institution_id: 'rh',
+      status: 'needs_consent' as const,
+      accounts_updated: 0,
+      holdings_updated: 0,
+      transactions_added: 0,
+      documents_ingested: 0,
+      warnings: ['Authorize Robinhood OAuth'],
+      error: null,
+      synced_at: '',
+    };
+    const syncedOk = {
+      institution_id: 'ibkr',
+      status: 'ok' as const,
+      accounts_updated: 1,
+      holdings_updated: 2,
+      transactions_added: 0,
+      documents_ingested: 0,
+      warnings: [],
+      error: null,
+      synced_at: '',
+    };
+    const skippedFresh = {
+      institution_id: 'schwab',
+      status: 'skipped_fresh' as const,
+      accounts_updated: 0,
+      holdings_updated: 0,
+      transactions_added: 0,
+      documents_ingested: 0,
+      warnings: ['Fresh'],
+      error: null,
+      synced_at: '',
+    };
+
+    // Warning regex fallback works even when connectorType is absent
+    expect(isManualOnlyResult(manualNoDriver, null)).toBe(true);
+    // Non-empty error prevents misclassifying a future driver's auth failure as neutral Manual
+    expect(isManualOnlyResult(manualWithRealError, 'gdrive_folder')).toBe(false);
+    expect(isManualOnlyResult(realAuthNeeded, 'robinhood_mcp')).toBe(false);
+
+    // Mixed tone matrix
+    expect(deriveSyncTone(makeSession({ results: [syncedOk, manualNoDriver] }))).toBe('ok');
+    expect(deriveSyncTone(makeSession({ results: [skippedFresh, manualNoDriver] }))).toBe('info');
+    expect(deriveSyncTone(makeSession({ results: [manualNoDriver, realAuthNeeded] }))).toBe('warn');
+    expect(
+      deriveSyncTone(makeSession({ results: [manualWithRealError] }), { trowe: 'gdrive_folder' }),
+    ).toBe('warn');
+  });
+
   it('formats live and completed sync durations cleanly including the 59.95s rounding boundary', () => {
     expect(formatSyncDuration(-50, true)).toBe('0s');
     expect(formatSyncDuration(4200, true)).toBe('4s');
@@ -455,7 +530,8 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     // Immediate running drawer with instant preview of enabled targets (excluding disabled_us)
     const drawer = screen.getByTestId('sync-status-drawer');
     expect(drawer).toHaveAttribute('data-sync-phase', 'running');
-    expect(drawer).toHaveAttribute('aria-busy', 'true');
+    // Outer drawer section must NOT set aria-busy so live-region updates are never suppressed by NVDA/JAWS
+    expect(drawer).not.toHaveAttribute('aria-busy');
     expect(syncUsBtn).toBeDisabled();
     expect(syncUsBtn).toHaveAttribute('aria-busy', 'true');
     expect(within(drawer).getByText(/Syncing US \(United States\)/i)).toBeInTheDocument();
@@ -465,6 +541,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     expect(within(drawer).queryByRole('button', { name: 'Dismiss sync status' })).not.toBeInTheDocument();
 
     const body = within(drawer).getByTestId('sync-drawer-body');
+    expect(body).toHaveAttribute('aria-busy', 'true');
     expect(within(body).getByText('Interactive Brokers US')).toBeInTheDocument();
     expect(within(body).getByText('Syncing…')).toBeInTheDocument();
     expect(within(body).getByText('Charles Schwab US')).toBeInTheDocument();
@@ -538,6 +615,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     const completedDrawer = screen.getByTestId('sync-status-drawer');
     expect(completedDrawer).toHaveAttribute('data-sync-phase', 'completed');
     expect(completedDrawer).toHaveAttribute('data-sync-tone', 'warn');
+    expect(within(completedDrawer).getByTestId('sync-drawer-body')).not.toHaveAttribute('aria-busy');
     expect(within(completedDrawer).getByTestId('sync-detected-ip')).toHaveTextContent('IP: US');
     expect(within(completedDrawer).getByTestId('sync-duration')).toHaveTextContent('3.5s');
     expect(within(completedDrawer).getByText(/Sync US — action needed/i)).toBeInTheDocument();
@@ -710,7 +788,14 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument();
     });
 
-    // Late resolution from the old Live sync must be ignored
+    // While the prior Live sync request is still pending on the server, Sync buttons remain gated
+    // with a visible status hint to prevent overlapping concurrent sync_sources calls.
+    const syncUsWhilePending = screen.getByRole('button', { name: /Sync US \(United States\)/i });
+    expect(syncUsWhilePending).toBeDisabled();
+    expect(syncUsWhilePending).toHaveAttribute('title', expect.stringMatching(/previous sync request/i));
+    expect(screen.getByText(/Waiting for the previous sync request to finish/i)).toBeInTheDocument();
+
+    // Late resolution from the old Live sync must be ignored, and settling re-enables Sync buttons
     await act(async () => {
       resolveLiveSync({
         overall_status: 'ok',
@@ -729,6 +814,59 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
           },
         ],
       });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Waiting for the previous sync request to finish/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Sync US \(United States\)/i })).not.toBeDisabled();
+  });
+
+  it('clears pending sync gate cleanly when a stale in-flight sync rejects after switching data modes', async () => {
+    let rejectDemoSync!: (reason?: unknown) => void;
+    const demoSyncPromise = new Promise<Record<string, unknown>>((_, reject) => {
+      rejectDemoSync = reject;
+    });
+
+    const bridge = makeBridge(async (name) => {
+      if (name === 'sync_sources') return demoSyncPromise;
+      if (name === 'switch_data_mode') return { status: 'ok', data_mode: 'live' };
+      if (name === 'app_get_dashboard_state') {
+        return {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          data_mode: 'live',
+          connections: makeConnections({ data_mode: 'live' }),
+        };
+      }
+      return {};
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'demo',
+          connections: makeConnections({ data_mode: 'demo' }),
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Sync US \(United States\)/i }));
+    expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'running');
+
+    // Switch back to Live mid-sync
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Sync US \(United States\)/i })).toBeDisabled();
+
+    // Reject the stale Demo sync -> drawer stays hidden and Sync buttons unlock cleanly
+    await act(async () => {
+      rejectDemoSync(new Error('Cancelled demo sync'));
       await Promise.resolve();
     });
 
@@ -804,10 +942,11 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     expect(screen.getByText(/Check .*Force refresh \(<24h\).* on the Connections tab/i)).toBeInTheDocument();
   });
 
-  it('handles incomplete sync payloads, duplicate institution IDs, Escape-while-running, rapid double-click guard, and post-sync tab refresh failure', async () => {
+  it('handles incomplete sync payloads (still refreshing active tab), duplicate institution IDs, Escape propagation, stable error alert across collapse, rapid double-click guard, and post-sync tab refresh failure', async () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       let syncCalls = 0;
+      let dashboardStateCalls = 0;
       let resolveFirstSync!: (value: Record<string, unknown>) => void;
       const firstSyncPromise = new Promise<Record<string, unknown>>((resolve) => {
         resolveFirstSync = resolve;
@@ -849,6 +988,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
           };
         }
         if (name === 'app_get_dashboard_state') {
+          dashboardStateCalls += 1;
           if (failTabRefresh) {
             throw new Error('Ledger temporarily locked');
           }
@@ -867,16 +1007,19 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
         },
       });
 
+      const outerKeyDown = vi.fn();
       render(
-        <App
-          testBridge={bridge}
-          initialState={{
-            active_tab: 'connections',
-            currency: 'USD',
-            data_mode: 'live',
-            connections: connectionsSameLabel,
-          }}
-        />,
+        <div onKeyDown={outerKeyDown}>
+          <App
+            testBridge={bridge}
+            initialState={{
+              active_tab: 'connections',
+              currency: 'USD',
+              data_mode: 'live',
+              connections: connectionsSameLabel,
+            }}
+          />
+        </div>,
       );
 
       const syncUsBtn = screen.getByRole('button', { name: /Sync US \(US\)/i });
@@ -888,14 +1031,20 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       const drawer = screen.getByTestId('sync-status-drawer');
       // Avoid redundant "Syncing US (US)" when label equals code
       expect(within(drawer).getByText('Syncing US')).toBeInTheDocument();
-      // Scrollable details body is keyboard-focusable
+      // Scrollable details body is keyboard-focusable and carries aria-busy while running
       const body = within(drawer).getByTestId('sync-drawer-body');
       expect(body).toHaveAttribute('tabindex', '0');
+      expect(body).toHaveAttribute('aria-busy', 'true');
 
-      // Pressing Escape while running collapses body without dismissing the drawer
+      // Pressing Escape while running + expanded collapses body and stops propagation
       fireEvent.keyDown(drawer, { key: 'Escape' });
       expect(within(drawer).queryByTestId('sync-drawer-body')).not.toBeInTheDocument();
       expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'running');
+      expect(outerKeyDown).not.toHaveBeenCalled();
+
+      // Pressing Escape while running + ALREADY collapsed must bubble to outer handlers
+      fireEvent.keyDown(drawer, { key: 'Escape' });
+      expect(outerKeyDown).toHaveBeenCalledTimes(1);
 
       // Resolve first sync while post-sync tab refresh rejects
       failTabRefresh = true;
@@ -927,22 +1076,34 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-tone', 'ok');
       expect(screen.getByRole('alert')).toHaveTextContent(/Ledger temporarily locked/i);
 
-      // Second sync returns empty `{}` (prose-only/malformed) -> error state, NOT "no enabled sources"
+      // Second sync returns empty `{}` (prose-only/malformed) -> error state AND still refreshes active tab
       failTabRefresh = false;
+      const callsBeforeIncomplete = dashboardStateCalls;
       fireEvent.click(syncUsBtn);
       await waitFor(() => {
         expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'error');
       });
+      await waitFor(() => {
+        expect(dashboardStateCalls).toBe(callsBeforeIncomplete + 1);
+      });
+
       const errDrawer = screen.getByTestId('sync-status-drawer');
-      expect(within(errDrawer).getByRole('alert')).toHaveTextContent(/Sync US failed/i);
+      const alertNode = within(errDrawer).getByRole('alert');
+      const alertTextWhenExpanded = alertNode.textContent;
+      expect(alertNode).toHaveTextContent(/Sync US failed/i);
+      expect(alertNode).toHaveTextContent(/incomplete sync response.*missing results/i);
       expect(within(errDrawer).getByTestId('sync-error-detail')).toHaveTextContent(
         /incomplete sync response.*missing results/i,
       );
       expect(errDrawer).not.toHaveTextContent(/no enabled sources/i);
-      // When expanded on error, header does not duplicate the full error text
-      expect(within(errDrawer).getByRole('alert')).not.toHaveTextContent(/incomplete sync response/i);
+      expect(within(errDrawer).queryByTestId('sync-error-collapsed')).not.toBeInTheDocument();
+
+      // Collapsing error drawer keeps role="alert" text 100% invariant while showing visual preview outside live region
       fireEvent.click(within(errDrawer).getByRole('button', { name: 'Collapse sync details' }));
-      expect(within(errDrawer).getByRole('alert')).toHaveTextContent(/incomplete sync response/i);
+      expect(within(errDrawer).getByRole('alert').textContent).toBe(alertTextWhenExpanded);
+      const collapsedErr = within(errDrawer).getByTestId('sync-error-collapsed');
+      expect(collapsedErr).toHaveAttribute('aria-hidden', 'true');
+      expect(collapsedErr).toHaveTextContent(/incomplete sync response.*missing results/i);
 
       // Third sync returns duplicate missing institution_ids -> renders cleanly with zero React key errors
       fireEvent.click(syncUsBtn);
@@ -954,5 +1115,197 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it('labels browser_fallback, manual, sheets_bootstrap, and gdrive_folder sources as Manual rather than Syncing or Needs Auth', async () => {
+    let resolveSync!: (value: Record<string, unknown>) => void;
+    const syncPromise = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSync = resolve;
+    });
+
+    const manualConnections = makeConnections({
+      institutions: [
+        {
+          id: 'trowe_401k',
+          name: 'T. Rowe Price 401k',
+          connector_type: 'browser_fallback',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'pending',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://www.troweprice.com',
+          config: {},
+          accounts_count: 1,
+          is_fresh_24h: false,
+          has_credentials: true,
+        },
+        {
+          id: 'manual_pension',
+          name: 'Manual Pension',
+          connector_type: 'manual',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'pending',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          accounts_count: 1,
+          is_fresh_24h: false,
+          has_credentials: true,
+        },
+        {
+          id: 'sheets_legacy',
+          name: 'Legacy Sheets Bootstrap',
+          connector_type: 'sheets_bootstrap',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'pending',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          accounts_count: 1,
+          is_fresh_24h: false,
+          has_credentials: true,
+        },
+        {
+          id: 'gdrive_docs',
+          name: 'Drive Statement Archive',
+          connector_type: 'gdrive_folder',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'pending',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    });
+
+    const bridge = makeBridge(async (name) => {
+      if (name === 'sync_sources') return syncPromise;
+      if (name === 'app_get_dashboard_state') {
+        return {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: manualConnections,
+        };
+      }
+      return {};
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: manualConnections,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Sync US \(United States\)/i }));
+
+    // Running preview labels manual/portal/Drive connectors honestly instead of "Syncing…" or "Needs setup"
+    const drawer = screen.getByTestId('sync-status-drawer');
+    const body = within(drawer).getByTestId('sync-drawer-body');
+    expect(within(body).getByText('Manual / portal download')).toBeInTheDocument();
+    expect(within(body).getAllByText('Manual import')).toHaveLength(2);
+    expect(within(body).getByText('Drive statement sync')).toBeInTheDocument();
+    expect(within(body).queryByText('Syncing…')).not.toBeInTheDocument();
+    expect(within(body).queryByText('Needs setup')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSync({
+        overall_status: 'ok',
+        detected_ip_country: null,
+        results: [
+          {
+            institution_id: 'trowe_401k',
+            status: 'needs_consent',
+            accounts_updated: 0,
+            holdings_updated: 0,
+            transactions_added: 0,
+            documents_ingested: 0,
+            warnings: [
+              "Connector driver 'browser_fallback' is not yet active in this phase or requires statement/browser sync.",
+            ],
+            error: null,
+            synced_at: '2026-12-01T20:00:00Z',
+          },
+          {
+            institution_id: 'manual_pension',
+            status: 'needs_consent',
+            accounts_updated: 0,
+            holdings_updated: 0,
+            transactions_added: 0,
+            documents_ingested: 0,
+            warnings: [
+              "Connector driver 'manual' is not yet active in this phase or requires statement/browser sync.",
+            ],
+            error: null,
+            synced_at: '2026-12-01T20:00:00Z',
+          },
+          {
+            institution_id: 'sheets_legacy',
+            status: 'needs_consent',
+            accounts_updated: 0,
+            holdings_updated: 0,
+            transactions_added: 0,
+            documents_ingested: 0,
+            warnings: [
+              "Connector driver 'sheets_bootstrap' is not yet active in this phase or requires statement/browser sync.",
+            ],
+            error: null,
+            synced_at: '2026-12-01T20:00:00Z',
+          },
+          {
+            institution_id: 'gdrive_docs',
+            status: 'needs_consent',
+            accounts_updated: 0,
+            holdings_updated: 0,
+            transactions_added: 0,
+            documents_ingested: 0,
+            warnings: [
+              "Connector driver 'gdrive_folder' is not yet active in this phase or requires statement/browser sync.",
+            ],
+            error: null,
+            synced_at: '2026-12-01T20:00:00Z',
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+    });
+
+    const completed = screen.getByTestId('sync-status-drawer');
+    expect(completed).toHaveAttribute('data-sync-tone', 'info');
+    expect(within(completed).getByText(/Sync US — manual \/ portal sources only/i)).toBeInTheDocument();
+    expect(within(completed).getByText('4 manual')).toBeInTheDocument();
+    expect(within(completed).queryByText('Needs Auth')).not.toBeInTheDocument();
+    expect(within(completed).getAllByText('Manual')).toHaveLength(4);
   });
 });

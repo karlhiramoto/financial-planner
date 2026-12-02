@@ -665,6 +665,14 @@ textarea:focus-visible {
   min-width: 0;
 }
 
+.fp-sync-live {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
 .fp-sync-headline {
   font-size: 12px;
   font-weight: 700;

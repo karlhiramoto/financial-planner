@@ -38,6 +38,32 @@ const VALID_OVERALL_STATUSES: ReadonlySet<SyncOverallStatus> = new Set([
   'blocked_vpn',
 ]);
 
+/** Connector types without an automated SyncOrchestrator driver (portal/manual/statement sync). */
+const MANUAL_CONNECTOR_TYPES: ReadonlySet<string> = new Set([
+  'browser_fallback',
+  'manual',
+  'sheets_bootstrap',
+  'gdrive_folder',
+]);
+
+const NO_DRIVER_WARNING_RE = /connector driver\s+['"]?[^'"\s]+['"]?\s+is not yet active/i;
+
+export function isManualConnectorType(connectorType?: string | null): boolean {
+  return Boolean(connectorType && MANUAL_CONNECTOR_TYPES.has(connectorType.trim().toLowerCase()));
+}
+
+export function isManualOnlyResult(
+  result: SyncSourceResult,
+  connectorType?: string | null,
+): boolean {
+  return (
+    result.status === 'needs_consent' &&
+    !result.error &&
+    (isManualConnectorType(connectorType) ||
+      result.warnings.some((w) => NO_DRIVER_WARNING_RE.test(w)))
+  );
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
@@ -50,7 +76,7 @@ function toSafeCount(value: unknown): number {
 export function parseSyncResponse(raw: Record<string, unknown>): ParsedSyncResponse {
   if (!isRecord(raw) || !Array.isArray(raw.results)) {
     throw new Error(
-      'Received an incomplete sync response from the MCP server (missing results). Refresh the tab to inspect updated statuses.',
+      'Received an incomplete sync response from the MCP server (missing results). Check the refreshed tab or click Refresh to verify updated statuses.',
     );
   }
 
@@ -111,16 +137,74 @@ export function parseSyncResponse(raw: Record<string, unknown>): ParsedSyncRespo
   return { overallStatus, detectedIpCountry, results };
 }
 
-export function deriveSyncTone(session: SyncSessionState): SyncDrawerTone {
+function resolveResultConnectorType(
+  session: SyncSessionState,
+  institutionId: string,
+  institutionConnectors?: Readonly<Record<string, string>>,
+): string | null {
+  const fromTargets = session.targets.find((t) => t.institution_id === institutionId)?.connector_type;
+  return fromTargets || institutionConnectors?.[institutionId] || null;
+}
+
+interface SyncOutcomeCounts {
+  okCount: number;
+  skippedCount: number;
+  vpnCount: number;
+  errorCount: number;
+  authNeededCount: number;
+  manualOnlyCount: number;
+}
+
+function countSyncOutcomes(
+  session: SyncSessionState,
+  institutionConnectors?: Readonly<Record<string, string>>,
+): SyncOutcomeCounts {
+  let okCount = 0;
+  let skippedCount = 0;
+  let vpnCount = 0;
+  let errorCount = 0;
+  let authNeededCount = 0;
+  let manualOnlyCount = 0;
+
+  for (const r of session.results) {
+    switch (r.status) {
+      case 'ok':
+        okCount += 1;
+        break;
+      case 'skipped_fresh':
+        skippedCount += 1;
+        break;
+      case 'vpn_mismatch':
+        vpnCount += 1;
+        break;
+      case 'error':
+        errorCount += 1;
+        break;
+      case 'needs_consent': {
+        const connType = resolveResultConnectorType(session, r.institution_id, institutionConnectors);
+        if (isManualOnlyResult(r, connType)) {
+          manualOnlyCount += 1;
+        } else {
+          authNeededCount += 1;
+        }
+        break;
+      }
+    }
+  }
+
+  return { okCount, skippedCount, vpnCount, errorCount, authNeededCount, manualOnlyCount };
+}
+
+export function deriveSyncTone(
+  session: SyncSessionState,
+  institutionConnectors?: Readonly<Record<string, string>>,
+): SyncDrawerTone {
   if (session.phase === 'running') return 'running';
   if (session.phase === 'error') return 'danger';
 
   const { results, overallStatus } = session;
-  const okCount = results.filter((r) => r.status === 'ok').length;
-  const errorCount = results.filter((r) => r.status === 'error').length;
-  const vpnCount = results.filter((r) => r.status === 'vpn_mismatch').length;
-  const consentCount = results.filter((r) => r.status === 'needs_consent').length;
-  const skippedCount = results.filter((r) => r.status === 'skipped_fresh').length;
+  const { okCount, skippedCount, vpnCount, errorCount, authNeededCount, manualOnlyCount } =
+    countSyncOutcomes(session, institutionConnectors);
 
   if (overallStatus === 'blocked_vpn' || (vpnCount > 0 && okCount === 0)) {
     return 'danger';
@@ -128,13 +212,13 @@ export function deriveSyncTone(session: SyncSessionState): SyncDrawerTone {
   if (errorCount > 0 && okCount === 0) {
     return 'danger';
   }
-  if (overallStatus === 'partial' || errorCount > 0 || vpnCount > 0 || consentCount > 0) {
+  if (overallStatus === 'partial' || errorCount > 0 || vpnCount > 0 || authNeededCount > 0) {
     return 'warn';
   }
   if (results.length === 0) {
     return 'warn';
   }
-  if (okCount === 0 && skippedCount === results.length) {
+  if (okCount === 0 && skippedCount + manualOnlyCount === results.length) {
     return 'info';
   }
   return 'ok';
@@ -176,7 +260,8 @@ function formatResultCounts(r: SyncSourceResult): string | null {
   return null;
 }
 
-function formatStatusLabel(status: SyncItemStatus): string {
+function formatStatusLabel(status: SyncItemStatus, isManual: boolean): string {
+  if (isManual) return 'Manual';
   switch (status) {
     case 'ok':
       return 'Synced';
@@ -191,7 +276,8 @@ function formatStatusLabel(status: SyncItemStatus): string {
   }
 }
 
-function badgeClassForStatus(status: SyncItemStatus): string {
+function badgeClassForStatus(status: SyncItemStatus, isManual: boolean): string {
+  if (isManual) return 'fp-badge';
   switch (status) {
     case 'ok':
       return 'fp-badge fp-badge--ok';
@@ -206,10 +292,22 @@ function badgeClassForStatus(status: SyncItemStatus): string {
   }
 }
 
+function previewManualLabel(connectorType: string): string {
+  switch (connectorType.trim().toLowerCase()) {
+    case 'browser_fallback':
+      return 'Manual / portal download';
+    case 'gdrive_folder':
+      return 'Drive statement sync';
+    default:
+      return 'Manual import';
+  }
+}
+
 interface SyncStatusDrawerProps {
   session: SyncSessionState;
   expanded: boolean;
   institutionNames: Readonly<Record<string, string>>;
+  institutionConnectors?: Readonly<Record<string, string>>;
   onToggleExpanded: () => void;
   onDismiss: () => void;
 }
@@ -218,6 +316,7 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
   session,
   expanded,
   institutionNames,
+  institutionConnectors,
   onToggleExpanded,
   onDismiss,
 }) => {
@@ -235,7 +334,7 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
     };
   }, [session.id, session.phase]);
 
-  const tone = deriveSyncTone(session);
+  const tone = deriveSyncTone(session, institutionConnectors);
   const isRunning = session.phase === 'running';
   const isErrorTone = tone === 'danger';
   const elapsedMs = isRunning
@@ -243,13 +342,12 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
     : Math.max(0, (session.finishedAtMs ?? session.startedAtMs) - session.startedAtMs);
   const durationLabel = formatSyncDuration(elapsedMs, isRunning);
 
-  const okCount = session.results.filter((r) => r.status === 'ok').length;
-  const skippedCount = session.results.filter((r) => r.status === 'skipped_fresh').length;
-  const consentCount = session.results.filter((r) => r.status === 'needs_consent').length;
-  const vpnCount = session.results.filter((r) => r.status === 'vpn_mismatch').length;
-  const errorCount = session.results.filter((r) => r.status === 'error').length;
+  const { okCount, skippedCount, vpnCount, errorCount, authNeededCount, manualOnlyCount } =
+    countSyncOutcomes(session, institutionConnectors);
   const allSkippedFresh =
     session.phase === 'completed' && session.results.length > 0 && skippedCount === session.results.length;
+  const allManualOnly =
+    session.phase === 'completed' && session.results.length > 0 && manualOnlyCount === session.results.length;
 
   let headline = '';
   let subSummary = '';
@@ -266,9 +364,7 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
         : `${session.targets.length} enabled source${session.targets.length === 1 ? '' : 's'}`;
   } else if (session.phase === 'error') {
     headline = `Sync ${session.country} failed`;
-    subSummary = expanded
-      ? 'See error details below.'
-      : session.errorMessage || 'Sync request failed.';
+    subSummary = '';
   } else {
     if (session.overallStatus === 'blocked_vpn' || (vpnCount > 0 && okCount === 0)) {
       headline = `Sync ${session.country} blocked by VPN`;
@@ -278,10 +374,14 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
       headline = `Sync ${session.country} completed with issues`;
     } else if (session.results.length === 0) {
       headline = `Sync ${session.country} — no enabled sources`;
-    } else if (consentCount > 0) {
+    } else if (authNeededCount > 0) {
       headline = `Sync ${session.country} — action needed`;
     } else if (allSkippedFresh) {
       headline = `Sync ${session.country} — all sources fresh (<24h)`;
+    } else if (allManualOnly) {
+      headline = `Sync ${session.country} — manual / portal sources only`;
+    } else if (okCount === 0 && skippedCount + manualOnlyCount === session.results.length) {
+      headline = `Sync ${session.country} — up to date`;
     } else {
       headline = `Sync ${session.country} complete`;
     }
@@ -289,7 +389,8 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
     const breakdown: string[] = [];
     if (okCount > 0) breakdown.push(`${okCount} synced`);
     if (skippedCount > 0) breakdown.push(`${skippedCount} skipped (<24h)`);
-    if (consentCount > 0) breakdown.push(`${consentCount} needs auth`);
+    if (manualOnlyCount > 0) breakdown.push(`${manualOnlyCount} manual`);
+    if (authNeededCount > 0) breakdown.push(`${authNeededCount} needs auth`);
     if (vpnCount > 0) breakdown.push(`${vpnCount} VPN blocked`);
     if (errorCount > 0) breakdown.push(`${errorCount} error${errorCount === 1 ? '' : 's'}`);
     subSummary = breakdown.join(' · ');
@@ -331,18 +432,21 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     if (e.key !== 'Escape') return;
-    e.stopPropagation();
     if (isRunning) {
-      if (expanded) onToggleExpanded();
-    } else {
-      onDismiss();
+      if (!expanded) return;
+      e.stopPropagation();
+      onToggleExpanded();
+      return;
     }
+    e.stopPropagation();
+    onDismiss();
   };
+
+  const errorDetailText = session.errorMessage || 'Sync request failed.';
 
   return (
     <section
       aria-label="Sync Status"
-      aria-busy={isRunning || undefined}
       data-testid="sync-status-drawer"
       data-sync-phase={session.phase}
       data-sync-tone={tone}
@@ -359,17 +463,28 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
 
       <div className="fp-sync-drawer-inner">
         <div className="fp-sync-drawer-header">
-          <div
-            key={isErrorTone ? 'alert' : 'status'}
-            role={isErrorTone ? 'alert' : 'status'}
-            aria-live={isErrorTone ? 'assertive' : 'polite'}
-            aria-atomic="true"
-            className="fp-sync-summary"
-          >
+          <div className="fp-sync-summary">
             {renderStatusIcon()}
             <div className="fp-sync-headline-group">
-              <span className="fp-sync-headline">{headline}</span>
-              {subSummary && <span className="fp-sync-sub">{subSummary}</span>}
+              <div
+                key={isErrorTone ? 'alert' : 'status'}
+                role={isErrorTone ? 'alert' : 'status'}
+                aria-live={isErrorTone ? 'assertive' : 'polite'}
+                aria-atomic="true"
+                className="fp-sync-live"
+              >
+                <span className="fp-sync-headline">{headline}</span>
+                {session.phase === 'error' ? (
+                  <span className="fp-sr-only">: {errorDetailText}</span>
+                ) : (
+                  subSummary && <span className="fp-sync-sub">{subSummary}</span>
+                )}
+              </div>
+              {session.phase === 'error' && !expanded && (
+                <span className="fp-sync-sub" aria-hidden="true" data-testid="sync-error-collapsed">
+                  {errorDetailText}
+                </span>
+              )}
             </div>
           </div>
 
@@ -426,6 +541,7 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
             id={bodyId}
             role="region"
             aria-label="Sync details"
+            aria-busy={isRunning || undefined}
             tabIndex={0}
             className="fp-sync-drawer-body"
             data-testid="sync-drawer-body"
@@ -445,8 +561,12 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                   <ul className="fp-sync-list">
                     {session.targets.map((target, idx) => {
                       const willSkip = !session.force && target.is_fresh_24h;
+                      const isManual = isManualConnectorType(target.connector_type);
                       const missingCreds =
-                        !willSkip && !target.has_credentials && target.connector_type !== 'market_data';
+                        !willSkip &&
+                        !isManual &&
+                        !target.has_credentials &&
+                        target.connector_type !== 'market_data';
                       return (
                         <li key={`${target.institution_id}-${idx}`} className="fp-sync-row">
                           <div className="fp-sync-row-main">
@@ -456,7 +576,7 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                             </span>
                             <span
                               className={`fp-badge ${
-                                willSkip
+                                willSkip || isManual
                                   ? ''
                                   : missingCreds
                                     ? 'fp-badge--warn'
@@ -465,9 +585,11 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                             >
                               {willSkip
                                 ? 'Fresh (<24h) · will skip'
-                                : missingCreds
-                                  ? 'Needs setup'
-                                  : 'Syncing…'}
+                                : isManual
+                                  ? previewManualLabel(target.connector_type)
+                                  : missingCreds
+                                    ? 'Needs setup'
+                                    : 'Syncing…'}
                             </span>
                           </div>
                         </li>
@@ -499,6 +621,12 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                   <ul className="fp-sync-list">
                     {session.results.map((item, idx) => {
                       const displayName = resolveName(item.institution_id);
+                      const connType = resolveResultConnectorType(
+                        session,
+                        item.institution_id,
+                        institutionConnectors,
+                      );
+                      const manualResult = isManualOnlyResult(item, connType);
                       const countsText = formatResultCounts(item);
                       return (
                         <li
@@ -516,8 +644,8 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                                 </>
                               )}
                             </span>
-                            <span className={badgeClassForStatus(item.status)}>
-                              {formatStatusLabel(item.status)}
+                            <span className={badgeClassForStatus(item.status, manualResult)}>
+                              {formatStatusLabel(item.status, manualResult)}
                             </span>
                           </div>
                           {countsText && <div className="fp-sync-row-counts">{countsText}</div>}
@@ -537,7 +665,7 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
 
             {session.phase === 'error' && (
               <div className="fp-sync-row-error" data-testid="sync-error-detail">
-                {session.errorMessage || 'Sync request failed.'}
+                {errorDetailText}
               </div>
             )}
           </div>
