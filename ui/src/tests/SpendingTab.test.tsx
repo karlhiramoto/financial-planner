@@ -756,13 +756,13 @@ describe('SpendingTab', () => {
       });
     });
 
-    // Unlock Manual override on Mercadona (also resets tx_type to baseline spend)
+    // Unlock Manual override on Mercadona (already tx_type='spend' -> sends tx_type: null to preserve refunds)
     fireEvent.click(screen.getByRole('button', { name: 'Unlock automatic rules for Mercadona' }));
     await waitFor(() => {
       expect(bridge.callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
         transaction_ids: [1],
         category: 'Uncategorized',
-        tx_type: 'spend',
+        tx_type: null,
         lock: false,
       });
     });
@@ -1255,7 +1255,7 @@ describe('SpendingTab', () => {
     // 3. Create Rule on multi-word mid-string store number generates a self-matching pattern within server quantifier budget
     fireEvent.click(screen.getByRole('button', { name: 'Create Rule for EL CORTE INGLES #042 MADRID CENTRO' }));
     const patternInput = screen.getByLabelText(/Regex \/ Merchant Pattern/i) as HTMLInputElement;
-    expect(patternInput.value).toBe('EL CORTE INGLES.{0,24}?MADRID CENTRO');
+    expect(patternInput.value).toBe('EL CORTE INGLES.{0,16}?MADRID CENTRO');
     expect(new RegExp(patternInput.value, 'i').test('EL CORTE INGLES #042 MADRID CENTRO')).toBe(true);
     expect(patternInput.value.length).toBeLessThanOrEqual(180);
 
@@ -1276,5 +1276,326 @@ describe('SpendingTab', () => {
       />,
     );
     expect(screen.queryByText(/Pattern preview/i)).not.toBeInTheDocument();
+  });
+
+  it('syncs Transfer/FX Conversion in Rule Editor, preserves positive credit-card refunds on unlock, clears Bulk custom Transfer on switch/Escape, and keeps/clears triageFeedback cleanly', async () => {
+    const callServerTool = vi.fn(async () => ({ status: 'ok' }));
+    const onRefresh = vi.fn(async () => {});
+    const onChangeFilters = vi.fn(async () => {});
+
+    const refundAndUncatSpending: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      uncategorized_summary: {
+        total_usd: 50,
+        total_eur: 45,
+        share_pct: 2.0,
+        tx_count: 1,
+        group_count: 1,
+        total_spend_tx_count: 10,
+        categorized_tx_count: 9,
+        categorized_pct: 98.0,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'last shop',
+          display_name: 'Last Shop',
+          sample_merchant: 'Last Shop',
+          sample_description: 'Last Shop',
+          suggested_pattern: 'Last Shop',
+          tx_count: 1,
+          total_usd: 50,
+          total_eur: 45,
+          share_of_uncategorized_pct: 100,
+          latest_date: '2026-11-25',
+          currencies: ['USD'],
+          accounts: ['Demo US Credit Card'],
+          tx_ids: [77],
+          tx_ids_truncated: false,
+        },
+      ],
+      transactions: [
+        ...SAMPLE_SPENDING.transactions,
+        {
+          id: 77,
+          account_id: 'demo_us_card',
+          account_name: 'Demo US Credit Card',
+          booking_date: '2026-11-25',
+          merchant: 'Store Refund',
+          description: 'Positive credit-card refund',
+          category: 'Shopping',
+          category_locked: true,
+          tx_type: 'spend',
+          amount_local: 85.0,
+          currency: 'USD',
+          amount_usd: 85.0,
+          amount_eur: 74.56,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <SpendingTab
+        spending={refundAndUncatSpending}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={onChangeFilters}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 1. Rule Editor: typing 'Transfer' auto-selects tx_type='transfer' and saves with tx_type: 'transfer'
+    fireEvent.change(screen.getByLabelText(/Regex \/ Merchant Pattern/i), { target: { value: 'Wire Out' } });
+    fireEvent.change(screen.getByLabelText(/^Category$/i), { target: { value: 'Transfer' } });
+    expect((screen.getByLabelText(/Rule Transaction Type/i) as HTMLSelectElement).value).toBe('transfer');
+    fireEvent.click(screen.getByRole('button', { name: /^Save Rule$/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        pattern: 'Wire Out',
+        category: 'Transfer',
+        tx_type: 'transfer',
+      });
+    });
+
+    // 2. Unlocking positive credit-card refund sends tx_type: null (does NOT corrupt into 'income')
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock automatic rules for Store Refund' }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [77],
+        category: 'Uncategorized',
+        tx_type: null,
+        lock: false,
+      });
+    });
+
+    // 3. Bulk bar switching from + Custom ('Transfer') to 'Groceries' clears bulkTxType back to ''
+    fireEvent.click(screen.getByLabelText('Select Mercadona'));
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: '__custom__' } });
+    fireEvent.change(screen.getByLabelText('Bulk Custom Category'), { target: { value: 'Transfer' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('transfer');
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Groceries' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('');
+
+    // 4. Filter Uncategorized clears stale searchQuery
+    fireEvent.change(screen.getByLabelText(/Search transactions/i), { target: { value: 'Mercadona' } });
+    fireEvent.click(screen.getByRole('button', { name: /Filter Uncategorized/i }));
+    expect((screen.getByLabelText(/Search transactions/i) as HTMLInputElement).value).toBe('');
+
+    // 5. Triage last-group feedback stays visible when tx_count drops to 0, and clears on rule delete
+    fireEvent.change(screen.getByLabelText('Triage category for Last Shop'), { target: { value: 'Shopping' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Rule for Last Shop' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Saved rule 'Last Shop' → 'Shopping'/i)).toBeInTheDocument();
+    });
+
+    const zeroUncatSpending: SpendingAnalysisReport = {
+      ...refundAndUncatSpending,
+      uncategorized_summary: { ...refundAndUncatSpending.uncategorized_summary!, tx_count: 0, group_count: 0 },
+      uncategorized_groups: [],
+      transactions: [],
+      transactions_total_count: 2,
+      transactions_filtered_count: 0,
+    };
+    rerender(
+      <SpendingTab
+        spending={zeroUncatSpending}
+        currency="USD"
+        filters={{ window: '90D', include_pending: false, category: 'Uncategorized' }}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={onChangeFilters}
+        onRefresh={onRefresh}
+      />,
+    );
+    expect(screen.getByText(/Saved rule 'Last Shop' → 'Shopping'/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Show All Transactions' })).toBeInTheDocument();
+
+    // Deleting a rule clears triageFeedback so it never resurrects if uncategorized items reappear
+    fireEvent.click(screen.getByRole('button', { name: 'Delete rule mercadona|carrefour' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm delete rule mercadona|carrefour' }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Saved rule 'Last Shop'/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it('handles 4-segment .{0,16}? suggestion, visible Bulk FX Conversion option, direct Transfer<->FX switches, internal-transfer note, async delete focus, and duplicate ARIA disambiguation', async () => {
+    const deferredRefresh: { resolve: (() => void) | null } = { resolve: null };
+    let holdNextRefresh = false;
+    const onRefresh = vi.fn(async () => {
+      if (holdNextRefresh) {
+        holdNextRefresh = false;
+        await new Promise<void>((resolve) => {
+          deferredRefresh.resolve = resolve;
+        });
+      }
+    });
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_categorize_transactions') {
+        return {
+          status: 'updated',
+          updated_count: 1,
+          skipped_pending_tx_type_count: 0,
+          skipped_internal_transfer_tx_type_count: 1,
+        };
+      }
+      if (name === 'app_delete_category_rule') {
+        return { status: 'deleted', rule_id: 1 };
+      }
+      return { status: 'ok' };
+    });
+
+    const fixture: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      // Deliberately omit 'FX Conversion' from server available_categories to test defensive Bulk/Triage option rendering
+      available_categories: ['Groceries', 'Dining', 'Transfer'],
+      uncategorized_summary: {
+        total_usd: 90,
+        total_eur: 78.95,
+        share_pct: 5.0,
+        tx_count: 1,
+        group_count: 1,
+        total_spend_tx_count: 5,
+        categorized_tx_count: 4,
+        categorized_pct: 95.0,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'wise fx',
+          display_name: 'Wise FX',
+          sample_merchant: 'Wise FX',
+          sample_description: 'Wise FX',
+          suggested_pattern: 'Wise FX',
+          tx_count: 1,
+          total_usd: 90,
+          total_eur: 78.95,
+          share_of_uncategorized_pct: 100.0,
+          latest_date: '2026-04-20',
+          currencies: ['EUR'],
+          accounts: ['Demo EU Checking'],
+          tx_ids: [201],
+          tx_ids_truncated: false,
+        },
+      ],
+      transactions: [
+        {
+          id: 201,
+          booking_date: '2026-04-20',
+          account_id: 'chk_eu',
+          account_name: 'Demo EU Checking',
+          merchant: 'ACME #11 COFFEE #22 MADRID #33 SHOP',
+          description: 'Four dynamic segments',
+          category: 'Uncategorized',
+          category_locked: false,
+          tx_type: 'spend',
+          currency: 'EUR',
+          amount_local: -45.0,
+          amount_usd: -51.3,
+          amount_eur: -45.0,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+        {
+          id: 202,
+          booking_date: '2026-04-19',
+          account_id: 'chk_eu',
+          account_name: 'Demo EU Checking',
+          merchant: 'Duplicate Cafe',
+          description: 'Morning coffee',
+          category: 'Dining',
+          category_locked: false,
+          tx_type: 'spend',
+          currency: 'EUR',
+          amount_local: -5.5,
+          amount_usd: -6.27,
+          amount_eur: -5.5,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+        {
+          id: 203,
+          booking_date: '2026-04-21',
+          account_id: 'chk_eu',
+          account_name: 'Demo EU Checking',
+          merchant: 'Duplicate Cafe',
+          description: 'Afternoon coffee',
+          category: 'Dining',
+          category_locked: false,
+          tx_type: 'spend',
+          currency: 'EUR',
+          amount_local: -12.0,
+          amount_usd: -13.68,
+          amount_eur: -12.0,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+      ],
+    };
+
+    render(
+      <SpendingTab
+        spending={fixture}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 1. 4-segment Create Rule emits .{0,16}? (never .{0,24}?)
+    fireEvent.click(screen.getByRole('button', { name: /Create Rule for ACME #11 COFFEE #22 MADRID #33 SHOP/i }));
+    const patInput = screen.getByLabelText(/Regex \/ Merchant Pattern/i) as HTMLInputElement;
+    expect(patInput.value).toContain('.{0,16}?');
+    expect(patInput.value).not.toContain('.{0,24}?');
+
+    // 2. Direct Transfer <-> FX Conversion switches work in Rule Editor and Triage
+    const ruleCatInput = screen.getByLabelText(/^Category$/i) as HTMLInputElement;
+    const ruleTypeSel = screen.getByLabelText(/Rule Transaction Type/i) as HTMLSelectElement;
+    fireEvent.change(ruleCatInput, { target: { value: 'Transfer' } });
+    expect(ruleTypeSel.value).toBe('transfer');
+    fireEvent.change(ruleCatInput, { target: { value: 'FX Conversion' } });
+    expect(ruleTypeSel.value).toBe('fx_conversion');
+    fireEvent.change(ruleTypeSel, { target: { value: 'transfer' } });
+    expect(ruleCatInput.value).toBe('Transfer');
+
+    const triageCatSel = screen.getByLabelText('Triage category for Wise FX') as HTMLSelectElement;
+    const triageTypeSel = screen.getByLabelText('Triage type for Wise FX') as HTMLSelectElement;
+    fireEvent.change(triageTypeSel, { target: { value: 'fx_conversion' } });
+    expect(triageCatSel.value).toBe('FX Conversion');
+    fireEvent.change(triageCatSel, { target: { value: 'Transfer' } });
+    expect(triageTypeSel.value).toBe('transfer');
+
+    // 3. Duplicate merchant names get disambiguated ARIA labels with (date, localAmount)
+    const dup1 = screen.getByLabelText(/Select Duplicate Cafe \(2026-04-19,/i);
+    const dup2 = screen.getByLabelText(/Select Duplicate Cafe \(2026-04-21,/i);
+    expect(dup1).toBeInTheDocument();
+    expect(dup2).toBeInTheDocument();
+
+    // 4. Bulk FX Conversion renders visible option even when omitted from available_categories,
+    //    and surfaces skipped_internal_transfer_tx_type_count on Apply
+    fireEvent.click(dup1);
+    const bulkCatSel = screen.getByLabelText('Bulk Category') as HTMLSelectElement;
+    const bulkTypeSel = screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement;
+    fireEvent.change(bulkTypeSel, { target: { value: 'fx_conversion' } });
+    expect(bulkCatSel.value).toBe('FX Conversion');
+    expect(Array.from(bulkCatSel.options).some((o) => o.value === 'FX Conversion')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: /Apply to 1/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/1 paired internal transfer kept as transfer/i)).toBeInTheDocument();
+    });
+
+    // 5. Async rule deletion restores focus to rulePatternRef ONLY after async onRefresh finishes & re-enables input
+    holdNextRefresh = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Delete rule mercadona|carrefour' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm delete rule mercadona|carrefour' }));
+    await waitFor(() => {
+      expect(patInput).toBeDisabled();
+    });
+    deferredRefresh.resolve?.();
+    await waitFor(() => {
+      expect(patInput).not.toBeDisabled();
+      expect(document.activeElement).toBe(patInput);
+    });
   });
 });

@@ -1364,8 +1364,9 @@ class EnableBankingConnector:
                         )
 
                     if not tx_failed:
-                        tx_fetch_ok_ids.append(local_account_id)
                         txs_to_persist.extend(account_txs)
+                        if not cycle_detected and not continuation_key:
+                            tx_fetch_ok_ids.append(local_account_id)
                     if skipped_undated > 0:
                         warnings.append(
                             f"Skipped {skipped_undated} transaction(s) with missing/invalid date or amount for '{final_name}'."

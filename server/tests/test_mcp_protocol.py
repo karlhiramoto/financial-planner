@@ -1793,5 +1793,39 @@ async def test_spending_categorization_app_tools_validation_and_brokerage_protec
     ).structured_content
     assert ws_preview["valid"] is True
 
+    # 11. 64-bit integer overflow bounds, StrictBool guards, canonical 'Uncategorized' handling,
+    #     and legacy disabled+enabled duplicate-case rule cleanup
+    with pytest.raises(Exception, match="64-bit"):
+        await mcp.call_tool("app_delete_category_rule", {"rule_id": 10**25})
+    with pytest.raises(Exception, match="64-bit"):
+        await mcp.call_tool("app_categorize_transactions", {"transaction_ids": [10**25], "category": "Dining"})
+    with pytest.raises(Exception):
+        await mcp.call_tool("app_categorize_transactions", {"transaction_ids": [uncat_id], "category": "Dining", "lock": "false"})
+    with pytest.raises(Exception):
+        await mcp.call_tool("app_update_category_rule", {"pattern": "valid_pat", "category": "Dining", "enabled": 1})
+    with pytest.raises(Exception, match="cannot target 'Uncategorized'"):
+        await mcp.call_tool("app_update_category_rule", {"pattern": "valid_pat", "category": "uncategorized"})
+
+    # Lowercase 'uncategorized' unlock canonicalizes and re-runs categorization
+    unlock_lc = (
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {"transaction_ids": [uncat_id], "category": "uncategorized", "lock": False},
+        )
+    ).structured_content
+    assert unlock_lc["category"] == "Uncategorized"
+    assert "skipped_internal_transfer_tx_type_count" in unlock_lc
+
+    # Legacy disabled + enabled duplicate-case rules: upsert prefers enabled rule & resets replaced duplicate property_id
+    runtime.repo.upsert_property({"id": "p_dup", "name": "Dup Rental", "property_role": "self_managed_rental", "country": "US", "currency": "USD", "estimated_value": 200000.0})
+    runtime.repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": "dup_tx_1", "booking_date": "2026-04-21", "amount_local": -50.0, "currency": "EUR", "merchant": "Acme Legacy Co", "category": "Dining", "tx_type": "transfer", "property_id": "p_dup", "source": "test"})
+    with runtime.repo.connect() as conn:
+        conn.execute("INSERT INTO category_rules(pattern, category, tx_type, priority, enabled) VALUES ('acme legacy', 'Shopping', 'transfer', 10, 0)")
+        conn.execute("INSERT INTO category_rules(pattern, category, tx_type, property_id, priority, enabled) VALUES ('ACME LEGACY', 'Dining', 'transfer', 'p_dup', 20, 1)")
+    await mcp.call_tool("app_update_category_rule", {"pattern": "Acme Legacy", "category": "Dining", "tx_type": "spend", "enabled": True})
+    dup_row = next(t for t in runtime.repo.list_transactions() if t["external_tx_id"] == "dup_tx_1")
+    assert dup_row["property_id"] is None
+    assert dup_row["tx_type"] == "spend"
+
 
 

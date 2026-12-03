@@ -545,4 +545,94 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
       expect(screen.queryByTestId('stale-server-banner')).not.toBeInTheDocument();
     });
   });
+
+  it('resets spendingFilters window to 90D and clears stale category when a fresh ontoolresult arrives', async () => {
+    const sampleSpending = {
+      start_date: '2026-01-01',
+      end_date: '2026-04-01',
+      months_covered: 3.0,
+      display_currency: 'USD',
+      fx_usd_per_eur: 1.14,
+      fx_as_of: '2026-04-01',
+      include_pending: false,
+      summary: {
+        total_income_usd: 5000,
+        total_income_eur: 4385,
+        total_spend_usd: 2000,
+        total_spend_eur: 1754,
+        net_savings_usd: 3000,
+        monthly_burn_usd: 667,
+        monthly_burn_eur: 585,
+        monthly_income_usd: 1667,
+        savings_rate_pct: 60,
+        internal_transfers_excluded_count: 0,
+        internal_transfers_excluded_usd: 0,
+        recurring_monthly_usd: 0,
+      },
+      by_category: [
+        { category: 'Groceries', total_usd: 500, total_eur: 438, monthly_avg_usd: 167, share_pct: 25, tx_count: 2 },
+      ],
+      by_currency: [],
+      monthly_trend: [],
+      recurring_charges: [],
+      category_rules: [],
+      transactions: [],
+      transactions_total_count: 0,
+      available_categories: ['Groceries', 'Transfer'],
+      warnings: [],
+      advisory_disclaimer: 'test',
+    };
+    mockState.callServerToolImpl = async (req) => ({
+      structuredContent: {
+        tab: req.arguments?.tab ?? 'overview',
+        currency: 'USD',
+        server_api_version: EXPECTED_SERVER_API_VERSION,
+        server_app_tools: [...REQUIRED_APP_TOOLS],
+        net_worth: SAMPLE_NW,
+        spending: sampleSpending,
+      },
+    });
+
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    await screen.findByRole('button', { name: /Refresh Overview data/i });
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'spending',
+          currency: 'USD',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          spending: sampleSpending,
+        },
+      });
+    });
+
+    const btn12M = await screen.findByRole('button', { name: '12M' });
+    fireEvent.click(btn12M);
+    fireEvent.change(screen.getByLabelText('Filter by Category'), { target: { value: 'Transfer' } });
+    await waitFor(() => {
+      expect(btn12M.className).toContain('fp-btn--primary');
+      expect((screen.getByLabelText('Filter by Category') as HTMLSelectElement).value).toBe('Transfer');
+    });
+
+    // Fresh open_financial_dashboard tool_result arrives -> window resets to 90D and category clears to ''
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'spending',
+          currency: 'USD',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          spending: { ...sampleSpending, active_category_filter: null },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '90D' }).className).toContain('fp-btn--primary');
+      expect(btn12M.className).not.toContain('fp-btn--primary');
+      expect((screen.getByLabelText('Filter by Category') as HTMLSelectElement).value).toBe('');
+    });
+  });
 });

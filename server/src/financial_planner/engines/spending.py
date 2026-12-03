@@ -83,6 +83,7 @@ STANDARD_SPENDING_CATEGORIES: tuple[str, ...] = (
     "Salary",
     "Rental Income",
     "Transfer",
+    "FX Conversion",
     "Other",
 )
 
@@ -195,7 +196,7 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     (
         re.compile(
             r"\b(?:mortgage|hipoteca|hoa|comunidad\s*de\s*propietarios|"
-            r"rent(?!\s*-?\s*a\s*-?\s*car)|alquiler(?!\s+(?:de\s+)?(?:coche|veh[ií]culo|auto))|"
+            r"rent(?!\s*(?:-\s*)?a\s*(?:-\s*)?car)|alquiler(?!\s+(?:de\s+)?(?:coche|veh[ií]culo|auto))|"
             r"property\s*tax|ibi|landlord)\b",
             re.IGNORECASE,
         ),
@@ -374,9 +375,157 @@ _COMMON_STOPWORDS: frozenset[str] = frozenset(
 )
 
 _MAX_REGEX_BOUNDED_REPEAT = 100
-_MAX_BRANCH_VARIABLE_REPEATS = 8
-_MAX_BRANCH_MULTI_VAR_REPEATS = 3
-_MAX_BRANCH_ALTERNATIONS = 4
+_MAX_REGEX_BACKTRACK_STATES = 5000
+_UNBOUNDED_REPEAT_STATE_COST = 256
+_MAX_BRANCH_UNBOUNDED_REPEATS = 1
+_MAX_BRANCH_SEPARATOR_REPEATS = 6
+_DISJOINT_DELIM_CHARS = frozenset("-_/")
+_UNICODE_WHITESPACE_ORDS: frozenset[int] = frozenset(
+    (
+        0x09,
+        0x0A,
+        0x0B,
+        0x0C,
+        0x0D,
+        0x1C,
+        0x1D,
+        0x1E,
+        0x1F,
+        0x20,
+        0x85,
+        0xA0,
+        0x1680,
+        0x2000,
+        0x2001,
+        0x2002,
+        0x2003,
+        0x2004,
+        0x2005,
+        0x2006,
+        0x2007,
+        0x2008,
+        0x2009,
+        0x200A,
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+    )
+)
+
+
+def _char_in_sep_kind(ch: str, sep_kind: str) -> bool:
+    if ch.isspace():
+        return True
+    return sep_kind == "delim" and ch in _DISJOINT_DELIM_CHARS
+
+
+def _range_overlaps_sep_kind(lo: int, hi: int, sep_kind: str) -> bool:
+    if chr(lo).isspace() or chr(hi).isspace():
+        return True
+    if any(lo <= cp <= hi for cp in _UNICODE_WHITESPACE_ORDS):
+        return True
+    if sep_kind == "delim" and any(lo <= ord(ch) <= hi for ch in _DISJOINT_DELIM_CHARS):
+        return True
+    return False
+
+
+def _separator_repeat_kind(parsed: Any) -> str | None:
+    """Return `'space'`, `'delim'`, or `None` if `parsed` matches only single separator characters."""
+    items = list(parsed)
+    if len(items) != 1:
+        return None
+    op, av = items[0]
+    op_name = str(op)
+    if op_name == "CATEGORY":
+        return "space" if str(av) == "CATEGORY_SPACE" else None
+    if op_name == "LITERAL":
+        ch = chr(int(av))
+        if ch.isspace():
+            return "space"
+        if ch in _DISJOINT_DELIM_CHARS:
+            return "delim"
+        return None
+    if op_name == "IN":
+        elems = list(av)
+        if not elems or str(elems[0][0]) == "NEGATE":
+            return None
+        has_delim = False
+        for e_op, e_av in elems:
+            e_name = str(e_op)
+            if e_name == "CATEGORY" and str(e_av) == "CATEGORY_SPACE":
+                continue
+            if e_name == "LITERAL":
+                ch = chr(int(e_av))
+                if ch.isspace():
+                    continue
+                if ch in _DISJOINT_DELIM_CHARS:
+                    has_delim = True
+                    continue
+                return None
+            if e_name == "RANGE":
+                lo, hi = int(e_av[0]), int(e_av[1])
+                if hi - lo > 32:
+                    return None
+                for cp in range(lo, hi + 1):
+                    ch = chr(cp)
+                    if ch.isspace():
+                        continue
+                    if ch in _DISJOINT_DELIM_CHARS:
+                        has_delim = True
+                        continue
+                    return None
+                continue
+            return None
+        return "delim" if has_delim else "space"
+    return None
+
+
+def _ast_consumes_non_sep(op_name: str, av: Any, sep_kind: str) -> bool:
+    """Return True if an AST node is guaranteed to consume >= 1 char disjoint from `sep_kind`."""
+    if op_name == "LITERAL":
+        return not _char_in_sep_kind(chr(int(av)), sep_kind)
+    if op_name == "CATEGORY":
+        cat_name = str(av)
+        if cat_name == "CATEGORY_DIGIT":
+            return True
+        if sep_kind == "space" and cat_name in {"CATEGORY_NOT_SPACE", "CATEGORY_WORD"}:
+            return True
+        return False
+    if op_name == "IN":
+        elems = list(av)
+        if not elems or str(elems[0][0]) == "NEGATE":
+            return False
+        for e_op, e_av in elems:
+            e_name = str(e_op)
+            if e_name == "LITERAL":
+                if _char_in_sep_kind(chr(int(e_av)), sep_kind):
+                    return False
+            elif e_name == "RANGE":
+                if _range_overlaps_sep_kind(int(e_av[0]), int(e_av[1]), sep_kind):
+                    return False
+            elif e_name == "CATEGORY":
+                cat_name = str(e_av)
+                if cat_name == "CATEGORY_DIGIT":
+                    continue
+                if sep_kind == "space" and cat_name in {"CATEGORY_NOT_SPACE", "CATEGORY_WORD"}:
+                    continue
+                return False
+            else:
+                return False
+        return True
+    if op_name == "SUBPATTERN":
+        return any(_ast_consumes_non_sep(str(o), a, sep_kind) for o, a in av[3])
+    if op_name == "ATOMIC_GROUP":
+        return any(_ast_consumes_non_sep(str(o), a, sep_kind) for o, a in av)
+    if op_name == "BRANCH":
+        return bool(av[1]) and all(
+            any(_ast_consumes_non_sep(str(o), a, sep_kind) for o, a in b) for b in av[1]
+        )
+    if op_name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+        return int(av[0]) >= 1 and any(_ast_consumes_non_sep(str(o), a, sep_kind) for o, a in av[2])
+    return False
 
 
 def _ast_is_nullable(op_name: str, av: Any) -> bool:
@@ -433,12 +582,35 @@ def _assert_safe_regex_ast(
     in_repeat: bool = False,
     in_assert: bool = False,
     budget: dict[str, int] | None = None,
-) -> None:
-    """Reject ReDoS-prone constructs (nested quantifiers, alternation/optionals in repeats,
-    adjacent multi-variable repeats, excessive multi-variable repeats, nested lookarounds,
-    chained alternations, backreferences, and huge bounded repeats)."""
-    active_budget = budget if budget is not None else {"var": 0, "multi": 0, "branch": 0}
+    active_sep: frozenset[str] = frozenset(),
+    sep_run: dict[str, int] | None = None,
+) -> tuple[frozenset[str], dict[str, int]]:
+    """Reject ReDoS-prone constructs using a multiplicative backtracking-state budget plus
+    structural guards against nested quantifiers, alternation/lookarounds in repeats,
+    adjacent multi-variable repeats, excessive unbounded repeats, cross-group separator chaining,
+    separator-run bounded/branch multiplication, and backreferences."""
+    active_budget = (
+        budget
+        if budget is not None
+        else {"states": 1, "unbounded": 0, "sep": 0, "sep_charged": 0}
+    )
     prev_multi_var = False
+    cur_sep = active_sep
+    cur_run = dict(sep_run) if sep_run is not None else {"space": 1, "delim": 1}
+    cap_run = _MAX_REGEX_BACKTRACK_STATES + 1
+
+    def _check_sep_run(active_kinds: frozenset[str], run_map: dict[str, int]) -> None:
+        if any(run_map[k] > 1 for k in active_kinds):
+            if active_budget["sep_charged"] == 0:
+                active_budget["sep_charged"] = 1
+                active_budget["states"] *= _UNBOUNDED_REPEAT_STATE_COST
+            if (
+                active_budget["states"] > _MAX_REGEX_BACKTRACK_STATES
+                or any(run_map[k] * _UNBOUNDED_REPEAT_STATE_COST > _MAX_REGEX_BACKTRACK_STATES for k in active_kinds)
+            ):
+                raise ValueError(
+                    "Pattern backtracking complexity exceeds safe limit; simplify quantifiers or alternations."
+                )
 
     for op, av in parsed:
         op_name = str(op)
@@ -451,6 +623,7 @@ def _assert_safe_regex_ast(
             is_var = is_unbounded or int(min_c) != int(max_c)
             is_multi = is_unbounded or int(max_c) > 1
             is_multi_var = is_unbounded or (int(max_c) > 1 and int(min_c) != int(max_c))
+            sep_kind = _separator_repeat_kind(subpattern) if is_unbounded else None
             if not is_unbounded and int(max_c) > _MAX_REGEX_BOUNDED_REPEAT:
                 raise ValueError(
                     f"Repeat count {{{min_c},{max_c}}} exceeds maximum allowed ({_MAX_REGEX_BOUNDED_REPEAT})."
@@ -463,24 +636,80 @@ def _assert_safe_regex_ast(
                 raise ValueError(
                     "Adjacent variable-length quantifiers (e.g. .*.* or a+a+) are not allowed in category rule patterns."
                 )
-            if is_var:
-                active_budget["var"] += 1
-                if active_budget["var"] > _MAX_BRANCH_VARIABLE_REPEATS:
+            if sep_kind is not None:
+                if cur_sep:
                     raise ValueError(
-                        f"Pattern contains too many variable-length quantifiers per branch (max {_MAX_BRANCH_VARIABLE_REPEATS})."
+                        "Adjacent separator quantifiers must be separated by non-separator characters."
                     )
-            if is_multi_var:
-                active_budget["multi"] += 1
-                if active_budget["multi"] > _MAX_BRANCH_MULTI_VAR_REPEATS:
+                _check_sep_run(frozenset({sep_kind}), cur_run)
+                active_budget["sep"] += 1
+                if active_budget["sep"] > _MAX_BRANCH_SEPARATOR_REPEATS:
                     raise ValueError(
-                        f"Pattern contains too many multi-variable quantifiers per branch (max {_MAX_BRANCH_MULTI_VAR_REPEATS})."
+                        f"Pattern contains too many separator quantifiers per branch (max {_MAX_BRANCH_SEPARATOR_REPEATS})."
                     )
-            _assert_safe_regex_ast(
-                subpattern,
-                in_repeat=in_repeat or is_multi,
-                in_assert=in_assert,
-                budget=active_budget,
-            )
+                _assert_safe_regex_ast(
+                    subpattern,
+                    in_repeat=True,
+                    in_assert=in_assert,
+                    budget=active_budget,
+                    active_sep=frozenset(),
+                    sep_run={"space": 1, "delim": 1},
+                )
+                cur_sep = frozenset({sep_kind})
+            elif is_unbounded:
+                if any(not _ast_consumes_non_sep(op_name, av, k) for k in cur_sep):
+                    raise ValueError(
+                        "Adjacent unbounded quantifiers must be separated by non-separator characters."
+                    )
+                active_budget["unbounded"] += 1
+                if active_budget["unbounded"] > _MAX_BRANCH_UNBOUNDED_REPEATS:
+                    raise ValueError(
+                        f"Pattern contains too many unbounded quantifiers per branch (max {_MAX_BRANCH_UNBOUNDED_REPEATS})."
+                    )
+                active_budget["states"] *= _UNBOUNDED_REPEAT_STATE_COST
+                if active_budget["states"] > _MAX_REGEX_BACKTRACK_STATES:
+                    raise ValueError(
+                        "Pattern backtracking complexity exceeds safe limit; simplify quantifiers or alternations."
+                    )
+                _assert_safe_regex_ast(
+                    subpattern,
+                    in_repeat=True,
+                    in_assert=in_assert,
+                    budget=active_budget,
+                    active_sep=frozenset(),
+                    sep_run={"space": 1, "delim": 1},
+                )
+                overlapping_kinds = frozenset(
+                    k for k in ("space", "delim") if not _ast_consumes_non_sep(op_name, av, k)
+                )
+                for k in ("space", "delim"):
+                    if k not in overlapping_kinds:
+                        cur_run[k] = 1
+                cur_sep = overlapping_kinds
+            else:
+                span = (int(max_c) - int(min_c) + 1) if is_var else 1
+                if is_var:
+                    active_budget["states"] *= span
+                    if active_budget["states"] > _MAX_REGEX_BACKTRACK_STATES:
+                        raise ValueError(
+                            "Pattern backtracking complexity exceeds safe limit; simplify quantifiers or alternations."
+                        )
+                sub_sep, sub_run = _assert_safe_regex_ast(
+                    subpattern,
+                    in_repeat=in_repeat or is_multi,
+                    in_assert=in_assert,
+                    budget=active_budget,
+                    active_sep=cur_sep,
+                    sep_run=cur_run,
+                )
+                if int(min_c) == 0:
+                    cur_sep = cur_sep | sub_sep
+                    cur_run = {k: min(cap_run, max(cur_run[k], sub_run[k]) * span) for k in ("space", "delim")}
+                else:
+                    cur_sep = sub_sep
+                    cur_run = {k: min(cap_run, sub_run[k] * span) for k in ("space", "delim")}
+                if cur_sep:
+                    _check_sep_run(cur_sep, cur_run)
             if is_multi_var or _ast_edge_has_multi_var_repeat(subpattern, from_end=True):
                 prev_multi_var = True
             elif not _ast_is_nullable(op_name, av):
@@ -491,7 +720,14 @@ def _assert_safe_regex_ast(
                 raise ValueError(
                     "Adjacent variable-length quantifiers are not allowed in category rule patterns."
                 )
-            _assert_safe_regex_ast(sub, in_repeat=in_repeat, in_assert=in_assert, budget=active_budget)
+            cur_sep, cur_run = _assert_safe_regex_ast(
+                sub,
+                in_repeat=in_repeat,
+                in_assert=in_assert,
+                budget=active_budget,
+                active_sep=cur_sep,
+                sep_run=cur_run,
+            )
             if _ast_edge_has_multi_var_repeat(sub, from_end=True):
                 prev_multi_var = True
             elif not _ast_is_nullable(op_name, av):
@@ -501,36 +737,53 @@ def _assert_safe_regex_ast(
                 raise ValueError(
                     "Alternation inside a repeated group (e.g. (a|b)+) is not allowed in category rule patterns."
                 )
-            active_budget["branch"] += 1
-            if active_budget["branch"] > _MAX_BRANCH_ALTERNATIONS:
-                raise ValueError(
-                    f"Pattern contains too many sequential/nested alternations (max {_MAX_BRANCH_ALTERNATIONS})."
-                )
             if prev_multi_var and any(_ast_edge_has_multi_var_repeat(b, from_end=False) for b in av[1]):
                 raise ValueError(
                     "Adjacent variable-length quantifiers are not allowed in category rule patterns."
                 )
-            max_var = active_budget["var"]
-            max_multi = active_budget["multi"]
-            max_branch = active_budget["branch"]
+            branch_width = max(1, len(av[1]))
+            entry_states = active_budget["states"] * branch_width
+            if entry_states > _MAX_REGEX_BACKTRACK_STATES:
+                raise ValueError(
+                    "Pattern backtracking complexity exceeds safe limit; simplify sequential alternations."
+                )
+            entry_run = {k: min(cap_run, cur_run[k] * branch_width) for k in ("space", "delim")}
+            max_states = entry_states
+            max_unbounded = active_budget["unbounded"]
+            max_sep = active_budget["sep"]
+            max_sep_charged = active_budget["sep_charged"]
+            exit_sep: set[str] = set()
+            exit_run = {"space": 1, "delim": 1}
             for branch in av[1]:
                 branch_budget = {
-                    "var": active_budget["var"],
-                    "multi": active_budget["multi"],
-                    "branch": active_budget["branch"],
+                    "states": entry_states,
+                    "unbounded": active_budget["unbounded"],
+                    "sep": active_budget["sep"],
+                    "sep_charged": active_budget["sep_charged"],
                 }
-                _assert_safe_regex_ast(
+                branch_sep, branch_run = _assert_safe_regex_ast(
                     branch,
                     in_repeat=in_repeat,
                     in_assert=in_assert,
                     budget=branch_budget,
+                    active_sep=cur_sep,
+                    sep_run=entry_run,
                 )
-                max_var = max(max_var, branch_budget["var"])
-                max_multi = max(max_multi, branch_budget["multi"])
-                max_branch = max(max_branch, branch_budget["branch"])
-            active_budget["var"] = max_var
-            active_budget["multi"] = max_multi
-            active_budget["branch"] = max_branch
+                exit_sep.update(branch_sep)
+                for k in ("space", "delim"):
+                    exit_run[k] = max(exit_run[k], branch_run[k])
+                max_states = max(max_states, branch_budget["states"])
+                max_unbounded = max(max_unbounded, branch_budget["unbounded"])
+                max_sep = max(max_sep, branch_budget["sep"])
+                max_sep_charged = max(max_sep_charged, branch_budget["sep_charged"])
+            active_budget["states"] = max_states
+            active_budget["unbounded"] = max_unbounded
+            active_budget["sep"] = max_sep
+            active_budget["sep_charged"] = max_sep_charged
+            cur_sep = frozenset(exit_sep)
+            cur_run = exit_run
+            if cur_sep:
+                _check_sep_run(cur_sep, cur_run)
             if any(_ast_edge_has_multi_var_repeat(b, from_end=True) for b in av[1]):
                 prev_multi_var = True
             elif not _ast_is_nullable(op_name, av):
@@ -544,10 +797,26 @@ def _assert_safe_regex_ast(
                 raise ValueError(
                     "Nested lookarounds are not allowed in category rule patterns."
                 )
-            _assert_safe_regex_ast(av[1], in_repeat=in_repeat, in_assert=True, budget=active_budget)
+            if prev_multi_var and _ast_edge_has_multi_var_repeat(av[1], from_end=False):
+                raise ValueError(
+                    "Adjacent variable-length quantifiers across lookarounds are not allowed in category rule patterns."
+                )
+            _assert_safe_regex_ast(
+                av[1],
+                in_repeat=in_repeat,
+                in_assert=True,
+                budget=active_budget,
+                active_sep=cur_sep,
+                sep_run=cur_run,
+            )
         else:
+            for k in ("space", "delim"):
+                if _ast_consumes_non_sep(op_name, av, k):
+                    cur_run[k] = 1
+            cur_sep = frozenset(k for k in cur_sep if not _ast_consumes_non_sep(op_name, av, k))
             if not _ast_is_nullable(op_name, av):
                 prev_multi_var = False
+    return cur_sep, cur_run
 
 
 def compile_safe_category_regex(pattern: str) -> re.Pattern[str]:
@@ -680,7 +949,7 @@ def _build_group_suggested_pattern(items: list[dict[str, Any]], clean_phrase: st
                 candidates.append(word_only)
 
     if len(distinctive_words) >= 2:
-        bounded = r".{0,24}?".join(
+        bounded = r".{0,16}?".join(
             _wrap_word_boundary(_escape_regex_readable(w), w) for w in distinctive_words[:4]
         )
         if bounded not in candidates:
@@ -749,22 +1018,21 @@ def reset_rule_matched_transactions(
     except ValueError:
         return 0
 
-    primary_accounts = _primary_accounts_map(repo)
-    banking_ids = {
-        aid
-        for aid, acc in primary_accounts.items()
-        if str(acc.get("account_type") or "").lower() in BANKING_ACCOUNT_TYPES
-    }
-    if not banking_ids:
-        return 0
-
     norm_old_tx_type = (
         old_tx_type.strip().lower()
         if isinstance(old_tx_type, str) and old_tx_type.strip()
         else None
     )
     reset_count = 0
-    with repo.connect() as conn:
+    with repo.immediate_transaction() as conn:
+        primary_accounts = _primary_accounts_map(repo)
+        banking_ids = {
+            aid
+            for aid, acc in primary_accounts.items()
+            if str(acc.get("account_type") or "").lower() in BANKING_ACCOUNT_TYPES
+        }
+        if not banking_ids:
+            return 0
         rows = conn.execute(
             """
             SELECT id, account_id, merchant, description, category, tx_type, property_id,
@@ -788,16 +1056,21 @@ def reset_rule_matched_transactions(
             if (
                 norm_old_tx_type
                 and cur_type == norm_old_tx_type
-                and cur_type != "pending"
+                and cur_type not in {"pending", "spend", "income"}
                 and not bool(r["is_internal_transfer"])
             ):
                 new_type = "income" if float(r["amount_local"] or 0.0) > 0.0 else "spend"
             new_prop = None if (old_property_id and r["property_id"] == old_property_id) else r["property_id"]
-            conn.execute(
-                "UPDATE transactions SET category = 'Uncategorized', tx_type = ?, property_id = ? WHERE id = ?",
+            cur = conn.execute(
+                """
+                UPDATE transactions
+                SET category = 'Uncategorized', tx_type = ?, property_id = ?
+                WHERE id = ? AND category_locked = 0
+                """,
                 (new_type, new_prop, r["id"]),
             )
-            reset_count += 1
+            if cur.rowcount > 0:
+                reset_count += 1
     return reset_count
 
 
@@ -880,7 +1153,7 @@ def preview_category_rule(
                 "account_name": str(acc.get("name") or ""),
                 "merchant": str(tx.get("merchant") or ""),
                 "description": str(tx.get("description") or ""),
-                "category": cat or "Uncategorized",
+                "category": cat.strip() or "Uncategorized",
                 "tx_type": cur_type,
                 "amount_local": round(float(tx.get("amount_local") or 0.0), 2),
                 "currency": str(tx.get("currency") or acc.get("currency") or "USD").upper(),
@@ -968,12 +1241,6 @@ def apply_categorization_and_dedup(
     if start_dt and end_dt and start_dt > end_dt:
         raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date}).")
 
-    primary_accounts = _primary_accounts_map(repo)
-    fx_rows = repo.list_fx_rates("EUR", "USD")
-    fx_dates = [str(r["as_of_date"]) for r in fx_rows]
-    fx_vals = [float(r["rate"]) for r in fx_rows]
-    latest_fx, _ = repo.get_latest_fx_rate("EUR", "USD")
-
     # Pad query window by ±3d for cross-boundary transfer pairing
     query_start = (start_dt - timedelta(days=TRANSFER_WINDOW_DAYS)).isoformat() if start_dt else None
     query_end = (end_dt + timedelta(days=TRANSFER_WINDOW_DAYS)).isoformat() if end_dt else None
@@ -982,7 +1249,13 @@ def apply_categorization_and_dedup(
     transfers_paired_count = 0
     recurring_detected_count = 0
 
-    with repo.connect() as conn:
+    with repo.immediate_transaction() as conn:
+        primary_accounts = _primary_accounts_map(repo)
+        fx_rows = repo.list_fx_rates("EUR", "USD")
+        fx_dates = [str(r["as_of_date"]) for r in fx_rows]
+        fx_vals = [float(r["rate"]) for r in fx_rows]
+        latest_fx, _ = repo.get_latest_fx_rate("EUR", "USD")
+
         rule_rows = conn.execute(
             """
             SELECT id, pattern, category, tx_type, property_id, priority
@@ -1053,29 +1326,39 @@ def apply_categorization_and_dedup(
             new_cat = cur_cat
             new_type = cur_type
             new_prop = cur_prop
+            amt_local = float(tx.get("amount_local") or 0.0)
 
             is_paired_internal = bool(tx.get("is_internal_transfer"))
             matched_custom = False
             for pat, cat, rule_tx_type, rule_prop_id in compiled_rules:
                 if pat.search(haystack):
                     new_cat = cat
-                    # Never overwrite `pending` or paired internal-transfer `tx_type`
+                    # Never overwrite `pending` or paired internal-transfer `tx_type`, and respect cash-flow sign
                     if not is_paired_internal and cur_type != "pending":
-                        if rule_tx_type and rule_tx_type not in BROKERAGE_PROTECTED_TX_TYPES:
-                            new_type = rule_tx_type
+                        if rule_tx_type and rule_tx_type in ALLOWED_RULE_TX_TYPES:
+                            if rule_tx_type in {"spend", "fee", "tax", "property_expense"} and amt_local > 0.0:
+                                pass
+                            elif rule_tx_type in {"income", "rent"} and amt_local < 0.0:
+                                pass
+                            else:
+                                new_type = rule_tx_type
                         elif rule_tx_type is None and cur_type not in {"spend", "income"}:
-                            new_type = "income" if float(tx.get("amount_local") or 0.0) > 0.0 else "spend"
-                    if rule_prop_id:
+                            new_type = "income" if amt_local > 0.0 else "spend"
+                    if rule_prop_id and new_type in {"property_expense", "rent"}:
                         new_prop = rule_prop_id
-                    elif cur_prop is not None and (new_cat != cur_cat or new_type != cur_type):
+                    elif cur_prop is not None and (
+                        new_cat != cur_cat
+                        or new_type != cur_type
+                        or new_type not in {"property_expense", "rent"}
+                    ):
                         new_prop = None
                     matched_custom = True
                     break
 
-            if not matched_custom and cur_cat in {"", "Uncategorized"}:
+            if not matched_custom and (not cur_cat.strip() or cur_cat.strip().lower() == "uncategorized"):
                 for pat, cat, fb_tx_type in BUILTIN_FALLBACK_RULES:
                     if pat.search(haystack):
-                        if fb_tx_type == "income" and float(tx.get("amount_local") or 0.0) <= 0.0:
+                        if fb_tx_type == "income" and amt_local <= 0.0:
                             continue
                         new_cat = cat
                         if fb_tx_type and cur_type != "pending" and not is_paired_internal:
@@ -1083,14 +1366,19 @@ def apply_categorization_and_dedup(
                         break
 
             if new_cat != cur_cat or new_type != cur_type or new_prop != cur_prop:
-                conn.execute(
-                    "UPDATE transactions SET category = ?, tx_type = ?, property_id = ? WHERE id = ?",
+                cur = conn.execute(
+                    """
+                    UPDATE transactions
+                    SET category = ?, tx_type = ?, property_id = ?
+                    WHERE id = ? AND category_locked = 0
+                    """,
                     (new_cat, new_type, new_prop, tx["id"]),
                 )
-                tx["category"] = new_cat
-                tx["tx_type"] = new_type
-                tx["property_id"] = new_prop
-                categorized_count += 1
+                if cur.rowcount > 0:
+                    tx["category"] = new_cat
+                    tx["tx_type"] = new_type
+                    tx["property_id"] = new_prop
+                    categorized_count += 1
 
         # ── Pass 2: 1-to-1 Internal Transfer & Cross-Currency FX Pairing ──
         used_ids: set[int] = set()
@@ -1727,6 +2015,15 @@ def analyze_spending(
         }
         for r in rule_rows
     ]
+    for r in rule_rows:
+        pat_str = str(r["pattern"])
+        try:
+            compile_safe_category_regex(pat_str)
+        except ValueError as exc:
+            warn_msg = f"Category rule #{int(r['id'])} ('{pat_str}') was skipped: {exc}"
+            if warn_msg not in seen_warnings:
+                warnings.append(warn_msg)
+                seen_warnings.add(warn_msg)
     available_categories = build_available_categories(repo, primary_accounts=primary_accounts)
 
     return {

@@ -446,10 +446,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean; rethrowOnError?: boolean },
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<void> },
     ) => Promise<void>
   >(async () => {});
   const spendingFiltersRef = useRef<SpendingTabFilters>(spendingFilters);
+  const spendingFilterSeqRef = useRef<number>(0);
 
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
@@ -528,65 +529,66 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     [updateStaleServerNotice],
   );
 
-  const applyPayload = useCallback((data: Record<string, unknown>) => {
-    if (isTabId(data.active_tab)) {
-      activeTabRef.current = data.active_tab;
-      setActiveTab(data.active_tab);
-    }
-    if (data.currency === 'USD' || data.currency === 'EUR') {
-      currencyRef.current = data.currency;
-      currencyInitializedRef.current = true;
-      setCurrency(data.currency);
-    }
-    if (data.data_mode === 'demo' || data.data_mode === 'live') setDataMode(data.data_mode);
-    if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
-    if (isPlainObject(data.rebalancing)) {
-      const r = data.rebalancing as unknown as RebalancingPlan;
-      setRebalancing(r);
-      setAllocationFilters({ contribution_usd: r.contribution_usd, mode: r.mode });
-    }
-    if (isPlainObject(data.connections)) setConnections(data.connections as unknown as ConnectionsPayload);
-    if (isPlainObject(data.analyst)) {
-      const perf = data.analyst as unknown as PortfolioPerformance;
-      setAnalyst(perf);
-      setAnalystFilters((prev) => ({
-        timeframe: perf.timeframe,
-        benchmarks: perf.benchmarks.length > 0 ? perf.benchmarks.map((b) => b.symbol) : prev.benchmarks,
-      }));
-    }
-    if (isPlainObject(data.tlh)) {
-      const report = data.tlh as unknown as TaxLossHarvestingReport;
-      setTlh(report);
-      setTaxFilters((prev) => ({
-        ...prev,
-        tax_residency_pack: prev.tax_residency_pack || report.tax_residency_pack,
-      }));
-    }
-    if (isPlainObject(data.tax_plan)) {
-      const plan = data.tax_plan as unknown as TaxPlanSimulation;
-      setTaxPlan(plan);
-      setTaxFilters((prev) => ({
-        ...prev,
-        tax_residency_pack: prev.tax_residency_pack || plan.tax_residency_pack,
-      }));
-    }
-    if (isPlainObject(data.spending)) {
-      const sp = data.spending as unknown as SpendingAnalysisReport;
-      setSpending(sp);
-      setSpendingFilters((prev) => {
+  const applyPayload = useCallback(
+    (data: Record<string, unknown>, source: 'dashboard_state' | 'tool_result' = 'dashboard_state') => {
+      if (isTabId(data.active_tab)) {
+        activeTabRef.current = data.active_tab;
+        setActiveTab(data.active_tab);
+      }
+      if (data.currency === 'USD' || data.currency === 'EUR') {
+        currencyRef.current = data.currency;
+        currencyInitializedRef.current = true;
+        setCurrency(data.currency);
+      }
+      if (data.data_mode === 'demo' || data.data_mode === 'live') setDataMode(data.data_mode);
+      if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
+      if (isPlainObject(data.rebalancing)) {
+        const r = data.rebalancing as unknown as RebalancingPlan;
+        setRebalancing(r);
+        setAllocationFilters({ contribution_usd: r.contribution_usd, mode: r.mode });
+      }
+      if (isPlainObject(data.connections)) setConnections(data.connections as unknown as ConnectionsPayload);
+      if (isPlainObject(data.analyst)) {
+        const perf = data.analyst as unknown as PortfolioPerformance;
+        setAnalyst(perf);
+        setAnalystFilters((prev) => ({
+          timeframe: perf.timeframe,
+          benchmarks: perf.benchmarks.length > 0 ? perf.benchmarks.map((b) => b.symbol) : prev.benchmarks,
+        }));
+      }
+      if (isPlainObject(data.tlh)) {
+        const report = data.tlh as unknown as TaxLossHarvestingReport;
+        setTlh(report);
+        setTaxFilters((prev) => ({
+          ...prev,
+          tax_residency_pack: prev.tax_residency_pack || report.tax_residency_pack,
+        }));
+      }
+      if (isPlainObject(data.tax_plan)) {
+        const plan = data.tax_plan as unknown as TaxPlanSimulation;
+        setTaxPlan(plan);
+        setTaxFilters((prev) => ({
+          ...prev,
+          tax_residency_pack: prev.tax_residency_pack || plan.tax_residency_pack,
+        }));
+      }
+      if (isPlainObject(data.spending)) {
+        const sp = data.spending as unknown as SpendingAnalysisReport;
+        setSpending(sp);
+        const prev = spendingFiltersRef.current;
         const next: SpendingTabFilters = {
-          window: prev.window,
-          include_pending: typeof sp.include_pending === 'boolean' ? sp.include_pending : prev.include_pending,
+          window: source === 'tool_result' ? '90D' : prev.window,
+          include_pending:
+            typeof sp.include_pending === 'boolean' ? sp.include_pending : prev.include_pending,
         };
         if (typeof sp.active_category_filter === 'string' && sp.active_category_filter.trim()) {
           next.category = sp.active_category_filter.trim();
-        } else if (sp.active_category_filter === undefined && prev.category) {
+        } else if (sp.active_category_filter === undefined && source !== 'tool_result' && prev.category) {
           next.category = prev.category;
         }
         spendingFiltersRef.current = next;
-        return next;
-      });
-    }
+        setSpendingFilters(next);
+      }
     if (isPlainObject(data.real_estate)) {
       setRealEstate(data.real_estate as unknown as RealEstateSummaryReport);
     }
@@ -689,7 +691,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean; rethrowOnError?: boolean },
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<void> },
     ) => {
       const reqId = ++requestSeqRef.current;
       const isManual = Boolean(options?.manualRefresh);
@@ -736,7 +738,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             message: incompleteMsg,
             source: 'payload',
             tab,
-            retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
+            retryAction: options?.onRetry ?? (() => fetchTabStateRef.current(tab, ccy, filters)),
             retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
           });
           if (options?.rethrowOnError) {
@@ -751,7 +753,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           message: `Unable to load ${TAB_LABELS[tab]} data: ${err instanceof Error ? err.message : String(err)}`,
           source: 'payload',
           tab,
-          retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
+          retryAction: options?.onRetry ?? (() => fetchTabStateRef.current(tab, ccy, filters)),
           retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
         });
         if (options?.rethrowOnError) {
@@ -820,7 +822,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         requestSeqRef.current += 1;
         clearManualRefresh();
         receivedToolResultRef.current = true;
-        applyPayload(parsed);
+        applyPayload(parsed, 'tool_result');
         evaluateServerStatus(parsed, 'tool_result');
         const targetTab: TabId = isTabId(parsed.active_tab) ? parsed.active_tab : activeTabRef.current;
         const missingKeys = getMissingTabKeys(targetTab, parsed);
@@ -998,6 +1000,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         window: spendingFiltersRef.current.window,
         include_pending: spendingFiltersRef.current.include_pending,
       };
+      spendingFilterSeqRef.current += 1;
       spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
       setDataMode('demo');
@@ -1025,6 +1028,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         window: spendingFiltersRef.current.window,
         include_pending: spendingFiltersRef.current.include_pending,
       };
+      spendingFilterSeqRef.current += 1;
       spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
       setDataMode('live');
@@ -1313,13 +1317,36 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             filters={spendingFilters}
             bridge={bridge}
             onChangeFilters={async (next) => {
-              spendingFiltersRef.current = next;
-              setSpendingFilters(next);
-              await fetchTabStateRef.current(
-                'spending',
-                currencyRef.current,
-                buildSpendingFiltersArg(next),
-              );
+              const applySpendingFilters = async (target: SpendingTabFilters): Promise<void> => {
+                const prev = spendingFiltersRef.current;
+                const seq = ++spendingFilterSeqRef.current;
+                spendingFiltersRef.current = target;
+                setSpendingFilters(target);
+                try {
+                  await fetchTabStateRef.current(
+                    'spending',
+                    currencyRef.current,
+                    buildSpendingFiltersArg(target),
+                    {
+                      rethrowOnError: true,
+                      onRetry: async () => {
+                        try {
+                          await applySpendingFilters(target);
+                        } catch {
+                          // Error banner is already updated by fetchTabStateRef.current
+                        }
+                      },
+                    },
+                  );
+                } catch (err) {
+                  if (mountedRef.current && spendingFilterSeqRef.current === seq) {
+                    spendingFiltersRef.current = prev;
+                    setSpendingFilters(prev);
+                  }
+                  throw err;
+                }
+              };
+              await applySpendingFilters(next);
             }}
             onRefresh={async () => {
               if (activeTabRef.current !== 'spending') return;

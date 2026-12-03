@@ -602,18 +602,20 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(eTxCard.locator('tbody')).toContainText('Demo Bizum Friend Split');
     await eTxCard.getByLabel('Category for Demo Bizum Friend Split').selectOption('Gifts & Donations');
 
-    // Triage disappears once 100% categorized!
+    // Triage disappears once 100% categorized and Uncategorized filter offers 1-click Show All Transactions
     await expect(ePanel.getByRole('region', { name: 'Uncategorized Spending Triage' })).toHaveCount(0);
     await expect(eTxCard).toContainText('100% Categorized');
+    await expect(eTxCard.getByRole('button', { name: 'Show All Transactions' })).toBeVisible();
 
     // 3. Delete Demo Artisan Workshop rule with inline confirmation -> recategorizes those 2 txs back to Uncategorized
+    //    without resurrecting stale triageFeedback from step 1
     const rulesBox = ePanel.getByLabel('Active Category Rules');
     await rulesBox.getByRole('button', { name: 'Delete rule Demo Artisan Workshop' }).click();
     await rulesBox.getByRole('button', { name: 'Confirm delete rule Demo Artisan Workshop' }).click();
     await expect(rulesBox).not.toContainText('Demo Artisan Workshop');
-    await expect(ePanel.getByRole('region', { name: 'Uncategorized Spending Triage' })).toContainText(
-      'Demo Artisan Workshop',
-    );
+    const remountedTriage = ePanel.getByRole('region', { name: 'Uncategorized Spending Triage' });
+    await expect(remountedTriage).toContainText('Demo Artisan Workshop');
+    await expect(remountedTriage).not.toContainText("Saved rule 'Demo Artisan Workshop'");
     await assertTabHealthy(extrasMount.frame, 'spending');
   });
 

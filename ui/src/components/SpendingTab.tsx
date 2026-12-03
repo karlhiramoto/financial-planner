@@ -232,6 +232,7 @@ const FALLBACK_STANDARD_CATEGORIES: readonly string[] = [
   'Salary',
   'Rental Income',
   'Transfer',
+  'FX Conversion',
   'Other',
 ];
 
@@ -244,7 +245,14 @@ const CLIENT_PREFIX_RE =
 const CLIENT_DYNAMIC_SPLIT_RE =
   /(?:#\s*\d+|\*{2,}\d+|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4,}\b)/g;
 
-const CLIENT_SINGLE_WORD_RE = /^[\p{L}\p{N}]+$/u;
+const CLIENT_SINGLE_WORD_RE = /^[A-Za-z0-9]+$/;
+
+function inferTransferTxType(category: string): '' | 'transfer' | 'fx_conversion' {
+  const lower = category.trim().toLowerCase();
+  if (lower === 'transfer') return 'transfer';
+  if (lower === 'fx conversion' || lower === 'fx_conversion') return 'fx_conversion';
+  return '';
+}
 
 function formatLocalAmount(amount: number, currencyCode: string, decimals = 2): string {
   const code = (currencyCode || 'USD').toUpperCase();
@@ -310,13 +318,13 @@ function suggestClientRulePattern(rawTarget: string): string {
       }
     }
   } else if (boundedSegments.length >= 2) {
-    candidates.push(boundedSegments.map(escapeRegexLiteral).join('.{0,24}?'));
+    candidates.push(boundedSegments.map(escapeRegexLiteral).join('.{0,16}?'));
     const spaceCount = boundedSegments.reduce((acc, seg) => acc + (seg.split(/\s+/).length - 1), 0);
     if (boundedSegments.length - 1 + spaceCount <= 3) {
       candidates.push(
         boundedSegments
           .map((seg) => (seg.includes(' ') ? seg.split(/\s+/).map(escapeRegexLiteral).join('\\s+') : escapeRegexLiteral(seg)))
-          .join('.{0,24}?'),
+          .join('.{0,16}?'),
       );
     }
   }
@@ -341,9 +349,19 @@ function suggestClientRulePattern(rawTarget: string): string {
 
 function formatPendingSkippedNote(res: unknown): string {
   if (!res || typeof res !== 'object') return '';
-  const n = Number((res as Record<string, unknown>).skipped_pending_tx_type_count || 0);
-  if (!Number.isFinite(n) || n <= 0) return '';
-  return ` (${n} pending row${n === 1 ? '' : 's'} kept pending until posted)`;
+  const rec = res as Record<string, unknown>;
+  const parts: string[] = [];
+  const pendingCount = Number(rec.skipped_pending_tx_type_count || 0);
+  if (Number.isFinite(pendingCount) && pendingCount > 0) {
+    parts.push(`${pendingCount} pending row${pendingCount === 1 ? '' : 's'} kept pending until posted`);
+  }
+  const internalCount = Number(rec.skipped_internal_transfer_tx_type_count || 0);
+  if (Number.isFinite(internalCount) && internalCount > 0) {
+    parts.push(
+      `${internalCount} paired internal transfer${internalCount === 1 ? '' : 's'} kept as transfer`,
+    );
+  }
+  return parts.length > 0 ? ` (${parts.join('; ')})` : '';
 }
 
 function formatCadence(cadence: string): string {
@@ -398,7 +416,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const [triageExpanded, setTriageExpanded] = useState(true);
   const [showAllTriageGroups, setShowAllTriageGroups] = useState(false);
   const [triageDrafts, setTriageDrafts] = useState<Record<string, TriageDraft>>({});
-  const [busyTriageKeys, setBusyTriageKeys] = useState<Record<string, boolean>>({});
+  const [busyTriageKeys, setBusyTriageKeys] = useState<Record<string, 'rule' | 'assign'>>({});
   const [triageFeedback, setTriageFeedback] = useState<{ kind: 'status' | 'error'; text: string } | null>(null);
 
   // Rule editor & manager state
@@ -433,6 +451,10 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const bulkSelectRef = useRef<HTMLSelectElement | null>(null);
   const previewSeqRef = useRef<number>(0);
+  const customRowTxIdRef = useRef<number | null>(null);
+  customRowTxIdRef.current = customRowTxId;
+  const pendingFocusRowIdRef = useRef<number | null>(null);
+  const pendingFocusRulePatternRef = useRef<boolean>(false);
   const rowSelectRefs = useRef<Record<number, HTMLSelectElement | null>>({});
   const triageSelectRefs = useRef<Record<string, HTMLSelectElement | null>>({});
   const ruleDeleteBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
@@ -450,7 +472,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const isTransferCategoryFilter = ['transfer', 'fx conversion', 'fx_conversion'].includes(
     activeCategory.toLowerCase(),
   );
-  const anyRuleBusy = busyRule || busyDeleteRuleId !== null;
+  const hasBusyTriageRule = Object.values(busyTriageKeys).includes('rule');
+  const anyRuleBusy = busyRule || busyDeleteRuleId !== null || hasBusyTriageRule;
 
   const availableCategories = useMemo(() => {
     const out: string[] = [];
@@ -537,25 +560,55 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     });
   }, [selectableVisibleIds]);
 
+  const busyTriageAssignTxIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const g of uncategorizedGroups) {
+      if (busyTriageKeys[g.group_key] === 'assign') {
+        for (const id of g.tx_ids) ids.add(id);
+      }
+    }
+    return ids;
+  }, [uncategorizedGroups, busyTriageKeys]);
+
+  const enabledSelectableIds = useMemo(
+    () => selectableVisibleIds.filter((id) => !busyTxIds[String(id)] && !busyTriageAssignTxIds.has(id)),
+    [selectableVisibleIds, busyTxIds, busyTriageAssignTxIds],
+  );
+
   const selectedIdSet = useMemo(() => new Set(selectedTxIds), [selectedTxIds]);
 
   const allVisibleSelected =
-    selectableVisibleIds.length > 0 && selectableVisibleIds.every((id) => selectedIdSet.has(id));
+    enabledSelectableIds.length > 0 && enabledSelectableIds.every((id) => selectedIdSet.has(id));
 
   useEffect(() => {
     if (selectAllRef.current) {
-      selectAllRef.current.indeterminate = selectedTxIds.length > 0 && !allVisibleSelected;
+      const selectedEnabledCount = enabledSelectableIds.filter((id) => selectedIdSet.has(id)).length;
+      selectAllRef.current.indeterminate = selectedEnabledCount > 0 && !allVisibleSelected;
     }
-  }, [selectedTxIds.length, allVisibleSelected]);
+  }, [enabledSelectableIds, selectedIdSet, allVisibleSelected]);
 
-  // Invalidate any cached or in-flight rule preview when window, pending toggle, or dataset changes
+  // Invalidate any cached or in-flight rule preview when window, pending toggle, or date range changes
   useEffect(() => {
     previewSeqRef.current += 1;
     setBusyPreview(false);
     setRulePreview(null);
-  }, [filters.window, filters.include_pending, spending]);
+  }, [filters.window, filters.include_pending, spending?.start_date, spending?.end_date]);
 
-  // Reconcile edit/confirm IDs when underlying rules or transactions change (e.g. external refresh)
+  // Prune stale triage drafts when groups disappear from the queue
+  useEffect(() => {
+    const activeKeys = new Set(uncategorizedGroups.map((g) => g.group_key));
+    setTriageDrafts((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => activeKeys.has(k))) return prev;
+      const next: Record<string, TriageDraft> = {};
+      for (const k of keys) {
+        if (activeKeys.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+  }, [uncategorizedGroups]);
+
+  // Reconcile edit/confirm IDs when underlying rules or visible transactions change
   useEffect(() => {
     const ruleIds = new Set(
       (spending?.category_rules ?? [])
@@ -571,18 +624,41 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     if (confirmDeleteRuleId !== null && !ruleIds.has(confirmDeleteRuleId)) {
       setConfirmDeleteRuleId(null);
     }
-    const txIds = new Set(
-      transactions
-        .map((tx) => parseNumericId(tx.id))
-        .filter((id): id is number => id !== null),
-    );
-    if (customRowTxId !== null && !txIds.has(customRowTxId)) {
+    const visibleTxIds = new Set(selectableVisibleIds);
+    if (customRowTxId !== null && !visibleTxIds.has(customRowTxId)) {
       setCustomRowTxId(null);
       setCustomRowCategory('');
     }
-  }, [spending?.category_rules, transactions, editingRuleId, confirmDeleteRuleId, customRowTxId]);
+  }, [spending?.category_rules, selectableVisibleIds, editingRuleId, confirmDeleteRuleId, customRowTxId]);
 
-  const hasBusySelectedTx = selectedTxIds.some((id) => Boolean(busyTxIds[String(id)]));
+  // Restore focus to row <select> once inline custom save completes and control is re-enabled
+  useEffect(() => {
+    const targetId = pendingFocusRowIdRef.current;
+    if (targetId === null) return;
+    if (customRowTxId === targetId || busyTxIds[String(targetId)] || busyBulk) return;
+    pendingFocusRowIdRef.current = null;
+    rowSelectRefs.current[targetId]?.focus();
+  }, [customRowTxId, busyTxIds, busyBulk, filteredTransactions]);
+
+  // Restore focus to rule pattern input after async rule deletion completes and input is re-enabled
+  useEffect(() => {
+    if (!pendingFocusRulePatternRef.current || anyRuleBusy) return;
+    pendingFocusRulePatternRef.current = false;
+    rulePatternRef.current?.focus();
+  }, [anyRuleBusy]);
+
+  const hasBusySelectedTx = selectedTxIds.some(
+    (id) => Boolean(busyTxIds[String(id)]) || busyTriageAssignTxIds.has(id),
+  );
+
+  const visibleLabelCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const tx of filteredTransactions) {
+      const label = tx.merchant || tx.description || String(tx.id);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return counts;
+  }, [filteredTransactions]);
 
   if (!spending) {
     return (
@@ -665,6 +741,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const applyFilterChange = async (next: SpendingTabFilters) => {
     setBusyFilters(true);
     setActionError(null);
+    setTriageFeedback(null);
     try {
       await onChangeFilters(next);
     } catch (err) {
@@ -693,7 +770,14 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     try {
       const topCats = spending.by_category
         .slice(0, 5)
-        .map((c) => `${c.category}: ${formatMoney(c.total_usd, currency, fx)} (${c.share_pct.toFixed(1)}%)`)
+        .map(
+          (c) =>
+            `${c.category}: ${
+              currency === 'EUR'
+                ? formatSignedCurrency(c.total_eur, 'EUR', 0)
+                : formatMoney(c.total_usd, currency, fx)
+            } (${c.share_pct.toFixed(1)}%)`,
+        )
         .join(', ');
       const savingsStr = s.savings_rate_pct !== null ? `${s.savings_rate_pct.toFixed(1)}%` : 'N/A';
       const ctx =
@@ -768,23 +852,30 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const updateTriageDraft = (groupKey: string, patch: Partial<TriageDraft>) => {
     setTriageDrafts((prev) => {
       const current = prev[groupKey] ?? { category: '', customCategory: '', txType: '' };
-      const prevResolvedLower = resolveTriageCategory(current).toLowerCase();
+      const prevInferred = inferTransferTxType(resolveTriageCategory(current));
       const next = { ...current, ...patch };
       if (
         patch.txType &&
         (patch.txType === 'transfer' || patch.txType === 'fx_conversion') &&
-        !next.category
+        (!next.category || (prevInferred && current.txType === prevInferred && patch.category === undefined))
       ) {
-        next.category = 'Transfer';
+        next.category = patch.txType === 'fx_conversion' ? 'FX Conversion' : 'Transfer';
+        if (current.category === CUSTOM_CATEGORY_SENTINEL) {
+          next.customCategory = '';
+        }
       }
-      const resolvedLower = resolveTriageCategory(next).toLowerCase();
-      if (resolvedLower === 'transfer' && !next.txType) {
-        next.txType = 'transfer';
+      const nextInferred = inferTransferTxType(resolveTriageCategory(next));
+      if (
+        nextInferred &&
+        patch.txType === undefined &&
+        (!next.txType || (prevInferred && next.txType === prevInferred))
+      ) {
+        next.txType = nextInferred;
       } else if (
         (patch.category !== undefined || patch.customCategory !== undefined) &&
-        prevResolvedLower === 'transfer' &&
-        resolvedLower !== 'transfer' &&
-        next.txType === 'transfer' &&
+        prevInferred &&
+        !nextInferred &&
+        next.txType === prevInferred &&
         patch.txType === undefined
       ) {
         next.txType = '';
@@ -809,9 +900,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       });
       return;
     }
-    const effectiveTxType =
-      draft.txType || (chosenCat.toLowerCase() === 'transfer' ? 'transfer' : null);
-    setBusyTriageKeys((prev) => ({ ...prev, [group.group_key]: true }));
+    const effectiveTxType = draft.txType || inferTransferTxType(chosenCat) || null;
+    invalidatePreview();
+    setBusyTriageKeys((prev) => ({ ...prev, [group.group_key]: 'rule' }));
     setTriageFeedback(null);
     try {
       await bridge.callServerTool('app_update_category_rule', {
@@ -857,7 +948,13 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   };
 
   const handleTriageAssignOnly = async (group: UncategorizedMerchantGroup) => {
-    if (busyTriageKeys[group.group_key] || busyBulk) return;
+    if (
+      busyTriageKeys[group.group_key] ||
+      busyBulk ||
+      group.tx_ids.some((id) => Boolean(busyTxIds[String(id)]))
+    ) {
+      return;
+    }
     const draft = getTriageDraft(group.group_key);
     const chosenCat = resolveTriageCategory(draft);
     if (!chosenCat || chosenCat.toLowerCase() === CUSTOM_CATEGORY_SENTINEL) {
@@ -869,9 +966,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       return;
     }
     const shouldLock = chosenCat.toLowerCase() !== 'uncategorized';
-    const effectiveTxType =
-      draft.txType || (chosenCat.toLowerCase() === 'transfer' ? 'transfer' : null);
-    setBusyTriageKeys((prev) => ({ ...prev, [group.group_key]: true }));
+    const effectiveTxType = draft.txType || inferTransferTxType(chosenCat) || null;
+    invalidatePreview();
+    setBusyTriageKeys((prev) => ({ ...prev, [group.group_key]: 'assign' }));
     setTriageFeedback(null);
     try {
       const res = await bridge.callServerTool('app_categorize_transactions', {
@@ -942,8 +1039,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       group.suggested_pattern ||
         suggestClientRulePattern(group.sample_merchant || group.sample_description || group.display_name),
     );
-    setRuleCategory(resolveTriageCategory(draft));
-    setRuleTxType(draft.txType || '');
+    const cat = resolveTriageCategory(draft);
+    setRuleCategory(cat);
+    setRuleTxType(draft.txType || inferTransferTxType(cat));
     setRuleFeedback(null);
     rulePatternRef.current?.focus();
   };
@@ -957,7 +1055,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     setEditingRuleId(null);
     setRulePattern(suggestClientRulePattern(rawTarget));
     setRuleCategory(tx.category && tx.category !== 'Uncategorized' ? tx.category : '');
-    setRuleTxType(lowerType === 'transfer' || lowerType === 'fx_conversion' ? lowerType : '');
+    setRuleTxType(
+      ['transfer', 'fx_conversion', 'fee', 'tax', 'property_expense', 'rent'].includes(lowerType)
+        ? lowerType
+        : '',
+    );
     setRuleFeedback(null);
     ruleCategoryRef.current?.focus();
   };
@@ -1034,12 +1136,14 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     invalidatePreview();
     setBusyRule(true);
     setRuleFeedback(null);
+    setTriageFeedback(null);
     const wasEditing = editingRuleId !== null;
+    const effectiveTxType = ruleTxType || inferTransferTxType(category) || null;
     try {
       const toolArgs: Record<string, unknown> = {
         pattern,
         category,
-        tx_type: ruleTxType || null,
+        tx_type: effectiveTxType,
       };
       if (editingRuleId !== null) {
         toolArgs.rule_id = editingRuleId;
@@ -1082,8 +1186,10 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     if (anyRuleBusy) return;
     const nid = parseNumericId(rule.id);
     if (nid === null) return;
+    invalidatePreview();
     setBusyDeleteRuleId(nid);
     setRuleFeedback(null);
+    setTriageFeedback(null);
     try {
       await bridge.callServerTool('app_delete_category_rule', {
         rule_id: nid,
@@ -1094,6 +1200,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       if (editingRuleId === nid) {
         handleCancelEditRule();
       }
+      pendingFocusRulePatternRef.current = true;
       try {
         await onRefresh();
         if (!mountedRef.current) return;
@@ -1129,7 +1236,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     const nid = parseNumericId(tx.id);
     if (nid === null) return;
     const key = String(nid);
-    if (busyBulk || busyTxIds[key]) return;
+    if (busyBulk || busyTxIds[key] || busyTriageAssignTxIds.has(nid)) return;
     const cleanCat = nextCategory.trim();
     if (!cleanCat || cleanCat.toLowerCase() === CUSTOM_CATEGORY_SENTINEL) {
       setTxFeedback({ kind: 'error', text: 'Enter a valid category name.' });
@@ -1151,20 +1258,17 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       resolvedLock = opts.lock ?? (cleanLower !== 'uncategorized');
       defaultStatus = opts.statusText ?? `Updated '${rowLabel}' → '${cleanCat}'.`;
     } else if (cleanLower === 'uncategorized') {
+      // Only reset non-spend/income types (e.g. manual transfer/property_expense) so positive credit-card refunds stay 'spend'
       resolvedTxType =
-        !isTransfer && lowerType !== 'pending'
+        !isTransfer && lowerType !== 'pending' && lowerType !== 'spend' && lowerType !== 'income'
           ? tx.amount_local > 0
             ? 'income'
             : 'spend'
           : null;
       resolvedLock = false;
       defaultStatus = `Unlocked '${rowLabel}' for automatic rule categorization.`;
-    } else if (
-      (cleanLower === 'transfer' || cleanLower === 'fx conversion' || cleanLower === 'fx_conversion') &&
-      !isTransfer &&
-      lowerType !== 'pending'
-    ) {
-      resolvedTxType = cleanLower.includes('fx') ? 'fx_conversion' : 'transfer';
+    } else if (inferTransferTxType(cleanCat) && !isTransfer && lowerType !== 'pending') {
+      resolvedTxType = inferTransferTxType(cleanCat);
       resolvedLock = true;
       defaultStatus = `Marked '${rowLabel}' as ${cleanCat} (excluded from living spend).`;
     } else if (isManualExcludedTransfer) {
@@ -1178,8 +1282,10 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     }
 
     const wasCustomEditing = customRowTxId === nid;
+    invalidatePreview();
     setBusyTxIds((prev) => ({ ...prev, [key]: true }));
     setTxFeedback(null);
+    setTriageFeedback(null);
     try {
       const payload: Record<string, unknown> = {
         transaction_ids: [nid],
@@ -1189,10 +1295,10 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       };
       const res = await bridge.callServerTool('app_categorize_transactions', payload);
       if (!mountedRef.current) return;
-      if (wasCustomEditing) {
+      if (wasCustomEditing && customRowTxIdRef.current === nid) {
         setCustomRowTxId(null);
         setCustomRowCategory('');
-        window.setTimeout(() => rowSelectRefs.current[nid]?.focus(), 0);
+        pendingFocusRowIdRef.current = nid;
       }
       const pendingNote = formatPendingSkippedNote(res);
       try {
@@ -1235,10 +1341,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       return;
     }
     const shouldLock = chosenCat.toLowerCase() !== 'uncategorized';
-    const effectiveTxType =
-      bulkTxType || (chosenCat.toLowerCase() === 'transfer' ? 'transfer' : null);
+    const effectiveTxType = bulkTxType || inferTransferTxType(chosenCat) || null;
+    invalidatePreview();
     setBusyBulk(true);
     setTxFeedback(null);
+    setTriageFeedback(null);
     const count = selectedTxIds.length;
     try {
       const res = await bridge.callServerTool('app_categorize_transactions', {
@@ -1407,6 +1514,24 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         </div>
       </div>
 
+      {uncategorizedSummary.tx_count === 0 && triageFeedback && (
+        <div
+          role={triageFeedback.kind === 'error' ? 'alert' : 'status'}
+          aria-live={triageFeedback.kind === 'error' ? undefined : 'polite'}
+          className={`fp-alert fp-alert--row ${triageFeedback.kind === 'error' ? 'fp-alert--danger' : ''}`}
+        >
+          <span>{triageFeedback.text}</span>
+          <button
+            type="button"
+            className="fp-btn fp-btn--xs"
+            aria-label="Dismiss triage status"
+            onClick={() => setTriageFeedback(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {uncategorizedSummary.tx_count > 0 && (
         <section
           className="fp-card fp-triage-card"
@@ -1432,6 +1557,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                 className="fp-btn fp-btn--xs"
                 disabled={busyFilters}
                 onClick={() => {
+                  setSearchQuery('');
                   void handleCategoryFilterSelect('Uncategorized');
                   txCardRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
                 }}
@@ -1494,7 +1620,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                 {visibleTriageGroups.map((group) => {
                   const draft = getTriageDraft(group.group_key);
                   const chosenCat = resolveTriageCategory(draft);
-                  const isBusy = Boolean(busyTriageKeys[group.group_key]);
+                  const busyMode = busyTriageKeys[group.group_key];
+                  const isBusy = Boolean(busyMode);
+                  const hasOverlappingBusyTx = group.tx_ids.some((id) => Boolean(busyTxIds[String(id)]));
                   const sampleDetail =
                     group.sample_description && group.sample_description !== group.display_name
                       ? group.sample_description
@@ -1541,6 +1669,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                           onChange={(e) => updateTriageDraft(group.group_key, { category: e.target.value })}
                         >
                           <option value="">Pick category...</option>
+                          {draft.category &&
+                            draft.category !== CUSTOM_CATEGORY_SENTINEL &&
+                            !availableCategories.includes(draft.category) && (
+                              <option value={draft.category}>{draft.category}</option>
+                            )}
                           {availableCategories.map((cat) => (
                             <option key={cat} value={cat}>
                               {cat}
@@ -1586,6 +1719,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                         >
                           <option value="">Type: Auto</option>
                           <option value="transfer">Transfer (Exclude)</option>
+                          <option value="fx_conversion">FX Conversion (Exclude)</option>
                           <option value="fee">Fee</option>
                           <option value="tax">Tax</option>
                           <option value="property_expense">Property Expense</option>
@@ -1603,13 +1737,15 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                           aria-label={`Save Rule for ${group.display_name}`}
                           onClick={() => void handleTriageSaveRule(group)}
                         >
-                          <Plus size={11} aria-hidden="true" /> {isBusy ? 'Saving…' : 'Save Rule'}
+                          <Plus size={11} aria-hidden="true" /> {busyMode === 'rule' ? 'Saving…' : 'Save Rule'}
                         </button>
 
                         <button
                           type="button"
                           className="fp-btn fp-btn--xs"
-                          disabled={isBusy || !chosenCat || group.tx_ids.length === 0}
+                          disabled={
+                            isBusy || busyBulk || hasOverlappingBusyTx || !chosenCat || group.tx_ids.length === 0
+                          }
                           title={
                             group.tx_ids_truncated
                               ? `Assign first ${group.tx_ids.length} of ${group.tx_count} transactions (use Save Rule for all)`
@@ -1618,9 +1754,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                           aria-label={`Categorize only these for ${group.display_name}`}
                           onClick={() => void handleTriageAssignOnly(group)}
                         >
-                          {group.tx_ids_truncated
-                            ? `Only First ${group.tx_ids.length} of ${group.tx_count}`
-                            : `Only These (${group.tx_ids.length})`}
+                          {busyMode === 'assign'
+                            ? 'Applying…'
+                            : group.tx_ids_truncated
+                              ? `Only First ${group.tx_ids.length} of ${group.tx_count}`
+                              : `Only These (${group.tx_ids.length})`}
                         </button>
 
                         {(group.suggested_pattern || group.sample_merchant || group.sample_description) && (
@@ -1927,16 +2065,36 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
             placeholder="Category (e.g. Groceries)"
             disabled={anyRuleBusy}
             value={ruleCategory}
-            onChange={(e) => setRuleCategory(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              const prevInferred = inferTransferTxType(ruleCategory);
+              const nextInferred = inferTransferTxType(v);
+              setRuleCategory(v);
+              if (nextInferred && (!ruleTxType || (prevInferred && ruleTxType === prevInferred))) {
+                setRuleTxType(nextInferred);
+              } else if (prevInferred && !nextInferred && ruleTxType === prevInferred) {
+                setRuleTxType('');
+              }
+            }}
           />
           <select
             aria-label="Rule Transaction Type"
             className="fp-select"
             disabled={anyRuleBusy}
             value={ruleTxType}
-            onChange={(e) => setRuleTxType(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              const prevInferred = inferTransferTxType(ruleCategory);
+              setRuleTxType(v);
+              if (
+                (v === 'transfer' || v === 'fx_conversion') &&
+                (!ruleCategory.trim() || (prevInferred && ruleTxType === prevInferred))
+              ) {
+                setRuleCategory(v === 'fx_conversion' ? 'FX Conversion' : 'Transfer');
+              }
+            }}
           >
-            <option value="">Type: Any</option>
+            <option value="">Type: Auto (Spend/Income)</option>
             <option value="spend">Type: Spend</option>
             <option value="income">Type: Income</option>
             <option value="transfer">Type: Transfer</option>
@@ -2096,13 +2254,13 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         )}
 
         <div className="fp-form-row">
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '1 1 220px' }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '1 1 220px', minWidth: 0 }}>
             <Search size={13} aria-hidden="true" className="fp-muted" />
             <input
               type="search"
               aria-label="Search transactions"
               className="fp-input"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               placeholder="Search merchant, description, category, or account..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -2166,21 +2324,29 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
               value={bulkCategory}
               onChange={(e) => {
                 const v = e.target.value;
-                const prevWasTransfer = bulkCategory.trim().toLowerCase() === 'transfer';
+                const prevResolved =
+                  bulkCategory === CUSTOM_CATEGORY_SENTINEL ? bulkCustomCategory : bulkCategory;
+                const prevInferred = inferTransferTxType(prevResolved);
+                const nextInferred = v === CUSTOM_CATEGORY_SENTINEL ? '' : inferTransferTxType(v);
                 setBulkCategory(v);
-                if (v.toLowerCase() === 'transfer' && !bulkTxType) {
-                  setBulkTxType('transfer');
+                if (nextInferred && (!bulkTxType || (prevInferred && bulkTxType === prevInferred))) {
+                  setBulkTxType(nextInferred);
                 } else if (
-                  prevWasTransfer &&
+                  prevInferred &&
                   v !== CUSTOM_CATEGORY_SENTINEL &&
-                  v.toLowerCase() !== 'transfer' &&
-                  bulkTxType === 'transfer'
+                  !nextInferred &&
+                  bulkTxType === prevInferred
                 ) {
                   setBulkTxType('');
                 }
               }}
             >
               <option value="">Choose category...</option>
+              {bulkCategory &&
+                bulkCategory !== CUSTOM_CATEGORY_SENTINEL &&
+                !availableCategories.includes(bulkCategory) && (
+                  <option value={bulkCategory}>{bulkCategory}</option>
+                )}
               {availableCategories.map((cat) => (
                 <option key={cat} value={cat}>
                   {cat}
@@ -2199,15 +2365,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                 value={bulkCustomCategory}
                 onChange={(e) => {
                   const v = e.target.value;
-                  const prevWasTransfer = bulkCustomCategory.trim().toLowerCase() === 'transfer';
+                  const prevInferred = inferTransferTxType(bulkCustomCategory);
+                  const nextInferred = inferTransferTxType(v);
                   setBulkCustomCategory(v);
-                  if (v.trim().toLowerCase() === 'transfer' && !bulkTxType) {
-                    setBulkTxType('transfer');
-                  } else if (
-                    prevWasTransfer &&
-                    v.trim().toLowerCase() !== 'transfer' &&
-                    bulkTxType === 'transfer'
-                  ) {
+                  if (nextInferred && (!bulkTxType || (prevInferred && bulkTxType === prevInferred))) {
+                    setBulkTxType(nextInferred);
+                  } else if (prevInferred && !nextInferred && bulkTxType === prevInferred) {
                     setBulkTxType('');
                   }
                 }}
@@ -2216,8 +2379,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                     e.preventDefault();
                     void handleBulkApply();
                   } else if (e.key === 'Escape') {
+                    const prevInferred = inferTransferTxType(bulkCustomCategory);
                     setBulkCategory('');
                     setBulkCustomCategory('');
+                    if (prevInferred && bulkTxType === prevInferred) {
+                      setBulkTxType('');
+                    }
                     window.setTimeout(() => bulkSelectRef.current?.focus(), 0);
                   }
                 }}
@@ -2230,9 +2397,18 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
               value={bulkTxType}
               onChange={(e) => {
                 const v = e.target.value;
+                const prevResolved =
+                  bulkCategory === CUSTOM_CATEGORY_SENTINEL ? bulkCustomCategory : bulkCategory;
+                const prevInferred = inferTransferTxType(prevResolved);
                 setBulkTxType(v);
-                if ((v === 'transfer' || v === 'fx_conversion') && !bulkCategory) {
-                  setBulkCategory('Transfer');
+                if (
+                  (v === 'transfer' || v === 'fx_conversion') &&
+                  (!bulkCategory || (prevInferred && bulkTxType === prevInferred))
+                ) {
+                  setBulkCategory(v === 'fx_conversion' ? 'FX Conversion' : 'Transfer');
+                  if (bulkCategory === CUSTOM_CATEGORY_SENTINEL) {
+                    setBulkCustomCategory('');
+                  }
                 }
               }}
             >
@@ -2281,9 +2457,32 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         )}
 
         {filteredTransactions.length === 0 ? (
-          <p className="fp-muted" style={{ margin: 0 }}>
-            No transactions match the current search, category, or transfer filter.
-          </p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <p className="fp-muted" style={{ margin: 0 }}>
+              {spending.transactions_total_count === 0
+                ? 'No banking or card transactions found in this period.'
+                : activeCategory.toLowerCase() === 'uncategorized' &&
+                    uncategorizedSummary.tx_count === 0 &&
+                    !searchQuery.trim()
+                  ? 'All living spend transactions in this period are categorized.'
+                  : 'No transactions match the current search, category, or transfer filter.'}
+            </p>
+            {(activeCategory || searchQuery.trim()) && (
+              <button
+                type="button"
+                className="fp-btn fp-btn--xs"
+                disabled={busyFilters}
+                onClick={() => {
+                  setSearchQuery('');
+                  if (activeCategory) {
+                    void handleCategoryFilterSelect('');
+                  }
+                }}
+              >
+                Show All Transactions
+              </button>
+            )}
+          </div>
         ) : (
           <div className="fp-table-wrap">
             <table className="fp-table">
@@ -2295,12 +2494,15 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                       type="checkbox"
                       aria-label="Select all visible transactions"
                       checked={allVisibleSelected}
-                      disabled={busyBulk || selectableVisibleIds.length === 0}
+                      disabled={busyBulk || enabledSelectableIds.length === 0}
                       onChange={(e) => {
+                        const enabledSet = new Set(enabledSelectableIds);
                         if (e.target.checked) {
-                          setSelectedTxIds(selectableVisibleIds);
+                          setSelectedTxIds((prev) =>
+                            Array.from(new Set([...prev.filter((id) => !enabledSet.has(id)), ...enabledSelectableIds])),
+                          );
                         } else {
-                          setSelectedTxIds([]);
+                          setSelectedTxIds((prev) => prev.filter((id) => !enabledSet.has(id)));
                         }
                       }}
                     />
@@ -2324,8 +2526,15 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   const isManualExcludedTransfer =
                     !isTransfer && (lowerType === 'transfer' || lowerType === 'fx_conversion');
                   const rowLabel = tx.merchant || tx.description || String(tx.id);
-                  const isRowBusy = busyBulk || (nid !== null && Boolean(busyTxIds[String(nid)]));
+                  const rowAriaLabel =
+                    (visibleLabelCounts.get(rowLabel) ?? 0) > 1
+                      ? `${rowLabel} (${tx.booking_date}, ${formatLocalAmount(tx.amount_local, tx.currency, 2)})`
+                      : rowLabel;
+                  const isRowBusy =
+                    busyBulk ||
+                    (nid !== null && (Boolean(busyTxIds[String(nid)]) || busyTriageAssignTxIds.has(nid)));
                   const isCustomEditing = nid !== null && customRowTxId === nid;
+                  const hasRuleText = Boolean((tx.merchant || tx.description || '').trim());
                   const displayVal =
                     currency === 'EUR'
                       ? formatSignedCurrency(tx.amount_eur, 'EUR', 2)
@@ -2345,8 +2554,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                         {nid !== null && (
                           <input
                             type="checkbox"
-                            aria-label={`Select ${rowLabel}`}
-                            disabled={busyBulk}
+                            aria-label={`Select ${rowAriaLabel}`}
+                            disabled={busyBulk || busyTriageAssignTxIds.has(nid)}
                             checked={selectedIdSet.has(nid)}
                             onChange={(e) => {
                               setSelectedTxIds((prev) =>
@@ -2360,7 +2569,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                       </td>
                       <td className="fp-muted">{tx.booking_date}</td>
                       <td>{tx.account_name}</td>
-                      <td style={{ whiteSpace: 'normal' }}>
+                      <td style={{ whiteSpace: 'normal', minWidth: 160 }}>
                         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
                           <strong>{tx.merchant || tx.description || '—'}</strong>
                           {isTransfer && (
@@ -2387,7 +2596,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               <input
                                 type="text"
                                 autoFocus
-                                aria-label={`Custom category for ${rowLabel}`}
+                                aria-label={`Custom category for ${rowAriaLabel}`}
                                 className="fp-input fp-input--compact"
                                 placeholder="New category..."
                                 disabled={isRowBusy}
@@ -2403,7 +2612,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                                     setCustomRowTxId(null);
                                     setCustomRowCategory('');
                                     if (nid !== null) {
-                                      window.setTimeout(() => rowSelectRefs.current[nid]?.focus(), 0);
+                                      pendingFocusRowIdRef.current = nid;
                                     }
                                   }
                                 }}
@@ -2411,7 +2620,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               <button
                                 type="button"
                                 className="fp-btn fp-btn--primary fp-btn--xs"
-                                aria-label={`Save custom category for ${rowLabel}`}
+                                aria-label={`Save custom category for ${rowAriaLabel}`}
                                 disabled={isRowBusy || !customRowCategory.trim()}
                                 onClick={() => void handleCategorizeSingleTx(tx, customRowCategory)}
                               >
@@ -2420,13 +2629,13 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               <button
                                 type="button"
                                 className="fp-btn fp-btn--xs"
-                                aria-label={`Cancel custom category for ${rowLabel}`}
+                                aria-label={`Cancel custom category for ${rowAriaLabel}`}
                                 disabled={isRowBusy}
                                 onClick={() => {
                                   setCustomRowTxId(null);
                                   setCustomRowCategory('');
                                   if (nid !== null) {
-                                    window.setTimeout(() => rowSelectRefs.current[nid]?.focus(), 0);
+                                    pendingFocusRowIdRef.current = nid;
                                   }
                                 }}
                               >
@@ -2438,7 +2647,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               ref={(el) => {
                                 rowSelectRefs.current[nid] = el;
                               }}
-                              aria-label={`Category for ${rowLabel}`}
+                              aria-label={`Category for ${rowAriaLabel}`}
                               className="fp-select fp-select--compact"
                               disabled={isRowBusy}
                               value={tx.category}
@@ -2470,7 +2679,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               type="button"
                               className="fp-btn fp-btn--xs"
                               disabled={isRowBusy}
-                              aria-label={`Unlock automatic rules for ${rowLabel}`}
+                              aria-label={`Unlock automatic rules for ${rowAriaLabel}`}
                               title="Manual override locked — click to revert to automatic rules"
                               onClick={() => void handleCategorizeSingleTx(tx, 'Uncategorized')}
                             >
@@ -2494,8 +2703,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                           <button
                             type="button"
                             className="fp-btn fp-btn--xs"
-                            disabled={anyRuleBusy}
-                            aria-label={`Create Rule for ${rowLabel}`}
+                            disabled={anyRuleBusy || !hasRuleText}
+                            aria-label={`Create Rule for ${rowAriaLabel}`}
                             onClick={() => handlePrefillRule(tx)}
                           >
                             Create Rule
@@ -2508,8 +2717,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                                 disabled={isRowBusy}
                                 aria-label={
                                   tx.amount_local > 0
-                                    ? `Restore ${rowLabel} to income`
-                                    : `Restore ${rowLabel} to living spend`
+                                    ? `Restore ${rowAriaLabel} to income`
+                                    : `Restore ${rowAriaLabel} to living spend`
                                 }
                                 title="Restore transaction to spend/income"
                                 onClick={() => {
@@ -2535,7 +2744,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                                 type="button"
                                 className="fp-btn fp-btn--xs"
                                 disabled={isRowBusy}
-                                aria-label={`Mark ${rowLabel} as transfer`}
+                                aria-label={`Mark ${rowAriaLabel} as transfer`}
                                 title="Mark as Transfer to exclude from living spend"
                                 onClick={() =>
                                   void handleCategorizeSingleTx(tx, 'Transfer', {

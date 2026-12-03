@@ -32,7 +32,7 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 from keyring.errors import PasswordDeleteError
 from mcp.types import TextContent
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt
 
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.enable_banking import (
@@ -2290,6 +2290,8 @@ def create_server(
         runtime.secrets.set_secret(clean_conn, clean_field, clean_val)
         return {"status": "stored", "connector_id": clean_conn, "field": clean_field, "has_credentials": True}
 
+    _SQLITE_MAX_INT64 = (1 << 63) - 1
+
     def _validate_category_label(raw: str) -> str:
         if not isinstance(raw, str):
             raise ValueError("category must be a string.")
@@ -2302,6 +2304,8 @@ def create_server(
             raise ValueError("category cannot contain control characters.")
         if clean.lower() == "__custom__":
             raise ValueError("category '__custom__' is reserved.")
+        if clean.lower() == "uncategorized":
+            return "Uncategorized"
         return clean
 
     def _validate_rule_tx_type(tx_type: str | None) -> str | None:
@@ -2326,7 +2330,7 @@ def create_server(
         tx_type: str | None = None,
         rule_id: StrictInt | None = None,
         priority: StrictInt | None = None,
-        enabled: bool = True,
+        enabled: StrictBool = True,
     ) -> dict[str, Any]:
         """Persist or edit a transaction categorization rule eagerly from the UI and re-categorize banking rows."""
         if not isinstance(pattern, str):
@@ -2335,11 +2339,15 @@ def create_server(
         if not clean_pattern:
             raise ValueError("pattern and category cannot be empty.")
         clean_category = _validate_category_label(category)
+        if clean_category == "Uncategorized":
+            raise ValueError("Category rules cannot target 'Uncategorized'. Delete or disable conflicting rules instead.")
         compile_safe_category_regex(clean_pattern)
         clean_tx_type = _validate_rule_tx_type(tx_type)
 
-        if rule_id is not None and (isinstance(rule_id, bool) or not isinstance(rule_id, int) or rule_id < 1):
-            raise ValueError("rule_id must be a positive integer.")
+        if rule_id is not None and (
+            isinstance(rule_id, bool) or not isinstance(rule_id, int) or not (1 <= rule_id <= _SQLITE_MAX_INT64)
+        ):
+            raise ValueError("rule_id must be a positive 64-bit integer.")
         if priority is not None and (
             isinstance(priority, bool) or not isinstance(priority, int) or not (1 <= priority <= 10000)
         ):
@@ -2347,8 +2355,9 @@ def create_server(
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean.")
 
-        with runtime.repo.immediate_transaction() as conn:
-            saved_id, prev = runtime.repo.save_category_rule(
+        target_repo = runtime.repo
+        with target_repo.immediate_transaction() as conn:
+            saved_id, prev = target_repo.save_category_rule(
                 pattern=clean_pattern,
                 category=clean_category,
                 tx_type=clean_tx_type,
@@ -2357,22 +2366,42 @@ def create_server(
                 enabled=enabled,
                 conn=conn,
             )
-            eff_priority = int(prev["priority"]) if (prev is not None and priority is None) else (priority if priority is not None else 100)
+            eff_priority = (
+                int(prev["priority"])
+                if (prev is not None and priority is None)
+                else (priority if priority is not None else 100)
+            )
+            eff_property_id = (
+                prev.get("property_id")
+                if (prev is not None and clean_tx_type in {"property_expense", "rent"})
+                else None
+            )
             if prev is not None and bool(prev.get("enabled", 1)) and (
                 str(prev.get("pattern") or "") != clean_pattern
                 or str(prev.get("category") or "") != clean_category
                 or prev.get("tx_type") != clean_tx_type
+                or prev.get("property_id") != eff_property_id
                 or int(prev.get("priority") or 100) != eff_priority
                 or not enabled
             ):
                 reset_rule_matched_transactions(
-                    runtime.repo,
+                    target_repo,
                     old_pattern=str(prev["pattern"]),
                     old_category=str(prev["category"]),
                     old_tx_type=prev.get("tx_type"),
                     old_property_id=prev.get("property_id"),
                 )
-            stats = apply_categorization_and_dedup(runtime.repo)
+            if prev is not None:
+                for dup in prev.get("_replaced_duplicates") or []:
+                    if bool(dup.get("enabled", 1)):
+                        reset_rule_matched_transactions(
+                            target_repo,
+                            old_pattern=str(dup["pattern"]),
+                            old_category=str(dup["category"]),
+                            old_tx_type=dup.get("tx_type"),
+                            old_property_id=dup.get("property_id"),
+                        )
+            stats = apply_categorization_and_dedup(target_repo)
         return {
             "status": "saved",
             "rule_id": saved_id,
@@ -2380,28 +2409,29 @@ def create_server(
         }
 
     @_app_tool("app_delete_category_rule")
-    def app_delete_category_rule(rule_id: StrictInt, recategorize: bool = True) -> dict[str, Any]:
+    def app_delete_category_rule(rule_id: StrictInt, recategorize: StrictBool = True) -> dict[str, Any]:
         """Delete a category rule from the UI and optionally re-evaluate non-locked matching banking rows."""
-        if isinstance(rule_id, bool) or not isinstance(rule_id, int) or rule_id < 1:
-            raise ValueError("rule_id must be a positive integer.")
+        if isinstance(rule_id, bool) or not isinstance(rule_id, int) or not (1 <= rule_id <= _SQLITE_MAX_INT64):
+            raise ValueError("rule_id must be a positive 64-bit integer.")
         if not isinstance(recategorize, bool):
             raise ValueError("recategorize must be a boolean.")
 
-        with runtime.repo.immediate_transaction() as conn:
-            deleted = runtime.repo.delete_category_rule(rule_id, conn=conn)
+        target_repo = runtime.repo
+        with target_repo.immediate_transaction() as conn:
+            deleted = target_repo.delete_category_rule(rule_id, conn=conn)
             if deleted is None:
                 raise ValueError(f"Category rule {rule_id} not found.")
             reset_count = 0
             recategorized_count = 0
             if recategorize and bool(deleted.get("enabled", 1)):
                 reset_count = reset_rule_matched_transactions(
-                    runtime.repo,
+                    target_repo,
                     old_pattern=str(deleted["pattern"]),
                     old_category=str(deleted["category"]),
                     old_tx_type=deleted.get("tx_type"),
                     old_property_id=deleted.get("property_id"),
                 )
-                stats = apply_categorization_and_dedup(runtime.repo)
+                stats = apply_categorization_and_dedup(target_repo)
                 recategorized_count = stats["categorized"]
         return {
             "status": "deleted",
@@ -2415,7 +2445,7 @@ def create_server(
         transaction_ids: list[StrictInt],
         category: str,
         tx_type: str | None = None,
-        lock: bool = True,
+        lock: StrictBool = True,
     ) -> dict[str, Any]:
         """Directly categorize one or more banking transactions with manual-override protection."""
         if not isinstance(transaction_ids, list) or not transaction_ids:
@@ -2424,21 +2454,22 @@ def create_server(
             raise ValueError("transaction_ids cannot exceed 500 items per call.")
         validated_ids: list[int] = []
         for raw_id in transaction_ids:
-            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 1:
-                raise ValueError("Every transaction_id must be a positive integer.")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not (1 <= raw_id <= _SQLITE_MAX_INT64):
+                raise ValueError("Every transaction_id must be a positive 64-bit integer.")
             validated_ids.append(raw_id)
 
         clean_category = _validate_category_label(category)
         clean_tx_type = _validate_rule_tx_type(tx_type)
         if not isinstance(lock, bool):
             raise ValueError("lock must be a boolean.")
-        if clean_category.lower() == "uncategorized" and lock:
+        if clean_category == "Uncategorized" and lock:
             raise ValueError(
                 "Cannot lock 'Uncategorized'; pass lock=False to unlock for automatic rules, or pick a category such as 'Other'."
             )
 
-        with runtime.repo.immediate_transaction() as conn:
-            res = runtime.repo.categorize_transactions(
+        target_repo = runtime.repo
+        with target_repo.immediate_transaction() as conn:
+            res = target_repo.categorize_transactions(
                 validated_ids,
                 clean_category,
                 tx_type=clean_tx_type,
@@ -2448,13 +2479,14 @@ def create_server(
                 conn=conn,
             )
             recategorized_count = 0
-            if not lock and clean_category.lower() == "uncategorized":
-                stats = apply_categorization_and_dedup(runtime.repo)
+            if not lock and clean_category == "Uncategorized":
+                stats = apply_categorization_and_dedup(target_repo)
                 recategorized_count = stats["categorized"]
         return {
             "status": "updated",
             "updated_count": res["updated_count"],
             "skipped_pending_tx_type_count": res["skipped_pending_tx_type_count"],
+            "skipped_internal_transfer_tx_type_count": res["skipped_internal_transfer_tx_type_count"],
             "recategorized_count": recategorized_count,
             "category": clean_category,
             "tx_type": clean_tx_type,
@@ -2467,7 +2499,7 @@ def create_server(
         window: str | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
-        include_pending: bool = False,
+        include_pending: StrictBool = False,
     ) -> dict[str, Any]:
         """Dry-run a regex category rule against banking transactions in the selected spending window."""
         if not isinstance(include_pending, bool):

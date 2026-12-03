@@ -684,7 +684,7 @@ class LedgerRepository:
                 description = COALESCE(excluded.description, transactions.description),
                 category = CASE
                     WHEN transactions.category_locked = 1 THEN transactions.category
-                    WHEN transactions.category = 'Uncategorized' THEN excluded.category
+                    WHEN TRIM(transactions.category) = '' OR LOWER(TRIM(transactions.category)) = 'uncategorized' THEN excluded.category
                     ELSE transactions.category
                 END,
                 tx_type = CASE
@@ -801,32 +801,54 @@ class LedgerRepository:
                 if conflicts and pat_cf != existing_cf:
                     raise ValueError(f"A category rule with pattern '{pattern}' already exists.")
                 eff_priority = int(existing["priority"]) if priority is None else int(priority)
+                eff_property_id = (
+                    existing.get("property_id")
+                    if tx_type in {"property_expense", "rent"}
+                    else None
+                )
                 c.execute(
                     """
                     UPDATE category_rules
-                    SET pattern = ?, category = ?, tx_type = ?, priority = ?, enabled = ?
+                    SET pattern = ?, category = ?, tx_type = ?, property_id = ?, priority = ?, enabled = ?
                     WHERE id = ?
                     """,
-                    (pattern, category, tx_type, eff_priority, int(bool(enabled)), rule_id),
+                    (pattern, category, tx_type, eff_property_id, eff_priority, int(bool(enabled)), rule_id),
                 )
                 return int(rule_id), dict(existing)
 
             matches = [r for r in all_rules if str(r["pattern"]).casefold() == pat_cf]
             if matches:
+                # Prefer an already-enabled rule over a disabled legacy duplicate so prior state is tracked accurately
+                matches.sort(
+                    key=lambda r: (
+                        0 if int(r.get("enabled") or 0) else 1,
+                        int(r.get("priority") or 100),
+                        int(r["id"]),
+                    )
+                )
                 primary_match = matches[0]
                 eff_priority = int(primary_match["priority"]) if priority is None else int(priority)
+                eff_property_id = (
+                    primary_match.get("property_id")
+                    if tx_type in {"property_expense", "rent"}
+                    else None
+                )
                 c.execute(
                     """
                     UPDATE category_rules
-                    SET pattern = ?, category = ?, tx_type = ?, priority = ?, enabled = ?
+                    SET pattern = ?, category = ?, tx_type = ?, property_id = ?, priority = ?, enabled = ?
                     WHERE id = ?
                     """,
-                    (pattern, category, tx_type, eff_priority, int(bool(enabled)), primary_match["id"]),
+                    (pattern, category, tx_type, eff_property_id, eff_priority, int(bool(enabled)), primary_match["id"]),
                 )
-                if enabled and len(matches) > 1:
-                    for dup in matches[1:]:
-                        c.execute("DELETE FROM category_rules WHERE id = ?", (dup["id"],))
-                return int(primary_match["id"]), dict(primary_match)
+                replaced_dups: list[dict[str, Any]] = []
+                for dup in matches[1:]:
+                    c.execute("DELETE FROM category_rules WHERE id = ?", (dup["id"],))
+                    replaced_dups.append(dict(dup))
+                prev_snapshot = dict(primary_match)
+                if replaced_dups:
+                    prev_snapshot["_replaced_duplicates"] = replaced_dups
+                return int(primary_match["id"]), prev_snapshot
 
             eff_priority = 100 if priority is None else int(priority)
             cur = c.execute(
@@ -909,7 +931,8 @@ class LedgerRepository:
         def _exec(c: sqlite3.Connection) -> dict[str, Any]:
             rows = c.execute(
                 f"""
-                SELECT t.id, t.tx_type, t.is_internal_transfer, a.account_type
+                SELECT t.id, t.tx_type, t.is_internal_transfer, t.amount_local, t.property_id,
+                       a.account_type
                 FROM transactions t
                 JOIN accounts a ON a.id = t.account_id
                 WHERE t.id IN ({placeholders})
@@ -931,36 +954,57 @@ class LedgerRepository:
                     )
 
             skipped_pending = 0
+            skipped_internal = 0
             lock_int = int(bool(lock))
+            is_unlock_uncat = (not lock) and category.strip().lower() == "uncategorized"
             for tid in unique_ids:
                 row = by_id[tid]
                 cur_type = str(row.get("tx_type") or "spend").strip().lower()
                 is_paired_internal = bool(row.get("is_internal_transfer"))
+                amt_local = float(row.get("amount_local") or 0.0)
+                cur_prop = row.get("property_id")
+
+                next_type = cur_type
                 if tx_type is not None:
                     if cur_type == "pending":
                         skipped_pending += 1
-                        c.execute(
-                            "UPDATE transactions SET category = ?, category_locked = ? WHERE id = ?",
-                            (category, lock_int, tid),
-                        )
                     elif is_paired_internal:
-                        c.execute(
-                            "UPDATE transactions SET category = ?, category_locked = ? WHERE id = ?",
-                            (category, lock_int, tid),
-                        )
+                        skipped_internal += 1
                     else:
-                        c.execute(
-                            "UPDATE transactions SET category = ?, category_locked = ?, tx_type = ? WHERE id = ?",
-                            (category, lock_int, tx_type, tid),
-                        )
+                        next_type = tx_type
+                elif is_unlock_uncat and cur_type != "pending" and not is_paired_internal:
+                    # Unlocking a non-spend/income row (e.g. manual transfer/property_expense) restores baseline cashflow type
+                    # while preserving existing 'spend' (including positive credit-card refunds) and 'income' rows.
+                    if cur_type not in {"spend", "income"}:
+                        next_type = "income" if amt_local > 0.0 else "spend"
+
+                next_prop = cur_prop
+                if is_unlock_uncat or next_type not in {"property_expense", "rent"}:
+                    next_prop = None
+
+                clear_recurring = is_unlock_uncat or next_type != "spend"
+                if clear_recurring:
+                    c.execute(
+                        """
+                        UPDATE transactions
+                        SET category = ?, category_locked = ?, tx_type = ?, property_id = ?, is_recurring = 0
+                        WHERE id = ?
+                        """,
+                        (category, lock_int, next_type, next_prop, tid),
+                    )
                 else:
                     c.execute(
-                        "UPDATE transactions SET category = ?, category_locked = ? WHERE id = ?",
-                        (category, lock_int, tid),
+                        """
+                        UPDATE transactions
+                        SET category = ?, category_locked = ?, tx_type = ?, property_id = ?
+                        WHERE id = ?
+                        """,
+                        (category, lock_int, next_type, next_prop, tid),
                     )
             return {
                 "updated_count": len(unique_ids),
                 "skipped_pending_tx_type_count": skipped_pending,
+                "skipped_internal_transfer_tx_type_count": skipped_internal,
             }
 
         if conn is not None:

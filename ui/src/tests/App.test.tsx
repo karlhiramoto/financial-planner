@@ -986,6 +986,55 @@ describe('Financial Planner MCP App', () => {
     );
   });
 
+  it('rolls back spendingFilters when onChangeFilters fails and re-applies target window on Retry', async () => {
+    let fail12MOnce = true;
+    const baseBridge = makeBridge();
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      const f = args.filters as Record<string, unknown> | undefined;
+      if (name === 'app_get_dashboard_state' && args.tab === 'spending' && f?.category === 'Transfer') {
+        throw new Error('Filter fetch failed');
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'spending' && f?.window === '12M' && fail12MOnce) {
+        fail12MOnce = false;
+        throw new Error('Window fetch failed');
+      }
+      return baseBridge.callServerTool(name, args);
+    });
+    const bridge = { ...baseBridge, callServerTool };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'spending', currency: 'USD', spending: SAMPLE_SPENDING }}
+      />,
+    );
+
+    const catFilter = screen.getByLabelText('Filter by Category') as HTMLSelectElement;
+    expect(catFilter.value).toBe('');
+    fireEvent.change(catFilter, { target: { value: 'Transfer' } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Could not update spending filters: Filter fetch failed/i)).toBeInTheDocument();
+      expect(catFilter.value).toBe('');
+    });
+
+    // Window change failure rolls back to 90D, then App-level Retry re-applies 12M cleanly
+    const btn12M = screen.getByRole('button', { name: '12M' });
+    const btn90D = screen.getByRole('button', { name: '90D' });
+    fireEvent.click(btn12M);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Retry loading Spending/i })).toBeInTheDocument();
+      expect(btn90D.className).toContain('fp-btn--primary');
+      expect(btn12M.className).not.toContain('fp-btn--primary');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading Spending/i }));
+    await waitFor(() => {
+      expect(btn12M.className).toContain('fp-btn--primary');
+      expect(screen.queryByRole('button', { name: /Retry loading Spending/i })).not.toBeInTheDocument();
+    });
+  });
+
   it('submits Enable Banking application_id and session_id in ConnectionsTab and resets them on connector switch', async () => {
     const bridge = makeBridge();
     render(
