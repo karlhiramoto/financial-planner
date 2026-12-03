@@ -1,4 +1,9 @@
-"""Strictly Read-Only Teller.io US Bank & Credit Card mTLS Connector (`teller`).
+"""DEPRECATED — Strictly Read-Only Teller.io US Bank & Credit Card mTLS Connector (`teller`).
+
+.. deprecated::
+   Teller.io abruptly withdrew and shut down its developer API product in July 2026.
+   This connector is retained strictly for backward compatibility with existing local ledgers;
+   new US/CA bank & credit card connections should use Plaid (`plaid`) or SimpleFIN Bridge (`simplefin`).
 
 - Authentication: Mutual-TLS client certificate (`<inst_id>:cert_pem` + `<inst_id>:key_pem`)
   plus HTTP Basic auth (`<inst_id>:access_token` as username, empty password) stored strictly in OS Keyring.
@@ -122,9 +127,10 @@ class TellerConnector:
             ok=ok,
             has_credentials=ok,
             message=(
-                "Teller mTLS credentials ready (GET-only)."
+                "Deprecated: Teller.io shut down its API in July 2026; migrate to Plaid or SimpleFIN Bridge "
+                "(stored mTLS credentials present)."
                 if ok
-                else "Store 'access_token', 'cert_pem', and 'key_pem' in OS Keyring."
+                else "Deprecated: Teller.io shut down its API in July 2026; migrate to Plaid ('plaid') or SimpleFIN Bridge ('simplefin')."
             ),
         )
 

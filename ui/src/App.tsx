@@ -163,7 +163,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 3;
+export const EXPECTED_SERVER_API_VERSION = 4;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -178,6 +178,8 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_enable_banking_complete_auth',
   'app_robinhood_start_auth',
   'app_robinhood_complete_auth',
+  'app_plaid_start_link',
+  'app_plaid_complete_link',
   'app_store_credential',
   'app_update_category_rule',
 ];

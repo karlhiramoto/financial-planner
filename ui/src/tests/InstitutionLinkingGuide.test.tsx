@@ -151,10 +151,16 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
         setupUrl: 'https://beta-bridge.simplefin.org',
       },
       {
-        value: 'teller',
-        headingRe: /Next Steps to Link: Teller\.io/i,
-        mustContain: [/teller\.io/i, /access_token/i, /cert_pem/i, /key_pem/i, /unencrypted PEM/i],
-        setupUrl: 'https://teller.io',
+        value: 'plaid',
+        headingRe: /Next Steps to Link: Plaid \(US\/CA Banks & Cards\)/i,
+        mustContain: [
+          /dashboard\.plaid\.com\/signup/i,
+          /plaid/i,
+          /Connect Plaid/i,
+          /Plaid Hosted Link/i,
+          /Update Mode/i,
+        ],
+        setupUrl: 'https://dashboard.plaid.com/signup',
       },
       {
         value: 'browser_fallback',
@@ -531,22 +537,22 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     // A stale rejection from an earlier click does not bleed into a newly selected connector
     mode = 'defer';
     fireEvent.click(within(schwabGuide).getByRole('button', { name: /Open Schwab Developer Portal/i }));
-    fireEvent.change(within(addFormAgain).getByLabelText(/Connector Type/i), { target: { value: 'teller' } });
-    const tellerGuide = within(addFormAgain).getByRole('region', { name: /Next Steps to Link: Teller\.io/i });
+    fireEvent.change(within(addFormAgain).getByLabelText(/Connector Type/i), { target: { value: 'plaid' } });
+    const plaidGuide = within(addFormAgain).getByRole('region', { name: /Next Steps to Link: Plaid/i });
     deferredReject.reject?.(new Error('Stale Schwab link failure'));
     await Promise.resolve();
     await Promise.resolve();
-    expect(within(tellerGuide).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(plaidGuide).queryByRole('alert')).not.toBeInTheDocument();
 
     // Switching Demo -> Live clears any visible guideLinkError
     mode = 'fail';
-    fireEvent.click(within(tellerGuide).getByRole('button', { name: /Open Teller\.io/i }));
+    fireEvent.click(within(plaidGuide).getByRole('button', { name: /Open Plaid Dashboard/i }));
     await waitFor(() => {
-      expect(within(tellerGuide).getByRole('alert')).toBeInTheDocument();
+      expect(within(plaidGuide).getByRole('alert')).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
     await waitFor(() => {
-      expect(within(tellerGuide).queryByRole('alert')).not.toBeInTheDocument();
+      expect(within(plaidGuide).queryByRole('alert')).not.toBeInTheDocument();
     });
   });
 
@@ -737,6 +743,66 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       gdriveStandaloneOauthConfigured: true,
     });
     expect(gdriveGuide.keyringShortcuts[0]?.status).toBe('set');
+
+    // Legacy discontinued Teller.io guide (edit-only fallback; excluded from Add Institution dropdown)
+    expect(CONNECTOR_TYPE_OPTIONS.some((opt) => opt.value === 'teller')).toBe(false);
+    const tellerLegacyGuide = getInstitutionLinkingGuide('teller', {
+      slug: 'legacy_teller_us',
+      countryGroup: 'US',
+      isEditing: true,
+    });
+    expect(tellerLegacyGuide.title).toMatch(/Discontinued/i);
+    expect(tellerLegacyGuide.safetyNote?.tone).toBe('warn');
+    expect(tellerLegacyGuide.setupLink).toBeUndefined();
+    expect(tellerLegacyGuide.keyringShortcuts).toHaveLength(0);
+
+    // Plaid live shared_plaid readiness & reserved slug warning (including sandbox-only vs invalid secret)
+    const plaidReadyGuide = getInstitutionLinkingGuide('plaid', {
+      slug: 'plaid',
+      countryGroup: 'US',
+      isEditing: false,
+      sharedPlaid: {
+        has_client_id: true,
+        has_secret: true,
+        client_id_valid: true,
+        secret_valid: true,
+        production_ready: true,
+        sandbox_ready: true,
+        ready: true,
+      },
+    });
+    expect(plaidReadyGuide.reservedSlugWarning).toBeDefined();
+    expect(plaidReadyGuide.keyringShortcuts.find((s) => s.field === 'client_id')?.status).toBe('set');
+    expect(plaidReadyGuide.keyringShortcuts.find((s) => s.field === 'secret')?.status).toBe('set');
+
+    const plaidSandboxOnlyGuide = getInstitutionLinkingGuide('plaid', {
+      slug: 'chase_us',
+      countryGroup: 'US',
+      isEditing: false,
+      sharedPlaid: {
+        has_client_id: true,
+        has_secret: true,
+        has_sandbox_secret: true,
+        client_id_valid: true,
+        secret_valid: false,
+        sandbox_secret_valid: true,
+        production_ready: false,
+        sandbox_ready: true,
+        ready: false,
+      },
+    });
+    expect(plaidSandboxOnlyGuide.keyringShortcuts.find((s) => s.field === 'client_id')?.status).toBe('set');
+    expect(plaidSandboxOnlyGuide.keyringShortcuts.find((s) => s.field === 'secret')?.status).toBe('stored');
+    expect(plaidSandboxOnlyGuide.keyringShortcuts.find((s) => s.field === 'sandbox_secret')?.status).toBe('set');
+
+    const plaidPartialGuide = getInstitutionLinkingGuide('plaid', {
+      slug: 'chase_us',
+      countryGroup: 'US',
+      isEditing: false,
+      sharedPlaid: { has_client_id: true, has_secret: false, ready: false },
+    });
+    expect(plaidPartialGuide.keyringShortcuts.find((s) => s.field === 'client_id')?.status).toBe('stored');
+    expect(plaidPartialGuide.keyringShortcuts.find((s) => s.field === 'secret')?.status).toBeUndefined();
 
     // Pure fallback coverage for remaining connector types + unknown connector
     for (const extraType of ['gdrive_folder', 'sheets_bootstrap', 'market_data', 'future_connector']) {

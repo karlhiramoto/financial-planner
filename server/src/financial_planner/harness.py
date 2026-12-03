@@ -64,6 +64,7 @@ OFFLINE_STUB_CONNECTOR_TYPES: tuple[str, ...] = (
     "schwab_mcp",
     "robinhood_mcp",
     "simplefin",
+    "plaid",
     "enable_banking",
     "teller",
 )

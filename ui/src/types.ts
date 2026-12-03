@@ -147,6 +147,17 @@ export interface ConnectionsPayload {
     has_app_id: boolean;
     ready: boolean;
   };
+  shared_plaid?: {
+    has_client_id: boolean;
+    has_secret: boolean;
+    has_sandbox_secret?: boolean;
+    client_id_valid?: boolean;
+    secret_valid?: boolean;
+    sandbox_secret_valid?: boolean;
+    production_ready?: boolean;
+    sandbox_ready?: boolean;
+    ready: boolean;
+  };
   gdrive_folders: GDriveFolderItem[];
   gdrive_standalone_oauth_configured: boolean;
   recent_documents: IngestedDocItem[];

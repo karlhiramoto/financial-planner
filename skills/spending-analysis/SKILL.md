@@ -6,17 +6,17 @@ description: >-
   internal transfer and cross-currency FX transfer deduplication, and custom
   categorization rules. Use when the user asks about monthly spending, burn
   rate, savings rate, recurring bills, credit card expenses, Open Banking syncs
-  (Enable Banking PSD2, SimpleFIN, Teller), or opens the Spending tab.
+  (Enable Banking PSD2, Plaid, SimpleFIN), or opens the Spending tab.
 ---
 
 # Banking & Credit Card Spending Analysis Workflow (Read-Only)
 
 ## Strict Read-Only & VPN-Safe Sync Guardrails
-- **Strictly Read-Only (AIS / GET-Only):** All Open Banking connectors (**Enable Banking PSD2 AIS**, **SimpleFIN Bridge**, **Teller mTLS**) are strictly read-only. Never initiate bank payments (PIS), transfers, or credit-card payoffs.
+- **Strictly Read-Only (AIS / Read-Only Allowlist):** All Open Banking connectors (**Enable Banking PSD2 AIS**, **Plaid**, **SimpleFIN Bridge**) are strictly read-only. Never initiate bank payments (PIS), transfers, or credit-card payoffs. *(Legacy Teller.io was deprecated after Teller shut down its API in July 2026.)*
 - **Local-First Analysis:** Always run `analyze_spending` on the local SQLite ledger first without triggering remote network syncs unless the user explicitly asks for fresh bank data.
 - **Country / VPN Partitioning:** If the user requests a fresh banking sync, verify their VPN country group first:
   - **Enable Banking (EU/Spain PSD2):** Run `sync_sources(country="ES")` (or `EU`) while on an **ES/EU VPN**. Remind the user to renew 180-day SCA consent whenever `< 14 days` remain.
-  - **SimpleFIN Bridge / Teller.io (US Banks & Credit Cards):** Run `sync_sources(country="US")` while on a **US VPN**.
+  - **Plaid / SimpleFIN Bridge (US/CA Banks & Credit Cards):** Run `sync_sources(country="US")` while on a **US VPN**. If a Plaid bank reports `ITEM_LOGIN_REQUIRED`, remind the user to click **Repair / Re-Link** in **Update Mode** so it repairs the existing Item without consuming another Trial slot.
 - **Deterministic Math Only:** Never compute burn rates, FX conversions, or savings rates mentally; always rely on `analyze_spending`.
 
 ## Procedure

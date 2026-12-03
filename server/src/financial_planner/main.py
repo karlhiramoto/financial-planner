@@ -57,6 +57,23 @@ from .connectors.gdrive_statements import (
 from .connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector
 from .connectors.market_data import MarketDataConnector
 from .connectors.mcp_readonly_client import load_oauth_token_json
+from .connectors.plaid import (
+    DEFAULT_PLAID_ENVIRONMENT,
+    SHARED_PLAID_SECRET_ID,
+    PlaidConnector,
+    PlaidLinkCompletionError,
+    exchange_plaid_public_token,
+    get_shared_plaid_status,
+    poll_plaid_hosted_link,
+    resolve_plaid_credentials,
+    start_plaid_hosted_link,
+    validate_plaid_api_base,
+    validate_plaid_client_id,
+    validate_plaid_country_codes,
+    validate_plaid_environment,
+    validate_plaid_public_token,
+    validate_plaid_secret,
+)
 from .connectors.robinhood import (
     ROBINHOOD_DEFAULT_REDIRECT_URI,
     RobinhoodMcpConnector,
@@ -101,7 +118,7 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 3
+SERVER_API_VERSION = 4
 
 ALLOWED_CONNECTOR_TYPES = {
     "ibkr_flex",
@@ -111,6 +128,7 @@ ALLOWED_CONNECTOR_TYPES = {
     "robinhood_mcp",
     "enable_banking",
     "simplefin",
+    "plaid",
     "teller",
     "gdrive_folder",
     "browser_fallback",
@@ -136,10 +154,18 @@ PENDING_EB_AUTH_TTL_SECONDS = 1800.0
 MAX_PENDING_EB_AUTH_ENTRIES = 64
 PENDING_RH_AUTH_TTL_SECONDS = 1800.0
 MAX_PENDING_RH_AUTH_ENTRIES = 64
+PENDING_PLAID_AUTH_TTL_SECONDS = 1800.0
+MAX_PENDING_PLAID_AUTH_ENTRIES = 64
 NON_ASPSP_COUNTRY_GROUPS = frozenset({"EU", "US", "GLOBAL"})
-RESERVED_SHARED_CREDENTIAL_SLUGS = frozenset({SHARED_ENABLE_BANKING_SECRET_ID, "gdrive_oauth"})
-MODEL_PUBLIC_CONFIG_KEYS = frozenset({"aspsp_name", "aspsp_country", "query_id", "tx_lookback_days"})
-UI_EDITABLE_CONFIG_KEYS = MODEL_PUBLIC_CONFIG_KEYS | frozenset({"application_id", "app_id", "redirect_url", "mcp_url"})
+RESERVED_SHARED_CREDENTIAL_SLUGS = frozenset(
+    {SHARED_ENABLE_BANKING_SECRET_ID, SHARED_PLAID_SECRET_ID, "gdrive_oauth"}
+)
+MODEL_PUBLIC_CONFIG_KEYS = frozenset(
+    {"aspsp_name", "aspsp_country", "query_id", "tx_lookback_days", "environment", "plaid_institution_name"}
+)
+UI_EDITABLE_CONFIG_KEYS = MODEL_PUBLIC_CONFIG_KEYS | frozenset(
+    {"application_id", "app_id", "redirect_url", "mcp_url", "country_codes"}
+)
 ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     "enable_banking": frozenset(
         {"application_id", "app_id", "aspsp_name", "aspsp_country", "redirect_url", "tx_lookback_days", "api_base_url"}
@@ -150,6 +176,7 @@ ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     "schwab_api": frozenset({"base_url", "api_base_url", "oauth_token_url"}),
     "schwab_mcp": frozenset({"mcp_url", "oauth_token_url"}),
     "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
+    "plaid": frozenset({"environment", "api_base_url", "country_codes"}),
     "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
     "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
     "browser_fallback": frozenset({"parser_hint"}),
@@ -169,6 +196,8 @@ KNOWN_INSTITUTION_SECRET_FIELDS: tuple[str, ...] = (
     "setup_token",
     "client_id",
     "client_secret",
+    "secret",
+    "sandbox_secret",
     "oauth_token_json",
     "redirect_url",
 )
@@ -354,11 +383,14 @@ class AppRuntime:
         self._connector_overrides = list(connector_overrides or [])
         self._pending_eb_auth_lock = threading.Lock()
         self._pending_rh_auth_lock = threading.Lock()
+        self._pending_plaid_auth_lock = threading.Lock()
         self._profile_lock = threading.Lock()
         # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
         self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
         # Maps (demo_mode, institution_id) -> pending Robinhood OAuth PKCE/DCR state dict
         self._pending_rh_auth: dict[tuple[bool, str], dict[str, Any]] = {}
+        # Maps (demo_mode, institution_id) -> pending Plaid Hosted Link state dict
+        self._pending_plaid_auth: dict[tuple[bool, str], dict[str, Any]] = {}
 
         # Live storage (never wiped by demo mode!)
         self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
@@ -415,6 +447,7 @@ class AppRuntime:
         orch.register(SchwabMcpConnector(self.secrets))
         orch.register(EnableBankingConnector(self.secrets))
         orch.register(SimpleFinConnector(self.secrets))
+        orch.register(PlaidConnector(self.secrets))
         orch.register(TellerConnector(self.secrets))
         for custom_conn in self._connector_overrides:
             orch.register(custom_conn)
@@ -444,6 +477,9 @@ class AppRuntime:
             with self._pending_rh_auth_lock:
                 for k in [k for k in self._pending_rh_auth if k[0]]:
                     self._pending_rh_auth.pop(k, None)
+            with self._pending_plaid_auth_lock:
+                for k in [k for k in self._pending_plaid_auth if k[0]]:
+                    self._pending_plaid_auth.pop(k, None)
         self._demo_repo = demo_repo
         self._demo_profile = demo_profile
         self.demo = True
@@ -739,6 +775,102 @@ class AppRuntime:
         with self._pending_rh_auth_lock:
             self._pending_rh_auth.pop((self.demo, institution_id), None)
 
+    def get_plaid_http_transport(self) -> Any | None:
+        for custom_conn in self._connector_overrides:
+            if isinstance(custom_conn, PlaidConnector) and custom_conn.http_transport is not None:
+                return custom_conn.http_transport
+        return None
+
+    def store_pending_plaid_auth(
+        self,
+        institution_id: str,
+        *,
+        link_token: str,
+        environment: str,
+        api_base: str,
+        country_codes: list[str],
+        update_mode: bool,
+        demo: bool | None = None,
+    ) -> None:
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            expired = [k for k, v in self._pending_plaid_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_plaid_auth.pop(k, None)
+            if len(self._pending_plaid_auth) >= MAX_PENDING_PLAID_AUTH_ENTRIES and key not in self._pending_plaid_auth:
+                oldest = min(self._pending_plaid_auth.items(), key=lambda kv: kv[1]["expires_monotonic"])[0]
+                self._pending_plaid_auth.pop(oldest, None)
+            self._pending_plaid_auth[key] = {
+                "link_token": link_token,
+                "environment": environment,
+                "api_base": api_base,
+                "country_codes": list(country_codes),
+                "update_mode": bool(update_mode),
+                "expires_monotonic": now + PENDING_PLAID_AUTH_TTL_SECONDS,
+                "in_flight_lease_token": None,
+            }
+
+    def acquire_pending_plaid_auth(
+        self,
+        institution_id: str,
+        *,
+        demo: bool | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Lease an active Plaid Hosted Link session in-flight (prevents double-completion while staying retryable)."""
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            expired = [k for k, v in self._pending_plaid_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_plaid_auth.pop(k, None)
+            entry = self._pending_plaid_auth.get(key)
+            if entry is None:
+                raise ValueError(
+                    "No active Plaid Hosted Link session found for this institution "
+                    "(or it expired after 30 minutes). Click '1. Generate Plaid Link' and try again."
+                )
+            if entry["in_flight_lease_token"] is not None:
+                raise ValueError("Plaid Link completion is already in progress for this institution.")
+            lease_token = py_secrets.token_hex(8)
+            entry["in_flight_lease_token"] = lease_token
+            return dict(entry), lease_token
+
+    def commit_pending_plaid_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            entry = self._pending_plaid_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                self._pending_plaid_auth.pop(key, None)
+
+    def release_pending_plaid_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            entry = self._pending_plaid_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                entry["in_flight_lease_token"] = None
+
+    def clear_pending_plaid_auth(self, institution_id: str, *, demo: bool | None = None) -> None:
+        mode_demo = self.demo if demo is None else demo
+        with self._pending_plaid_auth_lock:
+            self._pending_plaid_auth.pop((mode_demo, institution_id), None)
+
     def ensure_default_global_sources(self, target_repo: LedgerRepository | None = None) -> None:
         r = target_repo or self.repo
         existing_ids = {i["id"] for i in r.list_institutions(enabled_only=False)}
@@ -803,6 +935,9 @@ def _credentials_present(
     shared_eb_has_key: bool | None = None,
     shared_eb_app_id: str | None = None,
     has_eb_session: bool | None = None,
+    shared_plaid_client_id: str | None = None,
+    shared_plaid_secret: str | None = None,
+    shared_plaid_sandbox_secret: str | None = None,
 ) -> bool:
     connector_type = str(inst["connector_type"])
     inst_id = str(inst["id"])
@@ -811,6 +946,23 @@ def _credentials_present(
         return True
     if connector_type == "simplefin":
         return secrets.has_secret(inst_id, "access_url") or secrets.has_secret(inst_id, "setup_token")
+    if connector_type == "plaid":
+        try:
+            cid, sec, access_tok = resolve_plaid_credentials(
+                secrets,
+                inst_id,
+                cfg,
+                shared_client_id=shared_plaid_client_id,
+                shared_secret=shared_plaid_secret,
+                shared_sandbox_secret=shared_plaid_sandbox_secret,
+            )
+            if not access_tok:
+                return False
+            validate_plaid_client_id(cid)
+            validate_plaid_secret(sec)
+        except ValueError:
+            return False
+        return True
     if connector_type == "enable_banking":
         is_shared = inst_id == SHARED_ENABLE_BANKING_SECRET_ID
         sess_ok = (
@@ -933,6 +1085,18 @@ def create_server(
             "has_app_id": bool(shared_eb_app_id),
             "ready": shared_eb_has_key and shared_eb_app_valid,
         }
+        # Resolve shared Plaid app credentials ONCE per payload (no duplicate OS Keyring reads).
+        shared_plaid_client_id = str(runtime.secrets.get_secret(SHARED_PLAID_SECRET_ID, "client_id") or "").strip()
+        shared_plaid_secret = str(runtime.secrets.get_secret(SHARED_PLAID_SECRET_ID, "secret") or "").strip()
+        shared_plaid_sandbox_secret = str(
+            runtime.secrets.get_secret(SHARED_PLAID_SECRET_ID, "sandbox_secret") or ""
+        ).strip()
+        shared_plaid_status = get_shared_plaid_status(
+            runtime.secrets,
+            raw_client_id=shared_plaid_client_id,
+            raw_secret=shared_plaid_secret,
+            raw_sandbox_secret=shared_plaid_sandbox_secret,
+        )
 
         allowed_cfg_keys = UI_EDITABLE_CONFIG_KEYS if include_ui_config else MODEL_PUBLIC_CONFIG_KEYS
         enriched = []
@@ -961,6 +1125,9 @@ def create_server(
                         shared_eb_has_key=shared_eb_has_key,
                         shared_eb_app_id=shared_eb_app_id,
                         has_eb_session=has_session if is_eb else None,
+                        shared_plaid_client_id=shared_plaid_client_id,
+                        shared_plaid_secret=shared_plaid_secret,
+                        shared_plaid_sandbox_secret=shared_plaid_sandbox_secret,
                     ),
                 }
             )
@@ -976,6 +1143,7 @@ def create_server(
             "institutions": enriched,
             "institutions_by_country": grouped,
             "shared_enable_banking": shared_eb_status,
+            "shared_plaid": shared_plaid_status,
             "gdrive_folders": [f.model_dump() for f in runtime.profile.gdrive_folders],
             "gdrive_standalone_oauth_configured": runtime.secrets.has_secret("gdrive_oauth", "token_json"),
             "recent_documents": runtime.repo.list_ingested_documents(limit=25, include_preview=False),
@@ -1681,7 +1849,7 @@ def create_server(
             if existing is None and raw_id in RESERVED_SHARED_CREDENTIAL_SLUGS:
                 raise ValueError(
                     f"Slug '{raw_id}' is reserved for shared OS Keyring credentials. "
-                    "Use a per-bank slug (e.g. 'openbank_es', 'revolut_es', 'kutxabank_es')."
+                    "Use a per-bank slug (e.g. 'chase_us', 'amex_us', 'openbank_es')."
                 )
             if existing is not None and connector_type != existing["connector_type"]:
                 raise ValueError(
@@ -1718,10 +1886,19 @@ def create_server(
                         cleaned_cfg[k] = v
 
             # Validate per-key types, URLs, and host constraints eagerly at save time
+            plaid_env_for_url = (
+                validate_plaid_environment(cleaned_cfg.get("environment"))
+                if connector_type == "plaid"
+                else DEFAULT_PLAID_ENVIRONMENT
+            )
             for url_key in ("mcp_url", "base_url", "api_base_url", "oauth_token_url", "redirect_url"):
                 if cleaned_cfg.get(url_key):
                     if connector_type == "enable_banking" and url_key == "api_base_url":
                         cleaned_cfg[url_key] = validate_enable_banking_api_base(str(cleaned_cfg[url_key]))
+                    elif connector_type == "plaid" and url_key == "api_base_url":
+                        cleaned_cfg[url_key] = validate_plaid_api_base(
+                            str(cleaned_cfg[url_key]), environment=plaid_env_for_url
+                        )
                     elif connector_type == "robinhood_mcp" and url_key == "mcp_url":
                         cleaned_cfg[url_key] = validate_robinhood_mcp_url(str(cleaned_cfg[url_key]))
                     elif connector_type == "robinhood_mcp" and url_key == "oauth_token_url":
@@ -1769,6 +1946,23 @@ def create_server(
                 elif "aspsp_name" in cleaned_cfg:
                     cleaned_cfg.pop("aspsp_name", None)
                 cleaned_cfg.pop("session_id", None)
+
+            if connector_type == "plaid":
+                prev_env = (
+                    validate_plaid_environment((existing.get("config") or {}).get("environment"))
+                    if existing is not None
+                    else None
+                )
+                cleaned_cfg["environment"] = plaid_env_for_url
+                if "country_codes" in cleaned_cfg:
+                    raw_cc = cleaned_cfg["country_codes"]
+                    if isinstance(raw_cc, str):
+                        parsed_cc = [c.strip() for c in raw_cc.split(",") if c.strip()]
+                        cleaned_cfg["country_codes"] = validate_plaid_country_codes(parsed_cc)
+                    else:
+                        cleaned_cfg["country_codes"] = validate_plaid_country_codes(raw_cc)
+                if prev_env is not None and prev_env != plaid_env_for_url:
+                    cleaned_cfg.pop("transactions_cursor", None)
 
             require_vpn = (
                 explicit_vpn
@@ -1850,6 +2044,18 @@ def create_server(
                     f"institutions still exist ({', '.join(other_eb[:5])}). Uncheck 'Also delete credentials' "
                     "or remove those institutions first."
                 )
+        if delete_credentials and clean_id == SHARED_PLAID_SECRET_ID:
+            other_plaid = [
+                i["id"]
+                for i in runtime.repo.list_institutions(enabled_only=False)
+                if i["connector_type"] == "plaid" and i["id"] != clean_id
+            ]
+            if other_plaid:
+                raise ValueError(
+                    "Cannot delete shared 'plaid' OS Keyring credentials while other Plaid "
+                    f"institutions still exist ({', '.join(other_plaid[:5])}). Uncheck 'Also delete credentials' "
+                    "or remove those institutions first."
+                )
         if delete_credentials and clean_id == "gdrive_oauth" and runtime.profile.gdrive_folders:
             raise ValueError(
                 "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
@@ -1870,6 +2076,7 @@ def create_server(
         deleted, deleted_accounts = runtime.repo.delete_institution(clean_id)
         runtime.clear_pending_eb_auth(clean_id)
         runtime.clear_pending_rh_auth(clean_id)
+        runtime.clear_pending_plaid_auth(clean_id)
 
         if deleted and delete_credentials:
             for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
@@ -2255,6 +2462,296 @@ def create_server(
             "expires_at": exp_iso,
         }
 
+    @_app_tool("app_plaid_start_link")
+    async def app_plaid_start_link(
+        institution_id: str,
+        environment: str | None = None,
+        update_mode: bool = False,
+        country_codes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Start a strictly read-only Plaid Hosted Link session (new bank link or Update Mode repair)."""
+        clean_id = str(institution_id or "").strip()
+        mode_demo = runtime.demo
+        target_repo = runtime.repo
+        target_secrets = runtime.secrets
+
+        inst = target_repo.get_institution(clean_id)
+        if not inst:
+            raise ValueError(f"Institution '{clean_id}' not found.")
+        if inst["connector_type"] != "plaid":
+            raise ValueError(f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'plaid'.")
+
+        cfg = dict(inst.get("config") or {})
+        env = validate_plaid_environment(environment or cfg.get("environment"))
+        api_base = validate_plaid_api_base(cfg.get("api_base_url"), environment=env)
+        cg = str(inst.get("country_group") or "US").strip().upper()
+        default_codes = ["CA"] if cg == "CA" else ["US"]
+        resolved_codes = validate_plaid_country_codes(
+            country_codes if country_codes is not None else (cfg.get("country_codes") or default_codes)
+        )
+
+        client_id, secret, existing_access_token = resolve_plaid_credentials(
+            target_secrets, clean_id, cfg, environment=env
+        )
+        if not client_id or not secret:
+            raise ValueError(
+                "Plaid 'client_id' and 'secret' are missing. Store them once under shared slug 'plaid' "
+                "(or this institution's slug) in OS Keyring."
+            )
+        if update_mode:
+            if not existing_access_token:
+                raise ValueError(
+                    f"Cannot run Plaid Update Mode for '{clean_id}': no linked access_token exists yet. "
+                    "Start a standard new bank link instead."
+                )
+            existing_env = validate_plaid_environment(cfg.get("environment"))
+            if env != existing_env:
+                raise ValueError(
+                    f"Cannot run Plaid Update Mode in '{env}': '{clean_id}' is currently linked in '{existing_env}'. "
+                    "Switch back to the linked environment or uncheck Update Mode to link a new Item."
+                )
+            if env == "production" and existing_access_token.startswith("access-sandbox-"):
+                raise ValueError(
+                    f"Stored access_token for '{clean_id}' is a sandbox token and cannot be repaired in 'production'. "
+                    "Switch to 'sandbox' or uncheck Update Mode to link a new production Item."
+                )
+            if env == "sandbox" and existing_access_token.startswith("access-production-"):
+                raise ValueError(
+                    f"Stored access_token for '{clean_id}' is a production token and cannot be repaired in 'sandbox'. "
+                    "Switch to 'production' or uncheck Update Mode to link a new sandbox Item."
+                )
+
+        link_res = await start_plaid_hosted_link(
+            client_id,
+            secret,
+            institution_id=clean_id,
+            environment=env,
+            api_base_url=api_base,
+            access_token=existing_access_token if update_mode else None,
+            country_codes=resolved_codes,
+            http_transport=runtime.get_plaid_http_transport(),
+        )
+
+        # Do NOT mutate `institutions.config_json` before Hosted Link completes so an abandoned
+        # link attempt (e.g. toggling environment and closing) never corrupts an active connection.
+        with target_repo.immediate_transaction() as conn:
+            row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Institution '{clean_id}' was deleted while starting Plaid Link.")
+            runtime.store_pending_plaid_auth(
+                clean_id,
+                link_token=link_res["link_token"],
+                environment=link_res["environment"],
+                api_base=link_res["api_base"],
+                country_codes=resolved_codes,
+                update_mode=bool(link_res["update_mode"]),
+                demo=mode_demo,
+            )
+
+        return {
+            "institution_id": clean_id,
+            "hosted_link_url": link_res["hosted_link_url"],
+            "environment": link_res["environment"],
+            "update_mode": bool(link_res["update_mode"]),
+            "expiration": link_res["expiration"],
+            "optional_products_skipped": bool(link_res["optional_products_skipped"]),
+        }
+
+    @_app_tool("app_plaid_complete_link")
+    async def app_plaid_complete_link(
+        institution_id: str,
+        public_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Complete a Plaid Hosted Link session (via /link/token/get) or exchange a manual public_token into OS Keyring."""
+        clean_id = str(institution_id or "").strip()
+        mode_demo = runtime.demo
+        target_repo = runtime.repo
+        target_secrets = runtime.secrets
+
+        inst = target_repo.get_institution(clean_id)
+        if not inst:
+            raise ValueError(f"Institution '{clean_id}' not found.")
+        if inst["connector_type"] != "plaid":
+            raise ValueError(f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'plaid'.")
+
+        cfg = dict(inst.get("config") or {})
+        manual_pub = str(public_token or "").strip()
+
+        if manual_pub:
+            validated_pub = validate_plaid_public_token(manual_pub)
+            if validated_pub.startswith("public-sandbox-"):
+                inferred_env = "sandbox"
+            elif validated_pub.startswith("public-production-"):
+                inferred_env = "production"
+            else:
+                inferred_env = validate_plaid_environment(cfg.get("environment"))
+            api_base = validate_plaid_api_base(cfg.get("api_base_url"), environment=inferred_env)
+            client_id, secret, _ = resolve_plaid_credentials(
+                target_secrets, clean_id, cfg, environment=inferred_env
+            )
+            if not client_id or not secret:
+                raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
+            try:
+                exchanged = await exchange_plaid_public_token(
+                    client_id,
+                    secret,
+                    validated_pub,
+                    environment=inferred_env,
+                    api_base_url=api_base,
+                    http_transport=runtime.get_plaid_http_transport(),
+                )
+            except PlaidLinkCompletionError as exc:
+                raise ValueError(str(exc)) from exc
+
+            runtime.clear_pending_plaid_auth(clean_id, demo=mode_demo)
+            with target_repo.immediate_transaction() as conn:
+                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
+                target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
+                latest_cfg = json.loads(row["config_json"] or "{}")
+                prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
+                prev_env = str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                new_item_id = str(exchanged.get("item_id") or "").strip()
+                item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (inferred_env != prev_env)
+                latest_cfg["environment"] = inferred_env
+                if new_item_id:
+                    latest_cfg["plaid_item_id"] = new_item_id
+                elif item_changed:
+                    latest_cfg.pop("plaid_item_id", None)
+                if item_changed:
+                    latest_cfg.pop("transactions_cursor", None)
+                    latest_cfg.pop("plaid_institution_name", None)
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET config_json = ?,
+                        last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
+                        last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                        last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                    WHERE id = ?
+                    """,
+                    (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
+                )
+            return {
+                "status": "linked",
+                "institution_id": clean_id,
+                "update_mode": False,
+                "plaid_institution_name": None,
+                "accounts_linked": 0,
+                "has_credentials": True,
+            }
+
+        pending, lease_token = runtime.acquire_pending_plaid_auth(clean_id, demo=mode_demo)
+        pending_env = str(pending["environment"])
+        pending_api_base = str(pending["api_base"])
+        pending_update_mode = bool(pending["update_mode"])
+        client_id, secret, _ = resolve_plaid_credentials(
+            target_secrets, clean_id, cfg, environment=pending_env
+        )
+        if not client_id or not secret:
+            runtime.release_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
+            raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
+
+        try:
+            poll_res = await poll_plaid_hosted_link(
+                client_id,
+                secret,
+                str(pending["link_token"]),
+                update_mode=pending_update_mode,
+                environment=pending_env,
+                api_base_url=pending_api_base,
+                http_transport=runtime.get_plaid_http_transport(),
+            )
+            if pending_update_mode:
+                runtime.commit_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
+                with target_repo.immediate_transaction() as conn:
+                    row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                    if row is None:
+                        raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid repair.")
+                    conn.execute(
+                        """
+                        UPDATE institutions
+                        SET last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                            last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                        WHERE id = ?
+                        """,
+                        (clean_id,),
+                    )
+                return {
+                    "status": "updated",
+                    "institution_id": clean_id,
+                    "update_mode": True,
+                    "plaid_institution_name": cfg.get("plaid_institution_name"),
+                    "accounts_linked": 0,
+                    "has_credentials": True,
+                }
+
+            exchanged = await exchange_plaid_public_token(
+                client_id,
+                secret,
+                str(poll_res["public_token"]),
+                environment=pending_env,
+                api_base_url=pending_api_base,
+                http_transport=runtime.get_plaid_http_transport(),
+            )
+        except PlaidLinkCompletionError as exc:
+            if exc.retryable:
+                runtime.release_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
+            else:
+                runtime.commit_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
+            raise ValueError(str(exc)) from exc
+        except Exception:
+            runtime.release_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
+            raise
+
+        runtime.commit_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
+        linked_bank_name = poll_res.get("plaid_institution_name")
+
+        with target_repo.immediate_transaction() as conn:
+            row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
+            target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
+            latest_cfg = json.loads(row["config_json"] or "{}")
+            prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
+            prev_env = str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+            new_item_id = str(exchanged.get("item_id") or "").strip()
+            item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (pending_env != prev_env)
+            latest_cfg["environment"] = pending_env
+            if pending.get("country_codes"):
+                latest_cfg["country_codes"] = list(pending["country_codes"])
+            if new_item_id:
+                latest_cfg["plaid_item_id"] = new_item_id
+            elif item_changed:
+                latest_cfg.pop("plaid_item_id", None)
+            if linked_bank_name:
+                latest_cfg["plaid_institution_name"] = linked_bank_name
+            elif item_changed:
+                latest_cfg.pop("plaid_institution_name", None)
+            if item_changed:
+                latest_cfg.pop("transactions_cursor", None)
+            conn.execute(
+                """
+                UPDATE institutions
+                SET config_json = ?,
+                    last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
+                    last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                    last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                WHERE id = ?
+                """,
+                (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
+            )
+
+        return {
+            "status": "linked",
+            "institution_id": clean_id,
+            "update_mode": False,
+            "plaid_institution_name": linked_bank_name,
+            "accounts_linked": int(poll_res.get("accounts_count") or 0),
+            "has_credentials": True,
+        }
+
     @_app_tool("app_store_credential")
     def app_store_credential(connector_id: str, field: str, value: str) -> dict[str, Any]:
         """Store an API key or OAuth token directly into OS Keyring (never exposed to the LLM)."""
@@ -2263,10 +2760,20 @@ def create_server(
         clean_val = value.strip()
         if not clean_conn or not clean_field or not clean_val:
             raise ValueError("connector_id, field, and value are all required.")
-        if clean_field.lower() == "app_id":
+        field_l = clean_field.lower()
+        if field_l == "app_id":
             clean_val = validate_enable_banking_app_id(clean_val)
-        elif clean_field.lower() == "redirect_url":
+        elif field_l == "redirect_url":
             clean_val = validate_secure_endpoint_url(clean_val, allow_localhost=True)
+        else:
+            existing_inst = runtime.repo.get_institution(clean_conn) if clean_conn != SHARED_PLAID_SECRET_ID else None
+            is_plaid_target = clean_conn == SHARED_PLAID_SECRET_ID or (
+                existing_inst is not None and existing_inst["connector_type"] == "plaid"
+            )
+            if is_plaid_target and field_l == "client_id":
+                clean_val = validate_plaid_client_id(clean_val)
+            elif is_plaid_target and field_l in {"secret", "sandbox_secret"}:
+                clean_val = validate_plaid_secret(clean_val)
         runtime.secrets.set_secret(clean_conn, clean_field, clean_val)
         return {"status": "stored", "connector_id": clean_conn, "field": clean_field, "has_credentials": True}
 

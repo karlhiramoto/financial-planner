@@ -108,6 +108,8 @@ LOCAL_SAFE_TOOLS = {
     "app_enable_banking_complete_auth",
     "app_robinhood_start_auth",
     "app_robinhood_complete_auth",
+    "app_plaid_start_link",
+    "app_plaid_complete_link",
     "app_store_credential",
     "app_update_category_rule",
 }
@@ -122,7 +124,8 @@ BROKER_OR_PIS_ENDPOINT_RE = re.compile(
     r"|(?:localhost|127\.0\.0\.1)(?::\d+)?/v1/api/iserver/account/[^\s\"']*/order"
     r"|api\.schwabapi\.com/trader/v1/accounts/[^\s\"']*/orders"
     r"|agent\.robinhood\.com[^\s\"']*order"
-    r"|api\.enablebanking\.com[^\s\"']*/payments)",
+    r"|api\.enablebanking\.com[^\s\"']*/payments"
+    r"|(?:production|sandbox|development)\.plaid\.com[^\s\"']*/(?:transfer|payment_initiation|bank_transfer|wallet/transaction/execute|item/remove)(?:/|\b))",
     re.IGNORECASE,
 )
 
