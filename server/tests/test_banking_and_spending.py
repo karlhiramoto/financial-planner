@@ -1582,6 +1582,23 @@ def test_spending_expanded_us_eu_builtin_fallback_rules(tmp_path: Path) -> None:
         ("tx_shell_gas", "SHELL GAS #1234", -55.0, "spend", "Transport"),
         ("tx_delta_air", "DELTA AIR LINES TICKET", -420.0, "spend", "Travel"),
         ("tx_united_air", "UNITED AIRLINES FLIGHT", -380.0, "spend", "Travel"),
+        ("tx_enterprise_car", "ENTERPRISE RENT-A-CAR", -190.0, "spend", "Travel"),
+        ("tx_hertz_car", "HERTZ RENT A CAR MADRID", -140.0, "spend", "Travel"),
+        ("tx_sixt_es", "SIXT ALQUILER COCHE", -130.0, "spend", "Travel"),
+        ("tx_uber_star_eats", "UBER *EATS HELP.UBER.COM", -29.0, "spend", "Dining"),
+        ("tx_ubereats_joined", "UBEREATS.COM ORDER 77", -22.0, "spend", "Dining"),
+        ("tx_valero_gas", "VALERO GAS #104", -48.0, "spend", "Transport"),
+        ("tx_arco_ampm", "ARCO AMPM #204", -51.0, "spend", "Transport"),
+        ("tx_hotel_arco", "HOTEL ARCO MADRID", -160.0, "spend", "Travel"),
+        ("tx_costco_gas", "COSTCO GAS #412", -52.0, "spend", "Transport"),
+        ("tx_repsol_elec", "REPSOL ELECTRICIDAD Y GAS S.L.U.", -108.0, "spend", "Utilities"),
+        ("tx_repsol_comerc", "REPSOL COMERCIALIZADORA", -89.0, "spend", "Utilities"),
+        ("tx_enel_spa", "ENEL SPA ROMA", -76.0, "spend", "Uncategorized"),
+        ("tx_usaa_bank", "USAA BANK CHECKING", -35.0, "spend", "Uncategorized"),
+        ("tx_usaa_ins", "USAA INSURANCE AUTO", -165.0, "spend", "Insurance"),
+        ("tx_metro_tmo", "METRO BY T-MOBILE", -40.0, "spend", "Utilities"),
+        ("tx_metro_pcs", "METRO PCS PAYMENT", -45.0, "spend", "Utilities"),
+        ("tx_health_club", "CITY HEALTH CLUB", -65.0, "spend", "Fitness"),
         ("tx_unknown", "DEMO BIZUM FRIEND SPLIT", -45.0, "spend", "Uncategorized"),
         ("tx_nomina", "NOMINA EMPRESA DEMO", 4200.0, "income", "Salary"),
     ]
@@ -1831,6 +1848,145 @@ def test_spending_safe_suggested_patterns_redos_guard_reclamation_and_uncat_filt
     assert uncat_report["uncategorized_summary"]["tx_count"] == 1
     assert uncat_report["transactions_filtered_count"] == 1
     assert uncat_report["transactions"][0]["merchant"] == "Local Pottery"
+
+
+def test_spending_pr16_review_regressions(tmp_path: Path) -> None:
+    """Regressions covering hardened ReDoS AST checks, triage slash dates, higher-priority tx_type resets,
+    paired transfer protection, custom transfer filtering, recurring badge cleanup, and Unicode casefolding."""
+    from financial_planner.engines.spending import (
+        _build_group_suggested_pattern,
+        _normalize_triage_merchant,
+        compile_safe_category_regex,
+        preview_category_rule,
+        reset_rule_matched_transactions,
+    )
+
+    # 1. All 4 ReDoS bypass classes rejected; legitimate patterns still accepted
+    for unsafe_pat in (
+        "(a|a)+b",
+        "(.|.)+x",
+        "(a|aa)+b",
+        "(a?){22}a{22}",
+        "([a-z]?[a-z])+!",
+        ".*.*.*.*.*.*x",
+        ".*?.*?.*?.*?.*?.*?x",
+        "a+a+a+a+a+a+b",
+        "a{0,100}a{0,100}a{0,100}b",
+        ".+a.+a.+a.+a.+a.+x",
+        "a+b?a+x",
+        "(?:a+)(?:a+)b",
+        "(?:a+){1}" * 8 + "b",
+        "(?:a+)?" * 4 + "b",
+        "a+aa+aa+aa+aa+aa+aa+aa+b",
+        "[^x]+a" * 7 + "[^x]+b",
+        "(?=.*a" * 8 + "x" + ")" * 8,
+        "(?:aa|a)" * 22 + "b",
+        "a?" * 12 + "b",
+    ):
+        with pytest.raises(ValueError):
+            compile_safe_category_regex(unsafe_pat)
+
+    for safe_pat in (
+        r"trader\s*joe'?s?",
+        r"foo(?:bar|baz)?",
+        r"a.{0,24}?b.{0,24}?c",
+        r"mercadona|carrefour|whole\s+foods|alcampo",
+        r"demo[\s\-_/]+artisan[\s\-_/]+workshop",
+    ):
+        assert compile_safe_category_regex(safe_pat) is not None
+
+    # 2. _TRIAGE_PREFIX_RE must NOT split slash dates after bank prefixes
+    for raw_desc, expected_display in (
+        ("POS DEBIT 04/12 BOUTIQUE", "BOUTIQUE"),
+        ("COMPRA TARJ. 12/04 BOUTIQUE", "BOUTIQUE"),
+        ("ACH DEBIT 05/01 ACME", "ACME"),
+    ):
+        _, disp, clean = _normalize_triage_merchant(raw_desc, raw_desc)
+        assert disp == expected_display
+        pat = _build_group_suggested_pattern([{"merchant": raw_desc, "description": raw_desc}], clean)
+        assert pat == rf"\b{expected_display}\b"
+
+    repo = LedgerRepository(tmp_path / "pr16_review_reg.db")
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "eu_b", "name": "EU Bank", "connector_type": "enable_banking", "country_group": "ES"})
+    repo.upsert_account({"id": "chk_eu", "institution_id": "eu_b", "name": "EU Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "EUR"})
+    repo.upsert_account({"id": "sav_eu", "institution_id": "eu_b", "name": "EU Savings", "account_type": "savings", "tax_bucket": "cash", "currency": "EUR"})
+
+    # 3. Higher-priority rule with tx_type=None resets stale tx_type='transfer' back to 'spend'
+    repo.upsert_transaction({"account_id": "chk_eu", "external_tx_id": "biz_dinner", "booking_date": "2026-04-10", "amount_local": -45.0, "currency": "EUR", "merchant": "Bizum Friend Dinner", "category": "Uncategorized", "tx_type": "spend", "source": "test"})
+    repo.upsert_category_rule("Bizum", "Transfer", tx_type="transfer", priority=100)
+    apply_categorization_and_dedup(repo)
+    row_after_low = next(t for t in repo.list_transactions() if t["external_tx_id"] == "biz_dinner")
+    assert row_after_low["tx_type"] == "transfer"
+
+    repo.upsert_category_rule("Bizum Friend Dinner", "Dining", tx_type=None, priority=10)
+    apply_categorization_and_dedup(repo)
+    row_after_high = next(t for t in repo.list_transactions() if t["external_tx_id"] == "biz_dinner")
+    assert row_after_high["category"] == "Dining"
+    assert row_after_high["tx_type"] == "spend"
+
+    # 4. Custom transfer category remains filterable via category_filter
+    repo.upsert_transaction({"account_id": "chk_eu", "external_tx_id": "vg_ach", "booking_date": "2026-04-12", "amount_local": -500.0, "currency": "EUR", "merchant": "Vanguard ACH Wire", "category": "Uncategorized", "tx_type": "spend", "source": "test"})
+    repo.upsert_category_rule("Vanguard ACH", "Brokerage Funding", tx_type="transfer", priority=50)
+    report_bf = analyze_spending(
+        repo,
+        start_date=" 2026-04-01 ",
+        end_date=" 2026-04-30 ",
+        currency="EUR",
+        category_filter="Brokerage Funding",
+    )
+    assert report_bf["transactions_filtered_count"] == 1
+    assert report_bf["transactions"][0]["merchant"] == "Vanguard ACH Wire"
+    assert report_bf["summary"]["total_spend_eur"] == pytest.approx(45.0)
+
+    # Preview with unstripped ISO dates works cleanly
+    prev_ws = preview_category_rule(repo, pattern="Vanguard", start_date=" 2026-04-01 ", end_date=" 2026-04-30 ")
+    assert prev_ws["valid"] is True
+    assert prev_ws["match_count"] == 1
+
+    # 5. Paired internal transfer tx_type protected in apply_categorization_and_dedup & reset_rule_matched_transactions
+    repo.upsert_transaction({"account_id": "chk_eu", "external_tx_id": "pair_out", "booking_date": "2026-04-15", "amount_local": -200.0, "currency": "EUR", "merchant": "Wise FX Wire", "category": "Transfer", "tx_type": "fx_conversion", "source": "test"})
+    repo.upsert_transaction({"account_id": "sav_eu", "external_tx_id": "pair_in", "booking_date": "2026-04-15", "amount_local": 200.0, "currency": "EUR", "merchant": "Wise FX Wire", "category": "Transfer", "tx_type": "fx_conversion", "source": "test"})
+    apply_categorization_and_dedup(repo)
+    pair_out = next(t for t in repo.list_transactions() if t["external_tx_id"] == "pair_out")
+    assert pair_out["is_internal_transfer"] == 1
+    assert pair_out["tx_type"] == "fx_conversion"
+
+    # Rule with tx_type='spend' must NOT mutate paired internal transfer's tx_type
+    repo.upsert_category_rule("Wise FX", "Transfer", tx_type="spend", priority=5)
+    apply_categorization_and_dedup(repo)
+    pair_out2 = next(t for t in repo.list_transactions() if t["external_tx_id"] == "pair_out")
+    assert pair_out2["tx_type"] == "fx_conversion"
+    reset_rule_matched_transactions(repo, old_pattern="Wise FX", old_category="Transfer", old_tx_type="fx_conversion")
+    pair_out3 = next(t for t in repo.list_transactions() if t["external_tx_id"] == "pair_out")
+    assert pair_out3["tx_type"] == "fx_conversion"
+
+    # 6. Stale is_recurring cleared when tx leaves tx_type='spend'
+    with repo.connect() as conn:
+        conn.execute("UPDATE transactions SET is_recurring = 1 WHERE external_tx_id = 'vg_ach'")
+    apply_categorization_and_dedup(repo)
+    vg_row = next(t for t in repo.list_transactions() if t["external_tx_id"] == "vg_ach")
+    assert vg_row["is_recurring"] == 0
+
+    # 7. Unicode casefolding in save_category_rule + legacy v1 duplicate-case resilience
+    id_cafe1, _ = repo.save_category_rule("café", "Dining", priority=25)
+    id_cafe2, _ = repo.save_category_rule("CAFÉ", "Coffee Shops")
+    assert id_cafe2 == id_cafe1
+    cafe_rules = [r for r in repo.list_category_rules() if str(r["pattern"]).casefold() == "café"]
+    assert len(cafe_rules) == 1
+    assert cafe_rules[0]["priority"] == 25
+
+    with repo.connect() as conn:
+        c1 = conn.execute("INSERT INTO category_rules(pattern, category, priority, enabled) VALUES ('amazon', 'Shopping', 30, 1)")
+        c2 = conn.execute("INSERT INTO category_rules(pattern, category, priority, enabled) VALUES ('AMAZON', 'OldCat', 40, 1)")
+        legacy_id1, legacy_id2 = int(c1.lastrowid), int(c2.lastrowid)
+    # Editing legacy_id1 keeping its pattern must NOT stall on legacy_id2
+    edited_id, _ = repo.save_category_rule("amazon", "Online Retail", rule_id=legacy_id1)
+    assert edited_id == legacy_id1
+    # Upserting deduplicates legacy duplicate-case rows cleanly
+    upserted_id, _ = repo.save_category_rule("Amazon", "Shopping")
+    assert upserted_id == legacy_id1
+    assert repo.get_category_rule(legacy_id2) is None
 
 
 @pytest.mark.asyncio

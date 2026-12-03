@@ -98,7 +98,7 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     (
         re.compile(
             r"\b(?:supermarket|supermercado|grocery|groceries|mercadona|carrefour|whole\s*foods|"
-            r"trader\s*joe'?s?|kroger|costco|lidl|aldi|alcampo|eroski|consum|hipercor|caprabo|"
+            r"trader\s*joe'?s?|kroger|costco(?!\s+gas)|lidl|aldi|alcampo|eroski|consum|hipercor|caprabo|"
             r"bonpreu|ahorramas|supermercados\s+dia|dia\s+market|safeway|publix|wegmans|h-e-b|"
             r"sprouts\s+farmers|fruteria|frutería|carniceria|carnicería|pescaderia|pescadería)\b",
             re.IGNORECASE,
@@ -109,7 +109,7 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     (
         re.compile(
             r"\b(?:restaurant|restaurante|cafe|café|cafeteria|cafetería|coffee|starbucks|"
-            r"uber\s*eats|doordash|grubhub|glovo|just\s*eat|deliveroo|bistro|bakery|"
+            r"uber[\s\*]*eats|doordash|grubhub|glovo|just\s*eat|deliveroo|bistro|bakery|"
             r"panaderia|panadería|pasteleria|pastelería|dining|pizzeria|pizzería|tapas|"
             r"cerveceria|cervecería|bar\s+restaurante|mcdonald'?s?|burger\s*king|chipotle|sweetgreen)\b",
             re.IGNORECASE,
@@ -130,11 +130,13 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     ),
     (
         re.compile(
-            r"\b(?:uber(?!\s*eats)|lyft|cabify|bolt|taxi|metro|emt|tmb|cercanias|cercanías|"
-            r"bicing|parking|aparcamiento|estacionamiento|peaje|autopista|toll|ezpass|fastrak|"
-            r"repsol(?!\s+luz)|cepsa|galp|moeve|shell\s+(?:oil|service|station|gas|fuel)|chevron|exxon|"
-            r"mobil|texaco|bp\s+(?:station|oil|gas|fuel|service|estacion|estación|spain|españa)|"
-            r"gasolinera|estacion\s+de\s+servicio|estación\s+de\s+servicio|fuel|gas\s*station|"
+            r"\b(?:uber(?![\s\*]*eats)|lyft|cabify|bolt|taxi|metro(?!\s+by\s+t-?mobile|\s*pcs)|"
+            r"emt|tmb|cercanias|cercanías|bicing|parking|aparcamiento|estacionamiento|peaje|autopista|"
+            r"toll|ezpass|fastrak|repsol(?!\s+(?:luz|electricidad|energ[ií]a|gas|comercializadora))|"
+            r"cepsa|galp|moeve|shell\s+(?:oil|service|station|gas|fuel)|chevron|exxon|valero|"
+            r"arco\s+(?:ampm|am/pm|gas|fuel|station|#?\d)|costco\s+gas|mobil|texaco|"
+            r"bp\s+(?:station|oil|gas|fuel|service|estacion|estación|spain|españa)|"
+            r"gasolinera|estacion\s+de\s+servicio|estación\s+de\s+servicio|fuel|gas\s*station|gas\s+mart|"
             r"supercharger|ionity|iberdrola\s+recarga)\b",
             re.IGNORECASE,
         ),
@@ -145,7 +147,9 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
         re.compile(
             r"\b(?:airline|airlines|iberia|vueling|ryanair|easyjet|delta\s+air(?:lines)?|"
             r"united\s+air(?:lines)?|american\s+airlines|lufthansa|airbnb|booking\.com|"
-            r"expedia|hotel|renfe|ouigo|iryo|amtrak|train|flight|travel)\b",
+            r"expedia|hotel|renfe|ouigo|iryo|amtrak|train|flight|travel|"
+            r"rent[\s-]+a[\s-]+car|car\s+rental|alquiler\s+(?:de\s+)?(?:coche|veh[ií]culo|auto)|"
+            r"hertz|avis|enterprise|europcar|sixt|alamo)\b",
             re.IGNORECASE,
         ),
         "Travel",
@@ -154,11 +158,14 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     (
         re.compile(
             r"\b(?:electric|electricidad|water|agua|canal\s*isabel|agbar|emasa|"
-            r"gas\s*natural|naturgy|iberdrola(?!\s+recarga)|endesa|repsol\s+luz|totalenergies|"
+            r"gas\s*natural|natural\s+gas|gas\s+(?:utility|company|bill|service)|atmos\s+energy|"
+            r"socalgas|peoples\s+gas|naturgy|iberdrola(?!\s+recarga)|endesa|"
+            r"repsol\s+(?:luz|electricidad|energ[ií]a|gas|comercializadora)|totalenergies|"
             r"holaluz|internet|fiber|fibra|telefonica|telefónica|movistar|vodafone|"
             r"orange\s+(?:espana|españa|spain|telecom|fibra|movil|móvil)|masmovil|másmóvil|"
             r"digi\s+spain|pepephone|o2\s+(?:fibra|movil|móvil|spain|telefonica)|comcast|xfinity|"
-            r"verizon|at&t|t-mobile|spectrum|pg&e|coned|duke\s*energy|utility|utilities|gas)\b",
+            r"verizon|at&t|t-mobile|metro\s+by\s+t-?mobile|metro\s*pcs|spectrum|pg&e|coned|"
+            r"duke\s*energy|utility|utilities)\b",
             re.IGNORECASE,
         ),
         "Utilities",
@@ -167,8 +174,9 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     (
         re.compile(
             r"\b(?:pharmacy|farmacia|parafarmacia|cvs|walgreens|clinic|clinica|clínica|"
-            r"hospital|dental|dentista|doctor|medical|medico|médico|healthcare|health|sanitas|adeslas|"
-            r"asisa|dkv|quironsalud|quirónsalud|optica|óptica|fisioterapia|labcorp|quest\s*diag)\b",
+            r"hospital|dental|dentista|doctor|medical|medico|médico|healthcare|health(?!\s+club)|"
+            r"sanitas|adeslas|asisa|dkv|quironsalud|quirónsalud|optica|óptica|fisioterapia|"
+            r"labcorp|quest\s*diag)\b",
             re.IGNORECASE,
         ),
         "Healthcare",
@@ -178,7 +186,7 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
         re.compile(
             r"\b(?:insurance|seguro|seguros|mapfre|mutua\s*madrilena|mutua\s*madrileña|"
             r"allianz|axa|zurich|linea\s*directa|línea\s*directa|geico|progressive|"
-            r"state\s*farm|allstate|lemonade|usaa)\b",
+            r"state\s*farm|allstate|lemonade|usaa\s+(?:ins|insurance|auto|property|home|life))\b",
             re.IGNORECASE,
         ),
         "Insurance",
@@ -186,7 +194,8 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     ),
     (
         re.compile(
-            r"\b(?:mortgage|hipoteca|hoa|comunidad\s*de\s*propietarios|rent|alquiler|"
+            r"\b(?:mortgage|hipoteca|hoa|comunidad\s*de\s*propietarios|"
+            r"rent(?!\s*-?\s*a\s*-?\s*car)|alquiler(?!\s+(?:de\s+)?(?:coche|veh[ií]culo|auto))|"
             r"property\s*tax|ibi|landlord)\b",
             re.IGNORECASE,
         ),
@@ -204,7 +213,7 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     ),
     (
         re.compile(
-            r"\b(?:gym|gimnasio|fitness|pilates|yoga|crossfit|peloton|basic-fit|vivagym|"
+            r"\b(?:gym|gimnasio|fitness|health\s+club|pilates|yoga|crossfit|peloton|basic-fit|vivagym|"
             r"mcfit|holmes\s*place|equinox|planet\s*fitness|decathlon)\b",
             re.IGNORECASE,
         ),
@@ -223,7 +232,8 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
     ),
     (
         re.compile(
-            r"\b(?:barber|barberia|barbería|peluqueria|peluquería|salon|salón|spa|"
+            r"\b(?:barber|barberia|barbería|peluqueria|peluquería|salon|salón|"
+            r"day\s+spa|wellness\s+spa|spa\s+resort|balneario|"
             r"sephora|druni|primor|douglas|estetica|estética)\b",
             re.IGNORECASE,
         ),
@@ -277,13 +287,13 @@ BUILTIN_FALLBACK_RULES: list[tuple[re.Pattern[str], str, str | None]] = [
 _REGEX_META_RE = re.compile(r"([\\.^$*+?{}\[\]|()])")
 _TRIAGE_PREFIX_RE = re.compile(
     r"^(?:"
-    r"compra\s+tarj\.?(?:\s+[\*\dxX]+)?|"
-    r"pago\s+(?:con\s+)?tarjeta(?:\s+[\*\dxX]+)?|"
-    r"pago\s+m[oó]vil(?:\s+[\*\dxX]+)?|"
-    r"pos\s+(?:debit|purchase|withdrawal)(?:\s+[\*\dxX#]+)?|"
-    r"(?:debit|credit)\s+card\s+purchase(?:\s+[\*\dxX#]+)?|"
-    r"card\s+purchase(?:\s+[\*\dxX#]+)?|"
-    r"ach\s+(?:debit|credit|withdrawal)(?:\s+[\*\dxX#]+)?|"
+    r"compra\s+tarj\.?(?:\s+(?!\d{1,2}[/-]\d{1,2}\b)[\*\dxX]+)?|"
+    r"pago\s+(?:con\s+)?tarjeta(?:\s+(?!\d{1,2}[/-]\d{1,2}\b)[\*\dxX]+)?|"
+    r"pago\s+m[oó]vil(?:\s+(?!\d{1,2}[/-]\d{1,2}\b)[\*\dxX]+)?|"
+    r"pos\s+(?:debit|purchase|withdrawal)(?:\s+(?!\d{1,2}[/-]\d{1,2}\b)[\*\dxX#]+)?|"
+    r"(?:debit|credit)\s+card\s+purchase(?:\s+(?!\d{1,2}[/-]\d{1,2}\b)[\*\dxX#]+)?|"
+    r"card\s+purchase(?:\s+(?!\d{1,2}[/-]\d{1,2}\b)[\*\dxX#]+)?|"
+    r"ach\s+(?:debit|credit|withdrawal)(?:\s+(?!\d{1,2}[/-]\d{1,2}\b)[\*\dxX#]+)?|"
     r"recibo\s+|"
     r"(?:sq|tst|sp|pp|paypal)\s*\*\s*"
     r")[\s:\-\.]*",
@@ -364,35 +374,180 @@ _COMMON_STOPWORDS: frozenset[str] = frozenset(
 )
 
 _MAX_REGEX_BOUNDED_REPEAT = 100
+_MAX_BRANCH_VARIABLE_REPEATS = 8
+_MAX_BRANCH_MULTI_VAR_REPEATS = 3
+_MAX_BRANCH_ALTERNATIONS = 4
 
 
-def _assert_safe_regex_ast(parsed: Any, *, in_repeat: bool = False) -> None:
-    """Reject ReDoS-prone constructs (nested quantifiers, backreferences, huge bounded repeats)."""
+def _ast_is_nullable(op_name: str, av: Any) -> bool:
+    if op_name in {"AT", "ASSERT", "ASSERT_NOT"}:
+        return True
+    if op_name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+        return int(av[0]) == 0 or all(_ast_is_nullable(str(o), a) for o, a in av[2])
+    if op_name == "SUBPATTERN":
+        return all(_ast_is_nullable(str(o), a) for o, a in av[3])
+    if op_name == "ATOMIC_GROUP":
+        return all(_ast_is_nullable(str(o), a) for o, a in av)
+    if op_name == "BRANCH":
+        return any(all(_ast_is_nullable(str(o), a) for o, a in b) for b in av[1])
+    return False
+
+
+def _ast_edge_has_multi_var_repeat(parsed: Any, *, from_end: bool) -> bool:
+    """Return True if the start (or end) of `parsed` can reach a multi/unbounded variable repeat across nullables."""
+    items = list(parsed)
+    if from_end:
+        items.reverse()
+    for op, av in items:
+        op_name = str(op)
+        if op_name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+            min_c, max_c, subpattern = av
+            is_multi_var = max_c == _re_parser.MAXREPEAT or (int(max_c) > 1 and int(min_c) != int(max_c))
+            if is_multi_var or _ast_edge_has_multi_var_repeat(subpattern, from_end=from_end):
+                return True
+            if not _ast_is_nullable(op_name, av):
+                return False
+        elif op_name == "SUBPATTERN":
+            if _ast_edge_has_multi_var_repeat(av[3], from_end=from_end):
+                return True
+            if not _ast_is_nullable(op_name, av):
+                return False
+        elif op_name == "ATOMIC_GROUP":
+            if _ast_edge_has_multi_var_repeat(av, from_end=from_end):
+                return True
+            if not _ast_is_nullable(op_name, av):
+                return False
+        elif op_name == "BRANCH":
+            if any(_ast_edge_has_multi_var_repeat(b, from_end=from_end) for b in av[1]):
+                return True
+            if not _ast_is_nullable(op_name, av):
+                return False
+        elif not _ast_is_nullable(op_name, av):
+            return False
+    return False
+
+
+def _assert_safe_regex_ast(
+    parsed: Any,
+    *,
+    in_repeat: bool = False,
+    in_assert: bool = False,
+    budget: dict[str, int] | None = None,
+) -> None:
+    """Reject ReDoS-prone constructs (nested quantifiers, alternation/optionals in repeats,
+    adjacent multi-variable repeats, excessive multi-variable repeats, nested lookarounds,
+    chained alternations, backreferences, and huge bounded repeats)."""
+    active_budget = budget if budget is not None else {"var": 0, "multi": 0, "branch": 0}
+    prev_multi_var = False
+
     for op, av in parsed:
         op_name = str(op)
         if op_name in {"GROUPREF", "GROUPREF_EXISTS"}:
             raise ValueError("Backreferences (\\1..\\9) are not allowed in category rule patterns.")
+
         if op_name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
-            _min_c, max_c, subpattern = av
-            is_unbounded_or_multi = max_c == _re_parser.MAXREPEAT or int(max_c) > 1
-            if max_c != _re_parser.MAXREPEAT and int(max_c) > _MAX_REGEX_BOUNDED_REPEAT:
+            min_c, max_c, subpattern = av
+            is_unbounded = max_c == _re_parser.MAXREPEAT
+            is_var = is_unbounded or int(min_c) != int(max_c)
+            is_multi = is_unbounded or int(max_c) > 1
+            is_multi_var = is_unbounded or (int(max_c) > 1 and int(min_c) != int(max_c))
+            if not is_unbounded and int(max_c) > _MAX_REGEX_BOUNDED_REPEAT:
                 raise ValueError(
-                    f"Repeat count {{{_min_c},{max_c}}} exceeds maximum allowed ({_MAX_REGEX_BOUNDED_REPEAT})."
+                    f"Repeat count {{{min_c},{max_c}}} exceeds maximum allowed ({_MAX_REGEX_BOUNDED_REPEAT})."
                 )
-            if in_repeat and is_unbounded_or_multi:
+            if in_repeat and (is_var or is_multi):
                 raise ValueError(
-                    "Nested quantifiers (e.g. (a+)+) are not allowed in category rule patterns."
+                    "Nested quantifiers (e.g. (a+)+ or (a?)+) are not allowed in category rule patterns."
                 )
-            _assert_safe_regex_ast(subpattern, in_repeat=in_repeat or is_unbounded_or_multi)
-        elif op_name == "SUBPATTERN":
-            _assert_safe_regex_ast(av[3], in_repeat=in_repeat)
-        elif op_name == "ATOMIC_GROUP":
-            _assert_safe_regex_ast(av, in_repeat=in_repeat)
+            if prev_multi_var and (is_multi_var or _ast_edge_has_multi_var_repeat(subpattern, from_end=False)):
+                raise ValueError(
+                    "Adjacent variable-length quantifiers (e.g. .*.* or a+a+) are not allowed in category rule patterns."
+                )
+            if is_var:
+                active_budget["var"] += 1
+                if active_budget["var"] > _MAX_BRANCH_VARIABLE_REPEATS:
+                    raise ValueError(
+                        f"Pattern contains too many variable-length quantifiers per branch (max {_MAX_BRANCH_VARIABLE_REPEATS})."
+                    )
+            if is_multi_var:
+                active_budget["multi"] += 1
+                if active_budget["multi"] > _MAX_BRANCH_MULTI_VAR_REPEATS:
+                    raise ValueError(
+                        f"Pattern contains too many multi-variable quantifiers per branch (max {_MAX_BRANCH_MULTI_VAR_REPEATS})."
+                    )
+            _assert_safe_regex_ast(
+                subpattern,
+                in_repeat=in_repeat or is_multi,
+                in_assert=in_assert,
+                budget=active_budget,
+            )
+            if is_multi_var or _ast_edge_has_multi_var_repeat(subpattern, from_end=True):
+                prev_multi_var = True
+            elif not _ast_is_nullable(op_name, av):
+                prev_multi_var = False
+        elif op_name in {"SUBPATTERN", "ATOMIC_GROUP"}:
+            sub = av[3] if op_name == "SUBPATTERN" else av
+            if prev_multi_var and _ast_edge_has_multi_var_repeat(sub, from_end=False):
+                raise ValueError(
+                    "Adjacent variable-length quantifiers are not allowed in category rule patterns."
+                )
+            _assert_safe_regex_ast(sub, in_repeat=in_repeat, in_assert=in_assert, budget=active_budget)
+            if _ast_edge_has_multi_var_repeat(sub, from_end=True):
+                prev_multi_var = True
+            elif not _ast_is_nullable(op_name, av):
+                prev_multi_var = False
         elif op_name == "BRANCH":
+            if in_repeat:
+                raise ValueError(
+                    "Alternation inside a repeated group (e.g. (a|b)+) is not allowed in category rule patterns."
+                )
+            active_budget["branch"] += 1
+            if active_budget["branch"] > _MAX_BRANCH_ALTERNATIONS:
+                raise ValueError(
+                    f"Pattern contains too many sequential/nested alternations (max {_MAX_BRANCH_ALTERNATIONS})."
+                )
+            if prev_multi_var and any(_ast_edge_has_multi_var_repeat(b, from_end=False) for b in av[1]):
+                raise ValueError(
+                    "Adjacent variable-length quantifiers are not allowed in category rule patterns."
+                )
+            max_var = active_budget["var"]
+            max_multi = active_budget["multi"]
+            max_branch = active_budget["branch"]
             for branch in av[1]:
-                _assert_safe_regex_ast(branch, in_repeat=in_repeat)
+                branch_budget = {
+                    "var": active_budget["var"],
+                    "multi": active_budget["multi"],
+                    "branch": active_budget["branch"],
+                }
+                _assert_safe_regex_ast(
+                    branch,
+                    in_repeat=in_repeat,
+                    in_assert=in_assert,
+                    budget=branch_budget,
+                )
+                max_var = max(max_var, branch_budget["var"])
+                max_multi = max(max_multi, branch_budget["multi"])
+                max_branch = max(max_branch, branch_budget["branch"])
+            active_budget["var"] = max_var
+            active_budget["multi"] = max_multi
+            active_budget["branch"] = max_branch
+            if any(_ast_edge_has_multi_var_repeat(b, from_end=True) for b in av[1]):
+                prev_multi_var = True
+            elif not _ast_is_nullable(op_name, av):
+                prev_multi_var = False
         elif op_name in {"ASSERT", "ASSERT_NOT"}:
-            _assert_safe_regex_ast(av[1], in_repeat=in_repeat)
+            if in_repeat:
+                raise ValueError(
+                    "Lookarounds inside a repeated group are not allowed in category rule patterns."
+                )
+            if in_assert:
+                raise ValueError(
+                    "Nested lookarounds are not allowed in category rule patterns."
+                )
+            _assert_safe_regex_ast(av[1], in_repeat=in_repeat, in_assert=True, budget=active_budget)
+        else:
+            if not _ast_is_nullable(op_name, av):
+                prev_multi_var = False
 
 
 def compile_safe_category_regex(pattern: str) -> re.Pattern[str]:
@@ -457,7 +612,7 @@ def _normalize_triage_merchant(merchant: str | None, description: str | None) ->
     if not raw:
         return "__unknown__", "(No merchant / description)", ""
 
-    cleaned = raw
+    cleaned = _TRIAGE_DATE_RE.sub(" ", raw)
     for _ in range(3):
         stripped = _TRIAGE_PREFIX_RE.sub("", cleaned).strip()
         if not stripped or stripped == cleaned:
@@ -520,6 +675,9 @@ def _build_group_suggested_pattern(items: list[dict[str, Any]], clean_phrase: st
             candidates.append(r"[\s\-_/]+".join(_escape_regex_readable(w) for w in phrase.split()))
         elif len(all_words) == 1 and _is_distinctive_token(all_words[0]):
             candidates.append(_wrap_word_boundary(escaped, phrase))
+            word_only = _wrap_word_boundary(_escape_regex_readable(all_words[0]), all_words[0])
+            if word_only not in candidates:
+                candidates.append(word_only)
 
     if len(distinctive_words) >= 2:
         bounded = r".{0,24}?".join(
@@ -609,7 +767,8 @@ def reset_rule_matched_transactions(
     with repo.connect() as conn:
         rows = conn.execute(
             """
-            SELECT id, account_id, merchant, description, category, tx_type, property_id, amount_local
+            SELECT id, account_id, merchant, description, category, tx_type, property_id,
+                   amount_local, is_internal_transfer
             FROM transactions
             WHERE category_locked = 0
               AND category = ?
@@ -626,7 +785,12 @@ def reset_rule_matched_transactions(
             if not haystack or not pat.search(haystack):
                 continue
             new_type = cur_type
-            if norm_old_tx_type and cur_type == norm_old_tx_type and cur_type != "pending":
+            if (
+                norm_old_tx_type
+                and cur_type == norm_old_tx_type
+                and cur_type != "pending"
+                and not bool(r["is_internal_transfer"])
+            ):
                 new_type = "income" if float(r["amount_local"] or 0.0) > 0.0 else "spend"
             new_prop = None if (old_property_id and r["property_id"] == old_property_id) else r["property_id"]
             conn.execute(
@@ -675,7 +839,9 @@ def preview_category_rule(
         return _invalid(str(exc))
 
     primary_accounts = _primary_accounts_map(repo)
-    raw_txs = repo.list_transactions(start_date=start_date, end_date=end_date)
+    norm_start = start_dt.isoformat() if start_dt else None
+    norm_end = end_dt.isoformat() if end_dt else None
+    raw_txs = repo.list_transactions(start_date=norm_start, end_date=norm_end)
 
     unlocked_matches: list[dict[str, Any]] = []
     uncategorized_count = 0
@@ -888,15 +1054,21 @@ def apply_categorization_and_dedup(
             new_type = cur_type
             new_prop = cur_prop
 
+            is_paired_internal = bool(tx.get("is_internal_transfer"))
             matched_custom = False
             for pat, cat, rule_tx_type, rule_prop_id in compiled_rules:
                 if pat.search(haystack):
                     new_cat = cat
-                    # Never overwrite `pending` tx_type so `include_pending=False` always stays accurate
-                    if rule_tx_type and cur_type != "pending" and rule_tx_type not in BROKERAGE_PROTECTED_TX_TYPES:
-                        new_type = rule_tx_type
+                    # Never overwrite `pending` or paired internal-transfer `tx_type`
+                    if not is_paired_internal and cur_type != "pending":
+                        if rule_tx_type and rule_tx_type not in BROKERAGE_PROTECTED_TX_TYPES:
+                            new_type = rule_tx_type
+                        elif rule_tx_type is None and cur_type not in {"spend", "income"}:
+                            new_type = "income" if float(tx.get("amount_local") or 0.0) > 0.0 else "spend"
                     if rule_prop_id:
                         new_prop = rule_prop_id
+                    elif cur_prop is not None and (new_cat != cur_cat or new_type != cur_type):
+                        new_prop = None
                     matched_custom = True
                     break
 
@@ -906,7 +1078,7 @@ def apply_categorization_and_dedup(
                         if fb_tx_type == "income" and float(tx.get("amount_local") or 0.0) <= 0.0:
                             continue
                         new_cat = cat
-                        if fb_tx_type and cur_type != "pending":
+                        if fb_tx_type and cur_type != "pending" and not is_paired_internal:
                             new_type = fb_tx_type
                         break
 
@@ -1001,6 +1173,14 @@ def apply_categorization_and_dedup(
             transfers_paired_count += 1
 
         # ── Pass 3: Recurring Outflow Detection (Full Primary History) ────
+        conn.execute(
+            """
+            UPDATE transactions
+            SET is_recurring = 0
+            WHERE is_recurring = 1
+              AND (is_internal_transfer = 1 OR tx_type != 'spend' OR amount_local >= 0)
+            """
+        )
         hist_rows = [
             dict(r)
             for r in conn.execute(
@@ -1172,8 +1352,10 @@ def analyze_spending(
         if stripped_cat:
             clean_category_filter = stripped_cat
 
+    norm_start = start_dt.isoformat() if start_dt else None
+    norm_end = end_dt.isoformat() if end_dt else None
     if run_pipeline:
-        apply_categorization_and_dedup(repo, start_date=start_date, end_date=end_date)
+        apply_categorization_and_dedup(repo, start_date=norm_start, end_date=norm_end)
 
     fx_rows = repo.list_fx_rates("EUR", "USD")
     fx_dates = [str(r["as_of_date"]) for r in fx_rows]
@@ -1183,7 +1365,7 @@ def analyze_spending(
     primary_accounts = _primary_accounts_map(repo)
     full_cadence_map = _resolve_full_history_recurring_cadence(repo, primary_accounts)
 
-    raw_txs = repo.list_transactions(start_date=start_date, end_date=end_date)
+    raw_txs = repo.list_transactions(start_date=norm_start, end_date=norm_end)
     scoped_txs = [tx for tx in raw_txs if tx["account_id"] in primary_accounts]
 
     warnings: list[str] = []
@@ -1199,6 +1381,7 @@ def analyze_spending(
     uncat_spend_usd = 0.0
     uncat_spend_eur = 0.0
     uncat_tx_count = 0
+    uncat_living_spend_ids: set[int] = set()
     total_income_usd = 0.0
     total_income_eur = 0.0
     internal_transfers_excluded_count = 0
@@ -1325,6 +1508,7 @@ def analyze_spending(
                 uncat_spend_usd += spend_usd
                 uncat_spend_eur += spend_eur
                 uncat_tx_count += 1
+                uncat_living_spend_ids.add(int(tx["id"]))
                 g_key, g_display, g_clean = _normalize_triage_merchant(merchant_str, desc_str)
                 g_entry = uncat_groups_agg.setdefault(
                     g_key,
@@ -1512,24 +1696,19 @@ def analyze_spending(
                 if t["category"].strip().lower() == cat_filter_lower
             ]
         elif cat_filter_lower == "uncategorized":
-            # Strictly match living-spend outflows so filtered count reconciles with uncategorized_summary.tx_count
-            living_spend_tx_types = {"spend", "fee", "tax", "property_expense"} | (
-                {"pending"} if include_pending else set()
-            )
+            # Strictly match exact living-spend outflows counted in uncategorized_summary.tx_count
             filtered_list = [
                 t
                 for t in display_transactions
-                if not t["is_internal_transfer"]
-                and t["tx_type"] in living_spend_tx_types
-                and t["amount_local"] < 0.0
-                and t["category"].strip().lower() == "uncategorized"
+                if int(t["id"]) in uncat_living_spend_ids
             ]
         else:
+            # Allow both living-spend categories and custom manually-excluded transfer categories
+            # (e.g. "Brokerage Funding" with tx_type="transfer", is_internal_transfer=0)
             filtered_list = [
                 t
                 for t in display_transactions
                 if not t["is_internal_transfer"]
-                and t["tx_type"] not in EXCLUDED_LIVING_TX_TYPES
                 and t["category"].strip().lower() == cat_filter_lower
             ]
     else:

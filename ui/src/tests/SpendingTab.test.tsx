@@ -962,7 +962,6 @@ describe('SpendingTab', () => {
         category: 'Supermarkets',
         tx_type: 'spend',
         rule_id: 10,
-        priority: 10,
       });
       expect(onRefresh).toHaveBeenCalledTimes(1);
     });
@@ -1018,5 +1017,264 @@ describe('SpendingTab', () => {
         category: 'Housing',
       });
     });
+  });
+
+  it('syncs Transfer category <-> tx_type across inline, triage, and bulk controls and restores manual transfers on category change', async () => {
+    const callServerTool = vi.fn(async () => ({ ok: true, skipped_pending_tx_type_count: 1 }));
+    const onRefresh = vi.fn(async () => {});
+    const spendingWithManualTransfer: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      uncategorized_summary: {
+        total_usd: 132,
+        total_eur: 120,
+        share_pct: 5.0,
+        tx_count: 2,
+        group_count: 1,
+        total_spend_tx_count: 20,
+        categorized_tx_count: 18,
+        categorized_pct: 95.0,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'demo artisan workshop',
+          display_name: 'Demo Artisan Workshop',
+          sample_merchant: 'COMPRA TARJ. 4921 Demo Artisan Workshop #412',
+          sample_description: 'Demo Artisan Workshop',
+          suggested_pattern: 'Demo Artisan Workshop',
+          tx_count: 2,
+          total_usd: 132,
+          total_eur: 120,
+          share_of_uncategorized_pct: 100,
+          latest_date: '2026-11-24',
+          currencies: ['EUR'],
+          accounts: ['Demo Spain Checking'],
+          tx_ids: [88, 89],
+          tx_ids_truncated: false,
+        },
+      ],
+      transactions: [
+        ...SAMPLE_SPENDING.transactions,
+        {
+          id: 88,
+          account_id: 'eu_checking',
+          account_name: 'Demo Spain Checking',
+          booking_date: '2026-11-24',
+          merchant: 'Demo Artisan Workshop',
+          description: 'Workshop purchase',
+          category: 'Uncategorized',
+          category_locked: false,
+          tx_type: 'spend',
+          amount_local: -65,
+          currency: 'EUR',
+          amount_usd: -71.5,
+          amount_eur: -65,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+        {
+          id: 99,
+          account_id: 'eu_checking',
+          account_name: 'Demo Spain Checking',
+          booking_date: '2026-11-23',
+          merchant: 'Unmatched Wire',
+          description: 'External Wire',
+          category: 'Transfer',
+          category_locked: true,
+          tx_type: 'transfer',
+          amount_local: -200,
+          currency: 'EUR',
+          amount_usd: -220,
+          amount_eur: -200,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+      ],
+    };
+
+    render(
+      <SpendingTab
+        spending={spendingWithManualTransfer}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 1. Selecting 'Transfer' in inline dropdown on spend row sets tx_type: 'transfer'
+    fireEvent.change(screen.getByLabelText('Category for Demo Artisan Workshop'), {
+      target: { value: 'Transfer' },
+    });
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [88],
+        category: 'Transfer',
+        tx_type: 'transfer',
+        lock: true,
+      });
+      expect(screen.getByText(/1 pending row kept pending until posted/i)).toBeInTheDocument();
+    });
+
+    // 2. Changing manual transfer row inline category to 'Groceries' restores tx_type: 'spend'
+    fireEvent.change(screen.getByLabelText('Category for Unmatched Wire'), {
+      target: { value: 'Groceries' },
+    });
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [99],
+        category: 'Groceries',
+        tx_type: 'spend',
+        lock: true,
+      });
+    });
+
+    // 3. Selecting 'Transfer' in Triage auto-selects tx_type='transfer'
+    fireEvent.change(screen.getByLabelText('Triage category for Demo Artisan Workshop'), {
+      target: { value: 'Transfer' },
+    });
+    expect(
+      (screen.getByLabelText('Triage type for Demo Artisan Workshop') as HTMLSelectElement).value,
+    ).toBe('transfer');
+
+    // 3b. Typing a custom transfer category after picking Transfer (Exclude) preserves txType='transfer'
+    fireEvent.change(screen.getByLabelText('Triage category for Demo Artisan Workshop'), {
+      target: { value: '__custom__' },
+    });
+    fireEvent.change(screen.getByLabelText('Triage type for Demo Artisan Workshop'), {
+      target: { value: 'transfer' },
+    });
+    fireEvent.change(screen.getByLabelText('Triage custom category for Demo Artisan Workshop'), {
+      target: { value: 'Brokerage Funding' },
+    });
+    expect(
+      (screen.getByLabelText('Triage type for Demo Artisan Workshop') as HTMLSelectElement).value,
+    ).toBe('transfer');
+
+    // 4. Selecting 'Transfer' in Bulk bar auto-selects tx_type='transfer', and typing custom transfer keeps it
+    fireEvent.click(screen.getByLabelText('Select Mercadona'));
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Transfer' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('transfer');
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: '__custom__' } });
+    fireEvent.change(screen.getByLabelText('Bulk Transaction Type'), { target: { value: 'transfer' } });
+    fireEvent.change(screen.getByLabelText('Bulk Custom Category'), { target: { value: 'Brokerage Funding' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('transfer');
+  });
+
+  it('shows Regex prefill when suggested_pattern is empty, discloses truncated Only First label, generates self-matching client patterns, and clears rulePreview on window change', async () => {
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_preview_category_rule') {
+        return {
+          valid: true,
+          error: null,
+          pattern: 'CARREFOUR.{0,24}?MADRID',
+          match_count: 2,
+          uncategorized_match_count: 2,
+          already_categorized_match_count: 0,
+          locked_match_count: 0,
+          sample_matches: [],
+        };
+      }
+      return { ok: true };
+    });
+
+    const specialSpending: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      uncategorized_summary: {
+        total_usd: 1450,
+        total_eur: 1318,
+        share_pct: 9.7,
+        tx_count: 145,
+        group_count: 1,
+        total_spend_tx_count: 200,
+        categorized_tx_count: 55,
+        categorized_pct: 90.3,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'la 24h',
+          display_name: 'LA 24H',
+          sample_merchant: 'LA 24H',
+          sample_description: 'COMPRA TARJ. 1234 LA 24H',
+          suggested_pattern: '',
+          tx_count: 145,
+          total_usd: 1450,
+          total_eur: 1318,
+          share_of_uncategorized_pct: 100,
+          latest_date: '2026-11-20',
+          currencies: ['EUR'],
+          accounts: ['Demo Spain Checking'],
+          tx_ids: [101, 102],
+          tx_ids_truncated: true,
+        },
+      ],
+      transactions: [
+        ...SAMPLE_SPENDING.transactions,
+        {
+          id: 55,
+          account_id: 'eu_checking',
+          account_name: 'Demo Spain Checking',
+          booking_date: '2026-11-22',
+          merchant: 'EL CORTE INGLES #042 MADRID CENTRO',
+          description: 'EL CORTE INGLES #042 MADRID CENTRO',
+          category: 'Uncategorized',
+          category_locked: false,
+          tx_type: 'spend',
+          amount_local: -44,
+          currency: 'EUR',
+          amount_usd: -48.4,
+          amount_eur: -44,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <SpendingTab
+        spending={specialSpending}
+        currency="USD"
+        filters={{ window: '30D', include_pending: false, category: 'Transfer' }}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    // 1. Show Internal Transfers checkbox is checked & disabled while filtering Transfer
+    const internalToggle = screen.getByLabelText(/Show Internal Transfers/i) as HTMLInputElement;
+    expect(internalToggle.checked).toBe(true);
+    expect(internalToggle).toBeDisabled();
+
+    // 2. Empty suggested_pattern STILL exposes Regex button and truncated button discloses exact cap
+    expect(screen.getByRole('button', { name: 'Edit regex for LA 24H' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Categorize only these for LA 24H' })).toHaveTextContent(
+      'Only First 2 of 145',
+    );
+
+    // 3. Create Rule on multi-word mid-string store number generates a self-matching pattern within server quantifier budget
+    fireEvent.click(screen.getByRole('button', { name: 'Create Rule for EL CORTE INGLES #042 MADRID CENTRO' }));
+    const patternInput = screen.getByLabelText(/Regex \/ Merchant Pattern/i) as HTMLInputElement;
+    expect(patternInput.value).toBe('EL CORTE INGLES.{0,24}?MADRID CENTRO');
+    expect(new RegExp(patternInput.value, 'i').test('EL CORTE INGLES #042 MADRID CENTRO')).toBe(true);
+    expect(patternInput.value.length).toBeLessThanOrEqual(180);
+
+    // 4. Test preview appears, then clears immediately when window prop changes
+    fireEvent.click(screen.getByRole('button', { name: 'Test Rule Pattern' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Pattern preview \(30D/i)).toBeInTheDocument();
+    });
+
+    rerender(
+      <SpendingTab
+        spending={specialSpending}
+        currency="USD"
+        filters={{ window: 'ALL', include_pending: false }}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(screen.queryByText(/Pattern preview/i)).not.toBeInTheDocument();
   });
 });

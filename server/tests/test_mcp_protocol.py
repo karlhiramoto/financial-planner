@@ -1774,5 +1774,24 @@ async def test_spending_categorization_app_tools_validation_and_brokerage_protec
                 {"pattern": "valid_pat", "category": "Dining", "priority": bad_priority},
             )
 
+    # 10. Reserved '__custom__' sentinel rejected; whitespace spending window defaults to 90D
+    with pytest.raises(Exception, match="reserved"):
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {"pattern": "valid_pat", "category": "__custom__"},
+        )
+    with pytest.raises(Exception, match="reserved"):
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {"transaction_ids": [uncat_id], "category": "__custom__"},
+        )
+    ws_preview = (
+        await mcp.call_tool(
+            "app_preview_category_rule",
+            {"pattern": "Mercadona", "window": "   "},
+        )
+    ).structured_content
+    assert ws_preview["valid"] is True
+
 
 

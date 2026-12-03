@@ -344,9 +344,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       initialState?.tax_plan?.roth_conversion_plan?.requested_conversion_usd ?? 0,
     gain_harvest_target_usd: 0,
   });
-  const [spendingFilters, setSpendingFilters] = useState<SpendingTabFilters>({
-    window: '90D',
-    include_pending: initialState?.spending?.include_pending ?? false,
+  const [spendingFilters, setSpendingFilters] = useState<SpendingTabFilters>(() => {
+    const initCat =
+      typeof initialState?.spending?.active_category_filter === 'string' &&
+      initialState.spending.active_category_filter.trim()
+        ? initialState.spending.active_category_filter.trim()
+        : undefined;
+    return {
+      window: '90D',
+      include_pending: initialState?.spending?.include_pending ?? false,
+      ...(initCat ? { category: initCat } : {}),
+    };
   });
   const [planningFilters, setPlanningFilters] = useState<PlanningTabFilters>({
     mode: 'accumulation',
@@ -438,12 +446,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean },
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean },
     ) => Promise<void>
   >(async () => {});
+  const spendingFiltersRef = useRef<SpendingTabFilters>(spendingFilters);
 
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
+  spendingFiltersRef.current = spendingFilters;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -573,6 +583,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         } else if (sp.active_category_filter === undefined && prev.category) {
           next.category = prev.category;
         }
+        spendingFiltersRef.current = next;
         return next;
       });
     }
@@ -678,7 +689,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean },
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean },
     ) => {
       const reqId = ++requestSeqRef.current;
       const isManual = Boolean(options?.manualRefresh);
@@ -689,6 +700,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       } else {
         clearManualRefresh();
       }
+      let incompleteErr: Error | null = null;
       try {
         setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
         const effectiveFilters =
@@ -700,7 +712,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               : tab === 'tax'
                 ? buildTaxFiltersArg(taxFilters)
                 : tab === 'spending'
-                  ? buildSpendingFiltersArg(spendingFilters)
+                  ? buildSpendingFiltersArg(spendingFiltersRef.current)
                   : tab === 'planning'
                     ? planningUserEditedRef.current
                       ? { ...planningFilters }
@@ -719,13 +731,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }
         const missingKeys = getMissingTabKeys(tab, data);
         if (missingKeys.length > 0) {
+          const incompleteMsg = buildIncompletePayloadMessage(tab, missingKeys);
           setErrorBanner({
-            message: buildIncompletePayloadMessage(tab, missingKeys),
+            message: incompleteMsg,
             source: 'payload',
             tab,
             retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
             retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
           });
+          if (options?.rethrowOnError) {
+            incompleteErr = new Error(incompleteMsg);
+          }
         } else {
           markTabLoaded(tab);
         }
@@ -738,10 +754,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
           retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
         });
+        if (options?.rethrowOnError) {
+          throw err;
+        }
       } finally {
         if (refreshReqIdRef.current === reqId) {
           clearManualRefresh();
         }
+      }
+      if (incompleteErr) {
+        throw incompleteErr;
       }
     },
     [
@@ -753,7 +775,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       allocationFilters,
       analystFilters,
       taxFilters,
-      spendingFilters,
       planningFilters,
     ],
   );
@@ -973,13 +994,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('load_demo_data', { reset: true });
       planningUserEditedRef.current = false;
-      const clearedSpending = { window: spendingFilters.window, include_pending: spendingFilters.include_pending };
+      const clearedSpending: SpendingTabFilters = {
+        window: spendingFiltersRef.current.window,
+        include_pending: spendingFiltersRef.current.include_pending,
+      };
+      spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
       setDataMode('demo');
       await fetchTabStateRef.current(
         activeTabRef.current,
         currencyRef.current,
-        activeTabRef.current === 'spending' ? clearedSpending : undefined,
+        activeTabRef.current === 'spending' ? buildSpendingFiltersArg(clearedSpending) : undefined,
       );
     } catch (err) {
       setErrorBanner({
@@ -996,13 +1021,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('switch_data_mode', { mode: 'live' });
       planningUserEditedRef.current = false;
-      const clearedSpending = { window: spendingFilters.window, include_pending: spendingFilters.include_pending };
+      const clearedSpending: SpendingTabFilters = {
+        window: spendingFiltersRef.current.window,
+        include_pending: spendingFiltersRef.current.include_pending,
+      };
+      spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
       setDataMode('live');
       await fetchTabStateRef.current(
         activeTabRef.current,
         currencyRef.current,
-        activeTabRef.current === 'spending' ? clearedSpending : undefined,
+        activeTabRef.current === 'spending' ? buildSpendingFiltersArg(clearedSpending) : undefined,
       );
     } catch (err) {
       setErrorBanner({
@@ -1278,15 +1307,29 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
         {!suppressEmptyLoading && activeTab === 'spending' && (
           <SpendingTab
+            key={dataMode}
             spending={spending}
             currency={currency}
             filters={spendingFilters}
             bridge={bridge}
             onChangeFilters={async (next) => {
+              spendingFiltersRef.current = next;
               setSpendingFilters(next);
-              await fetchTabState('spending', currency, buildSpendingFiltersArg(next));
+              await fetchTabStateRef.current(
+                'spending',
+                currencyRef.current,
+                buildSpendingFiltersArg(next),
+              );
             }}
-            onRefresh={() => fetchTabState('spending', currency)}
+            onRefresh={async () => {
+              if (activeTabRef.current !== 'spending') return;
+              await fetchTabStateRef.current(
+                'spending',
+                currencyRef.current,
+                buildSpendingFiltersArg(spendingFiltersRef.current),
+                { rethrowOnError: true },
+              );
+            }}
           />
         )}
 

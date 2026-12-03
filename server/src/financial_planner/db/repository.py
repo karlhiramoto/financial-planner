@@ -780,18 +780,25 @@ class LedgerRepository:
         """Insert or update a category rule case-insensitively, returning `(rule_id, previous_rule_snapshot)`."""
 
         def _exec(c: sqlite3.Connection) -> tuple[int, dict[str, Any] | None]:
+            all_rules = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT * FROM category_rules ORDER BY priority ASC, id ASC"
+                ).fetchall()
+            ]
+            pat_cf = pattern.casefold()
+
             if rule_id is not None:
-                existing = c.execute(
-                    "SELECT * FROM category_rules WHERE id = ?",
-                    (rule_id,),
-                ).fetchone()
-                if not existing:
+                existing = next((r for r in all_rules if int(r["id"]) == rule_id), None)
+                if existing is None:
                     raise ValueError(f"Category rule {rule_id} not found.")
-                conflict = c.execute(
-                    "SELECT id FROM category_rules WHERE LOWER(pattern) = LOWER(?) AND id != ?",
-                    (pattern, rule_id),
-                ).fetchone()
-                if conflict:
+                existing_cf = str(existing["pattern"]).casefold()
+                conflicts = [
+                    r
+                    for r in all_rules
+                    if int(r["id"]) != rule_id and str(r["pattern"]).casefold() == pat_cf
+                ]
+                if conflicts and pat_cf != existing_cf:
                     raise ValueError(f"A category rule with pattern '{pattern}' already exists.")
                 eff_priority = int(existing["priority"]) if priority is None else int(priority)
                 c.execute(
@@ -804,21 +811,22 @@ class LedgerRepository:
                 )
                 return int(rule_id), dict(existing)
 
-            existing = c.execute(
-                "SELECT * FROM category_rules WHERE LOWER(pattern) = LOWER(?) ORDER BY priority ASC, id ASC LIMIT 1",
-                (pattern,),
-            ).fetchone()
-            if existing:
-                eff_priority = int(existing["priority"]) if priority is None else int(priority)
+            matches = [r for r in all_rules if str(r["pattern"]).casefold() == pat_cf]
+            if matches:
+                primary_match = matches[0]
+                eff_priority = int(primary_match["priority"]) if priority is None else int(priority)
                 c.execute(
                     """
                     UPDATE category_rules
                     SET pattern = ?, category = ?, tx_type = ?, priority = ?, enabled = ?
                     WHERE id = ?
                     """,
-                    (pattern, category, tx_type, eff_priority, int(bool(enabled)), existing["id"]),
+                    (pattern, category, tx_type, eff_priority, int(bool(enabled)), primary_match["id"]),
                 )
-                return int(existing["id"]), dict(existing)
+                if enabled and len(matches) > 1:
+                    for dup in matches[1:]:
+                        c.execute("DELETE FROM category_rules WHERE id = ?", (dup["id"],))
+                return int(primary_match["id"]), dict(primary_match)
 
             eff_priority = 100 if priority is None else int(priority)
             cur = c.execute(

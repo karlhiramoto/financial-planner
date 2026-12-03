@@ -794,7 +794,7 @@ def _resolve_spending_window(
     e_clean = str(end_date).strip() if isinstance(end_date, str) and end_date.strip() else None
     if s_clean is not None or e_clean is not None:
         return s_clean, e_clean
-    win = str(window or "90D").strip().upper()
+    win = ((str(window).strip() if window is not None else "") or "90D").upper()
     if win not in SPENDING_WINDOW_DAYS:
         raise ValueError(
             f"Unsupported spending window '{win}'. Expected one of {list(SPENDING_WINDOW_DAYS.keys())}."
@@ -2300,6 +2300,8 @@ def create_server(
             raise ValueError("category must be <= 80 characters.")
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
             raise ValueError("category cannot contain control characters.")
+        if clean.lower() == "__custom__":
+            raise ValueError("category '__custom__' is reserved.")
         return clean
 
     def _validate_rule_tx_type(tx_type: str | None) -> str | None:

@@ -274,7 +274,7 @@ textarea:focus-visible {
 
 .fp-btn:hover:not(:disabled):not(.fp-file-btn--disabled):not([aria-disabled='true']) {
   border-color: var(--fp-accent);
-  color: var(--fp-accent-strong);
+  color: var(--fp-accent-text);
 }
 
 .fp-btn:disabled,
@@ -324,6 +324,7 @@ textarea:focus-visible {
   background: var(--fp-bg);
   color: var(--fp-text);
   font-size: 12px;
+  max-width: 100%;
 }
 
 .fp-table-wrap {
@@ -365,6 +366,7 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-wrap: anywhere;
 }
 
 .fp-alert--warn {
@@ -558,6 +560,7 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-wrap: anywhere;
 }
 
 .fp-triage-title {
@@ -612,6 +615,7 @@ textarea:focus-visible {
   padding: 3px 6px;
   font-size: 11px;
   min-width: 112px;
+  max-width: 200px;
 }
 
 .fp-bulk-bar {
@@ -639,8 +643,14 @@ textarea:focus-visible {
   text-underline-offset: 2px;
 }
 
-.fp-category-link:hover,
+.fp-category-link:hover:not(:disabled),
 .fp-category-link[aria-pressed='true'] {
   color: var(--fp-accent-text);
   text-decoration: underline solid var(--fp-accent);
+}
+
+.fp-category-link:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  text-decoration: none;
 }
