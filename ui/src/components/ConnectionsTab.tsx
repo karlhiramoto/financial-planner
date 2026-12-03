@@ -186,6 +186,14 @@ function decodePemBytes(bytes: Uint8Array): string {
 interface Props {
   connections: ConnectionsPayload | null;
   bridge: HostBridge;
+  canSync: boolean;
+  syncPending: boolean;
+  syncingCountry: string | null;
+  onSyncCountry: (
+    country: string,
+    force: boolean,
+    triggerEl?: HTMLButtonElement | null,
+  ) => Promise<void>;
   onRefresh: () => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onSwitchToLive: () => Promise<void>;
@@ -201,6 +209,10 @@ function daysUntil(iso: string | null): number | null {
 export const ConnectionsTab: React.FC<Props> = ({
   connections,
   bridge,
+  canSync,
+  syncPending,
+  syncingCountry,
+  onSyncCountry,
   onRefresh,
   onLoadDemo,
   onSwitchToLive,
@@ -208,7 +220,6 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [feedback, setFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const [forceSync, setForceSync] = useState(false);
-  const [syncingScope, setSyncingScope] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
 
   // Add Google Drive Folder form state
@@ -409,26 +420,9 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-  const runCountrySync = async (country: string) => {
-    setSyncingScope(country);
+  const runCountrySync = async (country: string, triggerEl: HTMLButtonElement | null) => {
     setFeedback(null);
-    try {
-      const res = await bridge.callServerTool('sync_sources', {
-        country,
-        force: forceSync,
-      });
-      setFeedback({
-        kind: 'status',
-        text:
-          `Sync (${country}) finished with status: ${String(res.overall_status || 'ok')}` +
-          (res.detected_ip_country ? ` (Detected IP: ${String(res.detected_ip_country)})` : ''),
-      });
-      await onRefresh();
-    } catch (err) {
-      setFeedback({ kind: 'error', text: `Sync failed: ${errMsg(err)}` });
-    } finally {
-      setSyncingScope(null);
-    }
+    await onSyncCountry(country, forceSync, triggerEl);
   };
 
   const handleAddDriveFolder = async (e: React.FormEvent) => {
@@ -1494,23 +1488,45 @@ export const ConnectionsTab: React.FC<Props> = ({
           Zero automatic startup polling. Connect your VPN to the matching country first, then sync that country group on demand.
         </p>
         <div className="fp-form-row">
-          {Object.entries(connections.country_groups).map(([code, grp]) => (
-            <button
-              key={code}
-              type="button"
-              className={`fp-btn ${code === 'GLOBAL' ? 'fp-btn--primary' : ''}`}
-              disabled={syncingScope !== null}
-              onClick={() => runCountrySync(code)}
-            >
-              <Globe size={13} aria-hidden="true" />{' '}
-              {syncingScope === code ? `Syncing ${code}...` : `Sync ${code} (${grp.label})`}
-            </button>
-          ))}
+          {Object.entries(connections.country_groups).map(([code, grp]) => {
+            const isSyncingThis =
+              syncingCountry !== null &&
+              syncingCountry.trim().toUpperCase() === code.trim().toUpperCase();
+            return (
+              <button
+                key={code}
+                type="button"
+                className={`fp-btn ${code === 'GLOBAL' ? 'fp-btn--primary' : ''}`}
+                disabled={!canSync || syncPending || syncingCountry !== null}
+                aria-busy={isSyncingThis || undefined}
+                title={
+                  !canSync
+                    ? 'Sync unavailable: host server tools are not connected.'
+                    : syncPending && syncingCountry === null
+                      ? 'Waiting for the previous sync request to finish.'
+                      : undefined
+                }
+                onClick={(e) => runCountrySync(code, e.currentTarget)}
+              >
+                {isSyncingThis ? (
+                  <RefreshCw size={13} aria-hidden="true" className="fp-spin" />
+                ) : (
+                  <Globe size={13} aria-hidden="true" />
+                )}{' '}
+                {isSyncingThis ? `Syncing ${code}...` : `Sync ${code} (${grp.label})`}
+              </button>
+            );
+          })}
           <label className="fp-kpi-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
             <input type="checkbox" checked={forceSync} onChange={(e) => setForceSync(e.target.checked)} />
             Force refresh (&lt;24h)
           </label>
         </div>
+        {syncPending && syncingCountry === null && (
+          <p className="fp-kpi-sub" role="status" style={{ margin: 0 }}>
+            Waiting for the previous sync request to finish…
+          </p>
+        )}
         {feedback && (
           <div
             ref={feedbackRef}
