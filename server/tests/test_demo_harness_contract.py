@@ -351,8 +351,13 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
                 "by_currency",
                 "monthly_trend",
                 "recurring_charges",
+                "uncategorized_summary",
+                "uncategorized_groups",
+                "available_categories",
+                "active_category_filter",
                 "transactions",
                 "transactions_total_count",
+                "transactions_filtered_count",
                 "category_rules",
                 "warnings",
                 "advisory_disclaimer",
@@ -864,6 +869,12 @@ async def test_harness_asgi_reset_isolation_extras_and_offline_vpn_stubs() -> No
                 r["pattern"] == "Demo Supermarket" and r["category"] == "Groceries" and r["tx_type"] == "spend"
                 for r in rules
             )
+            uncat_summary = spending_state["spending"]["uncategorized_summary"]
+            assert uncat_summary["tx_count"] == 3
+            assert uncat_summary["group_count"] == 2
+            group_names = [g["display_name"] for g in spending_state["spending"]["uncategorized_groups"]]
+            assert "Demo Artisan Workshop" in group_names
+            assert "Demo Bizum Friend Split" in group_names
 
             # 4. Reset demo without extras -> sparse sections clean again
             clean_reset = await client.post("/api/harness/reset", json={"mode": "demo", "seed_extras": False})

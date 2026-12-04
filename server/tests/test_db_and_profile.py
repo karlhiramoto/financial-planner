@@ -342,3 +342,148 @@ def test_demo_seed_populates_expected_entities(tmp_path: Path) -> None:
     assert counts["properties"] == 3
     assert len(repo.list_latest_holdings(primary_only=True)) == 14
     assert len(repo.list_properties_with_mortgages()) == 3
+
+
+def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations(version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');
+        CREATE TABLE institutions (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, connector_type TEXT NOT NULL,
+            country_group TEXT NOT NULL DEFAULT 'GLOBAL', require_vpn_match INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1, sync_cadence_hours INTEGER NOT NULL DEFAULT 24,
+            last_synced_at TEXT, last_sync_status TEXT, last_sync_error TEXT,
+            consent_expires_at TEXT, portal_url TEXT, config_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY, institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+            external_id TEXT, name TEXT NOT NULL, account_type TEXT NOT NULL,
+            tax_bucket TEXT NOT NULL DEFAULT 'taxable', currency TEXT NOT NULL DEFAULT 'USD',
+            balance_local REAL NOT NULL DEFAULT 0.0, balance_as_of TEXT, dedup_group TEXT,
+            is_dedup_primary INTEGER NOT NULL DEFAULT 1, include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE properties (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, property_role TEXT NOT NULL, country TEXT NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD', estimated_value REAL NOT NULL DEFAULT 0.0,
+            valuation_as_of TEXT, property_manager TEXT, monthly_rent_target REAL DEFAULT 0.0,
+            annual_property_tax REAL DEFAULT 0.0, annual_insurance REAL DEFAULT 0.0,
+            monthly_hoa REAL DEFAULT 0.0, active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE ingested_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source_type TEXT NOT NULL, external_id TEXT,
+            source_url TEXT, folder_id TEXT, filename TEXT NOT NULL, mime_type TEXT,
+            file_hash_sha256 TEXT NOT NULL, modified_time TEXT, parser_used TEXT,
+            status TEXT NOT NULL, extracted_summary_json TEXT, raw_preview_text TEXT,
+            ingested_at TEXT NOT NULL
+        );
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            external_tx_id TEXT, booking_date TEXT NOT NULL, amount_local REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD', amount_usd REAL, amount_eur REAL,
+            merchant TEXT, description TEXT, category TEXT NOT NULL DEFAULT 'Uncategorized',
+            tx_type TEXT NOT NULL DEFAULT 'spend', is_internal_transfer INTEGER NOT NULL DEFAULT 0,
+            transfer_pair_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+            is_recurring INTEGER NOT NULL DEFAULT 0,
+            property_id TEXT REFERENCES properties(id) ON DELETE SET NULL,
+            source TEXT NOT NULL,
+            source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+            UNIQUE(account_id, external_tx_id)
+        );
+        INSERT INTO institutions(id, name, connector_type) VALUES ('legacy_b', 'Legacy Bank', 'manual');
+        INSERT INTO accounts(id, institution_id, name, account_type, tax_bucket)
+            VALUES ('legacy_chk', 'legacy_b', 'Legacy Checking', 'checking', 'cash');
+        INSERT INTO transactions(account_id, external_tx_id, booking_date, amount_local, merchant, category, source)
+            VALUES ('legacy_chk', 'tx_old', '2026-01-10', -42.5, 'Old Merchant', 'Dining', 'manual');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening LedgerRepository migrates v1 -> v2 without losing existing rows
+    repo = LedgerRepository(db_path)
+    txs = repo.list_transactions()
+    assert len(txs) == 1
+    assert txs[0]["merchant"] == "Old Merchant"
+    assert txs[0]["category"] == "Dining"
+    assert txs[0]["category_locked"] == 0
+
+    with repo.connect() as c:
+        versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
+        assert versions == [1, 2]
+
+    # Re-opening is completely idempotent
+    repo2 = LedgerRepository(db_path)
+    assert len(repo2.list_transactions()) == 1
+
+
+def test_upsert_transaction_preserves_locked_category_and_non_pending_tx_type(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "lock_upsert.db")
+    repo.upsert_institution({"id": "b1", "name": "Bank 1", "connector_type": "enable_banking", "country_group": "ES"})
+    repo.upsert_account({"id": "chk1", "institution_id": "b1", "name": "Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "EUR"})
+
+    # 1. Posted transaction manually overridden to Transfer (category_locked = 1)
+    repo.upsert_transaction({
+        "account_id": "chk1",
+        "external_tx_id": "ext_posted",
+        "booking_date": "2026-04-10",
+        "amount_local": -500.0,
+        "currency": "EUR",
+        "merchant": "External Wire",
+        "category": "Transfer",
+        "category_locked": True,
+        "tx_type": "transfer",
+        "source": "enable_banking",
+    })
+    # Bank re-sync attempts to write Uncategorized + spend -> MUST preserve Transfer + transfer!
+    repo.upsert_transaction({
+        "account_id": "chk1",
+        "external_tx_id": "ext_posted",
+        "booking_date": "2026-04-10",
+        "amount_local": -500.0,
+        "currency": "EUR",
+        "merchant": "External Wire",
+        "category": "Uncategorized",
+        "tx_type": "spend",
+        "source": "enable_banking",
+    })
+
+    # 2. Pending transaction manually categorized -> when bank posts it, category stays locked while tx_type transitions to spend!
+    repo.upsert_transaction({
+        "account_id": "chk1",
+        "external_tx_id": "ext_pend",
+        "booking_date": "2026-04-11",
+        "amount_local": -25.0,
+        "currency": "EUR",
+        "merchant": "Corner Shop",
+        "category": "Gifts & Donations",
+        "category_locked": True,
+        "tx_type": "pending",
+        "source": "enable_banking",
+    })
+    repo.upsert_transaction({
+        "account_id": "chk1",
+        "external_tx_id": "ext_pend",
+        "booking_date": "2026-04-12",
+        "amount_local": -25.0,
+        "currency": "EUR",
+        "merchant": "Corner Shop",
+        "category": "Uncategorized",
+        "tx_type": "spend",
+        "source": "enable_banking",
+    })
+
+    by_ext = {t["external_tx_id"]: t for t in repo.list_transactions()}
+    assert by_ext["ext_posted"]["category"] == "Transfer"
+    assert by_ext["ext_posted"]["tx_type"] == "transfer"
+    assert by_ext["ext_posted"]["category_locked"] == 1
+    assert by_ext["ext_pend"]["category"] == "Gifts & Donations"
+    assert by_ext["ext_pend"]["tx_type"] == "spend"
+    assert by_ext["ext_pend"]["category_locked"] == 1
