@@ -2106,6 +2106,53 @@ def test_spending_pr16_review_regressions(tmp_path: Path) -> None:
     assert ref_after["category"] == "Uncategorized"
     assert ref_after["tx_type"] == "spend"
 
+    # 13. Paired checking <-> brokerage transfer leg flags can_categorize=False on brokerage leg
+    repo.upsert_account(
+        {
+            "id": "brk_taxable",
+            "institution_id": "eu_b",
+            "name": "Demo Taxable Brokerage",
+            "account_type": "taxable",
+            "currency": "EUR",
+            "active": True,
+            "is_dedup_primary": True,
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_eu",
+            "external_tx_id": "brk_fund_out",
+            "booking_date": "2026-04-22",
+            "amount_local": -1000.0,
+            "currency": "EUR",
+            "merchant": "Broker Funding Transfer",
+            "category": "Transfer",
+            "tx_type": "transfer",
+            "source": "test",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "brk_taxable",
+            "external_tx_id": "brk_fund_in",
+            "booking_date": "2026-04-22",
+            "amount_local": 1000.0,
+            "currency": "EUR",
+            "merchant": "Broker Funding Transfer",
+            "category": "Transfer",
+            "tx_type": "deposit",
+            "source": "test",
+        }
+    )
+    rep_brk = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30", currency="EUR")
+    brk_txs = [t for t in rep_brk["transactions"] if t["merchant"] == "Broker Funding Transfer"]
+    chk_leg = next(t for t in brk_txs if t["account_id"] == "chk_eu")
+    brk_leg = next(t for t in brk_txs if t["account_id"] == "brk_taxable")
+    assert chk_leg["is_internal_transfer"] is True
+    assert brk_leg["is_internal_transfer"] is True
+    assert chk_leg["can_categorize"] is True
+    assert brk_leg["can_categorize"] is False
+
 
 @pytest.mark.asyncio
 async def test_enable_banking_pending_sweep_preserves_locked_pending_category(tmp_path: Path) -> None:

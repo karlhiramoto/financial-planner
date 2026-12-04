@@ -881,7 +881,7 @@ def _normalize_triage_merchant(merchant: str | None, description: str | None) ->
     if not raw:
         return "__unknown__", "(No merchant / description)", ""
 
-    cleaned = _TRIAGE_DATE_RE.sub(" ", raw)
+    cleaned = _TRIAGE_DATE_RE.sub(" ", raw).strip()
     for _ in range(3):
         stripped = _TRIAGE_PREFIX_RE.sub("", cleaned).strip()
         if not stripped or stripped == cleaned:
@@ -1687,7 +1687,7 @@ def analyze_spending(
     for tx in scoped_txs:
         acc = primary_accounts[tx["account_id"]]
         acc_type = str(acc.get("account_type") or "").lower()
-        tx_type = str(tx.get("tx_type") or "spend").lower()
+        tx_type = str(tx.get("tx_type") or "spend").strip().lower()
         is_internal = bool(tx.get("is_internal_transfer"))
         is_recurring = bool(tx.get("is_recurring"))
         is_locked = bool(tx.get("category_locked"))
@@ -1730,6 +1730,7 @@ def analyze_spending(
                 "description": desc_str,
                 "category": effective_cat,
                 "category_locked": is_locked,
+                "can_categorize": bool(is_banking_acct and tx_type not in BROKERAGE_PROTECTED_TX_TYPES),
                 "tx_type": tx_type,
                 "amount_local": round(amt_local, 2),
                 "currency": ccy,

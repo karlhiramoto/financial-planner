@@ -152,6 +152,52 @@ export interface ConnectionsPayload {
   recent_documents: IngestedDocItem[];
 }
 
+export type SyncItemStatus =
+  | 'ok'
+  | 'skipped_fresh'
+  | 'needs_consent'
+  | 'vpn_mismatch'
+  | 'error';
+
+export type SyncOverallStatus = 'ok' | 'partial' | 'blocked_vpn';
+
+export interface SyncSourceResult {
+  institution_id: string;
+  status: SyncItemStatus;
+  accounts_updated: number;
+  holdings_updated: number;
+  transactions_added: number;
+  documents_ingested: number;
+  warnings: string[];
+  error: string | null;
+  synced_at: string;
+}
+
+export interface SyncTargetPreview {
+  institution_id: string;
+  name: string;
+  connector_type: string;
+  is_fresh_24h: boolean;
+  require_vpn_match: boolean;
+  has_credentials: boolean;
+}
+
+export interface SyncSessionState {
+  id: number;
+  phase: 'running' | 'completed' | 'error';
+  country: string;
+  countryLabel: string;
+  force: boolean;
+  ipPreflightEnabled: boolean;
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  targets: SyncTargetPreview[];
+  overallStatus: SyncOverallStatus | null;
+  detectedIpCountry: string | null;
+  results: SyncSourceResult[];
+  errorMessage: string | null;
+}
+
 export interface XRaySlice {
   name: string;
   value_usd: number;

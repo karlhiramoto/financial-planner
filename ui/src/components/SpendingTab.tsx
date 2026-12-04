@@ -76,6 +76,7 @@ export interface SpendingTransactionItem {
   description: string;
   category: string;
   category_locked?: boolean;
+  can_categorize?: boolean;
   tx_type: string;
   amount_local: number;
   currency: string;
@@ -275,7 +276,7 @@ function escapeRegexLiteral(raw: string): string {
 function suggestClientRulePattern(rawTarget: string): string {
   const trimmed = rawTarget.trim();
   if (!trimmed) return '';
-  let strippedPrefix = trimmed.replace(/\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/g, ' ');
+  let strippedPrefix = trimmed.replace(/\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/g, ' ').trim();
   for (let i = 0; i < 3; i += 1) {
     const next = strippedPrefix.replace(CLIENT_PREFIX_RE, '').trim();
     if (!next || next === strippedPrefix) break;
@@ -404,10 +405,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   onRefresh,
 }) => {
   const categoriesDatalistId = useId();
+  const triageListId = useId();
   const [busyFilters, setBusyFilters] = useState(false);
   const [busyChat, setBusyChat] = useState(false);
   const [busySuggestChat, setBusySuggestChat] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ source: 'filter' | 'chat'; text: string } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [showInternalTransfers, setShowInternalTransfers] = useState(false);
@@ -546,7 +548,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     const ids: number[] = [];
     for (const tx of filteredTransactions) {
       const nid = parseNumericId(tx.id);
-      if (nid !== null) ids.push(nid);
+      if (nid !== null && tx.can_categorize !== false) ids.push(nid);
     }
     return ids;
   }, [filteredTransactions]);
@@ -586,6 +588,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       selectAllRef.current.indeterminate = selectedEnabledCount > 0 && !allVisibleSelected;
     }
   }, [enabledSelectableIds, selectedIdSet, allVisibleSelected]);
+
+  // Clear stale filter error banners whenever a fresh spending payload arrives (e.g., Retry, Refresh, SyncDrawer)
+  useEffect(() => {
+    setActionError((prev) => (prev?.source === 'filter' ? null : prev));
+  }, [spending]);
 
   // Invalidate any cached or in-flight rule preview when window, pending toggle, or date range changes
   useEffect(() => {
@@ -746,7 +753,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       await onChangeFilters(next);
     } catch (err) {
       if (!mountedRef.current) return;
-      setActionError(`Could not update spending filters: ${errMsg(err)}`);
+      setActionError({ source: 'filter', text: `Could not update spending filters: ${errMsg(err)}` });
     } finally {
       if (mountedRef.current) {
         setBusyFilters(false);
@@ -798,7 +805,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      setActionError(`Could not send spending summary to chat: ${errMsg(err)}`);
+      setActionError({ source: 'chat', text: `Could not send spending summary to chat: ${errMsg(err)}` });
     } finally {
       if (mountedRef.current) {
         setBusyChat(false);
@@ -854,6 +861,13 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       const current = prev[groupKey] ?? { category: '', customCategory: '', txType: '' };
       const prevInferred = inferTransferTxType(resolveTriageCategory(current));
       const next = { ...current, ...patch };
+      if (
+        patch.category !== undefined &&
+        patch.category !== current.category &&
+        patch.customCategory === undefined
+      ) {
+        next.customCategory = '';
+      }
       if (
         patch.txType &&
         (patch.txType === 'transfer' || patch.txType === 'fx_conversion') &&
@@ -1051,14 +1065,16 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     const rawTarget = (tx.merchant || tx.description || '').trim();
     if (!rawTarget) return;
     const lowerType = tx.tx_type.toLowerCase();
+    const prefillCat =
+      tx.category && tx.category.trim().toLowerCase() !== 'uncategorized' ? tx.category.trim() : '';
     invalidatePreview();
     setEditingRuleId(null);
     setRulePattern(suggestClientRulePattern(rawTarget));
-    setRuleCategory(tx.category && tx.category !== 'Uncategorized' ? tx.category : '');
+    setRuleCategory(prefillCat);
     setRuleTxType(
       ['transfer', 'fx_conversion', 'fee', 'tax', 'property_expense', 'rent'].includes(lowerType)
         ? lowerType
-        : '',
+        : inferTransferTxType(prefillCat),
     );
     setRuleFeedback(null);
     ruleCategoryRef.current?.focus();
@@ -1453,8 +1469,16 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         </div>
 
         {actionError && (
-          <div role="alert" className="fp-alert fp-alert--danger">
-            {actionError}
+          <div role="alert" className="fp-alert fp-alert--danger fp-alert--row">
+            <span>{actionError.text}</span>
+            <button
+              type="button"
+              className="fp-btn fp-btn--xs"
+              aria-label="Dismiss spending error"
+              onClick={() => setActionError(null)}
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -1575,16 +1599,19 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   {busySuggestChat ? 'Sending…' : 'Suggest Rules in Chat'}
                 </button>
               )}
-              <button
-                type="button"
-                className="fp-btn fp-btn--xs"
-                aria-expanded={triageExpanded}
-                aria-label={triageExpanded ? 'Collapse Uncategorized Triage' : 'Expand Uncategorized Triage'}
-                onClick={() => setTriageExpanded((v) => !v)}
-              >
-                {triageExpanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-                {triageExpanded ? 'Hide' : 'Show'}
-              </button>
+              {uncategorizedGroups.length > 0 && (
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--xs"
+                  aria-expanded={triageExpanded}
+                  aria-controls={triageExpanded ? triageListId : undefined}
+                  aria-label={triageExpanded ? 'Collapse Uncategorized Triage' : 'Expand Uncategorized Triage'}
+                  onClick={() => setTriageExpanded((v) => !v)}
+                >
+                  {triageExpanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+                  {triageExpanded ? 'Hide' : 'Show'}
+                </button>
+              )}
             </div>
           </div>
 
@@ -1616,7 +1643,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
 
           {triageExpanded && uncategorizedGroups.length > 0 && (
             <>
-              <div className="fp-triage-list">
+              <div id={triageListId} className="fp-triage-list">
                 {visibleTriageGroups.map((group) => {
                   const draft = getTriageDraft(group.group_key);
                   const chosenCat = resolveTriageCategory(draft);
@@ -1703,6 +1730,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                                   void handleTriageAssignOnly(group);
                                 }
                               } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
                                 updateTriageDraft(group.group_key, { category: '', customCategory: '' });
                                 window.setTimeout(() => triageSelectRefs.current[group.group_key]?.focus(), 0);
                               }
@@ -2211,7 +2240,18 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                     </>
                   )}
                   {nid !== null && isConfirming && (
-                    <>
+                    <span
+                      className="fp-controls"
+                      style={{ gap: 4 }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && !anyRuleBusy) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setConfirmDeleteRuleId(null);
+                          window.setTimeout(() => ruleDeleteBtnRefs.current[nid]?.focus(), 0);
+                        }
+                      }}
+                    >
                       <button
                         ref={(el) => {
                           ruleConfirmDeleteBtnRefs.current[nid] = el;
@@ -2236,7 +2276,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                       >
                         Cancel
                       </button>
-                    </>
+                    </span>
                   )}
                 </span>
               );
@@ -2329,14 +2369,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                 const prevInferred = inferTransferTxType(prevResolved);
                 const nextInferred = v === CUSTOM_CATEGORY_SENTINEL ? '' : inferTransferTxType(v);
                 setBulkCategory(v);
+                if (v !== bulkCategory) {
+                  setBulkCustomCategory('');
+                }
                 if (nextInferred && (!bulkTxType || (prevInferred && bulkTxType === prevInferred))) {
                   setBulkTxType(nextInferred);
-                } else if (
-                  prevInferred &&
-                  v !== CUSTOM_CATEGORY_SENTINEL &&
-                  !nextInferred &&
-                  bulkTxType === prevInferred
-                ) {
+                } else if (prevInferred && !nextInferred && bulkTxType === prevInferred) {
                   setBulkTxType('');
                 }
               }}
@@ -2379,6 +2417,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                     e.preventDefault();
                     void handleBulkApply();
                   } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
                     const prevInferred = inferTransferTxType(bulkCustomCategory);
                     setBulkCategory('');
                     setBulkCustomCategory('');
@@ -2519,6 +2559,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
               <tbody>
                 {filteredTransactions.map((tx) => {
                   const nid = parseNumericId(tx.id);
+                  const canCategorize = tx.can_categorize !== false;
                   const isTransfer = Boolean(tx.is_internal_transfer);
                   const isRecurring = Boolean(tx.is_recurring);
                   const isLocked = Boolean(tx.category_locked);
@@ -2533,7 +2574,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   const isRowBusy =
                     busyBulk ||
                     (nid !== null && (Boolean(busyTxIds[String(nid)]) || busyTriageAssignTxIds.has(nid)));
-                  const isCustomEditing = nid !== null && customRowTxId === nid;
+                  const isCustomEditing = canCategorize && nid !== null && customRowTxId === nid;
                   const hasRuleText = Boolean((tx.merchant || tx.description || '').trim());
                   const displayVal =
                     currency === 'EUR'
@@ -2551,11 +2592,13 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   return (
                     <tr key={String(tx.id)}>
                       <td>
-                        {nid !== null && (
+                        {nid !== null && canCategorize ? (
                           <input
                             type="checkbox"
                             aria-label={`Select ${rowAriaLabel}`}
-                            disabled={busyBulk || busyTriageAssignTxIds.has(nid)}
+                            disabled={
+                              busyBulk || Boolean(busyTxIds[String(nid)]) || busyTriageAssignTxIds.has(nid)
+                            }
                             checked={selectedIdSet.has(nid)}
                             onChange={(e) => {
                               setSelectedTxIds((prev) =>
@@ -2565,7 +2608,14 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               );
                             }}
                           />
-                        )}
+                        ) : !canCategorize ? (
+                          <span
+                            className="fp-muted"
+                            title="Protected brokerage/investment record — cannot be categorized here"
+                          >
+                            —
+                          </span>
+                        ) : null}
                       </td>
                       <td className="fp-muted">{tx.booking_date}</td>
                       <td>{tx.account_name}</td>
@@ -2609,6 +2659,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                                       void handleCategorizeSingleTx(tx, customRowCategory);
                                     }
                                   } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
                                     setCustomRowTxId(null);
                                     setCustomRowCategory('');
                                     if (nid !== null) {
@@ -2642,7 +2694,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                                 <X size={10} aria-hidden="true" />
                               </button>
                             </>
-                          ) : nid !== null ? (
+                          ) : nid !== null && canCategorize ? (
                             <select
                               ref={(el) => {
                                 rowSelectRefs.current[nid] = el;
@@ -2671,10 +2723,19 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               <option value={CUSTOM_CATEGORY_SENTINEL}>+ Custom...</option>
                             </select>
                           ) : (
-                            <span className="fp-badge">{tx.category}</span>
+                            <span
+                              className="fp-badge"
+                              title={
+                                !canCategorize
+                                  ? 'Protected brokerage/investment record — read-only'
+                                  : undefined
+                              }
+                            >
+                              {tx.category}
+                            </span>
                           )}
 
-                          {isLocked && nid !== null && (
+                          {canCategorize && isLocked && nid !== null && (
                             <button
                               type="button"
                               className="fp-btn fp-btn--xs"
@@ -2700,63 +2761,74 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                       </td>
                       <td>
                         <div className="fp-controls" style={{ gap: 4 }}>
-                          <button
-                            type="button"
-                            className="fp-btn fp-btn--xs"
-                            disabled={anyRuleBusy || !hasRuleText}
-                            aria-label={`Create Rule for ${rowAriaLabel}`}
-                            onClick={() => handlePrefillRule(tx)}
-                          >
-                            Create Rule
-                          </button>
-                          {nid !== null && !isTransfer && lowerType !== 'pending' && (
-                            isManualExcludedTransfer ? (
+                          {canCategorize ? (
+                            <>
                               <button
                                 type="button"
                                 className="fp-btn fp-btn--xs"
-                                disabled={isRowBusy}
-                                aria-label={
-                                  tx.amount_local > 0
-                                    ? `Restore ${rowAriaLabel} to income`
-                                    : `Restore ${rowAriaLabel} to living spend`
-                                }
-                                title="Restore transaction to spend/income"
-                                onClick={() => {
-                                  const isTransferCat = ['transfer', 'fx conversion', 'fx_conversion'].includes(
-                                    tx.category.trim().toLowerCase(),
-                                  );
-                                  const nextCat = isTransferCat ? 'Uncategorized' : tx.category;
-                                  void handleCategorizeSingleTx(
-                                    tx,
-                                    nextCat,
-                                    {
-                                      txType: tx.amount_local > 0 ? 'income' : 'spend',
-                                      lock: nextCat.trim().toLowerCase() !== 'uncategorized',
-                                      statusText: `Restored '${rowLabel}' to ${tx.amount_local > 0 ? 'income' : 'spend'}.`,
-                                    },
-                                  );
-                                }}
+                                disabled={anyRuleBusy || !hasRuleText}
+                                aria-label={`Create Rule for ${rowAriaLabel}`}
+                                onClick={() => handlePrefillRule(tx)}
                               >
-                                Restore
+                                Create Rule
                               </button>
-                            ) : tx.amount_local < 0 ? (
-                              <button
-                                type="button"
-                                className="fp-btn fp-btn--xs"
-                                disabled={isRowBusy}
-                                aria-label={`Mark ${rowAriaLabel} as transfer`}
-                                title="Mark as Transfer to exclude from living spend"
-                                onClick={() =>
-                                  void handleCategorizeSingleTx(tx, 'Transfer', {
-                                    txType: 'transfer',
-                                    lock: true,
-                                    statusText: `Marked '${rowLabel}' as Transfer (excluded from living spend).`,
-                                  })
-                                }
-                              >
-                                Transfer
-                              </button>
-                            ) : null
+                              {nid !== null && !isTransfer && lowerType !== 'pending' && (
+                                isManualExcludedTransfer ? (
+                                  <button
+                                    type="button"
+                                    className="fp-btn fp-btn--xs"
+                                    disabled={isRowBusy}
+                                    aria-label={
+                                      tx.amount_local > 0
+                                        ? `Restore ${rowAriaLabel} to income`
+                                        : `Restore ${rowAriaLabel} to living spend`
+                                    }
+                                    title="Restore transaction to spend/income"
+                                    onClick={() => {
+                                      const isTransferCat = ['transfer', 'fx conversion', 'fx_conversion'].includes(
+                                        tx.category.trim().toLowerCase(),
+                                      );
+                                      const nextCat = isTransferCat ? 'Uncategorized' : tx.category;
+                                      void handleCategorizeSingleTx(
+                                        tx,
+                                        nextCat,
+                                        {
+                                          txType: tx.amount_local > 0 ? 'income' : 'spend',
+                                          lock: nextCat.trim().toLowerCase() !== 'uncategorized',
+                                          statusText: `Restored '${rowLabel}' to ${tx.amount_local > 0 ? 'income' : 'spend'}.`,
+                                        },
+                                      );
+                                    }}
+                                  >
+                                    Restore
+                                  </button>
+                                ) : tx.amount_local < 0 ? (
+                                  <button
+                                    type="button"
+                                    className="fp-btn fp-btn--xs"
+                                    disabled={isRowBusy}
+                                    aria-label={`Mark ${rowAriaLabel} as transfer`}
+                                    title="Mark as Transfer to exclude from living spend"
+                                    onClick={() =>
+                                      void handleCategorizeSingleTx(tx, 'Transfer', {
+                                        txType: 'transfer',
+                                        lock: true,
+                                        statusText: `Marked '${rowLabel}' as Transfer (excluded from living spend).`,
+                                      })
+                                    }
+                                  >
+                                    Transfer
+                                  </button>
+                                ) : null
+                              )}
+                            </>
+                          ) : (
+                            <span
+                              className="fp-kpi-sub"
+                              title="Brokerage/investment transfer leg is protected and read-only"
+                            >
+                              Brokerage (read-only)
+                            </span>
                           )}
                         </div>
                       </td>

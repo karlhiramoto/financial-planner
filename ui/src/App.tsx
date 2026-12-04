@@ -24,6 +24,7 @@ import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
 import { SpendingTab } from './components/SpendingTab';
+import { SyncStatusDrawer, parseSyncResponse } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
 import {
   AccumulationPlanReport,
@@ -38,6 +39,8 @@ import {
   RebalancingPlan,
   SpendingAnalysisReport,
   SpendingTabFilters,
+  SyncSessionState,
+  SyncTargetPreview,
   TabId,
   TaxLossHarvestingReport,
   TaxPlanSimulation,
@@ -411,6 +414,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [profileReloadWarning, setProfileReloadWarning] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [lastRefreshedAtByTab, setLastRefreshedAtByTab] = useState<Partial<Record<TabId, string>>>({});
+  const [syncSession, setSyncSession] = useState<SyncSessionState | null>(null);
+  const [syncDrawerExpanded, setSyncDrawerExpanded] = useState<boolean>(true);
+  const [isSyncRequestPending, setIsSyncRequestPending] = useState<boolean>(false);
 
   const refreshDescId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -423,6 +429,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const staleNoticeDismissedRef = useRef<boolean>(false);
   const activeTabRef = useRef<TabId>(activeTab);
   const currencyRef = useRef<CurrencyCode>(currency);
+  const dataModeRef = useRef<'demo' | 'live'>(dataMode);
+  const connectionsRef = useRef<ConnectionsPayload | null>(connections);
+  const syncSeqRef = useRef<number>(0);
+  const syncSessionRunningRef = useRef<boolean>(false);
+  const pendingSyncCountRef = useRef<number>(0);
+  const syncTriggerRef = useRef<HTMLButtonElement | null>(null);
   const currencyInitializedRef = useRef<boolean>(Boolean(initialState?.currency));
   const connectedRef = useRef<boolean>(Boolean(testBridge));
   const serverToolsAvailableRef = useRef<boolean>(Boolean(testBridge));
@@ -455,12 +467,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
   spendingFiltersRef.current = spendingFilters;
+  dataModeRef.current = dataMode;
+  connectionsRef.current = connections;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  const clearSyncSession = useCallback(() => {
+    syncSeqRef.current += 1;
+    syncSessionRunningRef.current = false;
+    syncTriggerRef.current = null;
+    if (mountedRef.current) {
+      setSyncSession(null);
+    }
   }, []);
 
   const clearManualRefresh = useCallback(() => {
@@ -540,14 +563,31 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         currencyInitializedRef.current = true;
         setCurrency(data.currency);
       }
-      if (data.data_mode === 'demo' || data.data_mode === 'live') setDataMode(data.data_mode);
+      if (data.data_mode === 'demo' || data.data_mode === 'live') {
+        if (data.data_mode !== dataModeRef.current) {
+          dataModeRef.current = data.data_mode;
+          clearSyncSession();
+          const clearedSpending: SpendingTabFilters = {
+            window: source === 'tool_result' ? '90D' : spendingFiltersRef.current.window,
+            include_pending: spendingFiltersRef.current.include_pending,
+          };
+          spendingFilterSeqRef.current += 1;
+          spendingFiltersRef.current = clearedSpending;
+          setSpendingFilters(clearedSpending);
+        }
+        setDataMode(data.data_mode);
+      }
       if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
       if (isPlainObject(data.rebalancing)) {
         const r = data.rebalancing as unknown as RebalancingPlan;
         setRebalancing(r);
         setAllocationFilters({ contribution_usd: r.contribution_usd, mode: r.mode });
       }
-      if (isPlainObject(data.connections)) setConnections(data.connections as unknown as ConnectionsPayload);
+      if (isPlainObject(data.connections)) {
+        const conn = data.connections as unknown as ConnectionsPayload;
+        connectionsRef.current = conn;
+        setConnections(conn);
+      }
       if (isPlainObject(data.analyst)) {
         const perf = data.analyst as unknown as PortfolioPerformance;
         setAnalyst(perf);
@@ -574,7 +614,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
       if (isPlainObject(data.spending)) {
         const sp = data.spending as unknown as SpendingAnalysisReport;
-        setSpending(sp);
+        setSpending({ ...sp });
         const prev = spendingFiltersRef.current;
         const next: SpendingTabFilters = {
           window: source === 'tool_result' ? '90D' : prev.window,
@@ -589,55 +629,57 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         spendingFiltersRef.current = next;
         setSpendingFilters(next);
       }
-    if (isPlainObject(data.real_estate)) {
-      setRealEstate(data.real_estate as unknown as RealEstateSummaryReport);
-    }
-    if (isPlainObject(data.accumulation)) {
-      const acc = data.accumulation as unknown as AccumulationPlanReport;
-      setAccumulation(acc);
-      if (!planningUserEditedRef.current && acc.inputs) {
-        setPlanningFilters((prev) => ({
-          ...prev,
-          monthly_surplus_usd:
-            typeof acc.inputs.monthly_surplus_usd === 'number'
-              ? acc.inputs.monthly_surplus_usd
-              : prev.monthly_surplus_usd,
-          horizon_years:
-            typeof acc.inputs.horizon_years === 'number' ? acc.inputs.horizon_years : prev.horizon_years,
-          extra_mortgage_usd:
-            typeof acc.inputs.extra_mortgage_usd === 'number'
-              ? acc.inputs.extra_mortgage_usd
-              : prev.extra_mortgage_usd,
-        }));
+      if (isPlainObject(data.real_estate)) {
+        setRealEstate(data.real_estate as unknown as RealEstateSummaryReport);
       }
-    }
-    if (isPlainObject(data.drawdown)) {
-      const dd = data.drawdown as unknown as DrawdownSimulationReport;
-      setDrawdown(dd);
-      if (!planningUserEditedRef.current && dd.inputs) {
-        setPlanningFilters((prev) => ({
-          ...prev,
-          retirement_age:
-            typeof dd.inputs.retirement_age === 'number' ? dd.inputs.retirement_age : prev.retirement_age,
-          life_expectancy:
-            typeof dd.inputs.life_expectancy === 'number' ? dd.inputs.life_expectancy : prev.life_expectancy,
-          annual_spend_usd:
-            typeof dd.inputs.annual_spend_usd === 'number' ? dd.inputs.annual_spend_usd : prev.annual_spend_usd,
-          annual_spend_eur:
-            typeof dd.inputs.annual_spend_eur === 'number' ? dd.inputs.annual_spend_eur : prev.annual_spend_eur,
-          strategy:
-            dd.inputs.strategy === 'fixed_real' ||
-            dd.inputs.strategy === 'guardrails' ||
-            dd.inputs.strategy === 'vpw'
-              ? dd.inputs.strategy
-              : prev.strategy,
-          runs: typeof dd.inputs.runs === 'number' ? dd.inputs.runs : prev.runs,
-          fx_stress_pct:
-            typeof dd.inputs.fx_stress_pct === 'number' ? dd.inputs.fx_stress_pct : prev.fx_stress_pct,
-        }));
+      if (isPlainObject(data.accumulation)) {
+        const acc = data.accumulation as unknown as AccumulationPlanReport;
+        setAccumulation(acc);
+        if (!planningUserEditedRef.current && acc.inputs) {
+          setPlanningFilters((prev) => ({
+            ...prev,
+            monthly_surplus_usd:
+              typeof acc.inputs.monthly_surplus_usd === 'number'
+                ? acc.inputs.monthly_surplus_usd
+                : prev.monthly_surplus_usd,
+            horizon_years:
+              typeof acc.inputs.horizon_years === 'number' ? acc.inputs.horizon_years : prev.horizon_years,
+            extra_mortgage_usd:
+              typeof acc.inputs.extra_mortgage_usd === 'number'
+                ? acc.inputs.extra_mortgage_usd
+                : prev.extra_mortgage_usd,
+          }));
+        }
       }
-    }
-  }, []);
+      if (isPlainObject(data.drawdown)) {
+        const dd = data.drawdown as unknown as DrawdownSimulationReport;
+        setDrawdown(dd);
+        if (!planningUserEditedRef.current && dd.inputs) {
+          setPlanningFilters((prev) => ({
+            ...prev,
+            retirement_age:
+              typeof dd.inputs.retirement_age === 'number' ? dd.inputs.retirement_age : prev.retirement_age,
+            life_expectancy:
+              typeof dd.inputs.life_expectancy === 'number' ? dd.inputs.life_expectancy : prev.life_expectancy,
+            annual_spend_usd:
+              typeof dd.inputs.annual_spend_usd === 'number' ? dd.inputs.annual_spend_usd : prev.annual_spend_usd,
+            annual_spend_eur:
+              typeof dd.inputs.annual_spend_eur === 'number' ? dd.inputs.annual_spend_eur : prev.annual_spend_eur,
+            strategy:
+              dd.inputs.strategy === 'fixed_real' ||
+              dd.inputs.strategy === 'guardrails' ||
+              dd.inputs.strategy === 'vpw'
+                ? dd.inputs.strategy
+                : prev.strategy,
+            runs: typeof dd.inputs.runs === 'number' ? dd.inputs.runs : prev.runs,
+            fx_stress_pct:
+              typeof dd.inputs.fx_stress_pct === 'number' ? dd.inputs.fx_stress_pct : prev.fx_stress_pct,
+          }));
+        }
+      }
+    },
+    [clearSyncSession],
+  );
 
   const bridge: HostBridge = useMemo(() => {
     if (testBridge) {
@@ -1003,6 +1045,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       spendingFilterSeqRef.current += 1;
       spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
+      dataModeRef.current = 'demo';
+      clearSyncSession();
       setDataMode('demo');
       await fetchTabStateRef.current(
         activeTabRef.current,
@@ -1031,6 +1075,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       spendingFilterSeqRef.current += 1;
       spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
+      dataModeRef.current = 'live';
+      clearSyncSession();
       setDataMode('live');
       await fetchTabStateRef.current(
         activeTabRef.current,
@@ -1046,6 +1092,180 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       });
     }
   };
+
+  const handleRunCountrySync = useCallback(
+    async (country: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
+      if (pendingSyncCountRef.current > 0) {
+        return;
+      }
+      const conn = connectionsRef.current;
+      const countryCode = country.trim();
+      const countryUpper = countryCode.toUpperCase();
+      const matchedGroupEntry = Object.entries(conn?.country_groups ?? {}).find(
+        ([code]) => code.trim().toUpperCase() === countryUpper,
+      );
+      const countryLabel = matchedGroupEntry?.[1]?.label ?? countryCode;
+      const ipPreflightEnabled = Boolean(conn?.ip_preflight_enabled);
+
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        const now = Date.now();
+        const seq = ++syncSeqRef.current;
+        syncSessionRunningRef.current = false;
+        syncTriggerRef.current = triggerEl ?? null;
+        setSyncSession({
+          id: seq,
+          phase: 'error',
+          country: countryCode,
+          countryLabel,
+          force,
+          ipPreflightEnabled,
+          startedAtMs: now,
+          finishedAtMs: now,
+          targets: [],
+          overallStatus: null,
+          detectedIpCountry: null,
+          results: [],
+          errorMessage: !connectedRef.current
+            ? 'Sync unavailable: dashboard is not connected to the MCP host.'
+            : 'Sync unavailable: host server tools are disabled.',
+        });
+        setSyncDrawerExpanded(true);
+        return;
+      }
+
+      const targets: SyncTargetPreview[] = (conn?.institutions ?? [])
+        .filter((inst) => inst.enabled && inst.country_group.trim().toUpperCase() === countryUpper)
+        .map((inst) => ({
+          institution_id: inst.id,
+          name: inst.name,
+          connector_type: inst.connector_type,
+          is_fresh_24h: inst.is_fresh_24h,
+          require_vpn_match: inst.require_vpn_match,
+          has_credentials: inst.has_credentials,
+        }));
+
+      const seq = ++syncSeqRef.current;
+      const startMode = dataModeRef.current;
+      const startedAtMs = Date.now();
+      let shouldRefresh = false;
+
+      pendingSyncCountRef.current += 1;
+      try {
+        setIsSyncRequestPending(true);
+        syncSessionRunningRef.current = true;
+        syncTriggerRef.current = triggerEl ?? null;
+
+        setSyncSession({
+          id: seq,
+          phase: 'running',
+          country: countryCode,
+          countryLabel,
+          force,
+          ipPreflightEnabled,
+          startedAtMs,
+          finishedAtMs: null,
+          targets,
+          overallStatus: null,
+          detectedIpCountry: null,
+          results: [],
+          errorMessage: null,
+        });
+        setSyncDrawerExpanded(true);
+
+        const res = await bridge.callServerTool('sync_sources', {
+          country: countryCode,
+          force,
+        });
+        if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
+          return;
+        }
+        // The server call resolved and may have already mutated the local ledger even if
+        // the response payload is incomplete/prose-only, so always refresh the active tab.
+        shouldRefresh = true;
+        const parsed = parseSyncResponse(res);
+        const finishedAtMs = Date.now();
+        syncSessionRunningRef.current = false;
+        setSyncSession((prev) =>
+          prev && prev.id === seq
+            ? {
+                ...prev,
+                phase: 'completed',
+                finishedAtMs,
+                overallStatus: parsed.overallStatus,
+                detectedIpCountry: parsed.detectedIpCountry,
+                results: parsed.results,
+                errorMessage: null,
+              }
+            : prev,
+        );
+      } catch (err) {
+        if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
+          return;
+        }
+        const finishedAtMs = Date.now();
+        syncSessionRunningRef.current = false;
+        setSyncSession((prev) =>
+          prev && prev.id === seq
+            ? {
+                ...prev,
+                phase: 'error',
+                finishedAtMs,
+                errorMessage: err instanceof Error ? err.message : String(err),
+              }
+            : prev,
+        );
+      } finally {
+        pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
+        if (pendingSyncCountRef.current === 0 && mountedRef.current) {
+          setIsSyncRequestPending(false);
+        }
+        if (syncSeqRef.current === seq) {
+          syncSessionRunningRef.current = false;
+        }
+      }
+
+      if (
+        shouldRefresh &&
+        mountedRef.current &&
+        syncSeqRef.current === seq &&
+        dataModeRef.current === startMode
+      ) {
+        const effectiveCcy = currencyInitializedRef.current ? currencyRef.current : null;
+        await fetchTabStateRef.current(activeTabRef.current, effectiveCcy);
+      }
+    },
+    [bridge],
+  );
+
+  const handleDismissSyncDrawer = useCallback(() => {
+    if (syncSessionRunningRef.current) return;
+    setSyncSession(null);
+    const trigger = syncTriggerRef.current;
+    syncTriggerRef.current = null;
+    queueMicrotask(() => {
+      if (trigger && trigger.isConnected && !trigger.disabled) {
+        trigger.focus();
+      } else {
+        refreshButtonRef.current?.focus();
+      }
+    });
+  }, []);
+
+  const institutionNames = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const inst of connections?.institutions ?? []) {
+      map[inst.id] = inst.name;
+    }
+    return map;
+  }, [connections]);
+
+  const institutionConnectors = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const inst of connections?.institutions ?? []) {
+      map[inst.id] = inst.connector_type;
+    }
+    return map;
+  }, [connections]);
 
   const activeTabHasData =
     (activeTab === 'overview' && Boolean(netWorth)) ||
@@ -1275,6 +1495,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           <ConnectionsTab
             connections={connections}
             bridge={bridge}
+            canSync={connected && canCallServerTools}
+            syncPending={isSyncRequestPending}
+            syncingCountry={syncSession?.phase === 'running' ? syncSession.country : null}
+            onSyncCountry={handleRunCountrySync}
             onRefresh={() => fetchTabState('connections', currency)}
             onLoadDemo={handleLoadDemo}
             onSwitchToLive={handleSwitchToLive}
@@ -1379,6 +1603,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           />
         )}
       </main>
+
+      {syncSession && (
+        <SyncStatusDrawer
+          session={syncSession}
+          expanded={syncDrawerExpanded}
+          institutionNames={institutionNames}
+          institutionConnectors={institutionConnectors}
+          onToggleExpanded={() => setSyncDrawerExpanded((v) => !v)}
+          onDismiss={handleDismissSyncDrawer}
+        />
+      )}
     </div>
   );
 };

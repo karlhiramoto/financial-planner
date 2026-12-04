@@ -1032,6 +1032,7 @@ describe('Financial Planner MCP App', () => {
     await waitFor(() => {
       expect(btn12M.className).toContain('fp-btn--primary');
       expect(screen.queryByRole('button', { name: /Retry loading Spending/i })).not.toBeInTheDocument();
+      expect(screen.queryByText(/Could not update spending filters/i)).not.toBeInTheDocument();
     });
   });
 

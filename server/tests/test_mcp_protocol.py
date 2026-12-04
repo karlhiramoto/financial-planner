@@ -1826,6 +1826,3 @@ async def test_spending_categorization_app_tools_validation_and_brokerage_protec
     dup_row = next(t for t in runtime.repo.list_transactions() if t["external_tx_id"] == "dup_tx_1")
     assert dup_row["property_id"] is None
     assert dup_row["tx_type"] == "spend"
-
-
-

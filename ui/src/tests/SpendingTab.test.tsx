@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   SpendingAnalysisReport,
@@ -1370,12 +1370,22 @@ describe('SpendingTab', () => {
       });
     });
 
-    // 3. Bulk bar switching from + Custom ('Transfer') to 'Groceries' clears bulkTxType back to ''
+    // 3. Bulk bar switching from + Custom ('Transfer') to 'Groceries' clears bulkTxType back to '',
+    //    and switching from 'Transfer' -> '+ Custom category...' also clears bulkTxType so custom spending isn't marked transfer
     fireEvent.click(screen.getByLabelText('Select Mercadona'));
     fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: '__custom__' } });
     fireEvent.change(screen.getByLabelText('Bulk Custom Category'), { target: { value: 'Transfer' } });
     expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('transfer');
     fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Groceries' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('');
+
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Transfer' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('transfer');
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: '__custom__' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('');
+    fireEvent.change(screen.getByLabelText('Bulk Custom Category'), { target: { value: 'Kids Activities' } });
+    expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('');
+    fireEvent.keyDown(screen.getByLabelText('Bulk Custom Category'), { key: 'Escape' });
     expect((screen.getByLabelText('Bulk Transaction Type') as HTMLSelectElement).value).toBe('');
 
     // 4. Filter Uncategorized clears stale searchQuery
@@ -1597,5 +1607,254 @@ describe('SpendingTab', () => {
       expect(patInput).not.toBeDisabled();
       expect(document.activeElement).toBe(patInput);
     });
+  });
+
+  it('keeps protected brokerage transfer legs read-only and excluded from Select All, and cancels rule delete on Escape', async () => {
+    const callServerTool = vi.fn(async () => ({ status: 'updated', updated_count: 1 }));
+    const fixture: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      transactions: [
+        {
+          id: 301,
+          booking_date: '2026-04-22',
+          account_id: 'chk_eu',
+          account_name: 'Demo EU Checking',
+          merchant: 'Broker Funding Transfer',
+          description: 'Checking leg',
+          category: 'Transfer',
+          category_locked: false,
+          can_categorize: true,
+          tx_type: 'transfer',
+          currency: 'EUR',
+          amount_local: -1000.0,
+          amount_usd: -1140.0,
+          amount_eur: -1000.0,
+          is_internal_transfer: true,
+          is_recurring: false,
+        },
+        {
+          id: 302,
+          booking_date: '2026-04-22',
+          account_id: 'brk_taxable',
+          account_name: 'Demo Taxable Brokerage',
+          merchant: 'Broker Funding Transfer',
+          description: 'Brokerage leg',
+          category: 'Transfer',
+          category_locked: true,
+          can_categorize: false,
+          tx_type: 'deposit',
+          currency: 'EUR',
+          amount_local: 1000.0,
+          amount_usd: 1140.0,
+          amount_eur: 1000.0,
+          is_internal_transfer: true,
+          is_recurring: false,
+        },
+      ],
+    };
+
+    render(
+      <SpendingTab
+        spending={fixture}
+        currency="USD"
+        filters={{ window: '90D', include_pending: false, category: 'Transfer' }}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    // Checking leg retains editable checkbox, category <select>, and Create Rule with exact disambiguated ARIA labels
+    expect(screen.getByLabelText('Select Broker Funding Transfer (2026-04-22, -€1,000.00)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Category for Broker Funding Transfer (2026-04-22, -€1,000.00)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create Rule for Broker Funding Transfer (2026-04-22, -€1,000.00)' })).toBeInTheDocument();
+
+    // Brokerage leg has no checkbox, no category <select>, no Manual unlock, no Create Rule, and shows read-only label
+    const brokerageRow = screen.getByText('Demo Taxable Brokerage').closest('tr');
+    expect(brokerageRow).not.toBeNull();
+    expect(within(brokerageRow!).getByText('Brokerage (read-only)')).toBeInTheDocument();
+    expect(within(brokerageRow!).queryAllByRole('checkbox')).toHaveLength(0);
+    expect(within(brokerageRow!).queryAllByRole('combobox')).toHaveLength(0);
+    expect(within(brokerageRow!).queryAllByRole('button')).toHaveLength(0);
+    expect(screen.queryByLabelText('Select Broker Funding Transfer (2026-04-22, €1,000.00)')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Category for Broker Funding Transfer (2026-04-22, €1,000.00)')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Create Rule for Broker Funding Transfer (2026-04-22, €1,000.00)' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unlock automatic rules for Broker Funding Transfer/i })).not.toBeInTheDocument();
+
+    // Select All selects ONLY the checking leg (id 301), never the brokerage leg (id 302)
+    fireEvent.click(screen.getByLabelText('Select all visible transactions'));
+    expect(screen.getByText('1 transaction selected')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Transfer' } });
+    fireEvent.click(screen.getByRole('button', { name: /Apply to 1/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_categorize_transactions',
+        expect.objectContaining({ transaction_ids: [301] }),
+      );
+    });
+
+    // Pressing Escape on inline rule-delete confirmation cancels and restores focus to Delete button
+    fireEvent.click(screen.getByRole('button', { name: 'Delete rule mercadona|carrefour' }));
+    const confirmBtn = screen.getByRole('button', { name: 'Confirm delete rule mercadona|carrefour' });
+    fireEvent.keyDown(confirmBtn, { key: 'Escape' });
+    expect(screen.queryByRole('button', { name: 'Confirm delete rule mercadona|carrefour' })).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Delete rule mercadona|carrefour' }),
+      );
+    });
+  });
+
+  it('clears stale Triage customCategory on category switch, preserves chat actionError across refreshes with Dismiss, and aligns Create Rule prefill', async () => {
+    const sendMessage = vi.fn(async () => {
+      throw new Error('Chat offline');
+    });
+    const onChangeFilters = vi.fn(async () => {
+      throw new Error('Filter boom');
+    });
+    const fixture: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      uncategorized_summary: {
+        total_usd: 90,
+        total_eur: 78.95,
+        share_pct: 5.0,
+        tx_count: 1,
+        group_count: 1,
+        total_spend_tx_count: 5,
+        categorized_tx_count: 4,
+        categorized_pct: 95.0,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'acme shop',
+          display_name: 'Acme Shop',
+          sample_merchant: 'Acme Shop',
+          sample_description: 'Acme Shop',
+          suggested_pattern: 'Acme Shop',
+          tx_count: 1,
+          total_usd: 90,
+          total_eur: 78.95,
+          share_of_uncategorized_pct: 100.0,
+          latest_date: '2026-04-20',
+          currencies: ['EUR'],
+          accounts: ['Demo EU Checking'],
+          tx_ids: [401],
+          tx_ids_truncated: false,
+        },
+      ],
+      transactions: [
+        {
+          id: 401,
+          booking_date: '2026-04-20',
+          account_id: 'chk_eu',
+          account_name: 'Demo EU Checking',
+          merchant: 'Lowercase Uncat Merchant',
+          description: '',
+          category: 'uncategorized',
+          category_locked: false,
+          tx_type: 'spend',
+          currency: 'EUR',
+          amount_local: -30.0,
+          amount_usd: -34.2,
+          amount_eur: -30.0,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+        {
+          id: 402,
+          booking_date: '2026-04-21',
+          account_id: 'chk_eu',
+          account_name: 'Demo EU Checking',
+          merchant: 'Auto Paired Transfer Leg',
+          description: '',
+          category: 'Transfer',
+          category_locked: false,
+          tx_type: 'spend',
+          currency: 'EUR',
+          amount_local: -200.0,
+          amount_usd: -228.0,
+          amount_eur: -200.0,
+          is_internal_transfer: false,
+          is_recurring: false,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <SpendingTab
+        spending={fixture}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ sendMessage })}
+        onChangeFilters={onChangeFilters}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    // 1. Triage: + Custom ('Transfer') -> 'Groceries' -> '+ Custom' clears stale customCategory and keeps txType ''
+    const triageCat = screen.getByLabelText('Triage category for Acme Shop') as HTMLSelectElement;
+    const triageType = screen.getByLabelText('Triage type for Acme Shop') as HTMLSelectElement;
+    fireEvent.change(triageCat, { target: { value: '__custom__' } });
+    fireEvent.change(screen.getByLabelText('Triage custom category for Acme Shop'), {
+      target: { value: 'Transfer' },
+    });
+    expect(triageType.value).toBe('transfer');
+    fireEvent.change(triageCat, { target: { value: 'Groceries' } });
+    expect(triageType.value).toBe('');
+    fireEvent.change(triageCat, { target: { value: '__custom__' } });
+    expect((screen.getByLabelText('Triage custom category for Acme Shop') as HTMLInputElement).value).toBe('');
+    expect(triageType.value).toBe('');
+
+    // Also: 'Transfer' -> '+ Custom' clears stale customCategory and resets txType ''
+    fireEvent.change(triageCat, { target: { value: 'Transfer' } });
+    expect(triageType.value).toBe('transfer');
+    fireEvent.change(triageCat, { target: { value: '__custom__' } });
+    expect(triageType.value).toBe('');
+
+    // 2. handlePrefillRule handles lowercase 'uncategorized' as blank and infers 'transfer' on Transfer/spend rows
+    fireEvent.click(screen.getByRole('button', { name: 'Create Rule for Lowercase Uncat Merchant' }));
+    expect((screen.getByLabelText(/^Category$/i) as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText(/Rule Transaction Type/i) as HTMLSelectElement).value).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create Rule for Auto Paired Transfer Leg' }));
+    expect((screen.getByLabelText(/^Category$/i) as HTMLInputElement).value).toBe('Transfer');
+    expect((screen.getByLabelText(/Rule Transaction Type/i) as HTMLSelectElement).value).toBe('transfer');
+
+    // 3. Filter actionError auto-clears on fresh spending prop, while chat actionError persists until Dismiss
+    fireEvent.click(screen.getByRole('button', { name: '12M' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Could not update spending filters: Filter boom/i)).toBeInTheDocument();
+    });
+    rerender(
+      <SpendingTab
+        spending={{ ...fixture }}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ sendMessage })}
+        onChangeFilters={onChangeFilters}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByText(/Could not update spending filters/i)).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Spending in Chat/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Could not send spending summary to chat: Chat offline/i)).toBeInTheDocument();
+    });
+    rerender(
+      <SpendingTab
+        spending={{ ...fixture }}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ sendMessage })}
+        onChangeFilters={onChangeFilters}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+    expect(screen.getByText(/Could not send spending summary to chat: Chat offline/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss spending error' }));
+    expect(screen.queryByText(/Could not send spending summary to chat/i)).not.toBeInTheDocument();
   });
 });
