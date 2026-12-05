@@ -64,11 +64,11 @@ def _infer_schwab_account_type_from_label(raw_label: str | None) -> tuple[str, s
 
 def _map_schwab_asset_category(asset_type: str | None) -> str:
     t = (asset_type or "").upper()
-    if "FIXED_INCOME" in t or "FIXED INCOME" in t or "BOND" in t:
+    if t in {"FIXED_INCOME", "BOND"}:
         return "US Fixed Income"
-    if "CASH" in t:
+    if t == "CASH_EQUIVALENT":
         return "Cash"
-    if "EQUIT" in t or "ETF" in t or "COLLECTIVE_INVESTMENT" in t or "MUTUAL_FUND" in t or "MUTUAL FUND" in t:
+    if t in {"EQUITY", "ETF", "COLLECTIVE_INVESTMENT", "MUTUAL_FUND"}:
         return "S&P 500"
     return "Uncategorized"
 

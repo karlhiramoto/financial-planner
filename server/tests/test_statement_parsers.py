@@ -310,20 +310,21 @@ def test_schwab_positions_and_transactions_csv_parse_with_cash_and_zero_spend_po
     assert res["errors"] == []
 
     accounts = {a["id"]: a for a in repo.list_accounts()}
-    assert "schwab_912" in accounts
-    assert accounts["schwab_912"]["account_type"] == "taxable"
-    assert accounts["schwab_912"]["balance_local"] == 1850.40
-    assert accounts["schwab_912"]["balance_as_of"] == "2026-12-05"
+    assert "schwab_demo_trust_912" in accounts
+    assert accounts["schwab_demo_trust_912"]["account_type"] == "taxable"
+    assert accounts["schwab_demo_trust_912"]["balance_local"] == 1850.40
+    assert accounts["schwab_demo_trust_912"]["balance_as_of"] == "2026-12-05"
 
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
     assert set(by_ticker.keys()) == {"VOO", "BND"}
-    assert by_ticker["VOO"]["account_id"] == "schwab_912"
+    assert by_ticker["VOO"]["account_id"] == "schwab_demo_trust_912"
     assert by_ticker["VOO"]["as_of_date"] == "2026-12-05"
-    assert by_ticker["VOO"]["asset_category"] == "S&P 500"
+    # Generic "ETFs & Closed End Funds" must stay Uncategorized (never mislabeled S&P 500 for bond/intl ETFs)
+    assert by_ticker["VOO"]["asset_category"] == "Uncategorized"
     assert by_ticker["VOO"]["cost_basis_local"] == 40000.0
     assert by_ticker["BND"]["asset_category"] == "US Fixed Income"
 
-    txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_912"]
+    txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_demo_trust_912"]
     assert len(txs) == 5
     tx_by_date = {t["booking_date"]: t for t in txs}
     assert tx_by_date["2026-12-04"]["tx_type"] == "dividend"
@@ -377,13 +378,13 @@ def test_schwab_tx_before_earlier_positions_preserves_cash_and_banner_variants(t
     assert res["errors"] == []
 
     accounts = {a["id"]: a for a in repo.list_accounts()}
-    acct = accounts["schwab_777"]
+    acct = accounts["schwab_roth_ira_777"]
     assert acct["account_type"] == "roth_ira"
     assert acct["tax_bucket"] == "tax_free"
     assert acct["balance_local"] == 3456.78
     assert acct["balance_as_of"] == "2026-12-04"
 
-    txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_777"]
+    txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_roth_ira_777"]
     by_dt = {t["booking_date"]: t["tx_type"] for t in txs}
     assert by_dt == {"2026-12-04": "fee", "2026-12-03": "dividend"}
 
@@ -416,8 +417,8 @@ def test_empty_brokerage_tx_and_non_schwab_masked_filenames_do_not_misclassify(t
         "2026-12-04,DEBIT,Corner Grocer,-42.50\n",
         encoding="utf-8",
     )
-    # 4. Placeholder non-bannered Schwab Tx CSV followed by bannered Roth IRA Positions CSV upgrades metadata
-    tx_plain = imports / "Export_XXX888_Data.csv"
+    # 4. Placeholder non-bannered Schwab Tx CSV (matching generic Account prefix) upgraded by bannered Roth IRA Positions CSV
+    tx_plain = imports / "Account_XXX888_Transactions.csv"
     tx_plain.write_text(
         '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
         '"12/02/2026","Buy","VOO","VANGUARD S&P 500 ETF","1","$500.00","","-$500.00"\n',
@@ -439,8 +440,8 @@ def test_empty_brokerage_tx_and_non_schwab_masked_filenames_do_not_misclassify(t
             {"local_path": str(empty_tx), "filename": empty_tx.name},
             {"local_path": str(van_csv), "filename": van_csv.name},
             {"local_path": str(bank_csv), "filename": bank_csv.name},
-            {"local_path": str(tx_plain), "filename": tx_plain.name},
-            {"local_path": str(pos_roth), "filename": pos_roth.name},
+            {"local_path": str(tx_plain), "filename": tx_plain.name, "account_id": "schwab_888"},
+            {"local_path": str(pos_roth), "filename": pos_roth.name, "account_id": "schwab_888"},
         ],
         allowed_root=imports,
     )
@@ -450,7 +451,7 @@ def test_empty_brokerage_tx_and_non_schwab_masked_filenames_do_not_misclassify(t
 
     accounts = {a["id"]: a for a in repo.list_accounts()}
     assert "imported_bank" in accounts  # from DemoBank_XXX1234_Checking.csv
-    assert "schwab_999" not in accounts  # empty brokerage CSV did NOT create phantom account
+    assert "schwab_demo_trust_999" not in accounts  # empty brokerage CSV did NOT create phantom account
     assert "vanguard_1234" in accounts
     assert "schwab_1234" not in accounts
     assert accounts["schwab_888"]["account_type"] == "roth_ira"
@@ -469,19 +470,27 @@ def test_schwab_checking_csv_and_tail_camelcase_duplicate_filename_cases(tmp_pat
     imports = tmp_path / "imports"
     imports.mkdir()
 
-    # 1. Schwab Checking CSV (Date, Transaction Type, Description, Amount — no Symbol/Fees/Tx-banner) -> bank_csv_ofx
+    # 1. Schwab Checking CSV (even with "Transactions for account..." banner + Transaction Type, no Symbol/Fees) -> bank_csv_ofx
     chk_csv = imports / "Schwab_Checking_XXX1234.csv"
     chk_csv.write_text(
+        '"Transactions for account Investor Checking ...1234 from 12/01/2026 to 12/05/2026"\n\n'
         "Date,Transaction Type,Description,Amount\n"
         "12/04/2026,DEBIT,Corner Market,-65.00\n",
         encoding="utf-8",
     )
-    # 2. Label with _2026 before ...777 must extract 777 (not 2026)
+    # 2. Label with _2026 before ...777 must extract 777 (not 2026), and Family Trust-2015 must NOT use year 2015 as tail
     pos_pref = imports / "Schwab_2026_Positions.csv"
     pos_pref.write_text(
         '"Positions for account Schwab_2026 ...777 as of 03:15 PM ET, 12/05/2026"\n\n'
         '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
         '"VTI","VANGUARD TOTAL STOCK","10","300.00","$3,000.00","$2,500.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+    pos_year = imports / "Family_Trust_2015_Positions.csv"
+    pos_year.write_text(
+        '"Positions for account Family Trust-2015 as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"VTI","VANGUARD TOTAL STOCK","5","300.00","$1,500.00","$1,200.00","ETFs & Closed End Funds"\n',
         encoding="utf-8",
     )
     # 3. CamelCase RothIRA + browser duplicate suffix (1)
@@ -498,18 +507,21 @@ def test_schwab_checking_csv_and_tail_camelcase_duplicate_filename_cases(tmp_pat
         manifest=[
             {"local_path": str(chk_csv), "filename": chk_csv.name, "account_id": "schwab_chk_1234"},
             {"local_path": str(pos_pref), "filename": pos_pref.name},
+            {"local_path": str(pos_year), "filename": pos_year.name},
             {"local_path": str(dup_tx), "filename": dup_tx.name},
         ],
         allowed_root=imports,
     )
-    assert res["parsed"] == 3
+    assert res["parsed"] == 4
     assert res["errors"] == []
 
     accounts = {a["id"]: a for a in repo.list_accounts()}
     assert accounts["schwab_chk_1234"]["account_type"] == "checking"
-    assert "schwab_777" in accounts and "schwab_2026" not in accounts
-    assert accounts["schwab_555"]["account_type"] == "roth_ira"
-    assert accounts["schwab_555"]["tax_bucket"] == "tax_free"
+    assert "schwab_2026_777" in accounts and "schwab_2026" not in accounts
+    assert "schwab_2015" not in accounts
+    assert "family_trust-2015" in accounts
+    assert accounts["schwab_roth_ira_555"]["account_type"] == "roth_ira"
+    assert accounts["schwab_roth_ira_555"]["tax_bucket"] == "tax_free"
 
     spending = analyze_spending(repo, start_date="2026-12-01", end_date="2026-12-31")
     assert spending["summary"]["total_spend_usd"] == 65.0
@@ -553,9 +565,9 @@ def test_schwab_zero_cash_and_needs_review_csv_upgrade_on_reingest(tmp_path: Pat
     assert doc is not None and doc["status"] == "parsed"
 
     accounts = {a["id"]: a for a in repo.list_accounts()}
-    assert accounts["schwab_444"]["account_type"] == "roth_ira"
-    assert accounts["schwab_444"]["tax_bucket"] == "tax_free"
-    assert accounts["schwab_444"]["balance_local"] == 0.0
+    assert accounts["schwab_roth_ira_444"]["account_type"] == "roth_ira"
+    assert accounts["schwab_roth_ira_444"]["tax_bucket"] == "tax_free"
+    assert accounts["schwab_roth_ira_444"]["balance_local"] == 0.0
 
 
 def test_schwab_edge_cases_dates_masking_tax_buckets_overlap_and_stale_cash_guard(tmp_path: Path) -> None:
@@ -581,15 +593,18 @@ def test_schwab_edge_cases_dates_masking_tax_buckets_overlap_and_stale_cash_guar
         '"Cash & Cash Investments","--","--","--","$999.00","--","Cash and Money Market"\n',
         encoding="utf-8",
     )
-    # 3. Overlapping Transaction History CSVs with XXXX1234 filename, "from ... to ..." banner, footer Total, and rich Actions
+    # 3. Overlapping Transaction History CSVs with Schwab double-entry DRIP (Qual Div Reinvest + Reinvest Shares),
+    #    Cash in Lieu (sell), Schwab One spending (Visa Purchase), and footer Total
     tx_a = imports / "Simple_Trust_XXXX1234_Tx_A.csv"
     tx_a.write_text(
         '"Transactions for account Simple Trust 5555-1234 from 11/01/2026 to 12/01/2026"\n\n'
         '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
-        '"12/01/2026","Qual Div Reinvest","VOO","REINVEST","0.1","$500.00","","-$50.00"\n'
+        '"12/01/2026","Qual Div Reinvest","VOO","QUAL DIV REINVEST","","","","$50.00"\n'
+        '"12/01/2026","Reinvest Shares","VOO","REINVEST SHARES","0.1","$500.00","","-$50.00"\n'
         '"11/20/2026","Long Term Cap Gain","VOO","CAP GAIN","","","","$120.00"\n'
+        '"11/15/2026","Cash in Lieu","VOO","FRACTIONAL SHARE","","","","$12.34"\n'
         '"11/10/2026","Sell","VOO","SELL VOO","2","$500.00","$0.05","$999.95"\n'
-        '"Transactions Total","","","","","","","$1,069.95"\n',
+        '"Transactions Total","","","","","","","$1,132.29"\n',
         encoding="utf-8",
     )
     tx_b = imports / "Simple_Trust_XXXX1234_Tx_B.csv"
@@ -597,7 +612,9 @@ def test_schwab_edge_cases_dates_masking_tax_buckets_overlap_and_stale_cash_guar
         '"Transactions for account Simple Trust 5555-1234 from 11/15/2026 to 12/05/2026"\n\n'
         '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
         '"12/04/2026","ADR Mgmt Fee","VOO","FEE","","","","-$5.00"\n'
-        '"12/01/2026","Qual Div Reinvest","VOO","REINVEST","0.1","$500.00","","-$50.00"\n'
+        '"12/02/2026","Visa Purchase","","COFFEE ROASTERS","","","","-$18.50"\n'
+        '"12/01/2026","Qual Div Reinvest","VOO","QUAL DIV REINVEST","","","","$50.00"\n'
+        '"12/01/2026","Reinvest Shares","VOO","REINVEST SHARES","0.1","$500.00","","-$50.00"\n'
         '"11/20/2026","Long Term Cap Gain","VOO","CAP GAIN","","","","$120.00"\n',
         encoding="utf-8",
     )
@@ -617,7 +634,7 @@ def test_schwab_edge_cases_dates_masking_tax_buckets_overlap_and_stale_cash_guar
     assert res["errors"] == []
 
     accounts = {a["id"]: a for a in repo.list_accounts()}
-    acct = accounts["schwab_1234"]
+    acct = accounts["schwab_simple_trust_1234"]
     assert acct["account_type"] == "taxable"
     assert acct["tax_bucket"] == "taxable"
     assert "5555" not in acct["name"]
@@ -625,18 +642,363 @@ def test_schwab_edge_cases_dates_masking_tax_buckets_overlap_and_stale_cash_guar
     assert acct["balance_local"] == 2500.0
     assert acct["balance_as_of"] == "2026-12-05"
 
-    txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_1234"]
-    # 3 from tx_a + 1 new from tx_b (2 overlapping rows deduplicated, footer skipped)
-    assert len(txs) == 4
-    by_dt = {t["booking_date"]: t["tx_type"] for t in txs}
-    assert by_dt == {
-        "2026-12-04": "fee",
-        "2026-12-01": "buy",
-        "2026-11-20": "dividend",
-        "2026-11-10": "sell",
+    txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_simple_trust_1234"]
+    # 5 from tx_a + 2 new from tx_b (3 overlapping rows deduplicated, footer skipped)
+    assert len(txs) == 7
+    by_key = {(t["booking_date"], t["description"]): t["tx_type"] for t in txs}
+    assert by_key == {
+        ("2026-12-04", "FEE"): "fee",
+        ("2026-12-02", "COFFEE ROASTERS"): "spend",
+        ("2026-12-01", "QUAL DIV REINVEST"): "dividend",
+        ("2026-12-01", "REINVEST SHARES"): "buy",
+        ("2026-11-20", "CAP GAIN"): "dividend",
+        ("2026-11-15", "FRACTIONAL SHARE"): "sell",
+        ("2026-11-10", "SELL VOO"): "sell",
     }
 
     spending = analyze_spending(repo, start_date="2026-11-01", end_date="2026-12-31")
     assert spending["summary"]["total_spend_usd"] == 0.0
     assert spending["summary"]["total_income_usd"] == 0.0
+
+
+def test_pr19_review_regressions_cash_nonzero_qty_legacy_zero_bal_and_same_tail_accounts(tmp_path: Path) -> None:
+    """Regressions for PR #19 comments: non-zero Cash row, legacy 0-bal guard, and same-tail account collision."""
+    repo = LedgerRepository(tmp_path / "pr19_reg.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Generic CSV with non-zero quantity Cash row must move to account cash, NEVER create ticker="CASH" holding
+    cash_qty_csv = imports / "vanguard_cash_qty.csv"
+    cash_qty_csv.write_text(
+        "Symbol,Description,Quantity,Price,Market Value\n"
+        "VTI,Vanguard Total Stock,10,300.00,3000.00\n"
+        "Cash,Settlement Fund,1850.40,1.00,1850.40\n",
+        encoding="utf-8",
+    )
+
+    # 2. Pre-existing legacy account with balance_local=0.0 and future/today balance_as_of='2026-12-06'
+    #    must accept real cash balance from earlier-dated 2026-12-05 Positions CSV
+    repo.upsert_institution(
+        {"id": "statement_imports", "name": "Statement Imports", "connector_type": "gdrive_folder", "country_group": "GLOBAL"}
+    )
+    repo.upsert_account(
+        {
+            "id": "schwab_legacy_912",
+            "institution_id": "statement_imports",
+            "name": "Schwab Legacy ...912",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 0.0,
+            "balance_as_of": "2026-12-06",
+        }
+    )
+    legacy_pos = imports / "Legacy_Positions_2026-12-05.csv"
+    legacy_pos.write_text(
+        '"Positions for account Legacy ...912 as of 03:13 PM ET, 2026/12/05"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"Cash & Cash Investments","--","--","--","$2,176.80","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+
+    # 3. Two Schwab accounts sharing the exact same 3-digit mask (...912) MUST NOT merge
+    indiv_pos = imports / "Individual_Positions.csv"
+    indiv_pos.write_text(
+        '"Positions for account Individual ...912 as of 03:13 PM ET, 2026/12/05"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"VXUS","VANGUARD TOTAL INTL","100","60.00","$6,000.00","ETFs & Closed End Funds"\n'
+        '"Cash & Cash Investments","--","--","--","$500.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+    roth_pos = imports / "Roth_Positions.csv"
+    roth_pos.write_text(
+        '"Positions for account Roth IRA ...912 as of 03:13 PM ET, 2026/12/05"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"SWVXX","SCHWAB VALUE ADVANTAGE","1000","1.00","$1,000.00","Cash and Money Market"\n'
+        '"Cash & Cash Investments","--","--","--","$125.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(cash_qty_csv), "filename": cash_qty_csv.name, "account_id": "vanguard_cash_acct"},
+            {"local_path": str(legacy_pos), "filename": legacy_pos.name, "account_id": "schwab_legacy_912"},
+            {"local_path": str(indiv_pos), "filename": indiv_pos.name},
+            {"local_path": str(roth_pos), "filename": roth_pos.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 4
+    assert res["errors"] == []
+
+    accounts = {a["id"]: a for a in repo.list_accounts()}
+    # 1. Non-zero qty Cash moved to balance_local; zero CASH ticker holding created
+    assert accounts["vanguard_cash_acct"]["balance_local"] == 1850.40
+    all_tickers = {h["normalized_ticker"] for h in repo.list_latest_holdings()}
+    assert "CASH" not in all_tickers
+    assert {"VTI", "VXUS", "SWVXX"} <= all_tickers
+
+    # 2. Legacy 0-balance account accepted real 2026-12-05 cash balance
+    assert accounts["schwab_legacy_912"]["balance_local"] == 2176.80
+    assert accounts["schwab_legacy_912"]["balance_as_of"] == "2026-12-05"
+
+    # 3. Same-tail accounts kept strictly separate with distinct tax buckets & cash balances
+    assert accounts["schwab_individual_912"]["account_type"] == "taxable"
+    assert accounts["schwab_individual_912"]["balance_local"] == 500.0
+    assert accounts["schwab_roth_ira_912"]["account_type"] == "roth_ira"
+    assert accounts["schwab_roth_ira_912"]["tax_bucket"] == "tax_free"
+    assert accounts["schwab_roth_ira_912"]["balance_local"] == 125.0
+
+    # 4. VXUS stays Uncategorized (not S&P 500), SWVXX stays Cash
+    by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert by_ticker["VXUS"]["asset_category"] == "Uncategorized"
+    assert by_ticker["SWVXX"]["asset_category"] == "Cash"
+
+    # 5. Forcing a Roth IRA export onto an existing non-placeholder taxable account_id emits a conflict warning
+    roth_conflict = imports / "Roth_Conflict_Positions.csv"
+    roth_conflict.write_text(
+        '"Positions for account Roth IRA ...912 as of 03:20 PM ET, 2026/12/05"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"SWVXX","SCHWAB VALUE ADVANTAGE","1000","1.00","$1,000.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+    conflict_res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(roth_conflict), "filename": roth_conflict.name, "account_id": "schwab_individual_912"}],
+        allowed_root=imports,
+    )
+    assert conflict_res["parsed"] == 1
+    docs = repo.list_ingested_documents()
+    conflict_doc = next(d for d in docs if d["filename"] == roth_conflict.name)
+    assert any("tax_bucket" in w for w in (conflict_doc.get("extracted_summary") or {}).get("warnings", []))
+
+
+def test_pr19_loop1_regressions_filename_dates_underscore_masking_placeholder_protection_and_actions(tmp_path: Path) -> None:
+    """Regressions for filename date hijacking, underscore-adjacent PII masking, non-taxable protection, and actions."""
+    repo = LedgerRepository(tmp_path / "pr19_loop1.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Date-prefixed and datestamp-only filenames must NEVER turn dates into masked Schwab account tails
+    date_prefixed_tx = imports / "2026-12-05-151300_RothIRA_XXX912_Transactions.csv"
+    date_prefixed_tx.write_text(
+        '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
+        '"12/04/2026","Special Div","VTI","SPECIAL DIVIDEND","","","","$25.00"\n'
+        '"12/03/2026","Mutual Fund Purchase","VFIAX","VANGUARD 500","2","$500.00","","-$1,000.00"\n'
+        '"12/02/2026","Bill Pay","","ELECTRIC UTILITY","","","","-$88.00"\n'
+        '"12/01/2026","Check Paid","","CHECK #1042","","","","-$150.00"\n'
+        '"11/30/2026","Misc Adjustment","","UNKNOWN NEGATIVE","","","","-$19.00"\n'
+        '"11/29/2026","Misc Credit","","UNKNOWN POSITIVE","","","","$10.00"\n',
+        encoding="utf-8",
+    )
+    date_only_tx = imports / "Demo_Trust-Transactions-20261205.csv"
+    date_only_tx.write_text(
+        '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
+        '"12/04/2026","Div Reinvest","VTI","DIV REINVEST","","","","$30.00"\n',
+        encoding="utf-8",
+    )
+    # 2. Underscore-adjacent and space-separated >4-digit IDs mask cleanly, while "2026 401k ...777" stays 401k!
+    under_pos = imports / "Trust_Underscore_Positions.csv"
+    under_pos.write_text(
+        '"Positions for account Trust_5555-1234 as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"Cash","Cash Sweep","425.50","1.00","N/A","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+    k401_pos = imports / "Plan_401k_Positions.csv"
+    k401_pos.write_text(
+        '"Positions for account 2026 401k ...777 as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"VTI","VANGUARD TOTAL STOCK","5","300.00","$1,500.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+    spaced_pos = imports / "Spaced_ID_Positions.csv"
+    spaced_pos.write_text(
+        '"Positions for account Joint 5555 6789 as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"VTI","VANGUARD TOTAL STOCK","2","300.00","$600.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+    # 3. Non-trailing _800/-800 in label MUST NOT become schwab_800
+    nontrail_pos = imports / "Trust_800_Joint.csv"
+    nontrail_pos.write_text(
+        '"Positions for account Trust-800 Joint as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"VTI","VANGUARD TOTAL STOCK","1","300.00","$300.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(date_prefixed_tx), "filename": date_prefixed_tx.name},
+            {"local_path": str(date_only_tx), "filename": date_only_tx.name},
+            {"local_path": str(under_pos), "filename": under_pos.name},
+            {"local_path": str(k401_pos), "filename": k401_pos.name},
+            {"local_path": str(spaced_pos), "filename": spaced_pos.name},
+            {"local_path": str(nontrail_pos), "filename": nontrail_pos.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 6
+    assert res["errors"] == []
+
+    accounts = {a["id"]: a for a in repo.list_accounts()}
+    # Date-prefixed file resolved to schwab_roth_ira_912 (NOT schwab_2612 or schwab_1205)
+    assert "schwab_roth_ira_912" in accounts
+    assert "schwab_2612" not in accounts
+    assert "schwab_demo_trust_1205" not in accounts
+    assert "schwab_1205" not in accounts
+    assert "imported_broker_tx" in accounts  # date_only_tx had no mask -> safe fallback
+
+    # Underscore-adjacent 5555-1234 and spaced 5555 6789 masked everywhere + Cash N/A fallback used qty * price
+    assert "schwab_trust_1234" in accounts
+    assert "5555" not in accounts["schwab_trust_1234"]["id"]
+    assert "5555" not in accounts["schwab_trust_1234"]["name"]
+    assert accounts["schwab_trust_1234"]["balance_local"] == 425.50
+    assert "schwab_joint_6789" in accounts
+    assert "5555" not in accounts["schwab_joint_6789"]["name"]
+
+    # "2026 401k ...777" preserved as traditional_ira / tax_deferred with tail 777 (not mangled to 6401)
+    assert "schwab_2026_401k_777" in accounts
+    assert "schwab_6401" not in accounts
+    assert accounts["schwab_2026_401k_777"]["account_type"] == "traditional_ira"
+    assert accounts["schwab_2026_401k_777"]["tax_bucket"] == "tax_deferred"
+
+    # Non-trailing -800 rejected as tail
+    assert "schwab_800" not in accounts
+
+    # Action tx_type AND category checks (including true unknown-action fallback for negative & positive)
+    roth_txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_roth_ira_912"]
+    by_dt = {t["booking_date"]: (t["tx_type"], t["category"]) for t in roth_txs}
+    assert by_dt == {
+        "2026-12-04": ("dividend", "Dividends"),
+        "2026-12-03": ("buy", "Investment"),
+        "2026-12-02": ("spend", "Uncategorized"),
+        "2026-12-01": ("spend", "Uncategorized"),
+        "2026-11-30": ("spend", "Uncategorized"),
+        "2026-11-29": ("deposit", "Uncategorized"),
+    }
+    fallback_txs = [t for t in repo.list_transactions() if t["account_id"] == "imported_broker_tx"]
+    assert len(fallback_txs) == 1
+    assert (fallback_txs[0]["tx_type"], fallback_txs[0]["category"]) == ("dividend", "Dividends")
+
+    # 4. Pre-existing non-taxable account with placeholder name ("Schwab Account (...912)", roth_ira/tax_free)
+    #    and API-synced taxable account MUST NOT be overwritten and MUST emit tax_bucket conflict warnings
+    repo.upsert_institution(
+        {"id": "schwab_api", "name": "Schwab API", "connector_type": "schwab_api", "country_group": "US"}
+    )
+    repo.upsert_account(
+        {
+            "id": "individual_brokerage",
+            "institution_id": "schwab_api",
+            "name": "Individual Brokerage",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 100.0,
+            "balance_as_of": "2026-12-05",
+        }
+    )
+    trad_conflict = imports / "Trad_IRA_Conflict.csv"
+    trad_conflict.write_text(
+        '"Positions for account Traditional IRA ...912 as of 03:20 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"VTI","VANGUARD TOTAL STOCK","5","300.00","$1,500.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+    api_conflict = imports / "Roth_On_Api_Conflict.csv"
+    api_conflict.write_text(
+        '"Positions for account Roth IRA ...111 as of 03:20 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"VTI","VANGUARD TOTAL STOCK","3","300.00","$900.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+    ofx_conflict = imports / "conflict_check.qfx"
+    ofx_conflict.write_text(SAMPLE_OFX_INVESTMENT_SGML, encoding="utf-8")
+
+    c_res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(trad_conflict), "filename": trad_conflict.name, "account_id": "schwab_roth_ira_912"},
+            {"local_path": str(api_conflict), "filename": api_conflict.name, "account_id": "individual_brokerage"},
+            {"local_path": str(ofx_conflict), "filename": ofx_conflict.name, "account_id": "schwab_roth_ira_912"},
+        ],
+        allowed_root=imports,
+    )
+    assert c_res["parsed"] == 3
+    accounts_after = {a["id"]: a for a in repo.list_accounts()}
+    assert accounts_after["schwab_roth_ira_912"]["account_type"] == "roth_ira"
+    assert accounts_after["schwab_roth_ira_912"]["tax_bucket"] == "tax_free"
+    assert accounts_after["individual_brokerage"]["account_type"] == "taxable"
+    assert accounts_after["individual_brokerage"]["tax_bucket"] == "taxable"
+    docs_by_name = {d["filename"]: d for d in repo.list_ingested_documents()}
+    for fname in (trad_conflict.name, api_conflict.name, ofx_conflict.name):
+        assert any("tax_bucket" in w for w in (docs_by_name[fname].get("extracted_summary") or {}).get("warnings", []))
+
+
+def test_pr19_loop3_regressions_upgrade_type_and_redos_safety(tmp_path: Path) -> None:
+    """Ensure unclassified placeholders upgrade type even with balance_local=None and regexes stay linear."""
+    import time
+    from financial_planner.connectors.statement_parsers.broker_csv_ofx import (
+        _extract_schwab_meta,
+        _extract_schwab_tail_match,
+    )
+
+    repo = LedgerRepository(tmp_path / "pr19_loop3.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # Pre-seed an unclassified statement_imports placeholder account
+    repo.upsert_institution(
+        {"id": "statement_imports", "name": "Statement Imports (Drive / Local)", "connector_type": "gdrive_folder", "country_group": "GLOBAL"}
+    )
+    repo.upsert_account(
+        {
+            "id": "schwab_roth_ira_912",
+            "institution_id": "statement_imports",
+            "name": "Schwab Account (...912)",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 500.0,
+            "balance_as_of": "2026-12-01",
+        }
+    )
+    # Filename-only Roth Tx CSV (no banner -> placeholder display name & balance_local=None, but Roth IRA inferred)
+    roth_tx_only = imports / "Roth_IRA_XXX912_Transactions_2026-12-05.csv"
+    roth_tx_only.write_text(
+        '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
+        '"12/05/2026","Buy","VTI","VANGUARD TOTAL STOCK","1","300.00","$0.00","-$300.00"\n',
+        encoding="utf-8",
+    )
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(roth_tx_only), "filename": roth_tx_only.name}],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 1
+    assert res["errors"] == []
+    acct = {a["id"]: a for a in repo.list_accounts()}["schwab_roth_ira_912"]
+    assert acct["account_type"] == "roth_ira"
+    assert acct["tax_bucket"] == "tax_free"
+    assert acct["balance_local"] == 500.0  # preserved existing cash balance
+    assert acct["balance_as_of"] == "2026-12-01"
+
+    # Linear-time ReDoS checks on adversarial repeated 'X' and whitespace inputs
+    t0 = time.perf_counter()
+    assert _extract_schwab_tail_match("X" * 10000 + "12345") is None
+    _extract_schwab_meta("Positions for account " + (" " * 10000) + "as", "X" * 10000 + "12345.csv")
+    _extract_schwab_meta("Transactions for account " + (" " * 10000) + "from 01/01/2026", "test.csv")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25, f"Regex extraction exceeded linear-time budget: {elapsed:.3f}s"
 
