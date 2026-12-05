@@ -28,3 +28,14 @@ Use this workflow when a financial institution has no read-only API or official 
    - Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
    - Report how many holdings/transactions were parsed, skipped as duplicates, or queued in `needs_review`.
    - For any `needs_review` PDF, review the extracted preview with the user and commit structured values ONLY after explicit user confirmation via `record_parsed_statement(...)`.
+
+## Institution Quick Recipes
+
+### Ally Bank (`Quicken` `.qfx`)
+- **Portal & VPN:** Set `country_group: "US"` (`https://secure.ally.com`). Confirm a US VPN is active before opening the portal, then pause for manual sign-in, MFA, and any CAPTCHA until the **Snapshot** dashboard loads.
+- **Read-Only Export (per account):**
+  1. Click an account (e.g., Spending or Savings) on the **Snapshot** dashboard to open its account details view (never open Transfers, Payments, Profile, or Settings).
+  2. Next to **Transaction History**, click **Download** (*Download Account Activity*; supports up to 18 months — older statements live under **Statements**).
+  3. Set **Select File Format** → **Quicken** (downloads `.qfx`, which includes both `<LEDGERBAL>` account balance and `<STMTTRN>` transactions) and **Date Range** → **90 days** (or `30`/`60`/`120` days, `Custom`, or `All available dates`), then click **Download**.
+  4. Return to **Snapshot** / **Accounts** and repeat for each additional account.
+- **Save & Ingest:** Ally names every export `transactions.qfx` (`transactions_1.qfx`, etc.), so move/rename each file with an account label and date (e.g., `ally_spending_YYYY-MM-DD.qfx`, `ally_savings_YYYY-MM-DD.qfx`) inside `${PLUGIN_DATA}/imports/manual/<institution_id>/` before calling `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
