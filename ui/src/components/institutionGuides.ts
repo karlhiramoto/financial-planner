@@ -13,14 +13,14 @@ export const CONNECTOR_TYPE_OPTIONS: ReadonlyArray<ConnectorTypeOption> = [
   { value: 'robinhood_mcp', label: 'Robinhood Official MCP (Read-Only Client)' },
   { value: 'enable_banking', label: 'Enable Banking (EU PSD2/XS2A AIS)' },
   { value: 'simplefin', label: 'SimpleFIN Bridge (US Banks & Cards)' },
-  { value: 'teller', label: 'Teller.io (US Banks mTLS)' },
+  { value: 'plaid', label: 'Plaid (US/CA Banks & Cards)' },
   { value: 'browser_fallback', label: 'Browser Statement Download Portal' },
 ];
 
-export const RESERVED_SHARED_SLUGS = new Set(['enable_banking', 'gdrive_oauth']);
+export const RESERVED_SHARED_SLUGS = new Set(['enable_banking', 'plaid', 'gdrive_oauth']);
 
 export interface KeyringShortcut {
-  slugMode: 'institution' | 'shared_enable_banking' | 'shared_gdrive_oauth';
+  slugMode: 'institution' | 'shared_enable_banking' | 'shared_plaid' | 'shared_gdrive_oauth';
   field: string;
   label: string;
   optional?: boolean;
@@ -40,6 +40,17 @@ export interface LinkingGuideContext {
   sharedEnableBanking?: {
     has_private_key: boolean;
     has_app_id: boolean;
+    ready: boolean;
+  };
+  sharedPlaid?: {
+    has_client_id: boolean;
+    has_secret: boolean;
+    has_sandbox_secret?: boolean;
+    client_id_valid?: boolean;
+    secret_valid?: boolean;
+    sandbox_secret_valid?: boolean;
+    production_ready?: boolean;
+    sandbox_ready?: boolean;
     ready: boolean;
   };
   gdriveStandaloneOauthConfigured?: boolean;
@@ -73,6 +84,7 @@ export function resolveKeyringShortcutSlug(
   isEditing = false,
 ): string {
   if (shortcut.slugMode === 'shared_enable_banking') return 'enable_banking';
+  if (shortcut.slugMode === 'shared_plaid') return 'plaid';
   if (shortcut.slugMode === 'shared_gdrive_oauth') return 'gdrive_oauth';
   const normalized = normalizeInstitutionSlugPreview(rawInstitutionSlug);
   if (!isEditing && normalized && RESERVED_SHARED_SLUGS.has(normalized)) {
@@ -135,7 +147,14 @@ export function getInstitutionLinkingGuide(
         'Slug ',
         { code: normalizedSlug },
         ' is reserved for shared OS Keyring credentials — use a per-institution slug (e.g. ',
-        { code: normalizedSlug === 'enable_banking' ? 'openbank_es' : 'my_statements' },
+        {
+          code:
+            normalizedSlug === 'enable_banking'
+              ? 'openbank_es'
+              : normalizedSlug === 'plaid'
+                ? 'chase_us'
+                : 'my_statements',
+        },
         ') instead.',
       ]
     : undefined;
@@ -667,71 +686,277 @@ export function getInstitutionLinkingGuide(
         },
       };
 
-    case 'teller':
+    case 'plaid': {
+      const sharedPlaid = ctx.sharedPlaid;
+      const plaidProdReady = Boolean(sharedPlaid?.production_ready ?? sharedPlaid?.ready);
+      const plaidSandboxReady = Boolean(sharedPlaid?.sandbox_ready ?? plaidProdReady);
+      const hasClientId = Boolean(sharedPlaid?.has_client_id);
+      const hasSecret = Boolean(sharedPlaid?.has_secret);
+      const hasSandboxSecret = Boolean(sharedPlaid?.has_sandbox_secret);
+      const clientIdValid = sharedPlaid?.client_id_valid ?? (hasClientId && plaidProdReady);
+      const secretValid = sharedPlaid?.secret_valid ?? (hasSecret && plaidProdReady);
+      const sandboxSecretValid = sharedPlaid?.sandbox_secret_valid ?? false;
+      const configuredGroups = new Set((ctx.countryGroupCodes || []).map((c) => c.trim().toUpperCase()));
+      const hasCaGroup = configuredGroups.has('CA');
+      const plaidSyncLabel =
+        country === 'CA' ? 'Sync CA' : country === 'GLOBAL' ? 'Sync GLOBAL' : 'Sync US';
+      const singleInvalid =
+        (hasClientId && sharedPlaid?.client_id_valid === false) ||
+        (hasSecret && sharedPlaid?.secret_valid === false);
+
+      const sharedCredStep: GuideSegment[] = plaidProdReady
+        ? [
+            'Shared Plaid Production/Trial credentials (',
+            { code: 'plaid:client_id' },
+            ' + ',
+            { code: 'plaid:secret' },
+            ') are already stored in OS Keyring — all US/CA Plaid banks reuse them automatically.',
+          ]
+        : plaidSandboxReady && !plaidProdReady
+          ? [
+              'Shared Plaid Sandbox credentials (',
+              { code: 'plaid:client_id' },
+              ' + ',
+              { code: 'plaid:sandbox_secret' },
+              ') are ready for Sandbox testing, but Production/Trial ',
+              { code: 'plaid:secret' },
+              hasSecret
+                ? ' failed format validation — re-save your Production secret below for live banks.'
+                : ' is not set yet — save it below before connecting live banks in Production.',
+            ]
+          : hasClientId && hasSecret
+            ? [
+                'Shared Plaid ',
+                { code: 'plaid:client_id' },
+                ' and ',
+                { code: 'plaid:secret' },
+                ' are stored in OS Keyring, but one or both values failed format validation — re-save both from ',
+                { strong: 'Plaid Dashboard → Developers → Keys' },
+                ' using the Pre-fill shortcuts below.',
+              ]
+            : hasClientId || hasSecret
+              ? singleInvalid
+                ? [
+                    'Shared ',
+                    { code: hasClientId ? 'plaid:client_id' : 'plaid:secret' },
+                    ' is stored in OS Keyring but failed format validation — re-save ',
+                    { code: hasClientId ? 'plaid:client_id' : 'plaid:secret' },
+                    ' and save ',
+                    { code: hasClientId ? 'plaid:secret' : 'plaid:client_id' },
+                    ' from ',
+                    { strong: 'Plaid Dashboard → Developers → Keys' },
+                    ' using the Pre-fill shortcuts below.',
+                  ]
+                : [
+                    'Finish shared Plaid setup: ',
+                    { code: hasClientId ? 'plaid:client_id' : 'plaid:secret' },
+                    ' is already stored — save ',
+                    { code: hasClientId ? 'plaid:secret' : 'plaid:client_id' },
+                    ' in ',
+                    { strong: 'Store API Token in OS Keyring' },
+                    ' (copy from ',
+                    { strong: 'Plaid Dashboard → Developers → Keys' },
+                    ').',
+                  ]
+              : [
+                  'Sign up for a free ',
+                  { strong: 'Plaid Trial Plan' },
+                  ' (',
+                  { code: 'dashboard.plaid.com/signup' },
+                  ' — up to 10 live US/CA bank connections, no business registration needed), copy your ',
+                  { strong: 'client_id' },
+                  ' and ',
+                  { strong: 'Production secret' },
+                  ' from Developers → Keys, and save both once in OS Keyring under shared slug ',
+                  { code: 'plaid' },
+                  '.',
+                ];
+
+      const countryStepSegments: GuideSegment[] = ctx.isEditing
+        ? hasCaGroup
+          ? [
+              'Verify Country / VPN Group (',
+              { code: 'US' },
+              ' or ',
+              { code: 'CA' },
+              ') and Plaid Environment (',
+              { code: 'production' },
+              ' or ',
+              { code: 'sandbox' },
+              '), then click ',
+              { strong: saveAction },
+              ' if you updated any settings above.',
+            ]
+          : [
+              'Verify Country / VPN Group (',
+              { code: 'US' },
+              ') and Plaid Environment (',
+              { code: 'production' },
+              ' or ',
+              { code: 'sandbox' },
+              '), then click ',
+              { strong: saveAction },
+              ' if you updated any settings above.',
+            ]
+        : hasCaGroup
+          ? [
+              'Pick a per-bank slug (e.g. ',
+              { code: 'chase_us' },
+              ' or ',
+              { code: 'amex_us' },
+              '), set Country / VPN Group to ',
+              { code: 'US' },
+              ' (or ',
+              { code: 'CA' },
+              '), choose ',
+              { code: 'production' },
+              ' (includes the free Trial plan) or ',
+              { code: 'sandbox' },
+              ', and click ',
+              { strong: saveAction },
+              ' above.',
+            ]
+          : [
+              'Pick a per-bank slug (e.g. ',
+              { code: 'chase_us' },
+              ' or ',
+              { code: 'amex_us' },
+              '), set Country / VPN Group to ',
+              { code: 'US' },
+              ', choose ',
+              { code: 'production' },
+              ' (includes the free Trial plan) or ',
+              { code: 'sandbox' },
+              ', and click ',
+              { strong: saveAction },
+              ' above.',
+            ];
+
+      const plaidCountryHint: GuideSegment[] | undefined =
+        country !== 'US' && country !== 'CA' && country !== 'GLOBAL'
+          ? hasCaGroup
+            ? [
+                'Plaid banks typically belong in ',
+                { code: 'US' },
+                ' or ',
+                { code: 'CA' },
+                ' — switch Country / VPN Group above if this bank uses a US/CA VPN.',
+              ]
+            : usCountryHint
+          : undefined;
+
       return {
         connectorType,
-        title: 'Teller.io (US Banks mTLS)',
-        postureBadge: 'GET-Only · Mutual-TLS (mTLS)',
+        title: 'Plaid (US/CA Banks & Cards)',
+        postureBadge: 'Read-Only · Hosted Link + Shared Keys',
         summary:
-          'Connects US banks and credit cards directly via Teller.io using an mTLS client certificate, private key, and enrollment access token.',
+          'Connects US and Canadian checking, savings, credit cards, loans, and investment accounts via Plaid Hosted Link (handles Chase, BofA, Wells Fargo, and Amex OAuth natively — zero transfers or payments).',
         steps: [
+          sharedCredStep,
+          countryStepSegments,
           [
-            'In your ',
-            { strong: 'Teller Dashboard' },
-            ' (',
-            { code: 'teller.io' },
-            '), download your unencrypted client certificate and private key (',
-            { code: '.pem' },
-            ' files) and enroll your bank via Teller Connect to obtain an ',
-            { strong: 'Access Token' },
-            '.',
+            'Find this institution in ',
+            { strong: 'Linked Financial Institutions' },
+            ' above and click ',
+            { strong: 'Connect Plaid' },
+            ' (or ',
+            { strong: 'Repair / Re-Link' },
+            ') to open ',
+            { strong: 'Plaid Hosted Link' },
+            ' in your browser, sign in at your bank, and click ',
+            { strong: '2. Complete Link' },
+            ' — the per-bank ',
+            { code: `${slugDisplay}:access_token` },
+            ' is stored automatically in OS Keyring.',
           ],
           [
-            'Set Country / VPN Group to ',
-            { code: 'US' },
-            ' and click ',
-            { strong: saveAction },
-            ' above.',
-          ],
-          [
-            'In ',
-            { strong: 'Store API Token in OS Keyring' },
-            ', save all three secrets under slug ',
-            { code: slugDisplay },
-            ': ',
-            { code: 'access_token' },
-            ', ',
-            { code: 'cert_pem' },
-            ', and ',
-            { code: 'key_pem' },
-            ' (use ',
-            { strong: 'Select PEM File' },
-            ' or paste for the two ',
-            { code: '_pem' },
-            ' fields).',
-          ],
-          [
-            'Connect your US VPN (if enabled) and click ',
-            { strong: 'Sync US' },
+            'Connect your matching VPN (if enabled) and click ',
+            { strong: plaidSyncLabel },
             ' at the top of this tab.',
           ],
         ],
         keyringShortcuts: [
-          { slugMode: 'institution', field: 'access_token', label: 'access_token' },
-          { slugMode: 'institution', field: 'cert_pem', label: 'cert_pem (.pem)' },
-          { slugMode: 'institution', field: 'key_pem', label: 'key_pem (.pem)' },
+          {
+            slugMode: 'shared_plaid',
+            field: 'client_id',
+            label: 'plaid:client_id',
+            status: hasClientId ? (clientIdValid ? 'set' : 'stored') : undefined,
+          },
+          {
+            slugMode: 'shared_plaid',
+            field: 'secret',
+            label: 'plaid:secret (Production/Trial)',
+            status: hasSecret ? (secretValid ? 'set' : 'stored') : undefined,
+          },
+          {
+            slugMode: 'shared_plaid',
+            field: 'sandbox_secret',
+            label: 'plaid:sandbox_secret',
+            optional: true,
+            status: hasSandboxSecret ? (sandboxSecretValid ? 'set' : 'stored') : undefined,
+          },
         ],
-        countryHint: usCountryHint,
+        countryHint: plaidCountryHint,
         reservedSlugWarning,
         safetyNote: {
           tone: 'info',
           segments: [
-            'Private keys must be unencrypted PEM (decrypt passphrase-protected keys before saving). Ephemeral mTLS temp files are deleted immediately after loading.',
+            'Strictly read-only (balances, incremental transactions sync, and optional investment holdings — zero transfer or payment endpoints). If a bank later asks to re-login (',
+            { code: 'ITEM_LOGIN_REQUIRED' },
+            '), click ',
+            { strong: 'Repair / Re-Link' },
+            ' in ',
+            { strong: 'Update Mode' },
+            ' so it repairs your existing connection without consuming another slot of Plaid’s 10-Item Trial cap.',
           ],
         },
         setupLink: {
-          label: 'Open Teller.io',
-          url: 'https://teller.io',
+          label: 'Open Plaid Dashboard',
+          url: 'https://dashboard.plaid.com/signup',
+        },
+      };
+    }
+
+    case 'teller':
+      return {
+        connectorType,
+        title: 'Teller.io (Discontinued — API Shut Down July 2026)',
+        postureBadge: 'Discontinued · Migrate to Plaid or SimpleFIN',
+        summary:
+          'Teller.io permanently withdrew and shut down its developer API product in July 2026. Existing rows remain readable so you can keep historical ledger data or delete them cleanly.',
+        steps: [
+          [
+            'Do not create new ',
+            { code: 'teller' },
+            ' connections — Teller signups and live API endpoints are no longer active.',
+          ],
+          [
+            'For free US/CA bank & credit card syncing (up to 10 live banks), add a new ',
+            { strong: 'Plaid (US/CA Banks & Cards)' },
+            ' institution instead.',
+          ],
+          [
+            'For a paid multi-bank bridge ($1.50/mo or $15/yr for up to 25 US/CA banks), add a ',
+            { strong: 'SimpleFIN Bridge' },
+            ' institution instead.',
+          ],
+          [
+            'Once migrated, disable (to keep historical transactions) or delete this legacy ',
+            { code: slugDisplay },
+            ' row.',
+          ],
+        ],
+        keyringShortcuts: [],
+        reservedSlugWarning,
+        safetyNote: {
+          tone: 'warn',
+          segments: [
+            'Legacy Teller.io rows can no longer sync with Teller’s discontinued API. Switch to ',
+            { strong: 'Plaid' },
+            ' (free Trial up to 10 live connections) or ',
+            { strong: 'SimpleFIN Bridge' },
+            ' for ongoing US bank & card updates.',
+          ],
         },
       };
 

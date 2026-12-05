@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS institutions (
     id TEXT PRIMARY KEY,                     -- slug e.g. 'ibkr', 'schwab', 'eu_bank_a'
     name TEXT NOT NULL,
-    connector_type TEXT NOT NULL,            -- ibkr_flex|ibkr_mcp|schwab_api|schwab_mcp|robinhood_mcp|enable_banking|simplefin|teller|gdrive_folder|browser_fallback|sheets_bootstrap|manual
+    connector_type TEXT NOT NULL,            -- ibkr_flex|ibkr_mcp|schwab_api|schwab_mcp|robinhood_mcp|enable_banking|simplefin|plaid|teller(deprecated)|gdrive_folder|browser_fallback|sheets_bootstrap|manual
     country_group TEXT NOT NULL DEFAULT 'GLOBAL', -- US|ES|EU|UK|GLOBAL|custom
     require_vpn_match INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
