@@ -22,6 +22,7 @@ import threading
 import webbrowser
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -36,6 +37,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .connectors.base import HealthStatus, IpCountryChecker, SyncResult
 from .db.repository import LedgerRepository
+from .demo_seed import DEMO_FX_USD_PER_EUR
 from .engines.net_worth import compute_net_worth_summary
 from .main import APP_URI, AppRuntime, create_server
 from .profile import UserProfile
@@ -1252,6 +1254,48 @@ async def _seed_demo_extras(state: HarnessState) -> None:
             "tx_type": "spend",
         },
     )
+
+    today = date.today()
+    uncat_rows = [
+        (
+            "demo_extras_uncat_1",
+            (today - timedelta(days=4)).isoformat(),
+            -65.0,
+            "COMPRA TARJ. 4921 Demo Artisan Workshop #412",
+            "COMPRA TARJ. 4921 Demo Artisan Workshop #412 MADRID",
+        ),
+        (
+            "demo_extras_uncat_2",
+            (today - timedelta(days=12)).isoformat(),
+            -55.0,
+            "COMPRA TARJ. 4921 Demo Artisan Workshop #419",
+            "COMPRA TARJ. 4921 Demo Artisan Workshop #419 MADRID",
+        ),
+        (
+            "demo_extras_uncat_3",
+            (today - timedelta(days=8)).isoformat(),
+            -45.0,
+            "Demo Bizum Friend Split",
+            "BIZUM ENVIADO A DEMO FRIEND",
+        ),
+    ]
+    for ext_id, dt_str, amt_eur, merchant, desc in uncat_rows:
+        state.runtime.repo.upsert_transaction(
+            {
+                "account_id": "demo_eu_checking",
+                "external_tx_id": ext_id,
+                "booking_date": dt_str,
+                "amount_local": amt_eur,
+                "currency": "EUR",
+                "amount_usd": round(amt_eur * DEMO_FX_USD_PER_EUR, 2),
+                "amount_eur": amt_eur,
+                "merchant": merchant,
+                "description": desc,
+                "category": "Uncategorized",
+                "tx_type": "spend",
+                "source": "demo_extras",
+            }
+        )
 
 
 def create_harness_app(

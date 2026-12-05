@@ -803,6 +803,34 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     });
     expect(plaidPartialGuide.keyringShortcuts.find((s) => s.field === 'client_id')?.status).toBe('stored');
     expect(plaidPartialGuide.keyringShortcuts.find((s) => s.field === 'secret')?.status).toBeUndefined();
+    const flatPartialStep0 = plaidPartialGuide.steps[0]
+      .map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong))
+      .join('');
+    // Omitting client_id_valid must NOT falsely claim format validation failed!
+    expect(flatPartialStep0).toMatch(/Finish shared Plaid setup/i);
+    expect(flatPartialStep0).not.toMatch(/failed format validation/i);
+
+    // Single invalid stored credential surfaces format error; Edit Mode avoids "Pick a per-bank slug"
+    const plaidSingleInvalidEditGuide = getInstitutionLinkingGuide('plaid', {
+      slug: 'chase_us',
+      countryGroup: 'ES',
+      countryGroupCodes: ['GLOBAL', 'US', 'CA', 'ES'],
+      isEditing: true,
+      sharedPlaid: { has_client_id: true, has_secret: false, client_id_valid: false, ready: false },
+    });
+    const flatStep0 = plaidSingleInvalidEditGuide.steps[0]
+      .map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong))
+      .join('');
+    const flatStep1 = plaidSingleInvalidEditGuide.steps[1]
+      .map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong))
+      .join('');
+    expect(flatStep0).toMatch(/failed format validation/i);
+    expect(flatStep1).toMatch(/Verify Country \/ VPN Group/i);
+    expect(flatStep1).not.toMatch(/Pick a per-bank slug/i);
+    const flatCountryHint = (plaidSingleInvalidEditGuide.countryHint || [])
+      .map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong))
+      .join('');
+    expect(flatCountryHint).toMatch(/US or CA/i);
 
     // Pure fallback coverage for remaining connector types + unknown connector
     for (const extraType of ['gdrive_folder', 'sheets_bootstrap', 'market_data', 'future_connector']) {

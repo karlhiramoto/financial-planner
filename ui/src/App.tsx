@@ -81,6 +81,17 @@ function buildTaxFiltersArg(f: TaxTabFilters): Record<string, unknown> {
   return out;
 }
 
+function buildSpendingFiltersArg(f: SpendingTabFilters): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    window: f.window,
+    include_pending: f.include_pending,
+  };
+  if (f.category && f.category.trim()) {
+    out.category = f.category.trim();
+  }
+  return out;
+}
+
 const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   { id: 'overview', label: 'Overview', icon: <Landmark size={13} aria-hidden="true" /> },
   { id: 'allocation', label: 'Allocation', icon: <PieChart size={13} aria-hidden="true" /> },
@@ -163,7 +174,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 4;
+export const EXPECTED_SERVER_API_VERSION = 5;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -182,6 +193,9 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_plaid_complete_link',
   'app_store_credential',
   'app_update_category_rule',
+  'app_delete_category_rule',
+  'app_categorize_transactions',
+  'app_preview_category_rule',
 ];
 
 export const RESTART_SERVER_GUIDANCE =
@@ -335,9 +349,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       initialState?.tax_plan?.roth_conversion_plan?.requested_conversion_usd ?? 0,
     gain_harvest_target_usd: 0,
   });
-  const [spendingFilters, setSpendingFilters] = useState<SpendingTabFilters>({
-    window: '90D',
-    include_pending: initialState?.spending?.include_pending ?? false,
+  const [spendingFilters, setSpendingFilters] = useState<SpendingTabFilters>(() => {
+    const initCat =
+      typeof initialState?.spending?.active_category_filter === 'string' &&
+      initialState.spending.active_category_filter.trim()
+        ? initialState.spending.active_category_filter.trim()
+        : undefined;
+    return {
+      window: '90D',
+      include_pending: initialState?.spending?.include_pending ?? false,
+      ...(initCat ? { category: initCat } : {}),
+    };
   });
   const [planningFilters, setPlanningFilters] = useState<PlanningTabFilters>({
     mode: 'accumulation',
@@ -438,12 +460,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean },
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<void> },
     ) => Promise<void>
   >(async () => {});
+  const spendingFiltersRef = useRef<SpendingTabFilters>(spendingFilters);
+  const spendingFilterSeqRef = useRef<number>(0);
 
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
+  spendingFiltersRef.current = spendingFilters;
   dataModeRef.current = dataMode;
   connectionsRef.current = connections;
 
@@ -530,7 +555,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   );
 
   const applyPayload = useCallback(
-    (data: Record<string, unknown>) => {
+    (data: Record<string, unknown>, source: 'dashboard_state' | 'tool_result' = 'dashboard_state') => {
       if (isTabId(data.active_tab)) {
         activeTabRef.current = data.active_tab;
         setActiveTab(data.active_tab);
@@ -544,6 +569,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         if (data.data_mode !== dataModeRef.current) {
           dataModeRef.current = data.data_mode;
           clearSyncSession();
+          const clearedSpending: SpendingTabFilters = {
+            window: source === 'tool_result' ? '90D' : spendingFiltersRef.current.window,
+            include_pending: spendingFiltersRef.current.include_pending,
+          };
+          spendingFilterSeqRef.current += 1;
+          spendingFiltersRef.current = clearedSpending;
+          setSpendingFilters(clearedSpending);
         }
         setDataMode(data.data_mode);
       }
@@ -558,88 +590,95 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         connectionsRef.current = conn;
         setConnections(conn);
       }
-    if (isPlainObject(data.analyst)) {
-      const perf = data.analyst as unknown as PortfolioPerformance;
-      setAnalyst(perf);
-      setAnalystFilters((prev) => ({
-        timeframe: perf.timeframe,
-        benchmarks: perf.benchmarks.length > 0 ? perf.benchmarks.map((b) => b.symbol) : prev.benchmarks,
-      }));
-    }
-    if (isPlainObject(data.tlh)) {
-      const report = data.tlh as unknown as TaxLossHarvestingReport;
-      setTlh(report);
-      setTaxFilters((prev) => ({
-        ...prev,
-        tax_residency_pack: prev.tax_residency_pack || report.tax_residency_pack,
-      }));
-    }
-    if (isPlainObject(data.tax_plan)) {
-      const plan = data.tax_plan as unknown as TaxPlanSimulation;
-      setTaxPlan(plan);
-      setTaxFilters((prev) => ({
-        ...prev,
-        tax_residency_pack: prev.tax_residency_pack || plan.tax_residency_pack,
-      }));
-    }
-    if (isPlainObject(data.spending)) {
-      const sp = data.spending as unknown as SpendingAnalysisReport;
-      setSpending(sp);
-      if (typeof sp.include_pending === 'boolean') {
-        setSpendingFilters((prev) => ({
-          ...prev,
-          include_pending: sp.include_pending,
+      if (isPlainObject(data.analyst)) {
+        const perf = data.analyst as unknown as PortfolioPerformance;
+        setAnalyst(perf);
+        setAnalystFilters((prev) => ({
+          timeframe: perf.timeframe,
+          benchmarks: perf.benchmarks.length > 0 ? perf.benchmarks.map((b) => b.symbol) : prev.benchmarks,
         }));
       }
-    }
-    if (isPlainObject(data.real_estate)) {
-      setRealEstate(data.real_estate as unknown as RealEstateSummaryReport);
-    }
-    if (isPlainObject(data.accumulation)) {
-      const acc = data.accumulation as unknown as AccumulationPlanReport;
-      setAccumulation(acc);
-      if (!planningUserEditedRef.current && acc.inputs) {
-        setPlanningFilters((prev) => ({
+      if (isPlainObject(data.tlh)) {
+        const report = data.tlh as unknown as TaxLossHarvestingReport;
+        setTlh(report);
+        setTaxFilters((prev) => ({
           ...prev,
-          monthly_surplus_usd:
-            typeof acc.inputs.monthly_surplus_usd === 'number'
-              ? acc.inputs.monthly_surplus_usd
-              : prev.monthly_surplus_usd,
-          horizon_years:
-            typeof acc.inputs.horizon_years === 'number' ? acc.inputs.horizon_years : prev.horizon_years,
-          extra_mortgage_usd:
-            typeof acc.inputs.extra_mortgage_usd === 'number'
-              ? acc.inputs.extra_mortgage_usd
-              : prev.extra_mortgage_usd,
+          tax_residency_pack: prev.tax_residency_pack || report.tax_residency_pack,
         }));
       }
-    }
-    if (isPlainObject(data.drawdown)) {
-      const dd = data.drawdown as unknown as DrawdownSimulationReport;
-      setDrawdown(dd);
-      if (!planningUserEditedRef.current && dd.inputs) {
-        setPlanningFilters((prev) => ({
+      if (isPlainObject(data.tax_plan)) {
+        const plan = data.tax_plan as unknown as TaxPlanSimulation;
+        setTaxPlan(plan);
+        setTaxFilters((prev) => ({
           ...prev,
-          retirement_age:
-            typeof dd.inputs.retirement_age === 'number' ? dd.inputs.retirement_age : prev.retirement_age,
-          life_expectancy:
-            typeof dd.inputs.life_expectancy === 'number' ? dd.inputs.life_expectancy : prev.life_expectancy,
-          annual_spend_usd:
-            typeof dd.inputs.annual_spend_usd === 'number' ? dd.inputs.annual_spend_usd : prev.annual_spend_usd,
-          annual_spend_eur:
-            typeof dd.inputs.annual_spend_eur === 'number' ? dd.inputs.annual_spend_eur : prev.annual_spend_eur,
-          strategy:
-            dd.inputs.strategy === 'fixed_real' ||
-            dd.inputs.strategy === 'guardrails' ||
-            dd.inputs.strategy === 'vpw'
-              ? dd.inputs.strategy
-              : prev.strategy,
-          runs: typeof dd.inputs.runs === 'number' ? dd.inputs.runs : prev.runs,
-          fx_stress_pct:
-            typeof dd.inputs.fx_stress_pct === 'number' ? dd.inputs.fx_stress_pct : prev.fx_stress_pct,
+          tax_residency_pack: prev.tax_residency_pack || plan.tax_residency_pack,
         }));
       }
-    }
+      if (isPlainObject(data.spending)) {
+        const sp = data.spending as unknown as SpendingAnalysisReport;
+        setSpending({ ...sp });
+        const prev = spendingFiltersRef.current;
+        const next: SpendingTabFilters = {
+          window: source === 'tool_result' ? '90D' : prev.window,
+          include_pending:
+            typeof sp.include_pending === 'boolean' ? sp.include_pending : prev.include_pending,
+        };
+        if (typeof sp.active_category_filter === 'string' && sp.active_category_filter.trim()) {
+          next.category = sp.active_category_filter.trim();
+        } else if (sp.active_category_filter === undefined && source !== 'tool_result' && prev.category) {
+          next.category = prev.category;
+        }
+        spendingFiltersRef.current = next;
+        setSpendingFilters(next);
+      }
+      if (isPlainObject(data.real_estate)) {
+        setRealEstate(data.real_estate as unknown as RealEstateSummaryReport);
+      }
+      if (isPlainObject(data.accumulation)) {
+        const acc = data.accumulation as unknown as AccumulationPlanReport;
+        setAccumulation(acc);
+        if (!planningUserEditedRef.current && acc.inputs) {
+          setPlanningFilters((prev) => ({
+            ...prev,
+            monthly_surplus_usd:
+              typeof acc.inputs.monthly_surplus_usd === 'number'
+                ? acc.inputs.monthly_surplus_usd
+                : prev.monthly_surplus_usd,
+            horizon_years:
+              typeof acc.inputs.horizon_years === 'number' ? acc.inputs.horizon_years : prev.horizon_years,
+            extra_mortgage_usd:
+              typeof acc.inputs.extra_mortgage_usd === 'number'
+                ? acc.inputs.extra_mortgage_usd
+                : prev.extra_mortgage_usd,
+          }));
+        }
+      }
+      if (isPlainObject(data.drawdown)) {
+        const dd = data.drawdown as unknown as DrawdownSimulationReport;
+        setDrawdown(dd);
+        if (!planningUserEditedRef.current && dd.inputs) {
+          setPlanningFilters((prev) => ({
+            ...prev,
+            retirement_age:
+              typeof dd.inputs.retirement_age === 'number' ? dd.inputs.retirement_age : prev.retirement_age,
+            life_expectancy:
+              typeof dd.inputs.life_expectancy === 'number' ? dd.inputs.life_expectancy : prev.life_expectancy,
+            annual_spend_usd:
+              typeof dd.inputs.annual_spend_usd === 'number' ? dd.inputs.annual_spend_usd : prev.annual_spend_usd,
+            annual_spend_eur:
+              typeof dd.inputs.annual_spend_eur === 'number' ? dd.inputs.annual_spend_eur : prev.annual_spend_eur,
+            strategy:
+              dd.inputs.strategy === 'fixed_real' ||
+              dd.inputs.strategy === 'guardrails' ||
+              dd.inputs.strategy === 'vpw'
+                ? dd.inputs.strategy
+                : prev.strategy,
+            runs: typeof dd.inputs.runs === 'number' ? dd.inputs.runs : prev.runs,
+            fx_stress_pct:
+              typeof dd.inputs.fx_stress_pct === 'number' ? dd.inputs.fx_stress_pct : prev.fx_stress_pct,
+          }));
+        }
+      }
     },
     [clearSyncSession],
   );
@@ -696,7 +735,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean },
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<void> },
     ) => {
       const reqId = ++requestSeqRef.current;
       const isManual = Boolean(options?.manualRefresh);
@@ -707,6 +746,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       } else {
         clearManualRefresh();
       }
+      let incompleteErr: Error | null = null;
       try {
         setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
         const effectiveFilters =
@@ -718,7 +758,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               : tab === 'tax'
                 ? buildTaxFiltersArg(taxFilters)
                 : tab === 'spending'
-                  ? { ...spendingFilters }
+                  ? buildSpendingFiltersArg(spendingFiltersRef.current)
                   : tab === 'planning'
                     ? planningUserEditedRef.current
                       ? { ...planningFilters }
@@ -737,13 +777,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }
         const missingKeys = getMissingTabKeys(tab, data);
         if (missingKeys.length > 0) {
+          const incompleteMsg = buildIncompletePayloadMessage(tab, missingKeys);
           setErrorBanner({
-            message: buildIncompletePayloadMessage(tab, missingKeys),
+            message: incompleteMsg,
             source: 'payload',
             tab,
-            retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
+            retryAction: options?.onRetry ?? (() => fetchTabStateRef.current(tab, ccy, filters)),
             retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
           });
+          if (options?.rethrowOnError) {
+            incompleteErr = new Error(incompleteMsg);
+          }
         } else {
           markTabLoaded(tab);
         }
@@ -753,13 +797,19 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           message: `Unable to load ${TAB_LABELS[tab]} data: ${err instanceof Error ? err.message : String(err)}`,
           source: 'payload',
           tab,
-          retryAction: () => fetchTabStateRef.current(tab, ccy, filters),
+          retryAction: options?.onRetry ?? (() => fetchTabStateRef.current(tab, ccy, filters)),
           retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
         });
+        if (options?.rethrowOnError) {
+          throw err;
+        }
       } finally {
         if (refreshReqIdRef.current === reqId) {
           clearManualRefresh();
         }
+      }
+      if (incompleteErr) {
+        throw incompleteErr;
       }
     },
     [
@@ -771,7 +821,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       allocationFilters,
       analystFilters,
       taxFilters,
-      spendingFilters,
       planningFilters,
     ],
   );
@@ -817,7 +866,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         requestSeqRef.current += 1;
         clearManualRefresh();
         receivedToolResultRef.current = true;
-        applyPayload(parsed);
+        applyPayload(parsed, 'tool_result');
         evaluateServerStatus(parsed, 'tool_result');
         const targetTab: TabId = isTabId(parsed.active_tab) ? parsed.active_tab : activeTabRef.current;
         const missingKeys = getMissingTabKeys(targetTab, parsed);
@@ -991,10 +1040,21 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('load_demo_data', { reset: true });
       planningUserEditedRef.current = false;
+      const clearedSpending: SpendingTabFilters = {
+        window: spendingFiltersRef.current.window,
+        include_pending: spendingFiltersRef.current.include_pending,
+      };
+      spendingFilterSeqRef.current += 1;
+      spendingFiltersRef.current = clearedSpending;
+      setSpendingFilters(clearedSpending);
       dataModeRef.current = 'demo';
       clearSyncSession();
       setDataMode('demo');
-      await fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+      await fetchTabStateRef.current(
+        activeTabRef.current,
+        currencyRef.current,
+        activeTabRef.current === 'spending' ? buildSpendingFiltersArg(clearedSpending) : undefined,
+      );
     } catch (err) {
       setErrorBanner({
         message: `Could not load demo dataset: ${err instanceof Error ? err.message : String(err)}`,
@@ -1010,10 +1070,21 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setErrorBanner(null);
       await bridge.callServerTool('switch_data_mode', { mode: 'live' });
       planningUserEditedRef.current = false;
+      const clearedSpending: SpendingTabFilters = {
+        window: spendingFiltersRef.current.window,
+        include_pending: spendingFiltersRef.current.include_pending,
+      };
+      spendingFilterSeqRef.current += 1;
+      spendingFiltersRef.current = clearedSpending;
+      setSpendingFilters(clearedSpending);
       dataModeRef.current = 'live';
       clearSyncSession();
       setDataMode('live');
-      await fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+      await fetchTabStateRef.current(
+        activeTabRef.current,
+        currencyRef.current,
+        activeTabRef.current === 'spending' ? buildSpendingFiltersArg(clearedSpending) : undefined,
+      );
     } catch (err) {
       setErrorBanner({
         message: `Could not switch to live ledger: ${err instanceof Error ? err.message : String(err)}`,
@@ -1466,15 +1537,52 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
         {!suppressEmptyLoading && activeTab === 'spending' && (
           <SpendingTab
+            key={dataMode}
             spending={spending}
             currency={currency}
             filters={spendingFilters}
             bridge={bridge}
             onChangeFilters={async (next) => {
-              setSpendingFilters(next);
-              await fetchTabState('spending', currency, { ...next });
+              const applySpendingFilters = async (target: SpendingTabFilters): Promise<void> => {
+                const prev = spendingFiltersRef.current;
+                const seq = ++spendingFilterSeqRef.current;
+                spendingFiltersRef.current = target;
+                setSpendingFilters(target);
+                try {
+                  await fetchTabStateRef.current(
+                    'spending',
+                    currencyRef.current,
+                    buildSpendingFiltersArg(target),
+                    {
+                      rethrowOnError: true,
+                      onRetry: async () => {
+                        try {
+                          await applySpendingFilters(target);
+                        } catch {
+                          // Error banner is already updated by fetchTabStateRef.current
+                        }
+                      },
+                    },
+                  );
+                } catch (err) {
+                  if (mountedRef.current && spendingFilterSeqRef.current === seq) {
+                    spendingFiltersRef.current = prev;
+                    setSpendingFilters(prev);
+                  }
+                  throw err;
+                }
+              };
+              await applySpendingFilters(next);
             }}
-            onRefresh={() => fetchTabState('spending', currency)}
+            onRefresh={async () => {
+              if (activeTabRef.current !== 'spending') return;
+              await fetchTabStateRef.current(
+                'spending',
+                currencyRef.current,
+                buildSpendingFiltersArg(spendingFiltersRef.current),
+                { rethrowOnError: true },
+              );
+            }}
           />
         )}
 

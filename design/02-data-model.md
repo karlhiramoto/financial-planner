@@ -3,7 +3,7 @@
 ## 1. SQLite Database (`${PLUGIN_DATA}/ledger.db`)
 
 - Engine: SQLite 3 (WAL journal mode, `PRAGMA foreign_keys = ON`).
-- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`.
+- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 2`; opening an existing v1 database idempotently runs `ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0` and creates `idx_transactions_category`).
 - Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
 
 ### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     merchant TEXT,
     description TEXT,
     category TEXT NOT NULL DEFAULT 'Uncategorized',
+    category_locked INTEGER NOT NULL DEFAULT 0, -- 1 = explicit manual override preserved across syncs & regex rules
     tx_type TEXT NOT NULL DEFAULT 'spend',   -- spend|income|transfer|fx_conversion|dividend|interest|buy|sell|fee|tax|rent|property_expense
     is_internal_transfer INTEGER NOT NULL DEFAULT 0,
     transfer_pair_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
@@ -246,6 +247,7 @@ CREATE INDEX IF NOT EXISTS idx_holdings_account_date ON holdings(account_id, as_
 CREATE INDEX IF NOT EXISTS idx_tax_lots_ticker_open ON tax_lots(normalized_ticker, is_open);
 CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(booking_date);
 CREATE INDEX IF NOT EXISTS idx_transactions_account_date ON transactions(account_id, booking_date);
+CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);
 CREATE INDEX IF NOT EXISTS idx_ingested_docs_hash ON ingested_documents(file_hash_sha256);
 CREATE INDEX IF NOT EXISTS idx_benchmark_symbol_date ON benchmark_prices(symbol, as_of_date);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary

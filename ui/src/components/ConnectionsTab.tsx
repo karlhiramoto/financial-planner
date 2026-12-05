@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
@@ -431,6 +431,50 @@ export const ConnectionsTab: React.FC<Props> = ({
     plaidTriggerRef.current = null;
   }, [connections?.data_mode]);
 
+  const activePlaidTargetInst = useMemo(() => {
+    if (!plaidTargetInst || !connections) return null;
+    return connections.institutions.find((i) => i.id === plaidTargetInst.id) ?? null;
+  }, [connections, plaidTargetInst]);
+
+  useEffect(() => {
+    if (!plaidTargetInst || !connections) return;
+    const live = connections.institutions.find((i) => i.id === plaidTargetInst.id);
+    if (!live) {
+      plaidTargetIdRef.current = null;
+      plaidStartSeqRef.current += 1;
+      plaidCompleteSeqRef.current += 1;
+      plaidOpenLinkSeqRef.current += 1;
+      plaidStartingRef.current = false;
+      plaidCompletingRef.current = false;
+      setPlaidStarting(false);
+      setPlaidCompleting(false);
+      setPlaidTargetInst(null);
+      setPlaidLinkData(null);
+      setPlaidManualToken('');
+      setPlaidFeedback(null);
+      plaidTriggerRef.current = null;
+      return;
+    }
+    if (!live.has_credentials) {
+      if (plaidUpdateMode) {
+        setPlaidUpdateMode(false);
+        if (plaidStartingRef.current) {
+          plaidStartSeqRef.current += 1;
+          plaidStartingRef.current = false;
+          setPlaidStarting(false);
+        }
+      }
+      if (plaidLinkData?.update_mode) {
+        plaidStartSeqRef.current += 1;
+        plaidOpenLinkSeqRef.current += 1;
+        plaidStartingRef.current = false;
+        setPlaidStarting(false);
+        setPlaidLinkData(null);
+        setPlaidFeedback(null);
+      }
+    }
+  }, [connections, plaidTargetInst, plaidUpdateMode, plaidLinkData?.update_mode]);
+
   useEffect(() => {
     if (!credFocusRequest) return;
     if (credFocusRequest.target === 'slug') {
@@ -578,6 +622,22 @@ export const ConnectionsTab: React.FC<Props> = ({
       }
     }
     setConfirmDeleteInst(null);
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    setAuthLinkData(null);
+    setAuthFeedback(null);
+    setAuthAvailableAspsps([]);
+    resetRobinhoodAuthState();
+    resetPlaidLinkState();
     setFeedback(null);
     guideLinkSeqRef.current += 1;
     setGuideLinkError(null);
@@ -1167,11 +1227,12 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   const handleStartPlaidLink = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!plaidTargetInst || plaidStartingRef.current) return;
-    const reqInstId = plaidTargetInst.id;
+    if (!activePlaidTargetInst || plaidStartingRef.current || plaidCompletingRef.current) return;
+    const reqInstId = activePlaidTargetInst.id;
     const reqEnv = plaidEnv;
-    const reqUpdate = plaidUpdateMode;
+    const reqUpdate = Boolean(plaidUpdateMode && activePlaidTargetInst.has_credentials);
     const seq = ++plaidStartSeqRef.current;
+    plaidOpenLinkSeqRef.current += 1;
     plaidStartingRef.current = true;
     setPlaidStarting(true);
     setPlaidFeedback(null);
@@ -1182,8 +1243,17 @@ export const ConnectionsTab: React.FC<Props> = ({
         update_mode: reqUpdate,
       });
       if (!mountedRef.current || plaidTargetIdRef.current !== reqInstId || plaidStartSeqRef.current !== seq) return;
+      const hostedUrl = String(res.hosted_link_url || '').trim();
+      if (!hostedUrl) {
+        setPlaidLinkData(null);
+        setPlaidFeedback({
+          kind: 'error',
+          text: 'Could not start Plaid Link: server returned an incomplete response (missing hosted_link_url).',
+        });
+        return;
+      }
       const linkInfo = {
-        hosted_link_url: String(res.hosted_link_url || ''),
+        hosted_link_url: hostedUrl,
         environment: String(res.environment || reqEnv),
         update_mode: Boolean(res.update_mode),
         expiration: res.expiration ? String(res.expiration) : null,
@@ -1216,19 +1286,25 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   const handleCompletePlaidLink = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!plaidTargetInst || plaidCompletingRef.current) return;
-    const manualTok = plaidManualToken.trim();
+    if (!activePlaidTargetInst || plaidStartingRef.current || plaidCompletingRef.current) return;
+    const isEffectiveUpdateMode = Boolean(
+      plaidLinkData ? plaidLinkData.update_mode : plaidUpdateMode && activePlaidTargetInst.has_credentials,
+    );
+    const manualTok = isEffectiveUpdateMode ? '' : plaidManualToken.trim();
     if (!plaidLinkData && !manualTok) {
       setPlaidFeedback({
         kind: 'error',
-        text: 'Generate a Plaid Hosted Link in Step 1 first (or enter a manual public_token below).',
+        text: isEffectiveUpdateMode
+          ? 'Generate a Plaid Repair Link in Step 1 first.'
+          : 'Generate a Plaid Hosted Link in Step 1 first (or enter a manual public_token below).',
       });
       return;
     }
-    const reqInstId = plaidTargetInst.id;
-    const reqInstName = plaidTargetInst.name;
-    const reqCountry = (plaidTargetInst.country_group || 'US').trim().toUpperCase();
+    const reqInstId = activePlaidTargetInst.id;
+    const reqInstName = activePlaidTargetInst.name;
+    const reqCountry = (activePlaidTargetInst.country_group || 'US').trim().toUpperCase();
     const seq = ++plaidCompleteSeqRef.current;
+    plaidOpenLinkSeqRef.current += 1;
     plaidCompletingRef.current = true;
     setPlaidCompleting(true);
     setPlaidFeedback(null);
@@ -1869,19 +1945,34 @@ export const ConnectionsTab: React.FC<Props> = ({
                 Shared Enable Banking Key: {connections.shared_enable_banking.ready ? 'Ready' : 'Not Set'}
               </span>
             )}
-            {connections.shared_plaid && (
-              <span
-                className={`fp-badge ${connections.shared_plaid.ready ? 'fp-badge--ok' : 'fp-badge--warn'}`}
-                title="Store client_id and secret once under slug 'plaid' to share across all US/CA Plaid banks."
-              >
-                Shared Plaid Key:{' '}
-                {connections.shared_plaid.ready
-                  ? 'Ready'
-                  : connections.shared_plaid.sandbox_ready
-                    ? 'Sandbox Only'
-                    : 'Not Set'}
-              </span>
-            )}
+            {connections.shared_plaid && (() => {
+              const sp = connections.shared_plaid;
+              const hasAnyStored = sp.has_client_id || sp.has_secret || sp.has_sandbox_secret;
+              const hasInvalidStored =
+                (sp.has_client_id && sp.client_id_valid === false) ||
+                (sp.has_secret && sp.secret_valid === false) ||
+                (sp.has_sandbox_secret && sp.sandbox_secret_valid === false);
+              const badgeClass = sp.ready
+                ? 'fp-badge--ok'
+                : !sp.sandbox_ready && hasAnyStored && hasInvalidStored
+                  ? 'fp-badge--danger'
+                  : 'fp-badge--warn';
+              const badgeLabel = sp.ready
+                ? 'Ready'
+                : sp.sandbox_ready
+                  ? 'Sandbox Only'
+                  : hasAnyStored && hasInvalidStored
+                    ? 'Invalid Format'
+                    : 'Not Set';
+              return (
+                <span
+                  className={`fp-badge ${badgeClass}`}
+                  title="Store client_id and secret once under slug 'plaid' to share across all US/CA Plaid banks."
+                >
+                  Shared Plaid Key: {badgeLabel}
+                </span>
+              );
+            })()}
             {connections.data_mode === 'demo' && (
               <button type="button" className="fp-btn fp-btn--primary" disabled={busyAction} onClick={handleLiveSwitch}>
                 Switch to Live Ledger
@@ -1940,9 +2031,11 @@ export const ConnectionsTab: React.FC<Props> = ({
                         className={`fp-badge ${
                           inst.last_sync_status === 'ok'
                             ? 'fp-badge--ok'
-                            : inst.last_sync_status === 'error' || inst.last_sync_status === 'vpn_mismatch'
-                              ? 'fp-badge--danger'
-                              : ''
+                            : inst.last_sync_status === 'needs_consent'
+                              ? 'fp-badge--warn'
+                              : inst.last_sync_status === 'error' || inst.last_sync_status === 'vpn_mismatch'
+                                ? 'fp-badge--danger'
+                                : ''
                         }`}
                       >
                         {inst.last_sync_status || 'pending'}
@@ -2368,178 +2461,195 @@ export const ConnectionsTab: React.FC<Props> = ({
           </div>
         )}
 
-        {plaidTargetInst && (
-          <div
-            role="region"
-            aria-label="Plaid Hosted Link Authorization"
-            aria-busy={(plaidStarting || plaidCompleting) || undefined}
-            className="fp-subpanel"
-          >
-            <div className="fp-card-header">
-              <h4
-                ref={plaidPanelHeadingRef}
-                tabIndex={-1}
-                className="fp-card-title"
-                style={{ margin: 0 }}
-              >
-                Plaid Hosted Link (Read-Only): {plaidTargetInst.name} (<code>{plaidTargetInst.id}</code>)
-              </h4>
-              <button
-                type="button"
-                className="fp-btn"
-                aria-label="Close Plaid Link panel"
-                onClick={closePlaidLink}
-              >
-                <X size={12} aria-hidden="true" /> Close
-              </button>
-            </div>
-            <p className="fp-kpi-sub" style={{ margin: 0 }}>
-              Strictly read-only (balances, incremental transactions sync, and optional investment holdings — zero
-              transfers or payments). Uses shared <code>plaid:client_id</code> + <code>plaid:secret</code> from OS
-              Keyring (or per-institution overrides) and Plaid Hosted Link so bank OAuth redirects work natively without
-              a local HTTPS server.
-            </p>
-            <form className="fp-form-row" onSubmit={handleStartPlaidLink}>
-              <select
-                aria-label="Plaid Link Environment"
-                className="fp-select"
-                disabled={plaidStarting || plaidCompleting}
-                value={plaidEnv}
-                onChange={(e) => {
-                  const nextEnv = e.target.value === 'sandbox' ? 'sandbox' : 'production';
-                  const instLinkedEnv =
-                    String(plaidTargetInst.config?.environment || '').trim().toLowerCase() === 'sandbox'
-                      ? 'sandbox'
-                      : 'production';
-                  plaidStartSeqRef.current += 1;
-                  setPlaidEnv(nextEnv);
-                  if (plaidUpdateMode && nextEnv !== instLinkedEnv) {
-                    setPlaidUpdateMode(false);
-                  }
-                  setPlaidLinkData(null);
-                }}
-              >
-                <option value="production">Environment: Production (Live &amp; Free Trial)</option>
-                <option value="sandbox">Environment: Sandbox (Mock Data)</option>
-              </select>
-              {plaidTargetInst.has_credentials && (
-                <label
-                  className="fp-kpi-sub"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  title="Update Mode repairs ITEM_LOGIN_REQUIRED on the existing Plaid Item without using another slot of Plaid's 10-Item Trial cap."
+        {activePlaidTargetInst && (() => {
+          const isPlaidUpdateMode = Boolean(
+            plaidLinkData
+              ? plaidLinkData.update_mode
+              : plaidUpdateMode && activePlaidTargetInst.has_credentials,
+          );
+          const plaidInstLinkedEnv: 'production' | 'sandbox' =
+            String(activePlaidTargetInst.config?.environment || '').trim().toLowerCase() === 'sandbox'
+              ? 'sandbox'
+              : 'production';
+          return (
+            <div
+              role="region"
+              aria-label="Plaid Hosted Link Authorization"
+              className="fp-subpanel"
+            >
+              <div className="fp-card-header">
+                <h4
+                  ref={plaidPanelHeadingRef}
+                  tabIndex={-1}
+                  className="fp-card-title"
+                  style={{ margin: 0 }}
                 >
-                  <input
-                    type="checkbox"
+                  Plaid Hosted Link (Read-Only): {activePlaidTargetInst.name} (<code>{activePlaidTargetInst.id}</code>)
+                </h4>
+                <button
+                  type="button"
+                  className="fp-btn"
+                  aria-label="Close Plaid Link panel"
+                  onClick={closePlaidLink}
+                >
+                  <X size={12} aria-hidden="true" /> Close
+                </button>
+              </div>
+              <p className="fp-kpi-sub" style={{ margin: 0 }}>
+                Strictly read-only (balances, incremental transactions sync, and optional investment holdings — zero
+                transfers or payments). Uses shared <code>plaid:client_id</code> + <code>plaid:secret</code> from OS
+                Keyring (or per-institution overrides) and Plaid Hosted Link so bank OAuth redirects work natively without
+                a local HTTPS server.
+              </p>
+              <div
+                aria-busy={(plaidStarting || plaidCompleting) || undefined}
+                style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+              >
+                <form className="fp-form-row" onSubmit={handleStartPlaidLink}>
+                  <select
+                    aria-label="Plaid Link Environment"
+                    className="fp-select"
                     disabled={plaidStarting || plaidCompleting}
-                    checked={plaidUpdateMode}
+                    value={plaidEnv}
                     onChange={(e) => {
-                      const nextUpdate = e.target.checked;
+                      if (plaidStartingRef.current || plaidCompletingRef.current) return;
+                      const nextEnv = e.target.value === 'sandbox' ? 'sandbox' : 'production';
                       plaidStartSeqRef.current += 1;
-                      setPlaidUpdateMode(nextUpdate);
-                      if (nextUpdate) {
-                        const instLinkedEnv =
-                          String(plaidTargetInst.config?.environment || '').trim().toLowerCase() === 'sandbox'
-                            ? 'sandbox'
-                            : 'production';
-                        setPlaidEnv(instLinkedEnv);
-                        setPlaidManualToken('');
+                      plaidOpenLinkSeqRef.current += 1;
+                      setPlaidEnv(nextEnv);
+                      if (plaidUpdateMode && nextEnv !== plaidInstLinkedEnv) {
+                        setPlaidUpdateMode(false);
                       }
                       setPlaidLinkData(null);
+                      setPlaidFeedback(null);
                     }}
-                  />
-                  Repair Login (Update Mode — preserves Trial slot)
-                </label>
-              )}
-              <button
-                type="submit"
-                className="fp-btn fp-btn--primary"
-                disabled={plaidStarting || plaidCompleting}
-              >
-                <Link2 size={13} aria-hidden="true" />{' '}
-                {plaidStarting
-                  ? 'Creating Link...'
-                  : plaidUpdateMode
-                    ? '1. Generate Repair Link'
-                    : '1. Generate Plaid Link'}
-              </button>
-            </form>
-
-            {plaidLinkData && (
-              <>
-                <div className="fp-form-row">
-                  {bridge.canOpenLinks && (
-                    <button
-                      type="button"
-                      className="fp-btn fp-btn--primary"
-                      onClick={() => handleOpenPlaidHostedLink(plaidLinkData.hosted_link_url)}
+                  >
+                    <option value="production">Environment: Production (Live &amp; Free Trial)</option>
+                    <option value="sandbox">Environment: Sandbox (Mock Data)</option>
+                  </select>
+                  {activePlaidTargetInst.has_credentials && (
+                    <label
+                      className="fp-kpi-sub"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      title="Update Mode repairs ITEM_LOGIN_REQUIRED on the existing Plaid Item without using another slot of Plaid's 10-Item Trial cap."
                     >
-                      <ExternalLink size={13} aria-hidden="true" /> Open Plaid Link
-                    </button>
+                      <input
+                        type="checkbox"
+                        disabled={plaidStarting || plaidCompleting}
+                        checked={plaidUpdateMode}
+                        onChange={(e) => {
+                          if (plaidStartingRef.current || plaidCompletingRef.current) return;
+                          const nextUpdate = e.target.checked;
+                          plaidStartSeqRef.current += 1;
+                          plaidOpenLinkSeqRef.current += 1;
+                          setPlaidUpdateMode(nextUpdate);
+                          if (nextUpdate) {
+                            setPlaidEnv(plaidInstLinkedEnv);
+                            setPlaidManualToken('');
+                          }
+                          setPlaidLinkData(null);
+                          setPlaidFeedback(null);
+                        }}
+                      />
+                      Repair Login (Update Mode — preserves Trial slot)
+                    </label>
                   )}
+                  <button
+                    type="submit"
+                    className="fp-btn fp-btn--primary"
+                    disabled={plaidStarting || plaidCompleting}
+                  >
+                    <Link2 size={13} aria-hidden="true" />{' '}
+                    {plaidStarting
+                      ? 'Creating Link...'
+                      : plaidUpdateMode && activePlaidTargetInst.has_credentials
+                        ? '1. Generate Repair Link'
+                        : '1. Generate Plaid Link'}
+                  </button>
+                </form>
+
+                {plaidLinkData && (
+                  <>
+                    <div className="fp-form-row">
+                      {bridge.canOpenLinks && (
+                        <button
+                          type="button"
+                          className="fp-btn fp-btn--primary"
+                          disabled={plaidStarting || plaidCompleting}
+                          onClick={() => handleOpenPlaidHostedLink(plaidLinkData.hosted_link_url)}
+                        >
+                          <ExternalLink size={13} aria-hidden="true" /> Open Plaid Link
+                        </button>
+                      )}
+                      <input
+                        type="text"
+                        readOnly
+                        aria-label="Plaid Hosted Link URL"
+                        className="fp-input"
+                        style={{ flex: 1, fontFamily: 'monospace' }}
+                        value={plaidLinkData.hosted_link_url}
+                      />
+                    </div>
+                    <p className="fp-kpi-sub" style={{ margin: 0 }}>
+                      Complete bank sign-in and OAuth approval in the opened Plaid window, then return here and click{' '}
+                      <strong>{plaidLinkData.update_mode ? '2. Complete Repair' : '2. Complete Link'}</strong> — no
+                      redirect URL copy-paste needed.
+                      {plaidLinkData.expiration ? ` (Link expires ${plaidLinkData.expiration}.)` : ''}
+                    </p>
+                  </>
+                )}
+
+                <form className="fp-form-row" onSubmit={handleCompletePlaidLink}>
                   <input
                     type="text"
-                    readOnly
-                    aria-label="Plaid Hosted Link URL"
+                    aria-label="Optional Manual Plaid Public Token"
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={plaidStarting || plaidCompleting || isPlaidUpdateMode}
                     className="fp-input"
                     style={{ flex: 1, fontFamily: 'monospace' }}
-                    value={plaidLinkData.hosted_link_url}
+                    placeholder={
+                      isPlaidUpdateMode
+                        ? 'Disabled in Update Mode — uncheck Repair Login above to link a new Item with a manual public_token'
+                        : `Optional: leave blank for Hosted Link (or paste manual public-${plaidEnv}-... token)`
+                    }
+                    value={plaidManualToken}
+                    onChange={(e) => setPlaidManualToken(e.target.value)}
                   />
-                </div>
-                <p className="fp-kpi-sub" style={{ margin: 0 }}>
-                  Complete bank sign-in and OAuth approval in the opened Plaid window, then return here and click{' '}
-                  <strong>{plaidLinkData.update_mode ? '2. Complete Repair' : '2. Complete Link'}</strong> — no
-                  redirect URL copy-paste needed.
-                </p>
-              </>
-            )}
+                  <button
+                    type="submit"
+                    className="fp-btn fp-btn--primary"
+                    disabled={plaidStarting || plaidCompleting}
+                  >
+                    <KeyRound size={13} aria-hidden="true" />{' '}
+                    {plaidCompleting
+                      ? isPlaidUpdateMode
+                        ? 'Completing Repair...'
+                        : 'Completing Link...'
+                      : isPlaidUpdateMode
+                        ? '2. Complete Repair'
+                        : '2. Complete Link'}
+                  </button>
+                </form>
+              </div>
 
-            <form className="fp-form-row" onSubmit={handleCompletePlaidLink}>
-              <input
-                type="text"
-                aria-label="Optional Manual Plaid Public Token"
-                autoComplete="off"
-                autoCapitalize="off"
-                autoCorrect="off"
-                spellCheck={false}
-                disabled={plaidStarting || plaidCompleting || Boolean(plaidLinkData?.update_mode)}
-                className="fp-input"
-                style={{ flex: 1, fontFamily: 'monospace' }}
-                placeholder={
-                  plaidLinkData?.update_mode
-                    ? 'Not used in Update Mode — click 2. Complete Repair after finishing in your browser'
-                    : 'Optional: leave blank for Hosted Link (or paste manual public-production-... token)'
-                }
-                value={plaidManualToken}
-                onChange={(e) => setPlaidManualToken(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="fp-btn fp-btn--primary"
-                disabled={plaidStarting || plaidCompleting}
-              >
-                <KeyRound size={13} aria-hidden="true" />{' '}
-                {plaidCompleting
-                  ? 'Completing Link...'
-                  : plaidLinkData?.update_mode
-                    ? '2. Complete Repair'
-                    : '2. Complete Link'}
-              </button>
-            </form>
-
-            <div role="status" aria-atomic="true">
-              {plaidFeedback && plaidFeedback.kind !== 'error' && (
-                <div className={`fp-alert ${plaidFeedback.kind === 'warn' ? 'fp-alert--warn' : ''}`}>
+              <div role="status" aria-atomic="true">
+                {plaidFeedback && plaidFeedback.kind !== 'error' && (
+                  <div className={`fp-alert ${plaidFeedback.kind === 'warn' ? 'fp-alert--warn' : ''}`}>
+                    {plaidFeedback.text}
+                  </div>
+                )}
+              </div>
+              {plaidFeedback && plaidFeedback.kind === 'error' && (
+                <div role="alert" className="fp-alert fp-alert--danger">
                   {plaidFeedback.text}
                 </div>
               )}
             </div>
-            {plaidFeedback && plaidFeedback.kind === 'error' && (
-              <div role="alert" className="fp-alert fp-alert--danger">
-                {plaidFeedback.text}
-              </div>
-            )}
-          </div>
-        )}
+          );
+        })()}
       </div>
 
       <div className="fp-grid-2">

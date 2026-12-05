@@ -933,6 +933,109 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
+  it('uses live currency/filters in SpendingTab onRefresh and surfaces refresh errors without contradictory success copy', async () => {
+    const deferredSave: { resolve: ((v: Record<string, unknown>) => void) | null } = { resolve: null };
+    let failNextSpendingRefresh = false;
+    const baseBridge = makeBridge();
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_update_category_rule') {
+        return new Promise<Record<string, unknown>>((resolve) => {
+          deferredSave.resolve = resolve;
+        });
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'spending' && failNextSpendingRefresh) {
+        failNextSpendingRefresh = false;
+        throw new Error('Refresh timeout');
+      }
+      return baseBridge.callServerTool(name, args);
+    });
+    const bridge = { ...baseBridge, callServerTool };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'spending', currency: 'USD', spending: SAMPLE_SPENDING }}
+      />,
+    );
+
+    // Start saving a rule while on USD, then switch to EUR before the save resolves
+    fireEvent.change(screen.getByLabelText(/Regex \/ Merchant Pattern/i), { target: { value: 'Coffee' } });
+    fireEvent.change(screen.getByLabelText(/^Category$/i), { target: { value: 'Dining' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Save Rule$/i }));
+
+    fireEvent.click(screen.getByRole('button', { name: /EUR/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({ tab: 'spending', currency: 'EUR' }),
+      );
+    });
+
+    // Now resolve the rule save with refresh failure -> must request EUR (not stale USD) and show error copy
+    failNextSpendingRefresh = true;
+    deferredSave.resolve?.({ status: 'saved', rule_id: 1 });
+    await waitFor(() => {
+      expect(screen.getByText(/could not refresh spending data: Refresh timeout/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/and refreshed spending categories/i)).not.toBeInTheDocument();
+    const spendingCalls = callServerTool.mock.calls.filter(
+      ([name, args]) => name === 'app_get_dashboard_state' && args.tab === 'spending',
+    );
+    expect(spendingCalls[spendingCalls.length - 1][1]).toEqual(
+      expect.objectContaining({ tab: 'spending', currency: 'EUR' }),
+    );
+  });
+
+  it('rolls back spendingFilters when onChangeFilters fails and re-applies target window on Retry', async () => {
+    let fail12MOnce = true;
+    const baseBridge = makeBridge();
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      const f = args.filters as Record<string, unknown> | undefined;
+      if (name === 'app_get_dashboard_state' && args.tab === 'spending' && f?.category === 'Transfer') {
+        throw new Error('Filter fetch failed');
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'spending' && f?.window === '12M' && fail12MOnce) {
+        fail12MOnce = false;
+        throw new Error('Window fetch failed');
+      }
+      return baseBridge.callServerTool(name, args);
+    });
+    const bridge = { ...baseBridge, callServerTool };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'spending', currency: 'USD', spending: SAMPLE_SPENDING }}
+      />,
+    );
+
+    const catFilter = screen.getByLabelText('Filter by Category') as HTMLSelectElement;
+    expect(catFilter.value).toBe('');
+    fireEvent.change(catFilter, { target: { value: 'Transfer' } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Could not update spending filters: Filter fetch failed/i)).toBeInTheDocument();
+      expect(catFilter.value).toBe('');
+    });
+
+    // Window change failure rolls back to 90D, then App-level Retry re-applies 12M cleanly
+    const btn12M = screen.getByRole('button', { name: '12M' });
+    const btn90D = screen.getByRole('button', { name: '90D' });
+    fireEvent.click(btn12M);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Retry loading Spending/i })).toBeInTheDocument();
+      expect(btn90D.className).toContain('fp-btn--primary');
+      expect(btn12M.className).not.toContain('fp-btn--primary');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading Spending/i }));
+    await waitFor(() => {
+      expect(btn12M.className).toContain('fp-btn--primary');
+      expect(screen.queryByRole('button', { name: /Retry loading Spending/i })).not.toBeInTheDocument();
+      expect(screen.queryByText(/Could not update spending filters/i)).not.toBeInTheDocument();
+    });
+  });
+
   it('submits Enable Banking application_id and session_id in ConnectionsTab and resets them on connector switch', async () => {
     const bridge = makeBridge();
     render(

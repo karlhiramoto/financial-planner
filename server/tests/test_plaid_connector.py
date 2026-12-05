@@ -918,6 +918,35 @@ async def test_plaid_holdings_mixed_dates_liquidation_transient_failure_and_trun
     assert repo.list_accounts(active_only=True)[0]["balance_local"] == pytest.approx(1700.0, abs=0.05)
     assert compute_net_worth_summary(repo, currency="USD")["totals"]["brokers_usd"] == pytest.approx(1224.0, abs=0.1)
 
+    # Run 4: after full liquidation, a later transient /investments/holdings/get 500 MUST NOT freeze
+    # the cash balance at 1700.0 just because an older historical date still had non-zero holdings!
+    def run4_after_liquidation_500(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "tfsa_1",
+                            "name": "Wealthsimple TFSA",
+                            "type": "investment",
+                            "subtype": "tfsa",
+                            "balances": {"current": 2100.0, "iso_currency_code": "CAD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": "cur_4", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            return _json_response({"error_code": "INTERNAL_SERVER_ERROR", "error_message": "transient"}, status_code=500)
+        raise AssertionError(req.url.path)
+
+    res4 = await PlaidConnector(secrets, http_transport=httpx.MockTransport(run4_after_liquidation_500)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res4.status == "ok"
+    assert repo.list_accounts(active_only=True)[0]["balance_local"] == pytest.approx(2100.0, abs=0.05)
+
 
 @pytest.mark.asyncio
 async def test_plaid_start_link_does_not_mutate_config_prematurely_and_poll_guards(tmp_path: Path) -> None:
@@ -1008,3 +1037,593 @@ async def test_plaid_start_link_does_not_mutate_config_prematurely_and_poll_guar
             )
         assert exc_u.value.retryable is True
 
+
+@pytest.mark.asyncio
+async def test_plaid_preserves_manual_category_lock_when_pending_transaction_posts(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "ledger.db")
+    repo.upsert_fx_rate("2026-12-02", "EUR", "USD", 1.10, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "secret", SYNTH_PROD_SECRET)
+    inst_id = "plaid_lock_bank"
+    secrets.set_secret(inst_id, "access_token", SYNTH_ACCESS_TOKEN)
+    repo.upsert_institution(
+        {
+            "id": inst_id,
+            "name": "Lock Test Bank",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "config_json": json.dumps({"environment": "production"}),
+        }
+    )
+
+    acct_payload = {
+        "accounts": [
+            {
+                "account_id": "plaid_chk_lock",
+                "name": "Checking",
+                "mask": "1111",
+                "type": "depository",
+                "subtype": "checking",
+                "balances": {"current": 1000.0, "iso_currency_code": "USD"},
+            }
+        ]
+    }
+
+    # Sync 1: import a pending transaction
+    def sync1_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(acct_payload)
+        if req.url.path == "/transactions/sync":
+            return _json_response(
+                {
+                    "added": [
+                        {
+                            "transaction_id": "tx_pend_lock",
+                            "account_id": "plaid_chk_lock",
+                            "amount": 58.0,
+                            "iso_currency_code": "USD",
+                            "date": "2026-12-01",
+                            "merchant_name": "Corner Bistro",
+                            "name": "CORNER BISTRO NYC",
+                            "pending": True,
+                            "personal_finance_category": {"primary": "GENERAL_MERCHANDISE"},
+                        }
+                    ],
+                    "modified": [],
+                    "removed": [],
+                    "next_cursor": "cur_lock_1",
+                    "has_more": False,
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    res1 = await PlaidConnector(secrets, http_transport=httpx.MockTransport(sync1_handler)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res1.status == "ok"
+    pend_rows = repo.list_transactions()
+    assert len(pend_rows) == 1
+    pend_tx_db_id = int(pend_rows[0]["id"])
+    assert pend_rows[0]["tx_type"] == "pending"
+
+    # User manually categorizes and locks the pending transaction as "Dining"
+    repo.categorize_transactions(
+        [pend_tx_db_id],
+        "Dining",
+        lock=True,
+        banking_account_types={"checking", "savings", "credit_card", "cash", "other"},
+        protected_tx_types={"buy", "sell", "dividend", "interest"},
+    )
+    locked_row = repo.list_transactions()[0]
+    assert locked_row["category"] == "Dining"
+    assert int(locked_row["category_locked"]) == 1
+    assert locked_row["tx_type"] == "pending"
+
+    # Sync 2: pending transaction posts as a new transaction_id referencing pending_transaction_id
+    def sync2_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(acct_payload)
+        if req.url.path == "/transactions/sync":
+            return _json_response(
+                {
+                    "added": [
+                        {
+                            "transaction_id": "tx_post_lock",
+                            "pending_transaction_id": "tx_pend_lock",
+                            "account_id": "plaid_chk_lock",
+                            "amount": 58.0,
+                            "iso_currency_code": "USD",
+                            "date": "2026-12-02",
+                            "merchant_name": "Corner Bistro",
+                            "name": "CORNER BISTRO NYC",
+                            "pending": False,
+                            "personal_finance_category": {"primary": "GENERAL_MERCHANDISE"},
+                        }
+                    ],
+                    "modified": [],
+                    "removed": [{"transaction_id": "tx_pend_lock"}],
+                    "next_cursor": "cur_lock_2",
+                    "has_more": False,
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    res2 = await PlaidConnector(secrets, http_transport=httpx.MockTransport(sync2_handler)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res2.status == "ok"
+
+    posted_rows = repo.list_transactions()
+    assert len(posted_rows) == 1
+    posted = posted_rows[0]
+    assert posted["external_tx_id"] == "tx_post_lock"
+    assert posted["tx_type"] == "spend"  # promoted from pending to spend!
+    assert posted["category"] == "Dining"  # manual override preserved!
+    assert int(posted["category_locked"]) == 1  # lock preserved!
+
+    # Even if a conflicting regex rule exists and categorization runs, the carried-over lock protects it!
+    from financial_planner.engines.spending import apply_categorization_and_dedup
+
+    repo.upsert_category_rule("Corner Bistro", "Shopping")
+    apply_categorization_and_dedup(repo)
+    after_rules = repo.list_transactions()[0]
+    assert after_rules["category"] == "Dining"
+    assert int(after_rules["category_locked"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_plaid_env_switch_clears_stale_state_and_blocks_mismatched_token_sync(tmp_path: Path) -> None:
+    secrets = MemorySecretStore()
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "secret", SYNTH_PROD_SECRET)
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "sandbox_secret", SYNTH_SANDBOX_SECRET)
+    http_called = False
+
+    def fail_if_called(req: httpx.Request) -> httpx.Response:
+        nonlocal http_called
+        http_called = True
+        raise AssertionError(f"Must not send mismatched-env token over HTTP: {req.url}")
+
+    mcp, runtime = create_server(
+        data_dir=tmp_path,
+        demo=False,
+        secret_store=secrets,
+        connector_overrides=[PlaidConnector(secrets, http_transport=httpx.MockTransport(fail_if_called))],
+    )
+    runtime.repo.upsert_institution(
+        {
+            "id": "switch_bank",
+            "name": "Switch Bank",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "last_synced_at": "2026-12-05T10:00:00Z",
+            "last_sync_status": "ok",
+            "config_json": json.dumps(
+                {
+                    "environment": "sandbox",
+                    "api_base_url": "https://sandbox.plaid.com",
+                    "transactions_cursor": "cur_sbox_1",
+                    "plaid_item_id": "item_sbox_1",
+                    "plaid_institution_name": "First Platypus Bank",
+                }
+            ),
+        }
+    )
+    secrets.set_secret("switch_bank", "access_token", "access-sandbox-synth-0001")
+    runtime.store_pending_plaid_auth(
+        "switch_bank",
+        link_token="link-sandbox-old",
+        environment="sandbox",
+        api_base="https://sandbox.plaid.com",
+        country_codes=["US"],
+        update_mode=False,
+        demo=False,
+    )
+
+    # Edit institution from sandbox -> production via app_add_institution
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "mode": "update",
+                "id": "switch_bank",
+                "name": "Switch Bank",
+                "connector_type": "plaid",
+                "country_group": "US",
+                "config": {"environment": "production"},
+            }
+        },
+    )
+
+    inst = runtime.repo.get_institution("switch_bank")
+    assert inst is not None
+    assert inst["config"]["environment"] == "production"
+    assert "api_base_url" not in inst["config"]
+    assert "transactions_cursor" not in inst["config"]
+    assert "plaid_item_id" not in inst["config"]
+    assert "plaid_institution_name" not in inst["config"]
+    assert inst["last_synced_at"] is None
+    assert inst["last_sync_status"] is None
+
+    # Connections status must report has_credentials=False for mismatched sandbox token in production
+    conn_res = await mcp.call_tool("get_connections_status", {})
+    inst_row = next(i for i in conn_res.structured_content["institutions"] if i["id"] == "switch_bank")
+    assert inst_row["has_credentials"] is False
+    assert inst_row["is_fresh_24h"] is False
+
+    # Connector check_health and sync must reject mismatched sandbox token BEFORE any HTTP call
+    connector = PlaidConnector(secrets, http_transport=httpx.MockTransport(fail_if_called))
+    health = await connector.check_health(inst)
+    assert health.ok is False
+    assert health.has_credentials is False
+    sync_res = await connector.sync(inst, runtime.repo)
+    assert sync_res.status == "needs_consent"
+    assert http_called is False
+
+    # Retired access-development-... tokens must also be rejected in both production and sandbox (zero HTTP calls)
+    secrets.set_secret("switch_bank", "access_token", "access-development-legacy-0001")
+    dev_health = await connector.check_health(inst)
+    assert dev_health.ok is False
+    assert dev_health.has_credentials is False
+    dev_sync = await connector.sync(inst, runtime.repo)
+    assert dev_sync.status == "needs_consent"
+    assert http_called is False
+
+    # Legacy corrupted 'development' row can also be edited back to 'production' cleanly
+    runtime.repo.upsert_institution(
+        {
+            "id": "legacy_dev_bank",
+            "name": "Legacy Dev Bank",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "config_json": json.dumps({"environment": "development", "api_base_url": "https://development.plaid.com"}),
+        }
+    )
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "mode": "update",
+                "id": "legacy_dev_bank",
+                "name": "Legacy Dev Bank",
+                "connector_type": "plaid",
+                "country_group": "US",
+                "config": {"environment": "production"},
+            }
+        },
+    )
+    fixed = runtime.repo.get_institution("legacy_dev_bank")
+    assert fixed is not None and fixed["config"]["environment"] == "production"
+
+
+@pytest.mark.asyncio
+async def test_plaid_removed_tx_unpairs_transfer_covers_inactive_acct_and_concurrency_guard(tmp_path: Path) -> None:
+    from financial_planner.engines.spending import apply_categorization_and_dedup
+
+    repo = LedgerRepository(tmp_path / "plaid_transfers.db")
+    repo.upsert_fx_rate("2026-12-03", "EUR", "USD", 1.10, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "secret", SYNTH_PROD_SECRET)
+
+    inst_id = "plaid_xfer_bank"
+    secrets.set_secret(inst_id, "access_token", SYNTH_ACCESS_TOKEN)
+    repo.upsert_institution(
+        {
+            "id": inst_id,
+            "name": "Plaid Xfer Bank",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "config_json": json.dumps({"environment": "production"}),
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "other_bank",
+            "name": "Other Bank",
+            "connector_type": "manual",
+            "country_group": "US",
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "other_bank:chk",
+            "institution_id": "other_bank",
+            "name": "Other Checking",
+            "account_type": "checking",
+            "currency": "USD",
+            "balance_local": 5000.0,
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "other_bank:chk",
+            "external_tx_id": "other_leg_1",
+            "booking_date": "2026-12-02",
+            "amount_local": 500.0,
+            "currency": "USD",
+            "amount_usd": 500.0,
+            "amount_eur": 454.55,
+            "merchant": "Transfer From Plaid",
+            "description": "ACH In",
+            "category": "Uncategorized",
+            "tx_type": "income",
+            "source": "manual",
+        }
+    )
+
+    # Sync 1: two accounts (checking + savings), checking has -500 transfer leg AND self-referential pending_transaction_id
+    def sync1(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "chk_1",
+                            "name": "Checking",
+                            "type": "depository",
+                            "subtype": "checking",
+                            "balances": {"current": 2000.0, "iso_currency_code": "USD"},
+                        },
+                        {
+                            "account_id": "sav_2",
+                            "name": "Savings",
+                            "type": "depository",
+                            "subtype": "savings",
+                            "balances": {"current": 1000.0, "iso_currency_code": "USD"},
+                        },
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response(
+                {
+                    "added": [
+                        {
+                            "transaction_id": "tx_xfer_leg",
+                            "account_id": "chk_1",
+                            "amount": 500.0,
+                            "iso_currency_code": "USD",
+                            "date": "2026-12-02",
+                            "merchant_name": "Transfer To Other",
+                            "name": "ACH OUT",
+                            "pending": False,
+                        },
+                        {
+                            "transaction_id": "tx_self_pend",
+                            "pending_transaction_id": "tx_self_pend",
+                            "account_id": "chk_1",
+                            "amount": 15.0,
+                            "iso_currency_code": "USD",
+                            "date": "2026-12-02",
+                            "merchant_name": "Coffee",
+                            "name": "Coffee",
+                            "pending": False,
+                        },
+                        {
+                            "transaction_id": "tx_on_closed_sav",
+                            "account_id": "sav_2",
+                            "amount": 25.0,
+                            "iso_currency_code": "USD",
+                            "date": "2026-12-01",
+                            "merchant_name": "Savings Fee",
+                            "name": "Savings Fee",
+                            "pending": False,
+                        },
+                    ],
+                    "modified": [],
+                    "removed": [],
+                    "next_cursor": "cur_xf_1",
+                    "has_more": False,
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    res1 = await PlaidConnector(secrets, http_transport=httpx.MockTransport(sync1)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res1.status == "ok"
+    assert "tx_self_pend" in {t["external_tx_id"] for t in repo.list_transactions()}
+
+    # Pair internal transfer between chk_1 (-500) and other_bank:chk (+500)
+    dedup = apply_categorization_and_dedup(repo)
+    assert dedup["transfers_paired"] >= 1
+    other_leg = next(t for t in repo.list_transactions() if t["external_tx_id"] == "other_leg_1")
+    assert int(other_leg["is_internal_transfer"]) == 1
+    assert other_leg["transfer_pair_tx_id"] is not None
+
+    # Sync 2: sav_2 disappears (deactivated) while BOTH tx_xfer_leg AND tx_on_closed_sav are removed
+    def sync2(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "chk_1",
+                            "name": "Checking",
+                            "type": "depository",
+                            "subtype": "checking",
+                            "balances": {"current": 2500.0, "iso_currency_code": "USD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response(
+                {
+                    "added": [],
+                    "modified": [],
+                    "removed": [
+                        {"transaction_id": "tx_xfer_leg"},
+                        {"transaction_id": "tx_on_closed_sav"},
+                    ],
+                    "next_cursor": "cur_xf_2",
+                    "has_more": False,
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    res2 = await PlaidConnector(secrets, http_transport=httpx.MockTransport(sync2)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res2.status == "ok"
+    ext_ids = {t["external_tx_id"] for t in repo.list_transactions()}
+    assert "tx_xfer_leg" not in ext_ids
+    assert "tx_on_closed_sav" not in ext_ids  # removed even though sav_2 was deactivated!
+    surviving_other = next(t for t in repo.list_transactions() if t["external_tx_id"] == "other_leg_1")
+    assert int(surviving_other["is_internal_transfer"]) == 0  # un-paired cleanly!
+    assert surviving_other["transfer_pair_tx_id"] is None
+
+    # Sync 3: concurrent re-link from empty expected_item_id -> 'item_new_2' mid-sync MUST discard stale commit
+    def sync3_raced(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            # Simulate concurrent re-link writing plaid_item_id + rotating access_token while sync is in-flight
+            with repo.immediate_transaction() as conn:
+                conn.execute(
+                    "UPDATE institutions SET config_json = ? WHERE id = ?",
+                    (json.dumps({"environment": "production", "plaid_item_id": "item_new_2"}), inst_id),
+                )
+            secrets.set_secret(inst_id, "access_token", "access-production-synth-rotated")
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "chk_1",
+                            "name": "Stale Balance",
+                            "type": "depository",
+                            "subtype": "checking",
+                            "balances": {"current": 99999.0, "iso_currency_code": "USD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response(
+                {"added": [], "modified": [], "removed": [], "next_cursor": "cur_stale", "has_more": False}
+            )
+        raise AssertionError(req.url.path)
+
+    res3 = await PlaidConnector(secrets, http_transport=httpx.MockTransport(sync3_raced)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res3.status == "error"
+    assert "discarded stale sync results" in (res3.error or "")
+    inst_after = repo.get_institution(inst_id)
+    assert inst_after is not None and "transactions_cursor" not in inst_after["config"]
+
+
+@pytest.mark.asyncio
+async def test_plaid_stalled_cursor_breaks_early_and_lease_releases_on_credential_error(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "plaid_stalled.db")
+    secrets = MemorySecretStore()
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "secret", SYNTH_PROD_SECRET)
+    inst_id = "stalled_bank"
+    secrets.set_secret(inst_id, "access_token", SYNTH_ACCESS_TOKEN)
+    repo.upsert_institution(
+        {
+            "id": inst_id,
+            "name": "Stalled Bank",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "config_json": json.dumps({"environment": "production", "transactions_cursor": "cur_same"}),
+        }
+    )
+    sync_calls = 0
+
+    def stalled_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal sync_calls
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "a1",
+                            "name": "Checking",
+                            "type": "depository",
+                            "subtype": "checking",
+                            "balances": {"current": 100.0, "iso_currency_code": "USD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            sync_calls += 1
+            return _json_response(
+                {"added": [], "modified": [], "removed": [], "next_cursor": "cur_same", "has_more": True}
+            )
+        raise AssertionError(req.url.path)
+
+    res = await PlaidConnector(secrets, http_transport=httpx.MockTransport(stalled_handler)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res.status == "ok"
+    assert sync_calls == 1  # broke immediately instead of looping 50 times!
+    assert any("without advancing next_cursor" in w for w in res.warnings)
+
+    # Verify app_plaid_complete_link releases lease if secret store throws during resolve_plaid_credentials
+    class FlakySecrets(MemorySecretStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_next = False
+
+        def get_secret(self, connector_id: str, field: str) -> str | None:
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("transient keyring failure")
+            return super().get_secret(connector_id, field)
+
+    flaky = FlakySecrets()
+    flaky.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
+    flaky.set_secret(SHARED_PLAID_SECRET_ID, "secret", SYNTH_PROD_SECRET)
+    mcp, runtime = create_server(
+        data_dir=tmp_path / "srv",
+        demo=False,
+        secret_store=flaky,
+        connector_overrides=[
+            PlaidConnector(
+                flaky,
+                http_transport=httpx.MockTransport(
+                    lambda req: _json_response(
+                        {
+                            "link_sessions": [
+                                {
+                                    "finished_at": "2026-12-05T10:00:00Z",
+                                    "exit": None,
+                                    "results": {"item_add_results": [{"public_token": SYNTH_PUBLIC_TOKEN}]},
+                                }
+                            ]
+                        }
+                        if req.url.path == "/link/token/get"
+                        else {"access_token": SYNTH_ACCESS_TOKEN, "item_id": "item_recovered"}
+                    )
+                ),
+            )
+        ],
+    )
+    runtime.repo.upsert_institution(
+        {
+            "id": "flaky_bank",
+            "name": "Flaky Bank",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "config_json": json.dumps({"environment": "production"}),
+        }
+    )
+    runtime.store_pending_plaid_auth(
+        "flaky_bank",
+        link_token="link-production-flaky",
+        environment="production",
+        api_base="https://production.plaid.com",
+        country_codes=["US"],
+        update_mode=False,
+        demo=False,
+    )
+    flaky.fail_next = True
+    with pytest.raises(Exception, match="transient keyring failure"):
+        await mcp.call_tool("app_plaid_complete_link", {"institution_id": "flaky_bank"})
+
+    # Lease must have been released so immediate retry succeeds!
+    ok_res = await mcp.call_tool("app_plaid_complete_link", {"institution_id": "flaky_bank"})
+    assert ok_res.structured_content["status"] == "linked"

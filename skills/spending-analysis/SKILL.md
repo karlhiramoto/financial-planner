@@ -16,7 +16,7 @@ description: >-
 - **Local-First Analysis:** Always run `analyze_spending` on the local SQLite ledger first without triggering remote network syncs unless the user explicitly asks for fresh bank data.
 - **Country / VPN Partitioning:** If the user requests a fresh banking sync, verify their VPN country group first:
   - **Enable Banking (EU/Spain PSD2):** Run `sync_sources(country="ES")` (or `EU`) while on an **ES/EU VPN**. Remind the user to renew 180-day SCA consent whenever `< 14 days` remain.
-  - **Plaid / SimpleFIN Bridge (US/CA Banks & Credit Cards):** Run `sync_sources(country="US")` while on a **US VPN**. If a Plaid bank reports `ITEM_LOGIN_REQUIRED`, remind the user to click **Repair / Re-Link** in **Update Mode** so it repairs the existing Item without consuming another Trial slot.
+  - **Plaid / SimpleFIN Bridge (US/CA Banks & Credit Cards):** Run `sync_sources(country="US")` while on a **US VPN** (or `sync_sources(country="CA")` on a **CA VPN**). If a Plaid bank reports `ITEM_LOGIN_REQUIRED`, remind the user to click **Repair / Re-Link** in **Update Mode** so it repairs the existing Item without consuming another Trial slot.
 - **Deterministic Math Only:** Never compute burn rates, FX conversions, or savings rates mentally; always rely on `analyze_spending`.
 
 ## Procedure
@@ -35,5 +35,5 @@ description: >-
   - Break down top spending categories (total, monthly average, share %) and USD vs. EUR currency exposure.
   - List detected **recurring monthly and annual subscriptions/bills** with their annualized cost.
 - **Categorization Cleanup:**
-  - If notable `Uncategorized` spend exists, suggest clean regex patterns the user can save directly in the **Spending** tab's inline Category Rule editor.
+  - If notable `Uncategorized` spend exists (`uncategorized_summary` / `uncategorized_groups`), highlight the top uncategorized merchant groups and suggest clean categories and case-insensitive regex patterns the user can apply directly in the **Spending** tab's **Uncategorized Spending Triage** panel (**Save Rule** for recurring merchants, **Only These** or inline per-row dropdown for one-off manual overrides, or **Transfer** to exclude unmatched external transfers). Remind the user they can also preview matches (**Test**), edit, or delete rules inline.
 - **Disclaimer:** Remind the user that figures reflect synced local statements/transactions and cached FX rates; review uncategorized items and internal transfer pairs before budgeting or tax filing.

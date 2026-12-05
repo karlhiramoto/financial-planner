@@ -698,7 +698,11 @@ export function getInstitutionLinkingGuide(
       const sandboxSecretValid = sharedPlaid?.sandbox_secret_valid ?? false;
       const configuredGroups = new Set((ctx.countryGroupCodes || []).map((c) => c.trim().toUpperCase()));
       const hasCaGroup = configuredGroups.has('CA');
-      const plaidSyncLabel = country === 'CA' ? 'Sync CA' : 'Sync US';
+      const plaidSyncLabel =
+        country === 'CA' ? 'Sync CA' : country === 'GLOBAL' ? 'Sync GLOBAL' : 'Sync US';
+      const singleInvalid =
+        (hasClientId && sharedPlaid?.client_id_valid === false) ||
+        (hasSecret && sharedPlaid?.secret_valid === false);
 
       const sharedCredStep: GuideSegment[] = plaidProdReady
         ? [
@@ -726,22 +730,34 @@ export function getInstitutionLinkingGuide(
                 { code: 'plaid:client_id' },
                 ' and ',
                 { code: 'plaid:secret' },
-                ' are stored in OS Keyring, but one value failed format validation — re-save both from ',
+                ' are stored in OS Keyring, but one or both values failed format validation — re-save both from ',
                 { strong: 'Plaid Dashboard → Developers → Keys' },
                 ' using the Pre-fill shortcuts below.',
               ]
             : hasClientId || hasSecret
-              ? [
-                  'Finish shared Plaid setup: ',
-                  { code: hasClientId ? 'plaid:client_id' : 'plaid:secret' },
-                  ' is already stored — save ',
-                  { code: hasClientId ? 'plaid:secret' : 'plaid:client_id' },
-                  ' in ',
-                  { strong: 'Store API Token in OS Keyring' },
-                  ' (copy from ',
-                  { strong: 'Plaid Dashboard → Developers → Keys' },
-                  ').',
-                ]
+              ? singleInvalid
+                ? [
+                    'Shared ',
+                    { code: hasClientId ? 'plaid:client_id' : 'plaid:secret' },
+                    ' is stored in OS Keyring but failed format validation — re-save ',
+                    { code: hasClientId ? 'plaid:client_id' : 'plaid:secret' },
+                    ' and save ',
+                    { code: hasClientId ? 'plaid:secret' : 'plaid:client_id' },
+                    ' from ',
+                    { strong: 'Plaid Dashboard → Developers → Keys' },
+                    ' using the Pre-fill shortcuts below.',
+                  ]
+                : [
+                    'Finish shared Plaid setup: ',
+                    { code: hasClientId ? 'plaid:client_id' : 'plaid:secret' },
+                    ' is already stored — save ',
+                    { code: hasClientId ? 'plaid:secret' : 'plaid:client_id' },
+                    ' in ',
+                    { strong: 'Store API Token in OS Keyring' },
+                    ' (copy from ',
+                    { strong: 'Plaid Dashboard → Developers → Keys' },
+                    ').',
+                  ]
               : [
                   'Sign up for a free ',
                   { strong: 'Plaid Trial Plan' },
@@ -756,39 +772,78 @@ export function getInstitutionLinkingGuide(
                   '.',
                 ];
 
-      const countryStepSegments: GuideSegment[] = hasCaGroup
-        ? [
-            'Pick a per-bank slug (e.g. ',
-            { code: 'chase_us' },
-            ' or ',
-            { code: 'amex_us' },
-            '), set Country / VPN Group to ',
-            { code: 'US' },
-            ' (or ',
-            { code: 'CA' },
-            '), choose ',
-            { code: 'production' },
-            ' (includes the free Trial plan) or ',
-            { code: 'sandbox' },
-            ', and click ',
-            { strong: saveAction },
-            ' above.',
-          ]
-        : [
-            'Pick a per-bank slug (e.g. ',
-            { code: 'chase_us' },
-            ' or ',
-            { code: 'amex_us' },
-            '), set Country / VPN Group to ',
-            { code: 'US' },
-            ', choose ',
-            { code: 'production' },
-            ' (includes the free Trial plan) or ',
-            { code: 'sandbox' },
-            ', and click ',
-            { strong: saveAction },
-            ' above.',
-          ];
+      const countryStepSegments: GuideSegment[] = ctx.isEditing
+        ? hasCaGroup
+          ? [
+              'Verify Country / VPN Group (',
+              { code: 'US' },
+              ' or ',
+              { code: 'CA' },
+              ') and Plaid Environment (',
+              { code: 'production' },
+              ' or ',
+              { code: 'sandbox' },
+              '), then click ',
+              { strong: saveAction },
+              ' if you updated any settings above.',
+            ]
+          : [
+              'Verify Country / VPN Group (',
+              { code: 'US' },
+              ') and Plaid Environment (',
+              { code: 'production' },
+              ' or ',
+              { code: 'sandbox' },
+              '), then click ',
+              { strong: saveAction },
+              ' if you updated any settings above.',
+            ]
+        : hasCaGroup
+          ? [
+              'Pick a per-bank slug (e.g. ',
+              { code: 'chase_us' },
+              ' or ',
+              { code: 'amex_us' },
+              '), set Country / VPN Group to ',
+              { code: 'US' },
+              ' (or ',
+              { code: 'CA' },
+              '), choose ',
+              { code: 'production' },
+              ' (includes the free Trial plan) or ',
+              { code: 'sandbox' },
+              ', and click ',
+              { strong: saveAction },
+              ' above.',
+            ]
+          : [
+              'Pick a per-bank slug (e.g. ',
+              { code: 'chase_us' },
+              ' or ',
+              { code: 'amex_us' },
+              '), set Country / VPN Group to ',
+              { code: 'US' },
+              ', choose ',
+              { code: 'production' },
+              ' (includes the free Trial plan) or ',
+              { code: 'sandbox' },
+              ', and click ',
+              { strong: saveAction },
+              ' above.',
+            ];
+
+      const plaidCountryHint: GuideSegment[] | undefined =
+        country !== 'US' && country !== 'CA' && country !== 'GLOBAL'
+          ? hasCaGroup
+            ? [
+                'Plaid banks typically belong in ',
+                { code: 'US' },
+                ' or ',
+                { code: 'CA' },
+                ' — switch Country / VPN Group above if this bank uses a US/CA VPN.',
+              ]
+            : usCountryHint
+          : undefined;
 
       return {
         connectorType,
@@ -804,7 +859,9 @@ export function getInstitutionLinkingGuide(
             { strong: 'Linked Financial Institutions' },
             ' above and click ',
             { strong: 'Connect Plaid' },
-            ' to open ',
+            ' (or ',
+            { strong: 'Repair / Re-Link' },
+            ') to open ',
             { strong: 'Plaid Hosted Link' },
             ' in your browser, sign in at your bank, and click ',
             { strong: '2. Complete Link' },
@@ -839,7 +896,7 @@ export function getInstitutionLinkingGuide(
             status: hasSandboxSecret ? (sandboxSecretValid ? 'set' : 'stored') : undefined,
           },
         ],
-        countryHint: country !== 'US' && country !== 'CA' && country !== 'GLOBAL' ? usCountryHint : undefined,
+        countryHint: plaidCountryHint,
         reservedSlugWarning,
         safetyNote: {
           tone: 'info',

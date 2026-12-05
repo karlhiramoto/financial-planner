@@ -32,6 +32,7 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 from keyring.errors import PasswordDeleteError
 from mcp.types import TextContent
+from pydantic import StrictBool, StrictInt
 
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.enable_banking import (
@@ -64,6 +65,8 @@ from .connectors.plaid import (
     PlaidLinkCompletionError,
     exchange_plaid_public_token,
     get_shared_plaid_status,
+    is_canonical_plaid_origin,
+    plaid_access_token_matches_environment,
     poll_plaid_hosted_link,
     resolve_plaid_credentials,
     start_plaid_hosted_link,
@@ -97,7 +100,16 @@ from .engines.drawdown import simulate_retirement_drawdown as compute_retirement
 from .engines.net_worth import compute_net_worth_summary
 from .engines.real_estate import get_real_estate_summary as compute_real_estate_summary
 from .engines.rebalancer import compute_rebalancing_plan
-from .engines.spending import analyze_spending as compute_spending_analysis
+from .engines.spending import (
+    ALLOWED_RULE_TX_TYPES,
+    BANKING_ACCOUNT_TYPES,
+    BROKERAGE_PROTECTED_TX_TYPES,
+    analyze_spending as compute_spending_analysis,
+    apply_categorization_and_dedup,
+    compile_safe_category_regex,
+    preview_category_rule as compute_category_rule_preview,
+    reset_rule_matched_transactions,
+)
 from .engines.tax_planner import (
     analyze_tax_loss_harvesting as compute_tax_loss_harvesting,
     simulate_tax_plan as compute_tax_plan_simulation,
@@ -118,7 +130,7 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 4
+SERVER_API_VERSION = 5
 
 ALLOWED_CONNECTOR_TYPES = {
     "ibkr_flex",
@@ -916,7 +928,7 @@ def _resolve_spending_window(
     e_clean = str(end_date).strip() if isinstance(end_date, str) and end_date.strip() else None
     if s_clean is not None or e_clean is not None:
         return s_clean, e_clean
-    win = str(window or "90D").strip().upper()
+    win = ((str(window).strip() if window is not None else "") or "90D").upper()
     if win not in SPENDING_WINDOW_DAYS:
         raise ValueError(
             f"Unsupported spending window '{win}'. Expected one of {list(SPENDING_WINDOW_DAYS.keys())}."
@@ -948,15 +960,17 @@ def _credentials_present(
         return secrets.has_secret(inst_id, "access_url") or secrets.has_secret(inst_id, "setup_token")
     if connector_type == "plaid":
         try:
+            env = validate_plaid_environment(cfg.get("environment"))
             cid, sec, access_tok = resolve_plaid_credentials(
                 secrets,
                 inst_id,
                 cfg,
+                environment=env,
                 shared_client_id=shared_plaid_client_id,
                 shared_secret=shared_plaid_secret,
                 shared_sandbox_secret=shared_plaid_sandbox_secret,
             )
-            if not access_tok:
+            if not plaid_access_token_matches_environment(access_tok, env):
                 return False
             validate_plaid_client_id(cid)
             validate_plaid_secret(sec)
@@ -1202,6 +1216,7 @@ def create_server(
                 include_pending=False,
                 run_pipeline=True,
                 transaction_limit=100,
+                uncategorized_group_limit=25,
             )
         elif tab == "real_estate":
             structured["real_estate"] = compute_real_estate_summary(
@@ -1345,6 +1360,7 @@ def create_server(
             include_pending=include_pending,
             run_pipeline=True,
             transaction_limit=25,
+            uncategorized_group_limit=15,
         )
 
     @mcp.tool(name="get_real_estate_summary", title="Get Real Estate & Mortgage Analytics")
@@ -1615,6 +1631,12 @@ def create_server(
             raw_window = f.get("window")
             if raw_window is not None and not isinstance(raw_window, str):
                 raise ValueError("window must be a string.")
+            raw_category = f.get("category")
+            if raw_category is not None and not isinstance(raw_category, str):
+                raise ValueError("category must be a string.")
+            category_filter = raw_category.strip() if isinstance(raw_category, str) and raw_category.strip() else None
+            if category_filter is not None and len(category_filter) > 80:
+                raise ValueError("category must be <= 80 characters.")
             s_start, s_end = _resolve_spending_window(
                 raw_window,
                 start_date=raw_start,
@@ -1628,6 +1650,8 @@ def create_server(
                 include_pending=include_pending,
                 run_pipeline=True,
                 transaction_limit=250,
+                category_filter=category_filter,
+                uncategorized_group_limit=50,
             )
         elif tab == "real_estate":
             raw_prop_id = f.get("property_id")
@@ -1886,11 +1910,24 @@ def create_server(
                         cleaned_cfg[k] = v
 
             # Validate per-key types, URLs, and host constraints eagerly at save time
-            plaid_env_for_url = (
-                validate_plaid_environment(cleaned_cfg.get("environment"))
-                if connector_type == "plaid"
-                else DEFAULT_PLAID_ENVIRONMENT
-            )
+            plaid_env_changed = False
+            plaid_env_for_url = DEFAULT_PLAID_ENVIRONMENT
+            if connector_type == "plaid":
+                plaid_env_for_url = validate_plaid_environment(cleaned_cfg.get("environment"))
+                if existing is not None:
+                    prev_raw_env = (
+                        str((existing.get("config") or {}).get("environment") or DEFAULT_PLAID_ENVIRONMENT)
+                        .strip()
+                        .lower()
+                        or DEFAULT_PLAID_ENVIRONMENT
+                    )
+                    plaid_env_changed = prev_raw_env != plaid_env_for_url
+                    if plaid_env_changed:
+                        if "api_base_url" not in raw_cfg and is_canonical_plaid_origin(cleaned_cfg.get("api_base_url")):
+                            cleaned_cfg.pop("api_base_url", None)
+                        cleaned_cfg.pop("transactions_cursor", None)
+                        cleaned_cfg.pop("plaid_item_id", None)
+                        cleaned_cfg.pop("plaid_institution_name", None)
             for url_key in ("mcp_url", "base_url", "api_base_url", "oauth_token_url", "redirect_url"):
                 if cleaned_cfg.get(url_key):
                     if connector_type == "enable_banking" and url_key == "api_base_url":
@@ -1948,11 +1985,6 @@ def create_server(
                 cleaned_cfg.pop("session_id", None)
 
             if connector_type == "plaid":
-                prev_env = (
-                    validate_plaid_environment((existing.get("config") or {}).get("environment"))
-                    if existing is not None
-                    else None
-                )
                 cleaned_cfg["environment"] = plaid_env_for_url
                 if "country_codes" in cleaned_cfg:
                     raw_cc = cleaned_cfg["country_codes"]
@@ -1961,8 +1993,6 @@ def create_server(
                         cleaned_cfg["country_codes"] = validate_plaid_country_codes(parsed_cc)
                     else:
                         cleaned_cfg["country_codes"] = validate_plaid_country_codes(raw_cc)
-                if prev_env is not None and prev_env != plaid_env_for_url:
-                    cleaned_cfg.pop("transactions_cursor", None)
 
             require_vpn = (
                 explicit_vpn
@@ -1999,6 +2029,19 @@ def create_server(
                 conn=conn,
                 preserve_null_portal_url=("portal_url" not in payload),
             )
+            if plaid_env_changed:
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET last_synced_at = NULL,
+                        last_sync_status = NULL,
+                        last_sync_error = NULL
+                    WHERE id = ?
+                    """,
+                    (raw_id,),
+                )
+        if plaid_env_changed:
+            runtime.clear_pending_plaid_auth(raw_id, demo=runtime.demo)
         return {"status": "saved", "institution_id": raw_id}
 
     @_app_tool("app_toggle_institution")
@@ -2483,7 +2526,10 @@ def create_server(
 
         cfg = dict(inst.get("config") or {})
         env = validate_plaid_environment(environment or cfg.get("environment"))
-        api_base = validate_plaid_api_base(cfg.get("api_base_url"), environment=env)
+        raw_api_base = cfg.get("api_base_url")
+        if is_canonical_plaid_origin(raw_api_base):
+            raw_api_base = None
+        api_base = validate_plaid_api_base(raw_api_base, environment=env)
         cg = str(inst.get("country_group") or "US").strip().upper()
         default_codes = ["CA"] if cg == "CA" else ["US"]
         resolved_codes = validate_plaid_country_codes(
@@ -2510,15 +2556,11 @@ def create_server(
                     f"Cannot run Plaid Update Mode in '{env}': '{clean_id}' is currently linked in '{existing_env}'. "
                     "Switch back to the linked environment or uncheck Update Mode to link a new Item."
                 )
-            if env == "production" and existing_access_token.startswith("access-sandbox-"):
+            if not plaid_access_token_matches_environment(existing_access_token, env):
                 raise ValueError(
-                    f"Stored access_token for '{clean_id}' is a sandbox token and cannot be repaired in 'production'. "
-                    "Switch to 'sandbox' or uncheck Update Mode to link a new production Item."
-                )
-            if env == "sandbox" and existing_access_token.startswith("access-production-"):
-                raise ValueError(
-                    f"Stored access_token for '{clean_id}' is a production token and cannot be repaired in 'sandbox'. "
-                    "Switch to 'production' or uncheck Update Mode to link a new sandbox Item."
+                    f"Stored access_token for '{clean_id}' does not match Plaid environment '{env}' "
+                    "(or uses Plaid's retired 'development' environment). "
+                    "Switch to the matching environment or uncheck Update Mode to link a new Item."
                 )
 
         link_res = await start_plaid_hosted_link(
@@ -2585,7 +2627,10 @@ def create_server(
                 inferred_env = "production"
             else:
                 inferred_env = validate_plaid_environment(cfg.get("environment"))
-            api_base = validate_plaid_api_base(cfg.get("api_base_url"), environment=inferred_env)
+            raw_api_base = cfg.get("api_base_url")
+            if is_canonical_plaid_origin(raw_api_base):
+                raw_api_base = None
+            api_base = validate_plaid_api_base(raw_api_base, environment=inferred_env)
             client_id, secret, _ = resolve_plaid_credentials(
                 target_secrets, clean_id, cfg, environment=inferred_env
             )
@@ -2611,7 +2656,10 @@ def create_server(
                 target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
                 latest_cfg = json.loads(row["config_json"] or "{}")
                 prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-                prev_env = str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                prev_env = (
+                    str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                    or DEFAULT_PLAID_ENVIRONMENT
+                )
                 new_item_id = str(exchanged.get("item_id") or "").strip()
                 item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (inferred_env != prev_env)
                 latest_cfg["environment"] = inferred_env
@@ -2622,6 +2670,8 @@ def create_server(
                 if item_changed:
                     latest_cfg.pop("transactions_cursor", None)
                     latest_cfg.pop("plaid_institution_name", None)
+                if inferred_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
+                    latest_cfg.pop("api_base_url", None)
                 conn.execute(
                     """
                     UPDATE institutions
@@ -2643,17 +2693,16 @@ def create_server(
             }
 
         pending, lease_token = runtime.acquire_pending_plaid_auth(clean_id, demo=mode_demo)
-        pending_env = str(pending["environment"])
-        pending_api_base = str(pending["api_base"])
-        pending_update_mode = bool(pending["update_mode"])
-        client_id, secret, _ = resolve_plaid_credentials(
-            target_secrets, clean_id, cfg, environment=pending_env
-        )
-        if not client_id or not secret:
-            runtime.release_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
-            raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
-
         try:
+            pending_env = str(pending["environment"])
+            pending_api_base = str(pending["api_base"])
+            pending_update_mode = bool(pending["update_mode"])
+            client_id, secret, _ = resolve_plaid_credentials(
+                target_secrets, clean_id, cfg, environment=pending_env
+            )
+            if not client_id or not secret:
+                raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
+
             poll_res = await poll_plaid_hosted_link(
                 client_id,
                 secret,
@@ -2715,7 +2764,10 @@ def create_server(
             target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
             latest_cfg = json.loads(row["config_json"] or "{}")
             prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-            prev_env = str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+            prev_env = (
+                str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                or DEFAULT_PLAID_ENVIRONMENT
+            )
             new_item_id = str(exchanged.get("item_id") or "").strip()
             item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (pending_env != prev_env)
             latest_cfg["environment"] = pending_env
@@ -2731,6 +2783,8 @@ def create_server(
                 latest_cfg.pop("plaid_institution_name", None)
             if item_changed:
                 latest_cfg.pop("transactions_cursor", None)
+            if pending_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
+                latest_cfg.pop("api_base_url", None)
             conn.execute(
                 """
                 UPDATE institutions
@@ -2777,41 +2831,234 @@ def create_server(
         runtime.secrets.set_secret(clean_conn, clean_field, clean_val)
         return {"status": "stored", "connector_id": clean_conn, "field": clean_field, "has_credentials": True}
 
-    @_app_tool("app_update_category_rule")
-    def app_update_category_rule(pattern: str, category: str, tx_type: str | None = None) -> dict[str, Any]:
-        """Persist a transaction categorization rule eagerly from the UI."""
-        clean_pattern = pattern.strip()
-        clean_category = category.strip()
-        if not clean_pattern or not clean_category:
-            raise ValueError("pattern and category cannot be empty.")
-        if len(clean_pattern) > 200:
-            raise ValueError("pattern must be <= 200 characters.")
-        try:
-            re.compile(clean_pattern, re.IGNORECASE)
-        except re.error as exc:
-            raise ValueError(f"Invalid regex pattern '{clean_pattern}': {exc}") from exc
-        allowed_rule_tx_types = {
-            "spend",
-            "income",
-            "transfer",
-            "fx_conversion",
-            "fee",
-            "tax",
-            "property_expense",
-            "rent",
-        }
-        clean_tx_type = tx_type.strip().lower() if isinstance(tx_type, str) and tx_type.strip() else None
-        if clean_tx_type is not None and clean_tx_type not in allowed_rule_tx_types:
+    _SQLITE_MAX_INT64 = (1 << 63) - 1
+
+    def _validate_category_label(raw: str) -> str:
+        if not isinstance(raw, str):
+            raise ValueError("category must be a string.")
+        clean = raw.strip()
+        if not clean:
+            raise ValueError("category cannot be empty.")
+        if len(clean) > 80:
+            raise ValueError("category must be <= 80 characters.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+            raise ValueError("category cannot contain control characters.")
+        if clean.lower() == "__custom__":
+            raise ValueError("category '__custom__' is reserved.")
+        if clean.lower() == "uncategorized":
+            return "Uncategorized"
+        return clean
+
+    def _validate_rule_tx_type(tx_type: str | None) -> str | None:
+        if tx_type is None:
+            return None
+        if not isinstance(tx_type, str):
+            raise ValueError("tx_type must be a string or null.")
+        clean = tx_type.strip().lower()
+        if not clean:
+            return None
+        if clean not in ALLOWED_RULE_TX_TYPES:
             raise ValueError(
-                f"Unsupported tx_type '{clean_tx_type}' for category rule. "
-                f"Allowed values: {sorted(allowed_rule_tx_types)}."
+                f"Unsupported tx_type '{clean}' for category rule. "
+                f"Allowed values: {sorted(ALLOWED_RULE_TX_TYPES)}."
             )
-        rule_id = runtime.repo.upsert_category_rule(
-            pattern=clean_pattern,
-            category=clean_category,
-            tx_type=clean_tx_type,
+        return clean
+
+    @_app_tool("app_update_category_rule")
+    def app_update_category_rule(
+        pattern: str,
+        category: str,
+        tx_type: str | None = None,
+        rule_id: StrictInt | None = None,
+        priority: StrictInt | None = None,
+        enabled: StrictBool = True,
+    ) -> dict[str, Any]:
+        """Persist or edit a transaction categorization rule eagerly from the UI and re-categorize banking rows."""
+        if not isinstance(pattern, str):
+            raise ValueError("pattern must be a string.")
+        clean_pattern = pattern.strip()
+        if not clean_pattern:
+            raise ValueError("pattern and category cannot be empty.")
+        clean_category = _validate_category_label(category)
+        if clean_category == "Uncategorized":
+            raise ValueError("Category rules cannot target 'Uncategorized'. Delete or disable conflicting rules instead.")
+        compile_safe_category_regex(clean_pattern)
+        clean_tx_type = _validate_rule_tx_type(tx_type)
+
+        if rule_id is not None and (
+            isinstance(rule_id, bool) or not isinstance(rule_id, int) or not (1 <= rule_id <= _SQLITE_MAX_INT64)
+        ):
+            raise ValueError("rule_id must be a positive 64-bit integer.")
+        if priority is not None and (
+            isinstance(priority, bool) or not isinstance(priority, int) or not (1 <= priority <= 10000)
+        ):
+            raise ValueError("priority must be an integer between 1 and 10000.")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean.")
+
+        target_repo = runtime.repo
+        with target_repo.immediate_transaction() as conn:
+            saved_id, prev = target_repo.save_category_rule(
+                pattern=clean_pattern,
+                category=clean_category,
+                tx_type=clean_tx_type,
+                priority=priority,
+                rule_id=rule_id,
+                enabled=enabled,
+                conn=conn,
+            )
+            eff_priority = (
+                int(prev["priority"])
+                if (prev is not None and priority is None)
+                else (priority if priority is not None else 100)
+            )
+            eff_property_id = (
+                prev.get("property_id")
+                if (prev is not None and clean_tx_type in {"property_expense", "rent"})
+                else None
+            )
+            if prev is not None and bool(prev.get("enabled", 1)) and (
+                str(prev.get("pattern") or "") != clean_pattern
+                or str(prev.get("category") or "") != clean_category
+                or prev.get("tx_type") != clean_tx_type
+                or prev.get("property_id") != eff_property_id
+                or int(prev.get("priority") or 100) != eff_priority
+                or not enabled
+            ):
+                reset_rule_matched_transactions(
+                    target_repo,
+                    old_pattern=str(prev["pattern"]),
+                    old_category=str(prev["category"]),
+                    old_tx_type=prev.get("tx_type"),
+                    old_property_id=prev.get("property_id"),
+                )
+            if prev is not None:
+                for dup in prev.get("_replaced_duplicates") or []:
+                    if bool(dup.get("enabled", 1)):
+                        reset_rule_matched_transactions(
+                            target_repo,
+                            old_pattern=str(dup["pattern"]),
+                            old_category=str(dup["category"]),
+                            old_tx_type=dup.get("tx_type"),
+                            old_property_id=dup.get("property_id"),
+                        )
+            stats = apply_categorization_and_dedup(target_repo)
+        return {
+            "status": "saved",
+            "rule_id": saved_id,
+            "categorized_count": stats["categorized"],
+        }
+
+    @_app_tool("app_delete_category_rule")
+    def app_delete_category_rule(rule_id: StrictInt, recategorize: StrictBool = True) -> dict[str, Any]:
+        """Delete a category rule from the UI and optionally re-evaluate non-locked matching banking rows."""
+        if isinstance(rule_id, bool) or not isinstance(rule_id, int) or not (1 <= rule_id <= _SQLITE_MAX_INT64):
+            raise ValueError("rule_id must be a positive 64-bit integer.")
+        if not isinstance(recategorize, bool):
+            raise ValueError("recategorize must be a boolean.")
+
+        target_repo = runtime.repo
+        with target_repo.immediate_transaction() as conn:
+            deleted = target_repo.delete_category_rule(rule_id, conn=conn)
+            if deleted is None:
+                raise ValueError(f"Category rule {rule_id} not found.")
+            reset_count = 0
+            recategorized_count = 0
+            if recategorize and bool(deleted.get("enabled", 1)):
+                reset_count = reset_rule_matched_transactions(
+                    target_repo,
+                    old_pattern=str(deleted["pattern"]),
+                    old_category=str(deleted["category"]),
+                    old_tx_type=deleted.get("tx_type"),
+                    old_property_id=deleted.get("property_id"),
+                )
+                stats = apply_categorization_and_dedup(target_repo)
+                recategorized_count = stats["categorized"]
+        return {
+            "status": "deleted",
+            "rule_id": rule_id,
+            "reset_count": reset_count,
+            "recategorized_count": recategorized_count,
+        }
+
+    @_app_tool("app_categorize_transactions")
+    def app_categorize_transactions(
+        transaction_ids: list[StrictInt],
+        category: str,
+        tx_type: str | None = None,
+        lock: StrictBool = True,
+    ) -> dict[str, Any]:
+        """Directly categorize one or more banking transactions with manual-override protection."""
+        if not isinstance(transaction_ids, list) or not transaction_ids:
+            raise ValueError("transaction_ids must be a non-empty list of transaction IDs.")
+        if len(transaction_ids) > 500:
+            raise ValueError("transaction_ids cannot exceed 500 items per call.")
+        validated_ids: list[int] = []
+        for raw_id in transaction_ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not (1 <= raw_id <= _SQLITE_MAX_INT64):
+                raise ValueError("Every transaction_id must be a positive 64-bit integer.")
+            validated_ids.append(raw_id)
+
+        clean_category = _validate_category_label(category)
+        clean_tx_type = _validate_rule_tx_type(tx_type)
+        if not isinstance(lock, bool):
+            raise ValueError("lock must be a boolean.")
+        if clean_category == "Uncategorized" and lock:
+            raise ValueError(
+                "Cannot lock 'Uncategorized'; pass lock=False to unlock for automatic rules, or pick a category such as 'Other'."
+            )
+
+        target_repo = runtime.repo
+        with target_repo.immediate_transaction() as conn:
+            res = target_repo.categorize_transactions(
+                validated_ids,
+                clean_category,
+                tx_type=clean_tx_type,
+                lock=lock,
+                banking_account_types=BANKING_ACCOUNT_TYPES,
+                protected_tx_types=BROKERAGE_PROTECTED_TX_TYPES,
+                conn=conn,
+            )
+            recategorized_count = 0
+            if not lock and clean_category == "Uncategorized":
+                stats = apply_categorization_and_dedup(target_repo)
+                recategorized_count = stats["categorized"]
+        return {
+            "status": "updated",
+            "updated_count": res["updated_count"],
+            "skipped_pending_tx_type_count": res["skipped_pending_tx_type_count"],
+            "skipped_internal_transfer_tx_type_count": res["skipped_internal_transfer_tx_type_count"],
+            "recategorized_count": recategorized_count,
+            "category": clean_category,
+            "tx_type": clean_tx_type,
+            "locked": lock,
+        }
+
+    @_app_tool("app_preview_category_rule")
+    def app_preview_category_rule(
+        pattern: str,
+        window: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        include_pending: StrictBool = False,
+    ) -> dict[str, Any]:
+        """Dry-run a regex category rule against banking transactions in the selected spending window."""
+        if not isinstance(include_pending, bool):
+            raise ValueError("include_pending must be a boolean.")
+        if start_date is not None and not isinstance(start_date, str):
+            raise ValueError("start_date must be a YYYY-MM-DD string.")
+        if end_date is not None and not isinstance(end_date, str):
+            raise ValueError("end_date must be a YYYY-MM-DD string.")
+        if window is not None and not isinstance(window, str):
+            raise ValueError("window must be a string.")
+        s_start, s_end = _resolve_spending_window(window, start_date=start_date, end_date=end_date)
+        return compute_category_rule_preview(
+            runtime.repo,
+            pattern=pattern,
+            start_date=s_start,
+            end_date=s_end,
+            include_pending=include_pending,
         )
-        return {"status": "saved", "rule_id": rule_id}
 
     return mcp, runtime
 

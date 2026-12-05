@@ -43,7 +43,7 @@ PLAID_ENV_HOSTS: dict[str, str] = {
     "production": "production.plaid.com",
     "sandbox": "sandbox.plaid.com",
 }
-PLAID_ALLOWED_HOSTED_LINK_HOSTS: tuple[str, ...] = ("hosted.plaid.com", ".plaid.com")
+PLAID_ALLOWED_HOSTED_LINK_HOSTS: tuple[str, ...] = (".plaid.com",)
 
 # Strictly read-only + Link lifecycle endpoint allowlist (zero transfer / payment_initiation routes).
 PLAID_ALLOWED_PATHS: frozenset[str] = frozenset(
@@ -163,6 +163,32 @@ def validate_plaid_environment(env: str | None) -> str:
     return cleaned
 
 
+def is_canonical_plaid_origin(url: Any) -> bool:
+    """Return True if `url` is one of Plaid's built-in canonical environment origins."""
+    cleaned = str(url or "").strip().rstrip("/").lower()
+    return cleaned in {
+        "https://production.plaid.com",
+        "https://sandbox.plaid.com",
+        "https://development.plaid.com",
+    }
+
+
+def plaid_access_token_matches_environment(access_token: str | None, environment: str | None) -> bool:
+    """Return True if `access_token` is non-empty and compatible with the target Plaid environment."""
+    tok = str(access_token or "").strip()
+    if not tok:
+        return False
+    env = validate_plaid_environment(environment)
+    tok_l = tok.lower()
+    if tok_l.startswith("access-development-"):
+        return False
+    if env == "production" and tok_l.startswith("access-sandbox-"):
+        return False
+    if env == "sandbox" and tok_l.startswith("access-production-"):
+        return False
+    return True
+
+
 def validate_plaid_api_base(url: str | None = None, *, environment: str | None = None) -> str:
     """Validate Plaid API base URL as a canonical origin pinned strictly to the matching environment host.
 
@@ -172,6 +198,8 @@ def validate_plaid_api_base(url: str | None = None, *, environment: str | None =
     """
     env = validate_plaid_environment(environment)
     raw = str(url or "").strip() or PLAID_ENVIRONMENTS[env]
+    if CONTROL_CHAR_RE.search(raw):
+        raise ValueError("Plaid api_base_url must not contain control characters.")
     allow_local = os.environ.get("FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE", "").strip() == "1"
     env_host = PLAID_ENV_HOSTS[env]
     allowed_hosts: tuple[str, ...] = (
@@ -196,6 +224,8 @@ def validate_plaid_hosted_link_url(url: str) -> str:
     cleaned = str(url or "").strip()
     if not cleaned:
         raise ValueError("Plaid did not return a hosted_link_url.")
+    if CONTROL_CHAR_RE.search(cleaned):
+        raise ValueError("Plaid hosted_link_url must not contain control characters.")
     return validate_secure_endpoint_url(
         cleaned,
         allow_localhost=False,
@@ -871,11 +901,17 @@ class PlaidConnector:
                 validate_plaid_secret(secret)
             except ValueError as exc:
                 return HealthStatus(institution_id=inst_id, ok=False, has_credentials=False, message=str(exc))
-        ok = has_app_creds and bool(access_token)
+        token_matches_env = plaid_access_token_matches_environment(access_token, env)
+        ok = has_app_creds and token_matches_env
         if ok:
             msg = f"Plaid read-only credentials ready ({env})."
         elif not has_app_creds:
             msg = "Store shared 'client_id' and 'secret' under slug 'plaid' in OS Keyring, then connect via Plaid Link."
+        elif access_token and not token_matches_env:
+            msg = (
+                f"Stored Plaid access_token for '{inst_id}' belongs to a different environment than '{env}'. "
+                "Click 'Connect Plaid' to link a new Item in this environment."
+            )
         else:
             msg = "Shared Plaid API keys ready; click 'Connect Plaid' to link your bank and obtain an access_token."
         return HealthStatus(
@@ -915,6 +951,15 @@ class PlaidConnector:
                 status="needs_consent",
                 error=f"Plaid bank not linked yet for '{inst_id}'. Click 'Connect Plaid' in Connections to link via Plaid Hosted Link.",
             )
+        if not plaid_access_token_matches_environment(access_token, env):
+            return SyncResult(
+                institution_id=inst_id,
+                status="needs_consent",
+                error=(
+                    f"Stored Plaid access_token for '{inst_id}' does not match environment '{env}'. "
+                    "Click 'Connect Plaid' in Connections to link a new Item in this environment."
+                ),
+            )
 
         try:
             validate_plaid_client_id(client_id)
@@ -945,7 +990,19 @@ class PlaidConnector:
             with repo.connect() as conn:
                 placeholders = ",".join("?" for _ in existing_accounts_by_id)
                 rows = conn.execute(
-                    f"SELECT DISTINCT account_id FROM holdings WHERE account_id IN ({placeholders}) AND ABS(quantity) > 1e-9",  # noqa: S608
+                    f"""
+                    SELECT DISTINCT h.account_id
+                    FROM holdings h
+                    JOIN (
+                        SELECT account_id, MAX(as_of_date) AS max_date
+                        FROM holdings
+                        WHERE account_id IN ({placeholders})
+                        GROUP BY account_id
+                    ) latest
+                      ON h.account_id = latest.account_id
+                     AND h.as_of_date = latest.max_date
+                    WHERE ABS(h.quantity) > 1e-9
+                    """,  # noqa: S608
                     list(existing_accounts_by_id.keys()),
                 ).fetchall()
                 prior_holding_account_ids = {str(r["account_id"]) for r in rows}
@@ -959,6 +1016,7 @@ class PlaidConnector:
         investments_holdings_succeeded = False
         txs_to_persist: list[dict[str, Any]] = []
         tx_ids_to_remove: set[str] = set()
+        superseded_pending_by_posted: dict[tuple[str, str], str] = {}
         initial_cursor = str(cfg.get("transactions_cursor") or "").strip()
         final_cursor = initial_cursor
         cursor_updated = False
@@ -1130,6 +1188,7 @@ class PlaidConnector:
                             if isinstance(tx_body.get("removed"), list):
                                 page_removed.extend(r for r in tx_body["removed"] if isinstance(r, dict))
 
+                            prev_cursor = cursor_curr
                             next_cursor = str(tx_body.get("next_cursor") or "").strip()
                             if next_cursor:
                                 cursor_curr = next_cursor
@@ -1138,9 +1197,9 @@ class PlaidConnector:
                             if not has_more:
                                 pagination_completed = True
                                 break
-                            if not next_cursor:
+                            if not next_cursor or next_cursor == prev_cursor:
                                 warnings.append(
-                                    "Plaid /transactions/sync indicated has_more=true without next_cursor; "
+                                    "Plaid /transactions/sync indicated has_more=true without advancing next_cursor; "
                                     "deferred cursor update to avoid corrupting pagination state."
                                 )
                                 break
@@ -1178,8 +1237,6 @@ class PlaidConnector:
                                 amt_local = 0.0 if abs(raw_amt) < 1e-9 else round(-raw_amt, 2)
                                 is_pending = bool(raw_tx.get("pending"))
                                 pending_tx_id = str(raw_tx.get("pending_transaction_id") or "").strip()
-                                if pending_tx_id and not is_pending:
-                                    tx_ids_to_remove.add(pending_tx_id)
 
                                 tx_ccy = str(
                                     raw_tx.get("iso_currency_code")
@@ -1203,6 +1260,9 @@ class PlaidConnector:
                                         f"{local_acct_id}|{booking_date}|{amt_local:.2f}|{merchant}".encode("utf-8")
                                     ).hexdigest()[:24]
                                     ext_tx_id = f"pl_{digest}"
+                                if pending_tx_id and not is_pending and ext_tx_id != pending_tx_id:
+                                    tx_ids_to_remove.add(pending_tx_id)
+                                    superseded_pending_by_posted[(local_acct_id, ext_tx_id)] = pending_tx_id
 
                                 amt_usd, fx_warn = repo.convert_to_usd(amt_local, tx_ccy)
                                 if fx_warn and fx_warn not in warnings:
@@ -1402,15 +1462,25 @@ class PlaidConnector:
                     )
 
                 latest_cfg = json.loads(inst_row["config_json"] or "{}")
-                latest_env = str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                latest_env = (
+                    str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                    or DEFAULT_PLAID_ENVIRONMENT
+                )
                 latest_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-                if latest_env != env or (expected_item_id and latest_item_id and latest_item_id != expected_item_id):
+                latest_cursor = str(latest_cfg.get("transactions_cursor") or "").strip()
+                latest_access_token = str(self.secrets.get_secret(inst_id, "access_token") or "").strip()
+                if (
+                    latest_env != env
+                    or latest_item_id != expected_item_id
+                    or latest_cursor != initial_cursor
+                    or latest_access_token != access_token
+                ):
                     return SyncResult(
                         institution_id=inst_id,
                         status="error",
                         error=(
-                            f"Plaid institution '{inst_id}' was re-linked or changed environment while sync was running; "
-                            "discarded stale sync results. Click Sync again."
+                            f"Plaid institution '{inst_id}' was re-linked, synced concurrently, or changed environment "
+                            "while sync was running; discarded stale sync results. Click Sync again."
                         ),
                         warnings=warnings,
                     )
@@ -1444,8 +1514,15 @@ class PlaidConnector:
                         if acc_id in synced_tickers_by_acct:
                             continue
                         prior_row = conn.execute(
-                            "SELECT 1 FROM holdings WHERE account_id = ? AND ABS(quantity) > 1e-9 LIMIT 1",
-                            (acc_id,),
+                            """
+                            SELECT 1
+                            FROM holdings h
+                            WHERE h.account_id = ?
+                              AND h.as_of_date = (SELECT MAX(as_of_date) FROM holdings WHERE account_id = ?)
+                              AND ABS(h.quantity) > 1e-9
+                            LIMIT 1
+                            """,
+                            (acc_id, acc_id),
                         ).fetchone()
                         if prior_row:
                             conn.execute(
@@ -1472,20 +1549,97 @@ class PlaidConnector:
                                 conn=conn,
                             )
 
-                if tx_ids_to_remove and returned_account_ids:
-                    acct_placeholders = ",".join("?" for _ in returned_account_ids)
+                if superseded_pending_by_posted and txs_to_persist:
+                    pending_ids_by_acct: dict[str, set[str]] = {}
+                    for tx in txs_to_persist:
+                        pending_id = superseded_pending_by_posted.get(
+                            (str(tx["account_id"]), str(tx["external_tx_id"]))
+                        )
+                        if pending_id:
+                            pending_ids_by_acct.setdefault(str(tx["account_id"]), set()).add(pending_id)
+                    locked_pending_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+                    for acct_id, pend_ids in pending_ids_by_acct.items():
+                        pend_list = sorted(pend_ids)
+                        for idx in range(0, len(pend_list), 200):
+                            chunk = pend_list[idx : idx + 200]
+                            ph = ",".join("?" for _ in chunk)
+                            rows = conn.execute(
+                                f"""
+                                SELECT account_id, external_tx_id, category, tx_type, property_id
+                                FROM transactions
+                                WHERE account_id = ?
+                                  AND external_tx_id IN ({ph})
+                                  AND category_locked = 1
+                                """,  # noqa: S608
+                                [acct_id, *chunk],
+                            ).fetchall()
+                            for row in rows:
+                                locked_pending_by_key[
+                                    (str(row["account_id"]), str(row["external_tx_id"]))
+                                ] = dict(row)
+                    if locked_pending_by_key:
+                        for tx in txs_to_persist:
+                            pending_id = superseded_pending_by_posted.get(
+                                (str(tx["account_id"]), str(tx["external_tx_id"]))
+                            )
+                            if not pending_id:
+                                continue
+                            prior = locked_pending_by_key.get((str(tx["account_id"]), pending_id))
+                            if not prior:
+                                continue
+                            prior_cat = str(prior.get("category") or "").strip()
+                            if prior_cat:
+                                tx["category"] = prior_cat
+                                tx["category_locked"] = True
+                                prior_type = str(prior.get("tx_type") or "").strip().lower()
+                                if (
+                                    prior_type
+                                    and prior_type != "pending"
+                                    and str(tx.get("tx_type") or "").strip().lower()
+                                    not in {"buy", "sell", "dividend", "interest"}
+                                ):
+                                    tx["tx_type"] = prior_type
+                                if (
+                                    prior.get("property_id") is not None
+                                    and str(tx.get("tx_type") or "").strip().lower() in {"property_expense", "rent"}
+                                ):
+                                    tx["property_id"] = prior["property_id"]
+
+                if tx_ids_to_remove:
                     rem_list = sorted(tx_ids_to_remove)
+                    ids_to_delete: list[int] = []
                     for idx in range(0, len(rem_list), 200):
                         chunk = rem_list[idx : idx + 200]
                         tx_placeholders = ",".join("?" for _ in chunk)
-                        conn.execute(
+                        matched_rows = conn.execute(
                             f"""
-                            DELETE FROM transactions
-                            WHERE account_id IN ({acct_placeholders})
+                            SELECT id FROM transactions
+                            WHERE account_id IN (SELECT id FROM accounts WHERE institution_id = ?)
                               AND external_tx_id IN ({tx_placeholders})
                             """,  # noqa: S608
-                            [*returned_account_ids, *chunk],
-                        )
+                            [inst_id, *chunk],
+                        ).fetchall()
+                        ids_to_delete.extend(int(r["id"]) for r in matched_rows)
+                    if ids_to_delete:
+                        unique_delete_ids = sorted(set(ids_to_delete))
+                        for idx in range(0, len(unique_delete_ids), 200):
+                            id_chunk = unique_delete_ids[idx : idx + 200]
+                            id_ph = ",".join("?" for _ in id_chunk)
+                            # Un-pair any surviving counterpart leg before deletion so ON DELETE SET NULL
+                            # never leaves an orphaned `is_internal_transfer = 1` row excluded from spend totals.
+                            conn.execute(
+                                f"""
+                                UPDATE transactions
+                                SET is_internal_transfer = 0,
+                                    transfer_pair_tx_id = NULL
+                                WHERE transfer_pair_tx_id IN ({id_ph})
+                                """,  # noqa: S608
+                                id_chunk,
+                            )
+                            conn.execute(
+                                f"DELETE FROM transactions WHERE id IN ({id_ph})",  # noqa: S608
+                                id_chunk,
+                            )
 
                 for tx in txs_to_persist:
                     repo.upsert_transaction(tx, conn=conn)

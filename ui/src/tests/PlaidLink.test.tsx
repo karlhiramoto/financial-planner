@@ -248,24 +248,35 @@ describe('Plaid Hosted Link UI & Legacy Teller Deprecation', () => {
     fireEvent.click(screen.getByRole('button', { name: /Repair or re-link Plaid Link for Chase US/i }));
     const plaidPanel = screen.getByRole('region', { name: /Plaid Hosted Link Authorization/i });
 
-    // Update Mode checkbox is checked by default for already-linked Plaid rows
+    // Update Mode checkbox is checked by default for already-linked Plaid rows:
+    // Step 2 MUST immediately disable manual public_token and render "2. Complete Repair" (preventing Trial-slot footgun).
     const updateCheckbox = within(plaidPanel).getByRole('checkbox', {
       name: /Repair Login \(Update Mode/i,
     }) as HTMLInputElement;
     expect(updateCheckbox.checked).toBe(true);
+    expect(within(plaidPanel).getByLabelText(/Optional Manual Plaid Public Token/i)).toBeDisabled();
+    expect(within(plaidPanel).getByRole('button', { name: /2\. Complete Repair/i })).toBeInTheDocument();
 
-    // Switching Plaid Link Environment away from 'production' auto-unchecks Update Mode
+    // Empty Step 2 submit in Update Mode shows Repair-specific validation error
+    fireEvent.click(within(plaidPanel).getByRole('button', { name: /2\. Complete Repair/i }));
+    expect(within(plaidPanel).getByRole('alert')).toHaveTextContent(/Generate a Plaid Repair Link in Step 1 first/i);
+
+    // Switching Plaid Link Environment away from 'production' auto-unchecks Update Mode AND clears stale feedback
     const linkEnvSelect = within(plaidPanel).getByLabelText(/Plaid Link Environment/i) as HTMLSelectElement;
     fireEvent.change(linkEnvSelect, { target: { value: 'sandbox' } });
     expect(updateCheckbox.checked).toBe(false);
-    // Re-checking Update Mode restores 'production'
+    expect(within(plaidPanel).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(plaidPanel).getByLabelText(/Optional Manual Plaid Public Token/i)).not.toBeDisabled();
+    expect(within(plaidPanel).getByRole('button', { name: /2\. Complete Link/i })).toBeInTheDocument();
+    // Empty Step 2 submit in New Link mode mentions manual public_token option
+    fireEvent.click(within(plaidPanel).getByRole('button', { name: /2\. Complete Link/i }));
+    expect(within(plaidPanel).getByRole('alert')).toHaveTextContent(/Generate a Plaid Hosted Link in Step 1 first/i);
+
+    // Re-checking Update Mode restores 'production' AND clears stale feedback
     fireEvent.click(updateCheckbox);
     expect(updateCheckbox.checked).toBe(true);
     expect(linkEnvSelect.value).toBe('production');
-
-    // Empty Step 2 submit without generating a link shows inline validation error
-    fireEvent.click(within(plaidPanel).getByRole('button', { name: /2\. Complete Link/i }));
-    expect(within(plaidPanel).getByRole('alert')).toHaveTextContent(/Generate a Plaid Hosted Link in Step 1 first/i);
+    expect(within(plaidPanel).queryByRole('alert')).not.toBeInTheDocument();
 
     // Generate Repair Link
     fireEvent.click(within(plaidPanel).getByRole('button', { name: /1\. Generate Repair Link/i }));
@@ -277,9 +288,10 @@ describe('Plaid Hosted Link UI & Legacy Teller Deprecation', () => {
       });
     });
 
-    // Manual public_token input is disabled in Update Mode and Step 2 copy matches "2. Complete Repair"
+    // Manual public_token input stays disabled in Update Mode and Step 2 copy matches "2. Complete Repair"
     expect(within(plaidPanel).getByLabelText(/Optional Manual Plaid Public Token/i)).toBeDisabled();
     expect(plaidPanel).toHaveTextContent(/click 2\. Complete Repair/i);
+    expect(plaidPanel).toHaveTextContent(/Link expires 2026-12-03T23:00:00Z/i);
 
     // openLink failure surfaces inline inside the Plaid panel
     fireEvent.click(within(plaidPanel).getByRole('button', { name: /Open Plaid Link/i }));
@@ -299,10 +311,16 @@ describe('Plaid Hosted Link UI & Legacy Teller Deprecation', () => {
     });
     expect(screen.getByText(/Repaired Plaid login for 'Chase US' in Update Mode/i)).toBeInTheDocument();
 
-    // Re-open panel and submit an explicit manual public_token directly
+    // Re-open panel, uncheck Update Mode, and submit an explicit manual public_token directly
     const triggerBtn = screen.getByRole('button', { name: /Repair or re-link Plaid Link for Chase US/i });
     fireEvent.click(triggerBtn);
     const panelAgain = screen.getByRole('region', { name: /Plaid Hosted Link Authorization/i });
+    const updateAgain = within(panelAgain).getByRole('checkbox', {
+      name: /Repair Login \(Update Mode/i,
+    }) as HTMLInputElement;
+    expect(updateAgain.checked).toBe(true);
+    fireEvent.click(updateAgain);
+    expect(updateAgain.checked).toBe(false);
     fireEvent.change(within(panelAgain).getByLabelText(/Optional Manual Plaid Public Token/i), {
       target: { value: 'public-production-manual-token-01' },
     });
@@ -489,5 +507,446 @@ describe('Plaid Hosted Link UI & Legacy Teller Deprecation', () => {
         }),
       });
     });
+  });
+
+  it('handles Step 1 errors, optional_products_skipped, canOpenLinks=false, Invalid Format badge, stale async drops, and panel switches', async () => {
+    let startAttempt = 0;
+    const deferred: {
+      rejectOpenLink?: (err: Error) => void;
+      resolveStart?: (val: Record<string, unknown>) => void;
+    } = {};
+
+    const baseConnections = makePlaidConnections({
+      shared_plaid: {
+        has_client_id: true,
+        has_secret: true,
+        has_sandbox_secret: false,
+        client_id_valid: false,
+        secret_valid: true,
+        sandbox_secret_valid: false,
+        production_ready: false,
+        sandbox_ready: false,
+        ready: false,
+      },
+      institutions: [
+        {
+          id: 'chase_us',
+          name: 'Chase US',
+          connector_type: 'plaid',
+          country_group: 'US',
+          require_vpn_match: true,
+          enabled: true,
+          sync_cadence_hours: 24,
+          portal_url: null,
+          last_synced_at: null,
+          last_sync_status: 'needs_consent',
+          last_sync_error: null,
+          consent_expires_at: null,
+          is_fresh_24h: false,
+          has_credentials: false,
+          accounts_count: 0,
+          config: { environment: 'production' },
+        },
+        {
+          id: 'robinhood_us',
+          name: 'Robinhood US',
+          connector_type: 'robinhood_mcp',
+          country_group: 'US',
+          require_vpn_match: true,
+          enabled: true,
+          sync_cadence_hours: 24,
+          portal_url: null,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          is_fresh_24h: false,
+          has_credentials: false,
+          accounts_count: 0,
+          config: {},
+        },
+      ],
+    });
+
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_plaid_start_link') {
+        startAttempt += 1;
+        if (startAttempt === 1) {
+          throw new Error('Plaid credentials missing');
+        }
+        if (startAttempt === 2) {
+          return {
+            institution_id: 'chase_us',
+            hosted_link_url: '',
+            environment: 'production',
+            update_mode: false,
+          };
+        }
+        if (startAttempt === 3) {
+          return {
+            institution_id: 'chase_us',
+            hosted_link_url: 'https://hosted.plaid.com/link/fallback-tx-only',
+            environment: 'production',
+            update_mode: false,
+            expiration: '2026-12-05T22:00:00Z',
+            optional_products_skipped: true,
+          };
+        }
+        return new Promise<Record<string, unknown>>((resolve) => {
+          deferred.resolveStart = resolve;
+        });
+      }
+      if (name === 'load_demo_data') {
+        return { status: 'loaded', data_mode: 'demo' };
+      }
+      if (name === 'app_get_dashboard_state') {
+        return {
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'demo',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: { ...baseConnections, data_mode: 'demo' as const },
+        };
+      }
+      return {};
+    });
+
+    const openLink = vi.fn(async () => undefined);
+
+    const bridge: HostBridge = {
+      canMessage: true,
+      canUpdateContext: true,
+      canOpenLinks: false,
+      callServerTool,
+      sendMessage: vi.fn(async () => undefined),
+      updateModelContext: vi.fn(async () => undefined),
+      openLink,
+    };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: baseConnections,
+        }}
+      />,
+    );
+
+    // Invalid stored shared key displays "Invalid Format" (not "Not Set")
+    expect(screen.getByText(/Shared Plaid Key: Invalid Format/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Connect Plaid Link for Chase US/i }));
+    const panel = screen.getByRole('region', { name: /Plaid Hosted Link Authorization/i });
+    // Live-region ancestor must NOT carry aria-busy
+    expect(panel).not.toHaveAttribute('aria-busy');
+
+    // Attempt 1: Step 1 error surfaces role="alert"
+    fireEvent.click(within(panel).getByRole('button', { name: /1\. Generate Plaid Link/i }));
+    await waitFor(() => {
+      expect(within(panel).getByRole('alert')).toHaveTextContent(/Could not start Plaid Link: Plaid credentials missing/i);
+    });
+
+    // Attempt 2: Missing hosted_link_url surfaces defensive alert instead of blank Open link
+    fireEvent.click(within(panel).getByRole('button', { name: /1\. Generate Plaid Link/i }));
+    await waitFor(() => {
+      expect(within(panel).getByRole('alert')).toHaveTextContent(/missing hosted_link_url/i);
+    });
+    expect(within(panel).queryByLabelText(/Plaid Hosted Link URL/i)).not.toBeInTheDocument();
+
+    // Attempt 3: optional_products_skipped note renders & canOpenLinks=false hides Open Plaid Link button
+    fireEvent.click(within(panel).getByRole('button', { name: /1\. Generate Plaid Link/i }));
+    await waitFor(() => {
+      expect(within(panel).getByRole('status')).toHaveTextContent(
+        /Optional investments\/liabilities products were not enabled/i,
+      );
+    });
+    expect(within(panel).queryByRole('button', { name: /Open Plaid Link/i })).not.toBeInTheDocument();
+    expect((within(panel).getByLabelText(/Plaid Hosted Link URL/i) as HTMLInputElement).value).toBe(
+      'https://hosted.plaid.com/link/fallback-tx-only',
+    );
+
+    // Switching Environment clears stale Step 1 feedback & Hosted Link URL
+    fireEvent.change(within(panel).getByLabelText(/Plaid Link Environment/i), { target: { value: 'sandbox' } });
+    expect(within(panel).queryByLabelText(/Plaid Hosted Link URL/i)).not.toBeInTheDocument();
+    expect(within(panel).getByRole('status')).toHaveTextContent('');
+
+    // Opening Edit Institution closes the Plaid panel cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Edit Chase US/i }));
+    expect(screen.queryByRole('region', { name: /Plaid Hosted Link Authorization/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Cancel Edit/i }));
+
+    // Re-open Plaid panel, then open Robinhood OAuth panel -> Plaid panel closes cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Connect Plaid Link for Chase US/i }));
+    expect(screen.getByRole('region', { name: /Plaid Hosted Link Authorization/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Authorize Robinhood OAuth for Robinhood US/i }));
+    expect(screen.queryByRole('region', { name: /Plaid Hosted Link Authorization/i })).not.toBeInTheDocument();
+
+    // Re-open Plaid panel, trigger in-flight Step 1, then switch to Demo Mode -> stale resolution ignored
+    fireEvent.click(screen.getByRole('button', { name: /Connect Plaid Link for Chase US/i }));
+    const panel2 = screen.getByRole('region', { name: /Plaid Hosted Link Authorization/i });
+    fireEvent.click(within(panel2).getByRole('button', { name: /1\. Generate Plaid Link/i }));
+    await waitFor(() => {
+      expect(deferred.resolveStart).toBeDefined();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: /Plaid Hosted Link Authorization/i })).not.toBeInTheDocument();
+    });
+    deferred.resolveStart?.({
+      institution_id: 'chase_us',
+      hosted_link_url: 'https://hosted.plaid.com/link/stale-after-mode-switch',
+      environment: 'production',
+      update_mode: false,
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: /Plaid Hosted Link Authorization/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it('drops stale openLink rejections on Environment toggle and clears stale Update Mode link when has_credentials drops to false', async () => {
+    const deferred: { rejectOpenLink?: (err: Error) => void } = {};
+    let refreshedNoCreds = false;
+    const makeLiveConns = (hasCreds: boolean) =>
+      makePlaidConnections({
+        institutions: [
+          {
+            id: 'chase_us',
+            name: 'Chase US',
+            connector_type: 'plaid',
+            country_group: 'US',
+            require_vpn_match: true,
+            enabled: true,
+            sync_cadence_hours: 24,
+            portal_url: null,
+            last_synced_at: null,
+            last_sync_status: null,
+            last_sync_error: null,
+            consent_expires_at: null,
+            is_fresh_24h: false,
+            has_credentials: hasCreds,
+            accounts_count: 1,
+            config: { environment: 'production' },
+          },
+        ],
+      });
+
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_plaid_start_link') {
+        return {
+          institution_id: 'chase_us',
+          hosted_link_url: 'https://hosted.plaid.com/link/update-openlink-01',
+          environment: 'production',
+          update_mode: true,
+          expiration: '2026-12-05T23:00:00Z',
+        };
+      }
+      if (name === 'app_get_dashboard_state') {
+        return {
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: makeLiveConns(!refreshedNoCreds),
+        };
+      }
+      return {};
+    });
+
+    const openLink = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          deferred.rejectOpenLink = reject;
+        }),
+    );
+
+    const bridge: HostBridge = {
+      canMessage: true,
+      canUpdateContext: true,
+      canOpenLinks: true,
+      callServerTool,
+      sendMessage: vi.fn(async () => undefined),
+      updateModelContext: vi.fn(async () => undefined),
+      openLink,
+    };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: makeLiveConns(true),
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Repair or re-link Plaid Link for Chase US/i }));
+    const panel = screen.getByRole('region', { name: /Plaid Hosted Link Authorization/i });
+
+    // Start Update Mode link and click Open Plaid Link (leaving openLink promise pending)
+    fireEvent.click(within(panel).getByRole('button', { name: /1\. Generate Repair Link/i }));
+    await waitFor(() => {
+      expect(within(panel).getByRole('button', { name: /Open Plaid Link/i })).toBeInTheDocument();
+    });
+    fireEvent.click(within(panel).getByRole('button', { name: /Open Plaid Link/i }));
+    expect(openLink).toHaveBeenCalledTimes(1);
+    const firstReject = deferred.rejectOpenLink;
+    expect(firstReject).toBeDefined();
+
+    // Toggling Plaid Link Environment invalidates pending openLink and clears feedback
+    fireEvent.change(within(panel).getByLabelText(/Plaid Link Environment/i), { target: { value: 'sandbox' } });
+    firstReject?.(new Error('stale openLink rejection after env toggle'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Re-check Update Mode, generate Repair Link, click Open Plaid Link again, then trigger header Refresh
+    // where backend flips has_credentials true -> false: reconciliation MUST clear stale Update Mode
+    // plaidLinkData, re-enable manual token input, and cancel pending openLink!
+    fireEvent.click(within(panel).getByRole('checkbox', { name: /Repair Login \(Update Mode/i }));
+    fireEvent.click(within(panel).getByRole('button', { name: /1\. Generate Repair Link/i }));
+    await waitFor(() => {
+      expect(within(panel).getByRole('button', { name: /Open Plaid Link/i })).toBeInTheDocument();
+    });
+    fireEvent.click(within(panel).getByRole('button', { name: /Open Plaid Link/i }));
+    expect(openLink).toHaveBeenCalledTimes(2);
+    const secondReject = deferred.rejectOpenLink;
+    expect(secondReject).toBeDefined();
+
+    refreshedNoCreds = true;
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Connections data/i }));
+    await waitFor(() => {
+      expect(within(panel).getByRole('button', { name: /2\. Complete Link/i })).toBeInTheDocument();
+    });
+    expect(within(panel).getByLabelText(/Optional Manual Plaid Public Token/i)).not.toBeDisabled();
+    expect(within(panel).queryByLabelText(/Plaid Hosted Link URL/i)).not.toBeInTheDocument();
+
+    // Now reject the second stale openLink promise — MUST NOT render any role="alert" inside panel!
+    secondReject?.(new Error('stale openLink rejection after refresh'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('unlocks plaidStarting and ignores stale resolution if has_credentials drops to false while regenerating Update Mode link', async () => {
+    let startCalls = 0;
+    const deferred: { resolveRegen?: (val: Record<string, unknown>) => void } = {};
+    let refreshedNoCreds = false;
+
+    const makeLiveConns = (hasCreds: boolean) =>
+      makePlaidConnections({
+        institutions: [
+          {
+            id: 'chase_us',
+            name: 'Chase US',
+            connector_type: 'plaid',
+            country_group: 'US',
+            require_vpn_match: true,
+            enabled: true,
+            sync_cadence_hours: 24,
+            portal_url: null,
+            last_synced_at: null,
+            last_sync_status: null,
+            last_sync_error: null,
+            consent_expires_at: null,
+            is_fresh_24h: false,
+            has_credentials: hasCreds,
+            accounts_count: 1,
+            config: { environment: 'production' },
+          },
+        ],
+      });
+
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_plaid_start_link') {
+        startCalls += 1;
+        if (startCalls === 1) {
+          return {
+            institution_id: 'chase_us',
+            hosted_link_url: 'https://hosted.plaid.com/link/update-first',
+            environment: 'production',
+            update_mode: true,
+          };
+        }
+        return new Promise<Record<string, unknown>>((resolve) => {
+          deferred.resolveRegen = resolve;
+        });
+      }
+      if (name === 'app_get_dashboard_state') {
+        return {
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: makeLiveConns(!refreshedNoCreds),
+        };
+      }
+      return {};
+    });
+
+    const bridge: HostBridge = {
+      canMessage: true,
+      canUpdateContext: true,
+      canOpenLinks: true,
+      callServerTool,
+      sendMessage: vi.fn(async () => undefined),
+      updateModelContext: vi.fn(async () => undefined),
+      openLink: vi.fn(async () => undefined),
+    };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: makeLiveConns(true),
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Repair or re-link Plaid Link for Chase US/i }));
+    const panel = screen.getByRole('region', { name: /Plaid Hosted Link Authorization/i });
+
+    // Generate initial Update Mode link
+    fireEvent.click(within(panel).getByRole('button', { name: /1\. Generate Repair Link/i }));
+    await waitFor(() => {
+      expect(within(panel).getByLabelText(/Plaid Hosted Link URL/i)).toBeInTheDocument();
+    });
+
+    // Click Regenerate Repair Link (keeps prior plaidLinkData.update_mode=true while plaidStarting=true)
+    fireEvent.click(within(panel).getByRole('button', { name: /1\. Generate Repair Link/i }));
+    await waitFor(() => {
+      expect(deferred.resolveRegen).toBeDefined();
+      expect(within(panel).getByRole('button', { name: /Creating Link\.\.\./i })).toBeDisabled();
+    });
+
+    // Refresh flips has_credentials true -> false while the regeneration request is still in flight:
+    // panel MUST immediately unlock (not stay stuck in "Creating Link...") and switch to New Link mode!
+    refreshedNoCreds = true;
+    fireEvent.click(screen.getByRole('button', { name: /Refresh Connections data/i }));
+    await waitFor(() => {
+      expect(within(panel).getByRole('button', { name: /1\. Generate Plaid Link/i })).not.toBeDisabled();
+    });
+    expect(within(panel).getByRole('button', { name: /2\. Complete Link/i })).not.toBeDisabled();
+    expect(within(panel).getByLabelText(/Optional Manual Plaid Public Token/i)).not.toBeDisabled();
+    expect(within(panel).queryByLabelText(/Plaid Hosted Link URL/i)).not.toBeInTheDocument();
+
+    // Settling the stale Update Mode regeneration response MUST be ignored!
+    deferred.resolveRegen?.({
+      institution_id: 'chase_us',
+      hosted_link_url: 'https://hosted.plaid.com/link/stale-regen',
+      environment: 'production',
+      update_mode: true,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(within(panel).queryByLabelText(/Plaid Hosted Link URL/i)).not.toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: /1\. Generate Plaid Link/i })).not.toBeDisabled();
   });
 });
