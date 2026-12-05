@@ -407,7 +407,7 @@ def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: P
     conn.commit()
     conn.close()
 
-    # Opening LedgerRepository migrates v1 -> v2 without losing existing rows
+    # Opening LedgerRepository migrates v1 -> v2 -> v3 without losing existing rows
     repo = LedgerRepository(db_path)
     txs = repo.list_transactions()
     assert len(txs) == 1
@@ -415,9 +415,15 @@ def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: P
     assert txs[0]["category"] == "Dining"
     assert txs[0]["category_locked"] == 0
 
+    acct = repo.get_account("legacy_chk")
+    assert acct is not None
+    assert acct["display_name"] is None
+    assert acct["account_type_locked"] is False
+    assert acct["institution_locked"] is False
+
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [1, 2]
+        assert versions == [1, 2, 3]
 
     # Re-opening is completely idempotent
     repo2 = LedgerRepository(db_path)

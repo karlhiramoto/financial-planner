@@ -12,6 +12,7 @@ import {
 
 const ALL_TABS: TabId[] = [
   'overview',
+  'accounts',
   'allocation',
   'connections',
   'analyst',
@@ -815,7 +816,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     });
     await assertTabHealthy(frame, 'overview');
 
-    // Cycle through all 8 tabs via ArrowRight keyboard navigation
+    // Cycle through all 9 tabs via ArrowRight keyboard navigation
     for (let i = 0; i < ALL_TABS.length; i += 1) {
       const currentTab = ALL_TABS[i];
       const nextTab = ALL_TABS[(i + 1) % ALL_TABS.length];
@@ -843,7 +844,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       .poll(async () => bodyEl.evaluate((el) => getComputedStyle(el).backgroundColor))
       .toBe(lightBg);
 
-    // Reload in surface=global: every chat-only button is hidden across all 8 tabs while data loads cleanly
+    // Reload in surface=global: every chat-only button is hidden across all 9 tabs while data loads cleanly
     const globalMount = await mountDashboard(page, {
       surface: 'global',
       theme: 'light',
@@ -856,5 +857,102 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       await expect(globalMount.frame.getByRole('button', { name: /Discuss .*in Chat/i })).toHaveCount(0);
       await expect(globalMount.frame.getByRole('button', { name: /Sync Drive Statements/i })).toHaveCount(0);
     }
+  });
+
+  test('11. Accounts tab verifies Overview institution jump, per-broker holdings, per-bank tables, hide-$0 toggle, and inline nickname edit persistence', async ({
+    page,
+  }) => {
+    const { frame, getState, clearEvents, setTheme } = await mountDashboard(page);
+    await assertTabHealthy(frame, 'overview');
+
+    // Overview renders clickable Accounts by Institution summary card; clicking Demo Global Broker jumps to Accounts filtered to demo_ibkr
+    const overviewPanel = frame.locator('#fp-panel-overview');
+    const instSummary = overviewPanel.getByRole('region', { name: 'Accounts by Institution' });
+    await expect(instSummary).toBeVisible();
+    await instSummary.getByRole('button', { name: /Demo Global Broker/i }).click();
+
+    await assertTabHealthy(frame, 'accounts');
+    const panel = frame.locator('#fp-panel-accounts');
+    const instSelect = panel.getByLabel('Filter by Institution');
+    await expect(instSelect).toHaveValue('demo_ibkr');
+    await expect(panel).toContainText('Demo Taxable Brokerage');
+    await expect(panel).toContainText('Demo Roth IRA');
+    await expect(panel).toContainText('VOO');
+    await expect(panel).not.toContainText('Demo US Checking');
+
+    // Clear institution filter -> all 4 brokers and per-bank tables visible
+    await instSelect.selectOption('');
+    for (const brokerName of [
+      'Demo Global Broker',
+      'Demo US Brokerage',
+      'Demo Retail Broker',
+      'Demo Euro Bank & Pension',
+    ]) {
+      await expect(panel.getByRole('region', { name: 'Brokers and Pensions' })).toContainText(brokerName);
+    }
+    const banksSection = panel.getByRole('region', { name: 'Banks and Cash' });
+    await expect(banksSection).toContainText('Demo US Bank & Credit Card');
+    await expect(banksSection).toContainText('Demo US Checking');
+    await expect(banksSection).toContainText('Demo US Travel Card');
+    await expect(banksSection).toContainText('Demo Euro Bank & Pension');
+    await expect(banksSection).toContainText('Demo Euro Checking');
+
+    // Hide $0 accounts toggle works cleanly without hiding Demo EU Pension Fund ($0 cash, >$0 holdings)
+    const hideZero = panel.getByLabel(/Hide \$0 accounts/i);
+    await hideZero.check();
+    await expect(panel).toContainText('Demo EU Pension Fund');
+    await hideZero.uncheck();
+
+    // Live ticker search filters directly to ACME inside Demo Equity Comp Account
+    const searchBox = panel.getByLabel('Search accounts and holdings');
+    await searchBox.fill('ACME');
+    await expect(panel).toContainText('Demo Equity Comp Account');
+    await expect(panel).not.toContainText('Demo US Checking');
+    await searchBox.fill('');
+
+    // Inline sync-safe nickname edit on Demo Euro Checking persists across tab switch
+    await clearEvents();
+    await panel.getByRole('button', { name: 'Edit account Demo Euro Checking' }).click();
+    const editForm = panel.getByRole('form', { name: 'Edit account Demo Euro Checking' });
+    await editForm.getByLabel('Custom Nickname').fill('Primary Euro Checking');
+    await editForm.getByRole('button', { name: /^Save$/i }).click();
+
+    await expect
+      .poll(async () => (await getState()).toolCalls.some((c) => c.name === 'app_update_account'))
+      .toBe(true);
+    await expect(banksSection).toContainText('Primary Euro Checking');
+    await expect(banksSection).toContainText('Synced: Demo Euro Checking');
+
+    // Switch to Overview and back to Accounts -> custom nickname persists from SQLite
+    await frame.locator('#fp-tab-overview').click();
+    await assertTabHealthy(frame, 'overview');
+    await frame.locator('#fp-tab-accounts').click();
+    await assertTabHealthy(frame, 'accounts');
+    await expect(panel.getByRole('region', { name: 'Banks and Cash' })).toContainText('Primary Euro Checking');
+
+    // Dark theme renders cleanly on Accounts tab
+    await setTheme('dark');
+    await expect(frame.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await assertTabHealthy(frame, 'accounts');
+
+    // Toggle USD -> EUR on Accounts tab and verify converted EUR formatting
+    await frame.getByRole('button', { name: 'EUR (€)' }).click();
+    await expect(frame.getByRole('button', { name: 'EUR (€)' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(panel).toContainText('Value (EUR)');
+    await expect(panel.locator('.fp-kpi-value').first()).toContainText('€');
+    await assertTabHealthy(frame, 'accounts');
+
+    // Discuss Accounts in Chat spy captures model context + user message
+    await clearEvents();
+    await panel.getByRole('button', { name: /Discuss Accounts in Chat/i }).click();
+    await expect
+      .poll(async () => {
+        const s = await getState();
+        return { ctx: s.modelContexts.length, msgs: s.messages.length };
+      })
+      .toEqual({ ctx: 1, msgs: 1 });
+    const state = await getState();
+    expect(state.modelContexts[0].text).toContain('Accounts & Holdings Overview');
+    expect(state.messages[0].text).toContain('per-broker holdings');
   });
 });

@@ -11,9 +11,24 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .enums import (
+    BROKER_ACCOUNT_TYPES,
+    CASH_ACCOUNT_TYPES,
+    CREDIT_CARD_TYPES,
+    DEFAULT_TAX_BUCKET_BY_TYPE,
+    STANDALONE_DEBT_TYPES,
+    AccountGroup,
+    AccountType,
+    TaxBucket,
+    classify_account_group,
+    parse_account_type,
+    parse_tax_bucket,
+)
+
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 _LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def utc_now_iso() -> str:
@@ -111,7 +126,7 @@ class LedgerRepository:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(ddl)
-        # Idempotent v1 -> v2 migration serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
+        # Idempotent v1 -> v2 -> v3 migrations serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
         with self.immediate_transaction() as tx_conn:
             tx_cols = {
                 str(row["name"])
@@ -120,6 +135,24 @@ class LedgerRepository:
             if "category_locked" not in tx_cols:
                 tx_conn.execute(
                     "ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0"
+                )
+                tx_conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (2, utc_now_iso()),
+                )
+            acc_cols = {
+                str(row["name"])
+                for row in tx_conn.execute("PRAGMA table_info(accounts)").fetchall()
+            }
+            if "display_name" not in acc_cols:
+                tx_conn.execute("ALTER TABLE accounts ADD COLUMN display_name TEXT")
+            if "account_type_locked" not in acc_cols:
+                tx_conn.execute(
+                    "ALTER TABLE accounts ADD COLUMN account_type_locked INTEGER NOT NULL DEFAULT 0"
+                )
+            if "institution_locked" not in acc_cols:
+                tx_conn.execute(
+                    "ALTER TABLE accounts ADD COLUMN institution_locked INTEGER NOT NULL DEFAULT 0"
                 )
             tx_conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
@@ -312,6 +345,7 @@ class LedgerRepository:
                   AND dedup_group IS NOT NULL
                   AND is_dedup_primary = 1
                   AND active = 1
+                  AND institution_locked = 0
                 """,  # noqa: S608
                 params,
             ).fetchall()
@@ -323,6 +357,7 @@ class LedgerRepository:
             WHERE institution_id = ?
               AND id NOT IN ({placeholders})
               AND active = 1
+              AND institution_locked = 0
             """,  # noqa: S608
             params,
         )
@@ -347,6 +382,7 @@ class LedgerRepository:
                       AND id NOT IN ({placeholders})
                       AND dedup_group = ?
                       AND active = 0
+                      AND institution_locked = 0
                     """,  # noqa: S608
                     [*params, group],
                 )
@@ -421,7 +457,13 @@ class LedgerRepository:
                 (status, synced_at, error, consent_expires_at, institution_id),
             )
 
-    def list_institutions(self, country_group: str | None = None, enabled_only: bool = False) -> list[dict[str, Any]]:
+    def list_institutions(
+        self,
+        country_group: str | None = None,
+        enabled_only: bool = False,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if country_group:
@@ -430,11 +472,12 @@ class LedgerRepository:
         if enabled_only:
             clauses.append("enabled = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM institutions {where} ORDER BY country_group, name",  # noqa: S608
-                params,
-            ).fetchall()
+        sql = f"SELECT * FROM institutions {where} ORDER BY country_group, name"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql, params).fetchall()
         result: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
@@ -457,17 +500,35 @@ class LedgerRepository:
 
     # ── Accounts ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _normalize_account_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["is_dedup_primary"] = bool(item["is_dedup_primary"])
+        item["include_in_net_worth"] = bool(item["include_in_net_worth"])
+        item["active"] = bool(item["active"])
+        item["account_type_locked"] = bool(item.get("account_type_locked", 0))
+        item["institution_locked"] = bool(item.get("institution_locked", 0))
+        return item
+
     def upsert_account(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
         has_dedup_group = "dedup_group" in data
         has_dedup_primary = "is_dedup_primary" in data
         has_include_in_net_worth = "include_in_net_worth" in data
+        raw_acct_type = data["account_type"]
+        acct_type_str = (
+            None
+            if raw_acct_type is None
+            else (raw_acct_type.value if isinstance(raw_acct_type, AccountType) else str(raw_acct_type))
+        )
+        raw_tax_bucket = data.get("tax_bucket") or TaxBucket.TAXABLE.value
+        tax_bucket_str = raw_tax_bucket.value if isinstance(raw_tax_bucket, TaxBucket) else str(raw_tax_bucket)
         params = (
             data["id"],
             data["institution_id"],
             data.get("external_id"),
             data["name"],
-            data["account_type"],
-            data.get("tax_bucket", "taxable"),
+            acct_type_str,
+            tax_bucket_str,
             data.get("currency", "USD"),
             float(data.get("balance_local", 0.0)),
             data.get("balance_as_of"),
@@ -486,11 +547,20 @@ class LedgerRepository:
                 is_dedup_primary, include_in_net_worth, active
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
-                institution_id = excluded.institution_id,
+                institution_id = CASE
+                    WHEN accounts.institution_locked = 1 THEN accounts.institution_id
+                    ELSE excluded.institution_id
+                END,
                 external_id = COALESCE(excluded.external_id, accounts.external_id),
                 name = excluded.name,
-                account_type = excluded.account_type,
-                tax_bucket = excluded.tax_bucket,
+                account_type = CASE
+                    WHEN accounts.account_type_locked = 1 THEN accounts.account_type
+                    ELSE excluded.account_type
+                END,
+                tax_bucket = CASE
+                    WHEN accounts.account_type_locked = 1 THEN accounts.tax_bucket
+                    ELSE excluded.tax_bucket
+                END,
                 currency = excluded.currency,
                 balance_local = excluded.balance_local,
                 balance_as_of = excluded.balance_as_of,
@@ -505,6 +575,152 @@ class LedgerRepository:
         with self.connect() as c:
             c.execute(sql, params)
 
+    def get_account(
+        self,
+        account_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM accounts WHERE id = ?"
+        if conn is not None:
+            row = conn.execute(sql, (account_id,)).fetchone()
+        else:
+            with self.connect() as c:
+                row = c.execute(sql, (account_id,)).fetchone()
+        return self._normalize_account_row(row) if row else None
+
+    def update_account_metadata(
+        self,
+        account_id: str,
+        *,
+        display_name: str | None = None,
+        account_type: AccountType | str | None = None,
+        tax_bucket: TaxBucket | str | None = None,
+        institution_id: str | None = None,
+        include_in_net_worth: bool | None = None,
+        reset_overrides: bool = False,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update sync-safe account overrides (nickname, classification, institution, inclusion)."""
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ValueError("account_id must be a non-empty string.")
+        clean_id = account_id.strip()
+
+        if not isinstance(reset_overrides, bool):
+            raise ValueError("reset_overrides must be a boolean.")
+        if include_in_net_worth is not None and not isinstance(include_in_net_worth, bool):
+            raise ValueError("include_in_net_worth must be a boolean.")
+
+        parsed_display_name: str | None = None
+        has_display_name = display_name is not None
+        if has_display_name:
+            if not isinstance(display_name, str):
+                raise ValueError("display_name must be a string or null.")
+            if _CONTROL_CHAR_RE.search(display_name):
+                raise ValueError("display_name cannot contain control characters.")
+            trimmed = display_name.strip()
+            if len(trimmed) > 80:
+                raise ValueError("display_name must be <= 80 characters.")
+            parsed_display_name = trimmed if trimmed else None
+
+        parsed_type: AccountType | None = None
+        if account_type is not None:
+            parsed_type = parse_account_type(account_type, strict=True)
+
+        parsed_bucket: TaxBucket | None = None
+        if tax_bucket is not None:
+            parsed_bucket = parse_tax_bucket(tax_bucket, strict=True)
+
+        clean_inst_id: str | None = None
+        if institution_id is not None:
+            if not isinstance(institution_id, str) or not institution_id.strip():
+                raise ValueError("institution_id must be a non-empty string.")
+            clean_inst_id = institution_id.strip()
+            if clean_inst_id == "market_data_global":
+                raise ValueError("Accounts cannot be assigned to built-in 'market_data_global'.")
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            existing = self.get_account(clean_id, conn=c)
+            if existing is None:
+                raise ValueError(f"Account '{clean_id}' not found.")
+
+            next_display_name = existing.get("display_name")
+            next_account_type = str(existing["account_type"])
+            next_tax_bucket = str(existing["tax_bucket"])
+            next_institution_id = str(existing["institution_id"])
+            next_include_nw = bool(existing["include_in_net_worth"])
+            next_type_locked = bool(existing["account_type_locked"])
+            next_inst_locked = bool(existing["institution_locked"])
+
+            if reset_overrides:
+                next_display_name = None
+                next_type_locked = False
+                next_inst_locked = False
+
+            if has_display_name:
+                next_display_name = parsed_display_name
+
+            if parsed_type is not None:
+                type_changed = parsed_type.value != next_account_type
+                next_account_type = parsed_type.value
+                if parsed_bucket is not None:
+                    next_tax_bucket = parsed_bucket.value
+                elif type_changed:
+                    next_tax_bucket = DEFAULT_TAX_BUCKET_BY_TYPE[parsed_type].value
+                if type_changed or next_tax_bucket != str(existing["tax_bucket"]):
+                    next_type_locked = True
+            elif parsed_bucket is not None:
+                if parsed_bucket.value != next_tax_bucket:
+                    next_tax_bucket = parsed_bucket.value
+                    next_type_locked = True
+
+            if clean_inst_id is not None:
+                target_inst = self.get_institution(clean_inst_id, conn=c)
+                if target_inst is None:
+                    raise ValueError(f"Institution '{clean_inst_id}' not found.")
+                if target_inst.get("connector_type") == "market_data":
+                    raise ValueError(
+                        f"Accounts cannot be assigned to market_data institution '{clean_inst_id}'."
+                    )
+                if clean_inst_id != next_institution_id:
+                    next_institution_id = clean_inst_id
+                    next_inst_locked = True
+
+            if include_in_net_worth is not None:
+                next_include_nw = include_in_net_worth
+
+            c.execute(
+                """
+                UPDATE accounts
+                SET display_name = ?,
+                    account_type = ?,
+                    tax_bucket = ?,
+                    account_type_locked = ?,
+                    institution_id = ?,
+                    institution_locked = ?,
+                    include_in_net_worth = ?
+                WHERE id = ?
+                """,
+                (
+                    next_display_name,
+                    next_account_type,
+                    next_tax_bucket,
+                    int(next_type_locked),
+                    next_institution_id,
+                    int(next_inst_locked),
+                    int(next_include_nw),
+                    clean_id,
+                ),
+            )
+            updated = self.get_account(clean_id, conn=c)
+            assert updated is not None
+            return updated
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as tx_conn:
+            return _exec(tx_conn)
+
     def list_accounts(self, active_only: bool = True, *, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
         where = "WHERE active = 1" if active_only else ""
         sql = f"SELECT * FROM accounts {where} ORDER BY institution_id, name"  # noqa: S608
@@ -513,14 +729,7 @@ class LedgerRepository:
         else:
             with self.connect() as c:
                 rows = c.execute(sql).fetchall()
-        out = []
-        for r in rows:
-            item = dict(r)
-            item["is_dedup_primary"] = bool(item["is_dedup_primary"])
-            item["include_in_net_worth"] = bool(item["include_in_net_worth"])
-            item["active"] = bool(item["active"])
-            out.append(item)
-        return out
+        return [self._normalize_account_row(r) for r in rows]
 
     # ── Holdings & Tax Lots ───────────────────────────────────────────────
 
@@ -578,14 +787,20 @@ class LedgerRepository:
         with self.connect() as c:
             c.execute(sql, params)
 
-    def list_latest_holdings(self, primary_only: bool = True) -> list[dict[str, Any]]:
+    def list_latest_holdings(
+        self,
+        primary_only: bool = True,
+        *,
+        include_inactive: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return the latest as_of_date holdings per account."""
+        active_clause = "" if include_inactive else "AND a.active = 1"
         dedup_clause = "AND a.is_dedup_primary = 1 AND a.include_in_net_worth = 1" if primary_only else ""
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT h.*, a.name AS account_name, a.tax_bucket, a.account_type,
-                       a.institution_id, a.dedup_group
+                SELECT h.*, COALESCE(NULLIF(TRIM(a.display_name), ''), a.name) AS account_name,
+                       a.tax_bucket, a.account_type, a.institution_id, a.dedup_group
                 FROM holdings h
                 JOIN accounts a ON a.id = h.account_id
                 JOIN (
@@ -595,7 +810,7 @@ class LedgerRepository:
                 ) latest
                   ON latest.account_id = h.account_id
                  AND latest.max_date = h.as_of_date
-                WHERE a.active = 1 {dedup_clause}
+                WHERE 1 = 1 {active_clause} {dedup_clause}
                   AND ABS(h.quantity) > 1e-9
                 ORDER BY h.market_value_usd DESC
                 """,  # noqa: S608
@@ -636,7 +851,8 @@ class LedgerRepository:
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT tl.*, a.name AS account_name, a.tax_bucket
+                SELECT tl.*, COALESCE(NULLIF(TRIM(a.display_name), ''), a.name) AS account_name,
+                       a.tax_bucket
                 FROM tax_lots tl
                 JOIN accounts a ON a.id = tl.account_id
                 WHERE tl.is_open = 1 AND a.active = 1 {dedup_clause}
@@ -1301,6 +1517,16 @@ class LedgerRepository:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM ingested_documents WHERE id = ?", (document_id,)).fetchone()
         return dict(row) if row else None
+
+    def count_ingested_documents(self, status: str | None = None) -> int:
+        where = "WHERE status = ?" if status else ""
+        params: list[Any] = [status] if status else []
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM ingested_documents {where}",  # noqa: S608
+                params,
+            ).fetchone()
+        return int(row[0]) if row else 0
 
     def list_ingested_documents(
         self,

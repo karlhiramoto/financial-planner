@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { MessageSquare, AlertTriangle, Database } from 'lucide-react';
+import { MessageSquare, AlertTriangle, Database, ChevronRight } from 'lucide-react';
 import { CurrencyCode, HostBridge, NetWorthSummary, formatMoney, formatSignedCurrency } from '../types';
 
 interface Props {
@@ -19,11 +19,18 @@ interface Props {
   currency: CurrencyCode;
   bridge: HostBridge;
   onLoadDemo: () => Promise<void>;
+  onSelectInstitution?: (institutionId: string) => void;
 }
 
 const PIE_COLORS = ['#0d9488', '#3b82f6', '#8b5cf6', '#f59e0b'];
 
-export const OverviewTab: React.FC<Props> = ({ netWorth, currency, bridge, onLoadDemo }) => {
+export const OverviewTab: React.FC<Props> = ({
+  netWorth,
+  currency,
+  bridge,
+  onLoadDemo,
+  onSelectInstitution,
+}) => {
   if (!netWorth) {
     return (
       <div className="fp-card">
@@ -201,6 +208,121 @@ export const OverviewTab: React.FC<Props> = ({ netWorth, currency, bridge, onLoa
           )}
         </div>
       </div>
+
+      {netWorth.institution_summary && netWorth.institution_summary.length > 0 && (() => {
+        const brokerInsts = netWorth.institution_summary.filter(
+          (item) => item.kind === 'broker' || item.kind === 'mixed',
+        );
+        const bankInsts = netWorth.institution_summary.filter(
+          (item) => item.kind === 'bank' || item.kind === 'mixed',
+        );
+        return (
+          <section className="fp-card" aria-label="Accounts by Institution">
+            <div className="fp-card-header">
+              <h3 className="fp-card-title">Accounts by Institution</h3>
+              {onSelectInstitution && (
+                <span className="fp-kpi-sub">Click an institution to inspect accounts &amp; holdings</span>
+              )}
+            </div>
+            <div className="fp-grid-2">
+              {brokerInsts.length > 0 && (
+                <div className="fp-ov-inst-group" role="group" aria-label="Broker institutions">
+                  <div className="fp-ov-inst-group-title">Brokers &amp; Pensions ({brokerInsts.length})</div>
+                  <div className="fp-ov-inst-list">
+                    {brokerInsts.map((item) => (
+                      <button
+                        key={`ov-broker-${item.institution_id}`}
+                        type="button"
+                        className="fp-ov-inst-row"
+                        disabled={!onSelectInstitution}
+                        onClick={() => onSelectInstitution?.(item.institution_id)}
+                      >
+                        <span className="fp-ov-inst-main">
+                          <span
+                            className={`fp-status-dot ${
+                              item.is_fresh_24h ? 'fp-status-dot--ok' : 'fp-status-dot--warn'
+                            }`}
+                            title={item.is_fresh_24h ? 'Synced within 24h' : 'Stale or not synced'}
+                            aria-hidden="true"
+                          />
+                          <span className="fp-sr-only">
+                            {item.is_fresh_24h ? 'Fresh, synced within 24 hours. ' : 'Stale or not synced. '}
+                          </span>
+                          <span className="fp-ov-inst-meta">
+                            <strong className="fp-ov-inst-name">{item.name}</strong>
+                            <span className="fp-kpi-sub">
+                              {item.country_group} • {item.accounts_count} acct
+                              {item.accounts_count === 1 ? '' : 's'} • {item.holdings_count} holding
+                              {item.holdings_count === 1 ? '' : 's'}
+                            </span>
+                          </span>
+                        </span>
+                        <span className="fp-ov-inst-val">
+                          <strong>
+                            {formatMoney(
+                              item.kind === 'mixed' ? item.brokers_usd : item.total_usd,
+                              currency,
+                              fx,
+                            )}
+                          </strong>
+                          {onSelectInstitution && <ChevronRight size={14} aria-hidden="true" className="fp-muted" />}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {bankInsts.length > 0 && (
+                <div className="fp-ov-inst-group" role="group" aria-label="Bank institutions">
+                  <div className="fp-ov-inst-group-title">Banks &amp; Cash ({bankInsts.length})</div>
+                  <div className="fp-ov-inst-list">
+                    {bankInsts.map((item) => {
+                      const bankNetUsd = item.total_usd - item.brokers_usd;
+                      return (
+                        <button
+                          key={`ov-bank-${item.institution_id}`}
+                          type="button"
+                          className="fp-ov-inst-row"
+                          disabled={!onSelectInstitution}
+                          onClick={() => onSelectInstitution?.(item.institution_id)}
+                        >
+                          <span className="fp-ov-inst-main">
+                            <span
+                              className={`fp-status-dot ${
+                                item.is_fresh_24h ? 'fp-status-dot--ok' : 'fp-status-dot--warn'
+                              }`}
+                              title={item.is_fresh_24h ? 'Synced within 24h' : 'Stale or not synced'}
+                              aria-hidden="true"
+                            />
+                            <span className="fp-sr-only">
+                              {item.is_fresh_24h ? 'Fresh, synced within 24 hours. ' : 'Stale or not synced. '}
+                            </span>
+                            <span className="fp-ov-inst-meta">
+                              <strong className="fp-ov-inst-name">{item.name}</strong>
+                              <span className="fp-kpi-sub">
+                                {item.country_group} • {item.accounts_count} acct
+                                {item.accounts_count === 1 ? '' : 's'}
+                                {item.debt_usd > 0 ? ` • Debt ${formatMoney(item.debt_usd, currency, fx)}` : ''}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="fp-ov-inst-val">
+                            <strong>{formatMoney(bankNetUsd, currency, fx)}</strong>
+                            {onSelectInstitution && (
+                              <ChevronRight size={14} aria-hidden="true" className="fp-muted" />
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+        );
+      })()}
     </>
   );
 };

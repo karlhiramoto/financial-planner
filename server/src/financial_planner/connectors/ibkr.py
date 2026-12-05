@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import xml.etree.ElementTree as ET
 from typing import Any, Awaitable, Callable
 
@@ -19,6 +20,7 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
@@ -65,24 +67,41 @@ def _normalize_ibkr_date(raw: str | None) -> str:
     return utc_now_iso()[:10]
 
 
-def _map_ibkr_account_type(raw_type: str | None) -> tuple[str, str]:
-    t = (raw_type or "").upper()
-    if "ROTH" in t:
+def _map_ibkr_account_type(raw_type: str | None, acct_alias: str | None = None) -> tuple[str, str]:
+    combined = f"{raw_type or ''} {acct_alias or ''}"
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", combined)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    spaced = re.sub(r"([A-Za-z])(401)", r"\1 \2", spaced)
+    normalized = re.sub(r"[^A-Z0-9]+", " ", spaced.upper()).strip()
+    if re.search(r"\b(?:ROTH(?:\s*(?:IRA|401\s*K))?|IRA\s*ROTH)\b", normalized):
         return "roth_ira", "tax_free"
-    if "IRA" in t or "401" in t or "RETIREMENT" in t:
+    if re.search(r"\b401\s*K\b", normalized):
+        return "401k", "tax_deferred"
+    if re.search(
+        r"\b(?:(?:TRADITIONAL|ROLLOVER|SEP|SIMPLE|INHERITED|BENEFICIARY|SPOUSAL|CUSTODIAL|INDIVIDUAL)?\s*IRA"
+        r"|IRA\s*(?:ROLLOVER|TRADITIONAL|SEP|SIMPLE)"
+        r"|403\s*B|457\s*B|RETIREMENT)\b",
+        normalized,
+    ):
         return "traditional_ira", "tax_deferred"
     return "taxable", "taxable"
 
 
-def _map_ibkr_asset_category(raw_cat: str | None, currency: str) -> str:
-    c = (raw_cat or "").upper()
-    if c in {"BOND", "BILL", "FIXED_INCOME"}:
-        return "US Fixed Income"
-    if c == "CASH":
-        return "Cash"
-    if c in {"STK", "ETF", "FUND"}:
-        return "European Equity" if currency.upper() == "EUR" else "S&P 500"
-    return "Uncategorized"
+def _map_ibkr_asset_category(
+    raw_cat: str | None,
+    currency: str,
+    *,
+    ticker: str | None = None,
+    description: str | None = None,
+    existing_category: str | None = None,
+) -> str:
+    return infer_asset_category(
+        ticker,
+        raw_asset_class=raw_cat,
+        description=description,
+        currency=currency,
+        existing_category=existing_category,
+    )
 
 
 def _first_not_none(*values: Any) -> Any:
@@ -134,7 +153,10 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
         masked_code = f"...{acct_code[-4:]}" if len(acct_code) > 4 else acct_code
         acct_alias = info_attr.get("acctAlias") or f"IBKR ({masked_code})"
         acct_ccy = (info_attr.get("currency") or "USD").upper()
-        acct_type, tax_bucket = _map_ibkr_account_type(info_attr.get("accountType") or info_attr.get("ibEntity"))
+        acct_type, tax_bucket = _map_ibkr_account_type(
+            info_attr.get("accountType") or info_attr.get("ibEntity"),
+            acct_alias=acct_alias,
+        )
         accounts[acct_code] = {
             "external_id": acct_code,
             "name": acct_alias,
@@ -198,7 +220,12 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
                     "ticker": raw_sym,
                     "normalized_ticker": norm,
                     "name": (a.get("description") or raw_sym).strip(),
-                    "asset_category": _map_ibkr_asset_category(a.get("assetCategory"), ccy),
+                    "asset_category": _map_ibkr_asset_category(
+                        a.get("assetCategory"),
+                        ccy,
+                        ticker=raw_sym,
+                        description=a.get("description"),
+                    ),
                     "currency": ccy,
                     "quantity": 0.0,
                     "cost_basis_local": 0.0,
@@ -542,7 +569,11 @@ def normalize_generic_broker_mcp_payload(
         ext_id = str(row.get("account_id") or row.get("accountId") or row.get("id") or f"{broker_prefix.lower()}_{idx}")
         if idx == 0:
             default_ext = ext_id
-        acct_type, tax_bucket = _map_ibkr_account_type(str(row.get("account_type") or row.get("type") or ""))
+        raw_name = str(row.get("name") or row.get("alias") or row.get("acctAlias") or "").strip()
+        acct_type, tax_bucket = _map_ibkr_account_type(
+            str(row.get("account_type") or row.get("type") or ""),
+            acct_alias=raw_name or None,
+        )
         cash_bal = _safe_float(
             row.get("cash_balance")
             if row.get("cash_balance") is not None
@@ -551,7 +582,7 @@ def normalize_generic_broker_mcp_payload(
         accounts.append(
             {
                 "external_id": ext_id,
-                "name": str(row.get("name") or row.get("alias") or f"{broker_prefix} {ext_id}"),
+                "name": raw_name or f"{broker_prefix} {ext_id}",
                 "account_type": acct_type,
                 "tax_bucket": tax_bucket,
                 "currency": str(row.get("currency") or "USD").upper(),
@@ -588,6 +619,7 @@ def normalize_generic_broker_mcp_payload(
         if cost_total == 0.0 and (p.get("avg_cost") or p.get("average_buy_price") or p.get("avgPrice")):
             cost_total = _safe_float(p.get("avg_cost") or p.get("average_buy_price") or p.get("avgPrice")) * qty
         ext_acct = str(p.get("account_id") or p.get("accountId") or default_ext)
+        pos_desc = str(p.get("description") or p.get("name") or "").strip()
         holdings.append(
             {
                 "account_external_id": ext_acct,
@@ -595,7 +627,13 @@ def normalize_generic_broker_mcp_payload(
                 "ticker": sym,
                 "normalized_ticker": normalize_ticker_for_yahoo(sym),
                 "name": str(p.get("name") or p.get("description") or sym),
-                "asset_category": str(p.get("asset_category") or _map_ibkr_asset_category(p.get("asset_class"), ccy)),
+                "asset_category": _map_ibkr_asset_category(
+                    p.get("asset_class") or p.get("assetCategory"),
+                    ccy,
+                    ticker=sym,
+                    description=pos_desc or None,
+                    existing_category=str(p.get("asset_category") or "").strip() or None,
+                ),
                 "currency": ccy,
                 "quantity": qty,
                 "cost_basis_local": round(cost_total, 2),

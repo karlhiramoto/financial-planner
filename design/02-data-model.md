@@ -3,7 +3,9 @@
 ## 1. SQLite Database (`${PLUGIN_DATA}/ledger.db`)
 
 - Engine: SQLite 3 (WAL journal mode, `PRAGMA foreign_keys = ON`).
-- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 2`; opening an existing v1 database idempotently runs `ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0` and creates `idx_transactions_category`).
+- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 3`):
+  - Opening an existing **v1** database idempotently runs `ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0` and creates `idx_transactions_category`.
+  - Opening an existing **v2** database idempotently checks `PRAGMA table_info(accounts)` inside `BEGIN IMMEDIATE` and adds `display_name TEXT`, `account_type_locked INTEGER NOT NULL DEFAULT 0`, and `institution_locked INTEGER NOT NULL DEFAULT 0` when missing.
 - Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
 
 ### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
@@ -37,8 +39,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
     external_id TEXT,
     name TEXT NOT NULL,
-    account_type TEXT NOT NULL,              -- checking|savings|credit_card|taxable|traditional_ira|roth_ira|401k|eu_pension|bond|private_note|mortgage|loan|other
-    tax_bucket TEXT NOT NULL DEFAULT 'taxable', -- taxable|tax_deferred|tax_free|eu_pension|cash|debt
+    display_name TEXT,                       -- User-defined nickname; never overwritten by connectors
+    account_type TEXT NOT NULL,              -- Hybrid enum (TEXT in SQLite, AccountType in Python/TS): checking|savings|credit_card|taxable|traditional_ira|roth_ira|401k|eu_pension|bond|private_note|mortgage|loan|other
+    tax_bucket TEXT NOT NULL DEFAULT 'taxable', -- Hybrid enum (TEXT in SQLite, TaxBucket in Python/TS): taxable|tax_deferred|tax_free|eu_pension|cash|debt
+    account_type_locked INTEGER NOT NULL DEFAULT 0, -- 1 = preserve account_type & tax_bucket across syncs
+    institution_locked INTEGER NOT NULL DEFAULT 0,  -- 1 = preserve institution_id across syncs & skip auto-deactivation
     currency TEXT NOT NULL DEFAULT 'USD',
     balance_local REAL NOT NULL DEFAULT 0.0,
     balance_as_of TEXT,
@@ -254,6 +259,32 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
     ON accounts(dedup_group)
     WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;
 ```
+
+### 1.2 Hybrid Account Enum Architecture (`server/src/financial_planner/db/enums.py`)
+
+Account classification follows a **Hybrid Enum Architecture** combining additive SQLite storage with strict typed application boundaries:
+
+- **SQLite Layer:** `accounts.account_type` and `accounts.tax_bucket` remain plain `TEXT` columns (no rigid SQLite `CHECK` constraints), staying consistent with all other categorical columns in `schema.sql` and avoiding risky foreign-key table rebuilds on live `ledger.db` upgrades or future enum additions.
+- **Python Layer (`db/enums.py`):** Single source of truth using Python 3.10+ `(str, Enum)` classes that serialize seamlessly as strings to SQLite/JSON and generate JSON Schema `"enum"` constraints in FastMCP/Pydantic:
+  - `AccountType`: `checking`, `savings`, `credit_card`, `taxable`, `traditional_ira`, `roth_ira`, `401k`, `eu_pension`, `bond`, `private_note`, `mortgage`, `loan`, `other`.
+  - `TaxBucket`: `taxable`, `tax_deferred`, `tax_free`, `eu_pension`, `cash`, `debt`.
+  - `AccountGroup`: `broker`, `bank`, `debt`.
+  - Centralizes `BROKER_ACCOUNT_TYPES`, `CASH_ACCOUNT_TYPES`, `CREDIT_CARD_TYPES`, `STANDALONE_DEBT_TYPES`, and `DEFAULT_TAX_BUCKET_BY_TYPE` (re-exported from `engines/net_worth.py` and `db/repository.py` for backward compatibility).
+  - Exposes `parse_account_type(raw, strict=True)`, `parse_tax_bucket(raw, strict=True, default=TaxBucket.TAXABLE)`, and `classify_account_group(raw)`: **strict** (`ValueError`) on write/edit boundaries (`update_account_metadata`, `app_update_account`), while fallback reads (`strict=False`, as used by `compute_accounts_overview`) normalize unknown `account_type` values to `AccountType.OTHER` (`"other"`) and unknown `tax_bucket` values to the fallback `TaxBucket` (default `"taxable"`) so unexpected legacy rows never crash analytics.
+- **Frontend Layer (`ui/src/types.ts`):** Mirrors `AccountType`, `TaxBucket`, and `AccountGroup` as exact TypeScript string unions alongside `ACCOUNT_TYPE_OPTIONS` (value, human label, default tax bucket) and `TAX_BUCKET_OPTIONS` powering inline Account Edit selectors.
+
+### 1.3 Sync-Safe Account Overrides & Lock Semantics (`db/repository.py`)
+
+- **`upsert_account()`:** Connector syncs preserve manual user overrides while continuing to refresh balances, names, and timestamps:
+  - `institution_id = CASE WHEN accounts.institution_locked = 1 THEN accounts.institution_id ELSE excluded.institution_id END`
+  - `account_type = CASE WHEN accounts.account_type_locked = 1 THEN accounts.account_type ELSE excluded.account_type END`
+  - `tax_bucket = CASE WHEN accounts.account_type_locked = 1 THEN accounts.tax_bucket ELSE excluded.tax_bucket END`
+  - Never overwrites `display_name`, `account_type_locked`, or `institution_locked`.
+- **`deactivate_missing_institution_accounts()`:** Includes `AND institution_locked = 0` so reassigning an imported/manual statement account to an automated institution (e.g., attaching an OFX account to a synced bank) never causes subsequent automated syncs to deactivate it.
+- **`get_account(account_id, conn=None)` & `update_account_metadata(...)`:**
+  - Executes atomically inside `immediate_transaction()`.
+  - Supports partial updates for `display_name` (trimmed; empty string `""` clears to `NULL`; max 80 characters; rejects control characters), `account_type` / `tax_bucket` (strict enum validation; auto-derives default `tax_bucket` via `DEFAULT_TAX_BUCKET_BY_TYPE` when `account_type` changes without an explicit `tax_bucket`; sets `account_type_locked = 1`), `institution_id` (validates target institution exists and is not `market_data_global`; sets `institution_locked = 1`), `include_in_net_worth` (`StrictBool`), and `reset_overrides=True` (clears `display_name = NULL`, `account_type_locked = 0`, `institution_locked = 0`).
+- **Nickname Propagation:** `list_accounts()` exposes `display_name`, `account_type_locked`, and `institution_locked` as normalized values/booleans, and `list_latest_holdings()` projects `COALESCE(NULLIF(TRIM(a.display_name), ''), a.name) AS account_name` so downstream analytics reflect user nicknames consistently.
 
 ## 2. Private User Profile Schema (`${PLUGIN_DATA}/profile.yaml`)
 

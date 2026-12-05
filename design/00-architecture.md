@@ -135,8 +135,8 @@ To rebuild the entire application from zero using only `AGENTS.md` and `design/0
 2. Implement `hooks/readonly_guard.py` per `design/01-security-and-readonly.md` and verify with the full hook security test matrix.
 3. Implement `server/` (`pyproject.toml`, `db/schema.sql`, `db/repository.py`, `profile.py`, `secrets.py`, `demo_seed.py`) per `design/02-data-model.md`.
 4. Implement read-only connectors and statement parsers (`connectors/`) per `design/03-connectors-and-sync.md`.
-5. Implement all 8 deterministic engines (`engines/`) per `design/04-financial-engines.md` and verify against the golden vectors in `design/06-testing-and-verification.md`.
+5. Implement all 9 deterministic engines (`engines/`) per `design/04-financial-engines.md` and verify against the golden vectors in `design/06-testing-and-verification.md`.
 6. Implement `main.py` FastMCP tool & resource registrations per `design/05-mcp-contracts-and-ui.md`.
-7. Implement the 8-tab single-file React MCP App in `ui/` per `design/05-mcp-contracts-and-ui.md`, run `npm run build`, and verify zero external CDN URLs in the generated `dashboard.html`.
+7. Implement the 9-tab single-file React MCP App in `ui/` per `design/05-mcp-contracts-and-ui.md`, run `npm run build`, and verify zero external CDN URLs in the generated `dashboard.html`.
 8. Write all `skills/*/SKILL.md` runbooks referencing the exact MCP tools and read-only guardrails.
 9. Run `pytest`, `vitest`, zero-leak repo check, docs-integrity check, and Antigravity `GetAllPlugins` + live `aux_pane` smoke verification per `design/06-testing-and-verification.md`.

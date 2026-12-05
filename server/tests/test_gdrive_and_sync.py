@@ -48,12 +48,21 @@ def test_ticker_normalizer_preserves_synthetic_and_normalizes_eu_exchanges() -> 
     assert normalize_ticker_for_yahoo("ANA:BME") == "ANA.MC"
     assert normalize_ticker_for_yahoo("ETR:DBK") == "DBK.DE"
     assert normalize_ticker_for_yahoo("AMS:PHIA") == "PHIA.AS"
+    assert normalize_ticker_for_yahoo("LON:BT A") == "BT-A.L"
+    assert normalize_ticker_for_yahoo("BT A:LON") == "BT-A.L"
     assert normalize_ticker_for_yahoo("MUTF:VFIAX") == "VFIAX"
     assert normalize_ticker_for_yahoo("NYSEARCA:SLYG") == "SLYG"
     assert normalize_ticker_for_yahoo("BRK.B") == "BRK-B"
+    assert normalize_ticker_for_yahoo("BRK B") == "BRK-B"
+    assert normalize_ticker_for_yahoo("BF B") == "BF-B"
+    assert normalize_ticker_for_yahoo("  brk   b ") == "BRK-B"
+    assert normalize_ticker_for_yahoo("NYSE:BRK B") == "BRK-B"
     assert normalize_ticker_for_yahoo("CASH:EUR") == "CASH:EUR"
+    assert normalize_ticker_for_yahoo("CASH:USD B") == "CASH:USD B"
     assert normalize_ticker_for_yahoo("MANUAL:NOTE") == "MANUAL:NOTE"
     assert normalize_ticker_for_yahoo("TR-IBONDS") == "TR-IBONDS"
+    assert normalize_ticker_for_yahoo("OPT:AAPL:2026-12-18:C:200") == "OPT:AAPL:2026-12-18:C:200"
+    assert normalize_ticker_for_yahoo("VOO 261218C00550000") == "VOO 261218C00550000"
 
 
 def test_gdrive_ingestion_path_confinement_dedup_and_overlapping_tx_csv(tmp_path: Path) -> None:

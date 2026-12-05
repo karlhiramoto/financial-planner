@@ -4,6 +4,7 @@ export type TimeframeId = '1M' | '3M' | 'YTD' | '1Y' | '3Y' | '5Y' | 'ALL';
 
 export type TabId =
   | 'overview'
+  | 'accounts'
   | 'allocation'
   | 'connections'
   | 'analyst'
@@ -11,6 +12,227 @@ export type TabId =
   | 'spending'
   | 'real_estate'
   | 'planning';
+
+export type AccountType =
+  | 'checking'
+  | 'savings'
+  | 'credit_card'
+  | 'taxable'
+  | 'traditional_ira'
+  | 'roth_ira'
+  | '401k'
+  | 'eu_pension'
+  | 'bond'
+  | 'private_note'
+  | 'mortgage'
+  | 'loan'
+  | 'other';
+
+export type TaxBucket =
+  | 'taxable'
+  | 'tax_deferred'
+  | 'tax_free'
+  | 'eu_pension'
+  | 'cash'
+  | 'debt';
+
+export type AccountGroup = 'broker' | 'bank' | 'debt';
+
+export interface AccountTypeOption {
+  value: AccountType;
+  label: string;
+  defaultBucket: TaxBucket;
+}
+
+export const ACCOUNT_TYPE_OPTIONS: readonly AccountTypeOption[] = [
+  { value: 'taxable', label: 'Taxable Brokerage', defaultBucket: 'taxable' },
+  { value: 'roth_ira', label: 'Roth IRA', defaultBucket: 'tax_free' },
+  { value: 'traditional_ira', label: 'Traditional IRA', defaultBucket: 'tax_deferred' },
+  { value: '401k', label: '401(k)', defaultBucket: 'tax_deferred' },
+  { value: 'eu_pension', label: 'EU Pension', defaultBucket: 'eu_pension' },
+  { value: 'bond', label: 'Bond Account', defaultBucket: 'taxable' },
+  { value: 'checking', label: 'Checking', defaultBucket: 'cash' },
+  { value: 'savings', label: 'Savings', defaultBucket: 'cash' },
+  { value: 'private_note', label: 'Private Note', defaultBucket: 'cash' },
+  { value: 'credit_card', label: 'Credit Card', defaultBucket: 'debt' },
+  { value: 'mortgage', label: 'Mortgage', defaultBucket: 'debt' },
+  { value: 'loan', label: 'Loan', defaultBucket: 'debt' },
+  { value: 'other', label: 'Other', defaultBucket: 'taxable' },
+];
+
+export interface TaxBucketOption {
+  value: TaxBucket;
+  label: string;
+}
+
+export const TAX_BUCKET_OPTIONS: readonly TaxBucketOption[] = [
+  { value: 'taxable', label: 'Taxable' },
+  { value: 'tax_deferred', label: 'Tax-Deferred' },
+  { value: 'tax_free', label: 'Tax-Free (Roth)' },
+  { value: 'eu_pension', label: 'EU Pension' },
+  { value: 'cash', label: 'Cash' },
+  { value: 'debt', label: 'Debt' },
+];
+
+export interface InstitutionSummaryItem {
+  institution_id: string;
+  name: string;
+  country_group: string;
+  kind: 'broker' | 'bank' | 'mixed';
+  brokers_usd: number;
+  cash_usd: number;
+  debt_usd: number;
+  total_usd: number;
+  accounts_count: number;
+  holdings_count: number;
+  is_fresh_24h: boolean;
+  last_synced_at: string | null;
+}
+
+export interface AccountHoldingItem {
+  ticker: string;
+  normalized_ticker: string;
+  name: string;
+  asset_category: string;
+  currency: string;
+  quantity: number;
+  market_price_local: number;
+  market_value_local: number;
+  market_value_usd: number;
+  market_value_eur: number;
+  cost_basis_local: number;
+  cost_basis_usd: number;
+  unrealized_gain_usd: number | null;
+  unrealized_gain_pct: number | null;
+  account_weight_pct: number;
+  portfolio_weight_pct: number;
+  as_of_date: string | null;
+  source: string | null;
+  expense_ratio_bps: number | null;
+  dividend_yield_pct: number | null;
+}
+
+export interface AccountDetailItem {
+  id: string;
+  institution_id: string;
+  institution_name: string;
+  country_group: string;
+  external_id: string | null;
+  account_suffix: string | null;
+  name: string;
+  display_name: string | null;
+  effective_name: string;
+  account_type: AccountType | string;
+  tax_bucket: TaxBucket | string;
+  account_group: AccountGroup;
+  account_type_locked: boolean;
+  institution_locked: boolean;
+  currency: string;
+  cash_balance_local: number;
+  cash_balance_usd: number;
+  cash_balance_eur: number;
+  holdings_value_usd: number;
+  holdings_value_eur: number;
+  holdings_count: number;
+  total_value_usd: number;
+  total_value_eur: number;
+  portfolio_share_pct: number;
+  balance_as_of: string | null;
+  holdings_as_of: string | null;
+  dedup_group: string | null;
+  is_dedup_primary: boolean;
+  include_in_net_worth: boolean;
+  active: boolean;
+  excluded_from_net_worth_reason: string | null;
+  holdings: AccountHoldingItem[];
+}
+
+export interface BrokerInstitutionGroup {
+  institution_id: string;
+  name: string;
+  connector_type: string;
+  country_group: string;
+  last_synced_at: string | null;
+  last_sync_status: string | null;
+  is_fresh_24h: boolean;
+  accounts_count: number;
+  holdings_count: number;
+  cash_usd: number;
+  holdings_usd: number;
+  total_usd: number;
+  total_eur: number;
+  share_of_brokers_pct: number;
+  currencies: Record<string, number>;
+  accounts: AccountDetailItem[];
+}
+
+export interface BankInstitutionGroup {
+  institution_id: string;
+  name: string;
+  connector_type: string;
+  country_group: string;
+  last_synced_at: string | null;
+  last_sync_status: string | null;
+  is_fresh_24h: boolean;
+  accounts_count: number;
+  gross_cash_usd: number;
+  debt_usd: number;
+  net_usd: number;
+  net_eur: number;
+  share_of_cash_pct: number;
+  currencies: Record<string, number>;
+  accounts: AccountDetailItem[];
+}
+
+export interface AvailableInstitutionItem {
+  id: string;
+  name: string;
+  connector_type: string;
+  country_group: string;
+}
+
+export interface AccountsOverviewReport {
+  as_of_date: string;
+  display_currency: CurrencyCode;
+  fx_usd_per_eur: number;
+  fx_as_of: string;
+  fx_warnings?: string[];
+  totals: {
+    brokers_usd: number;
+    brokers_eur: number;
+    broker_holdings_usd: number;
+    broker_cash_usd: number;
+    banks_gross_cash_usd: number;
+    banks_gross_cash_eur: number;
+    credit_card_debt_usd: number;
+    standalone_loan_debt_usd: number;
+    net_cash_usd: number;
+    net_cash_eur: number;
+    accounts_count: number;
+    broker_accounts_count: number;
+    bank_accounts_count: number;
+    debt_accounts_count: number;
+    holdings_count: number;
+    unique_tickers_count: number;
+    zero_balance_accounts_count: number;
+    dedup_excluded_count: number;
+  };
+  broker_institutions: BrokerInstitutionGroup[];
+  bank_institutions: BankInstitutionGroup[];
+  available_institutions: AvailableInstitutionItem[];
+  needs_review_documents_count: number;
+}
+
+export interface AccountUpdateRequest {
+  account_id: string;
+  display_name?: string | null;
+  account_type?: AccountType;
+  tax_bucket?: TaxBucket;
+  institution_id?: string;
+  include_in_net_worth?: boolean;
+  reset_overrides?: boolean;
+  currency?: CurrencyCode;
+}
 
 export interface NetWorthSnapshot {
   as_of_date: string;
@@ -52,6 +274,7 @@ export interface NetWorthSummary {
     delta_organic_eur: number;
     delta_fx_eur: number;
   } | null;
+  institution_summary?: InstitutionSummaryItem[];
   history: NetWorthSnapshot[];
 }
 

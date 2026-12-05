@@ -987,4 +987,231 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
     });
     expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument();
   });
+
+  it('gates Overview institution jump & Accounts editing when serverTools === false and clears stale accountsOverview/focus on host ontoolresult', async () => {
+    const sampleAccounts = {
+      as_of_date: '2026-12-05',
+      display_currency: 'USD' as const,
+      fx_usd_per_eur: 1.14,
+      fx_as_of: '2026-12-05',
+      fx_warnings: [],
+      totals: {
+        brokers_usd: 750000,
+        brokers_eur: 657894.74,
+        broker_holdings_usd: 745000,
+        broker_cash_usd: 5000,
+        banks_gross_cash_usd: 80000,
+        banks_gross_cash_eur: 70175.44,
+        credit_card_debt_usd: 0,
+        standalone_loan_debt_usd: 0,
+        net_cash_usd: 80000,
+        net_cash_eur: 70175.44,
+        accounts_count: 1,
+        broker_accounts_count: 1,
+        bank_accounts_count: 0,
+        debt_accounts_count: 0,
+        holdings_count: 0,
+        unique_tickers_count: 0,
+        zero_balance_accounts_count: 0,
+        dedup_excluded_count: 0,
+      },
+      broker_institutions: [
+        {
+          institution_id: 'demo_ibkr',
+          name: 'Demo Global Broker',
+          connector_type: 'ibkr_flex',
+          country_group: 'US',
+          last_synced_at: '2026-12-05T10:00:00Z',
+          last_sync_status: 'ok',
+          is_fresh_24h: true,
+          accounts_count: 1,
+          holdings_count: 0,
+          cash_usd: 5000,
+          holdings_usd: 745000,
+          total_usd: 750000,
+          total_eur: 657894.74,
+          share_of_brokers_pct: 100,
+          currencies: { USD: 750000 },
+          accounts: [
+            {
+              id: 'demo_ibkr_taxable',
+              institution_id: 'demo_ibkr',
+              institution_name: 'Demo Global Broker',
+              country_group: 'US',
+              external_id: 'U***1234',
+              account_suffix: '...1234',
+              name: 'Live Secret Account',
+              display_name: null,
+              effective_name: 'Live Secret Account',
+              account_type: 'taxable',
+              tax_bucket: 'taxable',
+              account_group: 'broker' as const,
+              account_type_locked: false,
+              institution_locked: false,
+              currency: 'USD',
+              cash_balance_local: 5000,
+              cash_balance_usd: 5000,
+              cash_balance_eur: 4385.96,
+              holdings_value_usd: 745000,
+              holdings_value_eur: 653508.77,
+              holdings_count: 0,
+              total_value_usd: 750000,
+              total_value_eur: 657894.74,
+              portfolio_share_pct: 100,
+              balance_as_of: '2026-12-05',
+              holdings_as_of: null,
+              dedup_group: null,
+              is_dedup_primary: true,
+              include_in_net_worth: true,
+              active: true,
+              excluded_from_net_worth_reason: null,
+              holdings: [],
+            },
+          ],
+        },
+      ],
+      bank_institutions: [],
+      available_institutions: [
+        { id: 'demo_ibkr', name: 'Demo Global Broker', connector_type: 'ibkr_flex', country_group: 'US' },
+      ],
+      needs_review_documents_count: 0,
+    };
+
+    const nwWithSummary: NetWorthSummary = {
+      ...SAMPLE_NW,
+      institution_summary: [
+        {
+          institution_id: 'demo_ibkr',
+          name: 'Demo Global Broker',
+          country_group: 'US',
+          kind: 'broker',
+          brokers_usd: 750000,
+          cash_usd: 0,
+          debt_usd: 0,
+          total_usd: 750000,
+          accounts_count: 1,
+          holdings_count: 0,
+          is_fresh_24h: true,
+          last_synced_at: '2026-12-05T10:00:00Z',
+        },
+      ],
+    };
+
+    // Case 1: serverTools === false disables Overview institution jump when accountsOverview is absent,
+    // and disables Edit button on AccountsTab when accountsOverview is pushed via ontoolresult.
+    mockState.capabilities = { message: false, updateModelContext: false, openLinks: false, serverTools: false };
+    const { unmount } = render(<App />);
+    const instDisabled = mockState.lastInstance!;
+    await waitFor(() => expect(instDisabled.connect).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      instDisabled.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          net_worth: nwWithSummary,
+        },
+      });
+    });
+
+    const ovInstBtn = await screen.findByRole('button', { name: /Demo Global Broker/i });
+    expect(ovInstBtn).toBeDisabled();
+    expect(screen.queryByText(/Click an institution to inspect accounts/i)).not.toBeInTheDocument();
+
+    act(() => {
+      instDisabled.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'accounts',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          accounts_overview: sampleAccounts,
+        },
+      });
+    });
+
+    const editBtn = await screen.findByRole('button', { name: /Edit account Live Secret Account/i });
+    expect(editBtn).toBeDisabled();
+    unmount();
+
+    // Case 2: Host ontoolresult switching live -> demo clears stale accountsOverview and clears stale Overview focus
+    mockState.capabilities = { message: true, updateModelContext: true, openLinks: true, serverTools: true };
+    mockState.callServerToolImpl = async (req) => ({
+      structuredContent: {
+        tab: req.arguments?.tab ?? 'overview',
+        currency: 'USD',
+        data_mode: 'live',
+        server_api_version: EXPECTED_SERVER_API_VERSION,
+        server_app_tools: [...REQUIRED_APP_TOOLS],
+        net_worth: nwWithSummary,
+        accounts_overview: sampleAccounts,
+      },
+    });
+
+    render(<App />);
+    const instActive = mockState.lastInstance!;
+    await waitFor(() => expect(instActive.connect).toHaveBeenCalledTimes(1));
+
+    // Click Demo Global Broker on Overview -> focuses demo_ibkr on Accounts
+    fireEvent.click(await screen.findByRole('button', { name: /Demo Global Broker/i }));
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Filter by Institution/i) as HTMLSelectElement).value).toBe('demo_ibkr');
+    });
+
+    // Fresh open_financial_dashboard({ tab: 'accounts' }) ontoolresult clears stale focus filter
+    act(() => {
+      instActive.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'accounts',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          accounts_overview: sampleAccounts,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Filter by Institution/i) as HTMLSelectElement).value).toBe('');
+    });
+
+    // Host ontoolresult switching data_mode to 'demo' without accounts_overview clears live accountsOverview cleanly:
+    // switching to Accounts tab with a failing demo fetch MUST NOT leak 'Live Secret Account'!
+    mockState.callServerToolImpl = async (req) => {
+      if (req.name === 'app_get_dashboard_state' && req.arguments?.tab === 'accounts') {
+        throw new Error('Demo accounts unavailable');
+      }
+      return {
+        structuredContent: {
+          tab: req.arguments?.tab ?? 'overview',
+          currency: 'USD',
+          data_mode: 'demo',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          net_worth: nwWithSummary,
+        },
+      };
+    };
+
+    act(() => {
+      instActive.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'demo',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          net_worth: nwWithSummary,
+        },
+      });
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Accounts' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Unable to load Accounts data: Demo accounts unavailable/i);
+    });
+    expect(screen.queryByText('Live Secret Account')).not.toBeInTheDocument();
+  });
 });

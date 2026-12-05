@@ -11,6 +11,7 @@ import {
   REQUIRED_APP_TOOLS,
 } from '../App';
 import {
+  AccountsOverviewReport,
   AccumulationPlanReport,
   ConnectionsPayload,
   DrawdownSimulationReport,
@@ -603,6 +604,171 @@ const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
   fx_usd_per_eur: 1.14,
 };
 
+const SAMPLE_ACCOUNTS: AccountsOverviewReport = {
+  as_of_date: '2026-11-27',
+  display_currency: 'USD',
+  fx_usd_per_eur: 1.14,
+  fx_as_of: '2026-11-27',
+  fx_warnings: [],
+  totals: {
+    brokers_usd: 750000,
+    brokers_eur: 657894.74,
+    broker_holdings_usd: 745000,
+    broker_cash_usd: 5000,
+    banks_gross_cash_usd: 80000,
+    banks_gross_cash_eur: 70175.44,
+    credit_card_debt_usd: 0,
+    standalone_loan_debt_usd: 0,
+    net_cash_usd: 80000,
+    net_cash_eur: 70175.44,
+    accounts_count: 2,
+    broker_accounts_count: 1,
+    bank_accounts_count: 1,
+    debt_accounts_count: 0,
+    holdings_count: 1,
+    unique_tickers_count: 1,
+    zero_balance_accounts_count: 0,
+    dedup_excluded_count: 0,
+  },
+  broker_institutions: [
+    {
+      institution_id: 'demo_ibkr',
+      name: 'Demo Global Broker',
+      connector_type: 'ibkr_flex',
+      country_group: 'US',
+      last_synced_at: '2026-11-27T12:00:00Z',
+      last_sync_status: 'ok',
+      is_fresh_24h: true,
+      accounts_count: 1,
+      holdings_count: 1,
+      cash_usd: 5000,
+      holdings_usd: 745000,
+      total_usd: 750000,
+      total_eur: 657894.74,
+      share_of_brokers_pct: 100,
+      currencies: { USD: 750000 },
+      accounts: [
+        {
+          id: 'demo_ibkr_taxable',
+          institution_id: 'demo_ibkr',
+          institution_name: 'Demo Global Broker',
+          country_group: 'US',
+          external_id: 'U1234',
+          account_suffix: '...1234',
+          name: 'Demo Taxable Brokerage',
+          display_name: null,
+          effective_name: 'Demo Taxable Brokerage',
+          account_type: 'taxable',
+          tax_bucket: 'taxable',
+          account_group: 'broker',
+          account_type_locked: false,
+          institution_locked: false,
+          currency: 'USD',
+          cash_balance_local: 5000,
+          cash_balance_usd: 5000,
+          cash_balance_eur: 4385.96,
+          holdings_value_usd: 745000,
+          holdings_value_eur: 653508.77,
+          holdings_count: 1,
+          total_value_usd: 750000,
+          total_value_eur: 657894.74,
+          portfolio_share_pct: 100,
+          balance_as_of: '2026-11-27',
+          holdings_as_of: '2026-11-27',
+          dedup_group: null,
+          is_dedup_primary: true,
+          include_in_net_worth: true,
+          active: true,
+          excluded_from_net_worth_reason: null,
+          holdings: [
+            {
+              ticker: 'VOO',
+              normalized_ticker: 'VOO',
+              name: 'Vanguard S&P 500 ETF',
+              asset_category: 'S&P 500',
+              currency: 'USD',
+              quantity: 1330,
+              market_price_local: 560.15,
+              market_value_local: 745000,
+              market_value_usd: 745000,
+              market_value_eur: 653508.77,
+              cost_basis_local: 550000,
+              cost_basis_usd: 550000,
+              unrealized_gain_usd: 195000,
+              unrealized_gain_pct: 35.45,
+              account_weight_pct: 99.33,
+              portfolio_weight_pct: 99.33,
+              as_of_date: '2026-11-27',
+              source: 'demo',
+              expense_ratio_bps: 3,
+              dividend_yield_pct: 1.3,
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  bank_institutions: [
+    {
+      institution_id: 'demo_us_bank',
+      name: 'Demo US Bank',
+      connector_type: 'simplefin',
+      country_group: 'US',
+      last_synced_at: '2026-11-27T12:00:00Z',
+      last_sync_status: 'ok',
+      is_fresh_24h: true,
+      accounts_count: 1,
+      gross_cash_usd: 80000,
+      debt_usd: 0,
+      net_usd: 80000,
+      net_eur: 70175.44,
+      share_of_cash_pct: 100,
+      currencies: { USD: 80000 },
+      accounts: [
+        {
+          id: 'demo_us_checking',
+          institution_id: 'demo_us_bank',
+          institution_name: 'Demo US Bank',
+          country_group: 'US',
+          external_id: 'CHK9999',
+          account_suffix: '...9999',
+          name: 'Demo US Checking',
+          display_name: null,
+          effective_name: 'Demo US Checking',
+          account_type: 'checking',
+          tax_bucket: 'cash',
+          account_group: 'bank',
+          account_type_locked: false,
+          institution_locked: false,
+          currency: 'USD',
+          cash_balance_local: 80000,
+          cash_balance_usd: 80000,
+          cash_balance_eur: 70175.44,
+          holdings_value_usd: 0,
+          holdings_value_eur: 0,
+          holdings_count: 0,
+          total_value_usd: 80000,
+          total_value_eur: 70175.44,
+          portfolio_share_pct: 0,
+          balance_as_of: '2026-11-27',
+          holdings_as_of: null,
+          dedup_group: null,
+          is_dedup_primary: true,
+          include_in_net_worth: true,
+          active: true,
+          excluded_from_net_worth_reason: null,
+          holdings: [],
+        },
+      ],
+    },
+  ],
+  available_institutions: [
+    { id: 'demo_ibkr', name: 'Demo Global Broker', connector_type: 'ibkr_flex', country_group: 'US' },
+    { id: 'demo_us_bank', name: 'Demo US Bank', connector_type: 'simplefin', country_group: 'US' },
+  ],
+  needs_review_documents_count: 0,
+};
+
 function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
     canMessage: true,
@@ -616,6 +782,7 @@ function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
           : SAMPLE_SPENDING.include_pending;
       return {
         net_worth: SAMPLE_NW,
+        accounts_overview: SAMPLE_ACCOUNTS,
         rebalancing: SAMPLE_REBAL,
         connections: SAMPLE_CONNECTIONS,
         analyst: SAMPLE_ANALYST,
@@ -1622,11 +1789,14 @@ describe('Financial Planner MCP App', () => {
   });
 
   it('validates tab IDs and missing tab payload keys across non-object values', () => {
+    expect(isTabId('accounts')).toBe(true);
     expect(isTabId('analyst')).toBe(true);
     expect(isTabId('planning')).toBe(true);
     expect(isTabId('nonexistent')).toBe(false);
     expect(isTabId(null)).toBe(false);
 
+    expect(getMissingTabKeys('accounts', {})).toEqual(['accounts_overview']);
+    expect(getMissingTabKeys('accounts', { accounts_overview: SAMPLE_ACCOUNTS })).toEqual([]);
     expect(getMissingTabKeys('analyst', { analyst: null })).toEqual(['analyst']);
     expect(getMissingTabKeys('analyst', { analyst: [] })).toEqual(['analyst']);
     expect(getMissingTabKeys('analyst', { analyst: SAMPLE_ANALYST })).toEqual([]);
@@ -2540,6 +2710,352 @@ describe('Financial Planner MCP App', () => {
     expect(appInput.type).toBe('password');
     await waitFor(() => {
       expect(appToggle).toHaveAttribute('aria-pressed', 'false');
+    });
+  });
+
+  it('validates API v6 expectations, flags API v5 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(6);
+    expect(REQUIRED_APP_TOOLS).toContain('app_update_account');
+    expect(extractMissingServerTool(new Error('Unknown tool: get_accounts_overview'))).toBe('get_accounts_overview');
+    expect(
+      detectStaleServerPayload(
+        { server_api_version: 5, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        'dashboard_state',
+      ),
+    ).toMatch(/older than this dashboard UI.*requires v6/i);
+    expect(
+      detectStaleServerPayload(
+        {
+          server_api_version: 6,
+          server_app_tools: REQUIRED_APP_TOOLS.filter((t) => t !== 'app_update_account'),
+        },
+        'dashboard_state',
+      ),
+    ).toMatch(/missing required dashboard tool\(s\): app_update_account/i);
+
+    const nwWithInstSummary: NetWorthSummary = {
+      ...SAMPLE_NW,
+      institution_summary: [
+        {
+          institution_id: 'demo_ibkr',
+          name: 'Demo Global Broker',
+          country_group: 'US',
+          kind: 'broker',
+          brokers_usd: 750000,
+          cash_usd: 0,
+          debt_usd: 0,
+          total_usd: 750000,
+          accounts_count: 1,
+          holdings_count: 1,
+          is_fresh_24h: true,
+          last_synced_at: '2026-11-27T12:00:00Z',
+        },
+        {
+          institution_id: 'demo_us_bank',
+          name: 'Demo US Bank',
+          country_group: 'US',
+          kind: 'bank',
+          brokers_usd: 0,
+          cash_usd: 80000,
+          debt_usd: 0,
+          total_usd: 80000,
+          accounts_count: 1,
+          holdings_count: 0,
+          is_fresh_24h: true,
+          last_synced_at: '2026-11-27T12:00:00Z',
+        },
+      ],
+    };
+
+    const updatedAccounts: AccountsOverviewReport = {
+      ...SAMPLE_ACCOUNTS,
+      broker_institutions: [
+        {
+          ...SAMPLE_ACCOUNTS.broker_institutions[0],
+          accounts: [
+            {
+              ...SAMPLE_ACCOUNTS.broker_institutions[0].accounts[0],
+              display_name: 'Primary IBKR Trust',
+              effective_name: 'Primary IBKR Trust',
+            },
+          ],
+        },
+      ],
+    };
+
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_update_account') {
+        return {
+          status: 'ok',
+          account: updatedAccounts.broker_institutions[0].accounts[0],
+          accounts_overview: updatedAccounts,
+          net_worth: nwWithInstSummary,
+        };
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'accounts') {
+        return {
+          tab: 'accounts',
+          currency: 'USD',
+          server_api_version: 6,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          accounts_overview: SAMPLE_ACCOUNTS,
+        };
+      }
+      return {
+        tab: String(args.tab ?? 'overview'),
+        currency: 'USD',
+        server_api_version: 6,
+        server_app_tools: [...REQUIRED_APP_TOOLS],
+        net_worth: nwWithInstSummary,
+      };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'overview', currency: 'USD', net_worth: nwWithInstSummary }}
+      />,
+    );
+
+    // Overview renders clickable Accounts by Institution card
+    const instRegion = screen.getByRole('region', { name: /Accounts by Institution/i });
+    const ibkrRow = within(instRegion).getByRole('button', { name: /Demo Global Broker/i });
+    fireEvent.click(ibkrRow);
+
+    // Switches straight to Accounts tab filtered to demo_ibkr
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: 'Accounts' })).toHaveAttribute('aria-selected', 'true');
+      expect((screen.getByLabelText(/Filter by Institution/i) as HTMLSelectElement).value).toBe('demo_ibkr');
+      expect(screen.getByText('Demo Taxable Brokerage')).toBeInTheDocument();
+      expect(screen.queryByText('Demo US Checking')).not.toBeInTheDocument();
+    });
+
+    // Inline nickname edit submits app_update_account and updates rendered account name
+    fireEvent.click(screen.getByRole('button', { name: /Edit account Demo Taxable Brokerage/i }));
+    const editForm = screen.getByRole('form', { name: /Edit account Demo Taxable Brokerage/i });
+    fireEvent.change(within(editForm).getByLabelText(/Custom Nickname/i), {
+      target: { value: 'Primary IBKR Trust' },
+    });
+    fireEvent.click(within(editForm).getByRole('button', { name: /^Save$/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_account', {
+        account_id: 'demo_ibkr_taxable',
+        currency: 'USD',
+        display_name: 'Primary IBKR Trust',
+      });
+      expect(screen.getByText('Primary IBKR Trust')).toBeInTheDocument();
+    });
+  });
+
+  it('clears stale accountsOverview on live<->demo switch, guards handleUpdateAccount races, supports missing-accounts_overview fallback, handles incomplete accounts Retry, and displays standalone-loan bank net balance on Overview', async () => {
+    // 1. Standalone-loan-only bank on Overview shows -$25,000 (total_usd - brokers_usd) matching AccountsTab net_usd
+    const nwStandaloneLoan: NetWorthSummary = {
+      ...SAMPLE_NW,
+      institution_summary: [
+        {
+          institution_id: 'demo_loan_bank',
+          name: 'Demo Auto Loan Lender',
+          country_group: 'US',
+          kind: 'bank',
+          brokers_usd: 0,
+          cash_usd: 0,
+          debt_usd: 25000,
+          total_usd: -25000,
+          accounts_count: 1,
+          holdings_count: 0,
+          is_fresh_24h: false,
+          last_synced_at: null,
+        },
+      ],
+    };
+
+    const liveAccounts: AccountsOverviewReport = {
+      ...SAMPLE_ACCOUNTS,
+      broker_institutions: [
+        {
+          ...SAMPLE_ACCOUNTS.broker_institutions[0],
+          accounts: [
+            {
+              ...SAMPLE_ACCOUNTS.broker_institutions[0].accounts[0],
+              effective_name: 'Private Live Brokerage',
+              name: 'Private Live Brokerage',
+            },
+          ],
+        },
+      ],
+    };
+    const updatedLiveAccounts: AccountsOverviewReport = {
+      ...liveAccounts,
+      broker_institutions: [
+        {
+          ...liveAccounts.broker_institutions[0],
+          accounts: [
+            {
+              ...liveAccounts.broker_institutions[0].accounts[0],
+              display_name: 'Renamed Live Brokerage',
+              effective_name: 'Renamed Live Brokerage',
+            },
+          ],
+        },
+      ],
+    };
+
+    let failDemoAccounts = false;
+    let returnIncompleteAccounts = false;
+    let omitAccountsInUpdateResponse = false;
+    const deferredFetch: { resolve?: (v: Record<string, unknown>) => void } = {};
+    let holdAccountsFetch = false;
+    let currentAccountsPayload: AccountsOverviewReport = liveAccounts;
+
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'load_demo_data') {
+        failDemoAccounts = true;
+        return { status: 'seeded', data_mode: 'demo' };
+      }
+      if (name === 'app_update_account') {
+        currentAccountsPayload = updatedLiveAccounts;
+        if (omitAccountsInUpdateResponse) {
+          return { status: 'ok', account: updatedLiveAccounts.broker_institutions[0].accounts[0] };
+        }
+        return {
+          status: 'ok',
+          account: updatedLiveAccounts.broker_institutions[0].accounts[0],
+          accounts_overview: updatedLiveAccounts,
+          net_worth: nwStandaloneLoan,
+        };
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'accounts') {
+        if (failDemoAccounts) {
+          throw new Error('Demo accounts error');
+        }
+        if (returnIncompleteAccounts) {
+          return {
+            tab: 'accounts',
+            currency: 'USD',
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+          };
+        }
+        if (holdAccountsFetch) {
+          holdAccountsFetch = false;
+          return new Promise<Record<string, unknown>>((resolve) => {
+            deferredFetch.resolve = resolve;
+          });
+        }
+        return {
+          tab: 'accounts',
+          currency: String(args.currency ?? 'USD'),
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          accounts_overview: currentAccountsPayload,
+        };
+      }
+      return {
+        tab: String(args.tab ?? 'overview'),
+        currency: 'USD',
+        server_api_version: EXPECTED_SERVER_API_VERSION,
+        server_app_tools: [...REQUIRED_APP_TOOLS],
+        net_worth: nwStandaloneLoan,
+        connections: { ...SAMPLE_CONNECTIONS, data_mode: 'live' },
+      };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          net_worth: nwStandaloneLoan,
+          accounts_overview: liveAccounts,
+        }}
+      />,
+    );
+
+    const bankGroup = screen.getByRole('group', { name: 'Bank institutions' });
+    expect(within(bankGroup).getByRole('button', { name: /Demo Auto Loan Lender/i })).toHaveTextContent('-$25,000');
+
+    // 2. Earlier in-flight accounts fetch MUST NOT clobber a newer app_update_account save
+    holdAccountsFetch = true;
+    fireEvent.click(screen.getByRole('tab', { name: 'Accounts' }));
+    expect(screen.getByText('Private Live Brokerage')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit account Private Live Brokerage/i }));
+    const editForm = screen.getByRole('form', { name: /Edit account Private Live Brokerage/i });
+    fireEvent.change(within(editForm).getByLabelText(/Custom Nickname/i), {
+      target: { value: 'Renamed Live Brokerage' },
+    });
+    fireEvent.click(within(editForm).getByRole('button', { name: /^Save$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Renamed Live Brokerage')).toBeInTheDocument();
+    });
+
+    // Resolve earlier stale fetch -> MUST NOT overwrite Renamed Live Brokerage back to Private Live Brokerage!
+    await act(async () => {
+      deferredFetch.resolve?.({
+        tab: 'accounts',
+        currency: 'USD',
+        server_api_version: EXPECTED_SERVER_API_VERSION,
+        server_app_tools: [...REQUIRED_APP_TOOLS],
+        accounts_overview: liveAccounts,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Renamed Live Brokerage')).toBeInTheDocument();
+
+    // 3. Fallback refetch when app_update_account omits accounts_overview
+    omitAccountsInUpdateResponse = true;
+    const callsBeforeFallback = callServerTool.mock.calls.filter(
+      ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'accounts',
+    ).length;
+    fireEvent.click(screen.getByRole('button', { name: /Edit account Renamed Live Brokerage/i }));
+    fireEvent.click(
+      within(screen.getByRole('form', { name: /Edit account Renamed Live Brokerage/i })).getByRole('button', {
+        name: /Reset Overrides/i,
+      }),
+    );
+    await waitFor(() => {
+      const callsAfter = callServerTool.mock.calls.filter(
+        ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'accounts',
+      ).length;
+      expect(callsAfter).toBe(callsBeforeFallback + 1);
+    });
+    omitAccountsInUpdateResponse = false;
+
+    // 4. Switching Live -> Demo clears live accountsOverview immediately so private live accounts NEVER leak under Demo Mode
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Load Isolated Demo Data/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('tab', { name: 'Accounts' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Unable to load Accounts data: Demo accounts error/i);
+    });
+    expect(screen.queryByText('Renamed Live Brokerage')).not.toBeInTheDocument();
+    expect(screen.queryByText('Private Live Brokerage')).not.toBeInTheDocument();
+
+    // 5. Incomplete accounts payload -> Retry recovers cleanly
+    failDemoAccounts = false;
+    returnIncompleteAccounts = true;
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading Accounts/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/missing accounts_overview/i);
+    });
+    returnIncompleteAccounts = false;
+    currentAccountsPayload = SAMPLE_ACCOUNTS;
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading Accounts/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByText('Demo Taxable Brokerage')).toBeInTheDocument();
     });
   });
 });

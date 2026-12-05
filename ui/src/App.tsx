@@ -16,7 +16,9 @@ import {
   RefreshCw,
   Scale,
   ShieldCheck,
+  Wallet,
 } from 'lucide-react';
+import { AccountsTab } from './components/AccountsTab';
 import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
@@ -27,6 +29,8 @@ import { SpendingTab } from './components/SpendingTab';
 import { SyncStatusDrawer, parseSyncResponse } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
 import {
+  AccountUpdateRequest,
+  AccountsOverviewReport,
   AccumulationPlanReport,
   ConnectionsPayload,
   CurrencyCode,
@@ -56,6 +60,7 @@ interface AppProps {
     currency?: CurrencyCode;
     data_mode?: 'demo' | 'live';
     net_worth?: NetWorthSummary;
+    accounts_overview?: AccountsOverviewReport;
     rebalancing?: RebalancingPlan;
     connections?: ConnectionsPayload;
     analyst?: PortfolioPerformance;
@@ -94,6 +99,7 @@ function buildSpendingFiltersArg(f: SpendingTabFilters): Record<string, unknown>
 
 const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   { id: 'overview', label: 'Overview', icon: <Landmark size={13} aria-hidden="true" /> },
+  { id: 'accounts', label: 'Accounts', icon: <Wallet size={13} aria-hidden="true" /> },
   { id: 'allocation', label: 'Allocation', icon: <PieChart size={13} aria-hidden="true" /> },
   { id: 'connections', label: 'Connections', icon: <Plug size={13} aria-hidden="true" /> },
   { id: 'analyst', label: 'Analyst', icon: <LineChart size={13} aria-hidden="true" /> },
@@ -105,6 +111,7 @@ const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
 
 const EXPECTED_TAB_KEYS: Record<TabId, readonly string[]> = {
   overview: ['net_worth'],
+  accounts: ['accounts_overview'],
   allocation: ['rebalancing'],
   connections: ['connections'],
   analyst: ['analyst'],
@@ -174,7 +181,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 5;
+export const EXPECTED_SERVER_API_VERSION = 6;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -184,6 +191,7 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_add_institution',
   'app_toggle_institution',
   'app_delete_institution',
+  'app_update_account',
   'app_enable_banking_list_aspsps',
   'app_enable_banking_start_auth',
   'app_enable_banking_complete_auth',
@@ -205,7 +213,7 @@ const MISSING_TOOL_NAMED_RE =
   /(?:tool\s+["'`]?([a-z0-9_.-]+)["'`]?\s+not\s+found|unknown\s+tool(?:\s*:\s*|\s+)["'`]?([a-z0-9_.-]+)["'`]?|no\s+tool\s+named\s+["'`]?([a-z0-9_.-]+)["'`]?)/i;
 const METHOD_NOT_FOUND_RE = /\bmethod\s+not\s+found\b/i;
 const KNOWN_LOCAL_TOOL_RE =
-  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode)$/;
+  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode)$/;
 
 function isLocalServerTool(name: string, attemptedTool?: string): boolean {
   return Boolean(name) && (KNOWN_LOCAL_TOOL_RE.test(name) || (Boolean(attemptedTool) && name === attemptedTool));
@@ -310,6 +318,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [currency, setCurrency] = useState<CurrencyCode>(initialState?.currency || 'USD');
   const [dataMode, setDataMode] = useState<'demo' | 'live'>(initialState?.data_mode || 'live');
   const [netWorth, setNetWorth] = useState<NetWorthSummary | null>(initialState?.net_worth || null);
+  const [accountsOverview, setAccountsOverview] = useState<AccountsOverviewReport | null>(
+    initialState?.accounts_overview || null,
+  );
+  const [accountsFocusInstitutionId, setAccountsFocusInstitutionId] = useState<string | null>(null);
+  const [accountsFocusNonce, setAccountsFocusNonce] = useState<number>(0);
   const [rebalancing, setRebalancing] = useState<RebalancingPlan | null>(initialState?.rebalancing || null);
   const [connections, setConnections] = useState<ConnectionsPayload | null>(initialState?.connections || null);
   const [analyst, setAnalyst] = useState<PortfolioPerformance | null>(initialState?.analyst || null);
@@ -444,6 +457,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const receivedToolResultRef = useRef<boolean>(
     Boolean(
       initialState?.net_worth ||
+        initialState?.accounts_overview ||
         initialState?.rebalancing ||
         initialState?.connections ||
         initialState?.analyst ||
@@ -565,10 +579,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         currencyInitializedRef.current = true;
         setCurrency(data.currency);
       }
+      if (source === 'tool_result') {
+        setAccountsFocusInstitutionId(null);
+        setAccountsFocusNonce((n) => n + 1);
+      }
       if (data.data_mode === 'demo' || data.data_mode === 'live') {
         if (data.data_mode !== dataModeRef.current) {
           dataModeRef.current = data.data_mode;
           clearSyncSession();
+          setAccountsOverview(null);
+          setAccountsFocusInstitutionId(null);
           const clearedSpending: SpendingTabFilters = {
             window: source === 'tool_result' ? '90D' : spendingFiltersRef.current.window,
             include_pending: spendingFiltersRef.current.include_pending,
@@ -580,6 +600,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         setDataMode(data.data_mode);
       }
       if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
+      if (isPlainObject(data.accounts_overview)) {
+        setAccountsOverview(data.accounts_overview as unknown as AccountsOverviewReport);
+      }
       if (isPlainObject(data.rebalancing)) {
         const r = data.rebalancing as unknown as RebalancingPlan;
         setRebalancing(r);
@@ -1007,12 +1030,68 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   };
 
   const handleSelectTab = async (tab: TabId) => {
+    setAccountsFocusInstitutionId(null);
     activeTabRef.current = tab;
     setActiveTab(tab);
     if (connected && canCallServerTools) {
       await fetchTabState(tab, currency);
     }
   };
+
+  const handleSelectInstitutionFromOverview = useCallback((institutionId: string) => {
+    setAccountsFocusInstitutionId(institutionId);
+    setAccountsFocusNonce((n) => n + 1);
+    activeTabRef.current = 'accounts';
+    setActiveTab('accounts');
+    if (connectedRef.current && serverToolsAvailableRef.current) {
+      void fetchTabStateRef.current('accounts', currencyRef.current);
+    }
+  }, []);
+
+  const handleUpdateAccount = useCallback(
+    async (req: AccountUpdateRequest) => {
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        throw new Error('Account editing is unavailable because host server tools are disabled.');
+      }
+      const startMode = dataModeRef.current;
+      const reqCurrency = req.currency ?? currencyRef.current;
+      const seq = ++requestSeqRef.current;
+      clearManualRefresh();
+
+      const args: Record<string, unknown> = {
+        account_id: req.account_id,
+        currency: reqCurrency,
+      };
+      if (req.display_name !== undefined) args.display_name = req.display_name;
+      if (req.account_type !== undefined) args.account_type = req.account_type;
+      if (req.tax_bucket !== undefined) args.tax_bucket = req.tax_bucket;
+      if (req.institution_id !== undefined) args.institution_id = req.institution_id;
+      if (req.include_in_net_worth !== undefined) args.include_in_net_worth = req.include_in_net_worth;
+      if (req.reset_overrides !== undefined) args.reset_overrides = req.reset_overrides;
+
+      const res = await bridge.callServerTool('app_update_account', args);
+      if (!mountedRef.current || dataModeRef.current !== startMode) return;
+      if (seq !== requestSeqRef.current || currencyRef.current !== reqCurrency) {
+        if (activeTabRef.current === 'accounts' || activeTabRef.current === 'overview') {
+          void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+        }
+        return;
+      }
+
+      let updatedAccounts = false;
+      if (isPlainObject(res.accounts_overview)) {
+        setAccountsOverview(res.accounts_overview as unknown as AccountsOverviewReport);
+        updatedAccounts = true;
+      }
+      if (isPlainObject(res.net_worth)) {
+        setNetWorth(res.net_worth as unknown as NetWorthSummary);
+      }
+      if (!updatedAccounts && activeTabRef.current === 'accounts') {
+        await fetchTabStateRef.current('accounts', currencyRef.current);
+      }
+    },
+    [bridge, clearManualRefresh],
+  );
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
     if (e.key === 'ArrowRight') {
@@ -1049,6 +1128,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setSpendingFilters(clearedSpending);
       dataModeRef.current = 'demo';
       clearSyncSession();
+      setAccountsOverview(null);
+      setAccountsFocusInstitutionId(null);
       setDataMode('demo');
       await fetchTabStateRef.current(
         activeTabRef.current,
@@ -1079,6 +1160,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setSpendingFilters(clearedSpending);
       dataModeRef.current = 'live';
       clearSyncSession();
+      setAccountsOverview(null);
+      setAccountsFocusInstitutionId(null);
       setDataMode('live');
       await fetchTabStateRef.current(
         activeTabRef.current,
@@ -1271,6 +1354,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const activeTabHasData =
     (activeTab === 'overview' && Boolean(netWorth)) ||
+    (activeTab === 'accounts' && Boolean(accountsOverview)) ||
     (activeTab === 'allocation' && Boolean(rebalancing)) ||
     (activeTab === 'connections' && Boolean(connections)) ||
     (activeTab === 'analyst' && Boolean(analyst)) ||
@@ -1478,7 +1562,32 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         )}
 
         {!suppressEmptyLoading && activeTab === 'overview' && (
-          <OverviewTab netWorth={netWorth} currency={currency} bridge={bridge} onLoadDemo={handleLoadDemo} />
+          <OverviewTab
+            netWorth={netWorth}
+            currency={currency}
+            bridge={bridge}
+            onLoadDemo={handleLoadDemo}
+            onSelectInstitution={
+              (connected && canCallServerTools) || Boolean(accountsOverview)
+                ? handleSelectInstitutionFromOverview
+                : undefined
+            }
+          />
+        )}
+
+        {!suppressEmptyLoading && activeTab === 'accounts' && (
+          <AccountsTab
+            key={dataMode}
+            overview={accountsOverview}
+            currency={currency}
+            bridge={bridge}
+            canEdit={connected && canCallServerTools}
+            focusInstitutionId={accountsFocusInstitutionId}
+            focusNonce={accountsFocusNonce}
+            onClearFocusInstitution={() => setAccountsFocusInstitutionId(null)}
+            onUpdateAccount={handleUpdateAccount}
+            onOpenConnections={() => void handleSelectTab('connections')}
+          />
         )}
 
         {!suppressEmptyLoading && activeTab === 'allocation' && (

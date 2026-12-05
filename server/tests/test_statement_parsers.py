@@ -1002,3 +1002,529 @@ def test_pr19_loop3_regressions_upgrade_type_and_redos_safety(tmp_path: Path) ->
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.25, f"Regex extraction exceeded linear-time budget: {elapsed:.3f}s"
 
+
+def test_ofx_accttype_fi_org_institution_matching_and_legacy_non_duplication(tmp_path: Path) -> None:
+    """OFX <ACCTTYPE> + <FI><ORG> classify savings/checking/loan, attach configured bank, and avoid legacy duplicates."""
+    repo = LedgerRepository(tmp_path / "ofx_accttype.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    repo.upsert_institution(
+        {
+            "id": "demobank",
+            "name": "DemoBank Online",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+        }
+    )
+    # Disabled institution & gdrive_folder/sheets_bootstrap containers MUST NOT steal or cause ambiguity!
+    repo.upsert_institution(
+        {
+            "id": "demobank_disabled",
+            "name": "DemoBank Legacy Teller",
+            "connector_type": "teller",
+            "country_group": "US",
+            "enabled": False,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "demobank_drive",
+            "name": "DemoBank Drive Folder",
+            "connector_type": "gdrive_folder",
+            "country_group": "GLOBAL",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "market_data_global",
+            "name": "Market Data",
+            "connector_type": "market_data",
+            "country_group": "GLOBAL",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "otherbank",
+            "name": "OtherBank Financial",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+        }
+    )
+    # Pre-seed an active legacy checking-typed account for suffix 1111 under statement_imports
+    repo.upsert_institution(
+        {
+            "id": "statement_imports",
+            "name": "Statement Imports (Drive / Local)",
+            "connector_type": "gdrive_folder",
+            "country_group": "GLOBAL",
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "ofx_checking_1111",
+            "institution_id": "statement_imports",
+            "name": "OFX Checking (...1111)",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 1000.0,
+            "balance_as_of": "2026-11-01",
+        }
+    )
+    # Pre-seed a modern Bank A checking account (suffix 6666) AND an inactive legacy row (suffix 7777)
+    repo.upsert_account(
+        {
+            "id": "ofx_checking_6666",
+            "institution_id": "demobank",
+            "name": "DemoBank Checking (...6666)",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 2500.0,
+            "balance_as_of": "2026-12-01",
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "ofx_checking_7777",
+            "institution_id": "statement_imports",
+            "name": "OFX Checking (...7777)",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 50.0,
+            "balance_as_of": "2025-01-01",
+            "active": False,
+        }
+    )
+
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Brand-new SAVINGS account (suffix 3333) + SGML <FI><ORG>DemoBank -> ofx_savings_3333 under demobank
+    savings_qfx = imports / "demobank_savings_new.qfx"
+    savings_qfx.write_text(
+        "OFXHEADER:100\nDATA:OFXSGML\nVERSION:102\n\n"
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>DemoBank\n<FID>1001\n</FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1><STMTTRNRS><STMTRS>\n"
+        "    <CURDEF>USD\n"
+        "    <BANKACCTFROM><BANKID>111000\n<ACCTID>88883333\n<ACCTTYPE>SAVINGS\n</BANKACCTFROM>\n"
+        "    <BANKTRANLIST><STMTTRN><TRNTYPE>INT\n<DTPOSTED>20261201\n<TRNAMT>42.15\n<FITID>SAV_01\n<NAME>Interest Paid\n</STMTTRN></BANKTRANLIST>\n"
+        "    <LEDGERBAL><BALAMT>15200.50\n<DTASOF>20261205\n</LEDGERBAL>\n"
+        "  </STMTRS></STMTTRNRS></BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    # 2. Brand-new CHECKING (2222), MONEYMRKT (4444), and CREDITLINE (5555) XML blocks under DemoBank
+    multi_ofx = imports / "demobank_multi.ofx"
+    multi_ofx.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>DemoBank</ORG></FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1>\n"
+        "    <STMTTRNRS><STMTRS>\n"
+        "      <CURDEF>USD</CURDEF>\n"
+        "      <BANKACCTFROM><ACCTID>77772222</ACCTID><ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>\n"
+        "      <BANKTRANLIST><STMTTRN><DTPOSTED>20261202</DTPOSTED><TRNAMT>-55.00</TRNAMT><FITID>CHK_01</FITID><NAME>Utility Co</NAME></STMTTRN></BANKTRANLIST>\n"
+        "      <LEDGERBAL><BALAMT>4120.00</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "    </STMTRS></STMTTRNRS>\n"
+        "    <STMTTRNRS><STMTRS>\n"
+        "      <CURDEF>USD</CURDEF>\n"
+        "      <BANKACCTFROM><ACCTID>77774444</ACCTID><ACCTTYPE>MONEYMRKT</ACCTTYPE></BANKACCTFROM>\n"
+        "      <BANKTRANLIST><STMTTRN><DTPOSTED>20261202</DTPOSTED><TRNAMT>18.00</TRNAMT><FITID>MM_01</FITID><NAME>MM Interest</NAME></STMTTRN></BANKTRANLIST>\n"
+        "      <LEDGERBAL><BALAMT>9500.00</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "    </STMTRS></STMTTRNRS>\n"
+        "    <STMTTRNRS><STMTRS>\n"
+        "      <CURDEF>USD</CURDEF>\n"
+        "      <BANKACCTFROM><ACCTID>77775555</ACCTID><ACCTTYPE>CREDITLINE</ACCTTYPE></BANKACCTFROM>\n"
+        "      <BANKTRANLIST><STMTTRN><DTPOSTED>20261203</DTPOSTED><TRNAMT>-120.00</TRNAMT><FITID>LOC_01</FITID><NAME>Line Draw</NAME></STMTTRN></BANKTRANLIST>\n"
+        "      <LEDGERBAL><BALAMT>-2500.00</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "    </STMTRS></STMTTRNRS>\n"
+        "  </BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    # 3. Re-import SAVINGS statement for active legacy suffix 1111 -> updates ofx_checking_1111 without duplicating!
+    legacy_reimport = imports / "demobank_legacy_1111.qfx"
+    legacy_reimport.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>DemoBank</ORG></FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1><STMTTRNRS><STMTRS>\n"
+        "    <CURDEF>USD</CURDEF>\n"
+        "    <BANKACCTFROM><ACCTID>99991111</ACCTID><ACCTTYPE>SAVINGS</ACCTTYPE></BANKACCTFROM>\n"
+        "    <BANKTRANLIST><STMTTRN><DTPOSTED>20261204</DTPOSTED><TRNAMT>35.00</TRNAMT><FITID>LEG_01</FITID><NAME>Monthly Interest</NAME></STMTTRN></BANKTRANLIST>\n"
+        "    <LEDGERBAL><BALAMT>8750.25</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "  </STMTRS></STMTTRNRS></BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    # 4. Cross-bank SAVINGS statement ending in 6666 (OtherBank) MUST NOT hijack DemoBank Checking (...6666),
+    #    and inactive legacy 7777 MUST NOT be hijacked either!
+    cross_bank_qfx = imports / "otherbank_savings_6666_7777.ofx"
+    cross_bank_qfx.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>OtherBank</ORG></FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1>\n"
+        "    <STMTTRNRS><STMTRS>\n"
+        "      <CURDEF>USD</CURDEF>\n"
+        "      <BANKACCTFROM><ACCTID>55556666</ACCTID><ACCTTYPE>SAVINGS</ACCTTYPE></BANKACCTFROM>\n"
+        "      <BANKTRANLIST><STMTTRN><DTPOSTED>20261204</DTPOSTED><TRNAMT>12.00</TRNAMT><FITID>OB_6666</FITID><NAME>OtherBank Interest</NAME></STMTTRN></BANKTRANLIST>\n"
+        "      <LEDGERBAL><BALAMT>6000.00</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "    </STMTRS></STMTTRNRS>\n"
+        "    <STMTTRNRS><STMTRS>\n"
+        "      <CURDEF>USD</CURDEF>\n"
+        "      <BANKACCTFROM><ACCTID>55557777</ACCTID><ACCTTYPE>SAVINGS</ACCTTYPE></BANKACCTFROM>\n"
+        "      <BANKTRANLIST><STMTTRN><DTPOSTED>20261204</DTPOSTED><TRNAMT>9.00</TRNAMT><FITID>OB_7777</FITID><NAME>OtherBank Interest 2</NAME></STMTTRN></BANKTRANLIST>\n"
+        "      <LEDGERBAL><BALAMT>3000.00</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "    </STMTRS></STMTTRNRS>\n"
+        "  </BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(savings_qfx), "filename": savings_qfx.name},
+            {"local_path": str(multi_ofx), "filename": multi_ofx.name},
+            {"local_path": str(legacy_reimport), "filename": legacy_reimport.name},
+            {"local_path": str(cross_bank_qfx), "filename": cross_bank_qfx.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 4
+    assert res["errors"] == []
+
+    accounts = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    # Brand-new SAVINGS, CHECKING, MONEYMRKT, CREDITLINE attach to demobank (ignoring disabled teller & gdrive_folder)
+    assert accounts["ofx_savings_3333"]["institution_id"] == "demobank"
+    assert accounts["ofx_savings_3333"]["account_type"] == "savings"
+    assert accounts["ofx_savings_3333"]["tax_bucket"] == "cash"
+    assert accounts["ofx_savings_3333"]["name"] == "DemoBank Savings (...3333)"
+    assert accounts["ofx_savings_3333"]["balance_local"] == 15200.50
+
+    assert accounts["ofx_checking_2222"]["institution_id"] == "demobank"
+    assert accounts["ofx_checking_2222"]["account_type"] == "checking"
+    assert accounts["ofx_checking_2222"]["name"] == "DemoBank Checking (...2222)"
+
+    assert accounts["ofx_savings_4444"]["institution_id"] == "demobank"
+    assert accounts["ofx_savings_4444"]["account_type"] == "savings"
+    assert accounts["ofx_savings_4444"]["tax_bucket"] == "cash"
+    assert accounts["ofx_savings_4444"]["name"] == "DemoBank Savings (...4444)"
+
+    assert accounts["ofx_loan_5555"]["institution_id"] == "demobank"
+    assert accounts["ofx_loan_5555"]["account_type"] == "loan"
+    assert accounts["ofx_loan_5555"]["tax_bucket"] == "debt"
+    assert accounts["ofx_loan_5555"]["name"] == "DemoBank Loan (...5555)"
+
+    # Active legacy suffix 1111 upgraded cleanly in place without creating duplicate ofx_savings_1111
+    assert "ofx_savings_1111" not in accounts
+    assert accounts["ofx_checking_1111"]["institution_id"] == "statement_imports"
+    assert accounts["ofx_checking_1111"]["account_type"] == "savings"
+    assert accounts["ofx_checking_1111"]["tax_bucket"] == "cash"
+    assert accounts["ofx_checking_1111"]["name"] == "DemoBank Savings (...1111)"
+    assert accounts["ofx_checking_1111"]["balance_local"] == 8750.25
+    assert accounts["ofx_checking_1111"]["balance_as_of"] == "2026-12-05"
+    legacy_doc = next(d for d in repo.list_ingested_documents() if d["filename"] == legacy_reimport.name)
+    assert not (legacy_doc.get("extracted_summary") or {}).get("warnings")
+
+    # Follow-up Month-2 SAVINGS statement for upgraded suffix 1111 STILL reuses ofx_checking_1111 (no duplicate!)
+    legacy_reimport_m2 = imports / "demobank_legacy_1111_m2.qfx"
+    legacy_reimport_m2.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>DemoBank</ORG></FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1><STMTTRNRS><STMTRS>\n"
+        "    <CURDEF>USD</CURDEF>\n"
+        "    <BANKACCTFROM><ACCTID>99991111</ACCTID><ACCTTYPE>SAVINGS</ACCTTYPE></BANKACCTFROM>\n"
+        "    <BANKTRANLIST><STMTTRN><DTPOSTED>20261215</DTPOSTED><TRNAMT>40.00</TRNAMT><FITID>LEG_02</FITID><NAME>Monthly Interest 2</NAME></STMTTRN></BANKTRANLIST>\n"
+        "    <LEDGERBAL><BALAMT>8790.25</BALAMT><DTASOF>20261215</DTASOF></LEDGERBAL>\n"
+        "  </STMTRS></STMTTRNRS></BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    # 5. Unlocked legacy CREDITLINE (suffix 8888) upgrades to loan/debt with zero conflict warning;
+    #    locked legacy (suffix 9999, account_type_locked=True) preserves checking/cash + emits conflict warning!
+    repo.upsert_account(
+        {
+            "id": "ofx_checking_8888",
+            "institution_id": "statement_imports",
+            "name": "OFX Checking (...8888)",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": -500.0,
+            "balance_as_of": "2026-11-01",
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "ofx_checking_9999",
+            "institution_id": "statement_imports",
+            "name": "OFX Checking (...9999)",
+            "account_type": "savings",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 400.0,
+            "balance_as_of": "2026-11-01",
+        }
+    )
+    repo.update_account_metadata("ofx_checking_9999", account_type="checking")
+
+    legacy_loc_qfx = imports / "demobank_legacy_loc_8888_9999.ofx"
+    legacy_loc_qfx.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>DemoBank</ORG></FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1>\n"
+        "    <STMTTRNRS><STMTRS>\n"
+        "      <CURDEF>USD</CURDEF>\n"
+        "      <BANKACCTFROM><ACCTID>88888888</ACCTID><ACCTTYPE>CREDITLINE</ACCTTYPE></BANKACCTFROM>\n"
+        "      <BANKTRANLIST><STMTTRN><DTPOSTED>20261210</DTPOSTED><TRNAMT>-200.00</TRNAMT><FITID>LOC_8888</FITID><NAME>Credit Draw</NAME></STMTTRN></BANKTRANLIST>\n"
+        "      <LEDGERBAL><BALAMT>-700.00</BALAMT><DTASOF>20261215</DTASOF></LEDGERBAL>\n"
+        "    </STMTRS></STMTTRNRS>\n"
+        "    <STMTTRNRS><STMTRS>\n"
+        "      <CURDEF>USD</CURDEF>\n"
+        "      <BANKACCTFROM><ACCTID>99999999</ACCTID><ACCTTYPE>CREDITLINE</ACCTTYPE></BANKACCTFROM>\n"
+        "      <BANKTRANLIST><STMTTRN><DTPOSTED>20261210</DTPOSTED><TRNAMT>-50.00</TRNAMT><FITID>LOC_9999</FITID><NAME>Locked Draw</NAME></STMTTRN></BANKTRANLIST>\n"
+        "      <LEDGERBAL><BALAMT>350.00</BALAMT><DTASOF>20261215</DTASOF></LEDGERBAL>\n"
+        "    </STMTRS></STMTTRNRS>\n"
+        "  </BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    res2 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(legacy_reimport_m2), "filename": legacy_reimport_m2.name},
+            {"local_path": str(legacy_loc_qfx), "filename": legacy_loc_qfx.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res2["parsed"] == 2
+    assert res2["errors"] == []
+
+    accounts2 = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    assert "ofx_savings_1111" not in accounts2
+    assert accounts2["ofx_checking_1111"]["balance_local"] == 8790.25
+    assert accounts2["ofx_checking_1111"]["account_type"] == "savings"
+
+    assert "ofx_loan_8888" not in accounts2
+    assert accounts2["ofx_checking_8888"]["account_type"] == "loan"
+    assert accounts2["ofx_checking_8888"]["tax_bucket"] == "debt"
+    assert accounts2["ofx_checking_8888"]["name"] == "DemoBank Loan (...8888)"
+    assert accounts2["ofx_checking_8888"]["balance_local"] == -700.0
+
+    assert "ofx_loan_9999" not in accounts2
+    assert accounts2["ofx_checking_9999"]["account_type"] == "checking"
+    assert accounts2["ofx_checking_9999"]["tax_bucket"] == "cash"
+    assert accounts2["ofx_checking_9999"]["account_type_locked"] is True
+    assert accounts2["ofx_checking_9999"]["name"] == "OFX Checking (...9999)"
+    assert accounts2["ofx_checking_9999"]["balance_local"] == 350.0
+    loc_doc = next(d for d in repo.list_ingested_documents() if d["filename"] == legacy_loc_qfx.name)
+    loc_warnings = (loc_doc.get("extracted_summary") or {}).get("warnings", [])
+    assert len(loc_warnings) == 1
+    assert "ofx_checking_9999" in loc_warnings[0] and "tax_bucket" in loc_warnings[0]
+
+    # Cross-bank 6666 and inactive legacy 7777 were NOT hijacked
+    assert accounts2["ofx_checking_6666"]["institution_id"] == "demobank"
+    assert accounts2["ofx_checking_6666"]["balance_local"] == 2500.0
+    assert accounts2["ofx_savings_6666"]["institution_id"] == "otherbank"
+    assert accounts2["ofx_savings_6666"]["balance_local"] == 6000.0
+    assert accounts2["ofx_checking_7777"]["active"] is False
+    assert accounts2["ofx_savings_7777"]["institution_id"] == "otherbank"
+    assert accounts2["ofx_savings_7777"]["balance_local"] == 3000.0
+
+
+def test_schwab_csv_institution_auto_attachment_locks_and_ambiguity_fallback(tmp_path: Path) -> None:
+    """Schwab CSV attaches to configured schwab institution, upgrades browser_fallback placeholders, and honors locks."""
+    repo = LedgerRepository(tmp_path / "schwab_inst.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    repo.upsert_institution(
+        {
+            "id": "schwab",
+            "name": "Charles Schwab",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "other_broker",
+            "name": "Other Custody Broker",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+        }
+    )
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Placeholder Schwab Tx CSV creates account directly under configured 'schwab' institution
+    tx_plain = imports / "Account_XXX888_Transactions.csv"
+    tx_plain.write_text(
+        '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
+        '"12/02/2026","Buy","VOO","VANGUARD S&P 500 ETF","1","$500.00","","-$500.00"\n',
+        encoding="utf-8",
+    )
+    # 2. Bannered Roth IRA Positions CSV upgrades unlocked browser_fallback placeholder while keeping conservative categories
+    pos_roth = imports / "Z_Roth_888_Positions.csv"
+    pos_roth.write_text(
+        '"Positions for account Roth IRA ...888 as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"VOO","VANGUARD S&P 500 ETF","10","500.00","$5,000.00","$4,500.00","ETFs & Closed End Funds"\n'
+        '"BND","VANGUARD TOTAL BOND","20","75.00","$1,500.00","$1,450.00","Fixed Income"\n'
+        '"Cash & Cash Investments","--","--","--","$350.00","--","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+
+    res1 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(tx_plain), "filename": tx_plain.name, "account_id": "schwab_888"},
+            {"local_path": str(pos_roth), "filename": pos_roth.name, "account_id": "schwab_888"},
+        ],
+        allowed_root=imports,
+    )
+    assert res1["parsed"] == 2
+    assert res1["errors"] == []
+
+    acct = {a["id"]: a for a in repo.list_accounts()}["schwab_888"]
+    assert acct["institution_id"] == "schwab"
+    assert acct["account_type"] == "roth_ira"
+    assert acct["tax_bucket"] == "tax_free"
+    assert "Roth IRA" in acct["name"]
+    assert acct["balance_local"] == 350.0
+
+    # PR #19 conservative category mapping preserved
+    by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert by_ticker["VOO"]["asset_category"] == "Uncategorized"
+    assert by_ticker["BND"]["asset_category"] == "US Fixed Income"
+
+    # 3. User locks account_type + institution on a placeholder-named account -> re-import MUST NOT overwrite locks!
+    repo.upsert_account(
+        {
+            "id": "schwab_locked_333",
+            "institution_id": "schwab",
+            "name": "Schwab Account (...333)",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 100.0,
+            "balance_as_of": "2026-12-01",
+        }
+    )
+    repo.update_account_metadata(
+        "schwab_locked_333",
+        display_name="My Locked Taxable",
+        account_type="taxable",
+        institution_id="other_broker",
+    )
+    locked_pos = imports / "Roth_Locked_333_Positions.csv"
+    locked_pos.write_text(
+        '"Positions for account Roth IRA ...333 as of 03:20 PM ET, 12/06/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"Cash & Cash Investments","--","--","--","$420.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+    res_locked = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(locked_pos), "filename": locked_pos.name, "account_id": "schwab_locked_333"}],
+        allowed_root=imports,
+    )
+    assert res_locked["parsed"] == 1
+    locked_acct = repo.get_account("schwab_locked_333")
+    assert locked_acct is not None
+    assert locked_acct["institution_id"] == "other_broker"
+    assert locked_acct["institution_locked"] is True
+    assert locked_acct["account_type"] == "taxable"
+    assert locked_acct["tax_bucket"] == "taxable"
+    assert locked_acct["account_type_locked"] is True
+    assert locked_acct["name"] == "Schwab Account (...333)"
+    assert locked_acct["display_name"] == "My Locked Taxable"
+    assert locked_acct["balance_local"] == 420.0
+    locked_doc = next(d for d in repo.list_ingested_documents() if d["filename"] == locked_pos.name)
+    assert any("tax_bucket" in w for w in (locked_doc.get("extracted_summary") or {}).get("warnings", []))
+
+    # 4. Re-importing onto an inactive deduped primary account prepares reactivation safely without IntegrityError
+    repo.upsert_account(
+        {
+            "id": "schwab_dedup_active",
+            "institution_id": "schwab",
+            "name": "Schwab Active (...901)",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "dedup_group": "grp_901",
+            "is_dedup_primary": True,
+            "active": True,
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "schwab_dedup_inactive",
+            "institution_id": "schwab",
+            "name": "Schwab Old (...901)",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "dedup_group": "grp_901",
+            "is_dedup_primary": True,
+            "active": False,
+        }
+    )
+    react_pos = imports / "Reactivate_901_Positions.csv"
+    react_pos.write_text(
+        '"Positions for account Demo Trust ...901 as of 03:20 PM ET, 12/06/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"Cash & Cash Investments","--","--","--","$150.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+    res_react = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(react_pos), "filename": react_pos.name, "account_id": "schwab_dedup_inactive"}],
+        allowed_root=imports,
+    )
+    assert res_react["parsed"] == 1
+    assert res_react["errors"] == []
+    react_acct = repo.get_account("schwab_dedup_inactive")
+    assert react_acct is not None and react_acct["active"] is True and react_acct["is_dedup_primary"] is False
+
+    # 5. Ambiguous configured institutions fall back safely to statement_imports
+    repo_ambig = LedgerRepository(tmp_path / "schwab_ambig.db")
+    repo_ambig.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    repo_ambig.upsert_institution(
+        {"id": "schwab_personal", "name": "Schwab Personal", "connector_type": "browser_fallback", "country_group": "US"}
+    )
+    repo_ambig.upsert_institution(
+        {"id": "schwab_trust", "name": "Schwab Trust", "connector_type": "browser_fallback", "country_group": "US"}
+    )
+    ambig_pos = imports / "Ambig_Positions.csv"
+    ambig_pos.write_text(
+        '"Positions for account Demo Trust ...444 as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Asset Type"\n'
+        '"VTI","VANGUARD TOTAL STOCK","5","300.00","$1,500.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+    res_ambig = ingest_document_manifest(
+        repo_ambig,
+        source="browser_download",
+        manifest=[{"local_path": str(ambig_pos), "filename": ambig_pos.name}],
+        allowed_root=imports,
+    )
+    assert res_ambig["parsed"] == 1
+    ambig_acct = {a["id"]: a for a in repo_ambig.list_accounts()}["schwab_demo_trust_444"]
+    assert ambig_acct["institution_id"] == "statement_imports"
+
+
