@@ -1479,7 +1479,7 @@ def create_server(
             confined_dir = resolve_confined_path(folder_path, runtime.imports_dir)
             if confined_dir.is_dir():
                 for child in sorted(confined_dir.rglob("*")):
-                    if child.is_file() and child.suffix.lower() in {".pdf", ".csv", ".ofx", ".qfx", ".xlsx"}:
+                    if child.is_file() and child.suffix.lower() in {".pdf", ".csv", ".tsv", ".ofx", ".qfx", ".xlsx"}:
                         items.append({"local_path": str(child), "filename": child.name})
         result = ingest_document_manifest(
             runtime.repo,

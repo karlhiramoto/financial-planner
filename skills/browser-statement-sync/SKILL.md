@@ -39,3 +39,12 @@ Use this workflow when a financial institution has no read-only API or official 
   3. Set **Select File Format** → **Quicken** (downloads `.qfx`, which includes both `<LEDGERBAL>` account balance and `<STMTTRN>` transactions) and **Date Range** → **90 days** (or `30`/`60`/`120` days, `Custom`, or `All available dates`), then click **Download**.
   4. Return to **Snapshot** / **Accounts** and repeat for each additional account.
 - **Save & Ingest:** Ally names every export `transactions.qfx` (`transactions_1.qfx`, etc.), so move/rename each file with an account label and date (e.g., `ally_spending_YYYY-MM-DD.qfx`, `ally_savings_YYYY-MM-DD.qfx`) inside `${PLUGIN_DATA}/imports/manual/<institution_id>/` before calling `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
+
+### Charles Schwab (Positions CSV, Transaction History CSV & Statements)
+- **Portal & VPN:** Set `country_group: "US"` (`https://client.schwab.com/retail/accounts/statements/`). Confirm a US VPN is active before navigating, then pause for manual sign-in, passkey/MFA, and any security check.
+- **Read-Only Export:**
+  1. Schwab does **not** expose OFX/QFX downloads on brokerage/positions pages; prefer **CSV** exports over PDFs.
+  2. Navigate strictly read-only to **Accounts → Positions → Export** to download the Positions CSV **per account** (avoid `"All-Accounts"` when mixing taxable and IRA/Roth accounts so each account preserves its own `tax_bucket`; exports include `"Symbol"`, `"Qty (Quantity)"`, `"Mkt Val (Market Value)"`, `"Cost Basis"`, `"Cash & Cash Investments"`).
+  3. Navigate to **Accounts → History → Export → CSV** for brokerage transaction history (`"Date"`, `"Action"`, `"Symbol"`, `"Amount"`).
+  4. If an **Equity Award Center** account is present (vested shares/cash not included in standard Positions CSV), inspect **Equity Today / Equity Details** (read-only) and download the latest statement PDF under **Statements & Tax Forms** for `needs_review` confirmation via `record_parsed_statement(...)`.
+- **Save & Ingest:** Move downloaded files into `${PLUGIN_DATA}/imports/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.

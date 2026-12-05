@@ -19,6 +19,7 @@ from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
 from ..market_data import normalize_ticker_for_yahoo
+from ..schwab import _infer_schwab_account_type_from_label
 
 # ── Number, Account Masking & Date Parsing Helpers ────────────────────────
 
@@ -86,7 +87,7 @@ def normalize_date_str(raw: str | None, *, day_first: bool = False) -> str:
     m_ofx = re.match(r"^(\d{4})(\d{2})(\d{2})", s)
     if m_ofx:
         return f"{m_ofx.group(1)}-{m_ofx.group(2)}-{m_ofx.group(3)}"
-    m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
     if m_iso:
         return f"{m_iso.group(1)}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
     m_slash = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})", s)
@@ -114,11 +115,43 @@ def _ensure_import_account(
     currency: str = "USD",
     balance_local: float | None = None,
     balance_as_of: str | None = None,
+    preserve_existing_currency: bool = False,
     conn: sqlite3.Connection,
-) -> None:
+) -> str | None:
     existing = {a["id"]: a for a in repo.list_accounts(active_only=False, conn=conn)}
-    if account_id in existing and balance_local is None:
-        return
+    prev = existing.get(account_id)
+    prev_name = str(prev.get("name") or "") if prev else ""
+    is_placeholder_name = (
+        prev is not None
+        and prev.get("institution_id") == "statement_imports"
+        and (
+            prev_name.startswith("Schwab Account (...")
+            or prev_name == account_id.replace("_", " ").title()
+        )
+    )
+    is_unclassified_placeholder = (
+        is_placeholder_name
+        and prev is not None
+        and prev.get("account_type") == "taxable"
+        and prev.get("tax_bucket") == "taxable"
+    )
+    conflict_warning: str | None = None
+    if prev is not None and not is_unclassified_placeholder and prev.get("tax_bucket") != tax_bucket:
+        conflict_warning = (
+            f"Account '{account_id}' already exists with tax_bucket='{prev.get('tax_bucket')}' "
+            f"(incoming '{tax_bucket}'); kept existing classification."
+        )
+    can_upgrade_name = (
+        is_placeholder_name
+        and bool(name)
+        and not str(name).startswith("Schwab Account (...")
+        and (is_unclassified_placeholder or (prev is not None and prev.get("tax_bucket") == tax_bucket))
+    )
+    can_upgrade_type = is_unclassified_placeholder and (
+        account_type != "taxable" or tax_bucket != "taxable"
+    )
+    if prev is not None and balance_local is None and not can_upgrade_name and not can_upgrade_type:
+        return conflict_warning
     repo.upsert_institution(
         {
             "id": "statement_imports",
@@ -129,20 +162,57 @@ def _ensure_import_account(
         },
         conn=conn,
     )
-    prev = existing.get(account_id)
+    resolved_name = name if can_upgrade_name else (prev_name or name or account_id.replace("_", " ").title())
+    resolved_acct_type = (
+        account_type
+        if (is_unclassified_placeholder and account_type != "taxable")
+        else (prev["account_type"] if prev else account_type)
+    )
+    resolved_tax_bucket = (
+        tax_bucket
+        if (is_unclassified_placeholder and tax_bucket != "taxable")
+        else (prev["tax_bucket"] if prev else tax_bucket)
+    )
+    resolved_currency = (
+        (prev["currency"] if prev else None) or currency or "USD"
+        if preserve_existing_currency
+        else (currency or (prev["currency"] if prev else "USD"))
+    ).upper()
+    prev_bal = float(prev["balance_local"]) if prev is not None else 0.0
+    prev_as_of = str(prev.get("balance_as_of") or "") if prev else ""
+    next_as_of = str(balance_as_of or "")
+    keep_prev_balance = (
+        prev is not None
+        and balance_local is not None
+        and abs(prev_bal) > 1e-9
+        and bool(prev_as_of)
+        and bool(next_as_of)
+        and next_as_of < prev_as_of
+    )
+    resolved_balance = (
+        prev_bal
+        if keep_prev_balance
+        else (float(balance_local) if balance_local is not None else prev_bal)
+    )
+    resolved_as_of = (
+        prev_as_of
+        if keep_prev_balance
+        else (balance_as_of if balance_local is not None else (prev_as_of or None))
+    )
     repo.upsert_account(
         {
             "id": account_id,
             "institution_id": prev["institution_id"] if prev else "statement_imports",
-            "name": (prev["name"] if prev else None) or name or account_id.replace("_", " ").title(),
-            "account_type": prev["account_type"] if prev else account_type,
-            "tax_bucket": prev["tax_bucket"] if prev else tax_bucket,
-            "currency": (currency or (prev["currency"] if prev else "USD")).upper(),
-            "balance_local": float(balance_local) if balance_local is not None else float(prev["balance_local"] if prev else 0.0),
-            "balance_as_of": balance_as_of or (prev["balance_as_of"] if prev else utc_now_iso()[:10]),
+            "name": resolved_name,
+            "account_type": resolved_acct_type,
+            "tax_bucket": resolved_tax_bucket,
+            "currency": resolved_currency,
+            "balance_local": resolved_balance,
+            "balance_as_of": resolved_as_of,
         },
         conn=conn,
     )
+    return conflict_warning
 
 
 # ── OFX / QFX Parser (SGML 1.x + XML 2.x) ─────────────────────────────────
@@ -202,6 +272,7 @@ def parse_ofx_qfx_statement(
     holdings_ingested = 0
     txs_ingested = 0
     accounts_seen: list[str] = []
+    warnings: list[str] = []
 
     # 1. Investment Statements (<INVSTMTRS>)
     inv_blocks = _ofx_blocks(raw, "INVSTMTRS")
@@ -220,7 +291,7 @@ def parse_ofx_qfx_statement(
             if cash_raw is not None:
                 avail_cash = parse_number(cash_raw, eu_locale=False)
 
-        _ensure_import_account(
+        warn = _ensure_import_account(
             repo,
             acc_id,
             name=f"OFX Brokerage (...{suffix})",
@@ -231,6 +302,8 @@ def parse_ofx_qfx_statement(
             balance_as_of=dt_asof,
             conn=conn,
         )
+        if warn:
+            warnings.append(warn)
         accounts_seen.append(acc_id)
 
         # Positions across POSSTOCK / POSMF / POSDEBT / POSOTHER / INVPOS
@@ -368,7 +441,7 @@ def parse_ofx_qfx_statement(
             bal_amt = parse_number(_ofx_tag_value(bal_nodes[0], "BALAMT"), eu_locale=False) if bal_nodes else None
             bal_dt = normalize_date_str(_ofx_tag_value(bal_nodes[0], "DTASOF")) if bal_nodes else as_of_fallback
 
-            _ensure_import_account(
+            warn = _ensure_import_account(
                 repo,
                 acc_id,
                 name=f"OFX {acct_type.replace('_', ' ').title()} (...{suffix})",
@@ -379,6 +452,8 @@ def parse_ofx_qfx_statement(
                 balance_as_of=bal_dt,
                 conn=conn,
             )
+            if warn:
+                warnings.append(warn)
             accounts_seen.append(acc_id)
 
             bank_fallback_seen: dict[tuple[str, str, str], int] = {}
@@ -419,12 +494,15 @@ def parse_ofx_qfx_statement(
         return None
 
     parser_name = "broker_csv_ofx" if inv_blocks else "bank_csv_ofx"
-    return parser_name, {
+    summary: dict[str, Any] = {
         "record_type": "ofx_investment" if inv_blocks else "ofx_bank",
         "accounts": sorted(set(accounts_seen)),
         "holdings_ingested": holdings_ingested,
         "transactions_ingested": txs_ingested,
     }
+    if warnings:
+        summary["warnings"] = warnings
+    return parser_name, summary
 
 
 # ── Brokerage & Bank CSV/TSV Parser (T. Rowe Price, Vanguard, ClickTrade, Generic) ──
@@ -443,6 +521,7 @@ HOLDING_TICKER_HEADERS = {
 }
 HOLDING_QTY_HEADERS = {
     "quantity",
+    "qty (quantity)",
     "shares",
     "units",
     "quantity of units",
@@ -494,8 +573,255 @@ def _detect_csv_header_and_dialect(raw_text: str) -> tuple[str, str]:
     return raw_text, _pick_delimiter(first_non_empty)
 
 
-def _detect_broker_profile(headers_lower: set[str], filename: str) -> str:
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+BANNER_DATE_RE = re.compile(r"(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b")
+
+
+def _parse_valid_tx_date(raw_dt: str, *, day_first: bool) -> str | None:
+    """Parse a transaction date string, rejecting blank/summary footer rows."""
+    cleaned = raw_dt.strip()
+    if not cleaned or cleaned.lower() in {"total", "totals", "transactions total", "account total"}:
+        return None
+    dt = normalize_date_str(cleaned, day_first=day_first)
+    return dt if ISO_DATE_RE.match(dt) else None
+
+
+CALENDAR_DATE_RE = re.compile(
+    r"^(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?:[-_]\d{6})?$"
+    r"|^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[-_]\d{6})?$"
+)
+FILENAME_DATE_TOKEN_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?:[-_]\d{6})?(?!\d)"
+    r"|(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[-_]\d{6})?(?!\d)"
+)
+SCHWAB_MASKED_TAIL_RE = re.compile(r"(?:\.{3}|(?<![Xx])X{2,})(\d{3,4})(?=\D|$)", re.IGNORECASE)
+CASH_LABELS: frozenset[str] = frozenset(
+    {
+        "cash",
+        "cash & cash investments",
+        "cash and cash investments",
+        "cash & money market",
+        "cash and money market",
+    }
+)
+
+
+def _mask_digits_in_label(raw_label: str) -> str:
+    """Mask any contiguous, hyphenated, or space-separated >4-digit identifier down to `...<last4>`."""
+    def _repl(m: re.Match[str]) -> str:
+        token = m.group(0)
+        if CALENDAR_DATE_RE.match(token):
+            return token
+        digits = re.sub(r"\D", "", token)
+        return f"...{digits[-4:]}" if len(digits) > 4 else token
+
+    return re.sub(r"(?<!\d)\d+(?:[-\s]+\d+)+(?![A-Za-z0-9])|(?<!\d)\d{5,}(?!\d)", _repl, raw_label)
+
+
+def _extract_schwab_tail_match(raw: str) -> tuple[str, int] | None:
+    """Extract masked 3-4 digit tail and its start offset, ignoring 4-digit years (1900-2099)."""
+    m_masked = SCHWAB_MASKED_TAIL_RE.search(raw)
+    if m_masked:
+        return m_masked.group(1), m_masked.start()
+    m_sep = re.search(r"[_-](\d{3,4})\s*$", raw)
+    if m_sep:
+        digits = m_sep.group(1)
+        if not (len(digits) == 4 and 1900 <= int(digits) <= 2099):
+            return digits, m_sep.start()
+    return None
+
+
+def _build_schwab_account_id(label_prefix: str, tail: str) -> str:
+    """Build collision-resistant masked Schwab account ID combining normalized label slug + tail."""
+    masked = _mask_digits_in_label(label_prefix)
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", masked)
+    slug = re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
+    slug = re.sub(r"^(?:schwab|account|acct)(?:_|$)", "", slug).strip("_")
+    slug = re.sub(r"(?:^|_)(?:account|acct|positions|transactions)$", "", slug).strip("_")
+    if not slug:
+        return f"schwab_{tail}"
+    if len(slug) > 24:
+        suffix = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:4]
+        slug = f"{slug[:19].rstrip('_')}_{suffix}"
+    return f"schwab_{slug}_{tail}"
+
+
+def _map_schwab_csv_asset_category(asset_type: str | None) -> str:
+    """Map Schwab CSV Asset Type conservatively without labeling bond/international ETFs as S&P 500."""
+    t = (asset_type or "").upper()
+    if "FIXED INCOME" in t or "FIXED_INCOME" in t or "BOND" in t:
+        return "US Fixed Income"
+    if "CASH" in t or "MONEY MARKET" in t:
+        return "Cash"
+    return "Uncategorized"
+
+
+def _resolve_csv_account_id(
+    raw_acct: str,
+    *,
+    profile_name: str,
+    default_account_id: str | None,
+    banner_acct_id: str | None,
+    fallback: str,
+) -> str:
+    """Resolve and mask account identifiers consistently across banner, filename, and Account column."""
+    if raw_acct:
+        if profile_name == "schwab_csv":
+            safe_acct = _mask_digits_in_label(raw_acct)
+            tail_match = _extract_schwab_tail_match(safe_acct)
+            if tail_match:
+                tail, start_idx = tail_match
+                return _build_schwab_account_id(safe_acct[:start_idx], tail)
+        return (
+            mask_account_identifier(raw_acct, prefix=profile_name.split("_")[0])
+            or default_account_id
+            or banner_acct_id
+            or fallback
+        )
+    return default_account_id or banner_acct_id or fallback
+
+
+def _resolve_row_account_meta(
+    acc_id: str,
+    raw_acct: str,
+    *,
+    profile_name: str,
+    banner_acct_id: str | None,
+    banner_acct_name: str | None,
+    banner_acct_type: str,
+    banner_tax_bucket: str,
+) -> tuple[str | None, str, str]:
+    """Return `(display_name, account_type, tax_bucket)` for an import account row."""
+    if acc_id == banner_acct_id or (not raw_acct and banner_acct_id and banner_acct_id != "schwab_positions"):
+        return banner_acct_name, banner_acct_type, banner_tax_bucket
+    if profile_name == "schwab_csv" and raw_acct:
+        safe_raw = _mask_digits_in_label(raw_acct.strip())
+        acct_type, tax_bucket = _infer_schwab_account_type_from_label(safe_raw)
+        disp = safe_raw if "schwab" in safe_raw.lower() else f"Schwab {safe_raw}"
+        return disp, acct_type, tax_bucket
+    return None, "taxable", "taxable"
+
+
+def _extract_schwab_meta(raw_text: str, filename: str) -> dict[str, Any]:
+    """Extract masked account metadata and as-of date from Schwab CSV banners or filenames."""
+    meta: dict[str, Any] = {"is_schwab": "schwab" in filename.lower()}
+    for line in raw_text.splitlines()[:5]:
+        stripped = line.strip().rstrip(",").strip().strip('"').rstrip(",").strip()
+        if not stripped:
+            continue
+        m_banner = re.match(
+            r"^(Positions|Transactions)\s+for\s+(?:account\s+)?(.+)$",
+            stripped,
+            re.IGNORECASE,
+        )
+        if m_banner:
+            meta["is_schwab"] = True
+            remainder = re.sub(r"\s+", " ", m_banner.group(2).strip())
+            m_as_of = re.split(r" as of ", remainder, maxsplit=1, flags=re.IGNORECASE)
+            if len(m_as_of) == 2:
+                raw_label = m_as_of[0].strip()
+                m_dt = BANNER_DATE_RE.search(m_as_of[1].strip())
+                if m_dt:
+                    meta["as_of_date"] = normalize_date_str(m_dt.group(1), day_first=False)
+            else:
+                m_from = re.split(
+                    r" from \d{1,4}[/-]\d{1,2}[/-]\d{1,4} to ",
+                    remainder,
+                    maxsplit=1,
+                    flags=re.IGNORECASE,
+                )
+                raw_label = m_from[0].strip()
+                if len(m_from) == 2:
+                    m_end_dt = BANNER_DATE_RE.search(m_from[1].strip())
+                    if m_end_dt:
+                        meta["as_of_date"] = normalize_date_str(m_end_dt.group(1), day_first=False)
+
+            safe_label = _mask_digits_in_label(raw_label)
+            acct_type, tax_bucket = _infer_schwab_account_type_from_label(safe_label)
+            meta["account_type"] = acct_type
+            meta["tax_bucket"] = tax_bucket
+            tail_match = _extract_schwab_tail_match(safe_label)
+            if tail_match:
+                tail, start_idx = tail_match
+                meta["account_id"] = _build_schwab_account_id(safe_label[:start_idx], tail)
+                meta["account_name"] = safe_label if "schwab" in safe_label.lower() else f"Schwab {safe_label}"
+            elif "all-accounts" not in safe_label.lower():
+                meta["account_id"] = mask_account_identifier(safe_label, prefix="schwab") or "schwab_positions"
+                meta["account_name"] = safe_label if "schwab" in safe_label.lower() else f"Schwab {safe_label}"
+            else:
+                meta["account_id"] = "schwab_positions"
+                meta["account_name"] = "Schwab Positions"
+            break
+
+    if "account_id" not in meta:
+        m_fn_tail = SCHWAB_MASKED_TAIL_RE.search(filename)
+        if m_fn_tail:
+            tail = m_fn_tail.group(1)
+            raw_prefix = FILENAME_DATE_TOKEN_RE.sub("", filename[: m_fn_tail.start()]).strip(" _-.")
+            meta["account_id"] = _build_schwab_account_id(raw_prefix, tail)
+            meta["account_name"] = f"Schwab Account (...{tail})"
+            acct_type, tax_bucket = _infer_schwab_account_type_from_label(filename)
+            meta["account_type"] = acct_type
+            meta["tax_bucket"] = tax_bucket
+
+    return meta
+
+
+def _map_broker_csv_action(action_raw: str, amount: float, *, has_symbol: bool = False) -> tuple[str, str]:
+    """Map brokerage transaction CSV Action strings into accurate tx_type and category."""
+    act = (action_raw or "").strip().lower()
+    if any(k in act for k in ("buy", "reinvest shares", "reinvested shares")):
+        return "buy", "Investment"
+    if "sell" in act or "cash in lieu" in act:
+        return "sell", "Investment"
+    if re.search(r"\bdiv(?:idend)?\b", act) or "cap gain" in act:
+        return "dividend", "Dividends"
+    if "interest" in act:
+        return "interest", "Interest"
+    if "tax" in act:
+        return "tax", "Taxes"
+    if "fee" in act or "commission" in act or re.search(r"\badr\b", act):
+        return "fee", "Investment"
+    if any(
+        k in act
+        for k in (
+            "visa",
+            "debit",
+            "bill pay",
+            "check paid",
+            "atm",
+            "pos ",
+            "card purchase",
+        )
+    ) or act == "check":
+        return ("spend" if amount < 0 else "income"), "Uncategorized"
+    if "purchase" in act and has_symbol:
+        return "buy", "Investment"
+    if any(
+        k in act
+        for k in (
+            "journal",
+            "moneylink",
+            "transfer",
+            "wire",
+            "ach",
+            "deposit",
+            "withdrawal",
+            "contribution",
+            "distribution",
+            "funds received",
+        )
+    ):
+        return ("deposit" if amount >= 0 else "withdrawal"), "Transfer"
+    if any(k in act for k in ("split", "reorg", "spin")):
+        return ("buy" if amount <= 0 else "sell"), "Investment"
+    return ("spend" if amount < 0 else "deposit"), "Uncategorized"
+
+
+def _detect_broker_profile(headers_lower: set[str], filename: str, *, is_schwab_banner: bool = False) -> str:
     fn = filename.lower()
+    if is_schwab_banner or "qty (quantity)" in headers_lower or "mkt val (market value)" in headers_lower or "schwab" in fn:
+        return "schwab_csv"
     if "investment name" in headers_lower and "share price" in headers_lower:
         return "vanguard_csv"
     if ("fund name" in headers_lower and "share price" in headers_lower) or "trowe" in fn or "t_rowe" in fn:
@@ -523,6 +849,7 @@ def parse_broker_or_bank_csv(
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse brokerage holdings or bank/card transaction CSV/TSV exports inside an atomic transaction."""
     raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+    schwab_meta = _extract_schwab_meta(raw_text, path.name)
     trimmed, delim = _detect_csv_header_and_dialect(raw_text)
     reader = csv.DictReader(io.StringIO(trimmed), delimiter=delim)
     if not reader.fieldnames:
@@ -534,6 +861,28 @@ def parse_broker_or_bank_csv(
         or bool(headers_lower & {"fecha", "fecha operación", "fecha operacion", "importe", "cantidad", "valor de mercado"})
     )
 
+    # Detect brokerage transaction history CSVs BEFORE holdings so exports containing Date+Action+Symbol+Quantity
+    # are never misread as position snapshots.
+    date_col = _first_header(
+        headers,
+        ("date", "booking_date", "transaction date", "trade date", "posting date", "fecha", "fecha operación", "fecha operacion"),
+    )
+    amt_col = _first_header(headers, ("amount", "amount_local", "net amount", "importe", "monto"))
+    action_col = _first_header(headers, ("action", "activity", "transaction type"))
+    symbol_col = _first_header(headers, ("symbol", "ticker", "security symbol"))
+    is_schwab_file = bool(
+        schwab_meta.get("is_schwab")
+        or "qty (quantity)" in headers_lower
+        or "mkt val (market value)" in headers_lower
+        or "fees & comm" in headers_lower
+    )
+    is_brokerage_tx_csv = bool(
+        date_col
+        and amt_col
+        and action_col
+        and (symbol_col is not None or "fees & comm" in headers_lower)
+    )
+
     # Case 1: Brokerage Holdings CSV (T. Rowe Price, Vanguard, ClickTrade, Schwab, Generic)
     ticker_col = _first_header(
         headers,
@@ -541,44 +890,102 @@ def parse_broker_or_bank_csv(
     )
     qty_col = _first_header(
         headers,
-        ("quantity", "shares", "units", "quantity of units", "position", "cantidad", "títulos", "titulos"),
+        (
+            "quantity",
+            "qty (quantity)",
+            "shares",
+            "units",
+            "quantity of units",
+            "position",
+            "cantidad",
+            "títulos",
+            "titulos",
+        ),
     )
-    if ticker_col and qty_col:
+    if not is_brokerage_tx_csv and ticker_col and qty_col:
         name_col = _first_header(headers, ("name", "investment name", "fund name", "description", "instrument", "security", "nombre"))
         price_col = _first_header(headers, ("price", "market_price", "market price", "share price", "last price", "precio"))
         val_col = _first_header(
             headers,
-            ("market_value", "market value", "total value", "current value", "balance", "value", "valor de mercado"),
+            (
+                "market_value",
+                "market value",
+                "mkt val (market value)",
+                "total value",
+                "current value",
+                "balance",
+                "value",
+                "valor de mercado",
+            ),
         )
-        cat_col = _first_header(headers, ("category", "asset_category", "investment category", "asset class"))
+        cat_col = _first_header(headers, ("category", "asset_category", "investment category", "asset class", "asset type"))
         ccy_col = _first_header(headers, ("currency", "divisa", "moneda"))
         acct_col = _first_header(headers, ("account", "account_id", "account number", "cuenta"))
         cost_total_col = _first_header(headers, ("cost_basis", "total_cost_basis", "cost basis", "coste total"))
-        cost_unit_col = _first_header(headers, ("cost base", "avg_cost", "unit_cost", "average cost", "precio medio"))
+        cost_unit_col = _first_header(headers, ("cost base", "avg_cost", "unit_cost", "average cost", "cost/share", "precio medio"))
 
-        profile_name = _detect_broker_profile(headers_lower, path.name)
+        profile_name = _detect_broker_profile(
+            headers_lower,
+            path.name,
+            is_schwab_banner=bool(schwab_meta.get("is_schwab")),
+        )
         default_ccy = "EUR" if (profile_name == "clicktrade_csv" or eu_locale) else "USD"
-        as_of = utc_now_iso()[:10]
+        as_of = str(schwab_meta.get("as_of_date") or utc_now_iso()[:10])
+        is_schwab_profile = profile_name == "schwab_csv"
+        banner_acct_id = schwab_meta.get("account_id") if is_schwab_profile else None
+        banner_acct_name = schwab_meta.get("account_name") if is_schwab_profile else None
+        banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"
+        banner_tax_bucket = str(schwab_meta.get("tax_bucket") or "taxable") if is_schwab_profile else "taxable"
 
         # Aggregate rows sharing (account_id, normalized_ticker) so tax-lot CSVs do not overwrite earlier rows!
         aggregated: dict[tuple[str, str], dict[str, Any]] = {}
+        cash_by_account: dict[str, float] = {}
+        cash_ccy_by_account: dict[str, str] = {}
+        raw_acct_by_id: dict[str, str] = {}
+        seen_cash_accounts: set[str] = set()
         for row in reader:
             raw_ticker = (row.get(ticker_col) or "").strip()
-            qty = parse_number(row.get(qty_col), eu_locale=eu_locale)
-            if not raw_ticker or raw_ticker.lower() in {"total", "totals", "cash"} or abs(qty) < 1e-9:
+            if not raw_ticker:
                 continue
+            raw_ticker_l = raw_ticker.lower()
+            raw_cat = (row.get(cat_col) or "").strip() if cat_col else ""
+            raw_cat_l = raw_cat.lower()
+            qty = parse_number(row.get(qty_col), eu_locale=eu_locale)
 
             raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
-            if raw_acct:
-                acc_id = (
-                    mask_account_identifier(raw_acct, prefix=profile_name.split("_")[0])
-                    or default_account_id
-                    or "imported_holdings"
-                )
-            else:
-                acc_id = default_account_id or "imported_holdings"
+            acc_id = _resolve_csv_account_id(
+                raw_acct,
+                profile_name=profile_name,
+                default_account_id=default_account_id,
+                banner_acct_id=banner_acct_id,
+                fallback="imported_holdings",
+            )
+            if raw_acct and acc_id not in raw_acct_by_id:
+                raw_acct_by_id[acc_id] = raw_acct
 
             ccy = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "") or default_ccy
+
+            if raw_ticker_l in {"total", "totals", "positions total", "account total"}:
+                continue
+            is_cash_ticker = raw_ticker_l in CASH_LABELS
+            is_cash_cat_zero_qty = raw_cat_l in CASH_LABELS and abs(qty) < 1e-9
+            if is_cash_ticker or is_cash_cat_zero_qty:
+                raw_val_str = (row.get(val_col) or "").strip() if val_col else ""
+                if raw_val_str and raw_val_str.lower() not in {"--", "-", "n/a"}:
+                    cash_val = parse_number(raw_val_str, eu_locale=eu_locale)
+                    cash_by_account[acc_id] = cash_by_account.get(acc_id, 0.0) + cash_val
+                    cash_ccy_by_account[acc_id] = ccy
+                    seen_cash_accounts.add(acc_id)
+                elif is_cash_ticker and abs(qty) >= 1e-9:
+                    cash_price = parse_number(row.get(price_col), eu_locale=eu_locale) if price_col else 1.0
+                    cash_val = qty * (cash_price if cash_price > 0 else 1.0)
+                    cash_by_account[acc_id] = cash_by_account.get(acc_id, 0.0) + cash_val
+                    cash_ccy_by_account[acc_id] = ccy
+                    seen_cash_accounts.add(acc_id)
+                continue
+            if abs(qty) < 1e-9:
+                continue
+
             price = parse_number(row.get(price_col), eu_locale=eu_locale) if price_col else 0.0
             mv_local = parse_number(row.get(val_col), eu_locale=eu_locale) if val_col else qty * price
             if price == 0.0 and qty != 0:
@@ -591,6 +998,11 @@ def parse_broker_or_bank_csv(
             else:
                 cost_basis_local = 0.0
 
+            mapped_cat = (
+                _map_schwab_csv_asset_category(raw_cat)
+                if profile_name == "schwab_csv" and raw_cat
+                else (raw_cat or "Uncategorized")
+            )
             norm_ticker = normalize_ticker_for_yahoo(raw_ticker)
             key = (acc_id, norm_ticker)
             if key not in aggregated:
@@ -600,7 +1012,7 @@ def parse_broker_or_bank_csv(
                     "ticker": raw_ticker,
                     "normalized_ticker": norm_ticker,
                     "name": ((row.get(name_col) or "").strip() if name_col else "") or raw_ticker,
-                    "asset_category": ((row.get(cat_col) or "").strip() if cat_col else "") or "Uncategorized",
+                    "asset_category": mapped_cat,
                     "currency": ccy,
                     "quantity": 0.0,
                     "cost_basis_local": 0.0,
@@ -613,15 +1025,35 @@ def parse_broker_or_bank_csv(
             if price > 0:
                 aggregated[key]["market_price_local"] = price
 
+        ensured_accounts: set[str] = set()
+        warnings: list[str] = []
         for h in aggregated.values():
-            _ensure_import_account(
-                repo,
-                h["account_id"],
-                account_type="taxable",
-                tax_bucket="taxable",
-                currency=h["currency"],
-                conn=conn,
-            )
+            acc_id = h["account_id"]
+            if acc_id not in ensured_accounts:
+                acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
+                    acc_id,
+                    raw_acct_by_id.get(acc_id, ""),
+                    profile_name=profile_name,
+                    banner_acct_id=banner_acct_id,
+                    banner_acct_name=banner_acct_name,
+                    banner_acct_type=banner_acct_type,
+                    banner_tax_bucket=banner_tax_bucket,
+                )
+                warn = _ensure_import_account(
+                    repo,
+                    acc_id,
+                    name=acct_name,
+                    account_type=acct_type,
+                    tax_bucket=tax_bucket,
+                    currency=h["currency"],
+                    balance_local=round(cash_by_account[acc_id], 2) if acc_id in seen_cash_accounts else None,
+                    balance_as_of=as_of if acc_id in seen_cash_accounts else None,
+                    preserve_existing_currency=not bool(ccy_col),
+                    conn=conn,
+                )
+                if warn:
+                    warnings.append(warn)
+                ensured_accounts.add(acc_id)
             mv_local = float(h["market_value_local"])
             mv_usd, _ = repo.convert_to_usd(mv_local, h["currency"])
             mv_eur = mv_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else mv_usd
@@ -639,43 +1071,173 @@ def parse_broker_or_bank_csv(
                 conn=conn,
             )
 
-        if aggregated:
-            return profile_name, {
+        for acc_id in seen_cash_accounts - ensured_accounts:
+            acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
+                acc_id,
+                raw_acct_by_id.get(acc_id, ""),
+                profile_name=profile_name,
+                banner_acct_id=banner_acct_id,
+                banner_acct_name=banner_acct_name,
+                banner_acct_type=banner_acct_type,
+                banner_tax_bucket=banner_tax_bucket,
+            )
+            warn = _ensure_import_account(
+                repo,
+                acc_id,
+                name=acct_name,
+                account_type=acct_type,
+                tax_bucket=tax_bucket,
+                currency=cash_ccy_by_account.get(acc_id, default_ccy),
+                balance_local=round(cash_by_account[acc_id], 2),
+                balance_as_of=as_of,
+                preserve_existing_currency=not bool(ccy_col),
+                conn=conn,
+            )
+            if warn:
+                warnings.append(warn)
+
+        if aggregated or seen_cash_accounts:
+            summary: dict[str, Any] = {
                 "record_type": "holdings",
                 "profile": profile_name,
                 "holdings_ingested": len(aggregated),
+                "cash_accounts_updated": len(seen_cash_accounts),
             }
+            if warnings:
+                summary["warnings"] = warnings
+            return profile_name, summary
+
+    # Case 1.5: Brokerage Transaction History CSV (e.g. Schwab Date, Action, Symbol, Description, Quantity, Price, Fees & Comm, Amount)
+    if is_brokerage_tx_csv:
+        desc_col = _first_header(headers, ("description", "memo", "concepto"))
+        ccy_col = _first_header(headers, ("currency", "divisa", "moneda"))
+        acct_col = _first_header(headers, ("account", "account_id", "account number", "cuenta"))
+        default_ccy = "EUR" if eu_locale else "USD"
+        profile_name = "schwab_csv" if is_schwab_file else "broker_csv_ofx"
+        is_schwab_profile = profile_name == "schwab_csv"
+        banner_acct_id = schwab_meta.get("account_id") if is_schwab_profile else None
+        banner_acct_name = schwab_meta.get("account_name") if is_schwab_profile else None
+        banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"
+        banner_tax_bucket = str(schwab_meta.get("tax_bucket") or "taxable") if is_schwab_profile else "taxable"
+
+        day_seen: dict[tuple[str, str, str, str, str], int] = {}
+        ensured_accounts: set[str] = set()
+        warnings: list[str] = []
+        count = 0
+        for row in reader:
+            dt = _parse_valid_tx_date(row.get(date_col) or "", day_first=eu_locale)
+            if dt is None:
+                continue
+            amt = parse_number(row.get(amt_col), eu_locale=eu_locale)
+            action_raw = (row.get(action_col) or "").strip()
+            sym = (row.get(symbol_col) or "").strip() if symbol_col else ""
+            desc = (row.get(desc_col) or "").strip() if desc_col else ""
+            ccy = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "") or default_ccy
+
+            raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
+            acc_id = _resolve_csv_account_id(
+                raw_acct,
+                profile_name=profile_name,
+                default_account_id=default_account_id,
+                banner_acct_id=banner_acct_id,
+                fallback="imported_broker_tx",
+            )
+
+            if acc_id not in ensured_accounts:
+                acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
+                    acc_id,
+                    raw_acct,
+                    profile_name=profile_name,
+                    banner_acct_id=banner_acct_id,
+                    banner_acct_name=banner_acct_name,
+                    banner_acct_type=banner_acct_type,
+                    banner_tax_bucket=banner_tax_bucket,
+                )
+                warn = _ensure_import_account(
+                    repo,
+                    acc_id,
+                    name=acct_name,
+                    account_type=acct_type,
+                    tax_bucket=tax_bucket,
+                    currency=ccy,
+                    balance_local=None,
+                    preserve_existing_currency=not bool(ccy_col),
+                    conn=conn,
+                )
+                if warn:
+                    warnings.append(warn)
+                ensured_accounts.add(acc_id)
+
+            tx_type, category = _map_broker_csv_action(action_raw, amt, has_symbol=bool(sym))
+            amt_usd, _ = repo.convert_to_usd(amt, ccy)
+            amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
+            merchant = sym or action_raw or "Brokerage"
+            full_desc = desc or f"{action_raw} {sym}".strip()
+            sig = (dt, f"{amt:.2f}", action_raw.lower(), sym.lower(), full_desc.lower())
+            occ = day_seen.get(sig, 0) + 1
+            day_seen[sig] = occ
+            ext_id = hashlib.sha256(
+                f"broker_csv:{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{sig[3]}:{sig[4]}:{occ}".encode("utf-8")
+            ).hexdigest()[:24]
+            repo.upsert_transaction(
+                {
+                    "account_id": acc_id,
+                    "external_tx_id": f"bcsv_{ext_id}",
+                    "booking_date": dt,
+                    "amount_local": round(amt, 2),
+                    "currency": ccy,
+                    "amount_usd": round(amt_usd, 2),
+                    "amount_eur": round(amt_eur, 2),
+                    "merchant": merchant,
+                    "description": full_desc,
+                    "category": category,
+                    "tx_type": tx_type,
+                    "source": "csv_statement",
+                    "source_document_id": document_id,
+                },
+                conn=conn,
+            )
+            count += 1
+        if count > 0:
+            summary = {
+                "record_type": "brokerage_transactions",
+                "profile": profile_name,
+                "accounts": sorted(ensured_accounts),
+                "transactions_ingested": count,
+            }
+            if warnings:
+                summary["warnings"] = warnings
+            return profile_name, summary
 
     # Case 2: Bank / Credit-Card Transaction CSV/TSV
-    date_col = _first_header(
-        headers,
-        ("date", "booking_date", "transaction date", "trade date", "posting date", "fecha", "fecha operación", "fecha operacion"),
-    )
-    amt_col = _first_header(headers, ("amount", "amount_local", "net amount", "importe", "monto"))
-    if date_col and amt_col:
+    if not is_brokerage_tx_csv and date_col and amt_col:
         desc_col = _first_header(headers, ("description", "memo", "concepto", "merchant", "payee"))
         merch_col = _first_header(headers, ("merchant", "payee")) or desc_col
         ccy_col = _first_header(headers, ("currency", "divisa", "moneda"))
         cat_col = _first_header(headers, ("category", "categoría", "categoria"))
         default_ccy = "EUR" if eu_locale else "USD"
         acc_id = default_account_id or "imported_bank"
-        _ensure_import_account(
-            repo,
-            acc_id,
-            account_type="checking",
-            tax_bucket="cash",
-            currency=default_ccy,
-            conn=conn,
-        )
 
         # Deterministic per-day occurrence counter prevents duplicates across overlapping monthly statements
         day_seen: dict[tuple[str, str, str], int] = {}
+        bank_warnings: list[str] = []
         count = 0
         for row in reader:
-            raw_dt = (row.get(date_col) or "").strip()
-            if not raw_dt:
+            dt = _parse_valid_tx_date(row.get(date_col) or "", day_first=eu_locale)
+            if dt is None:
                 continue
-            dt = normalize_date_str(raw_dt, day_first=eu_locale)
+            if count == 0:
+                warn = _ensure_import_account(
+                    repo,
+                    acc_id,
+                    account_type="checking",
+                    tax_bucket="cash",
+                    currency=default_ccy,
+                    preserve_existing_currency=not bool(ccy_col),
+                    conn=conn,
+                )
+                if warn:
+                    bank_warnings.append(warn)
             amt = parse_number(row.get(amt_col), eu_locale=eu_locale)
             ccy = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "") or default_ccy
             amt_usd, _ = repo.convert_to_usd(amt, ccy)
@@ -706,6 +1268,9 @@ def parse_broker_or_bank_csv(
             )
             count += 1
         if count > 0:
-            return "bank_csv_ofx", {"record_type": "transactions", "transactions_ingested": count}
+            bank_summary: dict[str, Any] = {"record_type": "transactions", "transactions_ingested": count}
+            if bank_warnings:
+                bank_summary["warnings"] = bank_warnings
+            return "bank_csv_ofx", bank_summary
 
     return None
