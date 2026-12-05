@@ -28,3 +28,14 @@ Use this workflow when a financial institution has no read-only API or official 
    - Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
    - Report how many holdings/transactions were parsed, skipped as duplicates, or queued in `needs_review`.
    - For any `needs_review` PDF, review the extracted preview with the user and commit structured values ONLY after explicit user confirmation via `record_parsed_statement(...)`.
+
+## Institution Quick Recipes
+
+### Charles Schwab (Positions CSV, Transaction History CSV & Statements)
+- **Portal & VPN:** Set `country_group: "US"` (`https://client.schwab.com/retail/accounts/statements/`). Confirm a US VPN is active before navigating, then pause for manual sign-in, passkey/MFA, and any security check.
+- **Read-Only Export:**
+  1. Schwab does **not** expose OFX/QFX downloads on brokerage/positions pages; prefer **CSV** exports over PDFs.
+  2. Navigate strictly read-only to **Accounts → Positions → Export** to download the Positions CSV **per account** (avoid `"All-Accounts"` when mixing taxable and IRA/Roth accounts so each account preserves its own `tax_bucket`; exports include `"Symbol"`, `"Qty (Quantity)"`, `"Mkt Val (Market Value)"`, `"Cost Basis"`, `"Cash & Cash Investments"`).
+  3. Navigate to **Accounts → History → Export → CSV** for brokerage transaction history (`"Date"`, `"Action"`, `"Symbol"`, `"Amount"`).
+  4. If an **Equity Award Center** account is present (vested shares/cash not included in standard Positions CSV), inspect **Equity Today / Equity Details** (read-only) and download the latest statement PDF under **Statements & Tax Forms** for `needs_review` confirmation via `record_parsed_statement(...)`.
+- **Save & Ingest:** Move downloaded files into `${PLUGIN_DATA}/imports/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.

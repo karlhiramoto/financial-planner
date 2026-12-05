@@ -127,7 +127,10 @@ def ingest_document_manifest(
         if existing and existing["status"] == "parsed":
             skipped_count += 1
             continue
-        if existing and existing["status"] == "needs_review":
+        mime_type = str(item.get("mime_type") or item.get("mimeType") or "").lower()
+        suffix = local_path.suffix.lower()
+
+        if existing and existing["status"] == "needs_review" and suffix not in {".csv", ".tsv", ".ofx", ".qfx"}:
             needs_review_items.append(
                 {
                     "document_id": existing["id"],
@@ -137,9 +140,6 @@ def ingest_document_manifest(
                 }
             )
             continue
-
-        mime_type = str(item.get("mime_type") or item.get("mimeType") or "").lower()
-        suffix = local_path.suffix.lower()
 
         try:
             with repo.connect() as conn:
