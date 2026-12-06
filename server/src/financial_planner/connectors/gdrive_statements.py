@@ -21,7 +21,7 @@ from typing import Any
 
 import httpx
 
-from ..db.repository import LedgerRepository, parse_iso_utc
+from ..db.repository import LedgerRepository, parse_iso_utc, utc_now_iso
 from ..profile import GDriveFolderConfig
 from ..secrets import SecretStore
 from .market_data import normalize_ticker_for_yahoo
@@ -128,9 +128,15 @@ def ingest_document_manifest(
             skipped_count += 1
             continue
         mime_type = str(item.get("mime_type") or item.get("mimeType") or "").lower()
+        existing_mime = str(existing.get("mime_type") or "").lower() if existing else ""
+        effective_mime = mime_type or existing_mime
         suffix = local_path.suffix.lower()
 
-        if existing and existing["status"] == "needs_review" and suffix not in {".csv", ".tsv", ".ofx", ".qfx"}:
+        is_reparseable_structured = (
+            suffix in {".csv", ".tsv", ".ofx", ".qfx", ".xlsx"}
+            or "spreadsheetml.sheet" in effective_mime
+        )
+        if existing and existing["status"] == "needs_review" and not is_reparseable_structured:
             needs_review_items.append(
                 {
                     "document_id": existing["id"],
@@ -169,7 +175,7 @@ def ingest_document_manifest(
                     repo,
                     document_id=doc_id,
                     parser_hint=str(item.get("parser_hint") or "auto"),
-                    mime_type=mime_type,
+                    mime_type=effective_mime,
                     default_account_id=item.get("account_id") or item.get("institution_id"),
                     default_property_id=item.get("property_id"),
                     fx_usd_per_eur=fx_rate,
@@ -185,14 +191,39 @@ def ingest_document_manifest(
                         extracted_summary=summary,
                         conn=conn,
                     )
+                    if source == "browser_download":
+                        touched_accounts = sorted(
+                            {str(a) for a in (summary.get("accounts") or []) if isinstance(a, str) and a}
+                        )
+                        if touched_accounts:
+                            placeholders = ",".join("?" for _ in touched_accounts)
+                            inst_rows = conn.execute(
+                                f"""
+                                SELECT DISTINCT i.id
+                                FROM accounts a
+                                JOIN institutions i ON i.id = a.institution_id
+                                WHERE a.id IN ({placeholders})
+                                  AND i.connector_type = 'browser_fallback'
+                                """,  # noqa: S608
+                                touched_accounts,
+                            ).fetchall()
+                            synced_now = utc_now_iso()
+                            for inst_row in inst_rows:
+                                repo.update_institution_sync_state(
+                                    str(inst_row["id"]),
+                                    status="ok",
+                                    synced_at=synced_now,
+                                    error=None,
+                                    conn=conn,
+                                )
                     parsed_count += 1
                 else:
-                    if suffix == ".pdf" or "pdf" in mime_type:
+                    if suffix == ".pdf" or "pdf" in effective_mime:
                         preview = extract_pdf_preview(local_path)
                     elif suffix in TEXT_PREVIEW_EXTENSIONS:
                         preview = local_path.read_text(encoding="utf-8", errors="replace")[:MAX_PREVIEW_CHARS]
                     else:
-                        preview = f"[Binary file ({suffix or mime_type}); manual or dedicated parser required]"
+                        preview = f"[Binary file ({suffix or effective_mime}); manual or dedicated parser required]"
 
                     repo.update_ingested_document_status(
                         doc_id,
