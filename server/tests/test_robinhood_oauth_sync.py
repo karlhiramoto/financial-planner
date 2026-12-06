@@ -997,6 +997,9 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
                     {"account_number": "5RH90001", "symbol": "VEA", "quantity": 20, "market_price": 50.0, "market_value": 1000.0},
                     {"account_number": "5RH90001", "symbol": "VNQ", "quantity": 10, "market_price": 90.0, "market_value": 900.0},
                     {"account_number": "5RH90001", "symbol": "IBM", "description": "INTERNATIONAL BUSINESS MACHINES", "quantity": 2, "market_price": 220.0, "market_value": 440.0},
+                    {"account_number": "5RH90001", "symbol": "PG", "description": "PROCTER & GAMBLE CO", "quantity": 3, "market_price": 170.0, "market_value": 510.0},
+                    {"account_number": "5RH90001", "symbol": "ARKK", "description": "ARK INNOVATION ETF", "quantity": 5, "market_price": 60.0, "market_value": 300.0},
+                    {"account_number": "5RH90001", "symbol": "VXF", "asset_class": "ETF", "description": "VANGUARD EXTENDED MARKET ETF", "quantity": 4, "market_price": 190.0, "market_value": 760.0},
                     {"account_number": "5RH90001", "symbol": "AAPL", "asset_category": "Custom Tech", "quantity": 3, "market_price": 230.0, "market_value": 690.0},
                 ]
             }
@@ -1014,6 +1017,9 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
         "VEA": "International Equity",
         "VNQ": "REIT",
         "IBM": "Single Stock",
+        "PG": "Single Stock",
+        "ARKK": "Uncategorized",
+        "VXF": "Uncategorized",
         "AAPL": "Custom Tech",
     }
 

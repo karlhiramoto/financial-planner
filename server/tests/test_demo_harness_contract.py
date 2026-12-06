@@ -224,6 +224,7 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
                         "holdings_value_usd",
                         "holdings_value_eur",
                         "holdings_count",
+                        "holdings_truncated",
                         "total_value_usd",
                         "total_value_eur",
                         "portfolio_share_pct",

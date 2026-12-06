@@ -1199,6 +1199,7 @@ def create_server(
                 currency=active_ccy,
                 include_holdings=True,
                 include_zero_balance=True,
+                holdings_limit_per_account=None,
             )
         elif tab == "analyst":
             structured["analyst"] = compute_portfolio_performance(
@@ -1283,20 +1284,34 @@ def create_server(
 
     @mcp.tool(name="get_accounts_overview", title="Get Per-Bank & Per-Broker Accounts Overview")
     def get_accounts_overview(
-        currency: str = "USD",
+        currency: str | None = None,
         group: Literal["all", "brokers", "banks", "debt"] = "all",
         institution_id: str | None = None,
         include_holdings: bool = True,
         include_zero_balance: bool = True,
+        holdings_limit_per_account: StrictInt | None = 25,
     ) -> dict[str, Any]:
         """Return per-broker accounts with holdings and per-bank cash/debt accounts reconciling with Net Worth."""
+        runtime.reload_live_profile_if_changed()
+        if currency is not None and not isinstance(currency, str):
+            raise ValueError("currency must be 'USD' or 'EUR'.")
+        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
+        active_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
+        if holdings_limit_per_account is not None:
+            if (
+                isinstance(holdings_limit_per_account, bool)
+                or not isinstance(holdings_limit_per_account, int)
+                or not (1 <= holdings_limit_per_account <= 500)
+            ):
+                raise ValueError("holdings_limit_per_account must be an integer between 1 and 500, or null.")
         return compute_accounts_overview(
             runtime.repo,
-            currency=currency,
+            currency=active_ccy,
             group=group,
             institution_id=institution_id,
             include_holdings=include_holdings,
             include_zero_balance=include_zero_balance,
+            holdings_limit_per_account=holdings_limit_per_account,
         )
 
     @mcp.tool(name="analyze_rebalancing", title="Analyze Portfolio Rebalancing")
@@ -1611,6 +1626,7 @@ def create_server(
                 institution_id=inst_filter,
                 include_holdings=include_holdings,
                 include_zero_balance=include_zero_balance,
+                holdings_limit_per_account=None,
             )
         elif tab == "allocation":
             base_info["rebalancing"] = compute_rebalancing_plan(
@@ -2240,6 +2256,7 @@ def create_server(
             currency=req_ccy,
             include_holdings=True,
             include_zero_balance=True,
+            holdings_limit_per_account=None,
         )
         return {
             "status": "ok",

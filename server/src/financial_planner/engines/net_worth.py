@@ -129,7 +129,7 @@ def compute_net_worth_summary(
         if not acc["include_in_net_worth"]:
             continue
         if not acc["is_dedup_primary"]:
-            dedup_excluded_accounts.append(acc["name"])
+            dedup_excluded_accounts.append((acc.get("display_name") or "").strip() or acc["name"])
             continue
 
         acct_type = str(acc["account_type"] or "").strip().lower()

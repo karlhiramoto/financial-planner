@@ -327,11 +327,19 @@ def test_accounts_overview_filters_limits_and_needs_review_count(tmp_path: Path)
     tax_acct = next(a for a in ibkr_limited["broker_institutions"][0]["accounts"] if a["id"] == "demo_ibkr_taxable")
     assert tax_acct["holdings_count"] == 5  # true count preserved
     assert len(tax_acct["holdings"]) == 1  # payload sliced
+    assert tax_acct["holdings_truncated"] is True
+
+    ibkr_full = compute_accounts_overview(repo, institution_id="demo_ibkr", holdings_limit_per_account=None)
+    tax_full = next(a for a in ibkr_full["broker_institutions"][0]["accounts"] if a["id"] == "demo_ibkr_taxable")
+    assert tax_full["holdings_count"] == 5
+    assert len(tax_full["holdings"]) == 5
+    assert tax_full["holdings_truncated"] is False
 
     ibkr_no_h = compute_accounts_overview(repo, institution_id="demo_ibkr", include_holdings=False)
     tax_no_h = next(a for a in ibkr_no_h["broker_institutions"][0]["accounts"] if a["id"] == "demo_ibkr_taxable")
     assert tax_no_h["holdings"] == []
     assert tax_no_h["holdings_count"] == 5
+    assert tax_no_h["holdings_truncated"] is False
     assert tax_no_h["holdings_value_usd"] > 0.0
 
     # include_zero_balance=False hides zero-balance rows while preserving zero_balance_accounts_count
@@ -531,6 +539,7 @@ def test_duplicate_name_disambiguation_and_sync_safe_overrides(tmp_path: Path) -
     assert moved["tax_bucket"] == "tax_free"
     assert moved["account_type_locked"] is True
     assert moved["institution_id"] == "us_broker"
+    assert moved["origin_institution_id"] == "statement_imports"
     assert moved["institution_locked"] is True
 
     # list_latest_holdings reflects COALESCE(display_name, name)
@@ -582,10 +591,12 @@ def test_duplicate_name_disambiguation_and_sync_safe_overrides(tmp_path: Path) -
     cleared = repo.update_account_metadata("eb_eu_bank_1001", display_name="   ")
     assert cleared["display_name"] is None
 
-    # reset_overrides=True clears display_name and both lock flags, allowing future syncs to update again
+    # reset_overrides=True restores institution_id to origin_institution_id and clears display_name + both lock flags
     reset = repo.update_account_metadata("imp_broker_901", reset_overrides=True)
     assert reset["display_name"] is None
     assert reset["account_type_locked"] is False
+    assert reset["institution_id"] == "statement_imports"
+    assert reset["origin_institution_id"] == "statement_imports"
     assert reset["institution_locked"] is False
     repo.upsert_account(
         {
@@ -1036,6 +1047,18 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
     assert acct["display_name"] is None
     assert acct["account_type_locked"] is False
     assert acct["institution_locked"] is False
+    assert acct["origin_institution_id"] is None
+
+    # Moving a v2-migrated account captures original institution_id and reset_overrides restores it cleanly
+    repo.upsert_institution({"id": "v2_other", "name": "V2 Other Bank", "connector_type": "manual", "country_group": "US"})
+    moved_v2 = repo.update_account_metadata("v2_chk", institution_id="v2_other")
+    assert moved_v2["institution_id"] == "v2_other"
+    assert moved_v2["origin_institution_id"] == "v2_bank"
+    assert moved_v2["institution_locked"] is True
+    reset_v2 = repo.update_account_metadata("v2_chk", reset_overrides=True)
+    assert reset_v2["institution_id"] == "v2_bank"
+    assert reset_v2["origin_institution_id"] == "v2_bank"
+    assert reset_v2["institution_locked"] is False
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
@@ -1155,3 +1178,144 @@ async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Pat
     ):
         with pytest.raises(Exception):
             await mcp.call_tool("app_update_account", bad_args)
+
+
+def test_origin_institution_id_and_reset_overrides_deleted_origin_cases(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "reset_origin.db")
+    repo.upsert_institution(
+        {"id": "us_broker", "name": "Demo US Broker", "connector_type": "schwab_api", "country_group": "US"}
+    )
+    repo.upsert_institution(
+        {"id": "old_broker", "name": "Demo Old Broker", "connector_type": "ibkr_flex", "country_group": "US"}
+    )
+    repo.upsert_institution(
+        {
+            "id": "statement_imports",
+            "name": "Statement Imports (Drive / Local)",
+            "connector_type": "gdrive_folder",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+        }
+    )
+
+    # 1. Statement-imported account moved to us_broker, then statement_imports deleted ->
+    #    moved account survives (no FK cascade on origin_institution_id), and reset_overrides recreates statement_imports
+    repo.upsert_account(
+        {
+            "id": "stmt_acct_1",
+            "institution_id": "statement_imports",
+            "name": "Imported Roth",
+            "account_type": "roth_ira",
+            "tax_bucket": "tax_free",
+            "currency": "USD",
+            "balance_local": 1500.0,
+        }
+    )
+    moved_stmt = repo.update_account_metadata(
+        "stmt_acct_1", display_name="Moved Roth", institution_id="us_broker"
+    )
+    assert moved_stmt["institution_id"] == "us_broker"
+    assert moved_stmt["origin_institution_id"] == "statement_imports"
+    assert moved_stmt["institution_locked"] is True
+
+    deleted, deleted_count = repo.delete_institution("statement_imports")
+    assert deleted is True and deleted_count == 0
+    assert repo.get_institution("statement_imports") is None
+    assert repo.get_account("stmt_acct_1") is not None
+
+    # Invalid target institution alongside reset_overrides must fail before recreating statement_imports
+    with pytest.raises(ValueError, match="not found"):
+        repo.update_account_metadata("stmt_acct_1", reset_overrides=True, institution_id="does_not_exist")
+    assert repo.get_institution("statement_imports") is None
+
+    # Combining reset_overrides=True with an explicit valid target institution must NOT recreate a phantom statement_imports
+    moved_reset = repo.update_account_metadata(
+        "stmt_acct_1", reset_overrides=True, institution_id="old_broker"
+    )
+    assert moved_reset["display_name"] is None
+    assert moved_reset["institution_id"] == "old_broker"
+    assert moved_reset["origin_institution_id"] == "statement_imports"
+    assert moved_reset["institution_locked"] is True
+    assert repo.get_institution("statement_imports") is None
+
+    restored_stmt = repo.update_account_metadata("stmt_acct_1", reset_overrides=True)
+    assert restored_stmt["display_name"] is None
+    assert restored_stmt["institution_id"] == "statement_imports"
+    assert restored_stmt["origin_institution_id"] == "statement_imports"
+    assert restored_stmt["institution_locked"] is False
+    recreated_inst = repo.get_institution("statement_imports")
+    assert recreated_inst is not None
+    assert recreated_inst["name"] == "Statement Imports (Drive / Local)"
+    assert recreated_inst["connector_type"] == "gdrive_folder"
+    assert recreated_inst["country_group"] == "GLOBAL"
+    assert recreated_inst["require_vpn_match"] is False
+
+    # 2. Auto-assigned imported account inserted with origin_institution_id='statement_imports' & institution_locked=True
+    #    when statement_imports does not exist -> reset_overrides recreates statement_imports & restores it
+    repo.delete_institution("statement_imports")
+    repo.upsert_account(
+        {
+            "id": "stmt_auto_assigned",
+            "institution_id": "us_broker",
+            "origin_institution_id": "statement_imports",
+            "institution_locked": True,
+            "name": "Auto-Assigned CSV Account",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 2500.0,
+        }
+    )
+    restored_auto = repo.update_account_metadata("stmt_auto_assigned", reset_overrides=True)
+    assert restored_auto["institution_id"] == "statement_imports"
+    assert restored_auto["institution_locked"] is False
+    assert repo.get_institution("statement_imports") is not None
+
+    # 3. Account moved from a non-statement_imports origin that is later deleted ->
+    #    reset_overrides clears display_name & account_type_locked, keeps institution_id AND institution_locked=True
+    #    so a synced target institution never deactivates the account!
+    repo.upsert_account(
+        {
+            "id": "old_broker_acct",
+            "institution_id": "old_broker",
+            "name": "Legacy Taxable",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 4200.0,
+        }
+    )
+    repo.update_account_metadata(
+        "old_broker_acct",
+        display_name="Moved Legacy",
+        account_type=AccountType.ROTH_IRA,
+        institution_id="us_broker",
+    )
+    del_old, del_old_cnt = repo.delete_institution("old_broker")
+    assert del_old is True and del_old_cnt == 0
+    assert repo.get_institution("old_broker") is None
+
+    reset_deleted_origin = repo.update_account_metadata("old_broker_acct", reset_overrides=True)
+    assert reset_deleted_origin["display_name"] is None
+    assert reset_deleted_origin["account_type_locked"] is False
+    assert reset_deleted_origin["institution_id"] == "us_broker"
+    assert reset_deleted_origin["origin_institution_id"] == "old_broker"
+    assert reset_deleted_origin["institution_locked"] is True
+
+    # Sync on us_broker returning only an unrelated API account MUST NOT deactivate old_broker_acct
+    repo.upsert_account(
+        {
+            "id": "us_broker_api_only",
+            "institution_id": "us_broker",
+            "name": "US Broker API Account",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 300.0,
+        }
+    )
+    with repo.immediate_transaction() as conn:
+        deactivated = repo.deactivate_missing_institution_accounts(conn, "us_broker", ["us_broker_api_only"])
+    assert deactivated == 0
+    surviving = repo.get_account("old_broker_acct")
+    assert surviving is not None and surviving["active"] is True

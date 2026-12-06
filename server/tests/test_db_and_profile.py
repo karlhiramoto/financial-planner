@@ -420,6 +420,7 @@ def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: P
     assert acct["display_name"] is None
     assert acct["account_type_locked"] is False
     assert acct["institution_locked"] is False
+    assert acct["origin_institution_id"] is None
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
@@ -493,3 +494,222 @@ def test_upsert_transaction_preserves_locked_category_and_non_pending_tx_type(tm
     assert by_ext["ext_pend"]["category"] == "Gifts & Donations"
     assert by_ext["ext_pend"]["tx_type"] == "spend"
     assert by_ext["ext_pend"]["category_locked"] == 1
+
+
+def test_schema_v3_without_origin_institution_id_migrates_idempotently_and_upsert_lock_semantics(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "early_v3.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations(version, applied_at) VALUES (3, '2026-07-01T00:00:00Z');
+        CREATE TABLE institutions (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, connector_type TEXT NOT NULL,
+            country_group TEXT NOT NULL DEFAULT 'GLOBAL', require_vpn_match INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1, sync_cadence_hours INTEGER NOT NULL DEFAULT 24,
+            last_synced_at TEXT, last_sync_status TEXT, last_sync_error TEXT,
+            consent_expires_at TEXT, portal_url TEXT, config_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY, institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+            external_id TEXT, name TEXT NOT NULL, display_name TEXT, account_type TEXT NOT NULL,
+            tax_bucket TEXT NOT NULL DEFAULT 'taxable',
+            account_type_locked INTEGER NOT NULL DEFAULT 0,
+            institution_locked INTEGER NOT NULL DEFAULT 0,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            balance_local REAL NOT NULL DEFAULT 0.0, balance_as_of TEXT, dedup_group TEXT,
+            is_dedup_primary INTEGER NOT NULL DEFAULT 1, include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO institutions(id, name, connector_type) VALUES ('inst_a', 'Inst A', 'manual');
+        INSERT INTO institutions(id, name, connector_type) VALUES ('inst_b', 'Inst B', 'schwab_api');
+        INSERT INTO institutions(id, name, connector_type) VALUES ('inst_c', 'Inst C', 'ibkr_flex');
+        INSERT INTO accounts(id, institution_id, name, account_type, tax_bucket, institution_locked)
+            VALUES ('early_plain', 'inst_a', 'Plain Early V3', 'checking', 'cash', 0);
+        INSERT INTO accounts(id, institution_id, name, account_type, tax_bucket, institution_locked)
+            VALUES ('early_moved', 'inst_b', 'Moved Early V3', 'taxable', 'taxable', 1);
+        INSERT INTO accounts(
+            id, institution_id, name, display_name, account_type, tax_bucket,
+            account_type_locked, institution_locked
+        )
+            VALUES ('early_moved_reset', 'inst_b', 'Legacy Locked V3', 'Legacy Nick', 'roth_ira', 'tax_free', 1, 1);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening existing v3 DB without origin_institution_id adds the column idempotently
+    repo = LedgerRepository(db_path)
+    with repo.connect() as c:
+        cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
+        assert "origin_institution_id" in cols
+        versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
+        assert versions == [3]
+
+    plain = repo.get_account("early_plain")
+    moved = repo.get_account("early_moved")
+    assert plain is not None and plain["origin_institution_id"] is None
+    assert moved is not None and moved["origin_institution_id"] is None
+
+    # Connector re-sync on locked early-v3 row preserves locked institution and backfills origin_institution_id
+    repo.upsert_account(
+        {
+            "id": "early_moved",
+            "institution_id": "inst_a",
+            "name": "Moved Early V3",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 500.0,
+        }
+    )
+    moved_after = repo.get_account("early_moved")
+    assert moved_after is not None
+    assert moved_after["institution_id"] == "inst_b"
+    assert moved_after["institution_locked"] is True
+    assert moved_after["origin_institution_id"] == "inst_a"
+
+    # Moving an unmoved early-v3 row records its pre-move institution_id as origin_institution_id
+    plain_moved = repo.update_account_metadata("early_plain", institution_id="inst_b")
+    assert plain_moved["institution_id"] == "inst_b"
+    assert plain_moved["origin_institution_id"] == "inst_a"
+    assert plain_moved["institution_locked"] is True
+
+    # Follow-up re-upsert under the SAME target institution (e.g. OFX/CSV re-import) on a legacy
+    # locked row with origin_institution_id=None MUST NOT backfill origin_institution_id with the target
+    repo.upsert_account(
+        {
+            "id": "early_moved_reset",
+            "institution_id": "inst_b",
+            "name": "Legacy Locked V3",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 777.0,
+        }
+    )
+    after_same_inst_reimport = repo.get_account("early_moved_reset")
+    assert after_same_inst_reimport is not None
+    assert after_same_inst_reimport["institution_id"] == "inst_b"
+    assert after_same_inst_reimport["origin_institution_id"] is None
+    assert after_same_inst_reimport["institution_locked"] is True
+    assert after_same_inst_reimport["balance_local"] == pytest.approx(777.0)
+
+    # Resetting a legacy locked early-v3 row whose origin_institution_id is still NULL MUST retain
+    # institution_locked=True (matching deleted-origin safety) so sync on inst_b never deactivates it
+    legacy_reset = repo.update_account_metadata("early_moved_reset", reset_overrides=True)
+    assert legacy_reset["display_name"] is None
+    assert legacy_reset["account_type_locked"] is False
+    assert legacy_reset["institution_id"] == "inst_b"
+    assert legacy_reset["origin_institution_id"] is None
+    assert legacy_reset["institution_locked"] is True
+
+    with repo.immediate_transaction() as conn:
+        deactivated = repo.deactivate_missing_institution_accounts(conn, "inst_b", ["early_moved"])
+    assert deactivated == 0
+    still_active_legacy = repo.get_account("early_moved_reset")
+    assert still_active_legacy is not None and still_active_legacy["active"] is True
+
+    # Re-moving a legacy locked row with origin_institution_id=None does NOT falsely set inst_b as origin
+    legacy_moved_c = repo.update_account_metadata("early_moved_reset", institution_id="inst_c")
+    assert legacy_moved_c["institution_id"] == "inst_c"
+    assert legacy_moved_c["origin_institution_id"] is None
+    assert legacy_moved_c["institution_locked"] is True
+
+    # Once a DISTINCT origin connector (inst_a) later upserts the locked row, origin_institution_id DOES backfill
+    repo.upsert_account(
+        {
+            "id": "early_moved_reset",
+            "institution_id": "inst_a",
+            "name": "Legacy Locked V3",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 888.0,
+        }
+    )
+    after_distinct_origin = repo.get_account("early_moved_reset")
+    assert after_distinct_origin is not None
+    assert after_distinct_origin["institution_id"] == "inst_c"
+    assert after_distinct_origin["origin_institution_id"] == "inst_a"
+    assert after_distinct_origin["institution_locked"] is True
+
+    # upsert_account supports explicit origin_institution_id & institution_locked=True on INSERT only
+    repo.upsert_account(
+        {
+            "id": "imported_locked",
+            "institution_id": "inst_b",
+            "origin_institution_id": "statement_imports",
+            "institution_locked": True,
+            "name": "Imported Auto-Matched",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 1000.0,
+        }
+    )
+    imp = repo.get_account("imported_locked")
+    assert imp is not None
+    assert imp["institution_id"] == "inst_b"
+    assert imp["origin_institution_id"] == "statement_imports"
+    assert imp["institution_locked"] is True
+
+    # Conflict upsert must NOT clobber institution_locked=True or origin_institution_id
+    repo.upsert_account(
+        {
+            "id": "imported_locked",
+            "institution_id": "inst_a",
+            "origin_institution_id": "inst_a",
+            "institution_locked": False,
+            "name": "Imported Auto-Matched",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 1200.0,
+        }
+    )
+    imp_after = repo.get_account("imported_locked")
+    assert imp_after is not None
+    assert imp_after["institution_id"] == "inst_b"
+    assert imp_after["origin_institution_id"] == "statement_imports"
+    assert imp_after["institution_locked"] is True
+    assert imp_after["balance_local"] == pytest.approx(1200.0)
+
+    # Conflict upsert must NOT flip an unlocked account to institution_locked=True
+    repo.upsert_account(
+        {
+            "id": "unlocked_insert",
+            "institution_id": "inst_a",
+            "name": "Unlocked Insert",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 50.0,
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "unlocked_insert",
+            "institution_id": "inst_b",
+            "institution_locked": True,
+            "name": "Unlocked Insert",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 75.0,
+        }
+    )
+    unl = repo.get_account("unlocked_insert")
+    assert unl is not None
+    assert unl["institution_id"] == "inst_b"
+    assert unl["origin_institution_id"] == "inst_a"
+    assert unl["institution_locked"] is False
+
+    # Re-opening is completely idempotent
+    repo2 = LedgerRepository(db_path)
+    assert repo2.get_account("imported_locked") is not None

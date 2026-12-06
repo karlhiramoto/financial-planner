@@ -285,6 +285,7 @@ def _ensure_import_account(
         and not account_type_locked
         and (
             prev_inst_id == "statement_imports"
+            or prev.get("origin_institution_id") == "statement_imports"
             or (prev_inst is not None and prev_inst.get("connector_type") == "browser_fallback")
         )
     )
@@ -393,19 +394,20 @@ def _ensure_import_account(
     )
     if prev is not None and not prev.get("active", True):
         repo.prepare_account_reactivation(conn, account_id)
-    repo.upsert_account(
-        {
-            "id": account_id,
-            "institution_id": resolved_institution_id,
-            "name": resolved_name,
-            "account_type": resolved_acct_type,
-            "tax_bucket": resolved_tax_bucket,
-            "currency": resolved_currency,
-            "balance_local": resolved_balance,
-            "balance_as_of": resolved_as_of,
-        },
-        conn=conn,
-    )
+    account_payload: dict[str, Any] = {
+        "id": account_id,
+        "institution_id": resolved_institution_id,
+        "name": resolved_name,
+        "account_type": resolved_acct_type,
+        "tax_bucket": resolved_tax_bucket,
+        "currency": resolved_currency,
+        "balance_local": resolved_balance,
+        "balance_as_of": resolved_as_of,
+    }
+    if prev is None and resolved_institution_id != "statement_imports":
+        account_payload["institution_locked"] = True
+        account_payload["origin_institution_id"] = "statement_imports"
+    repo.upsert_account(account_payload, conn=conn)
     return conflict_warning
 
 

@@ -134,6 +134,7 @@ export interface AccountDetailItem {
   holdings_value_usd: number;
   holdings_value_eur: number;
   holdings_count: number;
+  holdings_truncated?: boolean;
   total_value_usd: number;
   total_value_eur: number;
   portfolio_share_pct: number;

@@ -442,6 +442,7 @@ def compute_accounts_overview(
                 "holdings_value_usd": _round2(holdings_usd_sum),
                 "holdings_value_eur": _round2(to_eur(holdings_usd_sum)),
                 "holdings_count": len(holding_records),
+                "holdings_truncated": False,
                 "total_value_usd": _round2(total_usd),
                 "total_value_eur": _round2(total_eur),
                 "portfolio_share_pct": 0.0,
@@ -546,6 +547,7 @@ def compute_accounts_overview(
                 final_holdings.append(clean_rec)
 
         ev["holdings"] = final_holdings
+        ev["holdings_truncated"] = bool(include_holdings and len(final_holdings) < len(ev["_holding_records"]))
 
         if not include_zero_balance and ev["_is_zero_balance"]:
             continue

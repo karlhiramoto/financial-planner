@@ -1400,8 +1400,11 @@ def test_schwab_csv_institution_auto_attachment_locks_and_ambiguity_fallback(tmp
 
     acct = {a["id"]: a for a in repo.list_accounts()}["schwab_888"]
     assert acct["institution_id"] == "schwab"
+    assert acct["institution_locked"] is True
+    assert acct["origin_institution_id"] == "statement_imports"
     assert acct["account_type"] == "roth_ira"
     assert acct["tax_bucket"] == "tax_free"
+    assert acct["account_type_locked"] is False
     assert "Roth IRA" in acct["name"]
     assert acct["balance_local"] == 350.0
 
@@ -1526,5 +1529,179 @@ def test_schwab_csv_institution_auto_attachment_locks_and_ambiguity_fallback(tmp
     assert res_ambig["parsed"] == 1
     ambig_acct = {a["id"]: a for a in repo_ambig.list_accounts()}["schwab_demo_trust_444"]
     assert ambig_acct["institution_id"] == "statement_imports"
+    assert ambig_acct["institution_locked"] is False
+    assert ambig_acct["origin_institution_id"] == "statement_imports"
+
+
+def test_auto_attached_ofx_and_csv_accounts_survive_sync_deactivation_and_reset_to_statement_imports(
+    tmp_path: Path,
+) -> None:
+    """PR #20 #1: Auto-attached OFX/CSV accounts set institution_locked + origin_institution_id='statement_imports'."""
+    repo = LedgerRepository(tmp_path / "auto_attach_lock.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+
+    # Configure Plaid (US) and Enable Banking (EU) institutions; deliberately do NOT pre-create statement_imports
+    repo.upsert_institution(
+        {
+            "id": "demobank_plaid",
+            "name": "DemoBank US",
+            "connector_type": "plaid",
+            "country_group": "US",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "eurobank_eb",
+            "name": "EuroBank ES",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "schwab_api",
+            "name": "Charles Schwab",
+            "connector_type": "schwab_api",
+            "country_group": "US",
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "plaid_other",
+            "institution_id": "demobank_plaid",
+            "name": "DemoBank Plaid Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 500.0,
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "eb_other",
+            "institution_id": "eurobank_eb",
+            "name": "EuroBank PSD2 Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "EUR",
+            "balance_local": 750.0,
+        }
+    )
+
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    plaid_ofx = imports / "demobank_checking_4321.ofx"
+    plaid_ofx.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>DemoBank</ORG></FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1><STMTTRNRS><STMTRS>\n"
+        "    <CURDEF>USD</CURDEF>\n"
+        "    <BANKACCTFROM><ACCTID>99994321</ACCTID><ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>\n"
+        "    <BANKTRANLIST><STMTTRN><DTPOSTED>20261204</DTPOSTED><TRNAMT>-45.00</TRNAMT><FITID>PL_01</FITID><NAME>Demo Market</NAME></STMTTRN></BANKTRANLIST>\n"
+        "    <LEDGERBAL><BALAMT>3200.00</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "  </STMTRS></STMTTRNRS></BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    eb_ofx = imports / "eurobank_savings_7654.ofx"
+    eb_ofx.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <SIGNONMSGSRSV1><SONRS><FI><ORG>EuroBank</ORG></FI></SONRS></SIGNONMSGSRSV1>\n"
+        "  <BANKMSGSRSV1><STMTTRNRS><STMTRS>\n"
+        "    <CURDEF>EUR</CURDEF>\n"
+        "    <BANKACCTFROM><ACCTID>88887654</ACCTID><ACCTTYPE>SAVINGS</ACCTTYPE></BANKACCTFROM>\n"
+        "    <BANKTRANLIST><STMTTRN><DTPOSTED>20261204</DTPOSTED><TRNAMT>12.50</TRNAMT><FITID>EB_01</FITID><NAME>Euro Interest</NAME></STMTTRN></BANKTRANLIST>\n"
+        "    <LEDGERBAL><BALAMT>6400.00</BALAMT><DTASOF>20261205</DTASOF></LEDGERBAL>\n"
+        "  </STMTRS></STMTTRNRS></BANKMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    # Also verify Schwab CSV placeholder name/type upgrade works when auto-attached with institution_locked=True
+    tx_plain = imports / "Account_XXX612_Transactions.csv"
+    tx_plain.write_text(
+        '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"\n'
+        '"12/02/2026","Buy","VOO","VANGUARD S&P 500 ETF","1","$500.00","","-$500.00"\n',
+        encoding="utf-8",
+    )
+    pos_roth = imports / "Z_Roth_612_Positions.csv"
+    pos_roth.write_text(
+        '"Positions for account Roth IRA ...612 as of 03:15 PM ET, 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"VOO","VANGUARD S&P 500 ETF","10","500.00","$5,000.00","$4,500.00","ETFs & Closed End Funds"\n'
+        '"Cash & Cash Investments","--","--","--","$350.00","--","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(plaid_ofx), "filename": plaid_ofx.name},
+            {"local_path": str(eb_ofx), "filename": eb_ofx.name},
+            {"local_path": str(tx_plain), "filename": tx_plain.name, "account_id": "schwab_612"},
+            {"local_path": str(pos_roth), "filename": pos_roth.name, "account_id": "schwab_612"},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 4
+    assert res["errors"] == []
+
+    # statement_imports has not been created yet because all imports auto-attached directly
+    assert repo.get_institution("statement_imports") is None
+
+    plaid_acct = repo.get_account("ofx_checking_4321")
+    assert plaid_acct is not None
+    assert plaid_acct["institution_id"] == "demobank_plaid"
+    assert plaid_acct["institution_locked"] is True
+    assert plaid_acct["origin_institution_id"] == "statement_imports"
+    assert plaid_acct["active"] is True
+
+    eb_acct = repo.get_account("ofx_savings_7654")
+    assert eb_acct is not None
+    assert eb_acct["institution_id"] == "eurobank_eb"
+    assert eb_acct["institution_locked"] is True
+    assert eb_acct["origin_institution_id"] == "statement_imports"
+    assert eb_acct["active"] is True
+
+    # Schwab CSV placeholder upgraded to Roth IRA even though institution_locked=True
+    schwab_acct = repo.get_account("schwab_612")
+    assert schwab_acct is not None
+    assert schwab_acct["institution_id"] == "schwab_api"
+    assert schwab_acct["institution_locked"] is True
+    assert schwab_acct["origin_institution_id"] == "statement_imports"
+    assert schwab_acct["account_type"] == "roth_ira"
+    assert schwab_acct["tax_bucket"] == "tax_free"
+    assert schwab_acct["account_type_locked"] is False
+    assert "Roth IRA" in schwab_acct["name"]
+
+    # Subsequent Plaid / Enable Banking sync pruning missing accounts MUST NOT deactivate auto-attached imports
+    with repo.connect() as conn:
+        deact_plaid = repo.deactivate_missing_institution_accounts(conn, "demobank_plaid", ["plaid_other"])
+        deact_eb = repo.deactivate_missing_institution_accounts(conn, "eurobank_eb", ["eb_other"])
+    assert deact_plaid == 0
+    assert deact_eb == 0
+
+    plaid_after_sync = repo.get_account("ofx_checking_4321")
+    eb_after_sync = repo.get_account("ofx_savings_7654")
+    assert plaid_after_sync is not None and plaid_after_sync["active"] is True
+    assert eb_after_sync is not None and eb_after_sync["active"] is True
+
+    # Resetting overrides restores auto-attached imports back to statement_imports (recreating it if needed)
+    reset_plaid = repo.update_account_metadata("ofx_checking_4321", reset_overrides=True)
+    assert reset_plaid["institution_id"] == "statement_imports"
+    assert reset_plaid["institution_locked"] is False
+    assert reset_plaid["origin_institution_id"] == "statement_imports"
+    assert repo.get_institution("statement_imports") is not None
+
+    reset_eb = repo.update_account_metadata("ofx_savings_7654", reset_overrides=True)
+    assert reset_eb["institution_id"] == "statement_imports"
+    assert reset_eb["institution_locked"] is False
+    assert reset_eb["origin_institution_id"] == "statement_imports"
+
 
 

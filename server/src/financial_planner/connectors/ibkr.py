@@ -67,23 +67,56 @@ def _normalize_ibkr_date(raw: str | None) -> str:
     return utc_now_iso()[:10]
 
 
-def _map_ibkr_account_type(raw_type: str | None, acct_alias: str | None = None) -> tuple[str, str]:
-    combined = f"{raw_type or ''} {acct_alias or ''}"
-    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", combined)
+def _normalize_ibkr_type_tokens(text: str | None) -> str:
+    if not text:
+        return ""
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
     spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
-    spaced = re.sub(r"([A-Za-z])(401)", r"\1 \2", spaced)
-    normalized = re.sub(r"[^A-Z0-9]+", " ", spaced.upper()).strip()
-    if re.search(r"\b(?:ROTH(?:\s*(?:IRA|401\s*K))?|IRA\s*ROTH)\b", normalized):
-        return "roth_ira", "tax_free"
-    if re.search(r"\b401\s*K\b", normalized):
-        return "401k", "tax_deferred"
-    if re.search(
-        r"\b(?:(?:TRADITIONAL|ROLLOVER|SEP|SIMPLE|INHERITED|BENEFICIARY|SPOUSAL|CUSTODIAL|INDIVIDUAL)?\s*IRA"
-        r"|IRA\s*(?:ROLLOVER|TRADITIONAL|SEP|SIMPLE)"
-        r"|403\s*B|457\s*B|RETIREMENT)\b",
-        normalized,
-    ):
-        return "traditional_ira", "tax_deferred"
+    spaced = re.sub(r"([A-Za-z])(401|403|457)", r"\1 \2", spaced)
+    return re.sub(r"[^A-Z0-9]+", " ", spaced.upper()).strip()
+
+
+def _map_ibkr_account_type(raw_type: str | None, acct_alias: str | None = None) -> tuple[str, str]:
+    """Map IBKR structured `accountType` first, falling back to strict free-text alias checks."""
+    # Step 1: Classify explicit structured raw_type first (never let acct_alias override).
+    norm_type = _normalize_ibkr_type_tokens(raw_type)
+    if norm_type:
+        if re.search(r"\b(?:ROTH(?:\s*(?:IRA|401\s*K))?|IRA\s*ROTH)\b", norm_type):
+            return "roth_ira", "tax_free"
+        if re.search(r"\b(?:SOLO\s*)?401\s*K\b", norm_type):
+            return "401k", "tax_deferred"
+        if re.search(
+            r"\b(?:(?:TRADITIONAL|TRAD|ROLLOVER|SEP|SIMPLE|INHERITED|BENEFICIARY|SPOUSAL|CUSTODIAL|CONDUIT|INDIVIDUAL)?\s*IRA"
+            r"|IRA\s*(?:ROLLOVER|TRADITIONAL|TRAD|SEP|SIMPLE|INHERITED|BENEFICIARY)"
+            r"|403\s*B|457\s*B|RETIREMENT)\b",
+            norm_type,
+        ):
+            return "traditional_ira", "tax_deferred"
+        if re.search(r"\bTAXABLE\b", norm_type) and not re.search(r"\bNON\s+TAXABLE\b", norm_type):
+            return "taxable", "taxable"
+
+    # Step 2: Only when raw_type is empty, generic (Individual/Joint/Trust/IB-LLC/etc.), or
+    # unrecognized, fall back to strict qualified-plan phrase checks on acct_alias.
+    norm_alias = _normalize_ibkr_type_tokens(acct_alias)
+    if norm_alias:
+        if norm_alias == "ROTH" or re.search(
+            r"\b(?:ROTH\s*(?:IRA|401\s*K|403\s*B|457\s*B|ACCOUNT|ACCT)"
+            r"|(?:IRA|401\s*K|403\s*B|457\s*B)\s*ROTH)\b",
+            norm_alias,
+        ):
+            return "roth_ira", "tax_free"
+        if re.search(r"\b(?:SOLO\s*)?401\s*K\b", norm_alias):
+            return "401k", "tax_deferred"
+        if norm_alias == "IRA" or re.search(
+            r"\b(?:(?:TRADITIONAL|TRAD|ROLLOVER|SEP|SIMPLE|INHERITED|BENEFICIARY|SPOUSAL|CUSTODIAL|CONDUIT|INDIVIDUAL)\s*IRA"
+            r"|(?:MY|IBKR|PRIMARY|MAIN|PERSONAL)\s+IRA"
+            r"|IRA\s*(?:ROLLOVER|TRADITIONAL|TRAD|SEP|SIMPLE|INHERITED|BENEFICIARY|CONTRIB(?:UTORY)?|ACCOUNT|ACCT)"
+            r"|IRA\s+(?:IBKR|MAIN|PRIMARY|PERSONAL)"
+            r"|403\s*B|457\s*B)\b",
+            norm_alias,
+        ):
+            return "traditional_ira", "tax_deferred"
+
     return "taxable", "taxable"
 
 

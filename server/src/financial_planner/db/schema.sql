@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     tax_bucket TEXT NOT NULL DEFAULT 'taxable',
     account_type_locked INTEGER NOT NULL DEFAULT 0,
     institution_locked INTEGER NOT NULL DEFAULT 0,
+    origin_institution_id TEXT,
     currency TEXT NOT NULL DEFAULT 'USD',
     balance_local REAL NOT NULL DEFAULT 0.0,
     balance_as_of TEXT,

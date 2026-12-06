@@ -5,7 +5,7 @@
 - Engine: SQLite 3 (WAL journal mode, `PRAGMA foreign_keys = ON`).
 - Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 3`):
   - Opening an existing **v1** database idempotently runs `ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0` and creates `idx_transactions_category`.
-  - Opening an existing **v2** database idempotently checks `PRAGMA table_info(accounts)` inside `BEGIN IMMEDIATE` and adds `display_name TEXT`, `account_type_locked INTEGER NOT NULL DEFAULT 0`, and `institution_locked INTEGER NOT NULL DEFAULT 0` when missing.
+  - Opening an existing **v2** (or pre-existing **v3** missing the column) database idempotently checks `PRAGMA table_info(accounts)` inside `BEGIN IMMEDIATE` and adds `display_name TEXT`, `account_type_locked INTEGER NOT NULL DEFAULT 0`, `institution_locked INTEGER NOT NULL DEFAULT 0`, and `origin_institution_id TEXT` (plain nullable column, no FK cascade) when missing.
 - Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
 
 ### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     tax_bucket TEXT NOT NULL DEFAULT 'taxable', -- Hybrid enum (TEXT in SQLite, TaxBucket in Python/TS): taxable|tax_deferred|tax_free|eu_pension|cash|debt
     account_type_locked INTEGER NOT NULL DEFAULT 0, -- 1 = preserve account_type & tax_bucket across syncs
     institution_locked INTEGER NOT NULL DEFAULT 0,  -- 1 = preserve institution_id across syncs & skip auto-deactivation
+    origin_institution_id TEXT,              -- Original institution slug before reassignment/auto-attach (plain nullable column, no FK cascade)
     currency TEXT NOT NULL DEFAULT 'USD',
     balance_local REAL NOT NULL DEFAULT 0.0,
     balance_as_of TEXT,
@@ -276,15 +277,21 @@ Account classification follows a **Hybrid Enum Architecture** combining additive
 ### 1.3 Sync-Safe Account Overrides & Lock Semantics (`db/repository.py`)
 
 - **`upsert_account()`:** Connector syncs preserve manual user overrides while continuing to refresh balances, names, and timestamps:
-  - `institution_id = CASE WHEN accounts.institution_locked = 1 THEN accounts.institution_id ELSE excluded.institution_id END`
-  - `account_type = CASE WHEN accounts.account_type_locked = 1 THEN accounts.account_type ELSE excluded.account_type END`
-  - `tax_bucket = CASE WHEN accounts.account_type_locked = 1 THEN accounts.tax_bucket ELSE excluded.tax_bucket END`
-  - Never overwrites `display_name`, `account_type_locked`, or `institution_locked`.
-- **`deactivate_missing_institution_accounts()`:** Includes `AND institution_locked = 0` so reassigning an imported/manual statement account to an automated institution (e.g., attaching an OFX account to a synced bank) never causes subsequent automated syncs to deactivate it.
+  - On initial `INSERT`, initializes `origin_institution_id` to `data.get("origin_institution_id") or data["institution_id"]` and supports an optional initial `institution_locked = 1` (default `0`) for newly auto-attached statement imports.
+  - On `ON CONFLICT(id) DO UPDATE`:
+    - `institution_id = CASE WHEN accounts.institution_locked = 1 THEN accounts.institution_id ELSE excluded.institution_id END`
+    - `origin_institution_id`: preserves any existing non-blank `accounts.origin_institution_id`; when `NULL`/blank, backfills from `COALESCE(NULLIF(TRIM(excluded.origin_institution_id), ''), excluded.institution_id)` **except** on legacy `accounts.institution_locked = 1` rows where that incoming origin equals the current locked `accounts.institution_id` (leaving `origin_institution_id` `NULL` so follow-up re-imports under the locked destination cannot falsely stamp it as origin, while still allowing a distinct origin connector to backfill it).
+    - `account_type = CASE WHEN accounts.account_type_locked = 1 THEN accounts.account_type ELSE excluded.account_type END`
+    - `tax_bucket = CASE WHEN accounts.account_type_locked = 1 THEN accounts.tax_bucket ELSE excluded.tax_bucket END`
+    - Never overwrites `display_name`, `account_type_locked`, or `institution_locked`.
+- **`deactivate_missing_institution_accounts()`:** Includes `AND institution_locked = 0` so reassigning or auto-attaching an imported/manual statement account to an automated institution (e.g., attaching an OFX account to a synced Plaid/Enable Banking bank) never causes subsequent automated syncs to deactivate it.
 - **`get_account(account_id, conn=None)` & `update_account_metadata(...)`:**
   - Executes atomically inside `immediate_transaction()`.
-  - Supports partial updates for `display_name` (trimmed; empty string `""` clears to `NULL`; max 80 characters; rejects control characters), `account_type` / `tax_bucket` (strict enum validation; auto-derives default `tax_bucket` via `DEFAULT_TAX_BUCKET_BY_TYPE` when `account_type` changes without an explicit `tax_bucket`; sets `account_type_locked = 1`), `institution_id` (validates target institution exists and is not `market_data_global`; sets `institution_locked = 1`), `include_in_net_worth` (`StrictBool`), and `reset_overrides=True` (clears `display_name = NULL`, `account_type_locked = 0`, `institution_locked = 0`).
-- **Nickname Propagation:** `list_accounts()` exposes `display_name`, `account_type_locked`, and `institution_locked` as normalized values/booleans, and `list_latest_holdings()` projects `COALESCE(NULLIF(TRIM(a.display_name), ''), a.name) AS account_name` so downstream analytics reflect user nicknames consistently.
+  - Supports partial updates for `display_name` (trimmed; empty string `""` clears to `NULL`; max 80 characters; rejects control characters), `account_type` / `tax_bucket` (strict enum validation; auto-derives default `tax_bucket` via `DEFAULT_TAX_BUCKET_BY_TYPE` when `account_type` changes without an explicit `tax_bucket`; sets `account_type_locked = 1`), `institution_id` (validates target institution exists and is not `market_data_global`; captures `origin_institution_id = institution_id` only when `origin_institution_id IS NULL AND institution_locked = 0` before switching `institution_id` and setting `institution_locked = 1`), `include_in_net_worth` (`StrictBool`), and `reset_overrides=True`:
+    - Clears `display_name = NULL` and `account_type_locked = 0`.
+    - When `origin_institution_id` is set and differs from the current `institution_id`: if `origin_institution_id` exists in `institutions` (and is not `market_data`), restores `institution_id = origin_institution_id` and clears `institution_locked = 0`; else if `origin_institution_id == "statement_imports"`, restores `institution_id = "statement_imports"` and clears `institution_locked = 0` — recreating the default `"statement_imports"` institution (`gdrive_folder`, `GLOBAL`) **only** when restoring to it without an explicit replacement `institution_id` (preventing phantom empty `"statement_imports"` rows); else (when a non-`statement_imports` origin institution was deleted), keeps the current `institution_id` and retains `institution_locked = 1` so an automated target institution's sync cannot deactivate the account.
+    - When `origin_institution_id IS NULL` on a legacy migrated row with `institution_locked = 1`, retains `institution_locked = 1` (matching the deleted-origin safety policy); otherwise (when not moved away from its known origin institution) clears `institution_locked = 0`.
+- **Nickname Propagation:** `list_accounts()` exposes `display_name`, `account_type_locked`, `institution_locked`, and `origin_institution_id` as normalized values/booleans, and `list_latest_holdings()` projects `COALESCE(NULLIF(TRIM(a.display_name), ''), a.name) AS account_name` so downstream analytics reflect user nicknames consistently.
 
 ## 2. Private User Profile Schema (`${PLUGIN_DATA}/profile.yaml`)
 
