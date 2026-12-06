@@ -28,7 +28,12 @@ from financial_planner.connectors.ibkr import (
     _map_ibkr_account_type,
     parse_ibkr_flex_xml,
 )
-from financial_planner.connectors.market_data import normalize_ticker_for_yahoo
+from financial_planner.connectors.market_data import (
+    GOOGLE_EXCHANGE_SUFFIX_MAP,
+    MIC_SUFFIX_MAP,
+    MarketDataConnector,
+    normalize_ticker_for_yahoo,
+)
 from financial_planner.connectors.mcp_readonly_client import (
     McpSessionProtocol,
     ReadOnlyMcpClient,
@@ -697,13 +702,48 @@ def test_infer_asset_category_tickers_keywords_fallbacks_and_generic_rejection()
     assert normalize_ticker_for_yahoo("FOO.T") == "FOO-T"
     assert normalize_ticker_for_yahoo("BAC.PR.L") == "BAC-PR-L"
     assert normalize_ticker_for_yahoo("BAC.PR.SS") == "BAC-PR-SS"
-    assert normalize_ticker_for_yahoo("BAC.PR") == "BAC-PR"
+    assert normalize_ticker_for_yahoo("BAC.PR") == "BAC.PR"
+    assert normalize_ticker_for_yahoo("NYSE:BAC.PR") == "BAC-PR"
+    assert normalize_ticker_for_yahoo("XNYS:BAC.PR") == "BAC-PR"
+    assert normalize_ticker_for_yahoo("BAC.PR:xnys") == "BAC-PR"
     assert normalize_ticker_for_yahoo("WFC.PR.V") == "WFC-PR-V"
     assert normalize_ticker_for_yahoo("BAC.PR.T") == "BAC-PR-T"
     assert normalize_ticker_for_yahoo("NYSE:BAC.PR.L") == "BAC-PR-L"
     assert normalize_ticker_for_yahoo("NYSE:BAC.PR.SS") == "BAC-PR-SS"
     assert normalize_ticker_for_yahoo("NYSE:MKC.V") == "MKC-V"
     assert normalize_ticker_for_yahoo("BRK.B") == "BRK-B"
+    # Combined ISO 10383 MIC + Yahoo suffix idempotency & equity classification parity
+    assert normalize_ticker_for_yahoo("XNYS:BAC.PR.L") == "BAC-PR-L"
+    assert normalize_ticker_for_yahoo("BAC.PR.L:xnys") == "BAC-PR-L"
+    assert normalize_ticker_for_yahoo("XPAR:AI") == "AI.PA"
+    assert normalize_ticker_for_yahoo("XMAD:SAN") == "SAN.MC"
+    assert normalize_ticker_for_yahoo("SAP:xfra") == "SAP.F"
+    assert normalize_ticker_for_yahoo("SAP.F") == "SAP.F"
+    assert normalize_ticker_for_yahoo("BMW:xstu") == "BMW.SG"
+    assert normalize_ticker_for_yahoo("BMW.SG") == "BMW.SG"
+    assert normalize_ticker_for_yahoo("ALPHA:xath") == "ALPHA.AT"
+    assert normalize_ticker_for_yahoo("ALPHA.AT") == "ALPHA.AT"
+    assert normalize_ticker_for_yahoo("CEZ:xpra") == "CEZ.PR"
+    assert normalize_ticker_for_yahoo("XPRA:CEZ") == "CEZ.PR"
+    assert normalize_ticker_for_yahoo("CEZ.PR") == "CEZ.PR"
+    # Strict idempotency over every MIC_SUFFIX_MAP and GOOGLE_EXCHANGE_SUFFIX_MAP output
+    for code, expected_sfx in {**MIC_SUFFIX_MAP, **GOOGLE_EXCHANGE_SUFFIX_MAP}.items():
+        base_sym = "7203" if expected_sfx == ".T" else "DEMO"
+        once = normalize_ticker_for_yahoo(f"{base_sym}:{code.lower()}")
+        assert once == f"{base_sym}{expected_sfx}", (code, once)
+        assert normalize_ticker_for_yahoo(once) == once, (code, once)
+    assert infer_asset_category("BATS:xlon", raw_asset_class="STK", currency="USD") == "European Equity"
+    assert infer_asset_category("BATS:LON", raw_asset_class="STK", currency="USD") == "European Equity"
+    assert infer_asset_category("LON:BATS", raw_asset_class="STK", currency="USD") == "European Equity"
+    assert infer_asset_category("SAP:xfra", raw_asset_class="STK", currency="USD") == "European Equity"
+    assert infer_asset_category("BMW:xstu", raw_asset_class="STK", currency="USD") == "European Equity"
+    assert infer_asset_category("ALPHA:xath", raw_asset_class="STK", currency="USD") == "European Equity"
+    assert infer_asset_category("CEZ:xpra", raw_asset_class="STK", currency="USD") == "European Equity"
+    assert infer_asset_category("XNYS:MKC.V", raw_asset_class="STK", currency="USD") == "US Equity"
+    assert infer_asset_category("MKC.V:xnys", raw_asset_class="STK", currency="USD") == "US Equity"
+    assert infer_asset_category("ZPX:xnas", raw_asset_class="STK", currency="EUR") == "US Equity"
+    assert infer_asset_category("NYSE:DEMO", raw_asset_class="STK", currency="EUR") == "US Equity"
+    assert infer_asset_category("FOO:xtsx", raw_asset_class="STK", currency="USD") == "International Equity"
 
     # extract_explicit_source_category keeps explicit labels and drops generic/invalid placeholders
     assert extract_explicit_source_category("  Emerging   Markets ") == "Emerging Markets"
@@ -1098,3 +1138,166 @@ async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification
     assert saved_holdings["MSFT"]["asset_category"] == "US Equity"
     assert saved_holdings["MSFT"]["raw_asset_class"] is None
     assert saved_holdings["MSFT"]["source_category"] is None
+
+
+@pytest.mark.asyncio
+async def test_prague_xpra_idempotency_across_market_data_and_ticker_category_overrides(
+    tmp_path: Path,
+) -> None:
+    """CEZ:xpra -> CEZ.PR stays idempotent across MarketDataConnector.sync and ticker_categories CRUD."""
+    repo = LedgerRepository(tmp_path / "xpra.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_fx_rate("2026-12-06", "CZK", "USD", 0.043, "test")
+    repo.upsert_institution(
+        {"id": "demo_eu", "name": "Demo EU Broker", "connector_type": "browser_fallback", "country_group": "EU"}
+    )
+    repo.upsert_account(
+        {
+            "id": "demo_eu_tax",
+            "institution_id": "demo_eu",
+            "name": "Demo EU Taxable",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "CZK",
+            "balance_local": 0.0,
+        }
+    )
+    norm_cez = normalize_ticker_for_yahoo("CEZ:xpra")
+    assert norm_cez == "CEZ.PR"
+    repo.upsert_holding(
+        {
+            "account_id": "demo_eu_tax",
+            "as_of_date": "2026-12-05",
+            "ticker": "CEZ:xpra",
+            "normalized_ticker": norm_cez,
+            "name": "DEMO PRAGUE UTILITY AS",
+            "asset_category": infer_asset_category("CEZ:xpra", raw_asset_class="STK", currency="CZK"),
+            "raw_asset_class": "STK",
+            "source_category": None,
+            "currency": "CZK",
+            "quantity": 10.0,
+            "cost_basis_local": 8500.0,
+            "market_price_local": 900.0,
+            "market_value_local": 9000.0,
+            "market_value_usd": 387.0,
+            "market_value_eur": 351.82,
+            "source": "csv_statement",
+        }
+    )
+    # Option contracts overridden to a custom category ("Hedging") — across OPT, Plaid DERIVATIVE,
+    # and legacy pre-v5 OPT: rows with raw_asset_class=None — must still skip Yahoo quoting
+    # and carry forward contract market_value_local rather than quantity * per-share price.
+    repo.set_ticker_category("DEMOOPT2612C100", "Hedging")
+    repo.set_ticker_category("PLAIDOPT2612P50", "Hedging")
+    repo.set_ticker_category("OPT:AAPL:2026-12-18:C:250", "Hedging")
+    for opt_row in (
+        {
+            "account_id": "demo_eu_tax",
+            "as_of_date": "2026-12-05",
+            "ticker": "DEMOOPT2612C100",
+            "normalized_ticker": "DEMOOPT2612C100",
+            "name": "DEMO CALL OPTION",
+            "asset_category": "Options",
+            "raw_asset_class": "OPT",
+            "source_category": None,
+            "currency": "CZK",
+            "quantity": 2.0,
+            "cost_basis_local": 800.0,
+            "market_price_local": 5.0,
+            "market_value_local": 1000.0,
+            "market_value_usd": 43.0,
+            "market_value_eur": 39.09,
+            "source": "csv_statement",
+        },
+        {
+            "account_id": "demo_eu_tax",
+            "as_of_date": "2026-12-05",
+            "ticker": "PLAIDOPT2612P50",
+            "normalized_ticker": "PLAIDOPT2612P50",
+            "name": "DEMO PLAID DERIVATIVE",
+            "asset_category": "Options",
+            "raw_asset_class": "DERIVATIVE",
+            "source_category": None,
+            "currency": "CZK",
+            "quantity": 3.0,
+            "cost_basis_local": 1200.0,
+            "market_price_local": 4.0,
+            "market_value_local": 1500.0,
+            "market_value_usd": 64.5,
+            "market_value_eur": 58.64,
+            "source": "plaid",
+        },
+        {
+            "account_id": "demo_eu_tax",
+            "as_of_date": "2026-12-05",
+            "ticker": "OPT:AAPL:2026-12-18:C:250",
+            "normalized_ticker": "OPT:AAPL:2026-12-18:C:250",
+            "name": "DEMO LEGACY OPT PREFIX",
+            "asset_category": "Options",
+            "raw_asset_class": None,
+            "source_category": None,
+            "currency": "CZK",
+            "quantity": 4.0,
+            "cost_basis_local": 1600.0,
+            "market_price_local": 5.0,
+            "market_value_local": 2000.0,
+            "market_value_usd": 86.0,
+            "market_value_eur": 78.18,
+            "source": "robinhood_mcp",
+        },
+    ):
+        repo.upsert_holding(opt_row)
+
+    queried_symbols: list[str] = []
+
+    def fake_fetcher(sym: str) -> float | None:
+        queried_symbols.append(sym)
+        if sym == "EURUSD=X":
+            return 1.10
+        if sym == "CZKUSD=X":
+            return 0.043
+        if sym == "CEZ.PR":
+            return 950.0
+        return None
+
+    md = MarketDataConnector(benchmarks=[], price_fetcher=fake_fetcher)
+    await md.sync({"id": "market_data_global", "connector_type": "market_data"}, repo, force=True)
+    assert "CEZ.PR" in queried_symbols
+    assert "CEZ-PR" not in queried_symbols
+    assert "DEMOOPT2612C100" not in queried_symbols
+    assert "PLAIDOPT2612P50" not in queried_symbols
+    assert "OPT:AAPL:2026-12-18:C:250" not in queried_symbols
+    latest_by_t = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    latest = latest_by_t["CEZ.PR"]
+    assert latest["market_price_local"] == 950.0
+    assert latest["market_value_local"] == 9500.0
+    assert latest["asset_category"] == "European Equity"
+    assert latest_by_t["DEMOOPT2612C100"]["asset_category"] == "Hedging"
+    assert latest_by_t["DEMOOPT2612C100"]["market_value_local"] == 1000.0
+    assert latest_by_t["PLAIDOPT2612P50"]["asset_category"] == "Hedging"
+    assert latest_by_t["PLAIDOPT2612P50"]["market_value_local"] == 1500.0
+    assert latest_by_t["OPT:AAPL:2026-12-18:C:250"]["asset_category"] == "Hedging"
+    assert latest_by_t["OPT:AAPL:2026-12-18:C:250"]["market_value_local"] == 2000.0
+
+    # Setting override via CEZ:xpra and updating via CEZ.PR must hit the same key & holding without splitting
+    res_set = repo.set_ticker_category("CEZ:xpra", "Core EU")
+    assert res_set["normalized_ticker"] == "CEZ.PR"
+    assert res_set["holdings_updated"] == 1
+    res_upd = repo.set_ticker_category("CEZ.PR", "Utilities EU")
+    assert res_upd["normalized_ticker"] == "CEZ.PR"
+    assert res_upd["holdings_updated"] == 1
+    assert sorted(row["normalized_ticker"] for row in repo.list_ticker_categories()) == [
+        "CEZ.PR",
+        "DEMOOPT2612C100",
+        "OPT:AAPL:2026-12-18:C:250",
+        "PLAIDOPT2612P50",
+    ]
+
+    # Reset-to-Auto via CEZ:xpra must find the holding and restore European Equity (CZK + STK)
+    res_del = repo.delete_ticker_category("CEZ:xpra", reclassify=True)
+    assert res_del["deleted"] is True
+    assert res_del["normalized_ticker"] == "CEZ.PR"
+    assert res_del["new_category"] == "European Equity"
+    assert res_del["holdings_updated"] == 1
+    after_del = next(h for h in repo.list_latest_holdings() if h["normalized_ticker"] == "CEZ.PR")
+    assert after_del["asset_category"] == "European Equity"

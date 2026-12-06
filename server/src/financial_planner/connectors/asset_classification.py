@@ -12,7 +12,13 @@ from __future__ import annotations
 import re
 from typing import Iterable
 
-from .market_data import normalize_ticker_for_yahoo
+from .market_data import (
+    GOOGLE_EXCHANGE_SUFFIX_MAP,
+    GOOGLE_STRIP_PREFIXES,
+    MIC_STRIP_SUFFIXES,
+    MIC_SUFFIX_MAP,
+    normalize_ticker_for_yahoo,
+)
 
 STANDARD_INVESTMENT_CATEGORIES: tuple[str, ...] = (
     "S&P 500",
@@ -44,6 +50,8 @@ _EUROPEAN_EQUITY_CURRENCIES: frozenset[str] = frozenset(
 _EUROPEAN_EXCHANGE_SUFFIXES: tuple[str, ...] = (
     ".MC",
     ".DE",
+    ".F",
+    ".SG",
     ".AS",
     ".PA",
     ".L",
@@ -58,6 +66,7 @@ _EUROPEAN_EXCHANGE_SUFFIXES: tuple[str, ...] = (
     ".VI",
     ".WA",
     ".IR",
+    ".AT",
 )
 _OTHER_FOREIGN_EXCHANGE_SUFFIXES: tuple[str, ...] = (
     ".TO",
@@ -76,9 +85,6 @@ _OTHER_FOREIGN_EXCHANGE_SUFFIXES: tuple[str, ...] = (
     ".BO",
     ".SS",
     ".SZ",
-)
-_US_EXCHANGE_PREFIXES: frozenset[str] = frozenset(
-    {"NYSE", "NASDAQ", "AMEX", "ARCA", "NYSEARCA", "BATS", "MUTF"}
 )
 _US_PREFERRED_RE = re.compile(r"\.PR(?:\.[A-Z]{1,2})?$")
 _TOKYO_TICKER_RE = re.compile(r"^\d[A-Z0-9]*\.T$")
@@ -674,6 +680,30 @@ def _has_exchange_suffix(symbol: str, suffixes: tuple[str, ...]) -> bool:
     return bool(symbol) and any(symbol.endswith(sfx) and len(symbol) > len(sfx) for sfx in suffixes)
 
 
+def _classify_colon_exchange(raw_upper: str) -> tuple[bool, bool, bool]:
+    """Return `(is_explicit_us_exchange, has_non_us_exchange, is_explicit_prague_mic)`."""
+    if ":" not in raw_upper:
+        return (False, False, False)
+    left, right = (part.strip() for part in raw_upper.split(":", 1))
+    if not left or not right:
+        return (False, False, False)
+    if right in MIC_SUFFIX_MAP:
+        return (False, True, right == "XPRA")
+    if right in MIC_STRIP_SUFFIXES:
+        return (True, False, False)
+    if left in GOOGLE_STRIP_PREFIXES and not (left == "BATS" and right == "LON"):
+        return (True, False, False)
+    if left in MIC_SUFFIX_MAP:
+        return (False, True, left == "XPRA")
+    if left in MIC_STRIP_SUFFIXES:
+        return (True, False, False)
+    if right in (GOOGLE_STRIP_PREFIXES - {"BATS"}) or (right == "BATS" and left != "LON"):
+        return (True, False, False)
+    if left in GOOGLE_EXCHANGE_SUFFIX_MAP or right in GOOGLE_EXCHANGE_SUFFIX_MAP:
+        return (False, True, False)
+    return (False, True, False)
+
+
 def _has_other_foreign_exchange_suffix(
     symbol: str,
     *,
@@ -789,12 +819,17 @@ def infer_asset_category(
     ):
         raw_upper = (ticker or "").strip().upper()
         ccy = (currency or "USD").strip().upper() or "USD"
-        raw_prefix = raw_upper.split(":", 1)[0].strip() if ":" in raw_upper else ""
-        is_explicit_us_prefix = raw_prefix in _US_EXCHANGE_PREFIXES
+        is_explicit_us_exchange, has_non_us_exchange, is_explicit_prague_mic = _classify_colon_exchange(
+            raw_upper
+        )
         is_us_preferred = bool(_US_PREFERRED_RE.search(raw_upper))
-        has_non_us_prefix = bool(raw_prefix) and not is_explicit_us_prefix
 
-        if not is_explicit_us_prefix and not is_us_preferred:
+        if is_explicit_prague_mic:
+            return "European Equity"
+        if is_explicit_us_exchange:
+            return "US Equity"
+
+        if not is_us_preferred:
             for candidate in (norm_ticker, raw_upper):
                 if _has_exchange_suffix(candidate, _EUROPEAN_EXCHANGE_SUFFIXES):
                     return "European Equity"
@@ -802,7 +837,7 @@ def infer_asset_category(
                 if _has_other_foreign_exchange_suffix(
                     candidate,
                     currency=ccy,
-                    has_non_us_prefix=has_non_us_prefix,
+                    has_non_us_prefix=has_non_us_exchange,
                 ):
                     return "International Equity"
 

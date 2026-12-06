@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from financial_planner.connectors.gdrive_statements import ingest_document_manifest
 from financial_planner.connectors.statement_parsers.broker_csv_ofx import (
@@ -1876,5 +1879,1832 @@ def test_schwab_csv_generic_csv_and_ofx_classification_with_override_protection(
     assert repo.delete_ticker_category("AAPL270115C250", reclassify=True)["new_category"] == "Options"
 
 
+def _build_synthetic_xlsx(
+    path: Path,
+    sheets: list[tuple[str, list[list[tuple[str, str, str] | str]]]],
+    *,
+    use_shared_strings: bool = True,
+    date1904: bool = False,
+) -> None:
+    """Build a minimal valid OOXML `.xlsx` archive using only stdlib zipfile + XML.
 
+    Each row cell may be a plain string or a `(col_letters, cell_type, value)` tuple
+    to exercise sparse column indexing and numeric/inlineStr cells.
+    """
+    import xml.sax.saxutils as saxutils
+    import zipfile
+
+    shared_strings: list[str] = []
+    ss_index: dict[str, int] = {}
+
+    def _intern(text: str) -> int:
+        if text not in ss_index:
+            ss_index[text] = len(shared_strings)
+            shared_strings.append(text)
+        return ss_index[text]
+
+    def _col_name(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(ord("A") + rem) + out
+        return out
+
+    sheet_xmls: list[tuple[str, str]] = []
+    for sheet_idx, (sheet_name, rows) in enumerate(sheets, start=1):
+        row_xml_parts: list[str] = []
+        for r_idx, row in enumerate(rows, start=1):
+            cell_parts: list[str] = []
+            for c_idx, cell in enumerate(row):
+                if isinstance(cell, tuple):
+                    col_letters, ctype, raw_val = cell
+                    ref = f"{col_letters}{r_idx}"
+                else:
+                    ref = f"{_col_name(c_idx)}{r_idx}"
+                    ctype = "s" if use_shared_strings else "inlineStr"
+                    raw_val = cell
+                if ctype == "n":
+                    cell_parts.append(f'<c r="{ref}"><v>{saxutils.escape(raw_val)}</v></c>')
+                elif ctype == "inlineStr":
+                    cell_parts.append(
+                        f'<c r="{ref}" t="inlineStr"><is><t>{saxutils.escape(raw_val)}</t></is></c>'
+                    )
+                else:
+                    idx = _intern(raw_val)
+                    cell_parts.append(f'<c r="{ref}" t="s"><v>{idx}</v></c>')
+            row_xml_parts.append(f'<row r="{r_idx}">{"".join(cell_parts)}</row>')
+        ws_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'<sheetData>{"".join(row_xml_parts)}</sheetData>'
+            "</worksheet>"
+        )
+        sheet_xmls.append((sheet_name, ws_xml))
+
+    wb_sheets = "".join(
+        f'<sheet name="{saxutils.escape(name)}" sheetId="{idx}" r:id="rId{idx}"/>'
+        for idx, (name, _) in enumerate(sheet_xmls, start=1)
+    )
+    wb_pr = '<workbookPr date1904="1"/>' if date1904 else ""
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f"{wb_pr}<sheets>{wb_sheets}</sheets></workbook>"
+    )
+    rels_items = "".join(
+        f'<Relationship Id="rId{idx}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        f'Target="worksheets/sheet{idx}.xml"/>'
+        for idx in range(1, len(sheet_xmls) + 1)
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f"{rels_items}</Relationships>"
+    )
+    ss_items = "".join(f"<si><t>{saxutils.escape(s)}</t></si>" for s in shared_strings)
+    ss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        f'count="{len(shared_strings)}" uniqueCount="{len(shared_strings)}">{ss_items}</sst>'
+    )
+
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        if shared_strings:
+            zf.writestr("xl/sharedStrings.xml", ss_xml)
+        for idx, (_, ws_xml) in enumerate(sheet_xmls, start=1):
+            zf.writestr(f"xl/worksheets/sheet{idx}.xml", ws_xml)
+
+
+def test_clicktrade_positions_csv_audit_xlsx_and_transactions_xlsx_end_to_end(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "clicktrade.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "portal_url": "https://www.clicktrade.es/",
+        }
+    )
+    imports = tmp_path / "imports" / "manual" / "clicktrade"
+    imports.mkdir(parents=True)
+
+    # 1. Real ClickTrader (Saxo) Spanish Positions CSV:
+    #    - Includes BOTH exact "Valor de mercado (EUR)" (dot decimals) and rounded "Valor de Mercado" ("25.000 EUR")
+    #    - Includes group summary row ("Acciones (3)") with empty Symbol/Quantity
+    #    - Includes multiple :xmce + :xetr tickers (must NOT collide!) and a USD stock in EUR account
+    #    - Includes NBSP in header ("% 1D") and placeholder "–" in "Clase de activo"
+    pos_csv = imports / "Posiciones_06-dic.-2026_11_48_02.csv"
+    pos_csv.write_text(
+        '"Instrumento","Estado","L/C","Divisa","Cantidad","Precio de apertura","Precio actual","% Precio","%\xa01D",'
+        '"G/P (EUR)","Valor de mercado (EUR)","Valor original (EUR)","Precio de coste","Símbolo","Cuenta",'
+        '"Clase de activo","Valor de Mercado","ISIN","Tipo de activo"\n'
+        '"Acciones (3)","","","","","","","","","","50000.0","","20000.0","","","","","",""\n'
+        '"Demo Spain Energy SA","Apertura","Largo","EUR","200","10.00","15.25","52,50%","-1,10%",'
+        '"1040.0","3050.0","2000.0","10.05","ANA:xmce","12345/A999888","–","3.050 EUR","ES0000000001","Acciones"\n'
+        '"Demo Spain Bank SA","Apertura","Largo","EUR","2000","5.00","12.50","150,00%","0,50%",'
+        '"14980.0","25000","10000","5.01","BBVA:xmce","12345/A999888","–","25.000 EUR","ES0000000002","Acciones"\n'
+        '"Demo Germany Bank AG","Apertura","Largo","EUR","500","8.00","20.00","150,00%","0,25%",'
+        '"5980.0","10000","4000","8.04","DBK:xetr","12345/A999888","–","10.000 EUR","DE0000000003","Acciones"\n'
+        '"Demo US Tech Corp","Apertura","Largo","USD","10","150.00","220.00","46,67%","0,10%",'
+        '"600.0","2000.0","1363.64","151.00","AAPL:xnas","12345/A999888","–","2.000 EUR","US0000000004","Acciones"\n',
+        encoding="utf-8",
+    )
+
+    # 2. ClickTrade Audit Balance XLSX (exact cash balance with US comma-thousands formatting)
+    audit_xlsx = imports / "AuditRequest_9990001_2026-12-04_2026-12-04.xlsx"
+    _build_synthetic_xlsx(
+        audit_xlsx,
+        [
+            (
+                "Solicitud de auditoría-9990001",
+                [
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Acumulaciones Totales", "Acciones", "Equidad total"],
+                    ["12345/A999888", "EUR", "1,650.25", "0.00", "40,050.00", "41,700.25"],
+                ],
+            )
+        ],
+    )
+
+    # 3. ClickTrade Transactions XLSX (primary sheet + detail tabs that must NOT double-count)
+    #    Excel serial 46328 = 2026-11-02, 46202 = 2026-06-29, 46196 = 2026-06-23
+    tx_xlsx = imports / "Transactions_9990001_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        tx_xlsx,
+        [
+            (
+                "Transacciones",
+                [
+                    [
+                        "Cliente ID",
+                        "Fecha de transacción",
+                        "ID de cuenta",
+                        "ID de transacción",
+                        "ID de acción corporativa",
+                        "Bk\xa0Record\xa0Id",
+                        "Booking\xa0Id",
+                        "Tipo de transacción",
+                        "Evento",
+                        "Importe liquidado",
+                        "Divisa",
+                        "IBAN",
+                        "IBAN owner name",
+                        "Instrumento",
+                        "Símbolo del instrumento",
+                    ],
+                    # Dividend with Bk Record Id
+                    [
+                        ("A", "s", "9990001"),
+                        ("B", "n", "46328"),
+                        ("C", "s", "12345/A999888"),
+                        ("E", "s", "9600001"),
+                        ("F", "s", "32000001"),
+                        ("H", "s", "Acción corporativa"),
+                        ("I", "s", "Dividendo en efectivo"),
+                        ("J", "n", "245.50"),
+                        ("K", "s", "EUR"),
+                        ("N", "s", "Demo Spain Bank SA"),
+                        ("O", "s", "BBVA:xmce"),
+                    ],
+                    # Trade sell with execution ID
+                    [
+                        ("A", "s", "9990001"),
+                        ("B", "n", "46202"),
+                        ("C", "s", "12345/A999888"),
+                        ("D", "s", "67000001"),
+                        ("F", "s", "29000001"),
+                        ("H", "s", "Operar"),
+                        ("I", "s", "Venta -100 @ 25.00 EUR"),
+                        ("J", "n", "2485.00"),
+                        ("K", "s", "EUR"),
+                        ("N", "s", "Demo Dutch Health NV"),
+                        ("O", "s", "PHIA:xams"),
+                    ],
+                    # Cash withdrawal with sensitive IBAN/owner columns (MUST be stripped from description!)
+                    [
+                        ("A", "s", "9990001"),
+                        ("B", "n", "46202"),
+                        ("C", "s", "12345/A999888"),
+                        ("F", "s", "29000002"),
+                        ("G", "s", "56000001"),
+                        ("H", "s", "Transferencia de efectivo"),
+                        ("I", "s", "Retirada"),
+                        ("J", "n", "-5000"),
+                        ("K", "s", "EUR"),
+                        ("L", "s", "ES0099998888777766665555"),
+                        ("M", "s", "Synthetic Private Holder"),
+                    ],
+                    # Same-day dividend reversal + rebooking with empty Bk Record Id (both must survive!)
+                    [
+                        ("A", "s", "9990001"),
+                        ("B", "n", "46196"),
+                        ("C", "s", "12345/A999888"),
+                        ("E", "s", "9550001"),
+                        ("H", "s", "Acción corporativa"),
+                        ("I", "s", "Dividendo en efectivo - Reversal"),
+                        ("J", "n", "-120.00"),
+                        ("K", "s", "EUR"),
+                        ("N", "s", "Demo Spain Energy SA"),
+                        ("O", "s", "ANA:xmce"),
+                    ],
+                    [
+                        ("A", "s", "9990001"),
+                        ("B", "n", "46196"),
+                        ("C", "s", "12345/A999888"),
+                        ("E", "s", "9550001"),
+                        ("H", "s", "Acción corporativa"),
+                        ("I", "s", "Dividendo en efectivo"),
+                        ("J", "n", "120.00"),
+                        ("K", "s", "EUR"),
+                        ("N", "s", "Demo Spain Energy SA"),
+                        ("O", "s", "ANA:xmce"),
+                    ],
+                ],
+            ),
+            # Detail sheets that MUST be ignored (no duplicate rows)
+            (
+                "_Transacciones",
+                [
+                    ["ID de cuenta", "ID de transacción", "Evento", "Valor de transacción"],
+                    ["12345/A999888", "67000001", "Venta -100 @ 25.00 EUR", "2500"],
+                ],
+            ),
+            (
+                "Bookings",
+                [
+                    ["ID de cuenta", "Booking Id", "Evento", "Importe liquidado"],
+                    ["12345/A999888", "61000001", "Dividendo en efectivo", "300"],
+                ],
+            ),
+        ],
+    )
+
+    # Ingest in alphabetical order (AuditRequest -> Posiciones -> Transactions)
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(audit_xlsx), "filename": audit_xlsx.name},
+            {"local_path": str(pos_csv), "filename": pos_csv.name},
+            {"local_path": str(tx_xlsx), "filename": tx_xlsx.name},
+        ],
+        allowed_root=tmp_path / "imports",
+    )
+    assert res["parsed"] == 3
+    assert res["needs_review_count"] == 0
+    assert res["errors"] == []
+
+    # Account created cleanly under clicktrade institution with masked ID, masked name, exact cash balance
+    acct = repo.get_account("clicktrade_9888")
+    assert acct is not None
+    assert acct["institution_id"] == "clicktrade"
+    assert acct["institution_locked"] is True
+    assert acct["origin_institution_id"] == "statement_imports"
+    assert acct["name"] == "ClickTrade (...9888)"
+    assert "A999888" not in acct["name"]
+    assert acct["currency"] == "EUR"
+    assert acct["balance_local"] == 1650.25
+    assert acct["balance_as_of"] == "2026-12-04"
+
+    # browser_fallback institution sync status automatically marked fresh
+    inst = repo.get_institution("clicktrade")
+    assert inst is not None
+    assert inst["last_sync_status"] == "ok"
+    assert inst["last_synced_at"] is not None
+
+    # All 4 holdings parsed without ticker collision or 1000x EU rounding corruption
+    holdings = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False)}
+    assert set(holdings.keys()) == {"ANA.MC", "BBVA.MC", "DBK.DE", "AAPL"}
+    assert holdings["ANA.MC"]["as_of_date"] == "2026-12-06"
+    assert holdings["ANA.MC"]["name"] == "Demo Spain Energy SA"
+    assert holdings["ANA.MC"]["market_value_local"] == 3050.00
+    assert holdings["ANA.MC"]["cost_basis_local"] == 2010.00  # 200 * 10.05 (commission-inclusive)
+    assert holdings["ANA.MC"]["asset_category"] == "European Equity"
+    assert holdings["BBVA.MC"]["market_value_local"] == 25000.00  # NOT 25.00!
+    assert holdings["BBVA.MC"]["cost_basis_local"] == 10020.00
+    assert holdings["DBK.DE"]["market_value_local"] == 10000.00
+    # Cross-currency USD stock held in EUR account stays internally consistent in USD
+    assert holdings["AAPL"]["currency"] == "USD"
+    assert holdings["AAPL"]["market_price_local"] == 220.00
+    assert holdings["AAPL"]["market_value_local"] == 2200.00
+    assert holdings["AAPL"]["cost_basis_local"] == 1510.00
+    assert holdings["AAPL"]["asset_category"] == "US Equity"
+    assert holdings["AAPL"]["raw_asset_class"] == "STK"
+    assert holdings["ANA.MC"]["raw_asset_class"] == "STK"
+
+    # Transactions parsed accurately with PII stripped and reversal preserved
+    txs = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888"]
+    assert len(txs) == 5
+    by_type = {t["tx_type"] for t in txs}
+    assert by_type == {"dividend", "sell", "withdrawal"}
+    sell_tx = next(t for t in txs if t["tx_type"] == "sell")
+    assert sell_tx["booking_date"] == "2026-06-29"
+    assert sell_tx["merchant"] == "PHIA.AS"
+    assert sell_tx["amount_local"] == 2485.00
+    wd_tx = next(t for t in txs if t["tx_type"] == "withdrawal")
+    assert wd_tx["amount_local"] == -5000.00
+    assert "ES0099998888777766665555" not in (wd_tx["description"] or "")
+    assert "Synthetic Private Holder" not in (wd_tx["description"] or "")
+    div_sum = round(sum(t["amount_local"] for t in txs if t["tx_type"] == "dividend"), 2)
+    assert div_sum == 245.50  # -120 + +120 reversal/rebooking net cleanly to 0
+
+    # Older AuditRequest MUST NOT overwrite newer 2026-12-04 cash balance
+    older_audit = imports / "AuditRequest_9990001_2026-09-30_2026-09-30.xlsx"
+    _build_synthetic_xlsx(
+        older_audit,
+        [
+            (
+                "Solicitud de auditoría-9990001",
+                [
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"],
+                    ["12345/A999888", "EUR", "420.00", "39,000.00"],
+                ],
+            )
+        ],
+    )
+    res_old = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(older_audit), "filename": older_audit.name}],
+        allowed_root=tmp_path / "imports",
+    )
+    assert res_old["parsed"] == 1
+    acct_after = repo.get_account("clicktrade_9888")
+    assert acct_after is not None
+    assert acct_after["balance_local"] == 1650.25
+    assert acct_after["balance_as_of"] == "2026-12-04"
+
+    # Re-ingesting overlapping transactions workbook with different filename/hash MUST NOT duplicate transactions
+    tx_overlap = imports / "Transactions_9990001_2026-01-01_2026-12-07.xlsx"
+    _build_synthetic_xlsx(
+        tx_overlap,
+        [
+            (
+                "Transacciones",
+                [
+                    [
+                        "Cliente ID",
+                        "Fecha de transacción",
+                        "ID de cuenta",
+                        "ID de transacción",
+                        "ID de acción corporativa",
+                        "Bk\xa0Record\xa0Id",
+                        "Booking\xa0Id",
+                        "Tipo de transacción",
+                        "Evento",
+                        "Importe liquidado",
+                        "Divisa",
+                        "Instrumento",
+                        "Símbolo del instrumento",
+                    ],
+                    [
+                        ("A", "s", "9990001"),
+                        ("B", "n", "46328"),
+                        ("C", "s", "12345/A999888"),
+                        ("E", "s", "9600001"),
+                        ("F", "s", "32000001"),
+                        ("H", "s", "Acción corporativa"),
+                        ("I", "s", "Dividendo en efectivo"),
+                        ("J", "n", "245.50"),
+                        ("K", "s", "EUR"),
+                        ("L", "s", "Demo Spain Bank SA"),
+                        ("M", "s", "BBVA:xmce"),
+                    ],
+                ],
+            )
+        ],
+        use_shared_strings=False,
+    )
+    res_overlap = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(tx_overlap), "filename": tx_overlap.name}],
+        allowed_root=tmp_path / "imports",
+    )
+    assert res_overlap["parsed"] == 1
+    assert len([t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888"]) == 5
+
+
+def test_clicktrade_xlsx_security_guards_and_unrecognized_fallback(tmp_path: Path) -> None:
+    import zipfile
+
+    repo = LedgerRepository(tmp_path / "xlsx_sec.db")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Unrecognized valid XLSX (e.g. non-ClickTrade workbook) -> needs_review cleanly
+    other_xlsx = imports / "random_budget.xlsx"
+    _build_synthetic_xlsx(
+        other_xlsx,
+        [("Budget", [["Category", "Budget"], ["Groceries", "500"]])],
+    )
+
+    # 2. XLSX containing XML DOCTYPE / ENTITY payload -> rejected cleanly into needs_review
+    xxe_xlsx = imports / "xxe_attempt.xlsx"
+    with zipfile.ZipFile(xxe_xlsx, "w") as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><workbook/>',
+        )
+        zf.writestr("xl/_rels/workbook.xml.rels", "<Relationships/>")
+
+    # 3. Corrupted binary .xlsx -> needs_review cleanly
+    corrupt_xlsx = imports / "corrupt.xlsx"
+    corrupt_xlsx.write_bytes(b"PK\x03\x04not-a-valid-zip")
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(other_xlsx), "filename": other_xlsx.name},
+            {"local_path": str(xxe_xlsx), "filename": xxe_xlsx.name},
+            {"local_path": str(corrupt_xlsx), "filename": corrupt_xlsx.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 0
+    assert res["needs_review_count"] == 3
+    assert res["errors"] == []
+
+    # 4. Previously queued needs_review .xlsx is automatically re-evaluated once replaced or upgraded
+    valid_audit = imports / "AuditRequest_9990002_2026-12-04_2026-12-04.xlsx"
+    _build_synthetic_xlsx(
+        valid_audit,
+        [
+            (
+                "Audit Request-9990002",
+                [
+                    ["Account ID", "Account Currency", "Cash", "Total Equity"],
+                    ["55500/B123456", "EUR", "850.00", "10,850.00"],
+                ],
+            )
+        ],
+    )
+    # Seed a prior needs_review record with matching SHA-256 to verify automatic re-evaluation
+    from financial_planner.connectors.gdrive_statements import sha256_file
+
+    repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "filename": valid_audit.name,
+            "mime_type": ".xlsx",
+            "file_hash_sha256": sha256_file(valid_audit),
+            "status": "needs_review",
+            "raw_preview_text": "[Binary file (.xlsx); manual or dedicated parser required]",
+        }
+    )
+    re_res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(valid_audit), "filename": valid_audit.name}],
+        allowed_root=imports,
+    )
+    assert re_res["parsed"] == 1
+    assert re_res["needs_review_count"] == 0
+    acct = repo.get_account("clicktrade_3456")
+    assert acct is not None
+    assert acct["balance_local"] == 850.00
+    assert acct["balance_as_of"] == "2026-12-04"
+
+
+def test_clicktrade_loop1_regressions_english_csv_generic_usd_and_multiacct_xlsx(tmp_path: Path) -> None:
+    import zipfile
+
+    repo = LedgerRepository(tmp_path / "ct_loop1.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "schwab_live",
+            "name": "Schwab API",
+            "connector_type": "schwab_api",
+            "country_group": "US",
+            "require_vpn_match": True,
+        }
+    )
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Generic US broker CSV with "Market Value (USD)" MUST NOT be hijacked as clicktrade_csv or EUR!
+    generic_usd = imports / "generic_us_broker.csv"
+    generic_usd.write_text(
+        "Symbol,Name,Quantity,Price,Market Value (USD),Account\n"
+        "VOO,Vanguard S&P 500 ETF,10,500.00,5000.00,ACCT-77771111\n",
+        encoding="utf-8",
+    )
+
+    # 2. English ClickTrade Positions CSV with preamble, semicolon delimiter, "Amount" qty,
+    #    "Asset class" placeholder ("–"), and "Asset type" holding Bonds/ETFs/Options/Stocks
+    eng_ct = imports / "Positions_06-Dec-2026.csv"
+    eng_ct.write_text(
+        "Exported from ClickTrader\n\n"
+        "Instrument;L/S;Currency;Amount;Open price;Current price;Market value (EUR);Original value (EUR);"
+        "Cost price;Symbol;Account;Asset class;Asset type\n"
+        "Demo Euro Bond;Long;EUR;10;98.00;100.00;1000.00;980.00;98.50;BOND1:xetr;12345/A999888;–;Bonds\n"
+        "Demo Equity ETF;Long;EUR;20;45.00;50.00;1000.00;900.00;45.25;EETF:xams;12345/A999888;–;Equity ETF\n"
+        "Demo Stock Call;Long;EUR;5;2.00;3.00;15.00;10.00;2.10;OPT1:xmce;12345/A999888;–;Stock Options\n"
+        "Demo Spain Call;Long;EUR;4;1.00;1.50;6.00;4.00;1.05;OPT2:xmce;12345/A999888;–;Opciones sobre acciones\n"
+        # Cross-currency USD stock with missing Current price (0) -> falls back to EUR account currency + Original value (EUR)
+        "Demo ZeroPx US;Long;USD;10;100.00;0;900.00;850.00;101.00;ZPX:xnas;12345/A999888;–;Stocks\n",
+        encoding="utf-8",
+    )
+
+    # 3. Customized ClickTrade comma CSV omitting "Valor de mercado (EUR)" while keeping rounded "Valor de Mercado"
+    rounded_ct = imports / "Posiciones_06-dic.-2026_custom.csv"
+    rounded_ct.write_text(
+        '"Instrumento","Divisa","Cantidad","Precio actual","Precio de coste","Símbolo","Cuenta","Valor de Mercado","Tipo de activo"\n'
+        '"Demo Rounded Bank","EUR","2000","12.50","5.00","SAN:xmce","12345/A999888","25.000 EUR","Acciones"\n',
+        encoding="utf-8",
+    )
+
+    # 4. Multi-account AuditRequest XLSX with summary footer row + placeholder cells + institution_id fallback
+    multi_audit = imports / "AuditRequest_9990001_2026-12-04_2026-12-04.xlsx"
+    _build_synthetic_xlsx(
+        multi_audit,
+        [
+            (
+                "Solicitud de auditoría-9990001",
+                [
+                    ["Report generated 2026-12-04"],
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"],
+                    ["12345/A999888", "EUR", "1,500.50", "28,000.00"],
+                    ["12345/A999889", "USD", "2,250.75", "12,250.75"],
+                    ["12345/A999890", "EUR", "#N/A", "0.00"],
+                    ["Total", "EUR", "3,751.25", "40,250.75"],
+                ],
+            )
+        ],
+    )
+
+    # 5. Transactions XLSX with date1904=True, EU dot date, YYYYMMDD date, dividend withholding tax,
+    #    and huge ignored Bookings tab (must be skipped lazily without tripping limits!)
+    tx_1904 = imports / "Transactions_9990001_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        tx_1904,
+        [
+            (
+                "Transacciones",
+                [
+                    ["Fecha de transacción", "ID de cuenta", "Tipo de transacción", "Evento", "Importe liquidado", "Divisa", "Símbolo del instrumento"],
+                    # date1904 serial 44866 = 1904-01-01 + 44866 days = 2026-11-02
+                    [("A", "n", "44866"), ("B", "s", "12345/A999888"), ("C", "s", "Acción corporativa"), ("D", "s", "Dividendo en efectivo - Retención de impuestos"), ("E", "n", "-45.00"), ("F", "s", "EUR"), ("G", "s", "SAN:xmce")],
+                    [("A", "s", "02.11.2026"), ("B", "s", "12345/A999888"), ("C", "s", "Operación"), ("D", "s", "Compra 10 @ 10.00 EUR"), ("E", "n", "-100.00"), ("F", "s", "EUR"), ("G", "s", "ANA:xmce")],
+                    [("A", "s", "20261103"), ("B", "s", "12345/A999889"), ("C", "s", "Cash Transfer"), ("D", "s", "Deposit"), ("E", "n", "500.00"), ("F", "s", "USD"), ("G", "s", "")],
+                    [("A", "s", "20261104"), ("B", "s", "12345/A999888"), ("C", "s", "Cash Transfer"), ("D", "s", "Deposit"), ("E", "s", "#N/A"), ("F", "s", "EUR"), ("G", "s", "")],
+                ],
+            ),
+            # Ignored detail tab with crafted OOM cell ref that MUST NOT even be read because Bookings is skipped lazily!
+            (
+                "Bookings",
+                [
+                    [("AAAAAAA", "s", "ignored")],
+                ],
+            ),
+        ],
+        date1904=True,
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="local_import",
+        manifest=[
+            {"local_path": str(generic_usd), "filename": generic_usd.name},
+            {"local_path": str(eng_ct), "filename": eng_ct.name, "institution_id": "clicktrade"},
+            {"local_path": str(rounded_ct), "filename": rounded_ct.name, "institution_id": "clicktrade"},
+            {"local_path": str(multi_audit), "filename": multi_audit.name, "institution_id": "clicktrade"},
+            {"local_path": str(tx_1904), "filename": tx_1904.name, "institution_id": "clicktrade"},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 5
+    assert res["needs_review_count"] == 0
+    assert res["errors"] == []
+
+    # source="local_import" MUST NOT mutate clicktrade browser_fallback last_synced_at
+    ct_inst = repo.get_institution("clicktrade")
+    assert ct_inst is not None
+    assert ct_inst["last_synced_at"] is None
+
+    # Generic USD CSV stayed USD under statement_imports (NOT clicktrade / EUR!)
+    generic_acct = repo.get_account("broker_1111")
+    assert generic_acct is not None
+    assert generic_acct["institution_id"] == "statement_imports"
+    assert generic_acct["currency"] == "USD"
+    all_holdings = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
+    assert all_holdings[("broker_1111", "VOO")]["currency"] == "USD"
+    assert all_holdings[("broker_1111", "VOO")]["market_value_local"] == 5000.00
+
+    # Multi-account AuditRequest unified cleanly with Posiciones CSV; no phantom "total" or placeholder account created!
+    acct_eur = repo.get_account("clicktrade_9888")
+    acct_usd = repo.get_account("clicktrade_9889")
+    assert acct_eur is not None and acct_eur["balance_local"] == 1500.50 and acct_eur["currency"] == "EUR"
+    assert acct_usd is not None and acct_usd["balance_local"] == 2250.75 and acct_usd["currency"] == "USD"
+    assert repo.get_account("total") is None
+    assert repo.get_account("clicktrade_9890") is None
+    assert repo.get_account("clicktrade") is None
+
+    # English ClickTrade asset categories and rounded-CSV / zero-price fallbacks
+    assert all_holdings[("clicktrade_9888", "BOND1.DE")]["asset_category"] == "US Fixed Income"
+    assert all_holdings[("clicktrade_9888", "EETF.AS")]["asset_category"] == "Uncategorized"
+    assert all_holdings[("clicktrade_9888", "OPT1.MC")]["asset_category"] == "Options"
+    assert all_holdings[("clicktrade_9888", "OPT2.MC")]["asset_category"] == "Options"
+    # Zero-price cross-currency holding used account EUR value AND EUR cost basis (850.00, NOT USD 1010.00!)
+    assert all_holdings[("clicktrade_9888", "ZPX")]["currency"] == "EUR"
+    assert all_holdings[("clicktrade_9888", "ZPX")]["market_value_local"] == 900.00
+    assert all_holdings[("clicktrade_9888", "ZPX")]["cost_basis_local"] == 850.00
+    assert all_holdings[("clicktrade_9888", "ZPX")]["asset_category"] == "US Equity"
+    # Explicit US MIC (`ZPX:xnas`) valued in EUR fallback must stay "US Equity" across Auto-Categorize & Reset-to-Auto
+    assert repo.reclassify_unlocked_holdings()["updated_count"] == 0
+    repo.set_ticker_category("ZPX", "Tech")
+    assert repo.delete_ticker_category("ZPX", reclassify=True)["new_category"] == "US Equity"
+    # Rounded "25.000 EUR" comma CSV used qty * price = 25000.00 (NOT 25.00!)
+    assert all_holdings[("clicktrade_9888", "SAN.MC")]["market_value_local"] == 25000.00
+
+    # Transactions parsed accurately across date1904, EU dot date, YYYYMMDD, and withholding tax
+    txs_eur = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888"]
+    txs_usd = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9889"]
+    assert len(txs_eur) == 2
+    assert len(txs_usd) == 1
+    tax_tx = next(t for t in txs_eur if t["tx_type"] == "tax")
+    assert tax_tx["booking_date"] == "2026-11-02"
+    assert tax_tx["category"] == "Taxes"
+    assert tax_tx["amount_local"] == -45.00
+    buy_tx = next(t for t in txs_eur if t["tx_type"] == "buy")
+    assert buy_tx["booking_date"] == "2026-11-02"
+    assert txs_usd[0]["booking_date"] == "2026-11-03"
+    assert txs_usd[0]["tx_type"] == "deposit"
+
+    # Non-browser_fallback institution (schwab_api) MUST NOT have last_synced_at mutated by browser_download
+    schwab_csv = imports / "Schwab_XXX612_Positions.csv"
+    schwab_csv.write_text(
+        '"Positions for account Brokerage ...612 as of 12/05/2026"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"VOO","VANGUARD S&P 500 ETF","5","500.00","$2,500.00","$2,000.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+    res_schwab = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(schwab_csv), "filename": schwab_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_schwab["parsed"] == 1
+    schwab_inst = repo.get_institution("schwab_live")
+    assert schwab_inst is not None
+    assert schwab_inst["last_synced_at"] is None
+
+
+def test_clicktrade_xlsx_oom_utf16_corrupt_deflate_and_rich_text_guards(tmp_path: Path) -> None:
+    import zipfile
+
+    repo = LedgerRepository(tmp_path / "xlsx_hardening.db")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Crafted sparse-column OOM attempt (<c r="AAAAAAA1"> and <c r="XFD1">) -> needs_review cleanly
+    oom_xlsx = imports / "oom_cols.xlsx"
+    _build_synthetic_xlsx(
+        oom_xlsx,
+        [("Solicitud de auditoría-1", [[("AAAAAAA", "s", "boom")]])],
+    )
+    xfd_xlsx = imports / "xfd_cols.xlsx"
+    _build_synthetic_xlsx(
+        xfd_xlsx,
+        [("Solicitud de auditoría-1", [[("XFD", "s", "wide")]])],
+    )
+
+    # 2. UTF-16LE DOCTYPE smuggling attempt -> rejected cleanly into needs_review
+    utf16_xxe = imports / "utf16_xxe.xlsx"
+    with zipfile.ZipFile(utf16_xxe, "w") as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE foo [<!ENTITY e "x">]><workbook/>'.encode("utf-16"),
+        )
+        zf.writestr("xl/_rels/workbook.xml.rels", "<Relationships/>")
+
+    # 3. Corrupt deflate stream inside valid ZIP header (raises zlib.error) -> needs_review cleanly (NO errors)
+    corrupt_deflate = imports / "corrupt_deflate.xlsx"
+    _build_synthetic_xlsx(
+        corrupt_deflate,
+        [("Solicitud de auditoría-1", [["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"], ["12345/A999888", "EUR", "100.00", "100.00"]])],
+    )
+    raw_bytes = bytearray(corrupt_deflate.read_bytes())
+    # Corrupt compressed payload bytes inside xl/workbook.xml entry (after 30-byte header + filename)
+    wb_pos = raw_bytes.find(b"xl/workbook.xml")
+    assert wb_pos > 0
+    payload_start = wb_pos + len(b"xl/workbook.xml") + 2
+    for i in range(payload_start, min(payload_start + 12, len(raw_bytes))):
+        raw_bytes[i] ^= 0xFF
+    corrupt_deflate.write_bytes(bytes(raw_bytes))
+
+    # 4. Generic personal spreadsheet with bare "Stocks" column -> MUST NOT falsely match ClickTrade Audit Balance
+    generic_stocks = imports / "personal_portfolio.xlsx"
+    _build_synthetic_xlsx(
+        generic_stocks,
+        [("Portfolio", [["Account", "Currency", "Cash", "Stocks"], ["MyBroker", "USD", "500.00", "10000.00"]])],
+    )
+
+    # 5. Rich-text sharedStrings (<r><t>) with phonetic ruby (<rPh><t>) that MUST be excluded
+    rich_audit = imports / "AuditRequest_9990003_2026-12-05_2026-12-05.xlsx"
+    with zipfile.ZipFile(rich_audit, "w") as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Audit Request-9990003" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<si><r><t>Account </t></r><r><t>ID</t></r><rPh><t>PHONETIC_NOISE</t></rPh></si>"
+            "<si><t>Account Currency</t></si>"
+            "<si><t>Cash</t></si>"
+            "<si><t>Total Equity</t></si>"
+            "<si><t>88800/C777666</t></si>"
+            "<si><t>EUR</t></si>"
+            "</sst>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c></row>'
+            '<row r="2"><c r="A2" t="s"><v>4</v></c><c r="B2" t="s"><v>5</v></c><c r="C2"><v>775.40</v></c><c r="D2"><v>5775.40</v></c></row>'
+            "</sheetData></worksheet>",
+        )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(oom_xlsx), "filename": oom_xlsx.name},
+            {"local_path": str(xfd_xlsx), "filename": xfd_xlsx.name},
+            {"local_path": str(utf16_xxe), "filename": utf16_xxe.name},
+            {"local_path": str(corrupt_deflate), "filename": corrupt_deflate.name},
+            {"local_path": str(generic_stocks), "filename": generic_stocks.name},
+            {"local_path": str(rich_audit), "filename": rich_audit.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 1
+    assert res["needs_review_count"] == 5
+    assert res["errors"] == []
+    acct = repo.get_account("clicktrade_7666")
+    assert acct is not None
+    assert acct["balance_local"] == 775.40
+    assert acct["balance_as_of"] == "2026-12-05"
+
+
+def test_clicktrade_loop2_regressions_dup_headers_placeholders_subaccounts_and_truncation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zipfile
+
+    from financial_planner.connectors.gdrive_statements import sha256_file
+
+    repo = LedgerRepository(tmp_path / "ct_loop2.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Duplicate "Divisa" column in Transactions XLSX (first column EUR must win over second blank/USD column!),
+    #    non-numeric "Pending" amount skipped, footer "Total as of 2026-12-06" rejected, multi-currency sub-accounts separated
+    tx_dup = imports / "Transactions_9990004_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        tx_dup,
+        [
+            (
+                "Transacciones",
+                [
+                    [
+                        "Fecha de transacción",
+                        "ID de cuenta",
+                        "Tipo de transacción",
+                        "Evento",
+                        "Importe liquidado",
+                        "Divisa",
+                        "Instrumento",
+                        "Símbolo del instrumento",
+                        "Divisa",
+                    ],
+                    # First Divisa=EUR, second Divisa=USD -> MUST keep EUR!
+                    ["46328", "12345/999888EUR", "Operar", "Venta -10 @ 20.00 USD", "180.00", "EUR", "Demo US Tech", "AAPL:xnas", "USD"],
+                    # First Divisa=USD, second Divisa="" -> MUST keep USD!
+                    ["46328", "12345/999888USD", "Transferencia de efectivo", "Depósito", "500.00", "USD", "", "", ""],
+                    # Non-numeric text amount -> MUST be skipped (not 0.00 tx!)
+                    ["46328", "12345/999888EUR", "Operar", "Compra 5 @ 10.00 EUR", "Pending", "EUR", "Demo Spain", "ANA:xmce", "EUR"],
+                    # Footer row with date embedded in prose + blank account -> MUST be rejected by anchored date parser!
+                    ["Total as of 2026-12-06", "", "Operar", "Total", "680.00", "EUR", "", "", ""],
+                ],
+            )
+        ],
+    )
+
+    # 2. Multi-currency AuditRequest sub-accounts sharing last 4 digits (999888EUR vs 999888USD) + non-numeric cash skipped
+    audit_sub = imports / "AuditRequest_9990004_2026-12-05_2026-12-05.xlsx"
+    _build_synthetic_xlsx(
+        audit_sub,
+        [
+            (
+                "Solicitud de auditoría-9990004",
+                [
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"],
+                    ["12345/999888EUR", "EUR", "1,200.00", "11,200.00"],
+                    ["12345/999888USD", "USD", "3,400.50", "8,400.50"],
+                    ["12345/999888GBP", "GBP", "Unavailable", "0.00"],
+                ],
+            )
+        ],
+    )
+
+    # 3. ClickTrade CSV:
+    #    - Placeholder "–" in Símbolo falls back to ISIN (and summary row with "–" + blank ISIN skipped)
+    #    - Semicolon-delimited rounded "Valor de Mercado" ("25.000 EUR") uses qty*price
+    #    - Cross-currency USD Option in EUR account preserves contract-scaled Valor de mercado (EUR)
+    ct_csv = imports / "Posiciones_06-dic.-2026_edge.csv"
+    ct_csv.write_text(
+        '"Instrumento";"Divisa";"Cantidad";"Precio actual";"Valor de mercado (EUR)";"Valor original (EUR)";"Precio de coste";"Símbolo";"Cuenta";"ISIN";"Tipo de activo"\n'
+        '"Summary Row";"EUR";"100";"0";"0";"0";"0";"–";"12345/999888EUR";"–";"Acciones"\n'
+        '"Demo Euro Fund";"EUR";"10";"50.00";"500.00";"450.00";"45.00";"–";"12345/999888EUR";"ES0123456789";"Fondos"\n'
+        '"Demo US Call Option";"USD";"2";"5.00";"900.00";"700.00";"3.50";"OPTU:xcbo";"12345/999888EUR";"US9999999999";"Opciones sobre acciones"\n',
+        encoding="utf-8",
+    )
+    ct_semi_rounded = imports / "Posiciones_06-dic.-2026_semi_rounded.csv"
+    ct_semi_rounded.write_text(
+        '"Instrumento";"Divisa";"Cantidad";"Precio actual";"Precio de coste";"Símbolo";"Cuenta";"Valor de Mercado";"Tipo de activo"\n'
+        '"Demo Semi Bank";"EUR";"2000";"12,50";"5,00";"BBVA:xmce";"12345/999888EUR";"25.000 EUR";"Acciones"\n',
+        encoding="utf-8",
+    )
+
+    # 4. Non-ClickTrade CSV with both "Investment Category" and "Asset Type" MUST preserve "Investment Category"
+    generic_cat = imports / "generic_cat_priority.csv"
+    generic_cat.write_text(
+        "Symbol,Name,Quantity,Price,Market Value,Investment Category,Asset Type\n"
+        "VOO,Vanguard S&P 500,5,500.00,2500.00,S&P 500,ETF\n",
+        encoding="utf-8",
+    )
+
+    # 5. Security/fallback cases that MUST route to needs_review with ZERO errors:
+    #    (a) Generic spreadsheet with bare ["Account", "Currency", "Cash", "Total Equity"]
+    generic_equity_xlsx = imports / "personal_net_worth.xlsx"
+    _build_synthetic_xlsx(
+        generic_equity_xlsx,
+        [("Summary", [["Account", "Currency", "Cash", "Total Equity"], ["Checking", "USD", "500.00", "2500.00"]])],
+    )
+    #    (b) Path traversal in workbook.xml.rels (Target="../../etc/passwd")
+    traversal_xlsx = imports / "rels_traversal.xlsx"
+    with zipfile.ZipFile(traversal_xlsx, "w") as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Audit Request-1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../../etc/passwd"/>'
+            "</Relationships>",
+        )
+    #    (c) Truncated deflate stream inside valid ZIP central directory (raises EOFError in ZipExtFile)
+    truncated_xlsx = imports / "truncated_stream.xlsx"
+    _build_synthetic_xlsx(
+        truncated_xlsx,
+        [("Audit Request-1", [["Account ID", "Account Currency", "Cash", "Total Equity"], ["12345/A999888", "EUR", "100.00", "100.00"]])],
+    )
+    # Re-pack with truncated compressed data size mismatch to trigger EOFError / BadZipFile cleanly
+    with zipfile.ZipFile(truncated_xlsx, "r") as zin:
+        wb_raw = zin.read("xl/workbook.xml")
+    with zipfile.ZipFile(truncated_xlsx, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("xl/workbook.xml", wb_raw)
+    trunc_bytes = bytearray(truncated_xlsx.read_bytes())
+    # Chop compressed stream bytes while updating nothing -> triggers BadZipFile/EOFError cleanly
+    truncated_xlsx.write_bytes(bytes(trunc_bytes[: len(trunc_bytes) // 2]))
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(tx_dup), "filename": tx_dup.name, "institution_id": "clicktrade"},
+            {"local_path": str(audit_sub), "filename": audit_sub.name, "institution_id": "clicktrade"},
+            {"local_path": str(ct_csv), "filename": ct_csv.name, "institution_id": "clicktrade"},
+            {"local_path": str(ct_semi_rounded), "filename": ct_semi_rounded.name, "institution_id": "clicktrade"},
+            {"local_path": str(generic_cat), "filename": generic_cat.name, "account_id": "gen_cat_acct"},
+            {"local_path": str(generic_equity_xlsx), "filename": generic_equity_xlsx.name},
+            {"local_path": str(traversal_xlsx), "filename": traversal_xlsx.name},
+            {"local_path": str(truncated_xlsx), "filename": truncated_xlsx.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 5
+    assert res["needs_review_count"] == 3
+    assert res["errors"] == []
+
+    # Multi-currency sub-accounts stayed distinct and did not overwrite each other
+    eur_acct = repo.get_account("clicktrade_9888_eur")
+    usd_acct = repo.get_account("clicktrade_9888_usd")
+    assert eur_acct is not None and eur_acct["currency"] == "EUR" and eur_acct["balance_local"] == 1200.00
+    assert eur_acct["name"] == "ClickTrade EUR (...9888)"
+    assert usd_acct is not None and usd_acct["currency"] == "USD" and usd_acct["balance_local"] == 3400.50
+    assert usd_acct["name"] == "ClickTrade USD (...9888)"
+    assert repo.get_account("clicktrade_9888_gbp") is None
+
+    # Duplicate "Divisa" column kept first column (EUR on sell, USD on deposit), and footer/Pending skipped
+    eur_txs = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888_eur"]
+    usd_txs = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888_usd"]
+    assert len(eur_txs) == 1 and eur_txs[0]["currency"] == "EUR" and eur_txs[0]["amount_local"] == 180.00
+    assert len(usd_txs) == 1 and usd_txs[0]["currency"] == "USD" and usd_txs[0]["amount_local"] == 500.00
+
+    # Placeholder "–" fell back to ISIN, summary skipped, semicolon rounded "25.000 EUR" = 25000, cross-ccy option = 900 EUR
+    by_key = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
+    assert ("clicktrade_9888_eur", "–") not in by_key
+    assert ("clicktrade_9888_eur", "ES0123456789") in by_key
+    assert by_key[("clicktrade_9888_eur", "BBVA.MC")]["market_value_local"] == 25000.00
+    assert by_key[("clicktrade_9888_eur", "OPTU")]["asset_category"] == "Options"
+    assert by_key[("clicktrade_9888_eur", "OPTU")]["currency"] == "EUR"
+    assert by_key[("clicktrade_9888_eur", "OPTU")]["market_value_local"] == 900.00
+    assert by_key[("clicktrade_9888_eur", "OPTU")]["cost_basis_local"] == 700.00
+    # Generic CSV preserved Investment Category ("S&P 500") ahead of Asset Type ("ETF")
+    assert by_key[("gen_cat_acct", "VOO")]["asset_category"] == "S&P 500"
+
+    # 6. MIME-only XLSX re-evaluation from needs_review (no .xlsx file extension)
+    mime_only = imports / "clicktrade_audit_blob"
+    _build_synthetic_xlsx(
+        mime_only,
+        [("Audit Request-9990005", [["Account ID", "Account Currency", "Cash", "Total Equity"], ["77700/D112233", "EUR", "610.00", "5610.00"]])],
+    )
+    ooxml_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "filename": mime_only.name,
+            "mime_type": ooxml_mime,
+            "file_hash_sha256": sha256_file(mime_only),
+            "status": "needs_review",
+            "raw_preview_text": "[Binary file; manual review]",
+        }
+    )
+    # Re-ingest omitting mime_type from the manifest — stored existing_mime MUST still dispatch to clicktrade_xlsx!
+    re_mime = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(mime_only), "filename": mime_only.name}],
+        allowed_root=imports,
+    )
+    assert re_mime["parsed"] == 1
+    assert re_mime["needs_review_count"] == 0
+    mime_acct = repo.get_account("clicktrade_2233")
+    assert mime_acct is not None and mime_acct["balance_local"] == 610.00
+
+    # 7. Genuine EOFError from ZipExtFile.read() (truncated deflate stream) routes cleanly to needs_review with errors == []
+    eof_xlsx = imports / "eof_deflate.xlsx"
+    _build_synthetic_xlsx(
+        eof_xlsx,
+        [("Audit Request-9990006", [["Account ID", "Account Currency", "Cash", "Total Equity"], ["77700/D998877", "EUR", "100.00", "100.00"]])],
+    )
+
+    def _raise_eof(self: Any, n: int = -1) -> bytes:
+        raise EOFError("truncated deflate stream")
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", _raise_eof)
+    eof_res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(eof_xlsx), "filename": eof_xlsx.name}],
+        allowed_root=imports,
+    )
+    assert eof_res["parsed"] == 0
+    assert eof_res["needs_review_count"] == 1
+    assert eof_res["errors"] == []
+
+
+def test_clicktrade_loop3_regressions_options_bonds_cash_placeholder_and_xlsx_numbers(tmp_path: Path) -> None:
+    import asyncio
+
+    from financial_planner.connectors.market_data import MarketDataConnector
+
+    repo = LedgerRepository(tmp_path / "ct_loop3.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Same-currency EUR Option + EUR Bond + USD Bond in EUR ClickTrade CSV:
+    #    - Cost basis must come from Valor original (EUR) (NOT 100x off via Precio de coste * qty!)
+    #    - market_price_local must be mv_local / qty so MarketDataConnector carry-forward preserves exact value
+    #    - Standalone USD sub-account (12345/999888 USD) keeps account currency = USD
+    ct_deriv = imports / "Posiciones_06-dic.-2026_derivs.csv"
+    ct_deriv.write_text(
+        '"Instrumento","Divisa","Cantidad","Precio actual","Valor de mercado (EUR)","Valor original (EUR)","Precio de coste","Símbolo","Cuenta","Tipo de activo"\n'
+        '"Demo Euro Call","EUR","2","5.00","1000.00","700.00","3.50","EOPT:xmce","12345/A999888","Opciones sobre acciones"\n'
+        '"Demo Euro Bond","EUR","10000","98.50","9850.00","9700.00","97.00","EBOND:xetr","12345/A999888","Bonos"\n'
+        '"Demo US Bond","USD","10000","98.50","8954.55","8800.00","97.00","UBOND:xnys","12345/A999888","Bonos"\n'
+        '"Demo Spain Equity","EUR","10","20.00","200.00","150.00","15.00","ANA:xmce","12345/A999888","Acciones"\n'
+        '"Demo US Stock Sub","USD","5","100.00","454.55","400.00","80.00","AAPL:xnas","12345/999888 USD","Acciones"\n',
+        encoding="utf-8",
+    )
+
+    # 2. Brokerage CSV cash sweep row with placeholder Symbol="--" MUST NOT be dropped!
+    cash_placeholder_csv = imports / "broker_cash_placeholder.csv"
+    cash_placeholder_csv.write_text(
+        '"Symbol","Description","Quantity","Price","Market Value","Asset Type"\n'
+        '"VOO","Vanguard S&P 500","5","500.00","$2,500.00","Equity"\n'
+        '"--","Cash Sweep","--","--","$1,200.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+
+    # 3. ClickTrade XLSX numeric edge cases: scientific notation (-1.42E-14, 1.5E+06), CHF currency, malformed "1.2.3", invalid "#N/A" currency
+    sci_audit = imports / "AuditRequest_9990007_2026-12-06_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        sci_audit,
+        [
+            (
+                "Solicitud de auditoría-9990007",
+                [
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"],
+                    ["12345/A999881", "EUR", "-1.4210854715202004E-14", "1000.00"],
+                    ["12345/A999882", "CHF", "100.00 CHF", "100.00"],
+                    ["12345/A999883", "EUR", "1.5E+03", "1500.00"],
+                    ["12345/A999884", "EUR", "1.2.3", "100.00"],
+                    ["12345/999885USD", "#N/A", "250.00", "250.00"],
+                ],
+            )
+        ],
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(ct_deriv), "filename": ct_deriv.name, "institution_id": "clicktrade"},
+            {"local_path": str(cash_placeholder_csv), "filename": cash_placeholder_csv.name, "account_id": "sweep_acct"},
+            {"local_path": str(sci_audit), "filename": sci_audit.name, "institution_id": "clicktrade"},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 3
+    assert res["needs_review_count"] == 0
+    assert res["errors"] == []
+
+    by_key = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
+    # EUR Option & Bonds: exact cost_basis_local AND per-unit market_price_local
+    eopt = by_key[("clicktrade_9888", "EOPT.MC")]
+    assert eopt["market_value_local"] == 1000.00
+    assert eopt["cost_basis_local"] == 700.00
+    assert abs(eopt["market_price_local"] - 500.0) < 1e-6
+    assert eopt["raw_asset_class"] == "OPT"
+    assert eopt["source_category"] is None
+
+    ebond = by_key[("clicktrade_9888", "EBOND.DE")]
+    assert ebond["market_value_local"] == 9850.00
+    assert ebond["cost_basis_local"] == 9700.00
+    assert abs(ebond["market_price_local"] - 0.985) < 1e-6
+    assert ebond["raw_asset_class"] == "BOND"
+
+    ubond = by_key[("clicktrade_9888", "UBOND")]
+    assert ubond["currency"] == "EUR"
+    assert ubond["market_value_local"] == 8954.55
+    assert ubond["cost_basis_local"] == 8800.00
+    assert abs(ubond["market_price_local"] - 0.895455) < 1e-6
+    assert ubond["raw_asset_class"] == "BOND"
+
+    # Carrying forward unquoted bonds during MarketDataConnector.sync() MUST preserve ~9,850 and ~8,954.55 (NOT 985,000!)
+    # AND preserve raw_asset_class so Reset-to-Auto restores Options / US Fixed Income cleanly.
+    md = MarketDataConnector(
+        benchmarks=[],
+        price_fetcher=lambda sym: 1.10 if sym == "EURUSD=X" else (21.0 if sym == "ANA.MC" else None),
+    )
+    asyncio.run(md.sync({"id": "market_data_global", "connector_type": "market_data"}, repo, force=True))
+    after_md = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
+    assert abs(after_md[("clicktrade_9888", "EBOND.DE")]["market_value_local"] - 9850.00) < 0.05
+    assert abs(after_md[("clicktrade_9888", "UBOND")]["market_value_local"] - 8954.55) < 0.05
+    assert after_md[("clicktrade_9888", "EOPT.MC")]["raw_asset_class"] == "OPT"
+    assert after_md[("clicktrade_9888", "EBOND.DE")]["raw_asset_class"] == "BOND"
+    repo.set_ticker_category("EOPT.MC", "Tech")
+    repo.set_ticker_category("EBOND.DE", "Cash")
+    assert repo.delete_ticker_category("EOPT.MC", reclassify=True)["new_category"] == "Options"
+    assert repo.delete_ticker_category("EBOND.DE", reclassify=True)["new_category"] == "US Fixed Income"
+
+    # Standalone space-separated USD sub-account got USD account currency
+    sub_usd = repo.get_account("clicktrade_9888_usd")
+    assert sub_usd is not None and sub_usd["currency"] == "USD"
+
+    # Placeholder "--" cash sweep row was NOT dropped
+    sweep_acct = repo.get_account("sweep_acct")
+    assert sweep_acct is not None and sweep_acct["balance_local"] == 1200.00
+
+    # XLSX scientific notation (clamped positive zero), CHF, malformed "1.2.3" rejection, and #N/A currency fallback
+    import math
+
+    a1 = repo.get_account("clicktrade_9881")
+    a2 = repo.get_account("clicktrade_9882")
+    a3 = repo.get_account("clicktrade_9883")
+    a5 = repo.get_account("clicktrade_9885_usd")
+    assert a1 is not None and a1["balance_local"] == 0.0 and math.copysign(1.0, a1["balance_local"]) > 0
+    assert a2 is not None and a2["currency"] == "CHF" and a2["balance_local"] == 100.00
+    assert a3 is not None and a3["balance_local"] == 1500.00
+    assert repo.get_account("clicktrade_9884") is None  # malformed "1.2.3" skipped!
+    assert a5 is not None and a5["currency"] == "USD" and a5["balance_local"] == 250.00
+
+
+def test_clicktrade_loop4_regressions_bond_etf_leading_zero_and_xlsx_edge_guards(tmp_path: Path) -> None:
+    import asyncio
+
+    from financial_planner.connectors.market_data import MarketDataConnector
+    from financial_planner.connectors.statement_parsers.broker_csv_ofx import mask_clicktrade_account_id
+
+    repo = LedgerRepository(tmp_path / "ct_loop4.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. USD Bond ETF in EUR ClickTrade account + EUR Bond ETF without Valor original + REIT-named individual bond
+    #    + leading-zero "0.500 EUR" value + placeholder Divisa="–"
+    ct_etf = imports / "Posiciones_06-dic.-2026_bond_etf.csv"
+    ct_etf.write_text(
+        '"Instrumento","Divisa","Cantidad","Precio actual","Valor de mercado (EUR)","Valor original (EUR)","Precio de coste","Símbolo","Cuenta","Tipo de activo"\n'
+        '"Vanguard Total Bond Market ETF","USD","100","75.00","6818.18","6500.00","71.50","BND:xnas","12345/A999888","Productos cotizados (ETF, ETC, ETN)"\n'
+        '"iShares Core Euro Govt Bond UCITS ETF","EUR","50","100.00","5000.00","","95.00","EGBE:xetr","12345/A999888","ETF"\n'
+        '"Demo REIT Corp 5% 2029","EUR","10000","98.00","9800.00","9600.00","96.00","RBND:xetr","12345/A999888","Bonos"\n'
+        '"Demo Micro Cap","–","1","0","0.500 EUR","","","MCAP:xmce","12345/A999888","Acciones"\n',
+        encoding="utf-8",
+    )
+
+    # 2. US non-ClickTrade CSV with 3-decimal "1.500 USD" MUST stay 1.50 (NOT 1500.0!)
+    us_three_dec = imports / "us_three_dec.csv"
+    us_three_dec.write_text(
+        "Symbol,Name,Quantity,Price,Market Value\n"
+        "PENNY,Demo Micro US,1,1.500,1.500 USD\n",
+        encoding="utf-8",
+    )
+
+    # 3. ClickTrade XLSX with placeholder account "–" and embedded currency "12EUR34" MUST be skipped cleanly
+    edge_audit = imports / "AuditRequest_9990008_2026-12-06_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        edge_audit,
+        [
+            (
+                "Solicitud de auditoría-9990008",
+                [
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"],
+                    ["12345/A999888", "EUR", "500.00", "25000.00"],
+                    ["–", "EUR", "9999.00", "9999.00"],
+                    ["12345/A999889", "EUR", "12EUR34", "1234.00"],
+                ],
+            )
+        ],
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(ct_etf), "filename": ct_etf.name, "institution_id": "clicktrade"},
+            {"local_path": str(us_three_dec), "filename": us_three_dec.name, "account_id": "us_micro"},
+            {"local_path": str(edge_audit), "filename": edge_audit.name, "institution_id": "clicktrade"},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 3
+    assert res["needs_review_count"] == 0
+    assert res["errors"] == []
+
+    by_key = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
+
+    # USD Bond ETF stayed in USD with USD cost basis and ZERO FX double-multiplication after MarketDataConnector.sync()!
+    bnd = by_key[("clicktrade_9888", "BND")]
+    assert bnd["asset_category"] == "US Fixed Income"
+    assert bnd["currency"] == "USD"
+    assert bnd["market_value_local"] == 7500.00
+    assert bnd["cost_basis_local"] == 7150.00
+
+    # EUR Bond ETF without Valor original kept commission-adjusted cost_basis_local from Precio de coste
+    egbe = by_key[("clicktrade_9888", "EGBE.DE")]
+    assert egbe["asset_category"] == "US Fixed Income"
+    assert egbe["cost_basis_local"] == 4750.00
+
+    # Individual bond whose name contains "REIT" still stayed contract-scaled (NOT 100x inflated!)
+    rbnd = by_key[("clicktrade_9888", "RBND.DE")]
+    assert rbnd["market_value_local"] == 9800.00
+    assert rbnd["cost_basis_local"] == 9600.00
+    assert abs(rbnd["market_price_local"] - 0.98) < 1e-6
+
+    # Leading-zero "0.500 EUR" stayed 0.50 (NOT 500.0) and placeholder Divisa="–" fell back to EUR
+    mcap = by_key[("clicktrade_9888", "MCAP.MC")]
+    assert mcap["currency"] == "EUR"
+    assert mcap["market_value_local"] == 0.50
+
+    # US 3-decimal "1.500 USD" stayed 1.50 (NOT 1500.0)
+    penny = by_key[("us_micro", "PENNY")]
+    assert penny["market_value_local"] == 1.50
+
+    # MarketDataConnector.sync() refreshes BND in USD accurately (~$7,600 USD, NOT EUR-multiplied!)
+    md = MarketDataConnector(
+        benchmarks=[],
+        price_fetcher=lambda sym: 1.10 if sym == "EURUSD=X" else (76.0 if sym == "BND" else None),
+    )
+    asyncio.run(md.sync({"id": "market_data_global", "connector_type": "market_data"}, repo, force=True))
+    after_md = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
+    assert after_md[("clicktrade_9888", "BND")]["currency"] == "USD"
+    assert after_md[("clicktrade_9888", "BND")]["market_value_usd"] == 7600.00
+    assert abs(after_md[("clicktrade_9888", "RBND.DE")]["market_value_local"] - 9800.00) < 0.05
+
+    # Placeholder "–" account row and embedded "12EUR34" row were skipped cleanly
+    assert repo.get_account("clicktrade_9888")["balance_local"] == 500.00  # type: ignore[index]
+    assert repo.get_account("clicktrade") is None
+    assert repo.get_account("clicktrade_account") is None
+    assert repo.get_account("clicktrade_9889") is None
+
+    # 4-digit account with trailing currency tag does not double-append "_usd"
+    assert mask_clicktrade_account_id("9888USD") == "9888usd"
+
+    # Placeholder Account="--" in CSV falls back to default_account_id (not acc_id="--"),
+    # and Transactions XLSX summary footer with valid date + Evento="Total" is skipped cleanly
+    placeholder_acct_csv = imports / "placeholder_acct.csv"
+    placeholder_acct_csv.write_text(
+        "Account,Symbol,Quantity,Price,Market Value\n"
+        "--,VTI,2,300.00,600.00\n",
+        encoding="utf-8",
+    )
+    footer_tx_xlsx = imports / "Transactions_9990009_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        footer_tx_xlsx,
+        [
+            (
+                "Transacciones",
+                [
+                    ["Fecha de transacción", "ID de cuenta", "Tipo de transacción", "Evento", "Importe liquidado", "Divisa"],
+                    ["2026-12-06", "12345/A999888", "Transferencia de efectivo", "Depósito", "100.00", "EUR"],
+                    ["2026-12-06", "", "Total", "Total", "100.00", "EUR"],
+                ],
+            )
+        ],
+    )
+    nit_res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(placeholder_acct_csv), "filename": placeholder_acct_csv.name, "account_id": "fallback_acct"},
+            {"local_path": str(footer_tx_xlsx), "filename": footer_tx_xlsx.name, "institution_id": "clicktrade"},
+        ],
+        allowed_root=imports,
+    )
+    assert nit_res["parsed"] == 2
+    assert repo.get_account("--") is None
+    assert repo.get_account("fallback_acct") is not None
+    assert repo.get_account("clicktrade") is None
+    assert len([t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888"]) == 1
+
+
+def test_clicktrade_pr22_review_comment_regressions(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "ct_pr22.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "saxo",
+            "name": "Saxo Bank",
+            "connector_type": "browser_fallback",
+            "country_group": "EU",
+            "require_vpn_match": False,
+        }
+    )
+    imports = tmp_path / "imports"
+    saxo_dir = imports / "manual" / "saxo"
+    saxo_dir.mkdir(parents=True)
+
+    # 1. Generic English broker CSVs (Current Price + Market Value (USD), Instrument + Cost Price)
+    #    MUST NOT be detected as clicktrade_csv or attached to clicktrade!
+    gen_curr = imports / "generic_curr_price.csv"
+    gen_curr.write_text(
+        "Symbol,Quantity,Current Price,Market Value (USD),Account\n"
+        "VOO,10,500.00,5000.00,ACCT-99881122\n",
+        encoding="utf-8",
+    )
+    gen_inst = imports / "generic_instrument_cost.csv"
+    gen_inst.write_text(
+        "Instrument,Symbol,Quantity,Cost Price,Market Value (USD),Account\n"
+        "Demo ETF,VTI,5,250.00,1500.00,ACCT-99883344\n",
+        encoding="utf-8",
+    )
+
+    # 2. Saxo-format files saved under imports/manual/saxo/ MUST attach to `saxo` (NOT `clicktrade`!)
+    #    and update `saxo` freshness while leaving `clicktrade` untouched!
+    saxo_audit = saxo_dir / "AuditRequest_9990010_2026-12-06_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_audit,
+        [
+            (
+                "Solicitud de auditoría-9990010",
+                [
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"],
+                    # Repeated rows for same masked account -> MUST sum (1000 + 500 = 1500), plus rounded EU text cells!
+                    ["12345/A999111", "EUR", "1.000 EUR", "10000.00"],
+                    ["12345/A999111", "EUR", "500.00", "5000.00"],
+                    # Mismatched currency duplicate row -> skipped with warning, does NOT add USD to EUR!
+                    ["12345/A999111", "USD", "999.00", "999.00"],
+                    # Rounded EU thousands text cell ("25.000 EUR" -> 25000.0, NOT 25.0!)
+                    ["12345/A999222", "EUR", "25.000 EUR", "25000.00"],
+                    # Multi-dot EU thousands ("1.250.000" -> 1250000.0) & leading-zero ("0.500 EUR" -> 0.5)
+                    ["12345/A999333", "EUR", "1.250.000", "1250000.00"],
+                    ["12345/A999444", "EUR", "0.500 EUR", "0.50"],
+                    # Negative EU-thousands variants & malformed double-sign / sign-with-parens rejection
+                    ["12345/A999555", "EUR", "-EUR 1.000", "-1000.00"],
+                    ["12345/A999666", "EUR", "(2.000 EUR)", "-2000.00"],
+                    ["12345/A999777", "EUR", "(-2.000 EUR)", "-2000.00"],
+                    ["12345/A999888", "EUR", "--100.00", "-100.00"],
+                    ["12345/A999778", "EUR", "+(2.000 EUR)", "-2000.00"],
+                    ["12345/A999779", "EUR", "-(2.000 EUR)", "-2000.00"],
+                ],
+            )
+        ],
+    )
+
+    # Customized English Saxo Positions CSV omitting BOTH L/S and Original value inside lowercase `saxobank` folder
+    # with a brand-new account (12345/A999193) AND existing account (12345/A999111) -> MUST resolve to `saxo`!
+    saxo_lower_dir = imports / "manual" / "saxobank"
+    saxo_lower_dir.mkdir(parents=True)
+    saxo_pos = saxo_lower_dir / "Positions_06-Dec-2026_minimal.csv"
+    saxo_pos.write_text(
+        "Exported from SaxoTrader\n\n"
+        '"Instrument","Currency","Amount","Current price","Market value (EUR)","Cost price","Symbol","Account","Asset type"\n'
+        '"Demo Euro Stock","EUR","10","100.00","1000.00","80.00","ANA:xmce","12345/A999111","Stocks"\n'
+        '"Demo Brand New SaxoBank","EUR","5","50.00","250.00","40.00","SAN:xmce","12345/A999193","Stocks"\n',
+        encoding="utf-8",
+    )
+    # CamelCase `SaxoBank` folder (in separate subdir so case-insensitive Windows/macOS filesystems keep both)
+    saxo_camel_dir = imports / "camel" / "SaxoBank"
+    saxo_camel_dir.mkdir(parents=True)
+    saxo_camel_pos = saxo_camel_dir / "Positions_06-Dec-2026_camel.csv"
+    saxo_camel_pos.write_text(
+        '"Instrument","Currency","Amount","Current price","Market value (EUR)","Symbol","Account"\n'
+        '"Demo Camel Stock","EUR","4","25.00","100.00","ELE:xmce","12345/A999192"\n',
+        encoding="utf-8",
+    )
+    # Unrelated word `saxophone` MUST NOT trigger Saxo/ClickTrade profile or institution
+    non_saxo_csv = imports / "saxophone_positions.csv"
+    non_saxo_csv.write_text(
+        "Symbol,Quantity,Current Price,Market Value (USD),Account\n"
+        "SPY,2,500.00,1000.00,ACCT-99885566\n",
+        encoding="utf-8",
+    )
+    # Non-positions dividend/cash CSV inside imports/manual/saxo/ with "Amount" and NO price/value col
+    # MUST NOT fabricate phantom holdings (must route cleanly to needs_review!)
+    saxo_non_pos_csv = saxo_dir / "CashDividends_2026.csv"
+    saxo_non_pos_csv.write_text(
+        "Value Date,Account,Instrument,Symbol,Event,Currency,Amount\n"
+        "2026-12-01,12345/A999111,Demo US Corp,AAPL:xnas,Cash Dividend,USD,125.00\n",
+        encoding="utf-8",
+    )
+    # Saxo-compound filename directly inside imports/ MUST resolve via filename stem to `saxo` (not `clicktrade`)
+    saxo_named_audit = imports / "SaxoTraderGO_AuditRequest_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_named_audit,
+        [
+            (
+                "Audit Request-9990012",
+                [
+                    ["Account ID", "Account Currency", "Cash", "Total Equity"],
+                    ["12345/A999195", "EUR", "325.00", "325.00"],
+                ],
+            )
+        ],
+    )
+
+    # 3. Transactions XLSX with BOTH "Divisa" (USD instrument currency) AND "Divisa de la cuenta" (EUR settlement)
+    #    plus unrecognized corporate-action events ("Cash Merger" +1200, "Reorganización" -25),
+    #    cash-in-lieu ("sell"), Transactions-first account creation, and blank Divisa de la cuenta + sub-account tag
+    saxo_tx = saxo_dir / "Transactions_9990010_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_tx,
+        [
+            (
+                "Transacciones",
+                [
+                    [
+                        "Fecha de transacción",
+                        "ID de cuenta",
+                        "Tipo de transacción",
+                        "Evento",
+                        "Importe liquidado",
+                        "Divisa",
+                        "Divisa de la cuenta",
+                        "Instrumento",
+                        "Símbolo del instrumento",
+                    ],
+                    # Sold AAPL (USD instrument) settled in EUR account -> MUST book as 180.00 EUR and keep account EUR!
+                    ["46328", "12345/A999111", "Operar", "Venta -1 @ 200.00 USD", "180.00", "USD", "EUR", "Demo US Corp", "AAPL:xnas"],
+                    # Unrecognized corporate action cash -> neutral `corporate_action` (neither dividend nor TWR deposit/withdrawal!)
+                    ["46328", "12345/A999111", "Corporate Action", "Cash Merger", "1200.00", "EUR", "EUR", "Demo Target SA", "ANA:xmce"],
+                    ["46328", "12345/A999111", "Acción corporativa", "Reorganización", "-25.00", "EUR", "EUR", "Demo Target SA", "ANA:xmce"],
+                    ["46328", "12345/A999111", "Corporate Action", "Cash in Lieu", "15.50", "EUR", "EUR", "Demo SpinCo", "ANA:xmce"],
+                    ["46328", "12345/A999111", "Acción corporativa", "Pago de fracción", "12.25", "EUR", "EUR", "Demo SpinCo", "ANA:xmce"],
+                    # Spanish stock split ("Fraccionamiento") MUST stay corporate_action (NOT match "fraccion" -> sell!)
+                    ["46328", "12345/A999111", "Acción corporativa", "Fraccionamiento 2:1", "0.00", "EUR", "EUR", "Demo Split SA", "ANA:xmce"],
+                    # Unknown top-level transaction type -> neutral `other` / `Uncategorized`
+                    ["46328", "12345/A999111", "Ajuste administrativo", "Manual Credit", "10.00", "EUR", "EUR", "", ""],
+                    # Blank Divisa de la cuenta on existing EUR non-tagged account -> uses known EUR currency (NOT USD!)
+                    ["46328", "12345/A999111", "Operar", "Venta -1 @ 20.00 USD", "18.00", "USD", "", "Demo US Corp", "AAPL:xnas"],
+                    # Brand-new Transactions-first account where Row 1 has blank Divisa de la cuenta and Row 2 has EUR -> both book EUR!
+                    ["46328", "12345/A999199", "Operar", "Venta -1 @ 100.00 USD", "90.00", "USD", "", "Demo US Corp", "AAPL:xnas"],
+                    ["46329", "12345/A999199", "Operar", "Venta -1 @ 100.00 USD", "91.00", "USD", "EUR", "Demo US Corp", "AAPL:xnas"],
+                    # Blank Divisa de la cuenta on row with sub-account currency tag -> prefers EUR tag over generic USD!
+                    ["46328", "12345/999198EUR", "Operar", "Venta -1 @ 50.00 USD", "45.00", "USD", "", "Demo US Corp", "AAPL:xnas"],
+                ],
+            )
+        ],
+    )
+
+    # Generic-only Divisa="USD" transaction against existing EUR account MUST preserve EUR account currency,
+    # blank generic Divisa on existing USD account MUST preserve USD, AND brand-new USD account with Row 1 USD
+    # + Row 2 blank generic Divisa MUST keep USD on Row 2 (not drop to EUR)!
+    repo.upsert_account(
+        {
+            "id": "clicktrade_9194",
+            "institution_id": "saxo",
+            "name": "Saxo USD (...9194)",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 400.0,
+        }
+    )
+    saxo_tx_generic = saxo_dir / "Transactions_9990011_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_tx_generic,
+        [
+            (
+                "Transacciones",
+                [
+                    ["Fecha de transacción", "ID de cuenta", "Tipo de transacción", "Evento", "Importe liquidado", "Divisa"],
+                    ["46329", "12345/A999111", "Operar", "Venta -1 @ 50.00 USD", "50.00", "USD"],
+                    ["46329", "12345/A999194", "Operar", "Venta -1 @ 40.00 USD", "40.00", ""],
+                    ["46328", "12345/A999191", "Operar", "Venta -1 @ 30.00 USD", "30.00", "USD"],
+                    ["46329", "12345/A999191", "Operar", "Venta -1 @ 20.00 USD", "20.00", ""],
+                ],
+            )
+        ],
+    )
+
+    # Ambiguous mixed saxo+clicktrade filename MUST fall back to statement_imports (never tie-break to saxo or clicktrade!)
+    ambig_mixed_audit = imports / "clicktrade_saxo_AuditRequest_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        ambig_mixed_audit,
+        [
+            (
+                "Audit Request-9990013",
+                [
+                    ["Account ID", "Account Currency", "Cash", "Total Equity"],
+                    ["12345/A999190", "EUR", "111.00", "111.00"],
+                ],
+            )
+        ],
+    )
+
+    # Seed an unrelated EUR checking account with a same-day -1200.00 EUR rent expense to verify
+    # Cash Merger (+1200.00 EUR) is NEVER falsely paired as an internal transfer by analyze_spending!
+    repo.upsert_account(
+        {
+            "id": "es_checking_demo",
+            "institution_id": "clicktrade",
+            "name": "Demo Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "EUR",
+            "balance_local": 5000.0,
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "es_checking_demo",
+            "external_tx_id": "rent_2026_11_02",
+            "booking_date": "2026-11-02",
+            "amount_local": -1200.00,
+            "currency": "EUR",
+            "amount_usd": -1320.00,
+            "amount_eur": -1200.00,
+            "merchant": "Landlord SA",
+            "description": "Monthly Rent",
+            "category": "Housing",
+            "tx_type": "spend",
+            "source": "test",
+        }
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(gen_curr), "filename": gen_curr.name},
+            {"local_path": str(gen_inst), "filename": gen_inst.name},
+            {"local_path": str(non_saxo_csv), "filename": non_saxo_csv.name},
+            {"local_path": str(saxo_non_pos_csv), "filename": saxo_non_pos_csv.name},
+            {"local_path": str(saxo_audit), "filename": saxo_audit.name},
+            {"local_path": str(saxo_named_audit), "filename": saxo_named_audit.name},
+            {"local_path": str(ambig_mixed_audit), "filename": ambig_mixed_audit.name},
+            {"local_path": str(saxo_pos), "filename": saxo_pos.name},
+            {"local_path": str(saxo_camel_pos), "filename": saxo_camel_pos.name},
+            {"local_path": str(saxo_tx), "filename": saxo_tx.name},
+            {"local_path": str(saxo_tx_generic), "filename": saxo_tx_generic.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 10
+    assert res["needs_review_count"] == 1
+    assert res["needs_review"][0]["filename"] == saxo_non_pos_csv.name
+    assert res["errors"] == []
+
+    # Generic English CSVs (including unrelated `saxophone_positions.csv`) stayed broker_csv_ofx + USD under statement_imports
+    a_gen1 = repo.get_account("broker_1122")
+    a_gen2 = repo.get_account("broker_3344")
+    a_gen3 = repo.get_account("broker_5566")
+    assert a_gen1 is not None and a_gen1["institution_id"] == "statement_imports" and a_gen1["currency"] == "USD"
+    assert a_gen2 is not None and a_gen2["institution_id"] == "statement_imports" and a_gen2["currency"] == "USD"
+    assert a_gen3 is not None and a_gen3["institution_id"] == "statement_imports" and a_gen3["currency"] == "USD"
+
+    # Lowercase `saxobank/`, CamelCase `SaxoBank/`, and `saxotrader_*` brand-new accounts all attached to `saxo`!
+    a193 = repo.get_account("clicktrade_9193")
+    a192 = repo.get_account("clicktrade_9192")
+    assert a193 is not None and a193["institution_id"] == "saxo"
+    assert a192 is not None and a192["institution_id"] == "saxo"
+    # Non-positions dividend CSV inside imports/manual/saxo/ did NOT create a phantom AAPL holding!
+    assert all(h["normalized_ticker"] != "AAPL" for h in repo.list_latest_holdings(primary_only=False))
+
+    # Parent-folder hint routed Saxo files (including no-L/S English CSV!) to `saxo` and updated only `saxo` freshness
+    ct_inst = repo.get_institution("clicktrade")
+    saxo_inst = repo.get_institution("saxo")
+    assert ct_inst is not None and ct_inst["last_synced_at"] is None
+    assert saxo_inst is not None and saxo_inst["last_sync_status"] == "ok" and saxo_inst["last_synced_at"] is not None
+
+    # Repeated account rows summed (1000 + 500 = 1500 EUR), mismatched USD row skipped with warning,
+    # rounded EU & negative EU text cells parsed accurately, and double-sign rows rejected
+    a111 = repo.get_account("clicktrade_9111")
+    a222 = repo.get_account("clicktrade_9222")
+    a333 = repo.get_account("clicktrade_9333")
+    a444 = repo.get_account("clicktrade_9444")
+    a555 = repo.get_account("clicktrade_9555")
+    a666 = repo.get_account("clicktrade_9666")
+    assert a111 is not None and a111["institution_id"] == "saxo" and a111["currency"] == "EUR" and a111["balance_local"] == 1500.00
+    assert a222 is not None and a222["balance_local"] == 25000.00  # NOT 25.00!
+    assert a333 is not None and a333["balance_local"] == 1250000.00
+    assert a444 is not None and a444["balance_local"] == 0.50
+    assert a555 is not None and a555["balance_local"] == -1000.00
+    assert a666 is not None and a666["balance_local"] == -2000.00
+    assert repo.get_account("clicktrade_9777") is None  # "(-2.000 EUR)" rejected!
+    assert repo.get_account("clicktrade_9888") is None  # "--100.00" rejected!
+    assert repo.get_account("clicktrade_9778") is None  # "+(2.000 EUR)" rejected!
+    assert repo.get_account("clicktrade_9779") is None  # "-(2.000 EUR)" rejected!
+    a195 = repo.get_account("clicktrade_9195")
+    assert a195 is not None and a195["institution_id"] == "saxo" and a195["balance_local"] == 325.00
+    audit_docs = [d for d in repo.list_ingested_documents() if d["filename"] == saxo_audit.name]
+    assert len(audit_docs) == 1
+    assert any("mismatched currency 'USD'" in w for w in (audit_docs[0]["extracted_summary"] or {}).get("warnings", []))
+
+    # Holdings from English no-L/S Saxo CSV unified cleanly onto clicktrade_9111 (not split to broker_9111!)
+    assert repo.get_account("broker_9111") is None
+    saxo_holdings = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "clicktrade_9111"]
+    assert len(saxo_holdings) == 1 and saxo_holdings[0]["normalized_ticker"] == "ANA.MC"
+
+    # Transactions-first account creation (Row 1 blank Divisa de la cuenta + Row 2 EUR -> both EUR!) + sub-account tag
+    a199 = repo.get_account("clicktrade_9199")
+    a198 = repo.get_account("clicktrade_9198_eur")
+    assert a199 is not None and a199["currency"] == "EUR"
+    txs_199 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9199"]
+    assert len(txs_199) == 2 and all(t["currency"] == "EUR" for t in txs_199)
+    assert a198 is not None and a198["currency"] == "EUR"
+    txs_198 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9198_eur"]
+    assert len(txs_198) == 1 and txs_198[0]["currency"] == "EUR"
+    # Blank generic Divisa on existing USD account AND Row-2 blank on brand-new USD account preserved USD!
+    txs_194 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9194"]
+    assert len(txs_194) == 1 and txs_194[0]["currency"] == "USD"
+    txs_191 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9191"]
+    assert len(txs_191) == 2 and all(t["currency"] == "USD" for t in txs_191)
+    # Mixed clicktrade_saxo filename stayed on statement_imports (never silently tie-broken)
+    a190 = repo.get_account("clicktrade_9190")
+    assert a190 is not None and a190["institution_id"] == "statement_imports"
+
+    # Explicit Saxo path when NO Saxo institution is enabled (only clicktrade) MUST fall back to statement_imports
+    repo2 = LedgerRepository(tmp_path / "ct_only.db")
+    repo2.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    res_ct_only = ingest_document_manifest(
+        repo2,
+        source="browser_download",
+        manifest=[{"local_path": str(saxo_named_audit), "filename": saxo_named_audit.name}],
+        allowed_root=imports,
+    )
+    assert res_ct_only["parsed"] == 1
+    assert repo2.get_account("clicktrade_9195")["institution_id"] == "statement_imports"  # type: ignore[index]
+    assert repo2.get_institution("clicktrade")["last_synced_at"] is None  # type: ignore[index]
+
+    # Transactions booked in EUR account currency; unrecognized corporate actions mapped neutrally as `corporate_action`
+    txs_111 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9111"]
+    assert len(txs_111) == 9
+    sell_txs = [t for t in txs_111 if t["tx_type"] == "sell"]
+    assert len(sell_txs) == 5  # AAPL sell + Cash in Lieu + Pago de fracción + blank-acct-ccy EUR sell + generic USD sell
+    assert any(t["amount_local"] == 12.25 for t in sell_txs)
+    aapl_sell = next(t for t in sell_txs if t["amount_local"] == 180.00)
+    assert aapl_sell["currency"] == "EUR" and abs(aapl_sell["amount_usd"] - 198.00) < 0.02
+    blank_acct_ccy_sell = next(t for t in sell_txs if t["amount_local"] == 18.00)
+    assert blank_acct_ccy_sell["currency"] == "EUR"  # Used known EUR account currency instead of instrument USD!
+    ca_txs = [t for t in txs_111 if t["tx_type"] == "corporate_action"]
+    assert len(ca_txs) == 3  # Cash Merger + Reorganización + Fraccionamiento 2:1
+    assert {t["amount_local"] for t in ca_txs} == {1200.00, -25.00, 0.00}
+    assert all(t["category"] == "Investment" for t in ca_txs)
+    other_txs = [t for t in txs_111 if t["tx_type"] == "other"]
+    assert len(other_txs) == 1 and other_txs[0]["category"] == "Uncategorized" and other_txs[0]["amount_local"] == 10.00
+
+    # Verify Cash Merger (+1200 EUR corporate_action) does NOT falsely pair with same-day -1200 EUR checking rent
+    # AND is NOT treated as an external deposit/withdrawal cashflow by Portfolio Analyst TWR/XIRR!
+    spend = analyze_spending(repo, start_date="2026-11-01", end_date="2026-11-30", currency="EUR")
+    assert spend["summary"]["total_spend_eur"] == 1200.00
+    assert spend["summary"]["internal_transfers_excluded_count"] == 0
+    assert repo.list_transactions(tx_types=["deposit", "withdrawal"]) == []
+
+
+def test_spanish_csv_explicit_category_column_preserved_under_clicktrade_profile(tmp_path: Path) -> None:
+    """Spanish CSVs with Cantidad/Valor de Mercado + explicit Category column preserve custom/standard categories."""
+    repo = LedgerRepository(tmp_path / "spanish_cat.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    spanish_csv = imports / "cartera_es_2026-12-06.csv"
+    spanish_csv.write_text(
+        "Ticker;Nombre;Cantidad;Precio actual;Precio de coste;Valor de mercado (EUR);Divisa;Category\n"
+        "ANA:xmce;DEMO SPAIN ENERGY SA;10;100,00;80,00;1000,00;EUR;Core Spain\n"
+        "DBK:xetr;DEMO GERMANY BANK;20;50,00;40,00;1000,00;EUR;European Equity\n"
+        "BND;VANGUARD TOTAL BOND ETF;15;70,00;68,00;954,55;USD;US Fixed Income\n"
+        "AGG;ISHARES CORE US AGGREGATE BOND ETF;10;100,00;95,00;909,09;USD;Global Bonds\n"
+        "VWCE:xetr;DEMO WORLD EQUITY CORP;5;120,00;100,00;600,00;EUR;Global Equity\n"
+        "CHEM:xetr;DEMO PETCHEM AG;8;50,00;45,00;400,00;EUR;Petchem\n"
+        "DIVCO:xnys;DEMO DIVIDEND CORP;12;30,00;25,00;327,27;USD;Dividend Stocks\n"
+        "SAN:xmce;DEMO IBERIA BANK;30;10,00;8,00;300,00;EUR;Acción\n"
+        "VAL1:xmce;DEMO VALORES SA;10;20,00;18,00;200,00;EUR;Valores\n"
+        "TIT1:xmce;DEMO TITULOS SA;10;25,00;22,00;250,00;EUR;Títulos\n"
+        "RF1:xmce;DEMO RENTA FIJA BONO;1000;98,00;95,00;980,00;EUR;Renta  Fija\n"
+        "FI1:xetr;DEMO FIXED INCOME NOTE;1000;99,00;96,00;990,00;EUR;Fixed  Income\n"
+        "TRF1:xmce;DEMO TITULOS RENTA FIJA;1000;97,00;94,00;970,00;EUR;Títulos de renta fija\n"
+        "XEUETF.DE;DEMO SPECIALTY UCITS ETF;5;40,00;35,00;200,00;EUR;ETF\n"
+        "UNCEU:xmce;DEMO UNCAT EU CORP;10;15,00;12,00;150,00;EUR;Uncategorized\n"
+        "AUTOUS:xnas;DEMO AUTO US CORP;4;50,00;45,00;181,82;USD;__auto__\n",
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(spanish_csv), "filename": spanish_csv.name, "account_id": "es_custom_acct"}],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 1
+    assert res["errors"] == []
+
+    by_t = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False)}
+    for sym, expected_cat in (
+        ("ANA.MC", "Core Spain"),
+        ("DBK.DE", "European Equity"),
+        ("BND", "US Fixed Income"),
+        ("AGG", "Global Bonds"),
+        ("VWCE.DE", "Global Equity"),
+        ("CHEM.DE", "Petchem"),
+        ("DIVCO", "Dividend Stocks"),
+    ):
+        assert by_t[sym]["asset_category"] == expected_cat
+        assert by_t[sym]["source_category"] == expected_cat
+        assert by_t[sym]["raw_asset_class"] is None
+
+    # USD Bond ETF with custom Category="Global Bonds" MUST NOT trigger contract/par-scaled EUR fallback or wipe cost basis!
+    assert by_t["AGG"]["currency"] == "USD"
+    assert by_t["AGG"]["market_value_local"] == 1000.00
+    assert by_t["AGG"]["cost_basis_local"] == 950.00
+
+    # Generic Spanish equity & multi-space fixed-income labels map cleanly into raw_asset_class
+    for eq_sym in ("SAN.MC", "VAL1.MC", "TIT1.MC"):
+        assert by_t[eq_sym]["asset_category"] == "European Equity"
+        assert by_t[eq_sym]["raw_asset_class"] == "STK"
+        assert by_t[eq_sym]["source_category"] is None
+    for bond_sym in ("RF1.MC", "FI1.DE"):
+        assert by_t[bond_sym]["asset_category"] == "US Fixed Income"
+        assert by_t[bond_sym]["raw_asset_class"] == "BOND"
+        assert by_t[bond_sym]["source_category"] is None
+    # Explicit Category="Uncategorized" or rejected sentinel "__auto__" must leave raw_asset_class=None
+    # so equities infer European Equity / US Equity cleanly instead of sticking on Uncategorized!
+    assert by_t["UNCEU.MC"]["asset_category"] == "European Equity"
+    assert by_t["UNCEU.MC"]["raw_asset_class"] is None
+    assert by_t["UNCEU.MC"]["source_category"] is None
+    assert by_t["AUTOUS"]["asset_category"] == "US Equity"
+    assert by_t["AUTOUS"]["raw_asset_class"] is None
+    assert by_t["AUTOUS"]["source_category"] is None
+    # Note: in an explicit Category column, custom phrase "Títulos de renta fija" is preserved verbatim as source_category;
+    # in a ClickTrade "Tipo de activo" column it classifies as BOND (never STK via "título").
+    assert by_t["TRF1.MC"]["asset_category"] == "Títulos de renta fija"
+    assert by_t["TRF1.MC"]["source_category"] == "Títulos de renta fija"
+    assert by_t["TRF1.MC"]["raw_asset_class"] is None
+
+    # Also verify "Tipo de activo" column maps "Títulos de renta fija" and "Renta  Fija" -> BOND (not STK/Uncategorized)
+    tipo_csv = imports / "Posiciones_tipo_2026-12-06.csv"
+    tipo_csv.write_text(
+        "Símbolo;Instrumento;Cantidad;Precio actual;Valor de mercado (EUR);Divisa;Tipo de activo\n"
+        "TRF2:xmce;DEMO BONO ESTADO;1000;97,00;970,00;EUR;Títulos de renta fija\n"
+        "RF2:xmce;DEMO BONO CORP;1000;98,00;980,00;EUR;Renta  Fija\n"
+        "VAL2:xmce;DEMO VALORES ESP;10;20,00;200,00;EUR;Valores\n"
+        "UNC2:xmce;DEMO UNCAT TIPO;10;15,00;150,00;EUR;Uncategorized\n",
+        encoding="utf-8",
+    )
+    res_tipo = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(tipo_csv), "filename": tipo_csv.name, "account_id": "es_tipo_acct"}],
+        allowed_root=imports,
+    )
+    assert res_tipo["parsed"] == 1
+    by_t2 = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False)}
+    assert by_t2["TRF2.MC"]["asset_category"] == "US Fixed Income"
+    assert by_t2["TRF2.MC"]["raw_asset_class"] == "BOND"
+    assert by_t2["RF2.MC"]["asset_category"] == "US Fixed Income"
+    assert by_t2["RF2.MC"]["raw_asset_class"] == "BOND"
+    assert by_t2["VAL2.MC"]["asset_category"] == "European Equity"
+    assert by_t2["VAL2.MC"]["raw_asset_class"] == "STK"
+    assert by_t2["UNC2.MC"]["asset_category"] == "European Equity"
+    assert by_t2["UNC2.MC"]["raw_asset_class"] is None
+
+    assert by_t["XEUETF.DE"]["asset_category"] == "Uncategorized"
+    assert by_t["XEUETF.DE"]["raw_asset_class"] == "ETF"
+    assert by_t["XEUETF.DE"]["source_category"] is None
+
+    # Auto-Categorize & override -> Reset-to-Auto preserve explicit custom Category cleanly
+    assert repo.reclassify_unlocked_holdings()["updated_count"] == 0
+    repo.set_ticker_category("ANA.MC", "Energy")
+    repo.set_ticker_category("AGG", "Cash")
+    repo.set_ticker_category("CHEM.DE", "Tech")
+    assert repo.delete_ticker_category("ANA.MC", reclassify=True)["new_category"] == "Core Spain"
+    assert repo.delete_ticker_category("AGG", reclassify=True)["new_category"] == "Global Bonds"
+    assert repo.delete_ticker_category("CHEM.DE", reclassify=True)["new_category"] == "Petchem"
 
