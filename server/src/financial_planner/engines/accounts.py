@@ -11,6 +11,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from ..connectors.market_data import normalize_ticker_for_yahoo
 from ..db.enums import (
     CASH_ACCOUNT_TYPES,
     CREDIT_CARD_TYPES,
@@ -242,6 +243,7 @@ def compute_accounts_overview(
     inst_by_id = {str(inst["id"]): inst for inst in all_institutions}
     all_accounts = repo.list_accounts(active_only=not include_inactive)
     all_holdings = repo.list_latest_holdings(primary_only=False, include_inactive=include_inactive)
+    override_map = repo.get_ticker_category_map()
 
     holdings_by_account_raw: dict[str, list[dict[str, Any]]] = {}
     for h in all_holdings:
@@ -333,13 +335,16 @@ def compute_accounts_overview(
 
             local_ccy_totals[h_ccy] = local_ccy_totals.get(h_ccy, 0.0) + h_mv_local
 
+            norm_ticker_str = str(h["normalized_ticker"])
+            canon_ticker = normalize_ticker_for_yahoo(norm_ticker_str)
             holding_records.append(
                 {
                     "_mv_usd_raw": h_mv_usd,
                     "ticker": str(h["ticker"]),
-                    "normalized_ticker": str(h["normalized_ticker"]),
+                    "normalized_ticker": norm_ticker_str,
                     "name": str(h.get("name") or h["ticker"]),
                     "asset_category": str(h.get("asset_category") or "Uncategorized"),
+                    "category_locked": bool(canon_ticker and canon_ticker in override_map),
                     "currency": h_ccy,
                     "quantity": float(h.get("quantity") or 0.0),
                     "market_price_local": float(h.get("market_price_local") or 0.0),
@@ -745,5 +750,6 @@ def compute_accounts_overview(
         "broker_institutions": broker_institutions,
         "bank_institutions": bank_institutions,
         "available_institutions": available_institutions,
+        "available_categories": repo.list_available_investment_categories(),
         "needs_review_documents_count": repo.count_ingested_documents(status="needs_review"),
     }

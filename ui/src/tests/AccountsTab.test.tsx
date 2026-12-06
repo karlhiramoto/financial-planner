@@ -1067,4 +1067,337 @@ describe('AccountsTab', () => {
     expect(usBankHeader).toHaveTextContent('Filtered subtotal');
     expect(usBankHeader).not.toHaveTextContent('48.8% of Cash');
   });
+
+  it('supports inline holding category dropdown, custom category Enter/Escape, lock + Reset to Auto, double-submit guard, Auto-Categorize, and TickerCategoryManager', async () => {
+    const deferredSet: { resolve?: () => void } = {};
+    let holdSet = false;
+    const onSetTickerCategory = vi.fn(async (req) => {
+      if (holdSet) {
+        await new Promise<void>((resolve) => {
+          deferredSet.resolve = resolve;
+        });
+      }
+      return {
+        normalized_ticker: req.ticker,
+        category: req.category ?? null,
+        new_category: req.reset_to_auto ? 'US Equity' : null,
+        deleted: Boolean(req.reset_to_auto),
+        holdings_updated: 1,
+      };
+    });
+    const onImportTickerCategories = vi.fn(async () => ({
+      imported_count: 2,
+      holdings_updated: 2,
+      skipped_rows: 0,
+      warnings: [],
+      reclassified_count: 1,
+    }));
+    const onReclassifyHoldings = vi.fn(async () => ({
+      updated_count: 2,
+      unchanged_count: 1,
+      locked_count: 1,
+      changes: [],
+    }));
+
+    const overviewWithLocks: AccountsOverviewReport = {
+      ...SAMPLE_OVERVIEW,
+      available_categories: ['S&P 500', 'US Equity', 'Growth', 'Tech', 'European Equity'],
+      broker_institutions: SAMPLE_OVERVIEW.broker_institutions.map((inst) =>
+        inst.institution_id === 'demo_ibkr'
+          ? {
+              ...inst,
+              accounts: inst.accounts.map((acct) =>
+                acct.id === 'demo_ibkr_taxable'
+                  ? {
+                      ...acct,
+                      holdings: acct.holdings.map((h) =>
+                        h.ticker === 'ACME' ? { ...h, category_locked: true } : { ...h, category_locked: false },
+                      ),
+                    }
+                  : acct,
+              ),
+            }
+          : inst,
+      ),
+    };
+
+    const sampleMappings = [
+      {
+        normalized_ticker: 'ACME',
+        category: 'Growth',
+        source: 'user',
+        updated_at: '2026-12-06T10:00:00Z',
+      },
+      {
+        normalized_ticker: 'VOO',
+        category: 'S&P 500',
+        source: 'sheets_setup',
+        updated_at: '2026-12-05T10:00:00Z',
+      },
+    ];
+
+    const { rerender } = render(
+      <AccountsTab
+        overview={overviewWithLocks}
+        currency="USD"
+        bridge={makeBridge()}
+        canEdit={true}
+        tickerCategories={sampleMappings}
+        onUpdateAccount={vi.fn(async () => {})}
+        onSetTickerCategory={onSetTickerCategory}
+        onImportTickerCategories={onImportTickerCategories}
+        onReclassifyHoldings={onReclassifyHoldings}
+        onOpenConnections={vi.fn()}
+      />,
+    );
+
+    // 1. Inline category dropdown selection with double-submit guard per ticker
+    const vooSelect = screen.getByLabelText('Category for VOO') as HTMLSelectElement;
+    expect(vooSelect.value).toBe('S&P 500');
+    holdSet = true;
+    act(() => {
+      fireEvent.change(vooSelect, { target: { value: 'US Equity' } });
+      fireEvent.change(vooSelect, { target: { value: 'Tech' } });
+    });
+    expect(onSetTickerCategory).toHaveBeenCalledTimes(1);
+    expect(onSetTickerCategory).toHaveBeenCalledWith({ ticker: 'VOO', category: 'US Equity' });
+    await act(async () => {
+      deferredSet.resolve?.();
+      await Promise.resolve();
+    });
+    holdSet = false;
+    await waitFor(() => {
+      expect(screen.getByText(/Set VOO → US Equity across 1 holding \(sync-locked\)/i)).toBeInTheDocument();
+    });
+
+    // 2. + Custom category... -> Escape restores focus to select; invalid reserved label shows inline alert; Enter submits
+    fireEvent.change(vooSelect, { target: { value: '__custom__' } });
+    const customInput = screen.getByLabelText('Custom category for VOO') as HTMLInputElement;
+    fireEvent.keyDown(customInput, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByLabelText('Custom category for VOO')).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(screen.getByLabelText('Category for VOO'));
+    });
+
+    fireEvent.change(screen.getByLabelText('Category for VOO'), { target: { value: '__custom__' } });
+    const customInput2 = screen.getByLabelText('Custom category for VOO') as HTMLInputElement;
+    fireEvent.change(customInput2, { target: { value: 'Uncategorized' } });
+    fireEvent.keyDown(customInput2, { key: 'Enter' });
+    expect(screen.getByRole('alert')).toHaveTextContent(/reserved label/i);
+
+    fireEvent.change(customInput2, { target: { value: 'Core Index' } });
+    fireEvent.keyDown(customInput2, { key: 'Enter' });
+    await waitFor(() => {
+      expect(onSetTickerCategory).toHaveBeenLastCalledWith({ ticker: 'VOO', category: 'Core Index' });
+      expect(screen.queryByLabelText('Custom category for VOO')).not.toBeInTheDocument();
+    });
+
+    // 3. Locked holding ACME displays lock indicator (role="img") + Reset to Auto button
+    const lockIndicator = screen.getByRole('img', { name: 'Category sync-locked for ACME' });
+    expect(lockIndicator).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset ACME category to auto' }));
+    await waitFor(() => {
+      expect(onSetTickerCategory).toHaveBeenLastCalledWith({ ticker: 'ACME', reset_to_auto: true });
+      expect(screen.getByText(/Reset ACME to automatic classification → US Equity/i)).toBeInTheDocument();
+    });
+
+    // 4. Top-bar Auto-Categorize button
+    fireEvent.click(screen.getByRole('button', { name: /^Auto-Categorize$/i }));
+    await waitFor(() => {
+      expect(onReclassifyHoldings).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/2 updated, 1 unchanged, 1 sync-locked/i)).toBeInTheDocument();
+    });
+
+    // 5. Manage Categories opens TickerCategoryManager (Quick Add, Paste TSV, Search, Reset)
+    fireEvent.click(screen.getByRole('button', { name: /Manage Categories/i }));
+    const mgr = screen.getByRole('region', { name: 'Ticker Category Overrides' });
+    expect(within(mgr).getByText('Manual')).toBeInTheDocument();
+    expect(within(mgr).getByText('Sheet Setup')).toBeInTheDocument();
+
+    // Quick add form
+    fireEvent.change(within(mgr).getByLabelText('Ticker'), { target: { value: 'QQQ' } });
+    fireEvent.change(within(mgr).getByLabelText('Category'), { target: { value: 'Tech' } });
+    fireEvent.click(within(mgr).getByRole('button', { name: /Save Override/i }));
+    await waitFor(() => {
+      expect(onSetTickerCategory).toHaveBeenLastCalledWith({ ticker: 'QQQ', category: 'Tech' });
+    });
+
+    // Search filter narrows saved overrides table
+    fireEvent.change(within(mgr).getByLabelText('Search saved ticker overrides'), { target: { value: 'ACME' } });
+    const savedTable = within(mgr).getByRole('table', { name: 'Saved ticker category overrides' });
+    expect(within(savedTable).getByText('ACME')).toBeInTheDocument();
+    expect(within(savedTable).queryByText('VOO')).not.toBeInTheDocument();
+
+    // Paste from Spreadsheet import
+    fireEvent.click(within(mgr).getByRole('button', { name: /Paste from Spreadsheet/i }));
+    fireEvent.change(within(mgr).getByLabelText('Paste ticker category mappings'), {
+      target: { value: 'VOO,S&P 500\nQQQ,Tech' },
+    });
+    fireEvent.click(within(mgr).getByRole('button', { name: /Import Mappings/i }));
+    await waitFor(() => {
+      expect(onImportTickerCategories).toHaveBeenCalledWith({
+        raw_text: 'VOO,S&P 500\nQQQ,Tech',
+        apply_auto_reclassify: false,
+      });
+    });
+
+    // 6. canEdit=false renders read-only category badges and disables Auto-Categorize
+    rerender(
+      <AccountsTab
+        overview={overviewWithLocks}
+        currency="USD"
+        bridge={makeBridge()}
+        canEdit={false}
+        tickerCategories={sampleMappings}
+        onUpdateAccount={vi.fn(async () => {})}
+        onSetTickerCategory={onSetTickerCategory}
+        onImportTickerCategories={onImportTickerCategories}
+        onReclassifyHoldings={onReclassifyHoldings}
+        onOpenConnections={vi.fn()}
+      />,
+    );
+    expect(screen.queryByLabelText('Category for VOO')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Auto-Categorize$/i })).toBeDisabled();
+  });
+
+  it('clears stale statusMessage on category/reclassify server errors, restores Manage Categories focus on Close, and gates concurrent TickerCategoryManager mutations', async () => {
+    let failSet = false;
+    const deferredImport: { resolve?: (v: { imported_count: number; holdings_updated: number; skipped_rows: number; warnings: string[]; reclassified_count: number }) => void } = {};
+    const onSetTickerCategory = vi.fn(async (req) => {
+      if (failSet) {
+        failSet = false;
+        throw new Error('Ledger locked');
+      }
+      return {
+        normalized_ticker: req.ticker,
+        category: req.category ?? null,
+        new_category: req.reset_to_auto ? 'S&P 500' : null,
+        deleted: Boolean(req.reset_to_auto),
+        holdings_updated: 1,
+      };
+    });
+    const onImportTickerCategories = vi.fn(
+      () =>
+        new Promise<{
+          imported_count: number;
+          holdings_updated: number;
+          skipped_rows: number;
+          warnings: string[];
+          reclassified_count: number;
+        }>((resolve) => {
+          deferredImport.resolve = resolve;
+        }),
+    );
+    const onReclassifyHoldings = vi.fn(async () => {
+      throw new Error('Classifier error');
+    });
+
+    const sampleMappings = [
+      { normalized_ticker: 'VOO', category: 'S&P 500', source: 'user', updated_at: '2026-12-06T10:00:00Z' },
+    ];
+
+    render(
+      <AccountsTab
+        overview={SAMPLE_OVERVIEW}
+        currency="USD"
+        bridge={makeBridge()}
+        canEdit={true}
+        tickerCategories={sampleMappings}
+        onUpdateAccount={vi.fn(async () => {})}
+        onSetTickerCategory={onSetTickerCategory}
+        onImportTickerCategories={onImportTickerCategories}
+        onReclassifyHoldings={onReclassifyHoldings}
+        onOpenConnections={vi.fn()}
+      />,
+    );
+
+    // 1. Successful inline edit sets statusMessage -> subsequent failed Auto-Categorize clears stale statusMessage and surfaces error alert
+    fireEvent.change(screen.getByLabelText('Category for VOO'), { target: { value: 'US Equity' } });
+    await waitFor(() => {
+      expect(screen.getByText(/Set VOO → US Equity/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Auto-Categorize$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not auto-categorize holdings: Classifier error/i);
+      expect(screen.queryByText(/Set VOO → US Equity/i)).not.toBeInTheDocument();
+    });
+
+    // 2. Failed inline category change surfaces error alert
+    failSet = true;
+    fireEvent.change(screen.getByLabelText('Category for VOO'), { target: { value: 'Growth' } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not update category for 'VOO': Ledger locked/i);
+    });
+
+    // 3. Manage Categories aria-controls, shared concurrency lock during in-flight import, and focus restoration on Close
+    const manageBtn = screen.getByRole('button', { name: /Manage Categories/i });
+    fireEvent.click(manageBtn);
+    const mgr = screen.getByRole('region', { name: 'Ticker Category Overrides' });
+    expect(manageBtn).toHaveAttribute('aria-controls', mgr.id);
+
+    fireEvent.click(within(mgr).getByRole('button', { name: /Paste from Spreadsheet/i }));
+    fireEvent.change(within(mgr).getByLabelText('Paste ticker category mappings'), {
+      target: { value: 'QQQ,Tech' },
+    });
+    fireEvent.click(within(mgr).getByRole('button', { name: /Import Mappings/i }));
+
+    // While import is in-flight, manager controls, manager Close, toolbar Manage Categories / Auto-Categorize, AND inline holding dropdown are ALL disabled
+    expect(within(mgr).getByRole('button', { name: /Save Override/i })).toBeDisabled();
+    expect(within(mgr).getByRole('button', { name: /Auto-Categorize Unlocked Holdings/i })).toBeDisabled();
+    expect(within(mgr).getByRole('button', { name: 'Reset VOO override to auto' })).toBeDisabled();
+    expect(within(mgr).getByRole('button', { name: 'Close ticker category manager' })).toBeDisabled();
+    expect(manageBtn).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Auto-Categorize$/i })).toBeDisabled();
+    expect(screen.getByLabelText('Category for VOO')).toBeDisabled();
+
+    await act(async () => {
+      deferredImport.resolve?.({
+        imported_count: 1,
+        holdings_updated: 1,
+        skipped_rows: 0,
+        warnings: [],
+        reclassified_count: 0,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(mgr).getByText(/Imported 1 ticker mapping/i)).toBeInTheDocument();
+      expect(within(mgr).getByRole('button', { name: /Save Override/i })).not.toBeDisabled();
+      expect(within(mgr).getByRole('button', { name: 'Close ticker category manager' })).not.toBeDisabled();
+      expect(manageBtn).not.toBeDisabled();
+      expect(screen.getByRole('button', { name: /^Auto-Categorize$/i })).not.toBeDisabled();
+      expect(screen.getByLabelText('Category for VOO')).not.toBeDisabled();
+    });
+
+    fireEvent.click(within(mgr).getByRole('button', { name: 'Close ticker category manager' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'Ticker Category Overrides' })).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(manageBtn);
+    });
+
+    // 4. Ticker max length matches server 64-char contract and submitting + Custom category... restores focus to Category select
+    fireEvent.click(manageBtn);
+    const mgr2 = screen.getByRole('region', { name: 'Ticker Category Overrides' });
+    const ticker65 = 'T'.repeat(65);
+    const ticker64 = 'T'.repeat(64);
+    const tickerInput = within(mgr2).getByLabelText('Ticker');
+    const catSelect = within(mgr2).getByLabelText('Category') as HTMLSelectElement;
+
+    fireEvent.change(tickerInput, { target: { value: ticker65 } });
+    fireEvent.click(within(mgr2).getByRole('button', { name: /Save Override/i }));
+    expect(within(mgr2).getByRole('alert')).toHaveTextContent(/Ticker symbol is invalid/i);
+
+    fireEvent.change(tickerInput, { target: { value: ticker64 } });
+    fireEvent.change(catSelect, { target: { value: '__custom__' } });
+    const customInput = within(mgr2).getByLabelText('Custom Category');
+    fireEvent.change(customInput, { target: { value: 'Custom Thematic' } });
+    fireEvent.click(within(mgr2).getByRole('button', { name: /Save Override/i }));
+
+    await waitFor(() => {
+      expect(onSetTickerCategory).toHaveBeenLastCalledWith({ ticker: ticker64, category: 'Custom Thematic' });
+      expect(within(mgr2).queryByLabelText('Custom Category')).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(catSelect);
+    });
+  });
 });

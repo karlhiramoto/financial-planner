@@ -1317,3 +1317,250 @@ textarea:focus-visible {
 .fp-status-dot--warn {
   background: var(--fp-warning);
 }
+
+/* Investment Ticker Categories, Manager & Allocation Target Editor */
+.fp-inline-cat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fp-cat-lock-indicator {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fp-accent-text);
+  flex: 0 0 auto;
+}
+
+.fp-cat-manager {
+  border-color: var(--fp-accent);
+}
+
+.fp-cat-manager-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.fp-cat-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fp-cat-field .fp-select,
+.fp-cat-field .fp-input {
+  max-width: 100%;
+}
+
+.fp-cat-field label,
+.fp-cat-paste-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fp-text-muted);
+}
+
+.fp-cat-field--action {
+  align-self: flex-end;
+}
+
+.fp-cat-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--fp-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.fp-cat-collapse-btn:hover {
+  color: var(--fp-accent-text);
+}
+
+.fp-cat-paste-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fp-cat-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 84px;
+  line-height: 1.4;
+}
+
+.fp-cat-table-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fp-cat-warnings-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 11px;
+}
+
+.fp-alloc-cat-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--fp-text);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.fp-alloc-cat-toggle:hover {
+  color: var(--fp-accent-text);
+}
+
+.fp-alloc-cat-static {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.fp-alloc-count-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.fp-alloc-subrow > td {
+  background: var(--fp-bg);
+  padding: 6px 10px 10px 24px;
+}
+
+.fp-alloc-subtable-wrap {
+  border: 1px solid var(--fp-border);
+  border-radius: 7px;
+  background: var(--fp-bg-soft);
+  overflow-x: auto;
+}
+
+.fp-table--compact th,
+.fp-table--compact td {
+  padding: 5px 7px;
+  font-size: 11px;
+}
+
+.fp-table--compact tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.fp-target-editor {
+  border-color: var(--fp-accent);
+}
+
+.fp-target-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fp-target-grid-head,
+.fp-target-grid-row {
+  display: grid;
+  grid-template-columns: minmax(130px, 2fr) minmax(76px, 0.9fr) minmax(76px, 0.9fr) minmax(96px, 1.1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.fp-target-grid-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fp-text-muted);
+  padding: 0 2px;
+}
+
+.fp-target-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fp-target-mobile-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.fp-target-grid-row .fp-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.fp-target-quick-add {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--fp-border);
+}
+
+.fp-target-editor-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--fp-border);
+}
+
+@media (max-width: 560px) {
+  .fp-target-grid-head {
+    display: none;
+  }
+  .fp-target-grid-row {
+    grid-template-columns: 1fr 1fr;
+    padding: 8px;
+    border: 1px solid var(--fp-border);
+    border-radius: 7px;
+    background: var(--fp-bg);
+    align-items: end;
+  }
+  .fp-target-field--cat {
+    grid-column: 1 / -1;
+  }
+  .fp-target-mobile-label {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    clip-path: none;
+    white-space: normal;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--fp-text-muted);
+  }
+  .fp-target-remove-btn {
+    justify-self: start;
+  }
+}

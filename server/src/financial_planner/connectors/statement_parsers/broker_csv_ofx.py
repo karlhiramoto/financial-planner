@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
+from ..asset_classification import infer_asset_category
 from ..market_data import normalize_ticker_for_yahoo
 from ..schwab import _infer_schwab_account_type_from_label
 
@@ -425,6 +426,46 @@ def _ofx_blocks(text: str, tag: str) -> list[str]:
     return re.findall(rf"<{tag}>(.*?)</{tag}>", text, re.IGNORECASE | re.DOTALL)
 
 
+_OFX_POS_CONTAINER_MAP: dict[str, str | None] = {
+    "POSSTOCK": "STK",
+    "POSMF": "MUTUAL_FUND",
+    "POSDEBT": "BOND",
+    "POSOPT": "OPT",
+    "POSOTHER": None,
+}
+_OFX_POS_CONTAINER_RE = re.compile(
+    r"<(POSSTOCK|POSMF|POSDEBT|POSOPT|POSOTHER)>(.*?)</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _extract_ofx_positions(inv_block: str) -> list[tuple[str | None, str]]:
+    """Extract `(raw_asset_class, invpos_block)` pairs preserving OFX container semantics."""
+    results: list[tuple[str | None, str]] = []
+    consumed_spans: list[tuple[int, int]] = []
+    for match in _OFX_POS_CONTAINER_RE.finditer(inv_block):
+        tag = match.group(1).upper()
+        raw_cls = _OFX_POS_CONTAINER_MAP.get(tag)
+        invpos_list = _ofx_blocks(match.group(2), "INVPOS")
+        if invpos_list:
+            consumed_spans.append(match.span())
+            for pos in invpos_list:
+                results.append((raw_cls, pos))
+    if consumed_spans:
+        parts: list[str] = []
+        last = 0
+        for start, end in consumed_spans:
+            parts.append(inv_block[last:start])
+            last = end
+        parts.append(inv_block[last:])
+        remainder = "".join(parts)
+    else:
+        remainder = inv_block
+    for pos in _ofx_blocks(remainder, "INVPOS"):
+        results.append((None, pos))
+    return results
+
+
 def _ofx_secinfo_map(text: str) -> dict[str, dict[str, str]]:
     """Build security map keyed by `<UNIQUEID>` from `<SECLIST>`."""
     sec_map: dict[str, dict[str, str]] = {}
@@ -537,9 +578,9 @@ def parse_ofx_qfx_statement(
             warnings.append(warn)
         accounts_seen.append(acc_id)
 
-        # Positions across POSSTOCK / POSMF / POSDEBT / POSOTHER / INVPOS
-        pos_blocks = _ofx_blocks(inv, "INVPOS")
-        for pos in pos_blocks:
+        # Positions across POSSTOCK / POSMF / POSDEBT / POSOPT / POSOTHER / bare INVPOS
+        pos_entries = _extract_ofx_positions(inv)
+        for raw_asset_class, pos in pos_entries:
             uid = _ofx_tag_value(pos, "UNIQUEID") or ""
             sec = sec_map.get(uid, {})
             raw_ticker = sec.get("ticker") or uid
@@ -553,6 +594,13 @@ def parse_ofx_qfx_statement(
             px_date = normalize_date_str(_ofx_tag_value(pos, "DTPRICEASOF") or dt_asof)
             mv_usd, _ = repo.convert_to_usd(mkt_val, ccy)
             mv_eur = mv_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else mv_usd
+            sec_name = sec.get("name") or raw_ticker
+            inferred_cat = infer_asset_category(
+                raw_ticker,
+                raw_asset_class=raw_asset_class,
+                description=sec_name,
+                currency=ccy,
+            )
 
             repo.upsert_holding(
                 {
@@ -560,8 +608,8 @@ def parse_ofx_qfx_statement(
                     "as_of_date": px_date,
                     "ticker": raw_ticker,
                     "normalized_ticker": normalize_ticker_for_yahoo(raw_ticker),
-                    "name": sec.get("name") or raw_ticker,
-                    "asset_category": "Uncategorized",
+                    "name": sec_name,
+                    "asset_category": inferred_cat,
                     "currency": ccy,
                     "quantity": qty,
                     "cost_basis_local": 0.0,
@@ -909,14 +957,33 @@ def _build_schwab_account_id(label_prefix: str, tail: str) -> str:
     return f"schwab_{slug}_{tail}"
 
 
-def _map_schwab_csv_asset_category(asset_type: str | None) -> str:
-    """Map Schwab CSV Asset Type conservatively without labeling bond/international ETFs as S&P 500."""
-    t = (asset_type or "").upper()
-    if "FIXED INCOME" in t or "FIXED_INCOME" in t or "BOND" in t:
-        return "US Fixed Income"
-    if "CASH" in t or "MONEY MARKET" in t:
-        return "Cash"
-    return "Uncategorized"
+def _normalize_schwab_csv_asset_class(asset_type: str | None) -> str | None:
+    """Normalize Schwab CSV Asset Type strings into `infer_asset_category` `raw_asset_class` tokens."""
+    t = (asset_type or "").strip()
+    if not t or t in {"--", "-", "N/A", "n/a"}:
+        return None
+    upper = t.upper()
+    if "FIXED INCOME" in upper or "FIXED_INCOME" in upper or "BOND" in upper:
+        return "FIXED_INCOME"
+    if "CASH" in upper or "MONEY MARKET" in upper:
+        return "CASH"
+    return t
+
+
+def _map_schwab_csv_asset_category(
+    asset_type: str | None,
+    *,
+    ticker: str | None = None,
+    description: str | None = None,
+    currency: str = "USD",
+) -> str:
+    """Map Schwab CSV Asset Type + ticker/description into a canonical asset category."""
+    return infer_asset_category(
+        ticker,
+        raw_asset_class=_normalize_schwab_csv_asset_class(asset_type),
+        description=description,
+        currency=currency,
+    )
 
 
 def _resolve_csv_account_id(
@@ -1275,11 +1342,21 @@ def parse_broker_or_bank_csv(
             else:
                 cost_basis_local = 0.0
 
-            mapped_cat = (
-                _map_schwab_csv_asset_category(raw_cat)
-                if profile_name == "schwab_csv" and raw_cat
-                else (raw_cat or "Uncategorized")
-            )
+            sec_name = ((row.get(name_col) or "").strip() if name_col else "") or raw_ticker
+            if profile_name == "schwab_csv":
+                mapped_cat = _map_schwab_csv_asset_category(
+                    raw_cat,
+                    ticker=raw_ticker,
+                    description=sec_name,
+                    currency=ccy,
+                )
+            else:
+                mapped_cat = infer_asset_category(
+                    raw_ticker,
+                    description=sec_name,
+                    currency=ccy,
+                    existing_category=raw_cat or None,
+                )
             norm_ticker = normalize_ticker_for_yahoo(raw_ticker)
             key = (acc_id, norm_ticker)
             if key not in aggregated:
@@ -1288,7 +1365,7 @@ def parse_broker_or_bank_csv(
                     "as_of_date": as_of,
                     "ticker": raw_ticker,
                     "normalized_ticker": norm_ticker,
-                    "name": ((row.get(name_col) or "").strip() if name_col else "") or raw_ticker,
+                    "name": sec_name,
                     "asset_category": mapped_cat,
                     "currency": ccy,
                     "quantity": 0.0,
@@ -1296,6 +1373,8 @@ def parse_broker_or_bank_csv(
                     "market_price_local": price,
                     "market_value_local": 0.0,
                 }
+            elif aggregated[key]["asset_category"] == "Uncategorized" and mapped_cat != "Uncategorized":
+                aggregated[key]["asset_category"] = mapped_cat
             aggregated[key]["quantity"] += qty
             aggregated[key]["cost_basis_local"] += cost_basis_local
             aggregated[key]["market_value_local"] += mv_local

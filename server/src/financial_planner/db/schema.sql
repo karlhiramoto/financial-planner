@@ -225,6 +225,13 @@ CREATE TABLE IF NOT EXISTS allocation_targets (
     preferred_ticker TEXT
 );
 
+CREATE TABLE IF NOT EXISTS ticker_categories (
+    normalized_ticker TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'user',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,

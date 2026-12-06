@@ -20,7 +20,7 @@ description: >-
 
 2. **Surface Key Diagnostics Clearly:**
    - Total investable portfolio value (in USD & EUR with current FX rate) and data freshness timestamp.
-   - Categories breaching absolute or relative drift thresholds.
+   - Categories breaching absolute or relative drift thresholds, along with per-category `holdings` breakdowns and any `uncategorized_count > 0` holdings that need classification.
    - Single-stock concentration warnings (e.g., individual positions exceeding 10% or target + 2%).
    - Currency exposure split (USD vs. EUR vs. other).
 
@@ -28,3 +28,9 @@ description: >-
    - Format a clean table of suggested actions (Category, Current %, Target %, Drift %, Action `Buy`/`Sell`, Amount, Target Account Bucket, Preferred Ticker, Estimated Shares, Tax Note).
    - Never offer to submit or execute orders; remind the user to review and execute chosen trades manually in their broker.
    - Call `open_financial_dashboard(tab="allocation")` so the interactive Allocation & Rebalancing view updates live in the side pane.
+
+4. **Investment Category Overrides & Target Allocation Management:**
+   - If holdings are misclassified or uncategorized, guide the user to:
+     - Edit any holding's category inline (including custom categories or **Reset to Auto**) from either the **Accounts** tab or an expanded category row in the **Allocation** tab — overrides are saved in `ticker_categories` and stay locked across future broker syncs, statement imports, and daily market-data refreshes.
+     - Click **Auto-Categorize** to reclassify unlocked holdings with the built-in taxonomy, or open **Manage Categories** to bulk-paste `Ticker, Currency, Category` / `Ticker, Category` rows (or import a spreadsheet `Setup` tab via `import_sheets_bootstrap(setup_json_path=...)`).
+   - If the user wants to adjust target weights, drift bands, or preferred tickers, direct them to the inline **Edit Targets** panel on the **Allocation** tab (which validates labels/weights, offers 1-click **Normalize to 100%**, and syncs `profile.yaml` and SQLite `allocation_targets` together).

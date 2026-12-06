@@ -3,9 +3,10 @@
 ## 1. SQLite Database (`${PLUGIN_DATA}/ledger.db`)
 
 - Engine: SQLite 3 (WAL journal mode, `PRAGMA foreign_keys = ON`).
-- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 3`):
+- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 4`):
   - Opening an existing **v1** database idempotently runs `ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0` and creates `idx_transactions_category`.
   - Opening an existing **v2** (or pre-existing **v3** missing the column) database idempotently checks `PRAGMA table_info(accounts)` inside `BEGIN IMMEDIATE` and adds `display_name TEXT`, `account_type_locked INTEGER NOT NULL DEFAULT 0`, `institution_locked INTEGER NOT NULL DEFAULT 0`, and `origin_institution_id TEXT` (plain nullable column, no FK cascade) when missing.
+  - Opening an existing **v3** database idempotently executes `CREATE TABLE IF NOT EXISTS ticker_categories (...)` inside `BEGIN IMMEDIATE` and records version `4` in `schema_migrations`.
 - Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
 
 ### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
@@ -238,6 +239,13 @@ CREATE TABLE IF NOT EXISTS allocation_targets (
     preferred_ticker TEXT
 );
 
+CREATE TABLE IF NOT EXISTS ticker_categories (
+    normalized_ticker TEXT PRIMARY KEY,      -- Canonical normalized ticker (via normalize_ticker_for_yahoo)
+    category TEXT NOT NULL,                  -- Sync-safe investment category override
+    source TEXT NOT NULL DEFAULT 'user',     -- user|sheets_setup|csv_import
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
@@ -292,6 +300,17 @@ Account classification follows a **Hybrid Enum Architecture** combining additive
     - When `origin_institution_id` is set and differs from the current `institution_id`: if `origin_institution_id` exists in `institutions` (and is not `market_data`), restores `institution_id = origin_institution_id` and clears `institution_locked = 0`; else if `origin_institution_id == "statement_imports"`, restores `institution_id = "statement_imports"` and clears `institution_locked = 0` — recreating the default `"statement_imports"` institution (`gdrive_folder`, `GLOBAL`) **only** when restoring to it without an explicit replacement `institution_id` (preventing phantom empty `"statement_imports"` rows); else (when a non-`statement_imports` origin institution was deleted), keeps the current `institution_id` and retains `institution_locked = 1` so an automated target institution's sync cannot deactivate the account.
     - When `origin_institution_id IS NULL` on a legacy migrated row with `institution_locked = 1`, retains `institution_locked = 1` (matching the deleted-origin safety policy); otherwise (when not moved away from its known origin institution) clears `institution_locked = 0`.
 - **Nickname Propagation:** `list_accounts()` exposes `display_name`, `account_type_locked`, `institution_locked`, and `origin_institution_id` as normalized values/booleans, and `list_latest_holdings()` projects `COALESCE(NULLIF(TRIM(a.display_name), ''), a.name) AS account_name` so downstream analytics reflect user nicknames consistently.
+
+### 1.4 Sync-Safe Ticker Category Overrides & Reclassification (`db/repository.py`)
+
+- **`upsert_holding(data, *, conn=None, respect_ticker_overrides=True)` Override Precedence:** Normalizes `data["normalized_ticker"]` via `normalize_ticker_for_yahoo()` and, when `respect_ticker_overrides=True`, queries `ticker_categories` for the canonical ticker. If an override row exists, its `category` is written unconditionally to `holdings.asset_category` so automated broker syncs (IBKR, Schwab, Robinhood, Plaid, SimpleFIN), CSV/OFX statement imports, and daily `market_data` holding carry-forward refreshes can never clobber user or imported ticker categorizations.
+- **Atomic Override CRUD & Bulk Operations (all executed inside `immediate_transaction()` / passed `conn`):**
+  - `list_ticker_categories(*, conn=None) -> list[dict]` (ordered by `normalized_ticker ASC`) and `get_ticker_category_map(*, conn=None) -> dict[str, str]`.
+  - `set_ticker_category(ticker, category, *, source="user", conn=None)`: validates and canonicalizes the category via `validate_investment_category_label(..., allow_uncategorized=False, known_categories=list_available_investment_categories(conn=c))` (rejecting blank, `> 80` chars, control characters, `'Uncategorized'`, `'__custom__'`, and `'__auto__'`, while keeping custom-category casing consistent across tickers), upserts into `ticker_categories`, and updates `holdings.asset_category` on all latest-date holdings across active accounts whose `normalize_ticker_for_yahoo(normalized_ticker)` matches the canonical ticker (handling legacy share-class rows such as `BRK B` ↔ `BRK-B` cleanly without primary-key collisions); returns `{"normalized_ticker", "category", "source", "holdings_updated"}`.
+  - `delete_ticker_category(ticker, *, reclassify=True, conn=None)`: deletes the override row from `ticker_categories` and, when `reclassify=True`, immediately re-infers `asset_category` on matching latest-date holdings — passing `raw_asset_class=None, existing_category=None` when an override was deleted (so deleted `"Options"`/`"Crypto"` overrides never short-circuit back to the deleted override label), or preserving non-equity asset classes (`"options"` → `"OPT"`, `"crypto"` → `"CRYPTO"`, `"cash"` → `"CASH"`, `"us fixed income"` → `"FIXED_INCOME"`) via `raw_asset_class` when `not deleted` and `canon not in TICKER_ASSET_CATEGORIES`; returns `{"normalized_ticker", "deleted", "new_category", "holdings_updated"}`.
+  - `bulk_upsert_ticker_categories(mappings, *, source="user", conn=None)`: validates and atomically upserts up to `1,000` ticker → category mappings (maintaining a mutable `batch_known` list seeded from `list_available_investment_categories(conn=c)` so intra-batch custom categories keep identical casing) and propagates them across all matching latest-date holdings; returns `{"imported_count", "holdings_updated", "mappings"}`.
+- **`reclassify_unlocked_holdings(*, account_id=None, conn=None)`:** Atomically scans latest active holdings (optionally scoped to one `account_id`) — applying `ticker_categories` overrides where present and re-inferring `asset_category` via `infer_asset_category(...)` on unlocked holdings (when `canon not in TICKER_ASSET_CATEGORIES`, mapping stored `"options"` → `"OPT"`, `"crypto"` → `"CRYPTO"`, `"cash"` → `"CASH"`, and `"us fixed income"` → `"FIXED_INCOME"` into `raw_asset_class` so unlisted money-market funds, individual bond CUSIPs, options, and crypto remain preserved while mislabeled known ETFs/funds still reclassify accurately) to clear stale legacy classifications without overwriting locked tickers; returns `{"updated_count", "unchanged_count", "locked_count", "changes"}`.
+- **`list_available_investment_categories(*, conn=None)` & Demo Isolation:** Returns a case-insensitively deduplicated ordered union of `allocation_targets`, `STANDARD_INVESTMENT_CATEGORIES`, `ticker_categories`, and distinct `holdings.asset_category` values (excluding blank and `'Uncategorized'`). `clear_all_data()` clears `ticker_categories` alongside all other tables to guarantee full demo-mode isolation.
 
 ## 2. Private User Profile Schema (`${PLUGIN_DATA}/profile.yaml`)
 

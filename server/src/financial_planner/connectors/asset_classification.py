@@ -1,16 +1,105 @@
-"""Deterministic asset-category inference for brokerage holdings (IBKR Flex / MCP).
+"""Deterministic asset-category inference for brokerage holdings & statement imports.
 
-Maps well-known ETFs, index funds, bond funds, REITs, and description keywords into
-the canonical allocation categories aligned with `profile.py`'s default targets
-(`S&P 500`, `Growth`, `US Fixed Income`, `International Equity`, `European Equity`,
-`REIT`, `Cash`, `Single Stock`).
+Maps well-known ETFs, index funds, bond funds, REITs, money-market funds, and
+description keywords into the canonical TMOAP-aligned investment categories:
+`S&P 500`, `US Equity`, `Growth`, `Value`, `Small Cap`, `Tech`, `Energy`,
+`European Equity`, `International Equity`, `US Fixed Income`, `REIT`,
+`Multi-Asset`, `Cash`, `Single Stock`, `Options`, `Crypto`.
 """
 
 from __future__ import annotations
 
 import re
+from typing import Iterable
 
 from .market_data import normalize_ticker_for_yahoo
+
+STANDARD_INVESTMENT_CATEGORIES: tuple[str, ...] = (
+    "S&P 500",
+    "US Equity",
+    "Growth",
+    "Value",
+    "Small Cap",
+    "Tech",
+    "Energy",
+    "European Equity",
+    "International Equity",
+    "US Fixed Income",
+    "REIT",
+    "Multi-Asset",
+    "Cash",
+    "Single Stock",
+    "Options",
+    "Crypto",
+)
+
+MAX_INVESTMENT_CATEGORY_LEN = 80
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_RESERVED_CATEGORY_KEYS: frozenset[str] = frozenset({"__custom__", "__auto__"})
+_OPAQUE_TICKER_PREFIXES: tuple[str, ...] = ("PLAID_", "MANUAL:", "TR-")
+
+
+def canonicalize_investment_category(
+    raw: str,
+    *,
+    known_categories: Iterable[str] = (),
+) -> str:
+    """Collapse whitespace and case-insensitively match `known_categories` then standards.
+
+    Matches `casefold()` against `known_categories` first, then `STANDARD_INVESTMENT_CATEGORIES`.
+    Custom labels without a case-insensitive match are preserved trimmed verbatim.
+    """
+    cleaned = re.sub(r"\s+", " ", str(raw)).strip()
+    if not cleaned:
+        return ""
+
+    lookup: dict[str, str] = {}
+    for cat in known_categories:
+        if not isinstance(cat, str):
+            continue
+        norm_cat = re.sub(r"\s+", " ", cat).strip()
+        if norm_cat:
+            lookup.setdefault(norm_cat.casefold(), norm_cat)
+    for std_cat in STANDARD_INVESTMENT_CATEGORIES:
+        lookup.setdefault(std_cat.casefold(), std_cat)
+
+    return lookup.get(cleaned.casefold(), cleaned)
+
+
+def validate_investment_category_label(
+    raw: str,
+    *,
+    allow_uncategorized: bool = False,
+    known_categories: Iterable[str] = (),
+) -> str:
+    """Validate and canonicalize an investment category label.
+
+    Rejects non-strings, blank/whitespace-only labels, strings > 80 characters,
+    control characters (`[\\x00-\\x1f\\x7f-\\x9f]`), reserved sentinel keys
+    (`__custom__`, `__auto__`), and `Uncategorized` when `allow_uncategorized=False`.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("Investment category must be a string.")
+    if _CONTROL_CHAR_RE.search(raw):
+        raise ValueError("Investment category cannot contain control characters.")
+    cleaned = re.sub(r"\s+", " ", raw).strip()
+    if not cleaned:
+        raise ValueError("Investment category cannot be empty.")
+    if len(cleaned) > MAX_INVESTMENT_CATEGORY_LEN:
+        raise ValueError(f"Investment category must be <= {MAX_INVESTMENT_CATEGORY_LEN} characters.")
+
+    cf = cleaned.casefold()
+    if cf in _RESERVED_CATEGORY_KEYS:
+        raise ValueError(f"Investment category '{cleaned}' is reserved.")
+    if cf == "uncategorized":
+        if not allow_uncategorized:
+            raise ValueError(
+                "Investment category cannot be 'Uncategorized'; choose a category or reset to automatic classification."
+            )
+        return "Uncategorized"
+
+    return canonicalize_investment_category(cleaned, known_categories=known_categories)
+
 
 GENERIC_ASSET_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -27,6 +116,8 @@ GENERIC_ASSET_CATEGORIES: frozenset[str] = frozenset(
         "stk",
         "stock",
         "stocks",
+        "common_stock",
+        "common stock",
         "fund",
         "funds",
         "mutual_fund",
@@ -45,6 +136,30 @@ GENERIC_ASSET_CATEGORIES: frozenset[str] = frozenset(
         "unit trust",
         "etfs & closed end funds",
         "etfs & closed-end funds",
+        "fixed income",
+        "fixed_income",
+        "bond",
+        "bonds",
+        "bill",
+        "debt",
+        "treasury",
+        "cash and money market",
+        "cash & money market",
+        "cash and cash investments",
+        "cash & cash investments",
+        "money market",
+        "money_market",
+        "cash_equivalent",
+        "cash equivalent",
+        "currency",
+        "opt",
+        "fop",
+        "option",
+        "derivative",
+        "crypto",
+        "cryptocurrency",
+        "digital_asset",
+        "digital asset",
     }
 )
 
@@ -61,19 +176,35 @@ _EQUITY_ASSET_CLASSES: frozenset[str] = frozenset(
 )
 
 _FIXED_INCOME_ASSET_CLASSES: frozenset[str] = frozenset(
-    {"BOND", "BILL", "FIXED_INCOME", "FIXED INCOME"}
+    {"BOND", "BONDS", "BILL", "DEBT", "TREASURY", "FIXED_INCOME", "FIXED INCOME"}
 )
 
 _CASH_ASSET_CLASSES: frozenset[str] = frozenset(
-    {"CASH", "CASH_EQUIVALENT", "CASH EQUIVALENT"}
+    {
+        "CASH",
+        "CASH_EQUIVALENT",
+        "CASH EQUIVALENT",
+        "CASH AND MONEY MARKET",
+        "CASH & MONEY MARKET",
+        "CASH AND CASH INVESTMENTS",
+        "CASH & CASH INVESTMENTS",
+        "MONEY MARKET",
+        "MONEY_MARKET",
+        "CURRENCY",
+    }
 )
 
 _OPTION_ASSET_CLASSES: frozenset[str] = frozenset(
-    {"OPT", "FOP", "OPTION", "OPTIONS"}
+    {"OPT", "FOP", "OPTION", "OPTIONS", "DERIVATIVE"}
 )
 
-_CRYPTO_ASSET_CLASSES: frozenset[str] = frozenset({"CRYPTO", "CRYPTOCURRENCY"})
+_CRYPTO_ASSET_CLASSES: frozenset[str] = frozenset(
+    {"CRYPTO", "CRYPTOCURRENCY", "DIGITAL_ASSET", "DIGITAL ASSET"}
+)
 
+# Public ETFs, index mutual funds, and money-market funds ONLY (zero individual stocks,
+# so `BROAD_FUND_TICKERS = frozenset(TICKER_ASSET_CATEGORIES.keys())` preserves accurate
+# single-stock concentration alerts).
 _CATEGORY_TICKERS: dict[str, tuple[str, ...]] = {
     "S&P 500": (
         "VOO",
@@ -82,50 +213,157 @@ _CATEGORY_TICKERS: dict[str, tuple[str, ...]] = {
         "SPYM",
         "SPLG",
         "RSP",
-        "VTI",
-        "ITOT",
-        "SCHB",
-        "VBR",
-        "VLUE",
-        "VTWO",
-        "SLYG",
         "VFIAX",
         "FXAIX",
         "SWPPX",
+        "PREIX",
+        "PRUIX",
+        "VFINX",
+    ),
+    "US Equity": (
+        "VTI",
+        "ITOT",
+        "SCHB",
         "VTSAX",
         "FSKAX",
         "SWTSX",
-        "IWM",
-        "VB",
-        "VO",
-        "IJH",
-        "IJR",
         "SCHX",
-        "SCHA",
         "SCHD",
-        "VTV",
         "VYM",
         "VIG",
         "DIA",
+        "VO",
+        "IJH",
         "MDY",
+        "VXF",
+        "DGRO",
+        "NOBL",
+        "OEF",
+        "VV",
     ),
     "Growth": (
-        "QQQ",
-        "QQQM",
-        "QQQJ",
         "VUG",
         "SCHG",
-        "VGT",
         "IWF",
         "IVW",
         "MGK",
         "VOOG",
         "SPYG",
+        "VONG",
+        "SLYG",
+        "IWO",
+        "VBK",
+        "RPG",
+        "PRGFX",
+        "PRGIX",
+        "TRBCX",
+        "GVIP",
+        "VOT",
+        "IWP",
+        "IWY",
+        "GARP",
+    ),
+    "Value": (
+        "VBR",
+        "VLUE",
+        "VALUE",
+        "VTV",
+        "IWD",
+        "IWN",
+        "VOOV",
+        "SPYV",
+        "SCHV",
+        "AVUV",
+        "AVLV",
+        "VONV",
+        "RPV",
+        "SLYV",
+        "IJS",
+        "VIOV",
+        "DFSV",
+    ),
+    "Small Cap": (
+        "VTWO",
+        "IWM",
+        "VB",
+        "IJR",
+        "SCHA",
+        "SPSM",
+        "VSMAX",
+        "FSSNX",
+        "SWSSX",
+        "DFAS",
+    ),
+    "Tech": (
+        "QQQ",
+        "QQQM",
+        "QQQJ",
+        "VGT",
         "XLK",
         "SOXX",
         "SMH",
-        "TRBCX",
-        "VONG",
+        "IGV",
+        "FTEC",
+        "IYW",
+        "SOXQ",
+        "WCLD",
+        "CLOU",
+        "BOTZ",
+    ),
+    "Energy": (
+        "XLE",
+        "VDE",
+        "IXC",
+        "XOP",
+        "OIH",
+        "IYE",
+        "FENY",
+        "AMLP",
+    ),
+    "European Equity": (
+        "VGK",
+        "IEUR",
+        "EZU",
+        "FEZ",
+        "IEV",
+        "HEDJ",
+        "EWG",
+        "EWQ",
+        "EWP",
+        "EWU",
+        "EWL",
+        "EWN",
+        "EWI",
+    ),
+    "International Equity": (
+        "VEA",
+        "VXUS",
+        "IXUS",
+        "IEFA",
+        "VSS",
+        "VWO",
+        "SPEM",
+        "VT",
+        "EFA",
+        "SCHF",
+        "SPDW",
+        "IDEV",
+        "IEMG",
+        "EEM",
+        "SCHE",
+        "ACWI",
+        "ACWX",
+        "URTH",
+        "VTIAX",
+        "VTMGX",
+        "FSPSX",
+        "SWISX",
+        "VEU",
+        "CWI",
+        "PRLAX",
+        "FPADX",
+        "AVDV",
+        "AVEM",
     ),
     "US Fixed Income": (
         "BND",
@@ -165,46 +403,7 @@ _CATEGORY_TICKERS: dict[str, tuple[str, ...]] = {
         "GOVT",
         "SCHO",
         "SCHR",
-    ),
-    "European Equity": (
-        "VGK",
-        "IEUR",
-        "EZU",
-        "FEZ",
-        "IEV",
-        "HEDJ",
-        "EWG",
-        "EWQ",
-        "EWP",
-        "EWU",
-        "EWL",
-        "EWN",
-        "EWI",
-    ),
-    "International Equity": (
-        "VEA",
-        "VXUS",
-        "IXUS",
-        "IEFA",
-        "VSS",
-        "VWO",
-        "SPEM",
-        "VT",
-        "EFA",
-        "SCHF",
-        "SPDW",
-        "IDEV",
-        "IEMG",
-        "EEM",
-        "SCHE",
-        "ACWI",
-        "ACWX",
-        "URTH",
-        "VTIAX",
-        "FSPSX",
-        "SWISX",
-        "VEU",
-        "CWI",
+        "US_TREASURY",
     ),
     "REIT": (
         "VNQ",
@@ -217,6 +416,28 @@ _CATEGORY_TICKERS: dict[str, tuple[str, ...]] = {
         "RWR",
         "ICF",
         "VGSLX",
+        "VGSNX",
+        "REM",
+        "MORT",
+    ),
+    "Multi-Asset": (
+        "AOA",
+        "AOR",
+        "AOM",
+        "AOK",
+        "VBIAX",
+        "VWELX",
+        "VWINX",
+        "GDX",
+        "GDXJ",
+        "GLD",
+        "IAU",
+        "SLV",
+        "PDBC",
+        "GSG",
+        "DJP",
+        "NTSX",
+        "RSSB",
     ),
     "Cash": (
         "SPAXX",
@@ -228,6 +449,8 @@ _CATEGORY_TICKERS: dict[str, tuple[str, ...]] = {
         "SNAXX",
         "TTTXX",
         "FZFXX",
+        "SNSXX",
+        "VUSXX",
     ),
 }
 
@@ -281,12 +504,15 @@ _FUND_CONTEXT_RE = re.compile(
 )
 
 # Each rule is `(pattern, category, requires_fund_context_for_stock)`.
-# Broad keywords like `INTERNATIONAL` / `NASDAQ` / `GROWTH` / `EUROPE` require
-# fund/ETF/index/trust context when `raw_asset_class` is `STK` or omitted so
-# single-stock names like "INTERNATIONAL BUSINESS MACHINES" (IBM) or "NASDAQ INC"
-# stay classified as `Single Stock`.
+# Broad keywords like `INTERNATIONAL` / `NASDAQ` / `GROWTH` / `VALUE` / `EUROPE` /
+# `ENERGY` / `TECHNOLOGY` require fund/ETF/index/trust context when `raw_asset_class`
+# is `STK` or omitted so corporate names like "INTERNATIONAL BUSINESS MACHINES" (IBM),
+# "NASDAQ INC", "MARRIOTT INTERNATIONAL", "EQUITY RESIDENTIAL", "EUROPEAN WAX CENTER",
+# or "DUKE ENERGY CORP" stay classified as `US Equity`.
+# `Growth` and `Value` are ordered before `Small Cap` so "Small Cap Growth" -> `Growth`
+# and "Small Cap Value" -> `Value`.
 _DESCRIPTION_RULES: tuple[tuple[re.Pattern[str], str, bool], ...] = (
-    (re.compile(r"\b(?:MONEY\s+MARKET|CASH\s+EQUIVALENT)\b", re.IGNORECASE), "Cash", False),
+    (re.compile(r"\b(?:MONEY\s+(?:MARKET|FUND)|CASH\s+EQUIVALENT)\b", re.IGNORECASE), "Cash", False),
     (
         re.compile(
             r"\b(?:BONDS?|TREASUR(?:Y|IES)|FIXED\s+INCOME|T-BILL|TBILL|HIGH\s+YIELD)\b",
@@ -315,16 +541,50 @@ _DESCRIPTION_RULES: tuple[tuple[re.Pattern[str], str, bool], ...] = (
         "International Equity",
         True,
     ),
-    (re.compile(r"\bNASDAQ\s*-?\s*100\b", re.IGNORECASE), "Growth", False),
-    (re.compile(r"\b(?:GROWTH|NASDAQ)\b", re.IGNORECASE), "Growth", True),
+    (re.compile(r"\bNASDAQ\s*-?\s*100\b", re.IGNORECASE), "Tech", False),
+    (
+        re.compile(r"\b(?:TECHNOLOGY|SEMICONDUCTORS?|NASDAQ)\b", re.IGNORECASE),
+        "Tech",
+        True,
+    ),
+    (
+        re.compile(r"\b(?:ENERGY|OIL\s*(?:&|AND)\s*GAS)\b", re.IGNORECASE),
+        "Energy",
+        True,
+    ),
     (
         re.compile(
-            r"\bS\s*&\s*P\s*500\b|\bS&AMP;P\s*500\b|\b(?:TOTAL\s+(?:U\.?S\.?\s+)?STOCK\s+MARKET|RUSSELL\s+(?:1000|2000|3000))\b",
+            r"\b(?:MULTI[\s-]?ASSET|BALANCED|GOLD|SILVER|COMMODIT(?:Y|IES))\b",
             re.IGNORECASE,
         ),
+        "Multi-Asset",
+        True,
+    ),
+    (re.compile(r"\bGROWTH\b", re.IGNORECASE), "Growth", True),
+    (re.compile(r"\bVALUE\b", re.IGNORECASE), "Value", True),
+    (
+        re.compile(
+            r"\b(?:RUSSELL\s+2000|S\s*&\s*P\s*(?:SMALLCAP\s+)?600|S&AMP;P\s*(?:SMALLCAP\s+)?600)\b",
+            re.IGNORECASE,
+        ),
+        "Small Cap",
+        False,
+    ),
+    (re.compile(r"\bSMALL[\s-]?CAP\b", re.IGNORECASE), "Small Cap", True),
+    (
+        re.compile(r"\bS\s*&\s*P\s*500\b|\bS&AMP;P\s*500\b", re.IGNORECASE),
         "S&P 500",
         False,
     ),
+    (
+        re.compile(
+            r"\b(?:TOTAL\s+(?:U\.?S\.?\s+)?STOCK\s+MARKET|RUSSELL\s+(?:1000|3000))\b",
+            re.IGNORECASE,
+        ),
+        "US Equity",
+        False,
+    ),
+    (re.compile(r"\b(?:MID[\s-]?CAP|DIVIDEND)\b", re.IGNORECASE), "US Equity", True),
 )
 
 
@@ -340,15 +600,20 @@ def infer_asset_category(
 
     Resolution priority:
     1. Explicit non-generic `existing_category` (ignoring placeholders like `Uncategorized`,
-       `Equity`, `ETF`, `STK`, `Stock`, `FUND`).
-    2. Explicit options (`OPT`/`FOP`) or synthetic `CASH:` / `OPT:` ticker prefixes.
+       `Equity`, `ETF`, `STK`, `Stock`, `FUND`, `Fixed Income`, `Cash and Money Market`,
+       `Cryptocurrency`, `Digital Asset`).
+    2. Explicit options (`OPT`/`FOP`/`DERIVATIVE` or `OPT:` prefix), explicit cash
+       (`CASH:` prefix or `CASH`/`CASH_EQUIVALENT`/`CURRENCY`/`Cash and Money Market`),
+       or explicit crypto (`CRYPTO`/`CRYPTOCURRENCY`/`DIGITAL_ASSET`) — evaluated ahead of
+       ticker and description rules so money-market or crypto descriptions cannot hijack them.
     3. Well-known ETF / index / bond / REIT / money-market ticker lookup.
     4. Security `description` keyword fallback (gating broad fund words on fund/ETF/index
-       context for `STK`/unspecified classes so corporate names stay `Single Stock`).
-    5. `raw_asset_class` fallback (`BOND`/`BILL`/`FIXED_INCOME` -> `US Fixed Income`,
-       `CASH` -> `Cash`, `CRYPTO` -> `Crypto`), returning `Uncategorized` for unmapped
-       funds/ETFs (by asset class or ETF/fund description indicator) and `European Equity`
-       (EUR) or `Single Stock` (non-EUR) strictly for non-fund equities.
+       context for `STK`/unspecified classes so corporate names stay `US Equity`).
+    5. `raw_asset_class` / generic `existing_category` fallback (`BOND`/`BILL`/`FIXED_INCOME`
+       -> `US Fixed Income`), returning `Uncategorized` for unmapped funds/ETFs (by asset
+       class or ETF/fund description indicator) and opaque synthetic prefixes
+       (`PLAID_`, `MANUAL:`, `TR-`), and `European Equity` (EUR) or `US Equity` (non-EUR)
+       strictly for non-fund equities.
     """
     cleaned_existing = (existing_category or "").strip()
     if cleaned_existing and cleaned_existing.lower() not in GENERIC_ASSET_CATEGORIES:
@@ -358,10 +623,20 @@ def infer_asset_category(
     existing_cls = cleaned_existing.upper()
     norm_ticker = normalize_ticker_for_yahoo(ticker) if ticker else ""
 
-    if raw_cls in _OPTION_ASSET_CLASSES or norm_ticker.startswith("OPT:"):
+    if (
+        raw_cls in _OPTION_ASSET_CLASSES
+        or existing_cls in _OPTION_ASSET_CLASSES
+        or norm_ticker.startswith("OPT:")
+    ):
         return "Options"
-    if norm_ticker.startswith("CASH:"):
+    if (
+        norm_ticker.startswith("CASH:")
+        or raw_cls in _CASH_ASSET_CLASSES
+        or existing_cls in _CASH_ASSET_CLASSES
+    ):
         return "Cash"
+    if raw_cls in _CRYPTO_ASSET_CLASSES or existing_cls in _CRYPTO_ASSET_CLASSES:
+        return "Crypto"
 
     if norm_ticker and norm_ticker in TICKER_ASSET_CATEGORIES:
         return TICKER_ASSET_CATEGORIES[norm_ticker]
@@ -381,17 +656,21 @@ def infer_asset_category(
             if pattern.search(desc):
                 return category
 
-    if raw_cls in _FIXED_INCOME_ASSET_CLASSES:
+    if raw_cls in _FIXED_INCOME_ASSET_CLASSES or existing_cls in _FIXED_INCOME_ASSET_CLASSES:
         return "US Fixed Income"
-    if raw_cls in _CASH_ASSET_CLASSES:
-        return "Cash"
-    if raw_cls in _CRYPTO_ASSET_CLASSES:
-        return "Crypto"
 
     if is_fund:
         return "Uncategorized"
 
-    if raw_cls in _EQUITY_ASSET_CLASSES or (not raw_cls and bool(norm_ticker)):
-        return "European Equity" if (currency or "USD").strip().upper() == "EUR" else "Single Stock"
+    if (
+        raw_cls in _EQUITY_ASSET_CLASSES
+        or existing_cls in _EQUITY_ASSET_CLASSES
+        or (
+            not raw_cls
+            and bool(norm_ticker)
+            and not norm_ticker.startswith(_OPAQUE_TICKER_PREFIXES)
+        )
+    ):
+        return "European Equity" if (currency or "USD").strip().upper() == "EUR" else "US Equity"
 
     return "Uncategorized"

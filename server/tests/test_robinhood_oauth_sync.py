@@ -420,8 +420,8 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
     assert nw["totals"]["cash_usd"] == pytest.approx(1550.0, abs=0.01)
 
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
-    assert by_ticker["VTI"]["asset_category"] == "S&P 500"
-    assert by_ticker["SCHD"]["asset_category"] == "S&P 500"
+    assert by_ticker["VTI"]["asset_category"] == "US Equity"
+    assert by_ticker["SCHD"]["asset_category"] == "US Equity"
     assert nw["totals"]["total_debt_usd"] == pytest.approx(450.0, abs=0.01)
     assert nw["totals"]["total_usd"] == pytest.approx(11900.0, abs=0.01)
 
@@ -1012,14 +1012,14 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
     by_ticker = {h["normalized_ticker"]: h["asset_category"] for h in repo.list_latest_holdings()}
     assert by_ticker == {
         "VOO": "S&P 500",
-        "QQQ": "Growth",
+        "QQQ": "Tech",
         "BND": "US Fixed Income",
         "VEA": "International Equity",
         "VNQ": "REIT",
-        "IBM": "Single Stock",
-        "PG": "Single Stock",
+        "IBM": "US Equity",
+        "PG": "US Equity",
         "ARKK": "Uncategorized",
-        "VXF": "Uncategorized",
+        "VXF": "US Equity",
         "AAPL": "Custom Tech",
     }
 

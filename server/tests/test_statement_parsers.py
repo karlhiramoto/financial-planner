@@ -137,6 +137,7 @@ def test_ofx_investment_and_credit_card_statements_parse_atomically(tmp_path: Pa
     holdings = repo.list_latest_holdings()
     assert len(holdings) == 1
     assert holdings[0]["normalized_ticker"] == "VTI"
+    assert holdings[0]["asset_category"] == "US Equity"
     assert holdings[0]["quantity"] == 50.0
     assert holdings[0]["market_value_usd"] == 14500.0
 
@@ -203,6 +204,9 @@ def test_broker_csv_profiles_trowe_vanguard_and_clicktrade_eu(tmp_path: Path) ->
 
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
     assert set(by_ticker.keys()) == {"TRBCX", "VFIAX", "ANA.MC"}
+    assert by_ticker["TRBCX"]["asset_category"] == "Growth"
+    assert by_ticker["VFIAX"]["asset_category"] == "S&P 500"
+    assert by_ticker["ANA.MC"]["asset_category"] == "European Equity"
     assert by_ticker["TRBCX"]["market_value_usd"] == 22292.50
     assert by_ticker["VFIAX"]["account_id"] == "vanguard_6655"  # Masked!
     assert by_ticker["ANA.MC"]["currency"] == "EUR"
@@ -319,8 +323,7 @@ def test_schwab_positions_and_transactions_csv_parse_with_cash_and_zero_spend_po
     assert set(by_ticker.keys()) == {"VOO", "BND"}
     assert by_ticker["VOO"]["account_id"] == "schwab_demo_trust_912"
     assert by_ticker["VOO"]["as_of_date"] == "2026-12-05"
-    # Generic "ETFs & Closed End Funds" must stay Uncategorized (never mislabeled S&P 500 for bond/intl ETFs)
-    assert by_ticker["VOO"]["asset_category"] == "Uncategorized"
+    assert by_ticker["VOO"]["asset_category"] == "S&P 500"
     assert by_ticker["VOO"]["cost_basis_local"] == 40000.0
     assert by_ticker["BND"]["asset_category"] == "US Fixed Income"
 
@@ -752,9 +755,9 @@ def test_pr19_review_regressions_cash_nonzero_qty_legacy_zero_bal_and_same_tail_
     assert accounts["schwab_roth_ira_912"]["tax_bucket"] == "tax_free"
     assert accounts["schwab_roth_ira_912"]["balance_local"] == 125.0
 
-    # 4. VXUS stays Uncategorized (not S&P 500), SWVXX stays Cash
+    # 4. VXUS infers International Equity via asset_classification; SWVXX stays Cash
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
-    assert by_ticker["VXUS"]["asset_category"] == "Uncategorized"
+    assert by_ticker["VXUS"]["asset_category"] == "International Equity"
     assert by_ticker["SWVXX"]["asset_category"] == "Cash"
 
     # 5. Forcing a Roth IRA export onto an existing non-placeholder taxable account_id emits a conflict warning
@@ -1408,9 +1411,9 @@ def test_schwab_csv_institution_auto_attachment_locks_and_ambiguity_fallback(tmp
     assert "Roth IRA" in acct["name"]
     assert acct["balance_local"] == 350.0
 
-    # PR #19 conservative category mapping preserved
+    # Schwab CSV positions classify accurately via asset_classification
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
-    assert by_ticker["VOO"]["asset_category"] == "Uncategorized"
+    assert by_ticker["VOO"]["asset_category"] == "S&P 500"
     assert by_ticker["BND"]["asset_category"] == "US Fixed Income"
 
     # 3. User locks account_type + institution on a placeholder-named account -> re-import MUST NOT overwrite locks!
@@ -1702,6 +1705,124 @@ def test_auto_attached_ofx_and_csv_accounts_survive_sync_deactivation_and_reset_
     assert reset_eb["institution_id"] == "statement_imports"
     assert reset_eb["institution_locked"] is False
     assert reset_eb["origin_institution_id"] == "statement_imports"
+
+
+def test_schwab_csv_generic_csv_and_ofx_classification_with_override_protection(tmp_path: Path) -> None:
+    """Schwab CSV, generic broker CSV, and OFX POS* containers classify via infer_asset_category and honor overrides."""
+    repo = LedgerRepository(tmp_path / "stmt_cats.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Schwab Positions CSV across diverse Asset Types & tickers
+    schwab_csv = imports / "Schwab_Multi_Positions_2026-12-05.csv"
+    schwab_csv.write_text(
+        '"Positions for account Demo Trust ...555 as of 04:00 PM ET, 2026/12/05"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"VOO","VANGUARD S&P 500 ETF","10","500.00","$5,000.00","$4,000.00","ETFs & Closed End Funds"\n'
+        '"SCYB","SCHWAB HIGH YIELD BOND ETF","40","25.00","$1,000.00","$980.00","Fixed Income"\n'
+        '"SCHG","SCHWAB U.S. LARGE-CAP GROWTH ETF","30","30.00","$900.00","$800.00","ETFs & Closed End Funds"\n'
+        '"SLYG","SPDR S&P 600 SMALL CAP GROWTH ETF","10","90.00","$900.00","$850.00","ETFs & Closed End Funds"\n'
+        '"VXUS","VANGUARD TOTAL INTL STOCK ETF","20","60.00","$1,200.00","$1,100.00","ETFs & Closed End Funds"\n'
+        '"SWVXX","SCHWAB VALUE ADVANTAGE MONEY FUND","1000","1.00","$1,000.00","$1,000.00","Cash and Money Market"\n'
+        '"VBR","VANGUARD SMALL-CAP VALUE ETF","5","200.00","$1,000.00","$900.00","ETFs & Closed End Funds"\n'
+        '"VTWO","VANGUARD RUSSELL 2000 ETF","10","85.00","$850.00","$800.00","ETFs & Closed End Funds"\n'
+        '"QQQ","INVESCO QQQ TRUST","2","500.00","$1,000.00","$900.00","ETFs & Closed End Funds"\n'
+        '"XLE","ENERGY SELECT SECTOR SPDR","10","90.00","$900.00","$850.00","ETFs & Closed End Funds"\n'
+        '"PG","PROCTER & GAMBLE CO","5","170.00","$850.00","$750.00","Equity"\n'
+        '"ARKK","ARK INNOVATION ETF","10","60.00","$600.00","$550.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+
+    # 2. Generic Broker CSV: explicit user category is preserved; blank/generic categories infer cleanly
+    generic_csv = imports / "generic_positions.csv"
+    generic_csv.write_text(
+        "Ticker,Description,Quantity,Price,Market Value,Category\n"
+        "MSFT,MICROSOFT CORP,5,400.00,2000.00,Core Custom\n"
+        "VNQ,VANGUARD REAL ESTATE ETF,10,90.00,900.00,\n"
+        "VGK,VANGUARD FTSE EUROPE ETF,10,70.00,700.00,ETF\n",
+        encoding="utf-8",
+    )
+
+    # 3. OFX XML with POSSTOCK, POSMF, POSDEBT, POSOPT containers
+    ofx_multi = imports / "multi_pos.ofx"
+    ofx_multi.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS>\n"
+        "    <DTASOF>20261205</DTASOF><CURDEF>USD</CURDEF>\n"
+        "    <INVACCTFROM><ACCTID>99994444</ACCTID></INVACCTFROM>\n"
+        "    <INVPOSLIST>\n"
+        "      <POSSTOCK><INVPOS><SECID><UNIQUEID>STK_AAPL</UNIQUEID></SECID><UNITS>5</UNITS><UNITPRICE>230</UNITPRICE><MKTVAL>1150</MKTVAL></INVPOS></POSSTOCK>\n"
+        "      <POSMF><INVPOS><SECID><UNIQUEID>MF_UNMAPPED</UNIQUEID></SECID><UNITS>20</UNITS><UNITPRICE>50</UNITPRICE><MKTVAL>1000</MKTVAL></INVPOS></POSMF>\n"
+        "      <POSDEBT><INVPOS><SECID><UNIQUEID>DEBT_UST</UNIQUEID></SECID><UNITS>10</UNITS><UNITPRICE>100</UNITPRICE><MKTVAL>1000</MKTVAL></INVPOS></POSDEBT>\n"
+        "      <POSOPT><INVPOS><SECID><UNIQUEID>OPT_CALL</UNIQUEID></SECID><UNITS>1</UNITS><UNITPRICE>500</UNITPRICE><MKTVAL>500</MKTVAL></INVPOS></POSOPT>\n"
+        "    </INVPOSLIST>\n"
+        "  </INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1>\n"
+        "  <SECLISTMSGSRSV1><SECLIST>\n"
+        "    <STOCKINFO><SECINFO><SECID><UNIQUEID>STK_AAPL</UNIQUEID></SECID><SECNAME>APPLE INC</SECNAME><TICKER>AAPL</TICKER></SECINFO></STOCKINFO>\n"
+        "    <MFINFO><SECINFO><SECID><UNIQUEID>MF_UNMAPPED</UNIQUEID></SECID><SECNAME>DEMO SPECIALTY FUND</SECNAME><TICKER>XUNMF</TICKER></SECINFO></MFINFO>\n"
+        "    <DEBTINFO><SECINFO><SECID><UNIQUEID>DEBT_UST</UNIQUEID></SECID><SECNAME>DEMO NOTE 2029</SECNAME><TICKER>912828XY9</TICKER></SECINFO></DEBTINFO>\n"
+        "    <OPTINFO><SECINFO><SECID><UNIQUEID>OPT_CALL</UNIQUEID></SECID><SECNAME>AAPL CALL</SECNAME><TICKER>AAPL270115C250</TICKER></SECINFO></OPTINFO>\n"
+        "  </SECLIST></SECLISTMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(schwab_csv), "filename": schwab_csv.name},
+            {"local_path": str(generic_csv), "filename": generic_csv.name, "account_id": "gen_broker"},
+            {"local_path": str(ofx_multi), "filename": ofx_multi.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 3
+    assert res["errors"] == []
+
+    by_t = {h["normalized_ticker"]: h["asset_category"] for h in repo.list_latest_holdings()}
+    assert by_t["VOO"] == "S&P 500"
+    assert by_t["SCYB"] == "US Fixed Income"
+    assert by_t["SCHG"] == "Growth"
+    assert by_t["SLYG"] == "Growth"
+    assert by_t["VXUS"] == "International Equity"
+    assert by_t["SWVXX"] == "Cash"
+    assert by_t["VBR"] == "Value"
+    assert by_t["VTWO"] == "Small Cap"
+    assert by_t["QQQ"] == "Tech"
+    assert by_t["XLE"] == "Energy"
+    assert by_t["PG"] == "US Equity"
+    assert by_t["ARKK"] == "Uncategorized"
+    assert by_t["MSFT"] == "Core Custom"
+    assert by_t["VNQ"] == "REIT"
+    assert by_t["VGK"] == "European Equity"
+    assert by_t["AAPL"] == "US Equity"
+    assert by_t["XUNMF"] == "Uncategorized"
+    assert by_t["912828XY9"] == "US Fixed Income"
+    assert by_t["AAPL270115C250"] == "Options"
+
+    # Override PG -> "Dividend Core" and re-import newer Schwab CSV -> override MUST survive re-import!
+    repo.set_ticker_category("PG", "Dividend Core")
+    schwab_csv_next = imports / "Schwab_Multi_Positions_2026-12-06.csv"
+    schwab_csv_next.write_text(
+        '"Positions for account Demo Trust ...555 as of 04:00 PM ET, 2026/12/06"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"PG","PROCTER & GAMBLE CO","5","172.00","$860.00","$750.00","Equity"\n',
+        encoding="utf-8",
+    )
+    res2 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(schwab_csv_next), "filename": schwab_csv_next.name}],
+        allowed_root=imports,
+    )
+    assert res2["parsed"] == 1
+    pg_after = next(h for h in repo.list_latest_holdings() if h["normalized_ticker"] == "PG")
+    assert pg_after["asset_category"] == "Dividend Core"
+    assert pg_after["as_of_date"] == "2026-12-06"
+
 
 
 
