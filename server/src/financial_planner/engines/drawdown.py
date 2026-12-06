@@ -464,6 +464,7 @@ def simulate_retirement_drawdown(
         port = taxable + tax_def + eu_pen + tax_free
         offsets = rental_net_by_year[idx] + pensions_by_year[idx]
 
+        target_spend: np.ndarray[Any, np.dtype[np.float64]]
         if strategy == "fixed_real":
             target_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
         elif strategy == "guardrails":

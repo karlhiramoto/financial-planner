@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from .base import HealthStatus, SyncResult
@@ -138,8 +139,14 @@ _TOKYO_TICKER_RE = re.compile(r"^\d[A-Z0-9]*\.T$")
 
 
 def _clean_exchange_base(symbol: str) -> str:
-    """Normalize share-class separators before appending a Yahoo exchange suffix."""
-    return _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", symbol).rstrip(".").replace(".", "-")
+    """Normalize share-class separators and strip trailing dots/whitespace before appending an exchange suffix."""
+    cleaned = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", symbol.strip())
+    return re.sub(r"[\s.]+$", "", cleaned).replace(".", "-")
+
+
+def _join_exchange_suffix(symbol: str, suffix: str) -> str:
+    base = _clean_exchange_base(symbol)
+    return f"{base}{suffix}" if base else ""
 
 
 def _match_preserved_exchange_suffix(symbol: str) -> str | None:
@@ -190,7 +197,7 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
             ticker = left or right
         # 1. Explicit 4-char ISO 10383 MIC suffix on right (Saxo / ClickTrade `SYMBOL:mic`)
         elif right in MIC_SUFFIX_MAP:
-            return f"{_clean_exchange_base(left)}{MIC_SUFFIX_MAP[right]}"
+            return _join_exchange_suffix(left, MIC_SUFFIX_MAP[right])
         elif right in MIC_STRIP_SUFFIXES:
             return _clean_exchange_base(left)
         # 2. Explicit US/MUTF Google Finance prefix on left (`NYSE:ETR`, `MUTF:VFIAX`), preserving `BATS:LON -> BATS.L`
@@ -198,7 +205,7 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
             return _clean_exchange_base(right)
         # 3. Explicit 4-char ISO 10383 MIC prefix on left (`XMCE:ANA`, `XNAS:AAPL`)
         elif left in MIC_SUFFIX_MAP:
-            return f"{_clean_exchange_base(right)}{MIC_SUFFIX_MAP[left]}"
+            return _join_exchange_suffix(right, MIC_SUFFIX_MAP[left])
         elif left in MIC_STRIP_SUFFIXES:
             return _clean_exchange_base(right)
         # 4. Short US strip code on right (`ETR:NYSE`, `ETR:bats`), preserving `LON:BATS -> BATS.L`
@@ -206,9 +213,9 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
             return _clean_exchange_base(left)
         # 5. Short Google Finance 3-char exchange prefix/suffix (`BME:ANA`, `ANA:BME`, `LON:BATS`)
         elif left in GOOGLE_EXCHANGE_SUFFIX_MAP:
-            return f"{_clean_exchange_base(right)}{GOOGLE_EXCHANGE_SUFFIX_MAP[left]}"
+            return _join_exchange_suffix(right, GOOGLE_EXCHANGE_SUFFIX_MAP[left])
         elif right in GOOGLE_EXCHANGE_SUFFIX_MAP:
-            return f"{_clean_exchange_base(left)}{GOOGLE_EXCHANGE_SUFFIX_MAP[right]}"
+            return _join_exchange_suffix(left, GOOGLE_EXCHANGE_SUFFIX_MAP[right])
         # 6. Unknown `left:right`: preserve left symbol if right looks like a lowercase Saxo MIC
         #    or unmapped 4-char `X[A-Z]{3}` MIC so distinct equities never collide on the exchange code.
         elif (raw_right.islower() and not raw_left.islower()) or _UNKNOWN_MIC_RE.match(right):

@@ -10,7 +10,7 @@ description keywords into the canonical TMOAP-aligned investment categories:
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from collections.abc import Iterable
 
 from .market_data import (
     GOOGLE_EXCHANGE_SUFFIX_MAP,
@@ -118,7 +118,7 @@ def canonicalize_investment_category(
 
 
 def validate_investment_category_label(
-    raw: str,
+    raw: object,
     *,
     allow_uncategorized: bool = False,
     known_categories: Iterable[str] = (),

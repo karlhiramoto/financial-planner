@@ -13,7 +13,6 @@ from typing import Any, Literal
 
 from ..connectors.market_data import normalize_ticker_for_yahoo
 from ..db.enums import (
-    CASH_ACCOUNT_TYPES,
     CREDIT_CARD_TYPES,
     DEFAULT_TAX_BUCKET_BY_TYPE,
     STANDALONE_DEBT_TYPES,

@@ -1912,7 +1912,7 @@ def _build_synthetic_xlsx(
         return out
 
     sheet_xmls: list[tuple[str, str]] = []
-    for sheet_idx, (sheet_name, rows) in enumerate(sheets, start=1):
+    for _sheet_idx, (sheet_name, rows) in enumerate(sheets, start=1):
         row_xml_parts: list[str] = []
         for r_idx, row in enumerate(rows, start=1):
             cell_parts: list[str] = []
@@ -2375,8 +2375,6 @@ def test_clicktrade_xlsx_security_guards_and_unrecognized_fallback(tmp_path: Pat
 
 
 def test_clicktrade_loop1_regressions_english_csv_generic_usd_and_multiacct_xlsx(tmp_path: Path) -> None:
-    import zipfile
-
     repo = LedgerRepository(tmp_path / "ct_loop1.db")
     repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
     repo.upsert_institution(

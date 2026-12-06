@@ -26,7 +26,7 @@ import re
 import secrets as py_secrets
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
@@ -66,7 +66,7 @@ def _parse_bool_flag(raw: Any) -> bool:
     return str(raw or "").strip().lower() in {"true", "1", "yes"}
 
 
-def _is_finite_number(val: Any) -> bool:
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
@@ -88,7 +88,7 @@ def _select_readonly_scopes(scopes: list[str]) -> list[str]:
 ROBINHOOD_MCP_DEFAULT_URL = "https://agent.robinhood.com/mcp/trading"
 ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT = "https://robinhood.com/oauth"
 ROBINHOOD_DEFAULT_REGISTRATION_ENDPOINT = "https://agent.robinhood.com/oauth/trading/register"
-ROBINHOOD_DEFAULT_TOKEN_ENDPOINT = "https://api.robinhood.com/oauth2/token/"
+ROBINHOOD_DEFAULT_TOKEN_ENDPOINT = "https://api.robinhood.com/oauth2/token/"  # noqa: S105
 ROBINHOOD_DEFAULT_ISSUER = "https://agent.robinhood.com/mcp/trading"
 ROBINHOOD_DEFAULT_SCOPE = "internal"
 ROBINHOOD_DEFAULT_REDIRECT_URI = "http://localhost:8766/callback"

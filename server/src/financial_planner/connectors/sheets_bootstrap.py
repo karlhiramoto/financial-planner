@@ -15,9 +15,10 @@ import io
 import json
 import math
 import re
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from .asset_classification import (

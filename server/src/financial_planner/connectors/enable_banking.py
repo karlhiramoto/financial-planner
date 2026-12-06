@@ -32,7 +32,7 @@ from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_ENABLE_BANKING_API_BASE = "https://api.enablebanking.com"
 ENABLE_BANKING_ALLOWED_HOSTS: tuple[str, ...] = ("api.enablebanking.com",)
-SHARED_ENABLE_BANKING_SECRET_ID = "enable_banking"
+SHARED_ENABLE_BANKING_SECRET_ID = "enable_banking"  # noqa: S105
 MAX_PSD2_CONSENT_DAYS = 180
 CONSENT_EXPIRY_WARNING_DAYS = 14
 MAX_PAGINATION_PAGES = 20
@@ -519,8 +519,10 @@ async def exchange_enable_banking_session(
         if not isinstance(raw_acct, dict):
             continue
         uid = str(raw_acct.get("uid") or raw_acct.get("id") or "").strip()
-        acct_id_obj = raw_acct.get("account_id") if isinstance(raw_acct.get("account_id"), dict) else {}
-        other_obj = acct_id_obj.get("other") if isinstance(acct_id_obj.get("other"), dict) else {}
+        raw_acct_id_obj = raw_acct.get("account_id")
+        acct_id_obj: dict[str, Any] = raw_acct_id_obj if isinstance(raw_acct_id_obj, dict) else {}
+        raw_other_obj = acct_id_obj.get("other")
+        other_obj: dict[str, Any] = raw_other_obj if isinstance(raw_other_obj, dict) else {}
         raw_ident = str(
             acct_id_obj.get("iban")
             or other_obj.get("identification")
@@ -1204,8 +1206,10 @@ class EnableBankingConnector:
                         warnings.append(f"{safe_name}: {bal_warning}")
                     acct_ccy = str(raw_acct.get("currency") or bal_ccy or "EUR").upper()
 
-                    acct_id_obj = raw_acct.get("account_id") if isinstance(raw_acct.get("account_id"), dict) else {}
-                    other_obj = acct_id_obj.get("other") if isinstance(acct_id_obj.get("other"), dict) else {}
+                    raw_acct_id_obj = raw_acct.get("account_id")
+                    acct_id_obj: dict[str, Any] = raw_acct_id_obj if isinstance(raw_acct_id_obj, dict) else {}
+                    raw_other_obj = acct_id_obj.get("other")
+                    other_obj: dict[str, Any] = raw_other_obj if isinstance(raw_other_obj, dict) else {}
                     raw_ident = str(
                         acct_id_obj.get("iban")
                         or other_obj.get("identification")

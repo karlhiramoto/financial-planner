@@ -285,8 +285,10 @@ class TellerConnector:
                         status_l = str(raw_tx.get("status") or "").lower()
                         is_pending = status_l == "pending"
 
-                        details = raw_tx.get("details") if isinstance(raw_tx.get("details"), dict) else {}
-                        counterparty = details.get("counterparty") if isinstance(details.get("counterparty"), dict) else {}
+                        raw_details = raw_tx.get("details")
+                        details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
+                        raw_counterparty = details.get("counterparty")
+                        counterparty: dict[str, Any] = raw_counterparty if isinstance(raw_counterparty, dict) else {}
                         merchant = _mask_digits(
                             str(counterparty.get("name") or raw_tx.get("description") or "Transaction")
                         )[:120]

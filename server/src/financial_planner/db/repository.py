@@ -6,23 +6,30 @@ import json
 import re
 import sqlite3
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from .enums import (
-    BROKER_ACCOUNT_TYPES,
-    CASH_ACCOUNT_TYPES,
-    CREDIT_CARD_TYPES,
+    BROKER_ACCOUNT_TYPES as BROKER_ACCOUNT_TYPES,
+)
+from .enums import (
+    CASH_ACCOUNT_TYPES as CASH_ACCOUNT_TYPES,
+)
+from .enums import (
+    CREDIT_CARD_TYPES as CREDIT_CARD_TYPES,
+)
+from .enums import (
     DEFAULT_TAX_BUCKET_BY_TYPE,
-    STANDALONE_DEBT_TYPES,
-    AccountGroup,
     AccountType,
     TaxBucket,
-    classify_account_group,
     parse_account_type,
     parse_tax_bucket,
+)
+from .enums import (
+    STANDALONE_DEBT_TYPES as STANDALONE_DEBT_TYPES,
 )
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -286,7 +293,7 @@ class LedgerRepository:
                 sync_cadence_hours = excluded.sync_cadence_hours,
                 portal_url = {portal_update},
                 config_json = excluded.config_json
-        """
+        """  # noqa: S608
         if conn is not None:
             conn.execute(sql, params)
             return
@@ -816,7 +823,8 @@ class LedgerRepository:
                 ),
             )
             updated = self.get_account(clean_id, conn=c)
-            assert updated is not None
+            if updated is None:
+                raise RuntimeError(f"Updated account '{clean_id}' vanished mid-transaction.")
             return updated
 
         if conn is not None:
@@ -1211,7 +1219,7 @@ class LedgerRepository:
                 )
                 canon = self._normalize_override_ticker(raw_ticker)
                 clean_cat = validate_investment_category_label(
-                    item.get("category"),  # type: ignore[arg-type]
+                    item.get("category"),
                     allow_uncategorized=False,
                     known_categories=batch_known,
                 )
@@ -1468,6 +1476,8 @@ class LedgerRepository:
                     data.get("source_document_id"),
                 ),
             )
+            if cur.lastrowid is None:
+                raise sqlite3.OperationalError("INSERT into tax_lots did not return lastrowid.")
             return int(cur.lastrowid)
 
     def list_open_tax_lots(self, primary_only: bool = True) -> list[dict[str, Any]]:
@@ -1698,6 +1708,8 @@ class LedgerRepository:
                 """,
                 (pattern, category, tx_type, eff_priority, int(bool(enabled))),
             )
+            if cur.lastrowid is None:
+                raise sqlite3.OperationalError("INSERT into category_rules did not return lastrowid.")
             return int(cur.lastrowid), None
 
         if conn is not None:
@@ -2105,9 +2117,13 @@ class LedgerRepository:
         """
         if conn is not None:
             cur = conn.execute(sql, params)
+            if cur.lastrowid is None:
+                raise sqlite3.OperationalError("INSERT into ingested_documents did not return lastrowid.")
             return int(cur.lastrowid)
         with self.connect() as c:
             cur = c.execute(sql, params)
+            if cur.lastrowid is None:
+                raise sqlite3.OperationalError("INSERT into ingested_documents did not return lastrowid.")
             return int(cur.lastrowid)
 
     def update_ingested_document_status(
@@ -2399,6 +2415,8 @@ class LedgerRepository:
                     json.dumps(summary),
                 ),
             )
+            if cur.lastrowid is None:
+                raise sqlite3.OperationalError("INSERT into sync_runs did not return lastrowid.")
             return int(cur.lastrowid)
 
     def list_recent_sync_runs(self, limit: int = 20) -> list[dict[str, Any]]:

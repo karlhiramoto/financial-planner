@@ -175,7 +175,7 @@ def test_net_worth_dedup_excluded_accounts_prefers_display_name(tmp_path: Path) 
 def test_rebalancer_derived_broad_funds_case_insensitive_targets_and_holdings_breakdown(tmp_path: Path) -> None:
     # BROAD_FUND_TICKERS is derived directly from TICKER_ASSET_CATEGORIES (ETFs/funds only, no single stocks)
     assert isinstance(BROAD_FUND_TICKERS, frozenset)
-    assert BROAD_FUND_TICKERS == frozenset(TICKER_ASSET_CATEGORIES.keys())
+    assert frozenset(TICKER_ASSET_CATEGORIES.keys()) == BROAD_FUND_TICKERS
     assert {"VOO", "QQQ", "VBR", "VLUE", "VTWO", "SLYG", "SCYB", "BND", "SWVXX"} <= BROAD_FUND_TICKERS
     assert "ACME" not in BROAD_FUND_TICKERS
 

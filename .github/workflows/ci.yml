@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  python-checks:
+    name: Python ${{ matrix.python-version }} lint, typecheck & pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv & Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            server/pyproject.toml
+            server/uv.lock
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python dev dependencies (locked)
+        working-directory: server
+        shell: bash
+        run: uv sync --locked --extra dev
+
+      - name: Lint with ruff
+        working-directory: server
+        shell: bash
+        run: uv run --no-sync ruff check src tests ../hooks ../rebuild.py
+
+      - name: Type-check with mypy
+        working-directory: server
+        shell: bash
+        run: uv run --no-sync mypy
+
+      - name: Run offline pytest suite (incl. Hypothesis, zero-leak & docs integrity)
+        working-directory: server
+        shell: bash
+        run: uv run --no-sync pytest -v
+
+  ui-and-e2e:
+    name: UI tests, CSP bundle & Playwright E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Set up uv & Python 3.12 (for MCP harness)
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            server/pyproject.toml
+            server/uv.lock
+          python-version: "3.12"
+
+      - name: Install Python server dependencies (locked)
+        working-directory: server
+        run: uv sync --locked --extra dev
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Run UI unit tests (Vitest)
+        working-directory: ui
+        run: npm run test -- --run
+
+      - name: Type-check & build single-file MCP App bundle
+        working-directory: ui
+        run: |
+          npm run build
+          npx tsc -p e2e/tsconfig.json --noEmit
+
+      - name: Verify built single-file UI bundle CSP & size
+        working-directory: server
+        run: |
+          test -f src/financial_planner/ui_dist/dashboard.html
+          uv run --no-sync pytest tests/test_mcp_protocol.py -k test_singlefile_ui_bundle_is_csp_compliant_when_built -v
+
+      - name: Install Playwright Chromium
+        working-directory: ui
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright all-tabs E2E suite
+        working-directory: ui
+        env:
+          UV_NO_SYNC: "1"
+        run: npx playwright test
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: playwright-report
+          path: ui/playwright-report/
+          retention-days: 7
+          if-no-files-found: ignore
