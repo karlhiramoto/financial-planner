@@ -26,7 +26,7 @@ from .enums import (
 )
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 _LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MAX_BULK_TICKER_CATEGORIES = 1000
@@ -129,8 +129,12 @@ class LedgerRepository:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(ddl)
-        # Idempotent v1 -> v2 -> v3 -> v4 migrations serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
+        # Idempotent v1 -> v2 -> v3 -> v4 -> v5 migrations serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
         with self.immediate_transaction() as tx_conn:
+            existing_versions = {
+                int(row["version"])
+                for row in tx_conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
             tx_cols = {
                 str(row["name"])
                 for row in tx_conn.execute("PRAGMA table_info(transactions)").fetchall()
@@ -179,6 +183,19 @@ class LedgerRepository:
                 )
                 """
             )
+            if existing_versions and max(existing_versions) < 4:
+                tx_conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (4, utc_now_iso()),
+                )
+            holding_cols = {
+                str(row["name"])
+                for row in tx_conn.execute("PRAGMA table_info(holdings)").fetchall()
+            }
+            if "raw_asset_class" not in holding_cols:
+                tx_conn.execute("ALTER TABLE holdings ADD COLUMN raw_asset_class TEXT")
+            if "source_category" not in holding_cols:
+                tx_conn.execute("ALTER TABLE holdings ADD COLUMN source_category TEXT")
             tx_conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (CURRENT_SCHEMA_VERSION, utc_now_iso()),
@@ -823,20 +840,23 @@ class LedgerRepository:
         conn: sqlite3.Connection | None = None,
         respect_ticker_overrides: bool = True,
     ) -> None:
+        from ..connectors.asset_classification import extract_explicit_source_category  # noqa: PLC0415
         from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
 
         sql = """
             INSERT INTO holdings (
                 account_id, as_of_date, ticker, normalized_ticker, name,
-                asset_category, currency, quantity, cost_basis_local,
-                market_price_local, market_value_local, market_value_usd,
-                market_value_eur, expense_ratio_bps, dividend_yield_pct,
-                geography, sector, source, source_document_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                asset_category, raw_asset_class, source_category, currency, quantity,
+                cost_basis_local, market_price_local, market_value_local,
+                market_value_usd, market_value_eur, expense_ratio_bps,
+                dividend_yield_pct, geography, sector, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, as_of_date, normalized_ticker) DO UPDATE SET
                 ticker = excluded.ticker,
                 name = COALESCE(excluded.name, holdings.name),
                 asset_category = excluded.asset_category,
+                raw_asset_class = COALESCE(excluded.raw_asset_class, holdings.raw_asset_class),
+                source_category = COALESCE(excluded.source_category, holdings.source_category),
                 currency = excluded.currency,
                 quantity = excluded.quantity,
                 cost_basis_local = excluded.cost_basis_local,
@@ -854,6 +874,18 @@ class LedgerRepository:
 
         def _exec(c: sqlite3.Connection) -> None:
             resolved_category = data.get("asset_category") or "Uncategorized"
+            raw_cls_in = data.get("raw_asset_class")
+            norm_raw_asset_class: str | None = None
+            if isinstance(raw_cls_in, str) and not _CONTROL_CHAR_RE.search(raw_cls_in):
+                cleaned_raw = re.sub(r"\s+", " ", raw_cls_in).strip().upper()
+                if cleaned_raw:
+                    norm_raw_asset_class = cleaned_raw[:64]
+            raw_src_in = data.get("source_category")
+            norm_source_category = (
+                extract_explicit_source_category(raw_src_in)
+                if isinstance(raw_src_in, str)
+                else None
+            )
             if respect_ticker_overrides:
                 raw_norm = str(data.get("normalized_ticker") or data.get("ticker") or "").strip()
                 if raw_norm:
@@ -871,6 +903,8 @@ class LedgerRepository:
                 data["normalized_ticker"],
                 data.get("name"),
                 resolved_category,
+                norm_raw_asset_class,
+                norm_source_category,
                 data.get("currency", "USD"),
                 float(data["quantity"]),
                 float(data.get("cost_basis_local", 0.0)),
@@ -933,7 +967,7 @@ class LedgerRepository:
         return c.execute(
             f"""
             SELECT h.id, h.account_id, h.as_of_date, h.ticker, h.normalized_ticker,
-                   h.name, h.asset_category, h.currency
+                   h.name, h.asset_category, h.raw_asset_class, h.source_category, h.currency
             FROM holdings h
             JOIN accounts a ON a.id = h.account_id
             JOIN (
@@ -1071,12 +1105,13 @@ class LedgerRepository:
     ) -> dict[str, Any]:
         """Delete a ticker category override and optionally reclassify matching latest holdings.
 
-        When an override row is deleted, never feeds the deleted override's own category back into
-        `infer_asset_category` so Reset-to-Auto cleanly restores the inferred class.
+        Restores stored `source_category` and `raw_asset_class` metadata cleanly without feeding a
+        deleted override's own category back into `infer_asset_category`.
         `holdings_updated` counts matching holdings whose stored `asset_category` changed.
         """
         from ..connectors.asset_classification import (  # noqa: PLC0415
             TICKER_ASSET_CATEGORIES,
+            extract_explicit_source_category,
             infer_asset_category,
         )
         from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
@@ -1101,17 +1136,20 @@ class LedgerRepository:
                         continue
                     matched_any = True
                     curr = str(h["asset_category"] or "Uncategorized").strip()
-                    raw_cls = (
-                        None
-                        if deleted
-                        else self._preserved_raw_asset_class(curr, h_canon, TICKER_ASSET_CATEGORIES)
-                    )
+                    stored_source = extract_explicit_source_category(h["source_category"])
+                    stored_raw = str(h["raw_asset_class"] or "").strip().upper() or None
+                    if deleted:
+                        effective_raw = stored_raw
+                    else:
+                        effective_raw = stored_raw or self._preserved_raw_asset_class(
+                            curr, h_canon, TICKER_ASSET_CATEGORIES
+                        )
                     inferred = infer_asset_category(
                         str(h["ticker"] or h["normalized_ticker"]),
-                        raw_asset_class=raw_cls,
+                        raw_asset_class=effective_raw,
                         description=h["name"],
                         currency=str(h["currency"] or "USD"),
-                        existing_category=None,
+                        existing_category=stored_source,
                     )
                     if new_category is None:
                         new_category = inferred
@@ -1225,10 +1263,14 @@ class LedgerRepository:
     ) -> dict[str, Any]:
         """Apply `ticker_categories` overrides where present and re-infer unlocked latest holdings."""
         from ..connectors.asset_classification import (  # noqa: PLC0415
+            STANDARD_INVESTMENT_CATEGORIES,
             TICKER_ASSET_CATEGORIES,
+            extract_explicit_source_category,
             infer_asset_category,
         )
         from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        standard_categories_cf = {cat.casefold() for cat in STANDARD_INVESTMENT_CATEGORIES}
 
         def _exec(c: sqlite3.Connection) -> dict[str, Any]:
             override_map = self.get_ticker_category_map(conn=c)
@@ -1246,14 +1288,28 @@ class LedgerRepository:
                     next_cat = override_map[canon]
                     is_locked = True
                 else:
-                    raw_cls = self._preserved_raw_asset_class(curr, canon, TICKER_ASSET_CATEGORIES)
-                    next_cat = infer_asset_category(
-                        str(h["ticker"] or h["normalized_ticker"]),
-                        raw_asset_class=raw_cls,
-                        description=h["name"],
-                        currency=str(h["currency"] or "USD"),
-                        existing_category=None,
-                    )
+                    stored_source = extract_explicit_source_category(h["source_category"])
+                    stored_raw = str(h["raw_asset_class"] or "").strip().upper() or None
+                    if stored_source is not None:
+                        next_cat = stored_source
+                    elif (
+                        h["source_category"] is None
+                        and stored_raw is None
+                        and extract_explicit_source_category(curr) is not None
+                        and curr.casefold() not in standard_categories_cf
+                    ):
+                        next_cat = curr
+                    else:
+                        effective_raw = stored_raw or self._preserved_raw_asset_class(
+                            curr, canon, TICKER_ASSET_CATEGORIES
+                        )
+                        next_cat = infer_asset_category(
+                            str(h["ticker"] or h["normalized_ticker"]),
+                            raw_asset_class=effective_raw,
+                            description=h["name"],
+                            currency=str(h["currency"] or "USD"),
+                            existing_category=None,
+                        )
                     is_locked = False
 
                 if next_cat != curr:

@@ -13,8 +13,10 @@ from financial_planner.connectors.market_data import MarketDataConnector
 from financial_planner.connectors.sheets_bootstrap import (
     _clean_number,
     import_rebalancing_targets_json,
+    import_tmoap_holdings_json,
     import_tmoap_setup_json,
     parse_rebalancing_targets_json,
+    parse_rebalancing_targets_with_warnings,
     parse_ticker_category_rows,
     parse_ticker_category_text,
 )
@@ -433,7 +435,9 @@ def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: P
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [1, 2, 3, 4]
+        assert versions == [1, 2, 3, 4, 5]
+        h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
+        assert {"raw_asset_class", "source_category"} <= h_cols
 
     # Re-opening is completely idempotent
     repo2 = LedgerRepository(db_path)
@@ -558,7 +562,7 @@ def test_schema_v3_without_origin_institution_id_migrates_idempotently_and_upser
         cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
         assert "origin_institution_id" in cols
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4]
+        assert versions == [3, 4, 5]
 
     plain = repo.get_account("early_plain")
     moved = repo.get_account("early_moved")
@@ -727,7 +731,7 @@ def test_schema_v3_without_origin_institution_id_migrates_idempotently_and_upser
 async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo_clear(tmp_path: Path) -> None:
     import sqlite3
 
-    assert CURRENT_SCHEMA_VERSION == 4
+    assert CURRENT_SCHEMA_VERSION == 5
 
     # 1. Seed a legacy v3 DB without ticker_categories and verify idempotent migration to v4
     db_path = tmp_path / "v3_to_v4.db"
@@ -769,7 +773,7 @@ async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo
         }
         assert "ticker_categories" in tables
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4]
+        assert versions == [3, 4, 5]
 
     repo.upsert_institution({"id": "b_us", "name": "Demo Broker", "connector_type": "ibkr_flex", "country_group": "US"})
     repo.upsert_account({"id": "acct_1", "institution_id": "b_us", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD"})
@@ -1316,6 +1320,367 @@ def test_sheets_bootstrap_setup_parser_importer_and_standalone_rebalancing_targe
             import_tmoap_setup_json(repo, bad_path, allowed_root=imports_dir)
         with pytest.raises(ValueError, match="Unsupported JSON sheet export format"):
             parse_rebalancing_targets_json(bad_path, allowed_root=imports_dir)
+
+    # 8. PR #24 Comment #5: invalid per-row target categories (Uncategorized, >80 chars, control chars, reserved)
+    #    are skipped with descriptive warnings instead of aborting bootstrap!
+    rebal_with_bad = imports_dir / "rebal_with_bad_rows.json"
+    rebal_with_bad.write_text(
+        json.dumps(
+            [
+                ["Investment Category", "Your Target Asset Allocation %"],
+                ["S&P 500", "60%"],
+                ["US Fixed Income", "38%"],
+                ["Uncategorized", "2%"],
+                ["A" * 85, "5%"],
+                ["Bad\nCategory", "3%"],
+                ["__custom__", "1%"],
+                ["emerging markets", "4%"],
+                ["Total", "113%"],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parsed_res = parse_rebalancing_targets_with_warnings(
+        rebal_with_bad,
+        allowed_root=imports_dir,
+        known_categories=("Emerging Markets",),
+    )
+    assert {t["category"]: t["target_pct"] for t in parsed_res["targets"]} == {
+        "S&P 500": pytest.approx(60.0),
+        "US Fixed Income": pytest.approx(38.0),
+        "Emerging Markets": pytest.approx(4.0),
+    }
+    assert len(parsed_res["warnings"]) == 4
+    assert any("Uncategorized" in w for w in parsed_res["warnings"])
+    assert any("80 characters" in w for w in parsed_res["warnings"])
+    assert any("control characters" in w for w in parsed_res["warnings"])
+    assert any("reserved" in w for w in parsed_res["warnings"])
+    # Backward-compatible parse_rebalancing_targets_json returns just the valid targets list
+    compat_targets = parse_rebalancing_targets_json(
+        rebal_with_bad,
+        allowed_root=imports_dir,
+        known_categories=("Emerging Markets",),
+    )
+    assert compat_targets == parsed_res["targets"]
+
+    # Decimal weights with a skipped Uncategorized row still auto-scale cleanly
+    rebal_decimal_bad = imports_dir / "rebal_decimal_bad.json"
+    rebal_decimal_bad.write_text(
+        json.dumps(
+            [
+                ["Investment Category", "Target Asset Allocation %"],
+                ["S&P 500", "0.60"],
+                ["US Fixed Income", "0.38"],
+                ["Uncategorized", "0.02"],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    dec_res = parse_rebalancing_targets_with_warnings(rebal_decimal_bad, allowed_root=imports_dir)
+    assert {t["category"]: t["target_pct"] for t in dec_res["targets"]} == {
+        "S&P 500": pytest.approx(60.0),
+        "US Fixed Income": pytest.approx(38.0),
+    }
+    assert len(dec_res["warnings"]) == 1
+    assert "Uncategorized" in dec_res["warnings"][0]
+
+    # Decimal weights with skipped bad rows > 0.10 STILL auto-scale 100x (Loop 1 Blocking #1 regression)
+    rebal_decimal_large_skip = imports_dir / "rebal_decimal_large_skip.json"
+    rebal_decimal_large_skip.write_text(
+        json.dumps(
+            [
+                ["Investment Category", "Target Asset Allocation %"],
+                ["S&P 500", "0.50"],
+                ["US Fixed Income", "0.35"],
+                ["Uncategorized", "0.15"],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    dec_large_res = parse_rebalancing_targets_with_warnings(rebal_decimal_large_skip, allowed_root=imports_dir)
+    assert {t["category"]: t["target_pct"] for t in dec_large_res["targets"]} == {
+        "S&P 500": pytest.approx(50.0),
+        "US Fixed Income": pytest.approx(35.0),
+    }
+    assert len(dec_large_res["warnings"]) == 1
+    assert "Uncategorized" in dec_large_res["warnings"][0]
+
+    # File with ONLY invalid target rows still surfaces its warnings cleanly
+    rebal_all_bad = imports_dir / "rebal_all_bad.json"
+    rebal_all_bad.write_text(
+        json.dumps(
+            [
+                ["Investment Category", "Target Asset Allocation %"],
+                ["Uncategorized", "100%"],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    all_bad_res = parse_rebalancing_targets_with_warnings(rebal_all_bad, allowed_root=imports_dir)
+    assert all_bad_res["targets"] == []
+    assert len(all_bad_res["warnings"]) == 1
+
+
+async def test_schema_v4_to_v5_migration_raw_asset_class_source_category_and_reset_reclassify(
+    tmp_path: Path,
+) -> None:
+    """PR #24 Comments #3 & #4: v4->v5 migration, Reset-to-Auto for crypto/bond/MMF/source_category, & Auto-Categorize preservation."""
+    import sqlite3
+
+    db_path = tmp_path / "v4_to_v5.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations(version, applied_at) VALUES (4, '2026-12-01T00:00:00Z');
+        CREATE TABLE institutions (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, connector_type TEXT NOT NULL,
+            country_group TEXT NOT NULL DEFAULT 'GLOBAL', require_vpn_match INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1, sync_cadence_hours INTEGER NOT NULL DEFAULT 24,
+            last_synced_at TEXT, last_sync_status TEXT, last_sync_error TEXT,
+            consent_expires_at TEXT, portal_url TEXT, config_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY, institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+            external_id TEXT, name TEXT NOT NULL, display_name TEXT, account_type TEXT NOT NULL,
+            tax_bucket TEXT NOT NULL DEFAULT 'taxable',
+            account_type_locked INTEGER NOT NULL DEFAULT 0,
+            institution_locked INTEGER NOT NULL DEFAULT 0,
+            origin_institution_id TEXT,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            balance_local REAL NOT NULL DEFAULT 0.0, balance_as_of TEXT, dedup_group TEXT,
+            is_dedup_primary INTEGER NOT NULL DEFAULT 1, include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE ingested_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source_type TEXT NOT NULL, external_id TEXT,
+            source_url TEXT, folder_id TEXT, filename TEXT NOT NULL, mime_type TEXT,
+            file_hash_sha256 TEXT NOT NULL, modified_time TEXT, parser_used TEXT,
+            status TEXT NOT NULL, extracted_summary_json TEXT, raw_preview_text TEXT,
+            ingested_at TEXT NOT NULL
+        );
+        CREATE TABLE holdings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            as_of_date TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            normalized_ticker TEXT NOT NULL,
+            name TEXT,
+            asset_category TEXT NOT NULL DEFAULT 'Uncategorized',
+            currency TEXT NOT NULL DEFAULT 'USD',
+            quantity REAL NOT NULL,
+            cost_basis_local REAL NOT NULL DEFAULT 0.0,
+            market_price_local REAL NOT NULL DEFAULT 0.0,
+            market_value_local REAL NOT NULL DEFAULT 0.0,
+            market_value_usd REAL NOT NULL DEFAULT 0.0,
+            market_value_eur REAL NOT NULL DEFAULT 0.0,
+            expense_ratio_bps REAL,
+            dividend_yield_pct REAL,
+            geography TEXT,
+            sector TEXT,
+            source TEXT NOT NULL,
+            source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+            UNIQUE(account_id, as_of_date, normalized_ticker)
+        );
+        CREATE TABLE ticker_categories (
+            normalized_ticker TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'user',
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO institutions(id, name, connector_type) VALUES ('legacy_b', 'Legacy Broker', 'manual');
+        INSERT INTO accounts(id, institution_id, name, account_type, tax_bucket)
+            VALUES ('legacy_acct', 'legacy_b', 'Legacy Taxable', 'taxable', 'taxable');
+        INSERT INTO holdings(account_id, as_of_date, ticker, normalized_ticker, name, asset_category, currency, quantity, market_value_usd, source)
+            VALUES ('legacy_acct', '2026-12-01', 'LEGACY_EM', 'LEGACY_EM', 'Legacy EM Fund', 'Emerging Markets', 'USD', 10.0, 1000.0, 'sheets_bootstrap');
+        INSERT INTO holdings(account_id, as_of_date, ticker, normalized_ticker, name, asset_category, currency, quantity, market_value_usd, source)
+            VALUES ('legacy_acct', '2026-12-01', 'QQQ', 'QQQ', 'Invesco QQQ Trust', 'S&P 500', 'USD', 5.0, 2500.0, 'schwab_api');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Opening v4 DB migrates idempotently to v5 adding raw_asset_class & source_category
+    repo = LedgerRepository(db_path)
+    with repo.connect() as c:
+        h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
+        assert {"raw_asset_class", "source_category"} <= h_cols
+        versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
+        assert versions == [4, 5]
+    repo2 = LedgerRepository(db_path)
+    assert len(repo2.list_latest_holdings()) == 2
+
+    # 2. Pre-v5 legacy custom non-standard category ("Emerging Markets") survives Auto-Categorize,
+    #    while stale standard "S&P 500" on QQQ is fixed to "Tech"
+    reclass_legacy = repo.reclassify_unlocked_holdings(account_id="legacy_acct")
+    assert reclass_legacy["updated_count"] == 1
+    by_legacy = {h["normalized_ticker"]: h["asset_category"] for h in repo.list_latest_holdings()}
+    assert by_legacy["LEGACY_EM"] == "Emerging Markets"
+    assert by_legacy["QQQ"] == "Tech"
+
+    # 3. Upsert v5 holdings with raw_asset_class & source_category (including COALESCE preservation on conflict)
+    for row in (
+        {"ticker": "BTC-USD", "norm": "BTC-USD", "name": "Bitcoin", "cat": "Crypto", "raw": "crypto", "src": None},
+        {"ticker": "VOO", "norm": "VOO", "name": "Vanguard S&P 500", "cat": "S&P 500", "raw": "etf", "src": None},
+        {"ticker": "912828XY9", "norm": "912828XY9", "name": "US NOTE 2029", "cat": "US Fixed Income", "raw": "bond", "src": None},
+        {"ticker": "SNVXX", "norm": "SNVXX", "name": "SCHWAB VALUE ADVANTAGE", "cat": "Cash", "raw": "cash", "src": None},
+        {"ticker": "TMOAP_XYZ", "norm": "TMOAP_XYZ", "name": "Custom EM Sleeve", "cat": "Emerging Markets", "raw": None, "src": "  Emerging   Markets  "},
+    ):
+        repo.upsert_holding(
+            {
+                "account_id": "legacy_acct",
+                "as_of_date": "2026-12-01",
+                "ticker": row["ticker"],
+                "normalized_ticker": row["norm"],
+                "name": row["name"],
+                "asset_category": row["cat"],
+                "raw_asset_class": row["raw"],
+                "source_category": row["src"],
+                "currency": "USD",
+                "quantity": 10.0,
+                "market_price_local": 100.0,
+                "market_value_local": 1000.0,
+                "market_value_usd": 1000.0,
+                "market_value_eur": 900.0,
+                "source": "test",
+            }
+        )
+
+    # Conflict upsert omitting raw_asset_class / source_category preserves them via COALESCE
+    repo.upsert_holding(
+        {
+            "account_id": "legacy_acct",
+            "as_of_date": "2026-12-01",
+            "ticker": "BTC-USD",
+            "normalized_ticker": "BTC-USD",
+            "name": "Bitcoin",
+            "asset_category": "Crypto",
+            "currency": "USD",
+            "quantity": 10.0,
+            "market_price_local": 105.0,
+            "market_value_local": 1050.0,
+            "market_value_usd": 1050.0,
+            "market_value_eur": 950.0,
+            "source": "test",
+        }
+    )
+    # MarketDataConnector carry-forward preserves both columns on the new date!
+    md_res = await MarketDataConnector(
+        benchmarks=[],
+        price_fetcher=lambda sym: 560.0 if sym == "VOO" else (1.10 if sym == "EURUSD=X" else None),
+        benchmark_fetcher=lambda s: [],
+    ).sync({"id": "market_data_global"}, repo)
+    assert md_res.status == "ok"
+    carried = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert carried["BTC-USD"]["raw_asset_class"] == "CRYPTO"
+    assert carried["912828XY9"]["raw_asset_class"] == "BOND"
+    assert carried["SNVXX"]["raw_asset_class"] == "CASH"
+    assert carried["TMOAP_XYZ"]["source_category"] == "Emerging Markets"
+
+    # 4. PR #24 Comment #4: Override -> Reset-to-Auto restores exact class from raw_asset_class / source_category!
+    repo.set_ticker_category("BTC-USD", "Crypto - Core")
+    repo.set_ticker_category("VOO", "Crypto")
+    repo.set_ticker_category("912828XY9", "Short Duration")
+    repo.set_ticker_category("SNVXX", "US Fixed Income")
+    repo.set_ticker_category("TMOAP_XYZ", "Tech")
+
+    assert repo.delete_ticker_category("BTC-USD", reclassify=True)["new_category"] == "Crypto"
+    assert repo.delete_ticker_category("VOO", reclassify=True)["new_category"] == "S&P 500"
+    assert repo.delete_ticker_category("912828XY9", reclassify=True)["new_category"] == "US Fixed Income"
+    assert repo.delete_ticker_category("SNVXX", reclassify=True)["new_category"] == "Cash"
+    assert repo.delete_ticker_category("TMOAP_XYZ", reclassify=True)["new_category"] == "Emerging Markets"
+
+    after_reset = {h["normalized_ticker"]: h["asset_category"] for h in repo.list_latest_holdings()}
+    assert after_reset["BTC-USD"] == "Crypto"
+    assert after_reset["VOO"] == "S&P 500"
+    assert after_reset["912828XY9"] == "US Fixed Income"
+    assert after_reset["SNVXX"] == "Cash"
+    assert after_reset["TMOAP_XYZ"] == "Emerging Markets"
+
+    # 5. PR #24 Comment #3 + Loop 1 Blocking #2: import_tmoap_holdings_json persists source_category
+    #    and normalizes generic classes ("CASH", "CRYPTO", "OPTIONS", "Fixed Income", "ETF") via infer_asset_category
+    imports_dir = tmp_path / "imports"
+    imports_dir.mkdir()
+    tmoap_path = imports_dir / "tmoap_holdings.json"
+    tmoap_path.write_text(
+        json.dumps(
+            [
+                ["Ticker", "Currency", "Investment Category", "Quantity", "Cost Base", "Google Finance Price"],
+                ["XYZEM", "USD", "Emerging Markets", "100", "20", "25"],
+                ["VOO", "USD", "S&P 500", "10", "400", "550"],
+                ["SNVXX", "USD", "Cash  and  Money  Market", "500", "1", "1"],
+                ["BTC-USD", "USD", "CRYPTO", "0.1", "50000", "80000"],
+                ["AAPL270115C250", "USD", "OPTIONS", "1", "300", "500"],
+                ["912828XY9", "USD", "Fixed  Income", "10", "100", "100"],
+                ["QQQ", "USD", "ETF", "5", "400", "500"],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    boot_res = import_tmoap_holdings_json(repo, tmoap_path, allowed_root=imports_dir)
+    assert boot_res["holdings_imported"] == 7
+    tmoap_rows = {
+        h["normalized_ticker"]: h
+        for h in repo.list_latest_holdings()
+        if h["account_id"] == "bootstrap_portfolio"
+    }
+    assert tmoap_rows["XYZEM"]["source_category"] == "Emerging Markets"
+    assert tmoap_rows["VOO"]["source_category"] == "S&P 500"
+    assert tmoap_rows["SNVXX"]["asset_category"] == "Cash"
+    assert tmoap_rows["SNVXX"]["raw_asset_class"] == "CASH AND MONEY MARKET"
+    assert tmoap_rows["SNVXX"]["source_category"] is None
+    assert tmoap_rows["BTC-USD"]["asset_category"] == "Crypto"
+    assert tmoap_rows["BTC-USD"]["raw_asset_class"] == "CRYPTO"
+    assert tmoap_rows["AAPL270115C250"]["asset_category"] == "Options"
+    assert tmoap_rows["AAPL270115C250"]["raw_asset_class"] == "OPTIONS"
+    assert tmoap_rows["912828XY9"]["asset_category"] == "US Fixed Income"
+    assert tmoap_rows["912828XY9"]["raw_asset_class"] == "FIXED INCOME"
+    assert tmoap_rows["QQQ"]["asset_category"] == "Tech"
+    assert tmoap_rows["QQQ"]["raw_asset_class"] == "ETF"
+
+    reclass_tmoap = repo.reclassify_unlocked_holdings(account_id="bootstrap_portfolio")
+    assert reclass_tmoap["updated_count"] == 0
+    repo.set_ticker_category("XYZEM", "Tech")
+    assert repo.delete_ticker_category("XYZEM", reclassify=True)["new_category"] == "Emerging Markets"
+
+    # 6. Loop 1 Should-Fix #2 & #4: post-v5 unlocked broker row (raw_asset_class set, source_category None)
+    #    reclassifies out of stale custom override after delete_ticker_category(reclassify=False),
+    #    and delete_ticker_category with no active holding preserves foreign suffixes (.ST, .TO, .T)
+    repo.set_ticker_category("VOO", "My Custom Core")
+    repo.delete_ticker_category("VOO", reclassify=False)
+    reclass_post_v5 = repo.reclassify_unlocked_holdings(account_id="legacy_acct")
+    assert reclass_post_v5["updated_count"] == 1
+    voo_reclassified = next(
+        h for h in repo.list_latest_holdings() if h["account_id"] == "legacy_acct" and h["normalized_ticker"] == "VOO"
+    )
+    assert voo_reclassified["asset_category"] == "S&P 500"
+
+    repo.set_ticker_category("VOLV.ST", "Nordic Sleeve")
+    repo.set_ticker_category("RY.TO", "Canada Sleeve")
+    assert repo.delete_ticker_category("VOLV.ST", reclassify=True)["new_category"] == "European Equity"
+    assert repo.delete_ticker_category("RY.TO", reclassify=True)["new_category"] == "International Equity"
+
+    # Loop 2 Nit #1: upsert_holding rejects control characters in raw_asset_class before whitespace folding
+    latest_boot_dt = tmoap_rows["VOO"]["as_of_date"]
+    repo.upsert_holding(
+        {
+            "account_id": "bootstrap_portfolio",
+            "as_of_date": latest_boot_dt,
+            "ticker": "CTRLCHK",
+            "normalized_ticker": "CTRLCHK",
+            "asset_category": "US Equity",
+            "raw_asset_class": "Fixed\tIncome",
+            "currency": "USD",
+            "quantity": 1.0,
+            "market_value_usd": 100.0,
+            "source": "test",
+        }
+    )
+    ctrl_row = next(
+        h for h in repo.list_latest_holdings() if h["account_id"] == "bootstrap_portfolio" and h["normalized_ticker"] == "CTRLCHK"
+    )
+    assert ctrl_row["raw_asset_class"] is None
 
 
 

@@ -38,6 +38,51 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _RESERVED_CATEGORY_KEYS: frozenset[str] = frozenset({"__custom__", "__auto__"})
 _OPAQUE_TICKER_PREFIXES: tuple[str, ...] = ("PLAID_", "MANUAL:", "TR-")
 
+_EUROPEAN_EQUITY_CURRENCIES: frozenset[str] = frozenset(
+    {"EUR", "GBP", "GBX", "CHF", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "ISK"}
+)
+_EUROPEAN_EXCHANGE_SUFFIXES: tuple[str, ...] = (
+    ".MC",
+    ".DE",
+    ".AS",
+    ".PA",
+    ".L",
+    ".MI",
+    ".SW",
+    ".ST",
+    ".OL",
+    ".CO",
+    ".HE",
+    ".BR",
+    ".LS",
+    ".VI",
+    ".WA",
+    ".IR",
+)
+_OTHER_FOREIGN_EXCHANGE_SUFFIXES: tuple[str, ...] = (
+    ".TO",
+    ".V",
+    ".T",
+    ".HK",
+    ".AX",
+    ".NZ",
+    ".SI",
+    ".KS",
+    ".KQ",
+    ".TW",
+    ".SA",
+    ".MX",
+    ".NS",
+    ".BO",
+    ".SS",
+    ".SZ",
+)
+_US_EXCHANGE_PREFIXES: frozenset[str] = frozenset(
+    {"NYSE", "NASDAQ", "AMEX", "ARCA", "NYSEARCA", "BATS", "MUTF"}
+)
+_US_PREFERRED_RE = re.compile(r"\.PR(?:\.[A-Z]{1,2})?$")
+_TOKYO_TICKER_RE = re.compile(r"^\d[A-Z0-9]*\.T$")
+
 
 def canonicalize_investment_category(
     raw: str,
@@ -143,6 +188,7 @@ GENERIC_ASSET_CATEGORIES: frozenset[str] = frozenset(
         "bill",
         "debt",
         "treasury",
+        "cash",
         "cash and money market",
         "cash & money market",
         "cash and cash investments",
@@ -155,6 +201,7 @@ GENERIC_ASSET_CATEGORIES: frozenset[str] = frozenset(
         "opt",
         "fop",
         "option",
+        "options",
         "derivative",
         "crypto",
         "cryptocurrency",
@@ -213,6 +260,7 @@ _CATEGORY_TICKERS: dict[str, tuple[str, ...]] = {
         "SPYM",
         "SPLG",
         "RSP",
+        "XLG",
         "VFIAX",
         "FXAIX",
         "SWPPX",
@@ -588,6 +636,64 @@ _DESCRIPTION_RULES: tuple[tuple[re.Pattern[str], str, bool], ...] = (
 )
 
 
+def extract_explicit_source_category(raw_category: str | None) -> str | None:
+    """Return a cleaned explicit source category label, or None for blank/generic placeholders."""
+    if not isinstance(raw_category, str):
+        return None
+    if _CONTROL_CHAR_RE.search(raw_category):
+        return None
+    cleaned = re.sub(r"\s+", " ", raw_category).strip()
+    if not cleaned or len(cleaned) > MAX_INVESTMENT_CATEGORY_LEN:
+        return None
+    lowered = cleaned.casefold()
+    if (
+        lowered == "uncategorized"
+        or lowered in GENERIC_ASSET_CATEGORIES
+        or lowered in _RESERVED_CATEGORY_KEYS
+    ):
+        return None
+    return cleaned
+
+
+def extract_generic_raw_asset_class(raw_value: str | None) -> str | None:
+    """Return a whitespace-collapsed generic asset-class label (excluding 'uncategorized'), or None."""
+    if not isinstance(raw_value, str):
+        return None
+    if _CONTROL_CHAR_RE.search(raw_value):
+        return None
+    cleaned = re.sub(r"\s+", " ", raw_value).strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.casefold()
+    if lowered == "uncategorized" or lowered not in GENERIC_ASSET_CATEGORIES:
+        return None
+    return cleaned
+
+
+def _has_exchange_suffix(symbol: str, suffixes: tuple[str, ...]) -> bool:
+    return bool(symbol) and any(symbol.endswith(sfx) and len(symbol) > len(sfx) for sfx in suffixes)
+
+
+def _has_other_foreign_exchange_suffix(
+    symbol: str,
+    *,
+    currency: str,
+    has_non_us_prefix: bool = False,
+) -> bool:
+    if not symbol:
+        return False
+    for sfx in _OTHER_FOREIGN_EXCHANGE_SUFFIXES:
+        if symbol.endswith(sfx) and len(symbol) > len(sfx):
+            if sfx == ".T":
+                stem = symbol.split(":", 1)[1].strip() if ":" in symbol else symbol
+                if not _TOKYO_TICKER_RE.match(stem):
+                    continue
+            elif sfx == ".V" and currency == "USD" and not has_non_us_prefix:
+                continue
+            return True
+    return False
+
+
 def infer_asset_category(
     ticker: str | None,
     *,
@@ -612,14 +718,24 @@ def infer_asset_category(
     5. `raw_asset_class` / generic `existing_category` fallback (`BOND`/`BILL`/`FIXED_INCOME`
        -> `US Fixed Income`), returning `Uncategorized` for unmapped funds/ETFs (by asset
        class or ETF/fund description indicator) and opaque synthetic prefixes
-       (`PLAID_`, `MANUAL:`, `TR-`), and `European Equity` (EUR) or `US Equity` (non-EUR)
-       strictly for non-fund equities.
+       (`PLAID_`, `MANUAL:`, `TR-`), and strictly for non-fund equities: European exchange
+       suffixes or European currencies -> `European Equity`, other foreign exchange suffixes
+       or non-USD currencies -> `International Equity`, and `USD` -> `US Equity`.
     """
-    cleaned_existing = (existing_category or "").strip()
-    if cleaned_existing and cleaned_existing.lower() not in GENERIC_ASSET_CATEGORIES:
-        return cleaned_existing
+    explicit_existing = extract_explicit_source_category(existing_category)
+    if explicit_existing is not None:
+        return explicit_existing
 
-    raw_cls = (raw_asset_class or "").strip().upper()
+    cleaned_existing = (
+        re.sub(r"\s+", " ", existing_category).strip()
+        if isinstance(existing_category, str) and not _CONTROL_CHAR_RE.search(existing_category)
+        else ""
+    )
+    raw_cls = (
+        re.sub(r"\s+", " ", raw_asset_class).strip().upper()
+        if isinstance(raw_asset_class, str) and not _CONTROL_CHAR_RE.search(raw_asset_class)
+        else ""
+    )
     existing_cls = cleaned_existing.upper()
     norm_ticker = normalize_ticker_for_yahoo(ticker) if ticker else ""
 
@@ -671,6 +787,29 @@ def infer_asset_category(
             and not norm_ticker.startswith(_OPAQUE_TICKER_PREFIXES)
         )
     ):
-        return "European Equity" if (currency or "USD").strip().upper() == "EUR" else "US Equity"
+        raw_upper = (ticker or "").strip().upper()
+        ccy = (currency or "USD").strip().upper() or "USD"
+        raw_prefix = raw_upper.split(":", 1)[0].strip() if ":" in raw_upper else ""
+        is_explicit_us_prefix = raw_prefix in _US_EXCHANGE_PREFIXES
+        is_us_preferred = bool(_US_PREFERRED_RE.search(raw_upper))
+        has_non_us_prefix = bool(raw_prefix) and not is_explicit_us_prefix
+
+        if not is_explicit_us_prefix and not is_us_preferred:
+            for candidate in (norm_ticker, raw_upper):
+                if _has_exchange_suffix(candidate, _EUROPEAN_EXCHANGE_SUFFIXES):
+                    return "European Equity"
+            for candidate in (norm_ticker, raw_upper):
+                if _has_other_foreign_exchange_suffix(
+                    candidate,
+                    currency=ccy,
+                    has_non_us_prefix=has_non_us_prefix,
+                ):
+                    return "International Equity"
+
+        if ccy in _EUROPEAN_EQUITY_CURRENCIES:
+            return "European Equity"
+        if ccy == "USD":
+            return "US Equity"
+        return "International Equity"
 
     return "Uncategorized"

@@ -22,17 +22,67 @@ EXCHANGE_SUFFIX_MAP = {
     "SWX": ".SW",   # SIX Swiss Exchange
 }
 
+PRESERVED_YAHOO_EXCHANGE_SUFFIXES: tuple[str, ...] = (
+    ".MC",
+    ".DE",
+    ".AS",
+    ".PA",
+    ".L",
+    ".MI",
+    ".SW",
+    ".ST",
+    ".OL",
+    ".CO",
+    ".HE",
+    ".BR",
+    ".LS",
+    ".VI",
+    ".WA",
+    ".IR",
+    ".TO",
+    ".V",
+    ".T",
+    ".HK",
+    ".AX",
+    ".NZ",
+    ".SI",
+    ".KS",
+    ".KQ",
+    ".TW",
+    ".SA",
+    ".MX",
+    ".NS",
+    ".BO",
+    ".SS",
+    ".SZ",
+)
+
 STRIP_PREFIXES = {"MUTF", "NYSE", "NASDAQ", "NYSEARCA", "BATS", "ARCA", "AMEX"}
 PRESERVE_PREFIXES = ("CASH:", "MANUAL:", "TR-", "OPT:")
 
 
 _SHARE_CLASS_SPACE_RE = re.compile(r"^([A-Z0-9]+)\s+([A-Z])$")
+_US_PREFERRED_RE = re.compile(r"\.PR(?:\.[A-Z]{1,2})?$")
+_TOKYO_TICKER_RE = re.compile(r"^\d[A-Z0-9]*\.T$")
+
+
+def _match_preserved_exchange_suffix(symbol: str) -> str | None:
+    """Return the preserved foreign Yahoo Finance suffix if `symbol` ends with one."""
+    for sfx in PRESERVED_YAHOO_EXCHANGE_SUFFIXES:
+        if symbol.endswith(sfx) and len(symbol) > len(sfx):
+            if sfx == ".T" and not _TOKYO_TICKER_RE.match(symbol):
+                return None
+            return sfx
+    return None
 
 
 def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
     """Normalize Google Finance / broker tickers into Yahoo Finance symbols.
 
-    Preserves synthetic non-market prefixes (`CASH:`, `MANUAL:`, `TR-`, `OPT:`) verbatim.
+    Preserves synthetic non-market prefixes (`CASH:`, `MANUAL:`, `TR-`, `OPT:`) verbatim
+    and retains known foreign Yahoo Finance exchange suffixes (e.g. `.MC`, `.L`, `.SW`,
+    `.ST`, `.TO`, `.HK`, digit-prefixed `.T`) while converting US share-class and preferred
+    dots (`BRK.B` -> `BRK-B`, `BAC.PR.L` -> `BAC-PR-L`, `NYSE:MKC.V` -> `MKC-V`).
 
     Examples:
         `BME:ANA` or `ANA:BME` -> `ANA.MC`
@@ -46,21 +96,31 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
     ticker = raw_ticker.strip().upper()
     if not ticker or ticker.startswith(PRESERVE_PREFIXES):
         return ticker
+    had_us_prefix = False
     if ":" in ticker:
         left, right = (part.strip() for part in ticker.split(":", 1))
         if left in EXCHANGE_SUFFIX_MAP:
-            base = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", right)
+            base = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", right).replace(".", "-")
             return f"{base}{EXCHANGE_SUFFIX_MAP[left]}"
         if right in EXCHANGE_SUFFIX_MAP:
-            base = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", left)
+            base = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", left).replace(".", "-")
             return f"{base}{EXCHANGE_SUFFIX_MAP[right]}"
         if left in STRIP_PREFIXES:
+            had_us_prefix = True
             ticker = right
         else:
             ticker = right
     ticker = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", ticker)
-    if "." in ticker and not any(ticker.endswith(sfx) for sfx in EXCHANGE_SUFFIX_MAP.values()):
-        ticker = ticker.replace(".", "-")
+    if "." in ticker:
+        if had_us_prefix or _US_PREFERRED_RE.search(ticker):
+            ticker = ticker.replace(".", "-")
+        else:
+            matched_suffix = _match_preserved_exchange_suffix(ticker)
+            if matched_suffix is not None:
+                stem = ticker[: -len(matched_suffix)].replace(".", "-")
+                ticker = f"{stem}{matched_suffix}"
+            else:
+                ticker = ticker.replace(".", "-")
     return ticker
 
 

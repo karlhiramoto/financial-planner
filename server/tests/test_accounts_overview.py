@@ -1039,7 +1039,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    assert CURRENT_SCHEMA_VERSION == 4
+    assert CURRENT_SCHEMA_VERSION == 5
     repo = LedgerRepository(db_path)
     acct = repo.get_account("v2_chk")
     assert acct is not None
@@ -1062,7 +1062,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [2, 3, 4]
+        assert versions == [2, 3, 4, 5]
 
     # Re-opening is idempotent
     repo2 = LedgerRepository(db_path)

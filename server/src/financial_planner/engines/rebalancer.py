@@ -152,6 +152,11 @@ def compute_rebalancing_plan(
 
     post_value_usd = max(0.0, total_value_usd + contribution_usd)
     all_categories = list(dict.fromkeys([*target_map.keys(), *current_by_cat.keys()]))
+    targeted_cats = [cat for cat in all_categories if cat in target_map]
+    untargeted_cats = [cat for cat in all_categories if cat not in target_map]
+    targeted_value_usd = sum(current_by_cat.get(cat, 0.0) for cat in targeted_cats)
+    untargeted_value_usd = sum(current_by_cat.get(cat, 0.0) for cat in untargeted_cats)
+    targeted_post_usd = max(0.0, targeted_value_usd + contribution_usd)
     target_sum = sum(float(t["target_pct"]) for t in target_map.values())
 
     # Index taxable open tax lots by category for full_tax_aware lot ordering
@@ -164,11 +169,15 @@ def compute_rebalancing_plan(
         if lot_cat:
             taxable_lots_by_cat.setdefault(lot_cat, []).append(lot)
 
-    # First pass: compute exact raw target deltas
+    # First pass: compute exact raw target deltas strictly across configured target categories
+    # (untargeted categories with `has_target == False` are held unchanged rather than liquidated).
     raw_deltas: dict[str, float] = {}
-    for cat in all_categories:
-        tgt_pct = float(target_map[cat]["target_pct"]) if cat in target_map else 0.0
-        target_usd = post_value_usd * (tgt_pct / 100.0) if post_value_usd > 0 else 0.0
+    for cat in targeted_cats:
+        tgt_pct = float(target_map[cat]["target_pct"])
+        if untargeted_value_usd > 0.0 and target_sum > 0.0:
+            target_usd = targeted_post_usd * (tgt_pct / target_sum) if targeted_post_usd > 0.0 else 0.0
+        else:
+            target_usd = post_value_usd * (tgt_pct / 100.0) if post_value_usd > 0.0 else 0.0
         raw_deltas[cat] = target_usd - current_by_cat.get(cat, 0.0)
 
     # Second pass: compute recommended trade amounts according to mode
@@ -191,7 +200,7 @@ def compute_rebalancing_plan(
                 if remaining > 0 and target_sum > 0:
                     for cat, t in target_map.items():
                         recommended_delta[cat] += remaining * (float(t["target_pct"]) / target_sum)
-                for cat in all_categories:
+                for cat in targeted_cats:
                     if recommended_delta[cat] > 0.01:
                         bucket_note[cat] = "Deploy new cash (zero tax drag)"
         elif contribution_usd < 0:
@@ -206,22 +215,42 @@ def compute_rebalancing_plan(
                 for cat, surplus in surpluses.items():
                     recommended_delta[cat] = -surplus
                 remaining_w = withdrawal - total_surplus
-                if remaining_w > 0 and total_value_usd > 0:
-                    rem_pool = {cat: max(0.0, current_by_cat.get(cat, 0.0) + recommended_delta[cat]) for cat in all_categories}
-                    rem_total = sum(rem_pool.values())
-                    if rem_total > 0:
-                        for cat, avail in rem_pool.items():
-                            recommended_delta[cat] -= remaining_w * (avail / rem_total)
+                if remaining_w > 0:
+                    # Draw pro-rata from remaining targeted holdings first
+                    targeted_rem_pool = {
+                        cat: max(0.0, current_by_cat.get(cat, 0.0) + recommended_delta[cat])
+                        for cat in targeted_cats
+                    }
+                    targeted_rem_total = sum(targeted_rem_pool.values())
+                    if targeted_rem_total > 0:
+                        targeted_draw = min(remaining_w, targeted_rem_total)
+                        for cat, avail in targeted_rem_pool.items():
+                            recommended_delta[cat] -= targeted_draw * (avail / targeted_rem_total)
+                        remaining_w -= targeted_draw
+                    # Only draw pro-rata from untargeted categories once targeted holdings are exhausted
+                    if remaining_w > 1e-6 and untargeted_cats:
+                        untargeted_rem_pool = {
+                            cat: max(0.0, current_by_cat.get(cat, 0.0) + recommended_delta[cat])
+                            for cat in untargeted_cats
+                        }
+                        untargeted_rem_total = sum(untargeted_rem_pool.values())
+                        if untargeted_rem_total > 0:
+                            untargeted_draw = min(remaining_w, untargeted_rem_total)
+                            for cat, avail in untargeted_rem_pool.items():
+                                recommended_delta[cat] -= untargeted_draw * (avail / untargeted_rem_total)
                 for cat in all_categories:
                     if recommended_delta[cat] < -0.01:
-                        bucket_note[cat] = "Withdraw pro-rata (overweight exhausted)"
+                        if cat in target_map:
+                            bucket_note[cat] = "Withdraw pro-rata (overweight exhausted)"
+                        else:
+                            bucket_note[cat] = "Withdraw pro-rata from untargeted holding (targeted categories exhausted)"
     elif mode == "tax_advantaged_first":
         total_tax_adv_sells = 0.0
         for cat, delta in raw_deltas.items():
             if delta < 0:
                 available_tax_adv = tax_adv_by_cat.get(cat, 0.0)
                 sell_amt = min(abs(delta), available_tax_adv)
-                recommended_delta[cat] = -sell_amt
+                recommended_delta[cat] = -sell_amt if sell_amt > 0.0 else 0.0
                 total_tax_adv_sells += sell_amt
                 if sell_amt > 0.01:
                     bucket_note[cat] = "Trim inside IRA/Roth/EU Pension (no immediate tax)"
@@ -275,6 +304,40 @@ def compute_rebalancing_plan(
                                 bucket_note[cat] = f"Sell taxable lots (est. gain/loss: ${est_gain:+,.0f}; pick loss/LT lots first)"
             elif delta > 0.01:
                 bucket_note[cat] = "Buy underweight target"
+        if contribution_usd < 0 and untargeted_value_usd > 0.0 and abs(contribution_usd) > targeted_value_usd:
+            shortfall = abs(contribution_usd) - targeted_value_usd
+            residual_drift_notes.append(
+                f"Withdrawal exceeds targeted holdings by ${shortfall:,.0f}; untargeted categories are held unchanged unless assigned a target (or set to 0% to trim)."
+            )
+
+    # Normalize rounded trade amounts (eliminating -0.0) and derive actual post-trade totals
+    # so `post_trade_total_usd == sum(post_trade_value_usd)` and `sum(post_trade_pct) == 100%`
+    # even on partial-execution shortfalls, untargeted withdrawals, or empty/0%-only targets.
+    rounded_deltas: dict[str, float] = {}
+    post_values: dict[str, float] = {}
+    for cat in all_categories:
+        rec = round(recommended_delta.get(cat, 0.0), 2)
+        if rec == 0.0:
+            rec = 0.0
+        rounded_deltas[cat] = rec
+        post_values[cat] = round(max(0.0, current_by_cat.get(cat, 0.0) + rec), 2)
+    actual_post_total_usd = round(sum(post_values.values()), 2)
+
+    if (
+        untargeted_value_usd > 0.0
+        and target_sum > 0.0
+        and not any(rounded_deltas[cat] < -1.0 for cat in untargeted_cats)
+    ):
+        residual_drift_notes.append(
+            f"Targeted sleeves rebalance proportionally within the targeted sub-portfolio "
+            f"(${targeted_value_usd:,.0f} current) while untargeted holdings "
+            f"(${untargeted_value_usd:,.0f}) remain unchanged."
+        )
+    if contribution_usd > 0.0 and target_sum <= 0.0:
+        residual_drift_notes.append(
+            f"New cash contribution (${contribution_usd:,.0f}) could not be allocated because no positive "
+            "allocation targets are configured. Add positive target percentages in Edit Targets."
+        )
 
     categories_out: list[dict[str, Any]] = []
     drift_alerts: list[str] = []
@@ -283,20 +346,36 @@ def compute_rebalancing_plan(
         curr_val = current_by_cat.get(cat, 0.0)
         curr_pct = (curr_val / total_value_usd * 100.0) if total_value_usd > 0 else 0.0
         t_cfg = target_map.get(cat)
+        has_target = t_cfg is not None
         tgt_pct = float(t_cfg["target_pct"]) if t_cfg else 0.0
         cfg_abs_band = float(t_cfg["drift_band_abs_pct"]) if t_cfg else 2.0
         abs_band = max_drift_pct if max_drift_pct is not None else cfg_abs_band
         rel_band = float(t_cfg["drift_band_rel_pct"]) if t_cfg else 20.0
         pref_ticker = t_cfg.get("preferred_ticker") if t_cfg else None
 
-        drift_abs = curr_pct - tgt_pct
-        drift_rel = ((drift_abs / tgt_pct) * 100.0) if tgt_pct > 0 else (100.0 if curr_pct > 0 else 0.0)
-        is_breached = abs(drift_abs) >= abs_band or (tgt_pct > 0 and abs(drift_rel) >= rel_band)
+        if has_target:
+            drift_abs = curr_pct - tgt_pct
+            drift_rel = ((drift_abs / tgt_pct) * 100.0) if tgt_pct > 0 else (100.0 if curr_pct > 0 else 0.0)
+            is_breached = abs(drift_abs) >= abs_band or (tgt_pct > 0 and abs(drift_rel) >= rel_band)
+        else:
+            drift_abs = 0.0
+            drift_rel = 0.0
+            is_breached = False
 
-        rec_amt = round(recommended_delta.get(cat, 0.0), 2)
+        rec_amt = rounded_deltas[cat]
         action = "Buy" if rec_amt > 1.0 else ("Sell" if rec_amt < -1.0 else "Hold")
-        post_val = max(0.0, curr_val + rec_amt)
-        post_pct = (post_val / post_value_usd * 100.0) if post_value_usd > 0 else 0.0
+        post_val = post_values[cat]
+        post_pct = (post_val / actual_post_total_usd * 100.0) if actual_post_total_usd > 0 else 0.0
+
+        note = bucket_note.get(cat, "")
+        if not has_target:
+            if not note:
+                note = "No target configured — held unchanged (add target % in Edit Targets, or set 0% to trim)"
+            if curr_val > 0.0 and action == "Hold":
+                residual_drift_notes.append(
+                    f"{cat} (${curr_val:,.0f}, {curr_pct:.1f}%): no allocation target configured — held unchanged. "
+                    "Add a target % in Edit Targets (or explicitly set 0% to trim)."
+                )
 
         est_shares = None
         if pref_ticker and abs(rec_amt) > 1.0:
@@ -333,7 +412,7 @@ def compute_rebalancing_plan(
                 "current_value_usd": round(curr_val, 2),
                 "current_pct": round(curr_pct, 2),
                 "target_pct": round(tgt_pct, 2),
-                "has_target": t_cfg is not None,
+                "has_target": has_target,
                 "drift_band_abs_pct": round(cfg_abs_band, 4),
                 "drift_band_rel_pct": round(rel_band, 4),
                 "drift_abs_pct": round(drift_abs, 2),
@@ -345,7 +424,7 @@ def compute_rebalancing_plan(
                 "estimated_shares": est_shares,
                 "post_trade_value_usd": round(post_val, 2),
                 "post_trade_pct": round(post_pct, 2),
-                "tax_note": bucket_note.get(cat, ""),
+                "tax_note": note,
                 "holdings_count": len(cat_holdings_out),
                 "holdings": cat_holdings_out,
             }
@@ -387,7 +466,7 @@ def compute_rebalancing_plan(
         "fx_as_of": fx_as_of,
         "total_value_usd": round(total_value_usd, 2),
         "contribution_usd": round(contribution_usd, 2),
-        "post_trade_total_usd": round(post_value_usd, 2),
+        "post_trade_total_usd": actual_post_total_usd,
         "target_sum_pct": round(target_sum, 2),
         "drift_alerts": drift_alerts,
         "concentration_alerts": concentration_alerts,

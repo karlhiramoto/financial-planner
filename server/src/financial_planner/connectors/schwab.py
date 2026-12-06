@@ -307,6 +307,7 @@ class SchwabApiConnector:
                         mkt_px = (mv / qty) if qty != 0 else avg_px
                         cost_basis = avg_px * qty if avg_px > 0 else 0.0
                         desc = str(inst_obj.get("description") or sym)
+                        raw_asset_type = str(inst_obj.get("assetType") or "").strip() or None
                         holdings.append(
                             {
                                 "account_external_id": acct_num,
@@ -315,11 +316,13 @@ class SchwabApiConnector:
                                 "normalized_ticker": normalize_ticker_for_yahoo(sym),
                                 "name": desc,
                                 "asset_category": _map_schwab_asset_category(
-                                    inst_obj.get("assetType"),
+                                    raw_asset_type,
                                     ticker=sym,
                                     description=desc,
                                     currency="USD",
                                 ),
+                                "raw_asset_class": raw_asset_type,
+                                "source_category": None,
                                 "currency": "USD",
                                 "quantity": qty,
                                 "cost_basis_local": round(cost_basis, 2),

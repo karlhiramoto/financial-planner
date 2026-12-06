@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from datetime import date
 import json
+import math
 from pathlib import Path
 
 import pytest
 
-from financial_planner.connectors.asset_classification import TICKER_ASSET_CATEGORIES
+from financial_planner.connectors.asset_classification import (
+    TICKER_ASSET_CATEGORIES,
+    infer_asset_category,
+)
 from financial_planner.connectors.sheets_bootstrap import (
     import_rebalancing_targets_json,
     import_tmoap_setup_json,
@@ -19,6 +23,7 @@ from financial_planner.db.repository import LedgerRepository
 from financial_planner.demo_seed import seed_demo_data
 from financial_planner.engines.net_worth import compute_fx_attribution, compute_net_worth_summary
 from financial_planner.engines.rebalancer import BROAD_FUND_TICKERS, compute_rebalancing_plan
+from financial_planner.profile import _default_allocation_targets
 
 
 def test_fx_attribution_golden_vector_and_exact_rounding() -> None:
@@ -438,3 +443,229 @@ def test_rebalancer_emits_configured_drift_bands_has_target_and_collapses_target
     assert by_cat["Tech"]["has_target"] is False
     assert by_cat["Tech"]["drift_band_abs_pct"] == pytest.approx(2.0)
     assert by_cat["Tech"]["drift_band_rel_pct"] == pytest.approx(20.0)
+
+
+def test_default_allocation_targets_cover_all_ten_sleeves_and_sum_to_100() -> None:
+    targets = _default_allocation_targets()
+    assert len(targets) == 10
+    assert sum(t.target_pct for t in targets) == pytest.approx(100.0)
+    expected = {
+        "S&P 500": (25.0, "VOO", 2.0),
+        "US Equity": (10.0, "VTI", 2.0),
+        "Growth": (10.0, "SCHG", 2.0),
+        "Value": (5.0, "VBR", 2.0),
+        "Small Cap": (5.0, "VTWO", 2.0),
+        "Tech": (5.0, "QQQ", 2.0),
+        "International Equity": (15.0, "VEA", 2.0),
+        "European Equity": (10.0, "VGK", 2.0),
+        "US Fixed Income": (10.0, "BND", 2.0),
+        "REIT": (5.0, "VNQ", 1.5),
+    }
+    by_cat = {t.category: t for t in targets}
+    assert set(by_cat.keys()) == set(expected.keys())
+    for cat, (pct, ticker, abs_band) in expected.items():
+        cfg = by_cat[cat]
+        assert cfg.target_pct == pytest.approx(pct)
+        assert cfg.preferred_ticker == ticker
+        assert cfg.drift_band_abs_pct == pytest.approx(abs_band)
+        assert infer_asset_category(ticker) == cat
+
+
+def test_rebalancer_protects_untargeted_categories_while_trimming_explicit_zero_targets(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "rebal_untargeted.db")
+    repo.upsert_fx_rate("2026-11-27", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "b1", "name": "Demo Broker", "connector_type": "manual", "country_group": "US"})
+    repo.upsert_account(
+        {"id": "acc_tax", "institution_id": "b1", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD"}
+    )
+    repo.upsert_account(
+        {"id": "acc_ira", "institution_id": "b1", "name": "IRA", "account_type": "traditional_ira", "tax_bucket": "tax_deferred", "currency": "USD"}
+    )
+
+    # Legacy 6-target profile plus an explicit 0% target on Energy (should trim to 0%),
+    # while US Equity (VTI) and Tech (QQQ) have NO target configured (has_target=False -> Hold unchanged!).
+    repo.replace_allocation_targets(
+        [
+            {"category": "S&P 500", "target_pct": 60.0, "drift_band_abs_pct": 2.0, "preferred_ticker": "VOO"},
+            {"category": "US Fixed Income", "target_pct": 40.0, "drift_band_abs_pct": 2.0, "preferred_ticker": "BND"},
+            {"category": "Energy", "target_pct": 0.0, "drift_band_abs_pct": 2.0, "preferred_ticker": "XLE"},
+        ]
+    )
+    holdings = [
+        ("acc_tax", "VOO", "Vanguard S&P 500 ETF", "S&P 500", 50_000.0),
+        ("acc_ira", "BND", "Vanguard Total Bond Market ETF", "US Fixed Income", 20_000.0),
+        ("acc_ira", "XLE", "Energy Select Sector SPDR", "Energy", 10_000.0),
+        # Untargeted categories sitting in both taxable AND IRA accounts
+        ("acc_ira", "VTI", "Vanguard Total Stock Market ETF", "US Equity", 15_000.0),
+        ("acc_tax", "QQQ", "Invesco QQQ Trust", "Tech", 5_000.0),
+    ]
+    for acc_id, sym, name, cat, mv in holdings:
+        repo.upsert_holding(
+            {
+                "account_id": acc_id,
+                "as_of_date": "2026-11-27",
+                "ticker": sym,
+                "normalized_ticker": sym,
+                "name": name,
+                "asset_category": cat,
+                "currency": "USD",
+                "quantity": mv / 100.0,
+                "cost_basis_local": mv * 0.9,
+                "market_price_local": 100.0,
+                "market_value_local": mv,
+                "market_value_usd": mv,
+                "market_value_eur": round(mv / 1.10, 2),
+                "source": "test",
+            }
+        )
+
+    # 1. full_tax_aware: untargeted US Equity & Tech MUST Hold at $0 (never liquidated!),
+    # while explicit 0% target Energy DOES Sell $10k and targeted sleeves self-fund over $80k!
+    full = compute_rebalancing_plan(repo, contribution_usd=0.0, mode="full_tax_aware")
+    full_by_cat = {c["category"]: c for c in full["categories"]}
+
+    for untargeted in ("US Equity", "Tech"):
+        row = full_by_cat[untargeted]
+        assert row["has_target"] is False
+        assert row["action"] == "Hold"
+        assert row["trade_amount_usd"] == 0.0
+        assert row["drift_breached"] is False
+        assert row["drift_abs_pct"] == 0.0
+        assert "no target configured" in row["tax_note"].lower()
+        assert any(untargeted in note and "no allocation target configured" in note.lower() for note in full["residual_drift_notes"])
+        assert not any(untargeted in alert for alert in full["drift_alerts"])
+
+    assert full_by_cat["US Equity"]["current_pct"] == pytest.approx(15.0)
+    assert full_by_cat["Tech"]["current_pct"] == pytest.approx(5.0)
+
+    # Explicit 0% target on Energy DOES emit Sell -$10,000
+    assert full_by_cat["Energy"]["has_target"] is True
+    assert full_by_cat["Energy"]["action"] == "Sell"
+    assert full_by_cat["Energy"]["trade_amount_usd"] == pytest.approx(-10_000.0, abs=0.01)
+    assert full_by_cat["Energy"]["drift_breached"] is True
+
+    # Targeted total = $80k -> S&P 500 target $48k (Sell $2k), BND target $32k (Buy $12k), Energy Sell $10k -> net $0
+    assert full_by_cat["S&P 500"]["trade_amount_usd"] == pytest.approx(-2_000.0, abs=0.01)
+    assert full_by_cat["US Fixed Income"]["trade_amount_usd"] == pytest.approx(12_000.0, abs=0.01)
+    assert sum(c["trade_amount_usd"] for c in full["categories"]) == pytest.approx(0.0, abs=0.01)
+    assert any("targeted sub-portfolio" in note.lower() for note in full["residual_drift_notes"])
+
+    # 2. tax_advantaged_first: untargeted VTI in IRA MUST still Hold at $0, while explicit 0% Energy in IRA trims!
+    ta = compute_rebalancing_plan(repo, contribution_usd=0.0, mode="tax_advantaged_first")
+    ta_by_cat = {c["category"]: c for c in ta["categories"]}
+    assert ta_by_cat["US Equity"]["action"] == "Hold"
+    assert ta_by_cat["US Equity"]["trade_amount_usd"] == 0.0
+    assert ta_by_cat["Tech"]["action"] == "Hold"
+    assert ta_by_cat["Tech"]["trade_amount_usd"] == 0.0
+    assert ta_by_cat["Energy"]["action"] == "Sell"
+    assert ta_by_cat["Energy"]["trade_amount_usd"] == pytest.approx(-10_000.0, abs=0.01)
+    assert ta_by_cat["US Fixed Income"]["trade_amount_usd"] == pytest.approx(10_000.0, abs=0.01)
+
+    # 3. cash_only withdrawal: draws from targeted sleeves first; touches untargeted ONLY if targeted exhausted
+    mod_w = compute_rebalancing_plan(repo, contribution_usd=-10_000.0, mode="cash_only")
+    mod_by_cat = {c["category"]: c for c in mod_w["categories"]}
+    assert mod_by_cat["US Equity"]["trade_amount_usd"] == 0.0
+    assert mod_by_cat["Tech"]["trade_amount_usd"] == 0.0
+    assert sum(c["trade_amount_usd"] for c in mod_w["categories"]) == pytest.approx(-10_000.0, abs=0.01)
+
+    big_w = compute_rebalancing_plan(repo, contribution_usd=-90_000.0, mode="cash_only")
+    big_by_cat = {c["category"]: c for c in big_w["categories"]}
+    # Targeted $80k exhausted first, remaining $10k drawn pro-rata from $15k US Equity (75%) and $5k Tech (25%)
+    assert big_by_cat["S&P 500"]["trade_amount_usd"] == pytest.approx(-50_000.0, abs=0.01)
+    assert big_by_cat["US Fixed Income"]["trade_amount_usd"] == pytest.approx(-20_000.0, abs=0.01)
+    assert big_by_cat["Energy"]["trade_amount_usd"] == pytest.approx(-10_000.0, abs=0.01)
+    assert big_by_cat["US Equity"]["trade_amount_usd"] == pytest.approx(-7_500.0, abs=0.01)
+    assert big_by_cat["Tech"]["trade_amount_usd"] == pytest.approx(-2_500.0, abs=0.01)
+    assert not any("remain unchanged" in note.lower() for note in big_w["residual_drift_notes"])
+    assert not any("held unchanged" in note.lower() for note in big_w["residual_drift_notes"])
+
+
+def test_rebalancer_post_trade_totals_partial_shortfalls_empty_and_zero_targets(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "rebal_invariants.db")
+    repo.upsert_fx_rate("2026-11-27", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "b1", "name": "Demo Broker", "connector_type": "manual", "country_group": "US"})
+    repo.upsert_account(
+        {"id": "acc_tax", "institution_id": "b1", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD"}
+    )
+
+    def _assert_post_invariants(plan: dict) -> None:
+        sum_post_val = round(sum(c["post_trade_value_usd"] for c in plan["categories"]), 2)
+        assert plan["post_trade_total_usd"] == pytest.approx(sum_post_val, abs=0.01)
+        if plan["post_trade_total_usd"] > 0:
+            assert sum(c["post_trade_pct"] for c in plan["categories"]) == pytest.approx(100.0, abs=0.1)
+        else:
+            assert all(c["post_trade_pct"] == 0.0 for c in plan["categories"])
+        for c in plan["categories"]:
+            # Never emit negative zero (-0.0) in trade_amount_usd
+            if c["trade_amount_usd"] == 0.0:
+                assert math.copysign(1.0, c["trade_amount_usd"]) > 0
+
+    for sym, cat, mv in (
+        ("VOO", "S&P 500", 60_000.0),
+        ("BND", "US Fixed Income", 20_000.0),
+        ("VTI", "US Equity", 15_000.0),
+        ("QQQ", "Tech", 5_000.0),
+    ):
+        repo.upsert_holding(
+            {
+                "account_id": "acc_tax",
+                "as_of_date": "2026-11-27",
+                "ticker": sym,
+                "normalized_ticker": sym,
+                "name": f"{sym} ETF",
+                "asset_category": cat,
+                "currency": "USD",
+                "quantity": mv / 100.0,
+                "cost_basis_local": mv * 0.9,
+                "market_price_local": 100.0,
+                "market_value_local": mv,
+                "market_value_usd": mv,
+                "market_value_eur": round(mv / 1.10, 2),
+                "source": "test",
+            }
+        )
+
+    # 1. full_tax_aware withdrawal exceeding targeted holdings (-$90k and -$100k):
+    #    post_trade_total_usd == $20k held untargeted, post_trade_pct sums to 100% (75% + 25%, never 200% or 0%)
+    repo.replace_allocation_targets(
+        [
+            {"category": "S&P 500", "target_pct": 60.0, "drift_band_abs_pct": 2.0, "preferred_ticker": "VOO"},
+            {"category": "US Fixed Income", "target_pct": 40.0, "drift_band_abs_pct": 2.0, "preferred_ticker": "BND"},
+        ]
+    )
+    for w_amt in (-90_000.0, -100_000.0):
+        plan_w = compute_rebalancing_plan(repo, contribution_usd=w_amt, mode="full_tax_aware")
+        _assert_post_invariants(plan_w)
+        assert plan_w["post_trade_total_usd"] == pytest.approx(20_000.0, abs=0.01)
+        by_cat = {c["category"]: c for c in plan_w["categories"]}
+        assert by_cat["US Equity"]["post_trade_pct"] == pytest.approx(75.0, abs=0.05)
+        assert by_cat["Tech"]["post_trade_pct"] == pytest.approx(25.0, abs=0.05)
+
+    # 2. tax_advantaged_first withdrawal shortfall on taxable-only accounts:
+    #    no -0.0 trade amounts, post_trade_total_usd == $100k, sum(post_trade_pct) == 100%
+    ta_shortfall = compute_rebalancing_plan(repo, contribution_usd=-20_000.0, mode="tax_advantaged_first")
+    _assert_post_invariants(ta_shortfall)
+    assert ta_shortfall["post_trade_total_usd"] == pytest.approx(100_000.0, abs=0.01)
+
+    # 3. Empty targets (targets == []): positive contribution emits unallocated warning, negative cash_only draws pro-rata
+    repo.replace_allocation_targets([])
+    for mode in ("cash_only", "tax_advantaged_first", "full_tax_aware"):
+        empty_pos = compute_rebalancing_plan(repo, contribution_usd=10_000.0, mode=mode)
+        _assert_post_invariants(empty_pos)
+        assert empty_pos["post_trade_total_usd"] == pytest.approx(100_000.0, abs=0.01)
+        assert all(c["action"] == "Hold" and c["trade_amount_usd"] == 0.0 for c in empty_pos["categories"])
+        assert any("could not be allocated" in n.lower() for n in empty_pos["residual_drift_notes"])
+
+    empty_neg = compute_rebalancing_plan(repo, contribution_usd=-10_000.0, mode="cash_only")
+    _assert_post_invariants(empty_neg)
+    assert empty_neg["post_trade_total_usd"] == pytest.approx(90_000.0, abs=0.01)
+
+    # 4. Explicit 0%-only targets (target_sum == 0.0) in full_tax_aware: trims 0% target, holds untargeted,
+    #    keeps post_trade_total_usd & post_trade_pct exact, and flags unallocated positive contribution
+    repo.replace_allocation_targets(
+        [{"category": "S&P 500", "target_pct": 0.0, "drift_band_abs_pct": 2.0, "preferred_ticker": "VOO"}]
+    )
+    zero_only = compute_rebalancing_plan(repo, contribution_usd=5_000.0, mode="full_tax_aware")
+    _assert_post_invariants(zero_only)
+    assert zero_only["post_trade_total_usd"] == pytest.approx(40_000.0, abs=0.01)
+    assert any("could not be allocated" in n.lower() for n in zero_only["residual_drift_notes"])

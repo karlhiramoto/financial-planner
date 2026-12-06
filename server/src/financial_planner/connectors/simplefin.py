@@ -370,8 +370,10 @@ class SimpleFinConnector:
                     mv_usd, _ = repo.convert_to_usd(mv_local, h_ccy)
                     mv_eur = (mv_usd / fx_rate) if fx_rate > 0 else mv_usd
                     h_name = str(raw_h.get("description") or ticker).strip()[:120]
+                    raw_cls = str(raw_h.get("asset_class") or raw_h.get("type") or "").strip() or None
                     inferred_cat = infer_asset_category(
                         ticker,
+                        raw_asset_class=raw_cls,
                         description=h_name,
                         currency=h_ccy,
                     )
@@ -383,6 +385,8 @@ class SimpleFinConnector:
                             "normalized_ticker": normalize_ticker_for_yahoo(ticker),
                             "name": h_name,
                             "asset_category": inferred_cat,
+                            "raw_asset_class": raw_cls,
+                            "source_category": None,
                             "currency": h_ccy,
                             "quantity": shares,
                             "cost_basis_local": round(cost_local, 2),

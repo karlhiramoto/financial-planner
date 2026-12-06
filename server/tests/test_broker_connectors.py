@@ -16,6 +16,8 @@ from financial_planner.connectors.asset_classification import (
     TICKER_ASSET_CATEGORIES,
     _CATEGORY_TICKERS,
     canonicalize_investment_category,
+    extract_explicit_source_category,
+    extract_generic_raw_asset_class,
     infer_asset_category,
     validate_investment_category_label,
 )
@@ -26,6 +28,7 @@ from financial_planner.connectors.ibkr import (
     _map_ibkr_account_type,
     parse_ibkr_flex_xml,
 )
+from financial_planner.connectors.market_data import normalize_ticker_for_yahoo
 from financial_planner.connectors.mcp_readonly_client import (
     McpSessionProtocol,
     ReadOnlyMcpClient,
@@ -463,6 +466,8 @@ async def test_schwab_api_refreshes_token_and_uses_strictly_get_for_trader_endpo
     assert len(schwab_holdings) == 1
     assert schwab_holdings[0]["normalized_ticker"] == "SCHG"
     assert schwab_holdings[0]["asset_category"] == "Growth"
+    assert schwab_holdings[0]["raw_asset_class"] == "ETF"
+    assert schwab_holdings[0]["source_category"] is None
 
     # Embedded client_secret migrates cleanly & invalid_grant returns needs_consent (S6 regression)
     secrets2 = MemorySecretStore()
@@ -504,6 +509,8 @@ def test_infer_asset_category_tickers_keywords_fallbacks_and_generic_rejection()
     assert infer_asset_category("VOO") == "S&P 500"
     assert infer_asset_category("IVV") == "S&P 500"
     assert infer_asset_category("SPYM") == "S&P 500"
+    assert infer_asset_category("RSP") == "S&P 500"
+    assert infer_asset_category("XLG") == "S&P 500"
     assert infer_asset_category("VFIAX") == "S&P 500"
     assert infer_asset_category("PREIX") == "S&P 500"
     assert infer_asset_category("PRUIX") == "S&P 500"
@@ -631,6 +638,20 @@ def test_infer_asset_category_tickers_keywords_fallbacks_and_generic_rejection()
     assert infer_asset_category("BTC-USD", existing_category="DIGITAL_ASSET") == "Crypto"
     assert infer_asset_category("BTC-USD", existing_category="digital asset") == "Crypto"
     assert infer_asset_category("BTC-USD", existing_category="crypto") == "Crypto"
+    # Loop 1 Blocking #2: CASH/OPTIONS existing_category values normalize cleanly (never leak uppercase strings)
+    assert infer_asset_category("SNVXX", existing_category="CASH") == "Cash"
+    assert infer_asset_category("SNVXX", existing_category="cash") == "Cash"
+    assert infer_asset_category("AAPL270115C250", existing_category="OPTIONS") == "Options"
+    assert infer_asset_category("AAPL270115C250", existing_category="options") == "Options"
+    # Loop 2 Should-Fix #2: multi-space generic asset classes collapse whitespace cleanly in infer & helper
+    assert infer_asset_category("912828XY9", raw_asset_class="Fixed  Income") == "US Fixed Income"
+    assert infer_asset_category("912828XY9", existing_category="Fixed  Income") == "US Fixed Income"
+    assert infer_asset_category("SNVXX", raw_asset_class="Cash  and  Money  Market") == "Cash"
+    assert infer_asset_category("SNVXX", existing_category="Cash  and  Money  Market") == "Cash"
+    assert extract_generic_raw_asset_class("Fixed  Income") == "Fixed Income"
+    assert extract_generic_raw_asset_class("  Cash  and   Money   Market ") == "Cash and Money Market"
+    for non_generic in (None, "", "   ", "Uncategorized", "Emerging Markets", "__custom__", "Fixed\tIncome", "Fixed\nIncome"):
+        assert extract_generic_raw_asset_class(non_generic) is None
     assert infer_asset_category("OPT:AAPL:2026-12-18:C:200", raw_asset_class="OPT") == "Options"
     # Loop 2 Blocking #1: synthetic/opaque tickers must NEVER default to US Equity on bare-ticker fallback
     assert infer_asset_category("PLAID_deadbeef", description="Opaque Private Note") == "Uncategorized"
@@ -640,6 +661,77 @@ def test_infer_asset_category_tickers_keywords_fallbacks_and_generic_rejection()
     assert infer_asset_category("PLAID_deadbeef", raw_asset_class="equity", description="Private Stock") == "US Equity"
     assert infer_asset_category("BRK B", raw_asset_class="STK", description="BERKSHIRE HATHAWAY CL B", currency="USD") == "US Equity"
     assert infer_asset_category("DEMOEU", raw_asset_class="STK", description="DEMO IBERIA SA", currency="EUR") == "European Equity"
+
+    # PR #24 Comment #2: Foreign stock currency and exchange-suffix fallbacks (European vs other international vs USD)
+    for eu_ccy in ("EUR", "GBP", "GBX", "CHF", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "ISK"):
+        assert infer_asset_category("EUROSTK", raw_asset_class="STK", description="DEMO CORP", currency=eu_ccy) == "European Equity"
+    for eu_sym in ("BP.L", "NESN.SW", "VOLV.ST", "SAN.MC", "BME:SAN", "SAP.DE", "ASML.AS", "MC.PA", "ENI.MI", "EQNR.OL", "NOVO-B.CO", "NOKIA.HE"):
+        assert infer_asset_category(eu_sym, raw_asset_class="STK", description="DEMO CORP", currency="USD") == "European Equity"
+        assert infer_asset_category(eu_sym, description="DEMO CORP", currency="USD") == "European Equity"
+    for intl_ccy in ("JPY", "CAD", "AUD", "NZD", "HKD", "SGD", "KRW", "BRL", "MXN"):
+        assert infer_asset_category("INTLSTK", raw_asset_class="STK", description="DEMO CORP", currency=intl_ccy) == "International Equity"
+    for intl_sym in ("RY.TO", "7203.T", "0700.HK", "BHP.AX", "AIR.NZ", "D05.SI", "005930.KS", "2330.TW", "VALE3.SA", "AMXB.MX", "RELIANCE.NS"):
+        assert infer_asset_category(intl_sym, raw_asset_class="STK", description="DEMO CORP", currency="USD") == "International Equity"
+        assert infer_asset_category(intl_sym, description="DEMO CORP", currency="USD") == "International Equity"
+    # Unmapped foreign ETFs stay Uncategorized (fund guard runs before non-fund equity fallback)
+    assert infer_asset_category("XUKETF.L", raw_asset_class="ETF", description="DEMO SPECIALTY ETF", currency="GBP") == "Uncategorized"
+    assert infer_asset_category("XCAETF.TO", raw_asset_class="ETF", description="DEMO SPECIALTY ETF", currency="CAD") == "Uncategorized"
+    # Blank/whitespace currency still falls back safely to USD -> US Equity
+    assert infer_asset_category("AAPL", raw_asset_class="STK", currency="   ") == "US Equity"
+
+    # Loop 1 & Loop 2 Should-Fix #1 & #4: US preferreds (1- and 2-letter series like BAC.PR.SS),
+    # explicit US prefixes, & ambiguous .V/.T guards + Yahoo suffix preservation
+    for us_pref_or_class in ("BAC.PR.L", "BAC.PR.SS", "BAC.PR", "WFC.PR.V", "BAC.PR.T", "MKC.V", "FOO.T", "NYSE:BAC.PR.L", "NYSE:BAC.PR.SS", "NYSE:MKC.V", "NASDAQ:FOO.V"):
+        assert infer_asset_category(us_pref_or_class, raw_asset_class="STK", currency="USD") == "US Equity"
+    assert infer_asset_category("FOO.V", raw_asset_class="STK", currency="CAD") == "International Equity"
+    assert infer_asset_category("CVE:FOO.V", raw_asset_class="STK", currency="USD") == "International Equity"
+    assert infer_asset_category("285A.T", raw_asset_class="STK", currency="USD") == "International Equity"
+    assert infer_asset_category("CEZ.PR", raw_asset_class="STK", currency="CZK") == "European Equity"
+    assert normalize_ticker_for_yahoo("VOLV.ST") == "VOLV.ST"
+    assert normalize_ticker_for_yahoo("VOLV.B.ST") == "VOLV-B.ST"
+    assert normalize_ticker_for_yahoo("RY.TO") == "RY.TO"
+    assert normalize_ticker_for_yahoo("7203.T") == "7203.T"
+    assert normalize_ticker_for_yahoo("285A.T") == "285A.T"
+    assert normalize_ticker_for_yahoo("0700.HK") == "0700.HK"
+    assert normalize_ticker_for_yahoo("005930.KS") == "005930.KS"
+    assert normalize_ticker_for_yahoo("FOO.T") == "FOO-T"
+    assert normalize_ticker_for_yahoo("BAC.PR.L") == "BAC-PR-L"
+    assert normalize_ticker_for_yahoo("BAC.PR.SS") == "BAC-PR-SS"
+    assert normalize_ticker_for_yahoo("BAC.PR") == "BAC-PR"
+    assert normalize_ticker_for_yahoo("WFC.PR.V") == "WFC-PR-V"
+    assert normalize_ticker_for_yahoo("BAC.PR.T") == "BAC-PR-T"
+    assert normalize_ticker_for_yahoo("NYSE:BAC.PR.L") == "BAC-PR-L"
+    assert normalize_ticker_for_yahoo("NYSE:BAC.PR.SS") == "BAC-PR-SS"
+    assert normalize_ticker_for_yahoo("NYSE:MKC.V") == "MKC-V"
+    assert normalize_ticker_for_yahoo("BRK.B") == "BRK-B"
+
+    # extract_explicit_source_category keeps explicit labels and drops generic/invalid placeholders
+    assert extract_explicit_source_category("  Emerging   Markets ") == "Emerging Markets"
+    assert extract_explicit_source_category("S&P 500") == "S&P 500"
+    assert extract_explicit_source_category("Crypto - Core") == "Crypto - Core"
+    for ignored in (
+        None,
+        "",
+        "   ",
+        "Uncategorized",
+        "uncategorized",
+        "Equity",
+        "ETF",
+        "STK",
+        "Fixed Income",
+        "Cash",
+        "CASH",
+        "Options",
+        "OPTIONS",
+        "Crypto",
+        "Cryptocurrency",
+        "Cash and Money Market",
+        "__custom__",
+        "__auto__",
+        "Bad\nLabel",
+        "A" * 81,
+    ):
+        assert extract_explicit_source_category(ignored) is None
 
     # Single-stock corporate names containing broad fund words must stay US Equity under STK/omitted class
     assert infer_asset_category("IBM", raw_asset_class="STK", description="INTERNATIONAL BUSINESS MACHINES") == "US Equity"
@@ -798,15 +890,20 @@ async def test_schwab_plaid_and_simplefin_multi_asset_classification(tmp_path: P
 
     p_res = await PlaidConnector(plaid_secrets, http_transport=httpx.MockTransport(plaid_handler)).sync(saved_plaid_inst, plaid_repo)
     assert p_res.status == "ok", p_res.error
-    p_by_t = {h["normalized_ticker"]: h["asset_category"] for h in plaid_repo.list_latest_holdings()}
+    p_rows = {h["normalized_ticker"]: h for h in plaid_repo.list_latest_holdings()}
+    p_by_t = {k: v["asset_category"] for k, v in p_rows.items()}
     assert p_by_t["QQQ"] == "Tech"
     assert p_by_t["BND"] == "US Fixed Income"
     assert p_by_t["PG"] == "US Equity"
     assert p_by_t["ARKK"] == "Uncategorized"
+    assert p_rows["QQQ"]["raw_asset_class"] == "ETF"
+    assert p_rows["BND"]["raw_asset_class"] == "FIXED INCOME"
+    assert p_rows["PG"]["raw_asset_class"] == "EQUITY"
+    assert p_rows["ARKK"]["raw_asset_class"] == "ETF"
     opaque_cat = next(v for k, v in p_by_t.items() if k.startswith("PLAID_"))
     assert opaque_cat == "Uncategorized"
 
-    # 3. SimpleFIN sync classifies holdings via infer_asset_category
+    # 3. SimpleFIN sync classifies holdings via infer_asset_category and persists raw_asset_class
     sf_repo = LedgerRepository(tmp_path / "sf_cats.db")
     sf_secrets = MemorySecretStore()
     sf_secrets.set_secret("sf_inv", "access_url", "https://user:pass@bridge.example.invalid/simplefin")
@@ -833,9 +930,10 @@ async def test_schwab_plaid_and_simplefin_multi_asset_classification(tmp_path: P
                             "balance": "1000.00",
                             "balance-date": 1796000000,
                             "holdings": [
-                                {"symbol": "VOO", "description": "Vanguard S&P 500 ETF", "shares": "10", "market_value": "5500.00"},
+                                {"symbol": "VOO", "description": "Vanguard S&P 500 ETF", "shares": "10", "market_value": "5500.00", "asset_class": "etf"},
                                 {"symbol": "VLUE", "description": "iShares MSCI USA Value Factor ETF", "shares": "20", "market_value": "2200.00"},
                                 {"symbol": "XLE", "description": "Energy Select Sector SPDR", "shares": "15", "market_value": "1350.00"},
+                                {"symbol": "912828XY9", "description": "DEMO NOTE 2029", "shares": "10", "market_value": "1000.00", "type": "bond"},
                             ],
                             "transactions": [],
                         }
@@ -846,8 +944,15 @@ async def test_schwab_plaid_and_simplefin_multi_asset_classification(tmp_path: P
 
     sf_res = await SimpleFinConnector(sf_secrets, http_transport=httpx.MockTransport(sf_handler)).sync(sf_inst, sf_repo)
     assert sf_res.status == "ok"
-    sf_by_t = {h["normalized_ticker"]: h["asset_category"] for h in sf_repo.list_latest_holdings()}
-    assert sf_by_t == {"VOO": "S&P 500", "VLUE": "Value", "XLE": "Energy"}
+    sf_rows = {h["normalized_ticker"]: h for h in sf_repo.list_latest_holdings()}
+    assert {k: v["asset_category"] for k, v in sf_rows.items()} == {
+        "VOO": "S&P 500",
+        "VLUE": "Value",
+        "XLE": "Energy",
+        "912828XY9": "US Fixed Income",
+    }
+    assert sf_rows["VOO"]["raw_asset_class"] == "ETF"
+    assert sf_rows["912828XY9"]["raw_asset_class"] == "BOND"
 
 
 async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification(tmp_path: Path) -> None:
@@ -961,8 +1066,13 @@ async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification
         responses={
             "getPortfolioAccounts": [{"accountId": "U777", "type": "Individual", "alias": "Roth IRA", "cash": 350.0}],
             "getPortfolioPositions": [
-                {"accountId": "U777", "symbol": "VEA", "position": 100, "mktPrice": 50.0, "mktValue": 5000.0},
-                {"accountId": "U777", "symbol": "BRK B", "description": "BERKSHIRE HATHAWAY CL B", "position": 2, "mktPrice": 460.0, "mktValue": 920.0},
+                {"accountId": "U777", "symbol": "VEA", "asset_class": "STK", "position": 100, "mktPrice": 50.0, "mktValue": 5000.0},
+                {"accountId": "U777", "symbol": "BRK B", "asset_class": "STK", "description": "BERKSHIRE HATHAWAY CL B", "position": 2, "mktPrice": 460.0, "mktValue": 920.0},
+                {"accountId": "U777", "symbol": "EMX", "asset_category": "Emerging Markets", "position": 10, "mktPrice": 40.0, "mktValue": 400.0},
+                {"accountId": "U777", "symbol": "BP.L", "asset_class": "STK", "currency": "GBP", "position": 50, "mktPrice": 4.5, "mktValue": 225.0},
+                {"accountId": "U777", "symbol": "SNVXX", "asset_category": "CASH", "position": 100, "mktPrice": 1.0, "mktValue": 100.0},
+                {"accountId": "U777", "symbol": "912828XY9", "asset_category": "Fixed  Income", "position": 10, "mktPrice": 100.0, "mktValue": 1000.0},
+                {"accountId": "U777", "symbol": "MSFT", "asset_category": "__custom__", "position": 1, "mktPrice": 420.0, "mktValue": 420.0},
             ],
         },
     )
@@ -973,4 +1083,18 @@ async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification
     assert saved_acct["tax_bucket"] == "tax_free"
     saved_holdings = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
     assert saved_holdings["VEA"]["asset_category"] == "International Equity"
+    assert saved_holdings["VEA"]["raw_asset_class"] == "STK"
     assert saved_holdings["BRK-B"]["asset_category"] == "US Equity"
+    assert saved_holdings["EMX"]["asset_category"] == "Emerging Markets"
+    assert saved_holdings["EMX"]["source_category"] == "Emerging Markets"
+    assert saved_holdings["BP.L"]["asset_category"] == "European Equity"
+    assert saved_holdings["BP.L"]["raw_asset_class"] == "STK"
+    assert saved_holdings["SNVXX"]["asset_category"] == "Cash"
+    assert saved_holdings["SNVXX"]["raw_asset_class"] == "CASH"
+    assert saved_holdings["SNVXX"]["source_category"] is None
+    assert saved_holdings["912828XY9"]["asset_category"] == "US Fixed Income"
+    assert saved_holdings["912828XY9"]["raw_asset_class"] == "FIXED INCOME"
+    assert saved_holdings["912828XY9"]["source_category"] is None
+    assert saved_holdings["MSFT"]["asset_category"] == "US Equity"
+    assert saved_holdings["MSFT"]["raw_asset_class"] is None
+    assert saved_holdings["MSFT"]["source_category"] is None

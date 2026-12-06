@@ -20,7 +20,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..db.repository import LedgerRepository, utc_now_iso
-from .asset_classification import validate_investment_category_label
+from .asset_classification import (
+    extract_explicit_source_category,
+    extract_generic_raw_asset_class,
+    infer_asset_category,
+    validate_investment_category_label,
+)
 from .gdrive_statements import resolve_confined_path
 from .market_data import normalize_ticker_for_yahoo
 
@@ -412,12 +417,18 @@ def import_tmoap_setup_json(
     }
 
 
-def parse_rebalancing_targets_json(
+def parse_rebalancing_targets_with_warnings(
     rebalancing_json_path: Path,
     *,
     allowed_root: Path | None = None,
-) -> list[dict[str, Any]]:
-    """Parse target asset allocation weights from a rebalancing JSON export without writing to SQLite."""
+    known_categories: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Parse target asset allocation weights from a rebalancing JSON export without writing to SQLite.
+
+    Invalid per-row category labels (e.g. `Uncategorized`, >80-char labels, control chars) are
+    skipped with descriptive entries in `warnings` rather than aborting the whole bootstrap.
+    Returns `{"targets": list[dict[str, Any]], "warnings": list[str]}`.
+    """
     _, r_rows = _load_rows(rebalancing_json_path, allowed_root=allowed_root)
     r_header = -1
     cat_col = -1
@@ -461,12 +472,14 @@ def parse_rebalancing_targets_json(
                 break
 
     if r_header < 0:
-        return []
+        return {"targets": [], "warnings": []}
 
     deduped_raw: dict[str, tuple[str, float]] = {}
-    batch_known: list[str] = []
-    batch_known_cf: set[str] = set()
-    for row in r_rows[r_header + 1 :]:
+    batch_known: list[str] = [str(c) for c in known_categories if isinstance(c, str) and c.strip()]
+    batch_known_cf: set[str] = {c.casefold() for c in batch_known}
+    warnings: list[str] = []
+    skipped_w = 0.0
+    for row_num, row in enumerate(r_rows[r_header + 1 :], start=r_header + 2):
         if not isinstance(row, (list, tuple)) or len(row) <= max(cat_col, tgt_col):
             continue
         cat_name = str(row[cat_col] if row[cat_col] is not None else "").strip()
@@ -474,11 +487,17 @@ def parse_rebalancing_targets_json(
             continue
         pct = _clean_number(row[tgt_col])
         if pct > 0:
-            clean_cat = validate_investment_category_label(
-                cat_name,
-                allow_uncategorized=False,
-                known_categories=batch_known,
-            )
+            try:
+                clean_cat = validate_investment_category_label(
+                    cat_name,
+                    allow_uncategorized=False,
+                    known_categories=batch_known,
+                )
+            except ValueError as exc:
+                skipped_w += pct
+                preview = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", cat_name)[:40].strip()
+                warnings.append(f"Row {row_num} ('{preview}'): skipped invalid target category — {exc}")
+                continue
             key = clean_cat.casefold()
             if key not in batch_known_cf:
                 batch_known.append(clean_cat)
@@ -486,11 +505,17 @@ def parse_rebalancing_targets_json(
             deduped_raw[key] = (clean_cat, pct)
 
     if not deduped_raw:
-        return []
+        return {"targets": [], "warnings": warnings}
 
-    # Auto-scale decimal weights (e.g., 0.30 + 0.70 == 1.0) to 0..100 percentages
+    # Auto-scale decimal weights (e.g., 0.30 + 0.70 == 1.0) to 0..100 percentages,
+    # accounting for positive weights on skipped invalid rows so valid decimal targets are not under-scaled 100x.
     total_w = sum(v for _, v in deduped_raw.values())
-    scale = 100.0 if 0.9 <= total_w <= 1.1 else 1.0
+    is_decimal_weights = (0.9 <= total_w <= 1.1) or (
+        skipped_w > 0
+        and 0.9 <= (total_w + skipped_w) <= 1.1
+        and all(v <= 1.0 for _, v in deduped_raw.values())
+    )
+    scale = 100.0 if is_decimal_weights else 1.0
 
     targets: list[dict[str, Any]] = []
     for name, val in deduped_raw.values():
@@ -507,7 +532,23 @@ def parse_rebalancing_targets_json(
             }
         )
 
-    return targets
+    return {"targets": targets, "warnings": warnings}
+
+
+def parse_rebalancing_targets_json(
+    rebalancing_json_path: Path,
+    *,
+    allowed_root: Path | None = None,
+    known_categories: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Parse target asset allocation weights from a rebalancing JSON export without writing to SQLite."""
+    return list(
+        parse_rebalancing_targets_with_warnings(
+            rebalancing_json_path,
+            allowed_root=allowed_root,
+            known_categories=known_categories,
+        )["targets"]
+    )
 
 
 def import_rebalancing_targets_json(
@@ -517,9 +558,11 @@ def import_rebalancing_targets_json(
     allowed_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Import target asset allocation weights from a TMOAP or generic rebalancing JSON export."""
+    known = repo.list_available_investment_categories()
     targets = parse_rebalancing_targets_json(
         rebalancing_json_path,
         allowed_root=allowed_root,
+        known_categories=known,
     )
     if targets:
         repo.replace_allocation_targets(targets)
@@ -681,7 +724,22 @@ def import_tmoap_holdings_json(
         if not raw_ticker or abs(qty) < 1e-6 or raw_ticker.upper() in skip_set:
             continue
         ccy = str(row[ccy_i]).strip().upper() if ccy_i is not None and len(row) > ccy_i and row[ccy_i] else "USD"
-        cat = str(row[cat_i]).strip() if cat_i is not None and len(row) > cat_i and row[cat_i] else "Uncategorized"
+        raw_cat_cell = str(row[cat_i]) if cat_i is not None and len(row) > cat_i and row[cat_i] is not None else ""
+        source_cat = extract_explicit_source_category(raw_cat_cell)
+        raw_cls = extract_generic_raw_asset_class(raw_cat_cell)
+        resolved_cat = (
+            source_cat
+            if source_cat is not None
+            else (
+                infer_asset_category(
+                    raw_ticker,
+                    raw_asset_class=raw_cls,
+                    currency=ccy,
+                )
+                if raw_cls is not None
+                else "Uncategorized"
+            )
+        )
         cost_unit = _clean_number(row[cost_i]) if cost_i is not None and len(row) > cost_i else 0.0
         gf_px = _clean_number(row[gf_price_i]) if gf_price_i is not None and len(row) > gf_price_i else 0.0
         man_px = _clean_number(row[man_price_i]) if man_price_i is not None and len(row) > man_price_i else 0.0
@@ -696,7 +754,9 @@ def import_tmoap_holdings_json(
                 "as_of_date": as_of,
                 "ticker": raw_ticker,
                 "normalized_ticker": normalize_ticker_for_yahoo(raw_ticker),
-                "asset_category": cat,
+                "asset_category": resolved_cat,
+                "raw_asset_class": raw_cls,
+                "source_category": source_cat,
                 "currency": ccy,
                 "quantity": qty,
                 "cost_basis_local": round(qty * cost_unit, 2),

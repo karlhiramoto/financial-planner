@@ -1,6 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { AllocationTab } from '../components/AllocationTab';
+import {
+  AllocationTab,
+  buildAllocationChartData,
+  formatAllocationTooltipValue,
+} from '../components/AllocationTab';
 import {
   AllocationTargetInput,
   HostBridge,
@@ -926,5 +930,101 @@ describe('AllocationTab', () => {
       expect(editTargetsBtn).not.toBeDisabled();
       expect(screen.queryByRole('region', { name: 'Edit Target Allocations' })).not.toBeInTheDocument();
     });
+  });
+
+  it('renders Unset target and em-dash drift for untargeted categories (has_target: false), distinguishes breached Hold copy from Within band, and keeps chart Target null for untargeted rows', () => {
+    const planWithUntargeted: RebalancingPlan = {
+      ...SAMPLE_PLAN,
+      categories: [
+        {
+          ...SAMPLE_PLAN.categories[0],
+          has_target: true,
+          target_pct: 60,
+          drift_abs_pct: 0,
+          drift_breached: false,
+          action: 'Hold',
+          trade_amount_usd: 0,
+          tax_note: '',
+        },
+        {
+          ...SAMPLE_PLAN.categories[1],
+          category: 'International Equity',
+          has_target: true,
+          current_value_usd: 40000,
+          current_pct: 20,
+          target_pct: 40,
+          drift_abs_pct: -20,
+          drift_breached: true,
+          action: 'Hold',
+          trade_amount_usd: 0,
+          tax_note: '',
+        },
+        {
+          ...SAMPLE_PLAN.categories[1],
+          category: 'Energy',
+          has_target: true,
+          current_value_usd: 20000,
+          current_pct: 10,
+          target_pct: 0,
+          drift_abs_pct: 10,
+          drift_breached: true,
+          action: 'Sell',
+          trade_amount_usd: -20000,
+          tax_note: 'Sell taxable lots',
+        },
+        {
+          ...SAMPLE_PLAN.categories[2],
+          category: 'Tech',
+          has_target: false,
+          target_pct: 0,
+          drift_abs_pct: 0,
+          drift_rel_pct: 0,
+          drift_breached: false,
+          action: 'Hold',
+          trade_amount_usd: 0,
+          tax_note: '',
+        },
+      ],
+    };
+
+    render(
+      <AllocationTab
+        rebalancing={planWithUntargeted}
+        currency="USD"
+        bridge={makeBridge()}
+        canEdit={true}
+        onRecalculate={vi.fn(async () => {})}
+      />,
+    );
+
+    const checklist = screen.getByRole('table', { name: 'Rebalancing Action Checklist' });
+    const rows = within(checklist).getAllByRole('row');
+    // Row 1 = S&P 500 (in-band Hold), Row 2 = Intl Equity (breached Hold), Row 3 = Energy (explicit 0%), Row 4 = Tech (has_target: false)
+    const spCells = within(rows[1]).getAllByRole('cell');
+    expect(spCells[9]).toHaveTextContent('Within band');
+
+    const intlCells = within(rows[2]).getAllByRole('cell');
+    expect(intlCells[4]).toHaveTextContent('-20.0%');
+    expect(intlCells[9]).toHaveTextContent('Drift outside band (no trade)');
+
+    const energyCells = within(rows[3]).getAllByRole('cell');
+    expect(energyCells[3]).toHaveTextContent('0.0%');
+    expect(energyCells[4]).toHaveTextContent('+10.0%');
+    expect(energyCells[5]).toHaveTextContent('Sell');
+
+    const techCells = within(rows[4]).getAllByRole('cell');
+    expect(techCells[3]).toHaveTextContent('Unset');
+    expect(techCells[4]).toHaveTextContent('—');
+    expect(techCells[4].querySelector('.fp-badge--warn')).toBeNull();
+    expect(techCells[5]).toHaveTextContent('Hold');
+    expect(techCells[9]).toHaveTextContent('No target configured');
+
+    // Chart data uses null Target for untargeted rows (distinct from explicit 0% target) and safe Tooltip formatting
+    const chartData = buildAllocationChartData(planWithUntargeted.categories);
+    expect(chartData.find((d) => d.name === 'Energy')?.Target).toBe(0);
+    expect(chartData.find((d) => d.name === 'Tech')?.Target).toBeNull();
+    expect(formatAllocationTooltipValue(15.25)).toBe('15.3%');
+    expect(formatAllocationTooltipValue(null)).toBe('Unset');
+    expect(formatAllocationTooltipValue(undefined)).toBe('Unset');
   });
 });

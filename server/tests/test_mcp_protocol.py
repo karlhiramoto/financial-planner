@@ -1522,14 +1522,14 @@ async def test_server_api_version_app_tools_and_live_profile_reload(tmp_path: Pa
 
     # 7. B3: External edit to allocation_targets syncs SQLite targets used by rebalancer
     updated_targets_text = (
-        profile_path.read_text(encoding="utf-8").replace("target_pct: 30.0", "target_pct: 40.0", 1).replace(
-            "target_pct: 20.0", "target_pct: 10.0", 1
+        profile_path.read_text(encoding="utf-8").replace("target_pct: 25.0", "target_pct: 30.0", 1).replace(
+            "target_pct: 15.0", "target_pct: 10.0", 1
         )
     )
     profile_path.write_text(updated_targets_text, encoding="utf-8")
     alloc_state = await mcp.call_tool("app_get_dashboard_state", {"tab": "allocation"})
     cats = {c["category"]: c["target_pct"] for c in alloc_state.structured_content["rebalancing"]["categories"]}
-    assert cats["S&P 500"] == 40.0
+    assert cats["S&P 500"] == 30.0
     assert cats["International Equity"] == 10.0
 
     # 8. Restoring original valid profile.yaml reloads via open_financial_dashboard too
@@ -2540,3 +2540,191 @@ async def test_loop2_review_regressions_intra_batch_custom_case_and_bootstrap_pr
         assert runtime.live_repo.list_allocation_targets() == orig_db_targets
         assert [t.model_dump() for t in runtime.live_profile.allocation_targets] == orig_profile_targets
         assert profile_path.read_text(encoding="utf-8") == orig_profile_text
+
+
+async def test_import_sheets_bootstrap_row_warnings_targets_last_and_demo_source_categories(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    profile_path = tmp_path / "profile.yaml"
+
+    # 1. Invalid `Uncategorized: 2%` row in rebalancing.json is skipped with a warning without aborting bootstrap
+    rebal_with_bad_row = runtime.imports_dir / "rebal_with_uncat.json"
+    rebal_with_bad_row.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["S&P 500", "60%"],
+                    ["Uncategorized", "2%"],
+                    ["US Fixed Income", "40%"],
+                    ["Total", "102%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    warn_res = (
+        await mcp.call_tool("import_sheets_bootstrap", {"rebalancing_json_path": str(rebal_with_bad_row)})
+    ).structured_content
+    assert warn_res["status"] == "ok"
+    assert warn_res["targets_imported"] == 2
+    assert warn_res["rebalancing_targets"]["targets_imported"] == 2
+    assert any("Uncategorized" in w for w in warn_res["warnings"])
+    assert any("Uncategorized" in w for w in warn_res["rebalancing_warnings"])
+    assert [t["category"] for t in runtime.live_repo.list_allocation_targets()] == ["S&P 500", "US Fixed Income"]
+    assert [t.category for t in runtime.live_profile.allocation_targets] == ["S&P 500", "US Fixed Income"]
+
+    # 2. Targets commit LAST: valid rebalancing.json paired with valid-JSON-but-malformed holdings/net_worth
+    #    leaves existing allocation_targets untouched in BOTH profile.yaml and SQLite!
+    orig_profile_text = profile_path.read_text(encoding="utf-8")
+    orig_db_targets = runtime.live_repo.list_allocation_targets()
+    orig_profile_targets = [t.model_dump() for t in runtime.live_profile.allocation_targets]
+
+    rebal_new = runtime.imports_dir / "rebal_new.json"
+    rebal_new.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["Tech", "100%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    malformed_tmoap = runtime.imports_dir / "malformed_tmoap.json"
+    malformed_tmoap.write_text(
+        json.dumps({"values": [["WrongHeader1", "WrongHeader2"], ["VOO", "10"]]}),
+        encoding="utf-8",
+    )
+    malformed_nw = runtime.imports_dir / "malformed_nw.json"
+    malformed_nw.write_text(
+        json.dumps({"values": [["NotDate", "NotTotal"], ["2026-01-01", "100"]]}),
+        encoding="utf-8",
+    )
+
+    for bad_combo in (
+        {"rebalancing_json_path": str(rebal_new), "tmoap_json_path": str(malformed_tmoap)},
+        {"rebalancing_json_path": str(rebal_new), "net_worth_json_path": str(malformed_nw)},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("import_sheets_bootstrap", bad_combo)
+        assert runtime.live_repo.list_allocation_targets() == orig_db_targets
+        assert [t.model_dump() for t in runtime.live_profile.allocation_targets] == orig_profile_targets
+        assert profile_path.read_text(encoding="utf-8") == orig_profile_text
+
+    # 3. Corrupt profile.yaml fails fast BEFORE net_worth_json_path mutates SQLite
+    valid_nw = runtime.imports_dir / "valid_nw.json"
+    valid_nw.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Date", "Total USD", "Total EUR", "USD/EUR", "Stock Brokers", "Cash"],
+                    ["2026-01-31", "100000", "90909", "1.10", "80000", "20000"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    before_snaps = runtime.live_repo.list_net_worth_snapshots()
+    profile_path.write_text(":::corrupt yaml:: [", encoding="utf-8")
+    with pytest.raises(Exception, match="invalid or empty"):
+        await mcp.call_tool(
+            "import_sheets_bootstrap",
+            {"rebalancing_json_path": str(rebal_new), "net_worth_json_path": str(valid_nw)},
+        )
+    assert runtime.live_repo.list_net_worth_snapshots() == before_snaps
+    assert runtime.live_repo.list_allocation_targets() == orig_db_targets
+    profile_path.write_text(orig_profile_text, encoding="utf-8")
+
+    # 4. Demo mode keeps its explicit 6 targets (in both demo_ledger.db and fresh-attach demo_profile)
+    #    and preserves demo holdings' explicit source_category across Auto-Categorize!
+    await mcp.call_tool("load_demo_data", {"reset": True})
+    expected_demo_targets = {
+        "S&P 500": 30.0,
+        "US Fixed Income": 15.0,
+        "International Equity": 20.0,
+        "European Equity": 15.0,
+        "Growth": 10.0,
+        "REIT": 10.0,
+    }
+    assert {t["category"]: t["target_pct"] for t in runtime.repo.list_allocation_targets()} == expected_demo_targets
+    assert {t.category: t.target_pct for t in runtime.profile.allocation_targets} == expected_demo_targets
+
+    demo_reclass = (await mcp.call_tool("app_reclassify_holdings", {})).structured_content
+    assert demo_reclass["updated_count"] == 0
+    demo_holdings = {h["normalized_ticker"]: h["asset_category"] for h in runtime.repo.list_latest_holdings()}
+    assert demo_holdings["ACME"] == "Growth"
+    assert demo_holdings["QQQ"] == "Growth"
+    assert demo_holdings["AGGH"] == "US Fixed Income"
+
+    # Fresh server attaching to already-seeded demo_ledger.db keeps the 6 demo profile targets too
+    mcp2, runtime2 = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+    assert {t.category: t.target_pct for t in runtime2.profile.allocation_targets} == expected_demo_targets
+
+    # 5. All-invalid rebalancing_json_path (0 valid targets + warnings) preserves existing live targets untouched
+    await mcp.call_tool("switch_data_mode", {"mode": "live"})
+    before_all_bad_db = runtime.live_repo.list_allocation_targets()
+    before_all_bad_profile = [t.model_dump() for t in runtime.live_profile.allocation_targets]
+    before_all_bad_yaml = profile_path.read_text(encoding="utf-8")
+
+    rebal_all_invalid = runtime.imports_dir / "rebal_all_invalid.json"
+    rebal_all_invalid.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["Uncategorized", "100%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    all_bad_res = (
+        await mcp.call_tool("import_sheets_bootstrap", {"rebalancing_json_path": str(rebal_all_invalid)})
+    ).structured_content
+    assert all_bad_res["status"] == "ok"
+    assert all_bad_res["targets_imported"] == 0
+    assert all_bad_res["rebalancing_targets"]["targets_imported"] == 0
+    assert any("Uncategorized" in w for w in all_bad_res["warnings"])
+    assert any("Uncategorized" in w for w in all_bad_res["rebalancing_warnings"])
+    assert runtime.live_repo.list_allocation_targets() == before_all_bad_db
+    assert [t.model_dump() for t in runtime.live_profile.allocation_targets] == before_all_bad_profile
+    assert profile_path.read_text(encoding="utf-8") == before_all_bad_yaml
+
+    # 6. Post-setup/tmoap custom-category target re-canonicalization matches setup's custom label casing
+    setup_custom = runtime.imports_dir / "setup_custom_case.json"
+    setup_custom.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Ticker", "Currency", "Category"],
+                    ["SYNTH1", "USD", "Core Compounders"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rebal_custom = runtime.imports_dir / "rebal_custom_case.json"
+    rebal_custom.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["S&P 500", "80%"],
+                    ["core compounders", "20%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    custom_res = (
+        await mcp.call_tool(
+            "import_sheets_bootstrap",
+            {"setup_json_path": str(setup_custom), "rebalancing_json_path": str(rebal_custom)},
+        )
+    ).structured_content
+    assert custom_res["status"] == "ok"
+    assert custom_res["targets_imported"] == 2
+    assert {t["category"] for t in runtime.live_repo.list_allocation_targets()} == {"S&P 500", "Core Compounders"}
+    assert [t.category for t in runtime.live_profile.allocation_targets] == ["S&P 500", "Core Compounders"]
+    assert "Core Compounders" in profile_path.read_text(encoding="utf-8")

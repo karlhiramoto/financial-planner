@@ -1740,7 +1740,10 @@ def test_schwab_csv_generic_csv_and_ofx_classification_with_override_protection(
         "Ticker,Description,Quantity,Price,Market Value,Category\n"
         "MSFT,MICROSOFT CORP,5,400.00,2000.00,Core Custom\n"
         "VNQ,VANGUARD REAL ESTATE ETF,10,90.00,900.00,\n"
-        "VGK,VANGUARD FTSE EUROPE ETF,10,70.00,700.00,ETF\n",
+        "VGK,VANGUARD FTSE EUROPE ETF,10,70.00,700.00,ETF\n"
+        "FDLXX,FIDELITY TREASURY ONLY,200,1.00,200.00,Cash  and  Money  Market\n"
+        "912828ZZ0,DEMO BOND NOTE,5,100.00,500.00,Fixed  Income\n"
+        "SPY270115C600,SPY CALL,1,300.00,300.00,OPTIONS\n",
         encoding="utf-8",
     )
 
@@ -1822,6 +1825,55 @@ def test_schwab_csv_generic_csv_and_ofx_classification_with_override_protection(
     pg_after = next(h for h in repo.list_latest_holdings() if h["normalized_ticker"] == "PG")
     assert pg_after["asset_category"] == "Dividend Core"
     assert pg_after["as_of_date"] == "2026-12-06"
+    assert pg_after["raw_asset_class"] == "EQUITY"
+
+    # PR #24 Comments #3 & #4: Schwab CSV, generic CSV, and OFX persist raw_asset_class/source_category
+    # so Auto-Categorize & Reset-to-Auto preserve custom CSV categories, bond CUSIPs, options, and unlisted MMFs!
+    schwab_mmf_csv = imports / "Schwab_MMF_Positions_2026-12-07.csv"
+    schwab_mmf_csv.write_text(
+        '"Positions for account Demo Trust ...555 as of 04:00 PM ET, 2026/12/07"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"SNVXX","SCHWAB VALUE ADVANTAGE","500","1.00","$500.00","$500.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+    res3 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(schwab_mmf_csv), "filename": schwab_mmf_csv.name}],
+        allowed_root=imports,
+    )
+    assert res3["parsed"] == 1
+
+    latest_rows = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert latest_rows["SNVXX"]["raw_asset_class"] == "CASH"
+    assert latest_rows["MSFT"]["source_category"] == "Core Custom"
+    assert latest_rows["VGK"]["raw_asset_class"] == "ETF"
+    assert latest_rows["FDLXX"]["asset_category"] == "Cash"
+    assert latest_rows["FDLXX"]["raw_asset_class"] == "CASH AND MONEY MARKET"
+    assert latest_rows["FDLXX"]["source_category"] is None
+    assert latest_rows["912828ZZ0"]["asset_category"] == "US Fixed Income"
+    assert latest_rows["912828ZZ0"]["raw_asset_class"] == "FIXED INCOME"
+    assert latest_rows["912828ZZ0"]["source_category"] is None
+    assert latest_rows["SPY270115C600"]["asset_category"] == "Options"
+    assert latest_rows["SPY270115C600"]["raw_asset_class"] == "OPTIONS"
+    assert latest_rows["SPY270115C600"]["source_category"] is None
+    assert latest_rows["912828XY9"]["raw_asset_class"] == "BOND"
+    assert latest_rows["AAPL270115C250"]["raw_asset_class"] == "OPT"
+    assert latest_rows["XUNMF"]["raw_asset_class"] == "MUTUAL_FUND"
+
+    # Auto-Categorize preserves generic CSV custom category, unlisted MMF, OFX bond CUSIP, OFX option, and unmapped MF
+    reclass = repo.reclassify_unlocked_holdings()
+    assert reclass["updated_count"] == 0
+
+    # Override -> Reset-to-Auto restores exact source category / raw asset class for each!
+    repo.set_ticker_category("MSFT", "Tech")
+    repo.set_ticker_category("SNVXX", "US Fixed Income")
+    repo.set_ticker_category("912828XY9", "Cash")
+    repo.set_ticker_category("AAPL270115C250", "Tech")
+    assert repo.delete_ticker_category("MSFT", reclassify=True)["new_category"] == "Core Custom"
+    assert repo.delete_ticker_category("SNVXX", reclassify=True)["new_category"] == "Cash"
+    assert repo.delete_ticker_category("912828XY9", reclassify=True)["new_category"] == "US Fixed Income"
+    assert repo.delete_ticker_category("AAPL270115C250", reclassify=True)["new_category"] == "Options"
 
 
 

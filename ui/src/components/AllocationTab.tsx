@@ -68,6 +68,18 @@ function truncateDenseAxisLabel(val: unknown): string {
   return s.length > DENSE_XAXIS_MAX_LABEL_LEN ? `${s.slice(0, DENSE_XAXIS_MAX_LABEL_LEN - 1)}…` : s;
 }
 
+export function buildAllocationChartData(categories: RebalancingPlan['categories']) {
+  return categories.map((c) => ({
+    name: c.category,
+    Current: c.current_pct,
+    Target: c.has_target === false ? null : c.target_pct,
+  }));
+}
+
+export function formatAllocationTooltipValue(v: unknown): string {
+  return typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(1)}%` : 'Unset';
+}
+
 function buildInitialTargetRows(rebalancing: RebalancingPlan, nextRowId: () => string): TargetDraftRow[] {
   const withTarget = rebalancing.categories.filter((c) =>
     typeof c.has_target === 'boolean' ? c.has_target : c.target_pct > 0,
@@ -273,11 +285,7 @@ export const AllocationTab: React.FC<Props> = ({
   }
 
   const fx = rebalancing.fx_usd_per_eur || 1.1;
-  const chartData = rebalancing.categories.map((c) => ({
-    name: c.category,
-    Current: c.current_pct,
-    Target: c.target_pct,
-  }));
+  const chartData = buildAllocationChartData(rebalancing.categories);
   const isDenseChart = chartData.length > 6;
 
   // Detect uncategorized holdings or a multi-ticker portfolio collapsed into a single category
@@ -1005,7 +1013,7 @@ export const AllocationTab: React.FC<Props> = ({
 
             {quickAddHeldCategories.length > 0 && (
               <div className="fp-target-quick-add">
-                <span className="fp-kpi-sub">Quick-add held categories (currently 0% target):</span>
+                <span className="fp-kpi-sub">Quick-add held categories (currently untargeted):</span>
                 <div className="fp-controls fp-wrap">
                   {quickAddHeldCategories.map((cat) => (
                     <button
@@ -1106,7 +1114,7 @@ export const AllocationTab: React.FC<Props> = ({
                 <XAxis dataKey="name" tick={{ fontSize: 10 }} />
               )}
               <YAxis tick={{ fontSize: 10 }} unit="%" />
-              <Tooltip formatter={(v: number) => `${v.toFixed(1)}%`} />
+              <Tooltip formatter={formatAllocationTooltipValue} />
               <Legend wrapperStyle={{ fontSize: 11 }} />
               <Bar dataKey="Current" fill="#0d9488" radius={[4, 4, 0, 0]} />
               <Bar dataKey="Target" fill="#94a3b8" radius={[4, 4, 0, 0]} />
@@ -1178,12 +1186,22 @@ export const AllocationTab: React.FC<Props> = ({
                       </td>
                       <td className="num">{formatMoney(cat.current_value_usd, currency, fx)}</td>
                       <td className="num">{cat.current_pct.toFixed(1)}%</td>
-                      <td className="num">{cat.target_pct.toFixed(1)}%</td>
                       <td className="num">
-                        <span className={cat.drift_breached ? 'fp-badge fp-badge--warn' : ''}>
-                          {cat.drift_abs_pct >= 0 ? '+' : ''}
-                          {cat.drift_abs_pct.toFixed(1)}%
-                        </span>
+                        {cat.has_target === false ? (
+                          <span className="fp-muted">Unset</span>
+                        ) : (
+                          `${cat.target_pct.toFixed(1)}%`
+                        )}
+                      </td>
+                      <td className="num">
+                        {cat.has_target === false ? (
+                          <span className="fp-muted">—</span>
+                        ) : (
+                          <span className={cat.drift_breached ? 'fp-badge fp-badge--warn' : ''}>
+                            {cat.drift_abs_pct >= 0 ? '+' : ''}
+                            {cat.drift_abs_pct.toFixed(1)}%
+                          </span>
+                        )}
                       </td>
                       <td>
                         <span
@@ -1203,7 +1221,14 @@ export const AllocationTab: React.FC<Props> = ({
                       <td className="num">
                         {cat.estimated_shares !== null ? cat.estimated_shares.toFixed(2) : '—'}
                       </td>
-                      <td className="fp-muted">{cat.tax_note || 'Within band'}</td>
+                      <td className="fp-muted">
+                        {cat.tax_note ||
+                          (cat.has_target === false
+                            ? 'No target configured'
+                            : cat.drift_breached
+                              ? 'Drift outside band (no trade)'
+                              : 'Within band')}
+                      </td>
                     </tr>
 
                     {isExpanded && (

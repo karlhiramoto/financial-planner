@@ -34,7 +34,10 @@ from keyring.errors import PasswordDeleteError
 from mcp.types import TextContent
 from pydantic import StrictBool, StrictInt
 
-from .connectors.asset_classification import validate_investment_category_label
+from .connectors.asset_classification import (
+    canonicalize_investment_category,
+    validate_investment_category_label,
+)
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.enable_banking import (
     DEFAULT_ENABLE_BANKING_API_BASE,
@@ -94,7 +97,7 @@ from .connectors.sheets_bootstrap import (
     import_net_worth_totals_json,
     import_tmoap_holdings_json,
     import_tmoap_setup_json,
-    parse_rebalancing_targets_json,
+    parse_rebalancing_targets_with_warnings,
     parse_ticker_category_text,
 )
 from .connectors.simplefin import SimpleFinConnector
@@ -558,6 +561,31 @@ class AppRuntime:
                 _, written_bytes = save_profile_with_bytes(self.data_dir, self.live_profile)
                 self._live_profile_bytes = written_bytes
                 self._last_profile_reload_warning = None
+
+    def validate_live_profile_on_disk(self) -> None:
+        """Validate live profile.yaml readability/schema without mutating memory, disk, or SQLite."""
+        with self._profile_lock:
+            if self.demo:
+                return
+            path = self.data_dir / "profile.yaml"
+            try:
+                raw_bytes = path.read_bytes()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise ValueError(
+                    f"profile.yaml on disk is currently unreadable ({exc}). "
+                    "Fix file permissions before updating settings."
+                ) from exc
+            if raw_bytes == self._live_profile_bytes:
+                return
+            try:
+                parse_profile_bytes(raw_bytes, allow_empty=False)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(
+                    f"profile.yaml on disk was modified but is currently invalid or empty ({exc}). "
+                    "Fix or finish saving profile.yaml before updating settings."
+                ) from exc
 
     def reload_live_profile_if_changed(self) -> bool:
         """Reload live profile.yaml from disk if modified externally (strictly local)."""
@@ -1561,23 +1589,23 @@ def create_server(
         setup_resolved = _precheck_json(setup_path, "setup_json_path")
         tmoap_resolved = _precheck_json(tmoap_path, "tmoap_json_path")
 
-        summary: dict[str, Any] = {"status": "ok", "read_only": True}
-        imported_targets: list[dict[str, Any]] = []
+        # Parse & validate rebalancing targets upfront (without mutating SQLite or profile.yaml yet)
+        # and fail fast if live profile.yaml on disk is corrupt before running any SQLite imports.
+        validated_targets: list[AllocationTargetConfig] = []
+        rebal_warnings: list[str] = []
         if rebal_resolved is not None:
-            imported_targets = parse_rebalancing_targets_json(
+            rebal_parsed = parse_rebalancing_targets_with_warnings(
                 rebal_resolved,
                 allowed_root=runtime.imports_dir,
+                known_categories=runtime.repo.list_available_investment_categories(),
             )
-            summary["rebalancing_targets"] = {"targets_imported": len(imported_targets)}
+            imported_targets = list(rebal_parsed.get("targets") or [])
+            rebal_warnings = list(rebal_parsed.get("warnings") or [])
             if imported_targets:
                 validated_targets = [AllocationTargetConfig.model_validate(t) for t in imported_targets]
+                runtime.validate_live_profile_on_disk()
 
-                def _sync_imported_targets(profile: UserProfile) -> UserProfile:
-                    data = profile.model_dump(mode="json")
-                    data["allocation_targets"] = [t.model_dump(mode="json") for t in validated_targets]
-                    return UserProfile.model_validate(data)
-
-                runtime.mutate_active_profile(_sync_imported_targets, force_sync_targets=True)
+        summary: dict[str, Any] = {"status": "ok", "read_only": True}
         if nw_resolved is not None:
             summary["net_worth"] = import_net_worth_totals_json(
                 runtime.repo,
@@ -1599,8 +1627,47 @@ def create_server(
                 allowed_root=runtime.imports_dir,
             )
             if rebal_resolved is not None:
-                portfolio_res["targets_imported"] = len(imported_targets)
+                portfolio_res["targets_imported"] = len(validated_targets)
             summary["portfolio"] = portfolio_res
+
+        # Commit allocation targets LAST, strictly after net_worth/setup/tmoap imports succeed,
+        # so any failure in earlier imports leaves existing targets in profile.yaml & SQLite untouched.
+        if rebal_resolved is not None:
+            if validated_targets:
+                if setup_resolved is not None or tmoap_resolved is not None:
+                    post_known = runtime.repo.list_available_investment_categories()
+                    validated_targets = [
+                        t.model_copy(
+                            update={
+                                "category": canonicalize_investment_category(
+                                    t.category, known_categories=post_known
+                                )
+                            }
+                        )
+                        for t in validated_targets
+                    ]
+
+                def _sync_imported_targets(profile: UserProfile) -> UserProfile:
+                    data = profile.model_dump(mode="json")
+                    data["allocation_targets"] = [t.model_dump(mode="json") for t in validated_targets]
+                    return UserProfile.model_validate(data)
+
+                runtime.mutate_active_profile(_sync_imported_targets, force_sync_targets=True)
+            rebal_summary: dict[str, Any] = {
+                "targets_imported": len(validated_targets),
+                "warnings": list(rebal_warnings),
+            }
+            summary["rebalancing_targets"] = rebal_summary
+            summary["targets_imported"] = len(validated_targets)
+            if rebal_warnings:
+                summary["rebalancing_warnings"] = list(rebal_warnings)
+
+        combined_warnings = [*(summary.get("setup", {}).get("warnings") or []), *rebal_warnings]
+        if combined_warnings:
+            summary["warnings"] = combined_warnings
+        elif rebal_resolved is not None:
+            summary["warnings"] = []
+
         if nw_resolved is not None or tmoap_resolved is not None:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return summary

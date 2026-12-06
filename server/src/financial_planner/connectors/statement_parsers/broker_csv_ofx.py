@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
-from ..asset_classification import infer_asset_category
+from ..asset_classification import (
+    extract_explicit_source_category,
+    extract_generic_raw_asset_class,
+    infer_asset_category,
+)
 from ..market_data import normalize_ticker_for_yahoo
 from ..schwab import _infer_schwab_account_type_from_label
 
@@ -610,6 +614,8 @@ def parse_ofx_qfx_statement(
                     "normalized_ticker": normalize_ticker_for_yahoo(raw_ticker),
                     "name": sec_name,
                     "asset_category": inferred_cat,
+                    "raw_asset_class": raw_asset_class,
+                    "source_category": None,
                     "currency": ccy,
                     "quantity": qty,
                     "cost_basis_local": 0.0,
@@ -1344,6 +1350,8 @@ def parse_broker_or_bank_csv(
 
             sec_name = ((row.get(name_col) or "").strip() if name_col else "") or raw_ticker
             if profile_name == "schwab_csv":
+                holding_raw_cls = _normalize_schwab_csv_asset_class(raw_cat)
+                holding_src_cat = None
                 mapped_cat = _map_schwab_csv_asset_category(
                     raw_cat,
                     ticker=raw_ticker,
@@ -1351,8 +1359,11 @@ def parse_broker_or_bank_csv(
                     currency=ccy,
                 )
             else:
+                holding_src_cat = extract_explicit_source_category(raw_cat)
+                holding_raw_cls = extract_generic_raw_asset_class(raw_cat)
                 mapped_cat = infer_asset_category(
                     raw_ticker,
+                    raw_asset_class=holding_raw_cls,
                     description=sec_name,
                     currency=ccy,
                     existing_category=raw_cat or None,
@@ -1367,14 +1378,21 @@ def parse_broker_or_bank_csv(
                     "normalized_ticker": norm_ticker,
                     "name": sec_name,
                     "asset_category": mapped_cat,
+                    "raw_asset_class": holding_raw_cls,
+                    "source_category": holding_src_cat,
                     "currency": ccy,
                     "quantity": 0.0,
                     "cost_basis_local": 0.0,
                     "market_price_local": price,
                     "market_value_local": 0.0,
                 }
-            elif aggregated[key]["asset_category"] == "Uncategorized" and mapped_cat != "Uncategorized":
-                aggregated[key]["asset_category"] = mapped_cat
+            else:
+                if aggregated[key]["asset_category"] == "Uncategorized" and mapped_cat != "Uncategorized":
+                    aggregated[key]["asset_category"] = mapped_cat
+                if not aggregated[key].get("raw_asset_class") and holding_raw_cls:
+                    aggregated[key]["raw_asset_class"] = holding_raw_cls
+                if not aggregated[key].get("source_category") and holding_src_cat:
+                    aggregated[key]["source_category"] = holding_src_cat
             aggregated[key]["quantity"] += qty
             aggregated[key]["cost_basis_local"] += cost_basis_local
             aggregated[key]["market_value_local"] += mv_local
