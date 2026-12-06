@@ -37,8 +37,25 @@ jobs:
         with:
           fetch-depth: 1
 
+      # TEMPORARY WORKAROUND for anthropics/claude-code-action#2047 (see also #1901):
+      # runs fail in ~2s with is_error:true, $0 and no model usage. The action
+      # exports CLAUDE_CODE_ENTRYPOINT / CLAUDE_CODE_ACTION, which reportedly make
+      # the API reject otherwise valid credentials. Install Claude Code ourselves
+      # and run it through a wrapper that unsets those two variables.
+      # Note: this uses the latest Claude Code, not the version the action pins.
+      # Remove this step and `path_to_claude_code_executable` once #2047 is fixed.
+      - name: Install Claude Code without the action markers
+        run: |
+          set -euo pipefail
+          curl -fsSL https://claude.ai/install.sh | bash
+          real="$HOME/.local/bin/claude"
+          "$real" --version
+          printf '#!/bin/sh\nunset CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_ACTION\nexec "%s" "$@"\n' "$real" > "$RUNNER_TEMP/claude"
+          chmod +x "$RUNNER_TEMP/claude"
+
       - uses: anthropics/claude-code-action@v1
         with:
+          path_to_claude_code_executable: ${{ runner.temp }}/claude
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
