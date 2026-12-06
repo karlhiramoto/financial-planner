@@ -1614,12 +1614,13 @@ async def test_schema_v4_to_v5_migration_raw_asset_class_source_category_and_res
                 ["AAPL270115C250", "USD", "OPTIONS", "1", "300", "500"],
                 ["912828XY9", "USD", "Fixed  Income", "10", "100", "100"],
                 ["QQQ", "USD", "ETF", "5", "400", "500"],
+                ["SCHD", "USD", "", "3", "70", "80"],
             ]
         ),
         encoding="utf-8",
     )
     boot_res = import_tmoap_holdings_json(repo, tmoap_path, allowed_root=imports_dir)
-    assert boot_res["holdings_imported"] == 7
+    assert boot_res["holdings_imported"] == 8
     tmoap_rows = {
         h["normalized_ticker"]: h
         for h in repo.list_latest_holdings()
@@ -1638,6 +1639,9 @@ async def test_schema_v4_to_v5_migration_raw_asset_class_source_category_and_res
     assert tmoap_rows["912828XY9"]["raw_asset_class"] == "FIXED INCOME"
     assert tmoap_rows["QQQ"]["asset_category"] == "Tech"
     assert tmoap_rows["QQQ"]["raw_asset_class"] == "ETF"
+    # Blank Investment Category cell still infers from the ticker (never stuck at Uncategorized)
+    assert tmoap_rows["SCHD"]["asset_category"] == "US Equity"
+    assert tmoap_rows["SCHD"]["source_category"] is None
 
     reclass_tmoap = repo.reclassify_unlocked_holdings(account_id="bootstrap_portfolio")
     assert reclass_tmoap["updated_count"] == 0

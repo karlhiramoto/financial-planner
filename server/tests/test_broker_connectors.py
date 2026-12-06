@@ -791,6 +791,28 @@ def test_infer_asset_category_tickers_keywords_fallbacks_and_generic_rejection()
     assert infer_asset_category("DUK", raw_asset_class="STK", description="DUKE ENERGY CORP") == "US Equity"
     assert infer_asset_category("MU", raw_asset_class="STK", description="MICRON TECHNOLOGY INC") == "US Equity"
     assert infer_asset_category("GOLD", raw_asset_class="STK", description="BARRICK GOLD CORP") == "US Equity"
+    # Nasdaq/Robinhood-style "Common/Ordinary/American Depositary Shares" names are not fund context
+    assert (
+        infer_asset_category("GOLD", raw_asset_class="STK", description="Barrick Gold Corporation Common Shares")
+        == "US Equity"
+    )
+    assert (
+        infer_asset_category("PAAS", raw_asset_class="STK", description="Pan American Silver Corp. Common Shares")
+        == "US Equity"
+    )
+    assert (
+        infer_asset_category(
+            "TSM",
+            raw_asset_class="STK",
+            description="Taiwan Semiconductor Manufacturing Company Ltd. American Depositary Shares",
+        )
+        == "US Equity"
+    )
+    assert (
+        infer_asset_category("TRP", raw_asset_class="STK", description="TC Energy Corporation Common Shares")
+        == "US Equity"
+    )
+    assert infer_asset_category("IGT", description="International Game Technology PLC Ordinary Shares") == "US Equity"
     # Explicit ETF/FUND raw_asset_class still resolves broad keywords without needing "ETF" in description
     assert infer_asset_category("XINT2", raw_asset_class="ETF", description="DEMO INTERNATIONAL") == "International Equity"
 

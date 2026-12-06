@@ -522,7 +522,10 @@ def parse_rebalancing_targets_with_warnings(
     for name, val in deduped_raw.values():
         pct_val = round(val * scale, 4)
         if not (0.0 <= pct_val <= 100.0):
-            raise ValueError(f"Target allocation for '{name}' ({pct_val}%) must be between 0 and 100.")
+            warnings.append(
+                f"Skipped target '{name}' ({pct_val}%): target allocation must be between 0 and 100."
+            )
+            continue
         targets.append(
             {
                 "category": name,
@@ -731,14 +734,10 @@ def import_tmoap_holdings_json(
         resolved_cat = (
             source_cat
             if source_cat is not None
-            else (
-                infer_asset_category(
-                    raw_ticker,
-                    raw_asset_class=raw_cls,
-                    currency=ccy,
-                )
-                if raw_cls is not None
-                else "Uncategorized"
+            else infer_asset_category(
+                raw_ticker,
+                raw_asset_class=raw_cls,
+                currency=ccy,
             )
         )
         cost_unit = _clean_number(row[cost_i]) if cost_i is not None and len(row) > cost_i else 0.0

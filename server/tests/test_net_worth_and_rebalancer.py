@@ -16,6 +16,7 @@ from financial_planner.connectors.asset_classification import (
 from financial_planner.connectors.sheets_bootstrap import (
     import_rebalancing_targets_json,
     import_tmoap_setup_json,
+    parse_rebalancing_targets_with_warnings,
     parse_ticker_category_rows,
     parse_ticker_category_text,
 )
@@ -364,6 +365,26 @@ def test_tmoap_setup_parser_and_rebalancing_targets_import(tmp_path: Path) -> No
         "US Fixed Income": pytest.approx(40.0),
     }
 
+    # One out-of-range target row is skipped with a warning instead of aborting the whole import
+    bad_rebal_file = imports_dir / "rebalancing_bad_row.json"
+    bad_rebal_file.write_text(
+        json.dumps(
+            [
+                ["Investment Category", "Target Asset Allocation"],
+                ["S&P 500", "60"],
+                ["US Fixed Income", "40"],
+                ["Tech", "150"],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bad_parsed = parse_rebalancing_targets_with_warnings(bad_rebal_file, allowed_root=imports_dir)
+    assert {t["category"]: t["target_pct"] for t in bad_parsed["targets"]} == {
+        "S&P 500": pytest.approx(60.0),
+        "US Fixed Income": pytest.approx(40.0),
+    }
+    assert any("Tech" in w and "between 0 and 100" in w for w in bad_parsed["warnings"])
+
     setup_file = imports_dir / "setup.json"
     setup_file.write_text(
         json.dumps(
@@ -469,6 +490,96 @@ def test_default_allocation_targets_cover_all_ten_sleeves_and_sum_to_100() -> No
         assert cfg.preferred_ticker == ticker
         assert cfg.drift_band_abs_pct == pytest.approx(abs_band)
         assert infer_asset_category(ticker) == cat
+
+
+def _seed_simple_rebalancer_repo(
+    tmp_path: Path, name: str, targets: list[dict[str, float | str]], holdings: list[tuple[str, str, float]]
+) -> LedgerRepository:
+    repo = LedgerRepository(tmp_path / name)
+    repo.upsert_fx_rate("2026-11-27", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "b1", "name": "Demo Broker", "connector_type": "manual", "country_group": "US"})
+    repo.upsert_account(
+        {"id": "acc_tax", "institution_id": "b1", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD"}
+    )
+    repo.replace_allocation_targets(
+        [{"drift_band_abs_pct": 2.0, "drift_band_rel_pct": 20.0, **t} for t in targets]
+    )
+    for sym, cat, mv in holdings:
+        repo.upsert_holding(
+            {
+                "account_id": "acc_tax",
+                "as_of_date": "2026-11-27",
+                "ticker": sym,
+                "normalized_ticker": sym,
+                "name": sym,
+                "asset_category": cat,
+                "currency": "USD",
+                "quantity": mv / 100.0,
+                "cost_basis_local": mv,
+                "market_price_local": 100.0,
+                "market_value_local": mv,
+                "market_value_usd": mv,
+                "market_value_eur": round(mv / 1.10, 2),
+                "source": "test",
+            }
+        )
+    return repo
+
+
+def test_rebalancer_drift_uses_targeted_subportfolio_base_with_untargeted_holdings(tmp_path: Path) -> None:
+    # Balanced 60/40 within the targeted $80k, plus $20k untargeted Crypto: no drift, no trades.
+    repo = _seed_simple_rebalancer_repo(
+        tmp_path,
+        "rebal_drift_base.db",
+        [{"category": "S&P 500", "target_pct": 60.0}, {"category": "US Fixed Income", "target_pct": 40.0}],
+        [("VOO", "S&P 500", 48_000.0), ("BND", "US Fixed Income", 32_000.0), ("BTC", "Crypto", 20_000.0)],
+    )
+    plan = compute_rebalancing_plan(repo, contribution_usd=0.0, mode="full_tax_aware")
+    by_cat = {c["category"]: c for c in plan["categories"]}
+    for cat in ("S&P 500", "US Fixed Income"):
+        assert by_cat[cat]["action"] == "Hold"
+        assert by_cat[cat]["drift_breached"] is False
+        assert abs(by_cat[cat]["drift_abs_pct"]) < 0.01
+    assert by_cat["S&P 500"]["target_pct"] == 60.0
+    assert plan["drift_alerts"] == []
+
+    # A genuine imbalance inside the targeted sleeves still alerts, reporting the effective target.
+    repo2 = _seed_simple_rebalancer_repo(
+        tmp_path,
+        "rebal_drift_base_breach.db",
+        [{"category": "S&P 500", "target_pct": 60.0}, {"category": "US Fixed Income", "target_pct": 40.0}],
+        [("VOO", "S&P 500", 64_000.0), ("BND", "US Fixed Income", 16_000.0), ("BTC", "Crypto", 20_000.0)],
+    )
+    plan2 = compute_rebalancing_plan(repo2, contribution_usd=0.0, mode="full_tax_aware")
+    by_cat2 = {c["category"]: c for c in plan2["categories"]}
+    assert by_cat2["S&P 500"]["drift_breached"] is True
+    assert by_cat2["S&P 500"]["drift_abs_pct"] == pytest.approx(16.0, abs=0.01)
+    assert any("vs target 48.0% (60.0% of targeted holdings)" in a for a in plan2["drift_alerts"])
+    assert by_cat2["S&P 500"]["post_trade_pct"] == pytest.approx(48.0, abs=0.01)
+
+
+def test_rebalancer_target_scaling_is_continuous_when_targets_do_not_sum_to_100(tmp_path: Path) -> None:
+    targets: list[dict[str, float | str]] = [
+        {"category": "S&P 500", "target_pct": 50.0},
+        {"category": "US Fixed Income", "target_pct": 40.0},
+    ]
+    base = [("VOO", "S&P 500", 50_000.0), ("BND", "US Fixed Income", 50_000.0)]
+    plain = compute_rebalancing_plan(
+        _seed_simple_rebalancer_repo(tmp_path, "rebal_sum90.db", targets, base),
+        contribution_usd=0.0,
+        mode="full_tax_aware",
+    )
+    with_dust = compute_rebalancing_plan(
+        _seed_simple_rebalancer_repo(tmp_path, "rebal_sum90_dust.db", targets, [*base, ("OPT1", "Options", 1.0)]),
+        contribution_usd=0.0,
+        mode="full_tax_aware",
+    )
+    for plan in (plain, with_dust):
+        by_cat = {c["category"]: c for c in plan["categories"]}
+        # 50/90 and 40/90 of the $100k targeted holdings: +$5,555.56 / -$5,555.56, self-funded (no net sell)
+        assert by_cat["S&P 500"]["trade_amount_usd"] == pytest.approx(5_555.56, abs=0.02)
+        assert by_cat["US Fixed Income"]["trade_amount_usd"] == pytest.approx(-5_555.56, abs=0.02)
+        assert any("sum to 90.00%" in n for n in plan["residual_drift_notes"])
 
 
 def test_rebalancer_protects_untargeted_categories_while_trimming_explicit_zero_targets(tmp_path: Path) -> None:

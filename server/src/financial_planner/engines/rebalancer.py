@@ -150,7 +150,6 @@ def compute_rebalancing_plan(
         )
         entry["value_usd"] += mv_usd
 
-    post_value_usd = max(0.0, total_value_usd + contribution_usd)
     all_categories = list(dict.fromkeys([*target_map.keys(), *current_by_cat.keys()]))
     targeted_cats = [cat for cat in all_categories if cat in target_map]
     untargeted_cats = [cat for cat in all_categories if cat not in target_map]
@@ -171,13 +170,15 @@ def compute_rebalancing_plan(
 
     # First pass: compute exact raw target deltas strictly across configured target categories
     # (untargeted categories with `has_target == False` are held unchanged rather than liquidated).
+    # Targets are always normalized by `target_sum` within the targeted sub-portfolio so the plan
+    # never jumps discontinuously when a tiny untargeted holding appears or disappears.
     raw_deltas: dict[str, float] = {}
     for cat in targeted_cats:
         tgt_pct = float(target_map[cat]["target_pct"])
-        if untargeted_value_usd > 0.0 and target_sum > 0.0:
-            target_usd = targeted_post_usd * (tgt_pct / target_sum) if targeted_post_usd > 0.0 else 0.0
+        if target_sum > 0.0 and targeted_post_usd > 0.0:
+            target_usd = targeted_post_usd * (tgt_pct / target_sum)
         else:
-            target_usd = post_value_usd * (tgt_pct / 100.0) if post_value_usd > 0.0 else 0.0
+            target_usd = 0.0
         raw_deltas[cat] = target_usd - current_by_cat.get(cat, 0.0)
 
     # Second pass: compute recommended trade amounts according to mode
@@ -338,6 +339,15 @@ def compute_rebalancing_plan(
             f"New cash contribution (${contribution_usd:,.0f}) could not be allocated because no positive "
             "allocation targets are configured. Add positive target percentages in Edit Targets."
         )
+    if target_sum > 0.0 and abs(target_sum - 100.0) > 0.05:
+        residual_drift_notes.append(
+            f"Allocation targets sum to {target_sum:.2f}% (not 100%); each target is scaled proportionally "
+            "(target ÷ target sum) across the targeted holdings. Use Normalize to 100% in Edit Targets to make this explicit."
+        )
+
+    # Effective whole-portfolio target share: targets apply within the targeted sub-portfolio
+    # (normalized by `target_sum`), so drift is measured against the same base the trade math uses.
+    targeted_share = (targeted_value_usd / total_value_usd) if total_value_usd > 0 else 1.0
 
     categories_out: list[dict[str, Any]] = []
     drift_alerts: list[str] = []
@@ -348,15 +358,18 @@ def compute_rebalancing_plan(
         t_cfg = target_map.get(cat)
         has_target = t_cfg is not None
         tgt_pct = float(t_cfg["target_pct"]) if t_cfg else 0.0
+        eff_tgt_pct = (tgt_pct / target_sum * 100.0 * targeted_share) if target_sum > 0.0 else 0.0
         cfg_abs_band = float(t_cfg["drift_band_abs_pct"]) if t_cfg else 2.0
         abs_band = max_drift_pct if max_drift_pct is not None else cfg_abs_band
         rel_band = float(t_cfg["drift_band_rel_pct"]) if t_cfg else 20.0
         pref_ticker = t_cfg.get("preferred_ticker") if t_cfg else None
 
         if has_target:
-            drift_abs = curr_pct - tgt_pct
-            drift_rel = ((drift_abs / tgt_pct) * 100.0) if tgt_pct > 0 else (100.0 if curr_pct > 0 else 0.0)
-            is_breached = abs(drift_abs) >= abs_band or (tgt_pct > 0 and abs(drift_rel) >= rel_band)
+            drift_abs = curr_pct - eff_tgt_pct
+            drift_rel = (
+                ((drift_abs / eff_tgt_pct) * 100.0) if eff_tgt_pct > 0 else (100.0 if curr_pct > 0 else 0.0)
+            )
+            is_breached = abs(drift_abs) >= abs_band or (eff_tgt_pct > 0 and abs(drift_rel) >= rel_band)
         else:
             drift_abs = 0.0
             drift_rel = 0.0
@@ -386,7 +399,12 @@ def compute_rebalancing_plan(
                 est_shares = round(rec_amt / pref_px, 2)
 
         if is_breached:
-            drift_alerts.append(f"{cat}: {curr_pct:.1f}% vs target {tgt_pct:.1f}% (drift {drift_abs:+.1f}%)")
+            tgt_label = (
+                f"{eff_tgt_pct:.1f}%"
+                if abs(eff_tgt_pct - tgt_pct) < 0.05
+                else f"{eff_tgt_pct:.1f}% ({tgt_pct:.1f}% of targeted holdings)"
+            )
+            drift_alerts.append(f"{cat}: {curr_pct:.1f}% vs target {tgt_label} (drift {drift_abs:+.1f}%)")
 
         raw_cat_holdings = list(holdings_by_cat_ticker.get(cat, {}).values())
         cat_holdings_out: list[dict[str, Any]] = []
