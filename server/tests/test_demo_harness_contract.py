@@ -1,11 +1,11 @@
 """Offline Python contract & ASGI test suite for the Demo-Data All-Tabs Test Harness.
 
 Verifies:
-1. All 8 dashboard tabs x (USD, EUR) for both `open_financial_dashboard` and
+1. All 9 dashboard tabs x (USD, EUR) for both `open_financial_dashboard` and
    `app_get_dashboard_state` in isolated demo mode: strict JSON (`allow_nan=False`),
    payload byte-size budgets (<200 KB entrypoint, <1 MiB app state), and exact
    nested schema keys matching `ui/src/types.ts` with non-empty demo values.
-2. Interactive filter matrix round-trips across Allocation, Analyst, Tax,
+2. Interactive filter matrix round-trips across Accounts, Allocation, Analyst, Tax,
    Spending, and Planning tabs.
 3. ASGI contract tests for `create_harness_app()` via `httpx.AsyncClient(ASGITransport)`:
    health probe, host shell HTML, strict CSP & 503 guard on `/app/dashboard.html`,
@@ -43,6 +43,7 @@ from financial_planner.secrets import MemorySecretStore
 
 ALL_TABS = (
     "overview",
+    "accounts",
     "allocation",
     "connections",
     "analyst",
@@ -80,10 +81,31 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
                 "tax_buckets_usd",
                 "dedup_excluded_accounts",
                 "stale_sources",
+                "institution_summary",
                 "history",
             },
             "net_worth",
         )
+        assert len(nw["institution_summary"]) >= 5
+        for inst_row in nw["institution_summary"]:
+            _assert_keys(
+                inst_row,
+                {
+                    "institution_id",
+                    "name",
+                    "country_group",
+                    "kind",
+                    "brokers_usd",
+                    "cash_usd",
+                    "debt_usd",
+                    "total_usd",
+                    "accounts_count",
+                    "holdings_count",
+                    "is_fresh_24h",
+                    "last_synced_at",
+                },
+                f"net_worth.institution_summary[{inst_row.get('institution_id')}]",
+            )
         assert nw["display_currency"] == currency
         assert nw["fx_usd_per_eur"] > 0
         _assert_keys(
@@ -104,6 +126,168 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
         assert nw["totals"]["total_eur"] > 1_000_000
         assert len(nw["dedup_excluded_accounts"]) >= 1
         assert len(nw["history"]) >= 23
+
+    elif tab == "accounts":
+        ov = payload["accounts_overview"]
+        _assert_keys(
+            ov,
+            {
+                "as_of_date",
+                "display_currency",
+                "fx_usd_per_eur",
+                "fx_as_of",
+                "fx_warnings",
+                "totals",
+                "broker_institutions",
+                "bank_institutions",
+                "available_institutions",
+                "needs_review_documents_count",
+            },
+            "accounts_overview",
+        )
+        assert ov["display_currency"] == currency
+        assert ov["fx_usd_per_eur"] > 0
+        _assert_keys(
+            ov["totals"],
+            {
+                "brokers_usd",
+                "brokers_eur",
+                "broker_holdings_usd",
+                "broker_cash_usd",
+                "banks_gross_cash_usd",
+                "banks_gross_cash_eur",
+                "credit_card_debt_usd",
+                "standalone_loan_debt_usd",
+                "net_cash_usd",
+                "net_cash_eur",
+                "accounts_count",
+                "broker_accounts_count",
+                "bank_accounts_count",
+                "debt_accounts_count",
+                "holdings_count",
+                "unique_tickers_count",
+                "zero_balance_accounts_count",
+                "dedup_excluded_count",
+            },
+            "accounts_overview.totals",
+        )
+        assert ov["totals"]["brokers_usd"] > 0
+        assert ov["totals"]["net_cash_usd"] > 0
+        assert len(ov["broker_institutions"]) == 4
+        assert len(ov["bank_institutions"]) >= 2
+        assert all(i["id"] != "market_data_global" for i in ov["available_institutions"])
+        for grp in ov["broker_institutions"]:
+            _assert_keys(
+                grp,
+                {
+                    "institution_id",
+                    "name",
+                    "connector_type",
+                    "country_group",
+                    "last_synced_at",
+                    "last_sync_status",
+                    "is_fresh_24h",
+                    "accounts_count",
+                    "holdings_count",
+                    "cash_usd",
+                    "holdings_usd",
+                    "total_usd",
+                    "total_eur",
+                    "share_of_brokers_pct",
+                    "currencies",
+                    "accounts",
+                },
+                f"accounts_overview.broker_institutions[{grp.get('institution_id')}]",
+            )
+            for acct in grp["accounts"]:
+                _assert_keys(
+                    acct,
+                    {
+                        "id",
+                        "institution_id",
+                        "institution_name",
+                        "country_group",
+                        "external_id",
+                        "account_suffix",
+                        "name",
+                        "display_name",
+                        "effective_name",
+                        "account_type",
+                        "tax_bucket",
+                        "account_group",
+                        "account_type_locked",
+                        "institution_locked",
+                        "currency",
+                        "cash_balance_local",
+                        "cash_balance_usd",
+                        "cash_balance_eur",
+                        "holdings_value_usd",
+                        "holdings_value_eur",
+                        "holdings_count",
+                        "holdings_truncated",
+                        "total_value_usd",
+                        "total_value_eur",
+                        "portfolio_share_pct",
+                        "balance_as_of",
+                        "holdings_as_of",
+                        "dedup_group",
+                        "is_dedup_primary",
+                        "include_in_net_worth",
+                        "active",
+                        "excluded_from_net_worth_reason",
+                        "holdings",
+                    },
+                    f"accounts_overview.account[{acct.get('id')}]",
+                )
+                for h in acct["holdings"]:
+                    _assert_keys(
+                        h,
+                        {
+                            "ticker",
+                            "normalized_ticker",
+                            "name",
+                            "asset_category",
+                            "currency",
+                            "quantity",
+                            "market_price_local",
+                            "market_value_local",
+                            "market_value_usd",
+                            "market_value_eur",
+                            "cost_basis_local",
+                            "cost_basis_usd",
+                            "unrealized_gain_usd",
+                            "unrealized_gain_pct",
+                            "account_weight_pct",
+                            "portfolio_weight_pct",
+                            "as_of_date",
+                            "source",
+                            "expense_ratio_bps",
+                            "dividend_yield_pct",
+                        },
+                        f"accounts_overview.holding[{h.get('ticker')}]",
+                    )
+        for grp in ov["bank_institutions"]:
+            _assert_keys(
+                grp,
+                {
+                    "institution_id",
+                    "name",
+                    "connector_type",
+                    "country_group",
+                    "last_synced_at",
+                    "last_sync_status",
+                    "is_fresh_24h",
+                    "accounts_count",
+                    "gross_cash_usd",
+                    "debt_usd",
+                    "net_usd",
+                    "net_eur",
+                    "share_of_cash_pct",
+                    "currencies",
+                    "accounts",
+                },
+                f"accounts_overview.bank_institutions[{grp.get('institution_id')}]",
+            )
 
     elif tab == "allocation":
         rebal = payload["rebalancing"]
@@ -555,6 +739,28 @@ async def test_app_get_dashboard_state_contract_all_tabs_and_currencies(
 
 async def test_interactive_filter_matrix_across_all_filterable_tabs(demo_server) -> None:
     mcp, _ = demo_server
+
+    # 0. Accounts: group filters + institution focus + include_holdings/include_zero_balance
+    for grp_filter in ("all", "brokers", "banks", "debt"):
+        res = await mcp.call_tool(
+            "app_get_dashboard_state",
+            {
+                "tab": "accounts",
+                "currency": "EUR",
+                "filters": {
+                    "group": grp_filter,
+                    "include_holdings": grp_filter != "banks",
+                    "include_zero_balance": False,
+                },
+            },
+        )
+        ov = res.structured_content["accounts_overview"]
+        assert ov["display_currency"] == "EUR"
+        if grp_filter == "brokers":
+            assert ov["bank_institutions"] == []
+        elif grp_filter in {"banks", "debt"}:
+            assert ov["broker_institutions"] == []
+        json.dumps(ov, allow_nan=False)
 
     # 1. Allocation: all 3 modes with contribution_usd
     for mode in ("cash_only", "tax_advantaged_first", "full_tax_aware"):

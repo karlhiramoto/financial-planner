@@ -92,8 +92,10 @@ from .connectors.schwab import SchwabApiConnector, SchwabMcpConnector
 from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tmoap_holdings_json
 from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
+from .db.enums import AccountType, TaxBucket
 from .db.repository import LedgerRepository, normalize_iso_utc
 from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
+from .engines.accounts import _mask_external_id, compute_accounts_overview
 from .engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from .engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
@@ -130,7 +132,7 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 5
+SERVER_API_VERSION = 6
 
 ALLOWED_CONNECTOR_TYPES = {
     "ibkr_flex",
@@ -1177,7 +1179,8 @@ def create_server(
         Returns a concise text summary for the LLM (`content`) and structured data for the UI.
         """
         runtime.reload_live_profile_if_changed()
-        active_ccy = (currency or runtime.profile.base_currency or "USD").upper()
+        req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
+        active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
         rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
         conns = _build_connections_payload()
@@ -1190,7 +1193,15 @@ def create_server(
             "rebalancing": rebal,
             "connections": conns,
         }
-        if tab == "analyst":
+        if tab == "accounts":
+            structured["accounts_overview"] = compute_accounts_overview(
+                runtime.repo,
+                currency=active_ccy,
+                include_holdings=True,
+                include_zero_balance=True,
+                holdings_limit_per_account=None,
+            )
+        elif tab == "analyst":
             structured["analyst"] = compute_portfolio_performance(
                 runtime.repo,
                 timeframe="1Y",
@@ -1269,6 +1280,38 @@ def create_server(
             currency=currency,
             start_date=start_date,
             end_date=end_date,
+        )
+
+    @mcp.tool(name="get_accounts_overview", title="Get Per-Bank & Per-Broker Accounts Overview")
+    def get_accounts_overview(
+        currency: str | None = None,
+        group: Literal["all", "brokers", "banks", "debt"] = "all",
+        institution_id: str | None = None,
+        include_holdings: bool = True,
+        include_zero_balance: bool = True,
+        holdings_limit_per_account: StrictInt | None = 25,
+    ) -> dict[str, Any]:
+        """Return per-broker accounts with holdings and per-bank cash/debt accounts reconciling with Net Worth."""
+        runtime.reload_live_profile_if_changed()
+        if currency is not None and not isinstance(currency, str):
+            raise ValueError("currency must be 'USD' or 'EUR'.")
+        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
+        active_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
+        if holdings_limit_per_account is not None:
+            if (
+                isinstance(holdings_limit_per_account, bool)
+                or not isinstance(holdings_limit_per_account, int)
+                or not (1 <= holdings_limit_per_account <= 500)
+            ):
+                raise ValueError("holdings_limit_per_account must be an integer between 1 and 500, or null.")
+        return compute_accounts_overview(
+            runtime.repo,
+            currency=active_ccy,
+            group=group,
+            institution_id=institution_id,
+            include_holdings=include_holdings,
+            include_zero_balance=include_zero_balance,
+            holdings_limit_per_account=holdings_limit_per_account,
         )
 
     @mcp.tool(name="analyze_rebalancing", title="Analyze Portfolio Rebalancing")
@@ -1556,6 +1599,35 @@ def create_server(
             base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
             base_info["holdings_count"] = len(runtime.repo.list_latest_holdings())
             base_info["properties"] = runtime.repo.list_properties_with_mortgages()
+        elif tab == "accounts":
+            raw_group = f.get("group")
+            if raw_group is None:
+                group_val: Literal["all", "brokers", "banks", "debt"] = "all"
+            elif isinstance(raw_group, str) and raw_group.strip().lower() in {"all", "brokers", "banks", "debt"}:
+                group_val = raw_group.strip().lower()  # type: ignore[assignment]
+            else:
+                raise ValueError(
+                    f"Unsupported group '{raw_group}'. Expected one of ['all', 'brokers', 'banks', 'debt']."
+                )
+            raw_inst = f.get("institution_id")
+            if raw_inst is not None and not isinstance(raw_inst, str):
+                raise ValueError("institution_id must be a string.")
+            inst_filter = raw_inst.strip() if isinstance(raw_inst, str) and raw_inst.strip() else None
+            raw_inc_h = f.get("include_holdings")
+            include_holdings = True if raw_inc_h is None else _parse_strict_bool(raw_inc_h, field="include_holdings")
+            raw_inc_z = f.get("include_zero_balance")
+            include_zero_balance = (
+                True if raw_inc_z is None else _parse_strict_bool(raw_inc_z, field="include_zero_balance")
+            )
+            base_info["accounts_overview"] = compute_accounts_overview(
+                runtime.repo,
+                currency=active_ccy,
+                group=group_val,
+                institution_id=inst_filter,
+                include_holdings=include_holdings,
+                include_zero_balance=include_zero_balance,
+                holdings_limit_per_account=None,
+            )
         elif tab == "allocation":
             base_info["rebalancing"] = compute_rebalancing_plan(
                 runtime.repo,
@@ -2143,6 +2215,54 @@ def create_server(
             "credentials_deleted": bool(deleted and delete_credentials and not warnings),
             "custom_fields_not_enumerated": bool(deleted and delete_credentials),
             "warnings": warnings,
+        }
+
+    @_app_tool("app_update_account")
+    def app_update_account(
+        account_id: str,
+        display_name: str | None = None,
+        account_type: AccountType | None = None,
+        tax_bucket: TaxBucket | None = None,
+        institution_id: str | None = None,
+        include_in_net_worth: StrictBool | None = None,
+        reset_overrides: StrictBool = False,
+        currency: str | None = None,
+    ) -> dict[str, Any]:
+        """Update sync-safe account nickname, classification, institution, or net-worth inclusion from the UI."""
+        if include_in_net_worth is not None and not isinstance(include_in_net_worth, bool):
+            raise ValueError("include_in_net_worth must be a boolean.")
+        if not isinstance(reset_overrides, bool):
+            raise ValueError("reset_overrides must be a boolean.")
+        if currency is not None and not isinstance(currency, str):
+            raise ValueError("currency must be 'USD' or 'EUR'.")
+        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
+        req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
+        if req_ccy not in {"USD", "EUR"}:
+            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected 'USD' or 'EUR'.")
+
+        updated_account = runtime.repo.update_account_metadata(
+            account_id,
+            display_name=display_name,
+            account_type=account_type,
+            tax_bucket=tax_bucket,
+            institution_id=institution_id,
+            include_in_net_worth=include_in_net_worth,
+            reset_overrides=reset_overrides,
+        )
+        updated_account["external_id"] = _mask_external_id(updated_account.get("external_id"))
+        nw = compute_net_worth_summary(runtime.repo, currency=req_ccy, persist_snapshot=True)
+        overview = compute_accounts_overview(
+            runtime.repo,
+            currency=req_ccy,
+            include_holdings=True,
+            include_zero_balance=True,
+            holdings_limit_per_account=None,
+        )
+        return {
+            "status": "ok",
+            "account": updated_account,
+            "accounts_overview": overview,
+            "net_worth": nw,
         }
 
     @_app_tool("app_enable_banking_list_aspsps")

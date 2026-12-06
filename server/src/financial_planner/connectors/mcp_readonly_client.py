@@ -29,13 +29,13 @@ READONLY_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 UNAMBIGUOUS_WRITE_RE = re.compile(
-    r"(?:^|_)(?:place|submit|execute|confirm|modify|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|delete|disable|create|send|open|close)"
+    r"(?:^|_)(?:place|submit|execute|confirm|modify|update|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|delete|disable|create|send|open|close)"
     r"(?:_[a-z0-9]+){0,2}_"
     r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
     re.IGNORECASE,
 )
 START_WRITE_VERB_RE = re.compile(
-    r"^(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis|place|submit|cancel|modify|draft|execute|exercise|approve|decline)(?:_|$)",
+    r"^(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|initiate_pis|pis|place|submit|cancel|modify|update|draft|execute|exercise|approve|decline)(?:_|$)",
     re.IGNORECASE,
 )
 PIS_MARKER_RE = re.compile(r"(^|[_-])pis([_-]|$)", re.IGNORECASE)
@@ -91,6 +91,7 @@ FORBIDDEN_ACTION_PREFIXES = (
     "submit_",
     "cancel_",
     "modify_",
+    "update_",
     "draft_",
     "initiate_",
     "transfer_",

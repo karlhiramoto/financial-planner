@@ -7,7 +7,7 @@ All financial calculations MUST run deterministically in Python (`server/src/fin
 - **Currency Conversion:** Given base `USD` and FX rate $r_t = \text{USD per 1 EUR}$:
   - $\text{Value}_{\text{USD}} = \text{Value}_{\text{EUR}} \cdot r_t$
   - $\text{Value}_{\text{EUR}} = \text{Value}_{\text{USD}} / r_t$
-- **Deduplication Rule:** Sum only `accounts` where `include_in_net_worth = 1 AND is_dedup_primary = 1`.
+- **Deduplication Rule:** Sum only `accounts` where `include_in_net_worth = 1 AND is_dedup_primary = 1`; `compute_net_worth_summary().dedup_excluded_accounts` reports each excluded/shadow account using its trimmed `display_name` when set, falling back to `name`.
 - **Component Breakdown:**
   - `brokers_usd`: Sum of holdings + brokerage cash across `taxable`, `tax_deferred`, `tax_free`, `eu_pension`.
   - `cash_usd`: Sum of `checking`, `savings`, `private_note` (unless categorized in brokers via dedup), net of `credit_card` current balances.
@@ -18,6 +18,7 @@ All financial calculations MUST run deterministically in Python (`server/src/fin
   - $\Delta_{\text{total,EUR}} = NW_{t_1,\text{EUR}} - NW_{t_0,\text{EUR}}$
   - $\Delta_{\text{organic,EUR}} = (NW_{t_1,\text{USD}} - NW_{t_0,\text{USD}}) / r_{t_1}$
   - $\Delta_{\text{fx,EUR}} = \Delta_{\text{total,EUR}} - \Delta_{\text{organic,EUR}}$
+- **Compact Institution Summary (`institution_summary`):** `compute_net_worth_summary()` skips holdings on `CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES` accounts (staying reconciled with `compute_accounts_overview()` without emitting spurious FX warnings) and appends a lightweight `institution_summary: list[dict[str, Any]]` (one row per institution with active net-worth accounts or configured enabled broker/bank institution) containing `institution_id`, `name`, `country_group`, `kind` (`"broker" | "bank" | "mixed"`), `brokers_usd`, `cash_usd`, `debt_usd`, `total_usd`, `accounts_count`, `holdings_count`, `is_fresh_24h`, and `last_synced_at`. Keeps payload size compact (`< 5 KB`) for the 1 MiB trajectory cap and powers Overview's clickable institution card.
 
 ## 2. Portfolio Analyst & Benchmarks (`engines/analyst.py`)
 
@@ -108,3 +109,21 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
   - Computes annual IRS RMD on `tax_deferred` balances starting at age 73 using IRS Uniform Lifetime Table divisors (SECURE 2.0).
   - Draws `W_y` in tax-aware order: RMDs first → `taxable` → `tax_deferred` → `eu_pension` → `tax_free` (Roth) last.
 - **Outputs:** Success probability (% of runs ending `> 0` at `life_expectancy`), 10th / 25th / 50th / 75th / 90th percentile portfolio trajectories, median/p10/p90 ending balances, mortgage payoff inflection events, historical stress-test table, yearly cash-flow bridge table, and advisory disclaimer.
+
+## 9. Per-Bank & Per-Broker Accounts & Holdings Overview (`engines/accounts.py`)
+
+Provides a deterministic, institution-grouped breakdown of every brokerage sub-account (with holdings) and every bank/cash/debt account via `compute_accounts_overview(repo, *, currency="USD", group="all", institution_id=None, include_holdings=True, include_zero_balance=True, include_inactive=False, holdings_limit_per_account=None)`:
+
+- **Exact Reconciliation with Net Worth:** Reuses `BROKER_ACCOUNT_TYPES`, `CASH_ACCOUNT_TYPES`, `CREDIT_CARD_TYPES`, `STANDALONE_DEBT_TYPES` (from `db/enums.py`) and `_holding_value_usd` from `engines/net_worth.py` so `totals.brokers_usd`, `totals.banks_gross_cash_usd`, `totals.credit_card_debt_usd`, `totals.standalone_loan_debt_usd`, and `totals.net_cash_usd` reconcile to the exact cent with `compute_net_worth_summary()`.
+- **Account Grouping & Mixed-Institution Splitting:**
+  - Maps each account to `AccountGroup` (`broker` for `BROKER_ACCOUNT_TYPES` or fallback `other`; `bank` for `CASH_ACCOUNT_TYPES`; `debt` for `CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES`).
+  - Splits mixed institutions cleanly across `broker_institutions` and `bank_institutions` (e.g., an institution holding both a checking account and an `eu_pension` fund appears under **Brokers & Pensions** with its pension account/holdings AND under **Banks & Cash** with its checking account — zero double-counting and zero hidden accounts).
+  - Surfaces configured enabled broker/bank institutions currently holding `0` accounts (excluding `market_data` and empty `gdrive_folder`) with freshness and sync status metadata (`last_synced_at`, `last_sync_status`, `is_fresh_24h`).
+- **Duplicate Bank Name Auto-Disambiguation & Identifier Masking:**
+  - Extracts a masked last-4 `account_suffix` from explicit masked tails in `external_id` or `name` (supporting `...1234`, bullet masks like `••••4567`, and multi-currency/multi-pocket Enable Banking tails like `openbank_es_1001_eur` or `revolut_es_1001_usd_<hash8>`, while skipping opaque hash prefixes/tails such as `plaid:<hex>`, `ebih:<24hex>:` prefixes, and `ih_<hash8>`/`acct_<hash8>` without misclassifying IBANs like `DE89...`/`BE68...`/`EE38...`, `[A-F]`-prefixed numeric IDs, or `acct_<digits>`). Masks any `>4`-digit runs (including hyphenated account numbers with trailing check letters, while preserving opaque `ebih:<hex>:` hash prefixes) in emitted `external_id` before returning model-facing or app payloads.
+  - Resolves `effective_name`: uses trimmed `display_name` when set; otherwise, when ≥ 2 accounts under the same institution share an identical normalized `name`, automatically appends ` (...last4)`, currency code, or account ID (`aid`) fallback when suffix and currency also collide so identical synced bank-owner names are uniquely distinguishable prior to manual nicknaming.
+- **Per-Broker & Per-Account Holdings Metrics & Debt Sign Normalization:**
+  - Attaches latest holdings for each brokerage account sorted by `market_value_usd DESC` (optionally truncated to `holdings_limit_per_account`, setting `holdings_truncated: bool` while preserving the full `holdings_count`), computing `market_value_usd`, `market_value_eur`, `cost_basis_usd`, `unrealized_gain_usd` and `unrealized_gain_pct` (`None` when `cost_basis_local <= 0`), `account_weight_pct` (share of that account's total value including brokerage cash), and `portfolio_weight_pct` (share of total net-worth broker portfolio), alongside `expense_ratio_bps`, `dividend_yield_pct`, `as_of_date`, and `source`.
+  - Normalizes `AccountGroup.DEBT` `cash_balance_local` / `cash_balance_usd` / `cash_balance_eur` to `-abs(...)` (clamping `-0.0` to `0.0`) to stay sign-consistent with `total_value_usd`, and skips holdings accumulation for debt accounts.
+  - Flags accounts where `is_dedup_primary == 0` or `include_in_net_worth == 0` with `excluded_from_net_worth_reason` (`"shadow_duplicate"` / `"excluded_by_user"`), excluding them from headline totals and `BrokerInstitutionGroup.holdings_count` while preserving full inspection visibility.
+- **Headline Totals & Metadata:** Returns `as_of_date`, `display_currency`, `fx_usd_per_eur`, `fx_as_of`, `fx_warnings`, `totals` (`brokers_usd`, `brokers_eur`, `broker_holdings_usd`, `broker_cash_usd`, `banks_gross_cash_usd`, `banks_gross_cash_eur`, `credit_card_debt_usd`, `standalone_loan_debt_usd`, `net_cash_usd`, `net_cash_eur`, `accounts_count`, `broker_accounts_count`, `bank_accounts_count`, `debt_accounts_count`, `holdings_count`, `unique_tickers_count`, `zero_balance_accounts_count`, `dedup_excluded_count`), `broker_institutions`, `bank_institutions`, `available_institutions` (excluding `market_data_global`), and `needs_review_documents_count`.

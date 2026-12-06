@@ -16,7 +16,9 @@
 }
 
 :root[data-theme='dark'] {
+  --fp-success: var(--color-text-success, #34d399);
   --fp-warning: var(--color-text-warning, #f59e0b);
+  --fp-danger: var(--color-text-danger, #f87171);
   --fp-accent-text: #2dd4bf;
 }
 
@@ -217,7 +219,7 @@ textarea:focus-visible {
 
 .fp-grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -921,4 +923,397 @@ textarea:focus-visible {
   font-size: 11px;
   color: var(--fp-danger);
   overflow-wrap: anywhere;
+}
+
+/* Accounts & Holdings Overview + Overview Institutions Card */
+.fp-wrap {
+  flex-wrap: wrap;
+}
+
+.fp-pos {
+  color: var(--fp-success);
+}
+
+.fp-neg {
+  color: var(--fp-danger);
+}
+
+.fp-table td.fp-cell-wrap {
+  white-space: normal;
+  min-width: 140px;
+}
+
+.fp-accounts-toolbar-header {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fp-accounts-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.fp-accounts-filter-item {
+  flex: 0 1 230px;
+  min-width: 160px;
+}
+
+.fp-accounts-filter-item .fp-select {
+  width: 100%;
+}
+
+.fp-accounts-search-wrap {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+}
+
+.fp-accounts-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--fp-text-muted);
+  pointer-events: none;
+}
+
+.fp-accounts-search-input {
+  width: 100%;
+  padding-left: 28px;
+}
+
+.fp-acct-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fp-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.fp-accounts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fp-section-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.fp-section-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fp-text);
+}
+
+.fp-inst-card {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+.fp-inst-header {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 11px 14px;
+  border: none;
+  background: transparent;
+  color: var(--fp-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fp-inst-header:hover {
+  background: var(--fp-bg-elevated);
+}
+
+.fp-inst-header:focus-visible {
+  outline: 2px solid var(--fp-ring);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.fp-inst-header-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.fp-inst-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fp-text);
+}
+
+.fp-inst-ccys {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.fp-inst-header-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-inst-total {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--fp-text);
+}
+
+.fp-inst-body {
+  border-top: 1px solid var(--fp-border);
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--fp-bg);
+}
+
+.fp-subacct {
+  border: 1px solid var(--fp-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--fp-bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fp-subacct--empty {
+  background: var(--fp-bg);
+}
+
+.fp-subacct-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.fp-subacct-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.fp-subacct-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.fp-subacct-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fp-text);
+}
+
+.fp-subacct-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.fp-subacct-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.fp-subacct-totals {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-subacct-footer {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--fp-border);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  font-size: 11px;
+  color: var(--fp-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-bank-acct-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+}
+
+.fp-acct-edit {
+  border: 1px solid var(--fp-accent);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--fp-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fp-acct-edit-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+
+.fp-acct-edit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px 10px;
+}
+
+.fp-acct-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.fp-acct-edit-field label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fp-text-muted);
+}
+
+.fp-acct-edit-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--fp-border);
+}
+
+/* Overview clickable Accounts by Institution summary */
+.fp-ov-inst-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fp-ov-inst-group-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--fp-text-muted);
+}
+
+.fp-ov-inst-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fp-ov-inst-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--fp-border);
+  background: var(--fp-bg);
+  color: var(--fp-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fp-ov-inst-row:hover:not(:disabled) {
+  border-color: var(--fp-accent);
+  background: var(--fp-bg-elevated);
+}
+
+.fp-ov-inst-row:disabled {
+  cursor: default;
+}
+
+.fp-ov-inst-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.fp-ov-inst-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.fp-ov-inst-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fp-text);
+  overflow-wrap: anywhere;
+}
+
+.fp-ov-inst-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+
+.fp-status-dot--ok {
+  background: var(--fp-success);
+}
+
+.fp-status-dot--warn {
+  background: var(--fp-warning);
 }

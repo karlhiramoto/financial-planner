@@ -34,8 +34,8 @@ Read the relevant spec(s) before designing, implementing, or rebuilding any comp
 | [`design/01-security-and-readonly.md`](./design/01-security-and-readonly.md) | Exact `PreToolUse` JSON stdin/stdout contract, denylist/gate regexes, OS Keyring namespace contract, zero-leak repo scanner rules, and human-in-the-loop browser-fallback security invariants. |
 | [`design/02-data-model.md`](./design/02-data-model.md) | Complete canonical SQLite DDL (`schema.sql`), migration strategy, `${PLUGIN_DATA}/profile.yaml` Pydantic schema, `ingested_documents` deduplication keys (`external_id` + `modified_time` + `sha256`), account deduplication groups, and `--demo` seed data spec. |
 | [`design/03-connectors-and-sync.md`](./design/03-connectors-and-sync.md) | `BaseConnector` interface, VPN/country sync orchestrator & IP pre-flight check, 24h cache semantics, On-Demand Read-Only MCP Client (IBKR, Robinhood, Schwab), IBKR Flex XML, Schwab `GET`-only Dev API, Enable Banking PSD2/XS2A AIS, SimpleFIN/Plaid (and deprecated Teller), Linked Google Drive (`gdrive readonly` + standalone OAuth), PDF/CSV/OFX parsers (AppFolio, Propertyware, Broker, Mortgage, `1099`/`1098`), browser fallback, market data/benchmarks, and one-time Sheets bootstrap. |
-| [`design/04-financial-engines.md`](./design/04-financial-engines.md) | Exact mathematical equations, edge cases, and algorithms for all 8 engines: Net Worth, Portfolio Analyst & Benchmarks, Tax-Aware Rebalancer, Tax Planning & TLH, Spending & Cash Flow, Real Estate, Accumulation, and Retirement Drawdown. |
-| [`design/05-mcp-contracts-and-ui.md`](./design/05-mcp-contracts-and-ui.md) | Complete MCP tool catalog (names, Pydantic args/returns, `content` vs. `structuredContent`, `visibility: ["app"]` tools, 1 MiB trajectory cap), `ui://financial-planner/dashboard.html` resource spec, `@modelcontextprotocol/ext-apps` host bridge, and 8-tab UI wireframe/state specs. |
+| [`design/04-financial-engines.md`](./design/04-financial-engines.md) | Exact mathematical equations, edge cases, and algorithms for all 9 engines: Net Worth, Accounts & Holdings Overview, Portfolio Analyst & Benchmarks, Tax-Aware Rebalancer, Tax Planning & TLH, Spending & Cash Flow, Real Estate, Accumulation, and Retirement Drawdown. |
+| [`design/05-mcp-contracts-and-ui.md`](./design/05-mcp-contracts-and-ui.md) | Complete MCP tool catalog (names, Pydantic args/returns, `content` vs. `structuredContent`, `visibility: ["app"]` tools, 1 MiB trajectory cap), `ui://financial-planner/dashboard.html` resource spec, `@modelcontextprotocol/ext-apps` host bridge, and 9-tab UI wireframe/state specs. |
 | [`design/06-testing-and-verification.md`](./design/06-testing-and-verification.md) | Test pyramid, mathematical golden test vectors, mocked connector/MCP/PDF contracts, hook test matrix, CSP bundle assertions, zero-leak scan, and live Antigravity verification runbook. |
 
 ## 3. Repository Layout
@@ -103,7 +103,7 @@ npm run test:e2e
 ```
 
 ### Interactive Local Demo-Data Harness
-Launch the isolated loopback-only MCP App Host Harness (`http://127.0.0.1:8765/`) to inspect all 8 tabs, Light/Dark themes, `aux_pane`/`global` surfaces, and SEP-1865 JSON-RPC traffic against synthetic demo data without touching `${PLUGIN_DATA}` or OS Keyring:
+Launch the isolated loopback-only MCP App Host Harness (`http://127.0.0.1:8765/`) to inspect all 9 tabs, Light/Dark themes, `aux_pane`/`global` surfaces, and SEP-1865 JSON-RPC traffic against synthetic demo data without touching `${PLUGIN_DATA}` or OS Keyring:
 ```powershell
 cd ui
 npm run harness

@@ -1826,3 +1826,105 @@ async def test_spending_categorization_app_tools_validation_and_brokerage_protec
     dup_row = next(t for t in runtime.repo.list_transactions() if t["external_tx_id"] == "dup_tx_1")
     assert dup_row["property_id"] is None
     assert dup_row["tx_type"] == "spend"
+
+
+async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_cap(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    runtime.live_repo.upsert_fx_rate("2026-11-27", "EUR", "USD", 1.10, "test")
+    runtime.live_repo.upsert_institution(
+        {"id": "demo_big_broker", "name": "Demo Big Broker", "connector_type": "ibkr_flex", "country_group": "US"}
+    )
+    runtime.live_repo.upsert_account(
+        {
+            "id": "big_taxable",
+            "institution_id": "demo_big_broker",
+            "name": "Big Taxable",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 1000.0,
+        }
+    )
+    for idx in range(1, 31):
+        mv = float((31 - idx) * 1000)
+        runtime.live_repo.upsert_holding(
+            {
+                "account_id": "big_taxable",
+                "as_of_date": "2026-11-27",
+                "ticker": f"TICK{idx:02d}",
+                "normalized_ticker": f"TICK{idx:02d}",
+                "name": f"Synthetic ETF {idx:02d}",
+                "asset_category": "US Equity",
+                "currency": "USD",
+                "quantity": 10.0,
+                "cost_basis_local": mv * 0.9,
+                "market_price_local": mv / 10.0,
+                "market_value_local": mv,
+                "market_value_usd": mv,
+                "market_value_eur": round(mv / 1.10, 2),
+                "source": "test",
+            }
+        )
+
+    # Modify live profile.yaml directly on disk to base_currency: EUR -> get_accounts_overview reloads & defaults to EUR
+    profile_path = tmp_path / "profile.yaml"
+    raw_yaml = profile_path.read_text(encoding="utf-8")
+    profile_path.write_text(raw_yaml.replace("base_currency: USD", "base_currency: EUR"), encoding="utf-8")
+
+    # 1. Default call: defaults to profile base_currency (EUR) & caps holdings per account at 25
+    default_ov = (await mcp.call_tool("get_accounts_overview", {})).structured_content
+    assert default_ov["display_currency"] == "EUR"
+    acct_default = default_ov["broker_institutions"][0]["accounts"][0]
+    assert acct_default["holdings_count"] == 30
+    assert len(acct_default["holdings"]) == 25
+    assert acct_default["holdings_truncated"] is True
+    assert acct_default["holdings"][0]["ticker"] == "TICK01"
+    assert acct_default["holdings"][-1]["ticker"] == "TICK25"
+
+    # 2. Explicit holdings_limit_per_account=None returns all 30 holdings without truncation
+    unbounded_ov = (
+        await mcp.call_tool("get_accounts_overview", {"currency": "USD", "holdings_limit_per_account": None})
+    ).structured_content
+    assert unbounded_ov["display_currency"] == "USD"
+    acct_unbounded = unbounded_ov["broker_institutions"][0]["accounts"][0]
+    assert acct_unbounded["holdings_count"] == 30
+    assert len(acct_unbounded["holdings"]) == 30
+    assert acct_unbounded["holdings_truncated"] is False
+
+    # 3. Custom bounded limit (e.g. 5) truncates cleanly while preserving full holdings_count
+    small_ov = (await mcp.call_tool("get_accounts_overview", {"holdings_limit_per_account": 5})).structured_content
+    acct_small = small_ov["broker_institutions"][0]["accounts"][0]
+    assert acct_small["holdings_count"] == 30
+    assert len(acct_small["holdings"]) == 5
+    assert acct_small["holdings_truncated"] is True
+
+    # 4. UI dashboard tools keep holdings unlimited (holdings_limit_per_account=None)
+    dash_ov = (await mcp.call_tool("open_financial_dashboard", {"tab": "accounts"})).structured_content[
+        "accounts_overview"
+    ]
+    assert dash_ov["display_currency"] == "EUR"
+    dash_acct = dash_ov["broker_institutions"][0]["accounts"][0]
+    assert len(dash_acct["holdings"]) == 30
+    assert dash_acct["holdings_truncated"] is False
+
+    state_ov = (await mcp.call_tool("app_get_dashboard_state", {"tab": "accounts"})).structured_content[
+        "accounts_overview"
+    ]
+    assert state_ov["display_currency"] == "EUR"
+    state_acct = state_ov["broker_institutions"][0]["accounts"][0]
+    assert len(state_acct["holdings"]) == 30
+    assert state_acct["holdings_truncated"] is False
+
+    # 5. Reject invalid holdings_limit_per_account values (bools, 0, negative, >500, strings, floats) and bad currency
+    for bad_args in (
+        {"holdings_limit_per_account": True},
+        {"holdings_limit_per_account": False},
+        {"holdings_limit_per_account": 0},
+        {"holdings_limit_per_account": -5},
+        {"holdings_limit_per_account": 501},
+        {"holdings_limit_per_account": "10"},
+        {"holdings_limit_per_account": 2.5},
+        {"currency": "GBP"},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("get_accounts_overview", bad_args)

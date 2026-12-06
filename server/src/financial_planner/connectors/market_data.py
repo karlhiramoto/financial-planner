@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -25,32 +26,39 @@ STRIP_PREFIXES = {"MUTF", "NYSE", "NASDAQ", "NYSEARCA", "BATS", "ARCA", "AMEX"}
 PRESERVE_PREFIXES = ("CASH:", "MANUAL:", "TR-", "OPT:")
 
 
+_SHARE_CLASS_SPACE_RE = re.compile(r"^([A-Z0-9]+)\s+([A-Z])$")
+
+
 def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
     """Normalize Google Finance / broker tickers into Yahoo Finance symbols.
 
-    Preserves synthetic non-market prefixes (`CASH:`, `MANUAL:`, `TR-`) verbatim.
+    Preserves synthetic non-market prefixes (`CASH:`, `MANUAL:`, `TR-`, `OPT:`) verbatim.
 
     Examples:
         `BME:ANA` or `ANA:BME` -> `ANA.MC`
         `ETR:DBK` -> `DBK.DE`
         `AMS:PHIA` -> `PHIA.AS`
+        `LON:BT A` -> `BT-A.L`
         `MUTF:VFIAX` -> `VFIAX`
-        `BRK.B` -> `BRK-B`
+        `BRK.B` or `BRK B` -> `BRK-B`
         `CASH:EUR` -> `CASH:EUR`
     """
     ticker = raw_ticker.strip().upper()
     if not ticker or ticker.startswith(PRESERVE_PREFIXES):
         return ticker
     if ":" in ticker:
-        left, right = ticker.split(":", 1)
+        left, right = (part.strip() for part in ticker.split(":", 1))
         if left in EXCHANGE_SUFFIX_MAP:
-            return f"{right}{EXCHANGE_SUFFIX_MAP[left]}"
+            base = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", right)
+            return f"{base}{EXCHANGE_SUFFIX_MAP[left]}"
         if right in EXCHANGE_SUFFIX_MAP:
-            return f"{left}{EXCHANGE_SUFFIX_MAP[right]}"
+            base = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", left)
+            return f"{base}{EXCHANGE_SUFFIX_MAP[right]}"
         if left in STRIP_PREFIXES:
             ticker = right
         else:
             ticker = right
+    ticker = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", ticker)
     if "." in ticker and not any(ticker.endswith(sfx) for sfx in EXCHANGE_SUFFIX_MAP.values()):
         ticker = ticker.replace(".", "-")
     return ticker

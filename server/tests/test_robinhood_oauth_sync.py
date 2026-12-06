@@ -418,6 +418,10 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
     nw = compute_net_worth_summary(repo, currency="USD")
     assert nw["totals"]["brokers_usd"] == pytest.approx(10350.0, abs=0.01)
     assert nw["totals"]["cash_usd"] == pytest.approx(1550.0, abs=0.01)
+
+    by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert by_ticker["VTI"]["asset_category"] == "S&P 500"
+    assert by_ticker["SCHD"]["asset_category"] == "S&P 500"
     assert nw["totals"]["total_debt_usd"] == pytest.approx(450.0, abs=0.01)
     assert nw["totals"]["total_usd"] == pytest.approx(11900.0, abs=0.01)
 
@@ -955,4 +959,68 @@ async def test_robinhood_mode_switch_isolation_and_permanent_400_lease_commit(tm
     assert runtime.live_secrets.has_secret("rh_demo", "oauth_token_json") is False
     assert runtime._demo_secrets.has_secret("rh_demo", "oauth_token_json") is True
     assert (True, "rh_demo") not in runtime._pending_rh_auth
+
+
+async def test_robinhood_equity_asset_category_classification_regression(tmp_path: Path) -> None:
+    """Robinhood equity positions infer index/asset categories from ticker & description instead of stamping Single Stock."""
+    repo = LedgerRepository(tmp_path / "rh_categories.db")
+    secrets = MemorySecretStore()
+    secrets.set_secret(
+        "rh_cat",
+        "oauth_token_json",
+        json.dumps({"access_token": "rh-cat-token", "expires_at": time.time() + 3600}),
+    )
+    inst = {
+        "id": "rh_cat",
+        "name": "Robinhood US",
+        "connector_type": "robinhood_mcp",
+        "country_group": "US",
+        "config": {},
+    }
+    repo.upsert_institution(inst)
+
+    tool_defs = [
+        ("get_accounts", {"type": "object", "properties": {}}),
+        ("get_equity_positions", {"type": "object", "properties": {}}),
+    ]
+
+    def mcp_handler(name: str, args: dict[str, Any]) -> Any:
+        del args
+        if name == "get_accounts":
+            return {"accounts": [{"account_number": "5RH90001", "brokerage_account_type": "individual", "cash": 100.0}]}
+        if name == "get_equity_positions":
+            return {
+                "positions": [
+                    {"account_number": "5RH90001", "symbol": "VOO", "quantity": 5, "market_price": 550.0, "market_value": 2750.0},
+                    {"account_number": "5RH90001", "symbol": "QQQ", "quantity": 4, "market_price": 500.0, "market_value": 2000.0, "asset_category": "ETF"},
+                    {"account_number": "5RH90001", "symbol": "BND", "quantity": 10, "market_price": 75.0, "market_value": 750.0},
+                    {"account_number": "5RH90001", "symbol": "VEA", "quantity": 20, "market_price": 50.0, "market_value": 1000.0},
+                    {"account_number": "5RH90001", "symbol": "VNQ", "quantity": 10, "market_price": 90.0, "market_value": 900.0},
+                    {"account_number": "5RH90001", "symbol": "IBM", "description": "INTERNATIONAL BUSINESS MACHINES", "quantity": 2, "market_price": 220.0, "market_value": 440.0},
+                    {"account_number": "5RH90001", "symbol": "PG", "description": "PROCTER & GAMBLE CO", "quantity": 3, "market_price": 170.0, "market_value": 510.0},
+                    {"account_number": "5RH90001", "symbol": "ARKK", "description": "ARK INNOVATION ETF", "quantity": 5, "market_price": 60.0, "market_value": 300.0},
+                    {"account_number": "5RH90001", "symbol": "VXF", "asset_class": "ETF", "description": "VANGUARD EXTENDED MARKET ETF", "quantity": 4, "market_price": 190.0, "market_value": 760.0},
+                    {"account_number": "5RH90001", "symbol": "AAPL", "asset_category": "Custom Tech", "quantity": 3, "market_price": 230.0, "market_value": 690.0},
+                ]
+            }
+        return {}
+
+    session = FakeSchemaMcpSession(tool_defs, mcp_handler)
+    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    assert res.status == "ok"
+
+    by_ticker = {h["normalized_ticker"]: h["asset_category"] for h in repo.list_latest_holdings()}
+    assert by_ticker == {
+        "VOO": "S&P 500",
+        "QQQ": "Growth",
+        "BND": "US Fixed Income",
+        "VEA": "International Equity",
+        "VNQ": "REIT",
+        "IBM": "Single Stock",
+        "PG": "Single Stock",
+        "ARKK": "Uncategorized",
+        "VXF": "Uncategorized",
+        "AAPL": "Custom Tech",
+    }
+
 

@@ -990,7 +990,15 @@ def _normalize_robinhood_payloads(
             cost_total = avg_cost * qty
         ext_acct = str(pos.get("account_number") or pos.get("account_id") or pos.get("accountId") or default_broker_ext).strip()
         norm_sym = normalize_ticker_for_yahoo(sym)
-        asset_cat = str(pos.get("asset_category") or _map_ibkr_asset_category(pos.get("asset_class") or "STK", ccy))
+        pos_desc = str(pos.get("description") or pos.get("name") or "").strip() or None
+        existing_cat = str(pos.get("asset_category") or "").strip() or None
+        asset_cat = _map_ibkr_asset_category(
+            pos.get("asset_class") or "STK",
+            ccy,
+            ticker=sym,
+            description=pos_desc,
+            existing_category=existing_cat,
+        )
         _merge_holding(
             {
                 "account_external_id": ext_acct,

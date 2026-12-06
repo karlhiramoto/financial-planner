@@ -133,3 +133,27 @@ def test_rebalancer_lot_ordering_and_concentration_with_none_mer(tmp_path: Path)
     # Growth is overweight and has taxable lots on ACME -> should reference lot-ordered estimate
     growth_row = next(c for c in plan["categories"] if c["category"] == "Growth")
     assert "lots" in growth_row["tax_note"].lower()
+
+
+def test_net_worth_dedup_excluded_accounts_prefers_display_name(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "nw_dedup_nick.db")
+    seed_demo_data(repo, reference_date=date(2026, 11, 27))
+
+    # Without display_name, falls back to raw account name
+    nw_raw = compute_net_worth_summary(repo, currency="USD")
+    assert nw_raw["dedup_excluded_accounts"] == ["Demo Fixed Yield Note (Sheet Copy)"]
+
+    # With custom display_name, reports trimmed display_name instead of raw name
+    repo.update_account_metadata("demo_note_shadow", display_name="  Sheet Copy Shadow  ")
+    nw_nick = compute_net_worth_summary(repo, currency="USD")
+    assert nw_nick["dedup_excluded_accounts"] == ["Sheet Copy Shadow"]
+
+    # Clearing display_name (or whitespace-only display_name in DB) falls back cleanly to raw name
+    with repo.connect() as conn:
+        conn.execute("UPDATE accounts SET display_name = '   ' WHERE id = 'demo_note_shadow'")
+    nw_ws = compute_net_worth_summary(repo, currency="USD")
+    assert nw_ws["dedup_excluded_accounts"] == ["Demo Fixed Yield Note (Sheet Copy)"]
+
+    repo.update_account_metadata("demo_note_shadow", display_name="")
+    nw_cleared = compute_net_worth_summary(repo, currency="USD")
+    assert nw_cleared["dedup_excluded_accounts"] == ["Demo Fixed Yield Note (Sheet Copy)"]

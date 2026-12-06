@@ -105,6 +105,160 @@ def normalize_date_str(raw: str | None, *, day_first: bool = False) -> str:
     return s[:10]
 
 
+_INST_TOKEN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "bank",
+        "banking",
+        "financial",
+        "finance",
+        "group",
+        "corp",
+        "corporation",
+        "inc",
+        "llc",
+        "ltd",
+        "co",
+        "company",
+        "na",
+        "fsb",
+        "federal",
+        "credit",
+        "union",
+        "trust",
+        "savings",
+        "checking",
+        "brokerage",
+        "broker",
+        "securities",
+        "investments",
+        "investment",
+        "capital",
+        "wealth",
+        "advisors",
+        "holdings",
+        "account",
+        "accounts",
+        "positions",
+        "transactions",
+        "statement",
+        "statements",
+        "export",
+        "import",
+        "imports",
+        "csv",
+        "tsv",
+        "ofx",
+        "qfx",
+        "pdf",
+        "us",
+        "eu",
+        "es",
+        "uk",
+        "global",
+        "demo",
+        "synthetic",
+        "my",
+        "the",
+        "and",
+        "of",
+        "for",
+        "api",
+        "mcp",
+        "browser",
+        "fallback",
+        "online",
+        "personal",
+        "individual",
+        "joint",
+        "ira",
+        "roth",
+        "401k",
+        "main",
+        "primary",
+    }
+)
+
+
+def _inst_slug_variants(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    s = str(raw).strip()
+    if not s:
+        return set()
+    direct = re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)
+    split_slug = re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
+    return {v for v in (direct, split_slug) if len(v) >= 2 and not v.isdigit()}
+
+
+def _significant_inst_tokens(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    tokens: set[str] = set()
+    text = str(raw)
+    for variant in (text, re.sub(r"([a-z])([A-Z])", r"\1 \2", text)):
+        for tok in re.findall(r"[a-z0-9]+", variant.lower()):
+            if len(tok) >= 3 and not tok.isdigit() and tok not in _INST_TOKEN_STOPWORDS:
+                tokens.add(tok)
+    return tokens
+
+
+def _resolve_import_institution_id(
+    repo: LedgerRepository,
+    *,
+    conn: sqlite3.Connection,
+    hints: list[str],
+) -> str:
+    """Match import hints unambiguously against configured institutions, else `'statement_imports'`."""
+    del repo
+    cleaned_hints = [str(h).strip() for h in hints if h and str(h).strip()]
+    if not cleaned_hints:
+        return "statement_imports"
+
+    rows = conn.execute(
+        """
+        SELECT id, name, connector_type
+        FROM institutions
+        WHERE id NOT IN ('market_data_global', 'statement_imports')
+          AND enabled = 1
+          AND connector_type NOT IN ('market_data', 'gdrive_folder', 'sheets_bootstrap')
+        """
+    ).fetchall()
+    if not rows:
+        return "statement_imports"
+
+    hint_slugs: set[str] = set()
+    for h in cleaned_hints:
+        hint_slugs |= _inst_slug_variants(h)
+
+    exact_matches: set[str] = set()
+    for row in rows:
+        inst_id = str(row["id"])
+        inst_slugs = _inst_slug_variants(inst_id) | _inst_slug_variants(row["name"])
+        if hint_slugs & inst_slugs:
+            exact_matches.add(inst_id)
+    if len(exact_matches) == 1:
+        return next(iter(exact_matches))
+    if len(exact_matches) > 1:
+        return "statement_imports"
+
+    hint_tokens: set[str] = set()
+    for h in cleaned_hints:
+        hint_tokens |= _significant_inst_tokens(h)
+    if not hint_tokens:
+        return "statement_imports"
+
+    token_matches: set[str] = set()
+    for row in rows:
+        inst_id = str(row["id"])
+        inst_tokens = _significant_inst_tokens(inst_id) | _significant_inst_tokens(row["name"])
+        if hint_tokens & inst_tokens:
+            token_matches.add(inst_id)
+    if len(token_matches) == 1:
+        return next(iter(token_matches))
+    return "statement_imports"
+
+
 def _ensure_import_account(
     repo: LedgerRepository,
     account_id: str,
@@ -116,17 +270,38 @@ def _ensure_import_account(
     balance_local: float | None = None,
     balance_as_of: str | None = None,
     preserve_existing_currency: bool = False,
+    target_institution_id: str | None = None,
+    allow_legacy_ofx_upgrade: bool = False,
     conn: sqlite3.Connection,
 ) -> str | None:
     existing = {a["id"]: a for a in repo.list_accounts(active_only=False, conn=conn)}
     prev = existing.get(account_id)
     prev_name = str(prev.get("name") or "") if prev else ""
-    is_placeholder_name = (
+    account_type_locked = bool(prev.get("account_type_locked")) if prev else False
+    prev_inst_id = str(prev["institution_id"]) if prev else None
+    prev_inst = repo.get_institution(prev_inst_id, conn=conn) if prev_inst_id else None
+    prev_allows_placeholder_upgrade = bool(
         prev is not None
-        and prev.get("institution_id") == "statement_imports"
+        and not account_type_locked
+        and (
+            prev_inst_id == "statement_imports"
+            or prev.get("origin_institution_id") == "statement_imports"
+            or (prev_inst is not None and prev_inst.get("connector_type") == "browser_fallback")
+        )
+    )
+    is_legacy_ofx_placeholder = (
+        allow_legacy_ofx_upgrade
+        and prev_allows_placeholder_upgrade
+        and prev is not None
+        and prev.get("account_type") == "checking"
+        and prev.get("tax_bucket") == "cash"
+    )
+    is_placeholder_name = (
+        prev_allows_placeholder_upgrade
         and (
             prev_name.startswith("Schwab Account (...")
             or prev_name == account_id.replace("_", " ").title()
+            or is_legacy_ofx_placeholder
         )
     )
     is_unclassified_placeholder = (
@@ -135,8 +310,9 @@ def _ensure_import_account(
         and prev.get("account_type") == "taxable"
         and prev.get("tax_bucket") == "taxable"
     )
+    is_upgradeable_placeholder = is_unclassified_placeholder or is_legacy_ofx_placeholder
     conflict_warning: str | None = None
-    if prev is not None and not is_unclassified_placeholder and prev.get("tax_bucket") != tax_bucket:
+    if prev is not None and not is_upgradeable_placeholder and prev.get("tax_bucket") != tax_bucket:
         conflict_warning = (
             f"Account '{account_id}' already exists with tax_bucket='{prev.get('tax_bucket')}' "
             f"(incoming '{tax_bucket}'); kept existing classification."
@@ -145,32 +321,49 @@ def _ensure_import_account(
         is_placeholder_name
         and bool(name)
         and not str(name).startswith("Schwab Account (...")
-        and (is_unclassified_placeholder or (prev is not None and prev.get("tax_bucket") == tax_bucket))
+        and (is_upgradeable_placeholder or (prev is not None and prev.get("tax_bucket") == tax_bucket))
     )
-    can_upgrade_type = is_unclassified_placeholder and (
-        account_type != "taxable" or tax_bucket != "taxable"
+    can_upgrade_type = (
+        is_unclassified_placeholder and (account_type != "taxable" or tax_bucket != "taxable")
+    ) or (
+        is_legacy_ofx_placeholder and (account_type != "checking" or tax_bucket != "cash")
     )
     if prev is not None and balance_local is None and not can_upgrade_name and not can_upgrade_type:
         return conflict_warning
-    repo.upsert_institution(
-        {
-            "id": "statement_imports",
-            "name": "Statement Imports (Drive / Local)",
-            "connector_type": "gdrive_folder",
-            "country_group": "GLOBAL",
-            "require_vpn_match": False,
-        },
-        conn=conn,
-    )
+
+    if prev is not None:
+        resolved_institution_id = str(prev["institution_id"])
+    else:
+        cand_inst_id = (target_institution_id or "").strip()
+        cand_inst = (
+            repo.get_institution(cand_inst_id, conn=conn)
+            if cand_inst_id and cand_inst_id not in {"statement_imports", "market_data_global"}
+            else None
+        )
+        if cand_inst is not None and cand_inst.get("connector_type") != "market_data":
+            resolved_institution_id = cand_inst_id
+        else:
+            repo.upsert_institution(
+                {
+                    "id": "statement_imports",
+                    "name": "Statement Imports (Drive / Local)",
+                    "connector_type": "gdrive_folder",
+                    "country_group": "GLOBAL",
+                    "require_vpn_match": False,
+                },
+                conn=conn,
+            )
+            resolved_institution_id = "statement_imports"
+
     resolved_name = name if can_upgrade_name else (prev_name or name or account_id.replace("_", " ").title())
     resolved_acct_type = (
         account_type
-        if (is_unclassified_placeholder and account_type != "taxable")
+        if (not account_type_locked and can_upgrade_type)
         else (prev["account_type"] if prev else account_type)
     )
     resolved_tax_bucket = (
         tax_bucket
-        if (is_unclassified_placeholder and tax_bucket != "taxable")
+        if (not account_type_locked and can_upgrade_type)
         else (prev["tax_bucket"] if prev else tax_bucket)
     )
     resolved_currency = (
@@ -199,19 +392,22 @@ def _ensure_import_account(
         if keep_prev_balance
         else (balance_as_of if balance_local is not None else (prev_as_of or None))
     )
-    repo.upsert_account(
-        {
-            "id": account_id,
-            "institution_id": prev["institution_id"] if prev else "statement_imports",
-            "name": resolved_name,
-            "account_type": resolved_acct_type,
-            "tax_bucket": resolved_tax_bucket,
-            "currency": resolved_currency,
-            "balance_local": resolved_balance,
-            "balance_as_of": resolved_as_of,
-        },
-        conn=conn,
-    )
+    if prev is not None and not prev.get("active", True):
+        repo.prepare_account_reactivation(conn, account_id)
+    account_payload: dict[str, Any] = {
+        "id": account_id,
+        "institution_id": resolved_institution_id,
+        "name": resolved_name,
+        "account_type": resolved_acct_type,
+        "tax_bucket": resolved_tax_bucket,
+        "currency": resolved_currency,
+        "balance_local": resolved_balance,
+        "balance_as_of": resolved_as_of,
+    }
+    if prev is None and resolved_institution_id != "statement_imports":
+        account_payload["institution_locked"] = True
+        account_payload["origin_institution_id"] = "statement_imports"
+    repo.upsert_account(account_payload, conn=conn)
     return conflict_warning
 
 
@@ -253,6 +449,30 @@ def _safe_ofx_suffix(raw_acct_id: str | None, fallback_idx: int) -> str:
     return cleaned[-8:] if cleaned else str(fallback_idx)
 
 
+def _extract_ofx_fi_org(raw: str) -> str | None:
+    """Extract `<FI><ORG>` institution label from `<SONRS>` (SGML 1.x or XML 2.x)."""
+    sonrs_blocks = _ofx_blocks(raw, "SONRS")
+    search_area = sonrs_blocks[0] if sonrs_blocks else raw
+    fi_blocks = _ofx_blocks(search_area, "FI")
+    if not fi_blocks:
+        return None
+    org = _ofx_tag_value(fi_blocks[0], "ORG")
+    if not org:
+        return None
+    cleaned = _mask_digits_in_label(re.sub(r"\s+", " ", org).strip())
+    return cleaned[:60] if cleaned else None
+
+
+def _map_ofx_bank_account_type(raw_acct_type: str | None) -> tuple[str, str]:
+    """Map OFX `<BANKACCTFROM><ACCTTYPE>` values to `(account_type, tax_bucket)`."""
+    t = (raw_acct_type or "").strip().upper()
+    if t in {"SAVINGS", "MONEYMRKT"}:
+        return "savings", "cash"
+    if t == "CREDITLINE":
+        return "loan", "debt"
+    return "checking", "cash"
+
+
 def parse_ofx_qfx_statement(
     path: Path,
     repo: LedgerRepository,
@@ -268,6 +488,16 @@ def parse_ofx_qfx_statement(
         return None
 
     sec_map = _ofx_secinfo_map(raw)
+    fi_org = _extract_ofx_fi_org(raw)
+    target_inst_id = (
+        _resolve_import_institution_id(repo, conn=conn, hints=[fi_org])
+        if fi_org
+        else "statement_imports"
+    )
+    if target_inst_id == "statement_imports" and path.stem:
+        target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=[path.stem])
+    preexisting_accounts = {a["id"]: a for a in repo.list_accounts(active_only=False, conn=conn)}
+    name_prefix = fi_org or "OFX"
     as_of_fallback = utc_now_iso()[:10]
     holdings_ingested = 0
     txs_ingested = 0
@@ -294,12 +524,13 @@ def parse_ofx_qfx_statement(
         warn = _ensure_import_account(
             repo,
             acc_id,
-            name=f"OFX Brokerage (...{suffix})",
+            name=f"{name_prefix} Brokerage (...{suffix})",
             account_type="taxable",
             tax_bucket="taxable",
             currency=ccy,
             balance_local=avail_cash,
             balance_as_of=dt_asof,
+            target_institution_id=target_inst_id,
             conn=conn,
         )
         if warn:
@@ -425,7 +656,7 @@ def parse_ofx_qfx_statement(
                 txs_ingested += 1
 
     # 2. Bank & Credit Card Statements (<STMTRS>, <CCSTMTRS>)
-    for stmt_tag, acct_type, tax_bucket in (
+    for stmt_tag, default_type, default_bucket in (
         ("STMTRS", "checking", "cash"),
         ("CCSTMTRS", "credit_card", "debt"),
     ):
@@ -434,22 +665,54 @@ def parse_ofx_qfx_statement(
             acct_tag = "BANKACCTFROM" if stmt_tag == "STMTRS" else "CCACCTFROM"
             acct_nodes = _ofx_blocks(blk, acct_tag)
             raw_acct_id = _ofx_tag_value(acct_nodes[0], "ACCTID") if acct_nodes else None
+            if stmt_tag == "STMTRS":
+                raw_ofx_acct_type = _ofx_tag_value(acct_nodes[0], "ACCTTYPE") if acct_nodes else None
+                acct_type, tax_bucket = _map_ofx_bank_account_type(raw_ofx_acct_type)
+            else:
+                acct_type, tax_bucket = default_type, default_bucket
             suffix = _safe_ofx_suffix(raw_acct_id, idx + 1)
-            acc_id = default_account_id or f"ofx_{acct_type}_{suffix}"
+            allow_legacy_ofx_upgrade = False
+            if default_account_id:
+                acc_id = default_account_id
+            else:
+                candidate_id = f"ofx_{acct_type}_{suffix}"
+                legacy_checking_id = f"ofx_checking_{suffix}"
+                legacy_row = preexisting_accounts.get(legacy_checking_id)
+                legacy_base_eligible = (
+                    stmt_tag == "STMTRS"
+                    and acct_type != "checking"
+                    and candidate_id not in preexisting_accounts
+                    and legacy_row is not None
+                    and bool(legacy_row.get("active", True))
+                    and str(legacy_row.get("institution_id") or "") in {"statement_imports", target_inst_id}
+                )
+                is_unupgraded_legacy = legacy_base_eligible and (
+                    str(legacy_row.get("name") or "") == f"OFX Checking (...{suffix})"  # type: ignore[union-attr]
+                )
+                is_already_upgraded_legacy = legacy_base_eligible and (
+                    str(legacy_row.get("account_type") or "") == acct_type  # type: ignore[union-attr]
+                    and str(legacy_row.get("tax_bucket") or "") == tax_bucket  # type: ignore[union-attr]
+                )
+                can_reuse_legacy_checking = is_unupgraded_legacy or is_already_upgraded_legacy
+                allow_legacy_ofx_upgrade = is_unupgraded_legacy
+                acc_id = legacy_checking_id if can_reuse_legacy_checking else candidate_id
 
             bal_nodes = _ofx_blocks(blk, "LEDGERBAL")
             bal_amt = parse_number(_ofx_tag_value(bal_nodes[0], "BALAMT"), eu_locale=False) if bal_nodes else None
             bal_dt = normalize_date_str(_ofx_tag_value(bal_nodes[0], "DTASOF")) if bal_nodes else as_of_fallback
 
+            type_label = acct_type.replace("_", " ").title()
             warn = _ensure_import_account(
                 repo,
                 acc_id,
-                name=f"OFX {acct_type.replace('_', ' ').title()} (...{suffix})",
+                name=f"{name_prefix} {type_label} (...{suffix})",
                 account_type=acct_type,
                 tax_bucket=tax_bucket,
                 currency=ccy,
                 balance_local=bal_amt,
                 balance_as_of=bal_dt,
+                target_institution_id=target_inst_id,
+                allow_legacy_ofx_upgrade=allow_legacy_ofx_upgrade,
                 conn=conn,
             )
             if warn:
@@ -932,6 +1195,20 @@ def parse_broker_or_bank_csv(
         default_ccy = "EUR" if (profile_name == "clicktrade_csv" or eu_locale) else "USD"
         as_of = str(schwab_meta.get("as_of_date") or utc_now_iso()[:10])
         is_schwab_profile = profile_name == "schwab_csv"
+        csv_inst_hints: list[str] = []
+        if is_schwab_profile:
+            csv_inst_hints = ["schwab"]
+        elif profile_name == "vanguard_csv":
+            csv_inst_hints = ["vanguard"]
+        elif profile_name == "t_rowe_price_csv":
+            csv_inst_hints = ["t_rowe_price", "t rowe price"]
+        elif profile_name == "clicktrade_csv":
+            csv_inst_hints = ["clicktrade"]
+        target_inst_id = (
+            _resolve_import_institution_id(repo, conn=conn, hints=csv_inst_hints)
+            if csv_inst_hints
+            else "statement_imports"
+        )
         banner_acct_id = schwab_meta.get("account_id") if is_schwab_profile else None
         banner_acct_name = schwab_meta.get("account_name") if is_schwab_profile else None
         banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"
@@ -1049,6 +1326,7 @@ def parse_broker_or_bank_csv(
                     balance_local=round(cash_by_account[acc_id], 2) if acc_id in seen_cash_accounts else None,
                     balance_as_of=as_of if acc_id in seen_cash_accounts else None,
                     preserve_existing_currency=not bool(ccy_col),
+                    target_institution_id=target_inst_id,
                     conn=conn,
                 )
                 if warn:
@@ -1091,6 +1369,7 @@ def parse_broker_or_bank_csv(
                 balance_local=round(cash_by_account[acc_id], 2),
                 balance_as_of=as_of,
                 preserve_existing_currency=not bool(ccy_col),
+                target_institution_id=target_inst_id,
                 conn=conn,
             )
             if warn:
@@ -1115,6 +1394,11 @@ def parse_broker_or_bank_csv(
         default_ccy = "EUR" if eu_locale else "USD"
         profile_name = "schwab_csv" if is_schwab_file else "broker_csv_ofx"
         is_schwab_profile = profile_name == "schwab_csv"
+        target_inst_id = (
+            _resolve_import_institution_id(repo, conn=conn, hints=["schwab"])
+            if is_schwab_profile
+            else "statement_imports"
+        )
         banner_acct_id = schwab_meta.get("account_id") if is_schwab_profile else None
         banner_acct_name = schwab_meta.get("account_name") if is_schwab_profile else None
         banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"
@@ -1162,6 +1446,7 @@ def parse_broker_or_bank_csv(
                     currency=ccy,
                     balance_local=None,
                     preserve_existing_currency=not bool(ccy_col),
+                    target_institution_id=target_inst_id,
                     conn=conn,
                 )
                 if warn:

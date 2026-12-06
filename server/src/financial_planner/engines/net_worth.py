@@ -5,15 +5,49 @@ Implements exact formulas specified in `design/04-financial-engines.md#1`.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
+from ..db.enums import (
+    BROKER_ACCOUNT_TYPES,
+    CASH_ACCOUNT_TYPES,
+    CREDIT_CARD_TYPES,
+    STANDALONE_DEBT_TYPES,
+)
 from ..db.repository import LedgerRepository
 
-BROKER_ACCOUNT_TYPES = {"taxable", "traditional_ira", "roth_ira", "401k", "eu_pension", "bond"}
-CASH_ACCOUNT_TYPES = {"checking", "savings", "private_note"}
-CREDIT_CARD_TYPES = {"credit_card"}
-STANDALONE_DEBT_TYPES = {"loan", "mortgage"}
+BROKER_CONNECTOR_TYPES: frozenset[str] = frozenset(
+    {"ibkr_flex", "ibkr_mcp", "schwab_api", "schwab_mcp", "robinhood_mcp"}
+)
+BANK_CONNECTOR_TYPES: frozenset[str] = frozenset({"enable_banking", "simplefin", "plaid", "teller"})
+EXCLUDED_EMPTY_CONNECTOR_TYPES: frozenset[str] = frozenset({"market_data", "gdrive_folder", "sheets_bootstrap"})
+_BANK_NAME_HINT_RE = re.compile(
+    r"\b(?:bank|banco|credit\s+union|checking|savings|card|amex|chase|ally|citi|bofa|"
+    r"wells\s*fargo|bbva|santander|kutxabank|openbank|revolut|n26|caixa|sabadell|unicaja)\b",
+    re.IGNORECASE,
+)
+
+
+def _round2(value: float) -> float:
+    rounded = round(float(value), 2)
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def infer_empty_institution_kind(inst: dict[str, Any]) -> str | None:
+    """Classify a 0-account configured institution as `'broker'`, `'bank'`, or `None` (excluded)."""
+    inst_id = str(inst.get("id") or "")
+    connector_type = str(inst.get("connector_type") or "").strip().lower()
+    if inst_id == "market_data_global" or connector_type in EXCLUDED_EMPTY_CONNECTOR_TYPES:
+        return None
+    if connector_type in BROKER_CONNECTOR_TYPES:
+        return "broker"
+    if connector_type in BANK_CONNECTOR_TYPES:
+        return "bank"
+    label = f"{inst_id} {inst.get('name') or ''}"
+    if _BANK_NAME_HINT_RE.search(label):
+        return "bank"
+    return "broker"
 
 
 def compute_fx_attribution(
@@ -72,10 +106,16 @@ def compute_net_worth_summary(
 
     fx_warnings: set[str] = set()
 
+    debt_account_types = CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES
     holdings_by_account: dict[str, float] = {}
+    holdings_count_by_account: dict[str, int] = {}
     for h in holdings:
+        if str(h.get("account_type") or "").strip().lower() in debt_account_types:
+            continue
         h_usd = _holding_value_usd(repo, h, fx_warnings)
-        holdings_by_account[h["account_id"]] = holdings_by_account.get(h["account_id"], 0.0) + h_usd
+        aid = str(h["account_id"])
+        holdings_by_account[aid] = holdings_by_account.get(aid, 0.0) + h_usd
+        holdings_count_by_account[aid] = holdings_count_by_account.get(aid, 0) + 1
 
     brokers_usd = 0.0
     cash_usd = 0.0
@@ -83,37 +123,71 @@ def compute_net_worth_summary(
     standalone_loan_debt_usd = 0.0
     dedup_excluded_accounts: list[str] = []
     tax_bucket_breakdown: dict[str, float] = {}
+    inst_stats: dict[str, dict[str, Any]] = {}
 
     for acc in accounts:
         if not acc["include_in_net_worth"]:
             continue
         if not acc["is_dedup_primary"]:
-            dedup_excluded_accounts.append(acc["name"])
+            dedup_excluded_accounts.append((acc.get("display_name") or "").strip() or acc["name"])
             continue
 
-        acct_type = acc["account_type"]
+        acct_type = str(acc["account_type"] or "").strip().lower()
         cash_bal_usd, warn = repo.convert_to_usd(float(acc["balance_local"]), acc["currency"])
         if warn:
             fx_warnings.add(warn)
         pos_val_usd = holdings_by_account.get(acc["id"], 0.0)
+
+        inst_id = str(acc["institution_id"])
+        st = inst_stats.setdefault(
+            inst_id,
+            {
+                "brokers_usd": 0.0,
+                "cash_usd": 0.0,
+                "debt_usd": 0.0,
+                "standalone_debt_usd": 0.0,
+                "accounts_count": 0,
+                "holdings_count": 0,
+                "has_broker": False,
+                "has_bank": False,
+            },
+        )
+        st["accounts_count"] += 1
+        if acct_type not in debt_account_types:
+            st["holdings_count"] += holdings_count_by_account.get(str(acc["id"]), 0)
 
         if acct_type in BROKER_ACCOUNT_TYPES:
             acct_total = pos_val_usd + cash_bal_usd
             brokers_usd += acct_total
             bucket = acc["tax_bucket"]
             tax_bucket_breakdown[bucket] = tax_bucket_breakdown.get(bucket, 0.0) + acct_total
+            st["brokers_usd"] += acct_total
+            st["has_broker"] = True
         elif acct_type in CASH_ACCOUNT_TYPES:
-            cash_usd += cash_bal_usd + pos_val_usd
+            acct_cash = cash_bal_usd + pos_val_usd
+            cash_usd += acct_cash
+            st["cash_usd"] += acct_cash
+            st["has_bank"] = True
         elif acct_type in CREDIT_CARD_TYPES:
             # Credit cards net against liquid cash (per design/04-financial-engines.md#1)
             debt = abs(cash_bal_usd)
             credit_card_debt_usd += debt
             cash_usd -= debt
+            st["debt_usd"] += debt
+            st["cash_usd"] -= debt
+            st["has_bank"] = True
         elif acct_type in STANDALONE_DEBT_TYPES:
             # Standalone loans/mortgages reduce total_usd & add to total_debt_usd without distorting liquid cash
-            standalone_loan_debt_usd += abs(cash_bal_usd)
+            debt = abs(cash_bal_usd)
+            standalone_loan_debt_usd += debt
+            st["debt_usd"] += debt
+            st["standalone_debt_usd"] += debt
+            st["has_bank"] = True
         else:
-            brokers_usd += pos_val_usd + cash_bal_usd
+            acct_total = pos_val_usd + cash_bal_usd
+            brokers_usd += acct_total
+            st["brokers_usd"] += acct_total
+            st["has_broker"] = True
 
     primary_residence_value_usd = 0.0
     primary_residence_debt_usd = 0.0
@@ -154,13 +228,13 @@ def compute_net_worth_summary(
     current_snapshot = {
         "as_of_date": today_str,
         "fx_usd_per_eur": round(fx_rate, 6),
-        "brokers_usd": round(brokers_usd, 2),
-        "cash_usd": round(cash_usd, 2),
-        "primary_residence_net_usd": round(primary_residence_net_usd, 2),
-        "rental_real_estate_net_usd": round(rental_real_estate_net_usd, 2),
-        "total_debt_usd": round(total_debt_usd, 2),
-        "total_usd": round(total_usd, 2),
-        "total_eur": round(total_eur, 2),
+        "brokers_usd": _round2(brokers_usd),
+        "cash_usd": _round2(cash_usd),
+        "primary_residence_net_usd": _round2(primary_residence_net_usd),
+        "rental_real_estate_net_usd": _round2(rental_real_estate_net_usd),
+        "total_debt_usd": _round2(total_debt_usd),
+        "total_usd": _round2(total_usd),
+        "total_eur": _round2(total_eur),
         "source": "computed",
     }
     if persist_snapshot and (accounts or properties):
@@ -185,8 +259,65 @@ def compute_net_worth_summary(
             fx_attribution["from_date"] = prev["as_of_date"]
             fx_attribution["to_date"] = curr["as_of_date"]
 
-    institutions = repo.list_institutions(enabled_only=True)
-    stale_sources = [inst["name"] for inst in institutions if not repo.is_institution_fresh(inst)]
+    all_institutions = repo.list_institutions(enabled_only=False)
+    inst_by_id = {str(inst["id"]): inst for inst in all_institutions}
+    enabled_institutions = [inst for inst in all_institutions if inst["enabled"]]
+    stale_sources = [inst["name"] for inst in enabled_institutions if not repo.is_institution_fresh(inst)]
+
+    institution_summary: list[dict[str, Any]] = []
+    for inst_id, st in inst_stats.items():
+        inst = inst_by_id.get(inst_id)
+        if st["has_broker"] and st["has_bank"]:
+            kind = "mixed"
+        elif st["has_broker"]:
+            kind = "broker"
+        else:
+            kind = "bank"
+        inst_total_usd = st["brokers_usd"] + st["cash_usd"] - st["standalone_debt_usd"]
+        institution_summary.append(
+            {
+                "institution_id": inst_id,
+                "name": str(inst["name"]) if inst else inst_id,
+                "country_group": str(inst.get("country_group") or "GLOBAL") if inst else "GLOBAL",
+                "kind": kind,
+                "brokers_usd": _round2(st["brokers_usd"]),
+                "cash_usd": _round2(st["cash_usd"]),
+                "debt_usd": _round2(st["debt_usd"]),
+                "total_usd": _round2(inst_total_usd),
+                "accounts_count": int(st["accounts_count"]),
+                "holdings_count": int(st["holdings_count"]),
+                "is_fresh_24h": repo.is_institution_fresh(inst) if inst else False,
+                "last_synced_at": inst.get("last_synced_at") if inst else None,
+            }
+        )
+
+    for inst in enabled_institutions:
+        inst_id = str(inst["id"])
+        if inst_id in inst_stats:
+            continue
+        empty_kind = infer_empty_institution_kind(inst)
+        if empty_kind is None:
+            continue
+        institution_summary.append(
+            {
+                "institution_id": inst_id,
+                "name": str(inst["name"]),
+                "country_group": str(inst.get("country_group") or "GLOBAL"),
+                "kind": empty_kind,
+                "brokers_usd": 0.0,
+                "cash_usd": 0.0,
+                "debt_usd": 0.0,
+                "total_usd": 0.0,
+                "accounts_count": 0,
+                "holdings_count": 0,
+                "is_fresh_24h": repo.is_institution_fresh(inst),
+                "last_synced_at": inst.get("last_synced_at"),
+            }
+        )
+
+    institution_summary.sort(
+        key=lambda row: (0 if row["accounts_count"] > 0 else 1, -float(row["total_usd"]), str(row["name"]).lower())
+    )
 
     display_ccy = currency.upper() if currency.upper() in {"USD", "EUR"} else "USD"
     scale = 1.0 if display_ccy == "USD" else (1.0 / fx_rate if fx_rate > 0 else 1.0)
@@ -197,19 +328,20 @@ def compute_net_worth_summary(
         "fx_usd_per_eur": round(fx_rate, 6),
         "fx_as_of": fx_as_of,
         "totals": {
-            "total_usd": round(total_usd, 2),
-            "total_eur": round(total_eur, 2),
-            "display_total": round(total_usd * scale, 2),
-            "brokers_usd": round(brokers_usd, 2),
-            "cash_usd": round(cash_usd, 2),
-            "primary_residence_net_usd": round(primary_residence_net_usd, 2),
-            "rental_real_estate_net_usd": round(rental_real_estate_net_usd, 2),
-            "total_debt_usd": round(total_debt_usd, 2),
+            "total_usd": _round2(total_usd),
+            "total_eur": _round2(total_eur),
+            "display_total": _round2(total_usd * scale),
+            "brokers_usd": _round2(brokers_usd),
+            "cash_usd": _round2(cash_usd),
+            "primary_residence_net_usd": _round2(primary_residence_net_usd),
+            "rental_real_estate_net_usd": _round2(rental_real_estate_net_usd),
+            "total_debt_usd": _round2(total_debt_usd),
         },
-        "tax_buckets_usd": {k: round(v, 2) for k, v in sorted(tax_bucket_breakdown.items())},
+        "tax_buckets_usd": {k: _round2(v) for k, v in sorted(tax_bucket_breakdown.items())},
         "dedup_excluded_accounts": dedup_excluded_accounts,
         "stale_sources": stale_sources,
         "fx_warnings": sorted(fx_warnings),
         "fx_attribution_latest_period": fx_attribution,
+        "institution_summary": institution_summary,
         "history": history,
     }

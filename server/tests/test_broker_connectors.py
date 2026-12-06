@@ -11,8 +11,14 @@ from typing import Any, AsyncIterator
 import httpx
 import pytest
 
+from financial_planner.connectors.asset_classification import infer_asset_category
 from financial_planner.connectors.base import redact_secrets, validate_secure_endpoint_url
-from financial_planner.connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector, parse_ibkr_flex_xml
+from financial_planner.connectors.ibkr import (
+    IbkrFlexConnector,
+    IbkrMcpConnector,
+    _map_ibkr_account_type,
+    parse_ibkr_flex_xml,
+)
 from financial_planner.connectors.mcp_readonly_client import (
     McpSessionProtocol,
     ReadOnlyMcpClient,
@@ -68,14 +74,19 @@ async def test_readonly_mcp_client_filters_write_tools_and_blocks_violations() -
             "initiate_transfer",
             "buy_stock",
             "initiate_pis_payment",
+            "update_account",
+            "updateAccount",
+            "get_and_update_account",
         ],
         responses={
             "getAccounts": {"accounts": [{"account_id": "U100", "cash_balance": 2500.0}]},
         },
     )
 
-    # Even if a misconfigured caller accidentally listed `place_order`, gate 2 MUST strip it!
-    unsafe_allowlist = frozenset({"get_accounts", "get_positions", "get_order_history", "place_order"})
+    # Even if a misconfigured caller accidentally listed `place_order` or `update_account`, gate 2 MUST strip them!
+    unsafe_allowlist = frozenset(
+        {"get_accounts", "get_positions", "get_order_history", "place_order", "update_account"}
+    )
     async with ReadOnlyMcpClient(
         endpoint_url="https://broker.example.invalid/mcp",
         allowed_tools=unsafe_allowlist,
@@ -85,6 +96,7 @@ async def test_readonly_mcp_client_filters_write_tools_and_blocks_violations() -
         permitted = await client.discover_readonly_tools()
         assert set(permitted) == {"getAccounts", "getPositions", "get_order_history"}
         assert "place_order" not in client.allowed_tools
+        assert "update_account" not in client.allowed_tools
 
         # Allowed camelCase read tool works via normalized snake_case lookup
         data = await client.call_readonly_tool("get_accounts")
@@ -92,7 +104,16 @@ async def test_readonly_mcp_client_filters_write_tools_and_blocks_violations() -
         assert session.calls[-1][0] == "getAccounts"
 
         # Blocking checks
-        for forbidden in ("place_order", "submitLimitOrder", "cancel_order", "buy_stock", "unknown_read_tool"):
+        for forbidden in (
+            "place_order",
+            "submitLimitOrder",
+            "cancel_order",
+            "buy_stock",
+            "update_account",
+            "updateAccount",
+            "get_and_update_account",
+            "unknown_read_tool",
+        ):
             with pytest.raises(ReadOnlyViolationError):
                 await client.call_readonly_tool(forbidden)
 
@@ -105,6 +126,9 @@ async def test_readonly_mcp_client_filters_write_tools_and_blocks_violations() -
     assert is_strictly_readonly_tool_name("get_order_history") is True
     assert is_strictly_readonly_tool_name("place_limit_order") is False
     assert is_strictly_readonly_tool_name("initiate_pis") is False
+    assert is_strictly_readonly_tool_name("update_account") is False
+    assert is_strictly_readonly_tool_name("get_and_update_account") is False
+    assert is_strictly_readonly_tool_name("update_order") is False
 
     # URL validation blocks spoofed localhost domains, userinfo tricks, and plaintext HTTP
     for bad_url in (
@@ -453,3 +477,237 @@ def test_server_orchestrator_registers_all_phase2_broker_connectors(tmp_path: Pa
     _, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
     registered = set(runtime.orchestrator.connectors.keys())
     assert {"market_data", "ibkr_flex", "ibkr_mcp", "robinhood_mcp", "schwab_api", "schwab_mcp"} <= registered
+
+
+def test_infer_asset_category_tickers_keywords_fallbacks_and_generic_rejection() -> None:
+    # Explicit non-generic category is preserved verbatim
+    assert infer_asset_category("VOO", existing_category="Custom Core") == "Custom Core"
+    # Generic placeholder categories are rejected and re-inferred
+    for generic in ("Uncategorized", "Equity", "ETF", "STK", "Stock", "FUND"):
+        assert infer_asset_category("VOO", existing_category=generic) == "S&P 500"
+
+    # Canonical well-known ticker mappings
+    assert infer_asset_category("SPY") == "S&P 500"
+    assert infer_asset_category("VTI") == "S&P 500"
+    assert infer_asset_category("SLYG") == "S&P 500"
+    assert infer_asset_category("QQQ") == "Growth"
+    assert infer_asset_category("SCHG") == "Growth"
+    assert infer_asset_category("VGT") == "Growth"
+    assert infer_asset_category("BND") == "US Fixed Income"
+    assert infer_asset_category("SGOV") == "US Fixed Income"
+    assert infer_asset_category("VBTLX") == "US Fixed Income"
+    assert infer_asset_category("VGK") == "European Equity"
+    assert infer_asset_category("IEUR") == "European Equity"
+    assert infer_asset_category("VEA") == "International Equity"
+    assert infer_asset_category("VXUS") == "International Equity"
+    assert infer_asset_category("VT") == "International Equity"
+    assert infer_asset_category("VNQ") == "REIT"
+    assert infer_asset_category("SCHH") == "REIT"
+    assert infer_asset_category("CASH:USD") == "Cash"
+
+    # Description keyword fallbacks for non-listed symbols
+    assert infer_asset_category("XBND", description="Demo Short Treasury Bond ETF") == "US Fixed Income"
+    assert infer_asset_category("XREI", description="Demo Global Real Estate Index") == "REIT"
+    assert infer_asset_category("XEUR", description="Demo MSCI Europe Leaders ETF") == "European Equity"
+    assert infer_asset_category("XINT", description="Demo FTSE All Wo Ex-US Fund") == "International Equity"
+    assert infer_asset_category("XGRO", description="Demo Nasdaq 100 Growth Fund") == "Growth"
+    assert infer_asset_category("XSPX", description="Demo S&P 500 Index Trust") == "S&P 500"
+
+    # Raw asset class & currency / individual stock fallbacks
+    assert infer_asset_category("US912828", raw_asset_class="BOND") == "US Fixed Income"
+    assert infer_asset_category("US912796", raw_asset_class="BILL") == "US Fixed Income"
+    assert infer_asset_category("USD", raw_asset_class="CASH") == "Cash"
+    assert infer_asset_category("OPT:AAPL:2026-12-18:C:200", raw_asset_class="OPT") == "Options"
+    assert infer_asset_category("BRK B", raw_asset_class="STK", description="BERKSHIRE HATHAWAY CL B", currency="USD") == "Single Stock"
+    assert infer_asset_category("DEMOEU", raw_asset_class="STK", description="DEMO IBERIA SA", currency="EUR") == "European Equity"
+
+    # Single-stock corporate names containing broad fund words must stay Single Stock under STK/omitted class
+    assert infer_asset_category("IBM", raw_asset_class="STK", description="INTERNATIONAL BUSINESS MACHINES") == "Single Stock"
+    assert infer_asset_category("IBM", description="INTERNATIONAL BUSINESS MACHINES") == "Single Stock"
+    assert infer_asset_category("PG", raw_asset_class="STK", description="PROCTER & GAMBLE CO") == "Single Stock"
+    assert infer_asset_category("AAPL", raw_asset_class="STK", description="APPLE INC") == "Single Stock"
+    assert infer_asset_category("NTRS", raw_asset_class="STK", description="NORTHERN TRUST CORP") == "Single Stock"
+    assert infer_asset_category("EQR", raw_asset_class="STK", description="EQUITY RESIDENTIAL") == "Single Stock"
+    assert infer_asset_category("BLK", raw_asset_class="STK", description="BLACKROCK INC") == "Single Stock"
+    assert infer_asset_category("STT", raw_asset_class="STK", description="STATE STREET CORP") == "Single Stock"
+    assert infer_asset_category("SPGI", raw_asset_class="STK", description="S&P GLOBAL INC") == "Single Stock"
+    assert infer_asset_category("SCHW", raw_asset_class="STK", description="CHARLES SCHWAB CORP") == "Single Stock"
+    assert infer_asset_category("MAR", raw_asset_class="STK", description="MARRIOTT INTERNATIONAL INC") == "Single Stock"
+    assert infer_asset_category("NDAQ", raw_asset_class="STK", description="NASDAQ INC") == "Single Stock"
+    assert infer_asset_category("EWCZ", raw_asset_class="STK", description="EUROPEAN WAX CENTER INC") == "Single Stock"
+    # Explicit ETF/FUND raw_asset_class still resolves broad keywords without needing "ETF" in description
+    assert infer_asset_category("XINT2", raw_asset_class="ETF", description="DEMO INTERNATIONAL") == "International Equity"
+
+    # Unmapped ETFs / mutual funds / CEFs / index funds / ETPs must fall back to Uncategorized (never Single Stock),
+    # even when a broker reports raw_asset_class="STK" or omits raw_asset_class.
+    assert infer_asset_category("VXF", raw_asset_class="ETF", description="VANGUARD EXTENDED MARKET ETF") == "Uncategorized"
+    assert infer_asset_category("ARKK", raw_asset_class="ETF", description="ARK INNOVATION ETF") == "Uncategorized"
+    assert infer_asset_category("ARKK", raw_asset_class="STK", description="ARK INNOVATION ETF") == "Uncategorized"
+    assert infer_asset_category("ARKK", description="ARK INNOVATION ETF") == "Uncategorized"
+    assert infer_asset_category("ARKK", raw_asset_class="STK", existing_category="ETF") == "Uncategorized"
+    assert infer_asset_category("GLD", raw_asset_class="STK", description="SPDR GOLD SHARES") == "Uncategorized"
+    assert infer_asset_category("SLV", raw_asset_class="STK", description="ISHARES SILVER TRUST") == "Uncategorized"
+    assert infer_asset_category("IBIT", raw_asset_class="STK", description="ISHARES BITCOIN TRUST") == "Uncategorized"
+    assert infer_asset_category("XLE", raw_asset_class="STK", description="ENERGY SELECT SECTOR SPDR FUND") == "Uncategorized"
+    assert infer_asset_category("XCEF", raw_asset_class="STK", description="DEMO CLOSED-END FUND") == "Uncategorized"
+    assert infer_asset_category("XUIT", raw_asset_class="STK", description="DEMO UNIT TRUST") == "Uncategorized"
+    assert infer_asset_category("XINV", raw_asset_class="STK", description="DEMO INVESTMENT TRUST") == "Uncategorized"
+    assert infer_asset_category("XETP2", raw_asset_class="STK", description="DEMO COMMODITY ETP") == "Uncategorized"
+    assert infer_asset_category("XETP3", raw_asset_class="ETP", description="DEMO INTERNATIONAL") == "International Equity"
+    assert infer_asset_category("XETP4", raw_asset_class="STK", description="DEMO INTERNATIONAL ETP") == "International Equity"
+    assert infer_asset_category("XETP5", raw_asset_class="STK", description="DEMO INTERNATIONAL ETPS") == "International Equity"
+    assert infer_asset_category("XETP6", raw_asset_class="STK", description="DEMO EUROPEAN EXCHANGE-TRADED PRODUCT") == "European Equity"
+    assert infer_asset_category("VOO", existing_category="ETP") == "S&P 500"
+    assert infer_asset_category("XETN2", raw_asset_class="STK", existing_category="ETN") == "Uncategorized"
+    assert infer_asset_category("XCEF2", raw_asset_class="STK", existing_category="CLOSED-END FUND") == "Uncategorized"
+    assert infer_asset_category("VOO", existing_category="CLOSED-END FUND") == "S&P 500"
+    assert infer_asset_category("XGLD", raw_asset_class="ETF", description="DEMO GOLD UCITS ETF", currency="EUR") == "Uncategorized"
+    assert infer_asset_category("XIDX", raw_asset_class="STK", description="DEMO EXTENDED INDEX FUND") == "Uncategorized"
+    assert infer_asset_category("XMF", raw_asset_class="STK", description="DEMO SPECIAL MUTUAL FUND") == "Uncategorized"
+    assert infer_asset_category("XETN", raw_asset_class="STK", description="DEMO COMMODITY ETN") == "Uncategorized"
+    assert infer_asset_category("XETP", raw_asset_class="STK", description="DEMO EXCHANGE TRADED PRODUCT") == "Uncategorized"
+    for fund_cls in (
+        "ETF",
+        "ETN",
+        "ETNS",
+        "ETP",
+        "ETPS",
+        "FUND",
+        "MUTUAL_FUND",
+        "MUTUAL FUND",
+        "MUTUALFUND",
+        "CEF",
+        "CLOSED_END_FUND",
+        "CLOSED-END FUND",
+        "ETFS & CLOSED-END FUNDS",
+        "INDEX_FUND",
+        "INDEX",
+        "UNIT_TRUST",
+    ):
+        assert infer_asset_category("XUNM", raw_asset_class=fund_cls, description="DEMO SPECIALTY VEHICLE") == "Uncategorized"
+
+
+async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification(tmp_path: Path) -> None:
+    # Word-boundary & compact uppercase/camelCase account-type detection across accountType + acctAlias
+    assert _map_ibkr_account_type("Individual", "Roth IRA") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Individual", "Roth") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Individual", "Roth Account") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Individual", "RothIRA") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("ROTHIRA") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("IRAROTH") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Individual", "ROTH401K") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Individual", "401k Roth") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Roth", "David Smith Brokerage") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Roth IRA", "Taxable Alias") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Traditional IRA", "Roth Conversion Target") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("RETIREMENT", "Taxable Savings") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Taxable", "Traditional IRA") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Individual Taxable", "Roth IRA") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Joint Taxable", "Rollover IRA") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Taxable Margin", "Solo 401(k)") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Non-Taxable", "Roth IRA") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("Individual", "Traditional IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Trad IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "My IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "IBKR IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Personal IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "IRA - IBKR") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "IRA Account") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "IRA Contributory") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Inherited IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Beneficiary IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Conduit IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Individual IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Rollover IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "SEP IRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "403(b) Plan") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "457(b) Plan") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("TRADITIONALIRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("ROLLOVERIRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("SEPIRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("SIMPLEIRA") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("IRARollover") == ("traditional_ira", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Solo 401(k)") == ("401k", "tax_deferred")
+    assert _map_ibkr_account_type("Individual", "Solo401k") == ("401k", "tax_deferred")
+    assert _map_ibkr_account_type("SOLO401K") == ("401k", "tax_deferred")
+    assert _map_ibkr_account_type("IB-LLC", "Roth IRA") == ("roth_ira", "tax_free")
+    assert _map_ibkr_account_type("", "Rollover IRA") == ("traditional_ira", "tax_deferred")
+    # Strict free-text alias guards: never match bare "Ira", bare surname "Roth", or bare "Retirement"
+    assert _map_ibkr_account_type("Individual", "Ira Smith Brokerage") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Individual", "David Roth Brokerage") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Trust", "Roth Family Trust") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Individual", "Roth Conversion Funding") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Individual", "Retirement Savings Taxable") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Joint", "Ira Smith Joint") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Trust", "Early Retirement Trust") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Individual", "Miranda Trust") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Individual", "Broth Holding") == ("taxable", "taxable")
+    assert _map_ibkr_account_type("Individual", "Rothschild Family") == ("taxable", "taxable")
+
+    multi_flex_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <FlexQueryResponse queryName="MultiAcct" type="AF">
+      <FlexStatements count="2">
+        <FlexStatement accountId="U1000001" toDate="20261205">
+          <AccountInformation accountId="U1000001" acctAlias="Roth IRA" currency="USD" accountType="Individual" />
+          <CashReport><CashReportCurrency currency="BASE_SUMMARY" endingCash="500.00" /></CashReport>
+          <OpenPositions>
+            <OpenPosition accountId="U1000001" symbol="BND" description="Vanguard Total Bond Market ETF" assetCategory="STK" currency="USD" position="100" markPrice="74.0" positionValue="7400.0" costBasisMoney="7200.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+            <OpenPosition accountId="U1000001" symbol="VEA" description="Vanguard FTSE Developed Markets" assetCategory="STK" currency="USD" position="50" markPrice="52.0" positionValue="2600.0" costBasisMoney="2400.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+            <OpenPosition accountId="U1000001" symbol="VGK" description="Vanguard FTSE Europe ETF" assetCategory="STK" currency="USD" position="40" markPrice="68.0" positionValue="2720.0" costBasisMoney="2500.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+            <OpenPosition accountId="U1000001" symbol="VNQ" description="Vanguard Real Estate ETF" assetCategory="STK" currency="USD" position="20" markPrice="90.0" positionValue="1800.0" costBasisMoney="1700.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+            <OpenPosition accountId="U1000001" symbol="QQQ" description="Invesco QQQ Trust" assetCategory="STK" currency="USD" position="10" markPrice="520.0" positionValue="5200.0" costBasisMoney="4500.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+            <OpenPosition accountId="U1000001" symbol="VOO" description="Vanguard S&amp;P 500 ETF" assetCategory="STK" currency="USD" position="15" markPrice="560.0" positionValue="8400.0" costBasisMoney="7000.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+            <OpenPosition accountId="U1000001" symbol="BRK B" description="BERKSHIRE HATHAWAY INC-CL B" assetCategory="STK" currency="USD" position="5" markPrice="460.0" positionValue="2300.0" costBasisMoney="2000.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+            <OpenPosition accountId="U1000001" symbol="ARKK" description="ARK INNOVATION ETF" assetCategory="STK" currency="USD" position="10" markPrice="60.0" positionValue="600.0" costBasisMoney="550.0" reportDate="20261205" levelOfDetail="SUMMARY" />
+          </OpenPositions>
+        </FlexStatement>
+        <FlexStatement accountId="U1000002" toDate="20261205">
+          <AccountInformation accountId="U1000002" acctAlias="Solo 401(k)" currency="USD" accountType="Individual" />
+          <CashReport><CashReportCurrency currency="BASE_SUMMARY" endingCash="1200.00" /></CashReport>
+          <OpenPositions />
+        </FlexStatement>
+      </FlexStatements>
+    </FlexQueryResponse>
+    """
+    parsed = parse_ibkr_flex_xml(multi_flex_xml)
+    accts_by_ext = {a["external_id"]: a for a in parsed["accounts"]}
+    assert accts_by_ext["U1000001"]["account_type"] == "roth_ira"
+    assert accts_by_ext["U1000001"]["tax_bucket"] == "tax_free"
+    assert accts_by_ext["U1000002"]["account_type"] == "401k"
+    assert accts_by_ext["U1000002"]["tax_bucket"] == "tax_deferred"
+
+    by_norm = {h["normalized_ticker"]: h for h in parsed["holdings"]}
+    assert by_norm["BND"]["asset_category"] == "US Fixed Income"
+    assert by_norm["VEA"]["asset_category"] == "International Equity"
+    assert by_norm["VGK"]["asset_category"] == "European Equity"
+    assert by_norm["VNQ"]["asset_category"] == "REIT"
+    assert by_norm["QQQ"]["asset_category"] == "Growth"
+    assert by_norm["VOO"]["asset_category"] == "S&P 500"
+    assert by_norm["BRK-B"]["asset_category"] == "Single Stock"
+    assert by_norm["ARKK"]["asset_category"] == "Uncategorized"
+
+    # IBKR MCP connector uses alias for account type and infers holding categories
+    repo = LedgerRepository(tmp_path / "ibkr_mcp_alias.db")
+    secrets = MemorySecretStore()
+    secrets.set_secret("ibkr_mcp_demo", "oauth_token_json", json.dumps({"access_token": "tok-demo"}))
+    inst = {"id": "ibkr_mcp_demo", "name": "Synthetic IBKR MCP", "connector_type": "ibkr_mcp", "country_group": "US", "config": {}}
+    repo.upsert_institution(inst)
+    mcp_session = FakeMcpSession(
+        tools=["getPortfolioAccounts", "getPortfolioPositions"],
+        responses={
+            "getPortfolioAccounts": [{"accountId": "U777", "type": "Individual", "alias": "Roth IRA", "cash": 350.0}],
+            "getPortfolioPositions": [
+                {"accountId": "U777", "symbol": "VEA", "position": 100, "mktPrice": 50.0, "mktValue": 5000.0},
+                {"accountId": "U777", "symbol": "BRK B", "description": "BERKSHIRE HATHAWAY CL B", "position": 2, "mktPrice": 460.0, "mktValue": 920.0},
+            ],
+        },
+    )
+    res = await IbkrMcpConnector(secrets, session_factory=_make_factory(mcp_session)).sync(inst, repo)
+    assert res.status == "ok"
+    saved_acct = repo.list_accounts()[0]
+    assert saved_acct["account_type"] == "roth_ira"
+    assert saved_acct["tax_bucket"] == "tax_free"
+    saved_holdings = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert saved_holdings["VEA"]["asset_category"] == "International Equity"
+    assert saved_holdings["BRK-B"]["asset_category"] == "Single Stock"
