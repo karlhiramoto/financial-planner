@@ -12,7 +12,6 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from ..db.enums import (
-    CASH_ACCOUNT_TYPES,
     CREDIT_CARD_TYPES,
     DEFAULT_TAX_BUCKET_BY_TYPE,
     STANDALONE_DEBT_TYPES,

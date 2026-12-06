@@ -33,7 +33,7 @@ from ..secrets import SecretStore
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import normalize_ticker_for_yahoo
 
-SHARED_PLAID_SECRET_ID = "plaid"
+SHARED_PLAID_SECRET_ID = "plaid"  # noqa: S105
 DEFAULT_PLAID_ENVIRONMENT = "production"
 PLAID_ENVIRONMENTS: dict[str, str] = {
     "production": "https://production.plaid.com",
@@ -641,8 +641,10 @@ async def poll_plaid_hosted_link(
             continue
         finished_at = str(session.get("finished_at") or "").strip()
         exit_obj = session.get("exit") if session.get("exit") is not None else session.get("on_exit")
-        results_obj = session.get("results") if isinstance(session.get("results"), dict) else {}
-        on_success_obj = session.get("on_success") if isinstance(session.get("on_success"), dict) else {}
+        raw_results = session.get("results")
+        results_obj: dict[str, Any] = raw_results if isinstance(raw_results, dict) else {}
+        raw_on_success = session.get("on_success")
+        on_success_obj: dict[str, Any] = raw_on_success if isinstance(raw_on_success, dict) else {}
 
         if not update_mode:
             item_adds = results_obj.get("item_add_results")
@@ -652,8 +654,10 @@ async def poll_plaid_hosted_link(
                         continue
                     pub_tok = str(added.get("public_token") or "").strip()
                     if pub_tok:
-                        inst_meta = added.get("institution") if isinstance(added.get("institution"), dict) else {}
-                        accts = added.get("accounts") if isinstance(added.get("accounts"), list) else []
+                        raw_inst_meta = added.get("institution")
+                        inst_meta: dict[str, Any] = raw_inst_meta if isinstance(raw_inst_meta, dict) else {}
+                        raw_accts = added.get("accounts")
+                        accts: list[Any] = raw_accts if isinstance(raw_accts, list) else []
                         return {
                             "status": "ready",
                             "public_token": pub_tok,
@@ -684,9 +688,11 @@ async def poll_plaid_hosted_link(
                 last_exit_reason = "closed before completing login repair"
 
         if isinstance(exit_obj, dict) and exit_obj:
-            err_obj = exit_obj.get("error") if isinstance(exit_obj.get("error"), dict) else {}
+            raw_err = exit_obj.get("error")
+            err_obj: dict[str, Any] = raw_err if isinstance(raw_err, dict) else {}
             err_msg = str(err_obj.get("display_message") or err_obj.get("error_message") or err_obj.get("error_code") or "").strip()
-            meta_obj = exit_obj.get("metadata") if isinstance(exit_obj.get("metadata"), dict) else {}
+            raw_exit_meta = exit_obj.get("metadata")
+            meta_obj: dict[str, Any] = raw_exit_meta if isinstance(raw_exit_meta, dict) else {}
             exit_status = str(meta_obj.get("status") or exit_obj.get("status") or "").strip()
             if err_msg:
                 last_exit_reason = err_msg
@@ -1070,7 +1076,8 @@ class PlaidConnector:
                     else:
                         safe_name = base_name
 
-                    balances = raw_acct.get("balances") if isinstance(raw_acct.get("balances"), dict) else {}
+                    raw_balances = raw_acct.get("balances")
+                    balances: dict[str, Any] = raw_balances if isinstance(raw_balances, dict) else {}
                     ccy = str(
                         balances.get("iso_currency_code") or balances.get("unofficial_currency_code") or "USD"
                     ).strip().upper()

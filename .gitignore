@@ -46,6 +46,7 @@ __pycache__/
 htmlcov/
 .ruff_cache/
 .mypy_cache/
+.hypothesis/
 
 # Node / UI build
 node_modules/

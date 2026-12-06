@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -19,6 +21,9 @@ from financial_planner.connectors.mcp_readonly_client import (
     ReadOnlyViolationError,
     is_strictly_readonly_tool_name,
 )
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import ExceptionGroup
 from financial_planner.connectors.robinhood import (
     ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT,
     ROBINHOOD_DEFAULT_ISSUER,
@@ -401,7 +406,7 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
 
     # Verify tax lots persisted for both equities and crypto
     open_lots = repo.list_open_tax_lots()
-    lot_tickers = sorted(l["normalized_ticker"] for l in open_lots)
+    lot_tickers = sorted(lot["normalized_ticker"] for lot in open_lots)
     assert lot_tickers == ["BTC-USD", "VTI"]
 
     # Verify canceled order was skipped and bank/cc spending signs are negative

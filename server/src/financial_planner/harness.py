@@ -22,9 +22,10 @@ import threading
 import webbrowser
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from collections.abc import AsyncIterator
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
 import uvicorn
 from fastmcp import FastMCP
@@ -1411,7 +1412,7 @@ def create_harness_app(
                 status_code=400,
             )
         seed_extras = raw_seed_extras
-        ip_raw = body["ip_country"] if "ip_country" in body else "US"
+        ip_raw = body.get("ip_country", "US")
         try:
             ip_country = _normalize_ip_country(ip_raw)
         except ValueError as exc:

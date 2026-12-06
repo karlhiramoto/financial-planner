@@ -379,8 +379,6 @@ def get_real_estate_summary(
                 util = float(cf.get("utilities_other") or 0.0)
                 debt_v = float(cf.get("debt_service") or 0.0)
                 opex = vac + mgmt + repairs + tax_ins + util
-                noi_local = gross - opex
-                net_local = noi_local - capex_v - debt_v
 
                 gross_usd = _convert_with_warn(repo, gross, cf_ccy, warnings, seen_warnings)
                 opex_usd = _convert_with_warn(repo, opex, cf_ccy, warnings, seen_warnings)

@@ -22,7 +22,7 @@ import secrets as py_secrets
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -36,7 +36,6 @@ from pydantic import StrictBool, StrictInt
 
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.enable_banking import (
-    DEFAULT_ENABLE_BANKING_API_BASE,
     MAX_PSD2_CONSENT_DAYS,
     SHARED_ENABLE_BANKING_SECRET_ID,
     EnableBankingConnector,
@@ -383,7 +382,7 @@ class AppRuntime:
         demo: bool = False,
         secret_store: SecretStore | None = None,
         ip_checker: IpCountryChecker | None = None,
-        connector_overrides: list[BaseConnector] | None = None,
+        connector_overrides: Sequence[BaseConnector] | None = None,
     ) -> None:
         self.data_dir = ensure_private_dir(Path(data_dir))
         self.imports_dir = ensure_private_dir(self.data_dir / "imports")
@@ -473,8 +472,7 @@ class AppRuntime:
         created_profile = self._demo_profile is None
         with demo_repo.immediate_transaction():
             needs_seed = reset or not is_demo_seed_current(demo_repo)
-            demo_profile = UserProfile() if (created_profile or needs_seed) else self._demo_profile
-            assert demo_profile is not None
+            demo_profile = UserProfile() if (created_profile or needs_seed or self._demo_profile is None) else self._demo_profile
             if needs_seed:
                 counts = seed_demo_data(demo_repo, demo_profile)
                 self.ensure_default_global_sources(demo_repo)
@@ -590,7 +588,7 @@ class AppRuntime:
             try:
                 if not target_secrets.has_secret(inst_id, "session_id"):
                     target_secrets.set_secret(inst_id, "session_id", legacy_sess)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S112
                 # Leave legacy config_json intact if OS Keyring is unavailable on this host.
                 continue
             cfg.pop("session_id", None)
@@ -1047,7 +1045,7 @@ def create_server(
     demo: bool = False,
     secret_store: SecretStore | None = None,
     ip_checker: IpCountryChecker | None = None,
-    connector_overrides: list[BaseConnector] | None = None,
+    connector_overrides: Sequence[BaseConnector] | None = None,
 ) -> tuple[FastMCP, AppRuntime]:
     """Build and configure the FastMCP server and runtime state."""
     runtime = AppRuntime(
@@ -1909,7 +1907,7 @@ def create_server(
 
         allowed_keys = ALLOWED_CONFIG_KEYS_BY_CONNECTOR.get(connector_type, frozenset())
         allowed_input_keys = allowed_keys | ({"session_id"} if connector_type == "enable_banking" else set())
-        unknown_keys = sorted(str(k) for k in raw_cfg.keys() if k not in allowed_input_keys)
+        unknown_keys = sorted(str(k) for k in raw_cfg if k not in allowed_input_keys)
         if unknown_keys:
             raise ValueError(
                 f"Unsupported config key(s) for connector '{connector_type}': {', '.join(unknown_keys)}."

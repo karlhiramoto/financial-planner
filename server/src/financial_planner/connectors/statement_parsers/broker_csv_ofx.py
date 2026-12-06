@@ -12,6 +12,7 @@ import csv
 import hashlib
 import html
 import io
+import math
 import re
 import sqlite3
 from datetime import date
@@ -25,47 +26,134 @@ from ..schwab import _infer_schwab_account_type_from_label
 
 # ── Number, Account Masking & Date Parsing Helpers ────────────────────────
 
-EU_THOUSANDS_DECIMAL_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})+,\d+$")
-US_THOUSANDS_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
-SHORT_EU_COMMA_RE = re.compile(r"^-?\d+,\d{1,2}$")
+EU_THOUSANDS_DECIMAL_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+,\d+$")
+US_THOUSANDS_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$")
+SHORT_EU_COMMA_RE = re.compile(r"^[+-]?\d+,\d{1,2}$")
+_EU_SIMPLE_COMMA_RE = re.compile(r"^[+-]?\d+,\d+$")
+_EDGE_CURRENCY_SYMBOLS: frozenset[str] = frozenset({"$", "€", "£"})
+_EDGE_CURRENCY_ISO_CODES: frozenset[str] = frozenset(
+    {"USD", "EUR", "GBP", "CHF", "CAD", "AUD", "NZD", "JPY", "SEK", "NOK", "DKK", "PLN", "HKD", "SGD", "MXN"}
+)
+
+
+def _strip_bounded_edge_currency(
+    text: str,
+    *,
+    allow_percent: bool = False,
+    allow_sym: bool = True,
+    allow_iso: bool = True,
+) -> tuple[str, bool, bool]:
+    """Strip at most one currency symbol and one 3-letter ISO code from string edges in O(1) time.
+
+    Avoids unanchored trailing whitespace regexes (no ReDoS) and rejects conflicting multi-currency
+    prefixes/suffixes like `'USD EUR 100'`, `'USD 100 EUR'`, or `'EUR -USD 100'` while accepting
+    `'$100 USD'`, `'USD $100'`, `'100 EUR%'`, and `'-12.5%'`.
+    Returns `(stripped_text, stripped_sym, stripped_iso)`.
+    """
+    orig = text.strip()
+    s = orig
+    if not s:
+        return s, False, False
+
+    used_sym = not allow_sym
+    used_iso = not allow_iso
+    stripped_sym = False
+    stripped_iso = False
+    used_pct = False
+
+    # Leading side: optional symbol + optional ISO code (in either order, at most one of each)
+    for _ in range(2):
+        if not s:
+            break
+        if not used_sym and s[0] in _EDGE_CURRENCY_SYMBOLS:
+            s = s[1:].strip()
+            used_sym = True
+            stripped_sym = True
+        elif not used_iso and len(s) >= 3 and s[:3].upper() in _EDGE_CURRENCY_ISO_CODES:
+            s = s[3:].strip()
+            used_iso = True
+            stripped_iso = True
+        else:
+            break
+
+    # Trailing side: optional `%` (if enabled), optional symbol, optional ISO code (at most one of each total)
+    for _ in range(3 if allow_percent else 2):
+        if not s:
+            break
+        if allow_percent and not used_pct and s[-1] == "%":
+            s = s[:-1].strip()
+            used_pct = True
+        elif not used_sym and s[-1] in _EDGE_CURRENCY_SYMBOLS:
+            s = s[:-1].strip()
+            used_sym = True
+            stripped_sym = True
+        elif not used_iso and len(s) >= 3 and s[-3:].upper() in _EDGE_CURRENCY_ISO_CODES:
+            s = s[:-3].strip()
+            used_iso = True
+            stripped_iso = True
+        else:
+            break
+
+    return s, stripped_sym, stripped_iso
 
 
 def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
-    """Parse US (`10,000`, `1,234.56`), EU (`1.234,56`, `120,50`), or accounting `(123.45)` numbers safely.
+    """Parse US (`10,000`, `1,234.56`), EU (`1.234,56`, `+12,50`), or accounting `(123.45)` numbers safely.
 
-    Never mistakes US whole-dollar thousands (`$10,000`, `1,234`) for European decimals!
+    Never mistakes US whole-dollar thousands (`$10,000`, `1,234`) for European decimals, and rejects
+    non-finite values (`INF`/`NaN`), underscores, embedded currency noise, conflicting signs, and
+    malformed commas cleanly as `0.0`.
     """
     if raw is None:
         return 0.0
     s = str(raw).strip()
-    if not s or s in {"-", "--", "N/A", "n/a"}:
+    if not s or s in {"-", "--", "–", "—", "N/A", "n/a"}:
         return 0.0
-    for sym in ("$", "€", "£", "%", "USD", "EUR", "GBP", "\u00a0", " "):
-        s = s.replace(sym, "")
+    s, had_sym, had_iso = _strip_bounded_edge_currency(s, allow_percent=True)
     negative = False
     if s.startswith("(") and s.endswith(")"):
         negative = True
-        s = s[1:-1].strip()
-    elif s.startswith("-(") and s.endswith(")"):
+        s, _, _ = _strip_bounded_edge_currency(
+            s[1:-1], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
+        )
+        if not s or s[0] in "+-()":
+            return 0.0
+    elif s.startswith("-"):
         negative = True
-        s = s[2:-1].strip()
+        s, _, _ = _strip_bounded_edge_currency(
+            s[1:], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
+        )
+        if not s or s[0] in "+-()":
+            return 0.0
+    elif s.startswith("+"):
+        s, _, _ = _strip_bounded_edge_currency(
+            s[1:], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
+        )
+        if not s or s[0] in "+-()":
+            return 0.0
+    s = s.replace("\u00a0", "").replace(" ", "")
+    if not s or "_" in s:
+        return 0.0
 
     if EU_THOUSANDS_DECIMAL_RE.match(s):
         s = s.replace(".", "").replace(",", ".")
-    elif eu_locale is True and "," in s and "." not in s:
+    elif eu_locale is True and _EU_SIMPLE_COMMA_RE.match(s):
         s = s.replace(",", ".")
     elif US_THOUSANDS_RE.match(s):
         s = s.replace(",", "")
-    elif SHORT_EU_COMMA_RE.match(s) and "." not in s:
+    elif SHORT_EU_COMMA_RE.match(s):
         s = s.replace(",", ".")
-    else:
-        s = s.replace(",", "")
+    elif "," in s:
+        return 0.0
 
     try:
         val = float(s)
-        return -abs(val) if negative else val
     except ValueError:
         return 0.0
+    if not math.isfinite(val):
+        return 0.0
+    signed = -abs(val) if negative else val
+    return 0.0 if signed == 0.0 else signed
 
 
 def mask_account_identifier(raw_acct: str, prefix: str = "acct") -> str:
@@ -738,10 +826,10 @@ def parse_ofx_qfx_statement(
                 memo = _ofx_tag_value(trn, "MEMO") or name
                 fitid = _ofx_tag_value(trn, "FITID")
                 if not fitid:
-                    sig = (dt_posted, f"{amt:.2f}", (memo or name).lower())
-                    occ = bank_fallback_seen.get(sig, 0) + 1
-                    bank_fallback_seen[sig] = occ
-                    fitid = hashlib.sha256(f"ofx_bank:{acc_id}:{sig}:{occ}".encode()).hexdigest()[:24]
+                    bank_sig = (dt_posted, f"{amt:.2f}", (memo or name).lower())
+                    occ = bank_fallback_seen.get(bank_sig, 0) + 1
+                    bank_fallback_seen[bank_sig] = occ
+                    fitid = hashlib.sha256(f"ofx_bank:{acc_id}:{bank_sig}:{occ}".encode()).hexdigest()[:24]
                 amt_usd, _ = repo.convert_to_usd(amt, ccy)
                 amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
                 repo.upsert_transaction(
@@ -1034,9 +1122,10 @@ def _parse_rounded_eu_ccy_value(raw: str) -> float | None:
     if not m:
         return None
     try:
-        return float(m.group(1).replace(".", ""))
+        val = float(m.group(1).replace(".", ""))
     except ValueError:
         return None
+    return val if math.isfinite(val) else None
 
 
 def _extract_clicktrade_currency_tag(raw_acct: str) -> str | None:
@@ -1903,9 +1992,9 @@ def parse_broker_or_bank_csv(
         banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"
         banner_tax_bucket = str(schwab_meta.get("tax_bucket") or "taxable") if is_schwab_profile else "taxable"
 
-        day_seen: dict[tuple[str, str, str, str, str], int] = {}
-        ensured_accounts: set[str] = set()
-        warnings: list[str] = []
+        broker_day_seen: dict[tuple[str, str, str, str, str], int] = {}
+        tx_ensured_accounts: set[str] = set()
+        tx_warnings: list[str] = []
         count = 0
         for row in reader:
             dt = _parse_valid_tx_date(row.get(date_col) or "", day_first=eu_locale)
@@ -1927,7 +2016,7 @@ def parse_broker_or_bank_csv(
                 fallback="imported_broker_tx",
             )
 
-            if acc_id not in ensured_accounts:
+            if acc_id not in tx_ensured_accounts:
                 acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
                     acc_id,
                     raw_acct,
@@ -1950,8 +2039,8 @@ def parse_broker_or_bank_csv(
                     conn=conn,
                 )
                 if warn:
-                    warnings.append(warn)
-                ensured_accounts.add(acc_id)
+                    tx_warnings.append(warn)
+                tx_ensured_accounts.add(acc_id)
 
             tx_type, category = _map_broker_csv_action(action_raw, amt, has_symbol=bool(sym))
             amt_usd, _ = repo.convert_to_usd(amt, ccy)
@@ -1959,8 +2048,8 @@ def parse_broker_or_bank_csv(
             merchant = sym or action_raw or "Brokerage"
             full_desc = desc or f"{action_raw} {sym}".strip()
             sig = (dt, f"{amt:.2f}", action_raw.lower(), sym.lower(), full_desc.lower())
-            occ = day_seen.get(sig, 0) + 1
-            day_seen[sig] = occ
+            occ = broker_day_seen.get(sig, 0) + 1
+            broker_day_seen[sig] = occ
             ext_id = hashlib.sha256(
                 f"broker_csv:{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{sig[3]}:{sig[4]}:{occ}".encode("utf-8")
             ).hexdigest()[:24]
@@ -1987,11 +2076,11 @@ def parse_broker_or_bank_csv(
             summary = {
                 "record_type": "brokerage_transactions",
                 "profile": profile_name,
-                "accounts": sorted(ensured_accounts),
+                "accounts": sorted(tx_ensured_accounts),
                 "transactions_ingested": count,
             }
-            if warnings:
-                summary["warnings"] = warnings
+            if tx_warnings:
+                summary["warnings"] = tx_warnings
             return profile_name, summary
 
     # Case 2: Bank / Credit-Card Transaction CSV/TSV
@@ -2004,7 +2093,7 @@ def parse_broker_or_bank_csv(
         acc_id = default_account_id or "imported_bank"
 
         # Deterministic per-day occurrence counter prevents duplicates across overlapping monthly statements
-        day_seen: dict[tuple[str, str, str], int] = {}
+        bank_day_seen: dict[tuple[str, str, str], int] = {}
         bank_warnings: list[str] = []
         count = 0
         for row in reader:
@@ -2030,10 +2119,12 @@ def parse_broker_or_bank_csv(
             amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
             merchant = (row.get(merch_col) or "").strip() if merch_col else ""
             desc = (row.get(desc_col) or "").strip() if desc_col else merchant
-            sig = (dt, f"{amt:.2f}", desc.lower())
-            occ = day_seen.get(sig, 0) + 1
-            day_seen[sig] = occ
-            ext_id = hashlib.sha256(f"{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{occ}".encode("utf-8")).hexdigest()[:24]
+            bank_sig = (dt, f"{amt:.2f}", desc.lower())
+            occ = bank_day_seen.get(bank_sig, 0) + 1
+            bank_day_seen[bank_sig] = occ
+            ext_id = hashlib.sha256(
+                f"{acc_id}:{bank_sig[0]}:{bank_sig[1]}:{bank_sig[2]}:{occ}".encode("utf-8")
+            ).hexdigest()[:24]
             repo.upsert_transaction(
                 {
                     "account_id": acc_id,

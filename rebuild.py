@@ -41,10 +41,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     CommandRunner = Callable[
@@ -195,7 +196,7 @@ def default_command_runner(
 
     if tee:
         lines: list[str] = []
-        with subprocess.Popen(
+        with subprocess.Popen(  # noqa: S603
             cmd_list,
             cwd=str(cwd),
             env=merged_env,
@@ -206,7 +207,8 @@ def default_command_runner(
             errors="replace",
         ) as proc:
             try:
-                assert proc.stdout is not None
+                if proc.stdout is None:
+                    raise RuntimeError("Subprocess stdout pipe unavailable.")
                 for line in proc.stdout:
                     _safe_write_stdout(line)
                     lines.append(line)
@@ -224,7 +226,7 @@ def default_command_runner(
         return CommandResult(returncode=returncode, stdout="".join(lines), stderr="")
 
     if capture:
-        completed = subprocess.run(
+        completed = subprocess.run(  # noqa: S603
             cmd_list,
             cwd=str(cwd),
             env=merged_env,
@@ -241,13 +243,13 @@ def default_command_runner(
             stderr=completed.stderr,
         )
 
-    completed = subprocess.run(
+    completed_raw = subprocess.run(  # noqa: S603
         cmd_list,
         cwd=str(cwd),
         env=merged_env,
         check=False,
     )
-    return CommandResult(returncode=completed.returncode)
+    return CommandResult(returncode=completed_raw.returncode)
 
 
 def _install_hint(tool: str, platform_name: str) -> str:
@@ -567,18 +569,25 @@ def _parse_pyproject_scripts_fallback(text: str) -> list[str]:
     return sorted(names)
 
 
+def _require_tool_path(path: str | None, tool_name: str) -> str:
+    if not path:
+        raise RebuildError(f"Required tool '{tool_name}' was not resolved in toolchain.")
+    return path
+
+
 def parse_pyproject_scripts(pyproject_path: Path) -> list[str]:
     """Extract console script names from `[project.scripts]` using stdlib only (Python 3.10+ compatible)."""
     text = pyproject_path.read_text(encoding="utf-8")
-    try:
-        import tomllib  # Python 3.11+
+    if sys.version_info >= (3, 11):
+        try:
+            import tomllib  # Python 3.11+
 
-        data = tomllib.loads(text)
-        scripts = data.get("project", {}).get("scripts", {})
-        if isinstance(scripts, dict):
-            return sorted(str(k) for k in scripts)
-    except ModuleNotFoundError:
-        pass
+            data = tomllib.loads(text)
+            scripts = data.get("project", {}).get("scripts", {})
+            if isinstance(scripts, dict):
+                return sorted(str(k) for k in scripts)
+        except ModuleNotFoundError:
+            pass
     return _parse_pyproject_scripts_fallback(text)
 
 
@@ -647,9 +656,9 @@ def sync_python_server(
     runner: CommandRunner = default_command_runner,
 ) -> list[str]:
     """Sync Python server dependencies via `uv sync`, handling Windows locked MCP launcher gracefully."""
-    assert toolchain.uv_path is not None
+    uv_path = _require_tool_path(toolchain.uv_path, "uv")
     server_dir = repo_root / "server"
-    cmd = [toolchain.uv_path, "sync", "--directory", str(server_dir)]
+    cmd = [uv_path, "sync", "--directory", str(server_dir)]
     if include_dev:
         cmd.extend(["--extra", "dev"])
 
@@ -667,7 +676,7 @@ def sync_python_server(
     locked_exe = _match_locked_windows_launcher(combined_output, expected_scripts) if use_windows_tee else None
 
     if locked_exe is not None:
-        if _verify_windows_editable_venv_intact(repo_root, toolchain.uv_path, expected_scripts, runner):
+        if _verify_windows_editable_venv_intact(repo_root, uv_path, expected_scripts, runner):
             print(
                 f"[WARN] Antigravity (or another process) currently holds a file lock on "
                 f"server/.venv/Scripts/{locked_exe}."
@@ -794,7 +803,7 @@ def install_ui_dependencies(
 
     Returns (installed: bool, reason: str).
     """
-    assert toolchain.npm_path is not None
+    npm_path = _require_tool_path(toolchain.npm_path, "npm")
     ui_dir = repo_root / "ui"
     needs_install, reason = should_install_ui_deps(
         ui_dir,
@@ -813,7 +822,7 @@ def install_ui_dependencies(
 
     npm_subcmd = "ci" if (ui_dir / "package-lock.json").is_file() else "install"
     # Always pass --include=dev so NODE_ENV=production never omits tsc/vite/vitest devDependencies.
-    cmd = [toolchain.npm_path, npm_subcmd, "--include=dev"]
+    cmd = [npm_path, npm_subcmd, "--include=dev"]
     if dry_run:
         print(f"  [dry-run] (in ui/) {_format_cmd(cmd)}")
         return True, reason
@@ -845,9 +854,9 @@ def build_ui_bundle(
     runner: CommandRunner = default_command_runner,
 ) -> None:
     """Build the single-file MCP App HTML bundle (`tsc --noEmit && vite build`)."""
-    assert toolchain.npm_path is not None
+    npm_path = _require_tool_path(toolchain.npm_path, "npm")
     ui_dir = repo_root / "ui"
-    cmd = [toolchain.npm_path, "run", "build"]
+    cmd = [npm_path, "run", "build"]
     if dry_run:
         print(f"  [dry-run] (in ui/) {_format_cmd(cmd)}")
         return
@@ -937,10 +946,10 @@ def verify_server_smoke(
     runner: CommandRunner = default_command_runner,
 ) -> None:
     """Run fast, strictly offline smoke checks on the MCP server CLI and PreToolUse safety hook."""
-    assert toolchain.uv_path is not None
+    uv_path = _require_tool_path(toolchain.uv_path, "uv")
     server_dir = repo_root / "server"
     mcp_cmd = [
-        toolchain.uv_path,
+        uv_path,
         "run",
         "--no-sync",
         "--directory",
@@ -1445,12 +1454,12 @@ def run_git_pull(
     runner: CommandRunner = default_command_runner,
 ) -> bool:
     """Run `git pull --ff-only` safely; returns True if `rebuild.py` itself changed on disk."""
-    assert toolchain.git_path is not None
+    git_path = _require_tool_path(toolchain.git_path, "git")
     if dry_run:
-        print(f"  [dry-run] {_format_cmd([toolchain.git_path, 'pull', '--ff-only'])}")
+        print(f"  [dry-run] {_format_cmd([git_path, 'pull', '--ff-only'])}")
         return False
 
-    probe = runner([toolchain.git_path, "rev-parse", "--show-toplevel"], repo_root, None, True, False, None)
+    probe = runner([git_path, "rev-parse", "--show-toplevel"], repo_root, None, True, False, None)
     if probe.returncode != 0 or not probe.stdout.strip():
         raise RebuildError(f"'{repo_root}' is not a git working tree; cannot run --pull.", exit_code=2)
 
@@ -1467,7 +1476,7 @@ def run_git_pull(
     script_path = repo_root / "rebuild.py"
     before_hash = hashlib.sha256(script_path.read_bytes()).hexdigest() if script_path.is_file() else None
 
-    pull_res = runner([toolchain.git_path, "pull", "--ff-only"], repo_root, None, False, False, None)
+    pull_res = runner([git_path, "pull", "--ff-only"], repo_root, None, False, False, None)
     if pull_res.returncode != 0:
         raise RebuildError(
             "`git pull --ff-only` failed. Resolve any uncommitted changes or branch divergence, then re-run `python rebuild.py`."
@@ -1489,8 +1498,8 @@ def run_tests(
     """Run offline Python pytest and UI vitest suites."""
     ran: list[str] = []
     if include_server:
-        assert toolchain.uv_path is not None
-        py_cmd = [toolchain.uv_path, "run", "--no-sync", "--directory", str(repo_root / "server"), "pytest", "-v"]
+        uv_path = _require_tool_path(toolchain.uv_path, "uv")
+        py_cmd = [uv_path, "run", "--no-sync", "--directory", str(repo_root / "server"), "pytest", "-v"]
         if dry_run:
             print(f"  [dry-run] {_format_cmd(py_cmd)}")
         else:
@@ -1500,9 +1509,9 @@ def run_tests(
         ran.append("Python pytest suite")
 
     if include_ui:
-        assert toolchain.npm_path is not None
+        npm_path = _require_tool_path(toolchain.npm_path, "npm")
         ui_dir = repo_root / "ui"
-        ui_cmd = [toolchain.npm_path, "run", "test", "--", "--run"]
+        ui_cmd = [npm_path, "run", "test", "--", "--run"]
         if dry_run:
             print(f"  [dry-run] (in ui/) {_format_cmd(ui_cmd)}")
         else:
@@ -1521,9 +1530,9 @@ def install_playwright_browsers(
     dry_run: bool,
     runner: CommandRunner = default_command_runner,
 ) -> None:
-    assert toolchain.npx_path is not None
+    npx_path = _require_tool_path(toolchain.npx_path, "npx")
     ui_dir = repo_root / "ui"
-    cmd = [toolchain.npx_path, "playwright", "install", "chromium"]
+    cmd = [npx_path, "playwright", "install", "chromium"]
     if dry_run:
         print(f"  [dry-run] (in ui/) {_format_cmd(cmd)}")
         return
@@ -1539,12 +1548,12 @@ def run_e2e_tests(
     dry_run: bool,
     runner: CommandRunner = default_command_runner,
 ) -> None:
-    assert toolchain.npm_path is not None
+    npm_path = _require_tool_path(toolchain.npm_path, "npm")
     ui_dir = repo_root / "ui"
     # Invoke local playwright directly (--no prevents npm registry downloads) since rebuild.py already built the bundle.
     # Pass UV_NO_SYNC=1 so playwright.config.ts's harness webServer reuses the freshly synced venv
     # without hitting Windows .exe locks when Antigravity is open.
-    cmd = [toolchain.npm_path, "exec", "--no", "--", "playwright", "test"]
+    cmd = [npm_path, "exec", "--no", "--", "playwright", "test"]
     if dry_run:
         print(f"  [dry-run] (in ui/) UV_NO_SYNC=1 {_format_cmd(cmd)}")
         return

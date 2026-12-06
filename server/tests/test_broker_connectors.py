@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 
 import httpx
 import pytest
@@ -250,7 +251,7 @@ async def test_ibkr_flex_polling_parsing_and_secret_redaction(tmp_path: Path) ->
 
     lots = repo.list_open_tax_lots()
     assert len(lots) == 2
-    assert sum(l["quantity"] for l in lots) == 100.0
+    assert sum(lot["quantity"] for lot in lots) == 100.0
 
     # Re-sync is idempotent and does NOT duplicate open tax lots
     poll_calls = 1
