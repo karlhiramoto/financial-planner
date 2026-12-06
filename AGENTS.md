@@ -121,3 +121,4 @@ Run `GetAllPlugins` against the local Antigravity Language Server (see `design/0
 - Update matching `design/*.md` docs alongside every code change.
 - Run the full verification suite (`pytest`, `vitest`, `npm run build`, zero-leak check).
 - Run a fresh independent pre-commit code review before committing and opening a GitHub PR.
+- Every non-draft PR is also reviewed automatically by Claude Code via [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) (`anthropics/claude-code-action@v1` + `code-review` plugin, inline comments). It needs the Claude GitHub App installed and a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` repository secret; it is advisory and does not replace the local verification suite.
