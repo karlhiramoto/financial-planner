@@ -76,7 +76,7 @@ Bridges the real Python FastMCP server to the real built single-file React MCP A
 ### 1.5 Continuous Integration & Code Review Gates
 
 - **GitHub Actions CI (`.github/workflows/ci.yml`):** Runs automatically on pushes to `main` and all pull requests using SHA-pinned Node 24 actions and `persist-credentials: false`:
-  - `python-checks` matrix (`ubuntu-latest` × Python `3.10` & `3.12`, `windows-latest` × Python `3.12`): `uv sync --locked --extra dev`, `uv run --no-sync ruff check src tests ../hooks ../rebuild.py`, `uv run --no-sync mypy`, and `uv run --no-sync pytest -v`.
+  - `python-checks` matrix (`ubuntu-latest` & `windows-latest` × Python `3.12`): `uv sync --locked --extra dev`, `uv run --no-sync ruff check src tests ../hooks ../rebuild.py`, `uv run --no-sync mypy`, and `uv run --no-sync pytest -v`.
   - `ui-and-e2e` (`ubuntu-latest`): `uv sync --locked --extra dev`, `npm ci`, `npm run test -- --run`, `npm run build`, `npx tsc -p e2e/tsconfig.json --noEmit`, non-vacuous built-bundle CSP/size verification (`test -f src/financial_planner/ui_dist/dashboard.html && uv run --no-sync pytest tests/test_mcp_protocol.py -k test_singlefile_ui_bundle_is_csp_compliant_when_built -v`), and Playwright Chromium `UV_NO_SYNC=1 npx playwright test` (uploading `playwright-report` on failure with `if-no-files-found: ignore`).
 - **Code Review Checklist & Claude Review (`REVIEW_CHECKLIST.md`, `CLAUDE.md`, `.github/workflows/claude-code-review.yml`):** Living domain-specific checklist anchored to past escaped bugs and cross-module invariants, shared by both local pre-commit specialist reviewers and automated GitHub PR reviews.
 
