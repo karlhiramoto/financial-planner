@@ -43,6 +43,9 @@ Read the relevant spec(s) before designing, implementing, or rebuilding any comp
 ```text
 financial-planner/
 ├── AGENTS.md                   # This file (Master rebuild & contributor guide)
+├── CLAUDE.md                   # Claude Code / automated PR review instructions
+├── REVIEW_CHECKLIST.md         # Living domain-specific code review checklist
+├── .github/workflows/          # GitHub Actions CI (`ci.yml`) & Claude Code Review (`claude-code-review.yml`)
 ├── rebuild.py                  # Cross-platform setup & post-pull rebuild script (Windows/macOS/Linux)
 ├── design/                     # Complete clean-room rebuild specs (00..06)
 ├── plugin.json                 # Antigravity plugin manifest (name, logo, 3 suggestedPrompts)
@@ -90,14 +93,17 @@ npm run build
 
 ### Verify Everything (Run Before Every Review & Commit)
 ```powershell
-# Python unit, engine, connector, contract, hook, docs-integrity, and zero-leak tests
+# Python static analysis (ruff + mypy) and offline pytest suite (incl. Hypothesis, hook, docs-integrity & zero-leak)
 cd server
+uv run ruff check src tests ../hooks ../rebuild.py
+uv run mypy
 uv run pytest -v
 
-# UI unit tests, CSP single-file bundle check, and Playwright Chromium E2E all-tabs suite
+# UI unit tests, TypeScript check, CSP single-file bundle build, and Playwright Chromium E2E all-tabs suite
 cd ..\ui
 npm run test -- --run
 npm run build
+npx tsc -p e2e/tsconfig.json --noEmit
 npx playwright install chromium   # one-time browser binary install
 npm run test:e2e
 ```
@@ -119,6 +125,6 @@ Run `GetAllPlugins` against the local Antigravity Language Server (see `design/0
 
 - Develop every phase/feature in an isolated git worktree (`.worktrees/<slug>` on branch `feat/<slug>`), never directly on `main`.
 - Update matching `design/*.md` docs alongside every code change.
-- Run the full verification suite (`pytest`, `vitest`, `npm run build`, zero-leak check).
-- Run a fresh independent pre-commit code review before committing and opening a GitHub PR.
-- Every non-draft PR is also reviewed automatically by Claude Code via [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) (`anthropics/claude-code-action@v1` + `code-review` plugin, inline comments). It needs the Claude GitHub App installed and a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` repository secret; it is advisory and does not replace the local verification suite.
+- Run the full verification suite (`ruff`, `mypy`, `pytest`, `vitest`, `npm run build`, zero-leak check) — also enforced on every PR via [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
+- Run a fresh independent pre-commit code review against [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md) before committing and opening a GitHub PR.
+- Every non-draft PR is also reviewed automatically by Claude Code via [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) (`anthropics/claude-code-action@v1` + `code-review` plugin, anchored by [`CLAUDE.md`](./CLAUDE.md) & [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md)). It needs the Claude GitHub App installed and a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` repository secret; it is advisory and does not replace the local verification suite.

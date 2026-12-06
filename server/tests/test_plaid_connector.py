@@ -1033,7 +1033,9 @@ async def test_plaid_start_link_does_not_mutate_config_prematurely_and_poll_guar
                 SYNTH_PROD_SECRET,
                 "link-production-lt-03",
                 update_mode=True,
-                http_transport=httpx.MockTransport(lambda req: _json_response({"link_sessions": [bad_upd_session]})),
+                http_transport=httpx.MockTransport(
+                    lambda req, sess=bad_upd_session: _json_response({"link_sessions": [sess]})
+                ),
             )
         assert exc_u.value.retryable is True
 

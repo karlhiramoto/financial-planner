@@ -22,10 +22,15 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "exceptiongroup>=1.2.0; python_version < '3.11'",
+    "hypothesis>=6.112.0",
+    "mypy>=1.13.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "respx>=0.21.1",
+    "ruff>=0.8.0",
     "starlette>=0.40.0",
+    "types-PyYAML>=6.0.12",
     "uvicorn>=0.30.0",
 ]
 
@@ -40,3 +45,54 @@ packages = ["src/financial_planner"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "W",    # pycodestyle warnings
+    "B",    # flake8-bugbear
+    "S",    # flake8-bandit security checks
+    "SIM",  # flake8-simplify
+    "UP",   # pyupgrade
+]
+ignore = [
+    "E501",   # line length handled pragmatically (long regexes/SQL/docstrings)
+    "SIM102", # nested ifs often aid readability
+    "SIM103", # explicit boolean returns aid readability
+    "SIM105", # try/except/pass is clear and matches Python stdlib style
+    "SIM108", # ternary preference often hurts readability in financial calculations
+    "SIM114", # separate elif branches often document distinct security/domain cases
+    "SIM117", # nested with blocks avoid awkward parenthesized wrapping
+    "UP012",  # explicit .encode("utf-8") is clearer and cross-platform readable
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "B017",  # FastMCP wraps tool validation failures in ToolError/Exception
+    "S101",  # pytest assertions
+    "S104",  # negative tests verifying 0.0.0.0 loopback rejection
+    "S105",  # synthetic test tokens/passwords
+    "S106",  # synthetic test passwords
+    "S107",  # synthetic test function defaults
+    "S108",  # temp path literals in tests
+    "S603",  # subprocess calls in hook/rebuild tests use explicit argv lists
+    "S607",  # test invocations of sys/git binaries
+]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/financial_planner", "../hooks/readonly_guard.py", "../rebuild.py"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = false
+check_untyped_defs = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+module = ["pdfplumber", "pdfplumber.*", "yfinance", "yfinance.*"]
+ignore_missing_imports = true

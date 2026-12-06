@@ -12,7 +12,8 @@ import asyncio
 import hashlib
 import re
 import xml.etree.ElementTree as ET
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from urllib.parse import urlparse
 
@@ -151,7 +152,7 @@ def _parse_xml_safely(xml_text: str) -> ET.Element:
     upper_xml = xml_text.upper()
     if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
         raise ValueError("Rejected XML containing DOCTYPE/ENTITY declarations.")
-    return ET.fromstring(xml_text)
+    return ET.fromstring(xml_text)  # noqa: S314
 
 
 def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
@@ -865,7 +866,7 @@ def _persist_broker_snapshot(
         # Refresh open tax lots for accounts that supplied lot-level data (avoid duplicate inserts on re-sync)
         lot_rows = parsed.get("tax_lots") or []
         if lot_rows:
-            lot_acct_ids = {_resolve_acct(str(l["account_external_id"])) for l in lot_rows}
+            lot_acct_ids = {_resolve_acct(str(lot["account_external_id"])) for lot in lot_rows}
             for acc_id in lot_acct_ids:
                 conn.execute(
                     "DELETE FROM tax_lots WHERE account_id = ? AND source = ? AND is_open = 1",
