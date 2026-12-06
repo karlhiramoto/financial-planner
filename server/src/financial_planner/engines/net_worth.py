@@ -22,6 +22,9 @@ BROKER_CONNECTOR_TYPES: frozenset[str] = frozenset(
 )
 BANK_CONNECTOR_TYPES: frozenset[str] = frozenset({"enable_banking", "simplefin", "plaid", "teller"})
 EXCLUDED_EMPTY_CONNECTOR_TYPES: frozenset[str] = frozenset({"market_data", "gdrive_folder", "sheets_bootstrap"})
+REAL_ESTATE_PARSER_HINTS: frozenset[str] = frozenset(
+    {"appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement"}
+)
 _BANK_NAME_HINT_RE = re.compile(
     r"\b(?:bank|banco|credit\s+union|checking|savings|card|amex|chase|ally|citi|bofa|"
     r"wells\s*fargo|bbva|santander|kutxabank|openbank|revolut|n26|caixa|sabadell|unicaja)\b",
@@ -40,6 +43,12 @@ def infer_empty_institution_kind(inst: dict[str, Any]) -> str | None:
     connector_type = str(inst.get("connector_type") or "").strip().lower()
     if inst_id == "market_data_global" or connector_type in EXCLUDED_EMPTY_CONNECTOR_TYPES:
         return None
+    if connector_type == "browser_fallback":
+        cfg = inst.get("config") or {}
+        if isinstance(cfg, dict):
+            hint = str(cfg.get("parser_hint") or "").strip().lower()
+            if hint in REAL_ESTATE_PARSER_HINTS:
+                return None
     if connector_type in BROKER_CONNECTOR_TYPES:
         return "broker"
     if connector_type in BANK_CONNECTOR_TYPES:

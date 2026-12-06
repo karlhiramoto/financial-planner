@@ -594,8 +594,14 @@ async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingesti
         ).fetchall()
     assert [r["source"] for r in sept_rows] == ["propertyware_pdf"]
 
-    re_after = (await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1"})).structured_content
-    assert re_after["rentals"][0]["months_observed"] == 3
+    re_after_all = (
+        await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1", "period": "ALL"})
+    ).structured_content
+    assert re_after_all["rentals"][0]["months_observed"] == 3
+    re_after_2025 = (
+        await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1", "period": "2025"})
+    ).structured_content
+    assert re_after_2025["rentals"][0]["months_observed"] == 2
 
     # 6. Invalid Phase 5 inputs rejected cleanly
     for bad_filters in (

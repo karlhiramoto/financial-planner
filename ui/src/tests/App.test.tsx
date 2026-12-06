@@ -2713,20 +2713,23 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v6 expectations, flags API v5 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(6);
+  it('validates API v7 expectations, flags API v6 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(7);
     expect(REQUIRED_APP_TOOLS).toContain('app_update_account');
+    expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property');
+    expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property_portal');
     expect(extractMissingServerTool(new Error('Unknown tool: get_accounts_overview'))).toBe('get_accounts_overview');
+    expect(extractMissingServerTool(new Error('Unknown tool: manage_real_estate_asset'))).toBe('manage_real_estate_asset');
     expect(
       detectStaleServerPayload(
-        { server_api_version: 5, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 6, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v6/i);
+    ).toMatch(/older than this dashboard UI.*requires v7/i);
     expect(
       detectStaleServerPayload(
         {
-          server_api_version: 6,
+          server_api_version: 7,
           server_app_tools: REQUIRED_APP_TOOLS.filter((t) => t !== 'app_update_account'),
         },
         'dashboard_state',
@@ -2796,7 +2799,7 @@ describe('Financial Planner MCP App', () => {
         return {
           tab: 'accounts',
           currency: 'USD',
-          server_api_version: 6,
+          server_api_version: 7,
           server_app_tools: [...REQUIRED_APP_TOOLS],
           accounts_overview: SAMPLE_ACCOUNTS,
         };
@@ -2804,7 +2807,7 @@ describe('Financial Planner MCP App', () => {
       return {
         tab: String(args.tab ?? 'overview'),
         currency: 'USD',
-        server_api_version: 6,
+        server_api_version: 7,
         server_app_tools: [...REQUIRED_APP_TOOLS],
         net_worth: nwWithInstSummary,
       };
@@ -3057,5 +3060,145 @@ describe('Financial Planner MCP App', () => {
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(screen.getByText('Demo Taxable Brokerage')).toBeInTheDocument();
     });
+  });
+
+  it('rolls back Real Estate period on error with Retry, clears stale realEstate on Demo switch, and offers hoa_statement Drive hint', async () => {
+    let failPeriod2025 = true;
+    const baseRe = {
+      display_currency: 'USD' as const,
+      period: 'TTM',
+      available_years: [2026, 2025],
+      fx_usd_per_eur: 1.1,
+      fx_as_of: '2026-10-15',
+      summary: {
+        total_real_estate_value_usd: 300000,
+        total_mortgage_debt_usd: 150000,
+        primary_residence_equity_usd: 0,
+        rental_equity_usd: 150000,
+        rental_annual_noi_usd: 18000,
+        rental_annual_debt_service_usd: 12000,
+        rental_annual_net_cashflow_usd: 6000,
+        portfolio_cap_rate_pct: 6.0,
+        portfolio_roe_pct: 4.0,
+        rental_count: 1,
+        primary_residence_count: 0,
+      },
+      portals: [],
+      primary_residences: [],
+      rentals: [
+        {
+          id: 'live_prop_1',
+          name: 'Private Live Rental',
+          property_role: 'managed_rental',
+          property_manager: 'appfolio',
+          country: 'US',
+          currency: 'USD',
+          estimated_value_local: 300000,
+          estimated_value_usd: 300000,
+          mortgage_balance_usd: 150000,
+          equity_usd: 150000,
+          ltv_pct: 50,
+          cashflow_basis: 'estimated_targets',
+          months_observed: 0,
+          annual_gross_rent_usd: 24000,
+          annual_operating_expenses_usd: 6000,
+          annual_noi_usd: 18000,
+          annual_capex_usd: 0,
+          annual_debt_service_usd: 12000,
+          annual_net_cashflow_usd: 6000,
+          cap_rate_pct: 6.0,
+          cash_on_equity_roe_pct: 4.0,
+          dscr: 1.5,
+          mortgages: [],
+          recent_statements: [],
+        },
+      ],
+      warnings: [],
+      advisory_disclaimer: 'Disclaimer',
+    };
+
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'load_demo_data') return { status: 'ok', data_mode: 'demo' };
+      if (name === 'app_get_dashboard_state' && args.tab === 'connections') {
+        return {
+          tab: 'connections',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: SAMPLE_CONNECTIONS,
+        };
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'real_estate') {
+        const reqPeriod = (args.filters as { period?: string } | undefined)?.period || 'TTM';
+        if (reqPeriod === '2025' && failPeriod2025) {
+          throw new Error('Period 2025 backend error');
+        }
+        return {
+          tab: 'real_estate',
+          currency: 'USD',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          real_estate: { ...baseRe, period: reqPeriod },
+        };
+      }
+      return {
+        tab: args.tab,
+        server_api_version: EXPECTED_SERVER_API_VERSION,
+        server_app_tools: [...REQUIRED_APP_TOOLS],
+      };
+    });
+
+    const bridge = makeBridge({ callServerTool });
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'real_estate',
+          data_mode: 'live',
+          currency: 'USD',
+          real_estate: baseRe,
+          connections: SAMPLE_CONNECTIONS,
+        }}
+      />,
+    );
+
+    // 1. Period switch failure rolls back pressed button to TTM and offers Retry recovery
+    const btnTTM = screen.getByRole('button', { name: 'TTM' });
+    const btn2025 = screen.getByRole('button', { name: '2025' });
+    expect(btnTTM).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(btn2025);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Retry loading Real Estate/i })).toBeInTheDocument();
+      expect(btnTTM).toHaveAttribute('aria-pressed', 'true');
+      expect(btn2025).toHaveAttribute('aria-pressed', 'false');
+    });
+
+    failPeriod2025 = false;
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading Real Estate/i }));
+    await waitFor(() => {
+      expect(btn2025).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // 2. ConnectionsTab Drive folder parser hint includes hoa_statement option
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Load Isolated Demo Data/i })).toBeInTheDocument();
+    });
+    const parserSelect = screen.getByLabelText(/Parser Hint/i);
+    expect(within(parserSelect).getByRole('option', { name: /HOA/i })).toHaveValue('hoa_statement');
+
+    // 3. Switching Live -> Demo clears live realEstate immediately
+    callServerTool.mockImplementationOnce(async () => ({ status: 'ok', data_mode: 'demo' }));
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
+    });
+    callServerTool.mockImplementationOnce(async () => {
+      throw new Error('Demo RE error');
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /Real Estate/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Demo RE error/i);
+    });
+    expect(screen.queryByText('Private Live Rental')).not.toBeInTheDocument();
   });
 });

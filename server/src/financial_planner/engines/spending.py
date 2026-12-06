@@ -1346,11 +1346,7 @@ def apply_categorization_and_dedup(
                             new_type = "income" if amt_local > 0.0 else "spend"
                     if rule_prop_id and new_type in {"property_expense", "rent"}:
                         new_prop = rule_prop_id
-                    elif cur_prop is not None and (
-                        new_cat != cur_cat
-                        or new_type != cur_type
-                        or new_type not in {"property_expense", "rent"}
-                    ):
+                    elif cur_prop is not None:
                         new_prop = None
                     matched_custom = True
                     break
@@ -1739,6 +1735,7 @@ def analyze_spending(
                 "is_internal_transfer": is_internal,
                 "transfer_pair_tx_id": int(tx["transfer_pair_tx_id"]) if tx.get("transfer_pair_tx_id") is not None else None,
                 "is_recurring": is_recurring,
+                "property_id": tx.get("property_id"),
             }
         )
 
@@ -2012,6 +2009,7 @@ def analyze_spending(
             "pattern": str(r["pattern"]),
             "category": str(r["category"]),
             "tx_type": r["tx_type"],
+            "property_id": r.get("property_id"),
             "priority": int(r["priority"]),
         }
         for r in rule_rows
@@ -2026,6 +2024,14 @@ def analyze_spending(
                 warnings.append(warn_msg)
                 seen_warnings.add(warn_msg)
     available_categories = build_available_categories(repo, primary_accounts=primary_accounts)
+    available_properties = [
+        {
+            "id": str(p["id"]),
+            "name": str(p["name"]),
+            "property_role": str(p["property_role"]),
+        }
+        for p in repo.list_properties_with_mortgages()
+    ]
 
     return {
         "start_date": eff_start_dt.isoformat(),
@@ -2059,6 +2065,7 @@ def analyze_spending(
         "uncategorized_summary": uncategorized_summary,
         "uncategorized_groups": uncategorized_groups,
         "available_categories": available_categories,
+        "available_properties": available_properties,
         "transactions": capped_transactions,
         "transactions_total_count": transactions_total_count,
         "transactions_filtered_count": transactions_filtered_count,

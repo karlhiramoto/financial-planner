@@ -12,6 +12,7 @@ import csv
 import hashlib
 import html
 import io
+import math
 import re
 import sqlite3
 from datetime import date
@@ -63,6 +64,8 @@ def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
 
     try:
         val = float(s)
+        if not math.isfinite(val):
+            return 0.0
         return -abs(val) if negative else val
     except ValueError:
         return 0.0

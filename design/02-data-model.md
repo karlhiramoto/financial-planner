@@ -3,9 +3,10 @@
 ## 1. SQLite Database (`${PLUGIN_DATA}/ledger.db`)
 
 - Engine: SQLite 3 (WAL journal mode, `PRAGMA foreign_keys = ON`).
-- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 3`):
+- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 4`):
   - Opening an existing **v1** database idempotently runs `ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0` and creates `idx_transactions_category`.
   - Opening an existing **v2** (or pre-existing **v3** missing the column) database idempotently checks `PRAGMA table_info(accounts)` inside `BEGIN IMMEDIATE` and adds `display_name TEXT`, `account_type_locked INTEGER NOT NULL DEFAULT 0`, `institution_locked INTEGER NOT NULL DEFAULT 0`, and `origin_institution_id TEXT` (plain nullable column, no FK cascade) when missing.
+  - Opening an existing **v3** (or older) database idempotently checks `PRAGMA table_info(properties)` and `PRAGMA table_info(mortgages)` inside `BEGIN IMMEDIATE`, creates `property_portals` and `property_ledger_entries` (+ indexes `idx_prop_ledger_prop_month`, `idx_prop_ledger_prop_date`), and adds v4 columns on `properties` (`pm_portal_id`, `hoa_portal_id`, `hoa_name`, `hoa_billing_frequency`, `hoa_paid_by`, `tax_insurance_paid_by`, `statement_match_aliases_json`) and `mortgages` (`portal_id`, `loan_suffix`, `escrow_balance`, `escrow_includes_tax`, `escrow_includes_insurance`, `active`) when missing.
 - Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
 
 ### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
@@ -128,6 +129,21 @@ CREATE TABLE IF NOT EXISTS category_rules (
     enabled INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS property_portals (
+    id TEXT PRIMARY KEY,                     -- slug e.g. 'pm_appfolio_a', 'pm_propertyware_b', 'mtg_servicer_1', 'hoa_oakridge'
+    name TEXT NOT NULL,
+    portal_kind TEXT NOT NULL,               -- property_manager|mortgage_servicer|hoa|tax_authority|insurance|other
+    platform TEXT,                           -- appfolio|propertyware|mortgage_servicer|hoa_portal|other
+    portal_url TEXT NOT NULL,
+    country_group TEXT NOT NULL DEFAULT 'US',
+    require_vpn_match INTEGER NOT NULL DEFAULT 1,
+    parser_hint TEXT NOT NULL DEFAULT 'auto',-- auto|appfolio_pdf|propertyware_pdf|mortgage_pdf|hoa_statement|tax_doc_pdf
+    last_synced_at TEXT,
+    last_sync_status TEXT,
+    notes TEXT,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS properties (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -137,6 +153,13 @@ CREATE TABLE IF NOT EXISTS properties (
     estimated_value REAL NOT NULL DEFAULT 0.0,
     valuation_as_of TEXT,
     property_manager TEXT,                   -- appfolio|propertyware|self|other
+    pm_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    hoa_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    hoa_name TEXT,
+    hoa_billing_frequency TEXT NOT NULL DEFAULT 'monthly', -- monthly|quarterly|semi_annual|annual|none
+    hoa_paid_by TEXT NOT NULL DEFAULT 'auto',              -- auto|owner_direct|property_manager|escrow|none
+    tax_insurance_paid_by TEXT NOT NULL DEFAULT 'auto',    -- auto|escrow|property_manager|owner_direct|mixed
+    statement_match_aliases_json TEXT NOT NULL DEFAULT '[]',
     monthly_rent_target REAL DEFAULT 0.0,
     annual_property_tax REAL DEFAULT 0.0,
     annual_insurance REAL DEFAULT 0.0,
@@ -148,14 +171,20 @@ CREATE TABLE IF NOT EXISTS mortgages (
     id TEXT PRIMARY KEY,
     property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
     servicer TEXT,
+    portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    loan_suffix TEXT,                        -- Masked last-4 only e.g. '...4821' (never full loan number)
     currency TEXT NOT NULL DEFAULT 'USD',
     principal_balance REAL NOT NULL DEFAULT 0.0,
     interest_rate_pct REAL NOT NULL DEFAULT 0.0,
     monthly_pi REAL NOT NULL DEFAULT 0.0,
     monthly_escrow REAL NOT NULL DEFAULT 0.0,
+    escrow_balance REAL,
+    escrow_includes_tax INTEGER NOT NULL DEFAULT 1,
+    escrow_includes_insurance INTEGER NOT NULL DEFAULT 1,
     maturity_date TEXT,                      -- YYYY-MM-DD
     balance_as_of TEXT,
-    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    active INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS property_cashflows (
@@ -178,6 +207,28 @@ CREATE TABLE IF NOT EXISTS property_cashflows (
     source TEXT NOT NULL,
     source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
     UNIQUE(property_id, month, source)
+);
+
+CREATE TABLE IF NOT EXISTS property_ledger_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    mortgage_id TEXT REFERENCES mortgages(id) ON DELETE SET NULL,
+    entry_date TEXT NOT NULL,                -- YYYY-MM-DD
+    period_month TEXT NOT NULL,              -- YYYY-MM
+    entry_type TEXT NOT NULL,                -- mortgage_payment|hoa_dues|hoa_assessment|property_tax|insurance|repair|capex|utility|other_expense|rent_credit
+    currency TEXT NOT NULL DEFAULT 'USD',
+    amount_total REAL NOT NULL,
+    principal_amount REAL NOT NULL DEFAULT 0.0,
+    interest_amount REAL NOT NULL DEFAULT 0.0,
+    escrow_amount REAL NOT NULL DEFAULT 0.0,
+    fee_amount REAL NOT NULL DEFAULT 0.0,
+    ending_balance REAL,
+    payee TEXT,
+    description TEXT,
+    external_ref TEXT NOT NULL,              -- Deterministic SHA-256 hash or statement reference for idempotent dedup
+    source TEXT NOT NULL,                    -- mortgage_pdf|mortgage_csv|hoa_csv|hoa_pdf|manual|bank_tx
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    UNIQUE(property_id, entry_date, entry_type, external_ref)
 );
 
 CREATE TABLE IF NOT EXISTS ingested_documents (
@@ -256,6 +307,8 @@ CREATE INDEX IF NOT EXISTS idx_transactions_account_date ON transactions(account
 CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);
 CREATE INDEX IF NOT EXISTS idx_ingested_docs_hash ON ingested_documents(file_hash_sha256);
 CREATE INDEX IF NOT EXISTS idx_benchmark_symbol_date ON benchmark_prices(symbol, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_month ON property_ledger_entries(property_id, period_month);
+CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_date ON property_ledger_entries(property_id, entry_date);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
     ON accounts(dedup_group)
     WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;
@@ -336,7 +389,7 @@ gdrive_folders:
   # - folder_id: "1AbC..."
   #   label: "Rental Owner Statements"
   #   recursive: true
-  #   parser_hint: "auto"   # auto|appfolio_pdf|propertyware_pdf|broker_csv_ofx|bank_csv_ofx|mortgage_pdf|tax_doc_pdf
+  #   parser_hint: "auto"   # auto|appfolio_pdf|propertyware_pdf|broker_csv_ofx|bank_csv_ofx|mortgage_pdf|hoa_statement|tax_doc_pdf
   #   institution_id: null
   #   property_id: null
 
@@ -372,6 +425,6 @@ Provides an immediately runnable, deterministic fictional household for open-sou
 - **6 fictional institutions** across `US`, `ES`, and `GLOBAL` (`demo_ibkr`, `demo_schwab`, `demo_robinhood`, `demo_us_bank`, `demo_eu_bank`, `demo_gdrive_docs`).
 - **11 accounts** covering `taxable`, `traditional_ira`, `roth_ira`, `eu_pension`, `checking` (USD & EUR), `credit_card`, plus a `dedup_group` primary/shadow fixed-yield note pair.
 - **14 holdings** + **6 open tax lots** (including 2 deliberate unrealized loss lots, 1 short-term concentrated lot, and 1 recent IRA DRIP transaction to prove cross-account wash-sale detection).
-- **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, AppFolio-style cash flows), 1 `self_managed_rental` (EUR) + 3 mortgages with relative maturity dates.
+- **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, AppFolio-style cash flows), 1 `self_managed_rental` (EUR) + 3 mortgages with relative maturity dates + 3 fictional real estate portals (`demo_pm_appfolio`, `demo_mtg_servicer`, `demo_hoa_portal`) linked to `demo_us_rental_1` (`DEMO_SEED_VERSION = 3`).
 - **23 quarterly historical Net Worth snapshots** (+ live computed today point) + **72 monthly benchmark series** (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`) + **90 days of categorized USD/EUR transactions** including paired internal FX transfers.
 - **Seed Versioning & Auto-Refresh (`DEMO_SEED_VERSION`):** `seed_demo_data()` runs atomically inside a cross-process SQLite `BEGIN IMMEDIATE` transaction (`LedgerRepository.immediate_transaction()`) and stamps `PRAGMA user_version` on `demo_ledger.db` with `DEMO_SEED_VERSION` after populating all demo tables (while `clear_all_data()` resets `user_version = 0`). When `activate_demo_mode(reset=False)` / `switch_data_mode("demo")` opens an older (`user_version < DEMO_SEED_VERSION`) or incomplete (empty `accounts`) `demo_ledger.db` (e.g., an earlier Phase 1 seed with `user_version = 0` missing `AGG` / 72-month benchmarks), it automatically re-seeds the isolated demo DB under `BEGIN IMMEDIATE` without touching live `ledger.db` or `profile.yaml`; current or newer demo DBs (`user_version >= DEMO_SEED_VERSION`) preserve customizations across builds sharing `${PLUGIN_DATA}`.

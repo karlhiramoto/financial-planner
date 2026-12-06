@@ -60,6 +60,21 @@ CREATE TABLE IF NOT EXISTS accounts (
     active INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS property_portals (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    portal_kind TEXT NOT NULL,
+    platform TEXT,
+    portal_url TEXT NOT NULL,
+    country_group TEXT NOT NULL DEFAULT 'US',
+    require_vpn_match INTEGER NOT NULL DEFAULT 1,
+    parser_hint TEXT NOT NULL DEFAULT 'auto',
+    last_synced_at TEXT,
+    last_sync_status TEXT,
+    notes TEXT,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS properties (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -69,6 +84,13 @@ CREATE TABLE IF NOT EXISTS properties (
     estimated_value REAL NOT NULL DEFAULT 0.0,
     valuation_as_of TEXT,
     property_manager TEXT,
+    pm_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    hoa_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    hoa_name TEXT,
+    hoa_billing_frequency TEXT NOT NULL DEFAULT 'monthly',
+    hoa_paid_by TEXT NOT NULL DEFAULT 'auto',
+    tax_insurance_paid_by TEXT NOT NULL DEFAULT 'auto',
+    statement_match_aliases_json TEXT NOT NULL DEFAULT '[]',
     monthly_rent_target REAL DEFAULT 0.0,
     annual_property_tax REAL DEFAULT 0.0,
     annual_insurance REAL DEFAULT 0.0,
@@ -154,14 +176,20 @@ CREATE TABLE IF NOT EXISTS mortgages (
     id TEXT PRIMARY KEY,
     property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
     servicer TEXT,
+    portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    loan_suffix TEXT,
     currency TEXT NOT NULL DEFAULT 'USD',
     principal_balance REAL NOT NULL DEFAULT 0.0,
     interest_rate_pct REAL NOT NULL DEFAULT 0.0,
     monthly_pi REAL NOT NULL DEFAULT 0.0,
     monthly_escrow REAL NOT NULL DEFAULT 0.0,
+    escrow_balance REAL,
+    escrow_includes_tax INTEGER NOT NULL DEFAULT 1,
+    escrow_includes_insurance INTEGER NOT NULL DEFAULT 1,
     maturity_date TEXT,
     balance_as_of TEXT,
-    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    active INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS property_cashflows (
@@ -184,6 +212,28 @@ CREATE TABLE IF NOT EXISTS property_cashflows (
     source TEXT NOT NULL,
     source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
     UNIQUE(property_id, month, source)
+);
+
+CREATE TABLE IF NOT EXISTS property_ledger_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    mortgage_id TEXT REFERENCES mortgages(id) ON DELETE SET NULL,
+    entry_date TEXT NOT NULL,
+    period_month TEXT NOT NULL,
+    entry_type TEXT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    amount_total REAL NOT NULL,
+    principal_amount REAL NOT NULL DEFAULT 0.0,
+    interest_amount REAL NOT NULL DEFAULT 0.0,
+    escrow_amount REAL NOT NULL DEFAULT 0.0,
+    fee_amount REAL NOT NULL DEFAULT 0.0,
+    ending_balance REAL,
+    payee TEXT,
+    description TEXT,
+    external_ref TEXT NOT NULL,
+    source TEXT NOT NULL,
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    UNIQUE(property_id, entry_date, entry_type, external_ref)
 );
 
 CREATE TABLE IF NOT EXISTS net_worth_snapshots (
@@ -243,6 +293,8 @@ CREATE INDEX IF NOT EXISTS idx_transactions_account_date ON transactions(account
 CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);
 CREATE INDEX IF NOT EXISTS idx_ingested_docs_hash ON ingested_documents(file_hash_sha256);
 CREATE INDEX IF NOT EXISTS idx_benchmark_symbol_date ON benchmark_prices(symbol, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_month ON property_ledger_entries(property_id, period_month);
+CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_date ON property_ledger_entries(property_id, entry_date);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
     ON accounts(dedup_group)
     WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;

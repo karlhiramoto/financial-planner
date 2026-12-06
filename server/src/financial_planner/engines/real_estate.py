@@ -1,27 +1,40 @@
-"""Deterministic Real Estate Analytics & Mortgage Amortization Engine.
+"""Deterministic Real Estate Analytics, Multi-Year Rollups & Mortgage Amortization Engine.
 
 Implements exact formulas specified in `design/04-financial-engines.md#6`:
 - Strict separation of Primary Residence (`excluded_from_rental_noi: True`) vs. Rental Properties
   (`managed_rental` / `self_managed_rental`)
 - Exact monthly mortgage amortization schedule (`r_m = APR/12`, `I_t = B_{t-1}*r_m`, `P_t = PI - I_t`)
   with 0% APR handling and negative-amortization guard
-- Rental NOI, Net Cash Flow, Cap Rate, LTV, Cash-on-Equity (ROE), DSCR, and clickable PDF provenance
+- Non-double-counting OpEx composition across PM Owner Statements (`property_cashflows`),
+  observed Mortgage/HOA/Direct ledger payments (`property_ledger_entries`), mortgage escrow,
+  and configured recurring estimates
+- Multi-year period filtering (`TTM`, `YTD`, `YYYY`, `ALL`), year-by-year Schedule E–friendly
+  `annual_history` rollups, and tagged bank-transaction reconciliation cross-checks
 """
 
 from __future__ import annotations
 
 import calendar
 import math
+import re
 from datetime import date
 from typing import Any
 
 from ..db.repository import LedgerRepository
 
 VALID_CURRENCIES = {"USD", "EUR"}
+YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+HOA_MIN_MONTHS_BY_FREQ = {
+    "monthly": 1,
+    "quarterly": 3,
+    "semi_annual": 6,
+    "annual": 12,
+    "none": 12,
+}
 ADVISORY_DISCLAIMER = (
-    "Real estate valuations, NOI, Cap Rate, ROE, DSCR, and mortgage payoff schedules are deterministic "
-    "planning estimates based on local statements, property valuations, and cached FX rates — not formal "
-    "appraisals, tax, or investment advice."
+    "Real estate valuations, NOI, Cap Rate, ROE, DSCR, mortgage payoff schedules, and annual "
+    "summaries are deterministic planning estimates based on local statements, property valuations, "
+    "and cached FX rates — not formal appraisals, tax, or investment advice."
 )
 
 
@@ -31,6 +44,12 @@ def _add_months(d: date, months: int) -> date:
     month = (month_idx % 12) + 1
     day = min(d.day, calendar.monthrange(year, month)[1])
     return date(year, month, day)
+
+
+def _month_shift(ym: str, delta_months: int) -> str:
+    yr, mo = int(ym[:4]), int(ym[5:7])
+    idx = (yr * 12 + (mo - 1)) + delta_months
+    return f"{idx // 12:04d}-{(idx % 12) + 1:02d}"
 
 
 def _validate_finite(name: str, value: Any, *, min_val: float | None = None, max_val: float | None = None) -> float:
@@ -55,6 +74,17 @@ def _parse_date(raw: str | date | None) -> date:
         return date.fromisoformat(str(raw).strip()[:10])
     except ValueError as exc:
         raise ValueError(f"Invalid start_date '{raw}'. Expected YYYY-MM-DD.") from exc
+
+
+def _normalize_period(raw: str | None) -> str:
+    if raw is None or not str(raw).strip():
+        return "TTM"
+    cleaned = str(raw).strip().upper()
+    if cleaned in {"TTM", "YTD", "ALL"}:
+        return cleaned
+    if YEAR_RE.match(cleaned):
+        return cleaned
+    raise ValueError(f"Unsupported period '{raw}'. Expected 'TTM', 'YTD', 'ALL', or a 4-digit year (e.g. '2025').")
 
 
 def compute_amortization_schedule(
@@ -179,16 +209,751 @@ def _convert_with_warn(
     return val
 
 
+def _filter_months_for_period(months: list[str], period: str, today: date) -> list[str]:
+    ordered = sorted(set(months), reverse=True)
+    if not ordered:
+        return []
+    if period == "ALL":
+        return ordered
+    if period == "YTD":
+        prefix = f"{today.year:04d}-"
+        return [m for m in ordered if m.startswith(prefix)]
+    if YEAR_RE.match(period):
+        prefix = f"{period}-"
+        return [m for m in ordered if m.startswith(prefix)]
+    # TTM: strict trailing 12-calendar-month window anchored at the latest observed month
+    max_mo = ordered[0]
+    min_mo = _month_shift(max_mo, -11)
+    return [m for m in ordered if min_mo <= m <= max_mo]
+
+
+def _ledger_in_window(
+    entries: list[dict[str, Any]],
+    *,
+    period: str,
+    today: date,
+    anchor_months: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    if not entries:
+        return []
+    if period == "ALL":
+        return list(entries)
+    if period == "YTD":
+        prefix = f"{today.year:04d}-"
+        return [e for e in entries if str(e.get("period_month") or "").startswith(prefix)]
+    if YEAR_RE.match(period):
+        prefix = f"{period}-"
+        return [e for e in entries if str(e.get("period_month") or "").startswith(prefix)]
+    # TTM window: strictly 12 calendar months anchored on latest statement/ledger month
+    if anchor_months:
+        max_mo = max(anchor_months)
+        min_mo = _month_shift(max_mo, -11)
+        return [e for e in entries if min_mo <= str(e.get("period_month") or "") <= max_mo]
+    all_mos = sorted({str(e.get("period_month") or "") for e in entries if e.get("period_month")}, reverse=True)
+    if not all_mos:
+        return []
+    max_mo = all_mos[0]
+    min_mo = _month_shift(max_mo, -11)
+    return [e for e in entries if min_mo <= str(e.get("period_month") or "") <= max_mo]
+
+
+def _bank_txs_in_window(
+    txs: list[dict[str, Any]],
+    *,
+    period: str,
+    today: date,
+    anchor_months: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    if not txs:
+        return []
+    if period == "ALL":
+        return list(txs)
+    if period == "YTD":
+        prefix = f"{today.year:04d}-"
+        return [t for t in txs if str(t.get("booking_date") or "").startswith(prefix)]
+    if YEAR_RE.match(period):
+        prefix = f"{period}-"
+        return [t for t in txs if str(t.get("booking_date") or "").startswith(prefix)]
+    if anchor_months:
+        max_mo = max(anchor_months)
+        min_mo = _month_shift(max_mo, -11)
+        return [t for t in txs if min_mo <= str(t.get("booking_date") or "")[:7] <= max_mo]
+    all_mos = sorted({str(t.get("booking_date") or "")[:7] for t in txs if t.get("booking_date")}, reverse=True)
+    if not all_mos:
+        return []
+    max_mo = all_mos[0]
+    min_mo = _month_shift(max_mo, -11)
+    return [t for t in txs if min_mo <= str(t.get("booking_date") or "")[:7] <= max_mo]
+
+
+_MTG_SOURCE_PRIORITY = {
+    "mortgage_csv": 4,
+    "manual": 3,
+    "browser_download_verified": 3,
+    "gdrive_verified": 3,
+    "local_import_verified": 3,
+    "mortgage_pdf": 2,
+}
+
+
+def _calendar_month_span(months: set[str]) -> int:
+    """Return inclusive calendar-month span between earliest and latest valid `YYYY-MM` strings."""
+    ordinals: list[int] = []
+    for mo in months:
+        s = str(mo or "").strip()
+        if len(s) >= 7 and s[:4].isdigit() and s[4] == "-" and s[5:7].isdigit():
+            m_val = int(s[5:7])
+            if 1 <= m_val <= 12:
+                ordinals.append(int(s[:4]) * 12 + (m_val - 1))
+    if not ordinals:
+        return 0
+    return (max(ordinals) - min(ordinals)) + 1
+
+
+def _dedup_mortgage_ledger_entries(
+    entries: list[dict[str, Any]],
+    *,
+    sole_mortgage_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Deduplicate cross-source overlapping `mortgage_payment` rows (e.g., CSV + PDF) per `(mortgage_id, period_month)`.
+
+    Preserves multiple entries from the *same* source within a month (e.g., regular payment + extra principal curtailment).
+    When `sole_mortgage_id` is supplied (single-mortgage property), empty `mortgage_id` entries group with it.
+    """
+    if not entries:
+        return []
+    mtg_groups: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
+    for e in entries:
+        if str(e.get("entry_type") or "").strip().lower() == "mortgage_payment":
+            raw_mid = str(e.get("mortgage_id") or "").strip()
+            eff_mid = raw_mid or (sole_mortgage_id or "")
+            key = (eff_mid, str(e.get("period_month") or ""))
+            src = str(e.get("source") or "manual").strip().lower()
+            mtg_groups.setdefault(key, {}).setdefault(src, []).append(e)
+
+    winning_source_by_key: dict[tuple[str, str], str] = {}
+    for key, by_src in mtg_groups.items():
+        if len(by_src) <= 1:
+            winning_source_by_key[key] = next(iter(by_src))
+            continue
+
+        def _src_score(src_name: str) -> tuple[int, int, int]:
+            rows = by_src[src_name]
+            has_split = int(
+                any(
+                    (float(r.get("principal_amount") or 0.0) + float(r.get("interest_amount") or 0.0)) > 0.01
+                    for r in rows
+                )
+            )
+            prio = _MTG_SOURCE_PRIORITY.get(src_name, 1)
+            return (prio, has_split, len(rows))
+
+        winning_source_by_key[key] = max(by_src.keys(), key=_src_score)
+
+    out: list[dict[str, Any]] = []
+    for e in entries:
+        if str(e.get("entry_type") or "").strip().lower() == "mortgage_payment":
+            raw_mid = str(e.get("mortgage_id") or "").strip()
+            eff_mid = raw_mid or (sole_mortgage_id or "")
+            key = (eff_mid, str(e.get("period_month") or ""))
+            src = str(e.get("source") or "manual").strip().lower()
+            if winning_source_by_key.get(key) != src:
+                continue
+        out.append(e)
+    return out
+
+
+def _apportion_observed_pi(
+    ann_debt_usd: float,
+    raw_interest_usd: float,
+    raw_principal_usd: float,
+    est_first_year_interest_usd: float,
+    est_first_year_principal_usd: float,
+) -> tuple[float, float]:
+    """Return `(interest_usd, principal_usd)` for observed mortgage P&I, apportioning any unsplit remainder."""
+    raw_split = raw_interest_usd + raw_principal_usd
+    remainder = max(0.0, ann_debt_usd - raw_split)
+    if remainder <= 0.01:
+        if raw_split > 0.01:
+            return (raw_interest_usd, raw_principal_usd)
+        return (0.0, 0.0)
+    est_total = est_first_year_interest_usd + est_first_year_principal_usd
+    if est_total > 0.01:
+        interest_share = est_first_year_interest_usd / est_total
+        return (
+            raw_interest_usd + remainder * interest_share,
+            raw_principal_usd + remainder * (1.0 - interest_share),
+        )
+    if raw_split > 0.01:
+        interest_share = raw_interest_usd / raw_split
+        return (
+            raw_interest_usd + remainder * interest_share,
+            raw_principal_usd + remainder * (1.0 - interest_share),
+        )
+    return (raw_interest_usd, raw_principal_usd)
+
+
+def _compose_rental_metrics(
+    repo: LedgerRepository,
+    prop: dict[str, Any],
+    *,
+    cf_rows_by_month: dict[str, dict[str, Any]],
+    ledger_entries: list[dict[str, Any]],
+    bank_txs: list[dict[str, Any]],
+    prop_annual_pi_usd: float,
+    prop_annual_escrow_usd: float,
+    est_first_year_interest_usd: float,
+    est_first_year_principal_usd: float,
+    escrow_covers_tax: bool = True,
+    escrow_covers_insurance: bool = True,
+    sole_mortgage_id: str | None = None,
+    annualize: bool,
+    warnings: list[str],
+    seen_warnings: set[str],
+    emit_warnings: bool = True,
+) -> dict[str, Any]:
+    """Compose non-double-counting NOI, OpEx, CapEx, Debt Service, and Net Cash Flow for a window."""
+    prop_ccy = str(prop.get("currency") or "USD").upper()
+    tax_ins_mode = str(prop.get("tax_insurance_paid_by") or "auto").strip().lower()
+    hoa_mode = str(prop.get("hoa_paid_by") or "auto").strip().lower()
+    hoa_freq = str(prop.get("hoa_billing_frequency") or "monthly").strip().lower()
+    hoa_min_mo = HOA_MIN_MONTHS_BY_FREQ.get(hoa_freq, 1)
+
+    config_ann_tax_usd = _convert_with_warn(
+        repo,
+        float(prop.get("annual_property_tax") or 0.0),
+        prop_ccy,
+        warnings,
+        seen_warnings,
+    )
+    config_ann_ins_usd = _convert_with_warn(
+        repo,
+        float(prop.get("annual_insurance") or 0.0),
+        prop_ccy,
+        warnings,
+        seen_warnings,
+    )
+    config_ann_tax_ins_usd = config_ann_tax_usd + config_ann_ins_usd
+    config_ann_hoa_usd = _convert_with_warn(
+        repo,
+        12.0 * float(prop.get("monthly_hoa") or 0.0),
+        prop_ccy,
+        warnings,
+        seen_warnings,
+    )
+
+    deduped_ledger = _dedup_mortgage_ledger_entries(ledger_entries, sole_mortgage_id=sole_mortgage_id)
+
+    # Aggregate observed external ledger entries in USD
+    led_mtg_pi = 0.0
+    led_mtg_interest = 0.0
+    led_mtg_principal = 0.0
+    led_mtg_escrow = 0.0
+    led_mtg_fees = 0.0
+    led_mtg_months: set[str] = set()
+    led_hoa_dues = 0.0
+    led_hoa_months: set[str] = set()
+    led_hoa_assessment = 0.0
+    led_direct_tax = 0.0
+    led_direct_ins = 0.0
+    led_direct_repairs = 0.0
+    led_direct_capex = 0.0
+    led_direct_util_other = 0.0
+    led_rent_credit = 0.0
+    observed_ledger_months: set[str] = set()
+    ledger_outflow_sigs: list[tuple[str, float]] = []
+
+    for entry in deduped_ledger:
+        e_ccy = str(entry.get("currency") or prop_ccy).upper()
+        etype = str(entry.get("entry_type") or "").strip().lower()
+        amt_tot = _convert_with_warn(repo, abs(float(entry.get("amount_total") or 0.0)), e_ccy, warnings, seen_warnings)
+        pm = str(entry.get("period_month") or "")
+        if pm:
+            observed_ledger_months.add(pm)
+        if etype != "rent_credit" and amt_tot > 0.01:
+            ledger_outflow_sigs.append((pm, amt_tot))
+
+        if etype == "mortgage_payment":
+            p_usd = _convert_with_warn(repo, max(0.0, float(entry.get("principal_amount") or 0.0)), e_ccy, warnings, seen_warnings)
+            i_usd = _convert_with_warn(repo, max(0.0, float(entry.get("interest_amount") or 0.0)), e_ccy, warnings, seen_warnings)
+            esc_usd = _convert_with_warn(repo, max(0.0, float(entry.get("escrow_amount") or 0.0)), e_ccy, warnings, seen_warnings)
+            fee_usd = _convert_with_warn(repo, max(0.0, float(entry.get("fee_amount") or 0.0)), e_ccy, warnings, seen_warnings)
+            pi_usd = (p_usd + i_usd) if (p_usd + i_usd) > 0.01 else max(0.0, amt_tot - esc_usd - fee_usd)
+            led_mtg_pi += pi_usd
+            led_mtg_principal += p_usd
+            led_mtg_interest += i_usd
+            led_mtg_escrow += esc_usd
+            led_mtg_fees += fee_usd
+            if pm:
+                led_mtg_months.add(pm)
+        elif etype == "hoa_dues":
+            led_hoa_dues += amt_tot
+            if amt_tot > 0.01 and pm:
+                led_hoa_months.add(pm)
+        elif etype == "hoa_assessment":
+            led_hoa_assessment += amt_tot
+        elif etype == "property_tax":
+            led_direct_tax += amt_tot
+        elif etype == "insurance":
+            led_direct_ins += amt_tot
+        elif etype == "repair":
+            led_direct_repairs += amt_tot
+        elif etype == "capex":
+            led_direct_capex += amt_tot
+        elif etype in {"utility", "other_expense"}:
+            led_direct_util_other += amt_tot
+        elif etype == "rent_credit":
+            led_rent_credit += amt_tot
+
+    led_direct_tax_ins = led_direct_tax + led_direct_ins
+    hoa_cycles = len(led_hoa_months) or (1 if led_hoa_dues > 0.01 else 0)
+    window_months = (
+        set(cf_rows_by_month.keys())
+        | observed_ledger_months
+        | {str(t.get("booking_date") or "")[:7] for t in bank_txs if t.get("booking_date")}
+    )
+    calendar_span_months = _calendar_month_span(window_months)
+
+    def _uncovered_escrow_tax_ins(scale: float) -> float:
+        extra = 0.0
+        if not escrow_covers_tax and led_direct_tax <= 0.01 and config_ann_tax_usd > 0.01:
+            extra += config_ann_tax_usd * scale
+        if not escrow_covers_insurance and led_direct_ins <= 0.01 and config_ann_ins_usd > 0.01:
+            extra += config_ann_ins_usd * scale
+        return extra
+
+    if cf_rows_by_month:
+        months_observed = len(cf_rows_by_month)
+        ann_factor = (12.0 / months_observed) if annualize else 1.0
+        lump_denom = max(months_observed, len(observed_ledger_months), calendar_span_months, 12)
+        lump_factor = (12.0 / lump_denom) if annualize else 1.0
+        hoa_denom = max(months_observed, hoa_cycles * hoa_min_mo) if hoa_cycles > 0 else max(months_observed, hoa_min_mo)
+        hoa_factor = (12.0 / hoa_denom) if annualize else 1.0
+        period_scale = 1.0 if annualize else (months_observed / 12.0)
+
+        sum_gross = 0.0
+        sum_vac = 0.0
+        sum_mgmt = 0.0
+        sum_repairs = 0.0
+        sum_pm_tax_ins_hoa = 0.0
+        sum_util = 0.0
+        sum_capex = 0.0
+        sum_pm_debt = 0.0
+        sum_owner_draw = 0.0
+
+        for cf in cf_rows_by_month.values():
+            cf_ccy = str(cf.get("currency") or prop_ccy).upper()
+            sum_gross += _convert_with_warn(repo, float(cf.get("gross_rent") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_vac += _convert_with_warn(repo, float(cf.get("vacancy_loss") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_mgmt += _convert_with_warn(repo, float(cf.get("management_fee") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_repairs += _convert_with_warn(repo, float(cf.get("repairs_maintenance") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_pm_tax_ins_hoa += _convert_with_warn(repo, float(cf.get("taxes_insurance_hoa") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_util += _convert_with_warn(repo, float(cf.get("utilities_other") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_capex += _convert_with_warn(repo, float(cf.get("capex") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_pm_debt += _convert_with_warn(repo, float(cf.get("debt_service") or 0.0), cf_ccy, warnings, seen_warnings)
+            sum_owner_draw += _convert_with_warn(repo, float(cf.get("owner_draw") or 0.0), cf_ccy, warnings, seen_warnings)
+
+        # ── 1. Taxes & Insurance composition (zero double-counting) ──
+        mtg_factor = (12.0 / max(1, len(led_mtg_months))) if annualize else 1.0
+        if tax_ins_mode == "property_manager":
+            ann_tax_ins_usd = sum_pm_tax_ins_hoa * ann_factor + led_direct_tax_ins * lump_factor
+            tax_ins_basis = "pm_statement"
+        elif tax_ins_mode == "escrow":
+            if led_mtg_escrow > 0.01:
+                esc_part = led_mtg_escrow * mtg_factor + _uncovered_escrow_tax_ins(period_scale) + led_direct_tax_ins * lump_factor
+                tax_ins_basis = "observed_escrow"
+            elif prop_annual_escrow_usd > 0.01:
+                esc_part = prop_annual_escrow_usd * period_scale + _uncovered_escrow_tax_ins(period_scale) + led_direct_tax_ins * lump_factor
+                tax_ins_basis = "configured_escrow"
+            elif led_direct_tax > 0.01 or led_direct_ins > 0.01:
+                tax_part = led_direct_tax * lump_factor if led_direct_tax > 0.01 else config_ann_tax_usd * period_scale
+                ins_part = led_direct_ins * lump_factor if led_direct_ins > 0.01 else config_ann_ins_usd * period_scale
+                esc_part = tax_part + ins_part
+                tax_ins_basis = "observed_ledger"
+            else:
+                esc_part = config_ann_tax_ins_usd * period_scale
+                tax_ins_basis = "configured_estimate"
+            extra_pm = sum_pm_tax_ins_hoa * ann_factor if hoa_mode == "property_manager" else 0.0
+            if emit_warnings and sum_pm_tax_ins_hoa > 0.01 and hoa_mode != "property_manager":
+                w = (
+                    f"{prop['name']}: PM statement reported Taxes/Ins/HOA ({sum_pm_tax_ins_hoa:.2f} USD) "
+                    "while tax_insurance_paid_by='escrow'; excluded PM line to avoid double-counting "
+                    "(switch to 'mixed' or hoa_paid_by='property_manager' if both apply)."
+                )
+                if w not in seen_warnings:
+                    seen_warnings.add(w)
+                    warnings.append(w)
+            ann_tax_ins_usd = esc_part + extra_pm
+        elif tax_ins_mode == "owner_direct":
+            if led_direct_tax > 0.01 or led_direct_ins > 0.01:
+                tax_part = led_direct_tax * lump_factor if led_direct_tax > 0.01 else config_ann_tax_usd * period_scale
+                ins_part = led_direct_ins * lump_factor if led_direct_ins > 0.01 else config_ann_ins_usd * period_scale
+                ann_tax_ins_usd = tax_part + ins_part
+                tax_ins_basis = "observed_ledger"
+            else:
+                ann_tax_ins_usd = config_ann_tax_ins_usd * period_scale
+                tax_ins_basis = "configured_estimate"
+            if hoa_mode == "property_manager":
+                ann_tax_ins_usd += sum_pm_tax_ins_hoa * ann_factor
+            elif emit_warnings and sum_pm_tax_ins_hoa > 0.01:
+                w = (
+                    f"{prop['name']}: PM statement reported Taxes/Ins/HOA ({sum_pm_tax_ins_hoa:.2f} USD) "
+                    "while tax_insurance_paid_by='owner_direct'; excluded PM line to avoid double-counting "
+                    "(switch to 'mixed' or hoa_paid_by='property_manager' if both apply)."
+                )
+                if w not in seen_warnings:
+                    seen_warnings.add(w)
+                    warnings.append(w)
+        elif tax_ins_mode == "mixed":
+            esc_part = (
+                led_mtg_escrow * mtg_factor
+                if led_mtg_escrow > 0.01
+                else prop_annual_escrow_usd * period_scale
+            )
+            ann_tax_ins_usd = sum_pm_tax_ins_hoa * ann_factor + esc_part + led_direct_tax_ins * lump_factor
+            tax_ins_basis = "mixed"
+        else:  # "auto" (strictly backward-compatible default!)
+            if sum_pm_tax_ins_hoa > 0.01 and led_mtg_escrow <= 0.01 and led_direct_tax_ins <= 0.01:
+                ann_tax_ins_usd = sum_pm_tax_ins_hoa * ann_factor
+                tax_ins_basis = "pm_statement"
+            elif led_mtg_escrow > 0.01:
+                esc_part = led_mtg_escrow * mtg_factor + _uncovered_escrow_tax_ins(period_scale)
+                ann_tax_ins_usd = sum_pm_tax_ins_hoa * ann_factor + esc_part + led_direct_tax_ins * lump_factor
+                tax_ins_basis = "observed_escrow"
+            elif led_direct_tax_ins > 0.01:
+                if sum_pm_tax_ins_hoa <= 0.01 and prop_annual_escrow_usd > 0.01:
+                    ann_tax_ins_usd = (
+                        prop_annual_escrow_usd * period_scale
+                        + _uncovered_escrow_tax_ins(period_scale)
+                        + led_direct_tax_ins * lump_factor
+                    )
+                    tax_ins_basis = "configured_escrow"
+                elif sum_pm_tax_ins_hoa <= 0.01:
+                    tax_part = led_direct_tax * lump_factor if led_direct_tax > 0.01 else config_ann_tax_usd * period_scale
+                    ins_part = led_direct_ins * lump_factor if led_direct_ins > 0.01 else config_ann_ins_usd * period_scale
+                    ann_tax_ins_usd = tax_part + ins_part
+                    tax_ins_basis = "observed_ledger"
+                else:
+                    ann_tax_ins_usd = sum_pm_tax_ins_hoa * ann_factor + led_direct_tax_ins * lump_factor
+                    tax_ins_basis = "observed_ledger"
+            elif prop_annual_escrow_usd > 0.01:
+                ann_tax_ins_usd = prop_annual_escrow_usd * period_scale + _uncovered_escrow_tax_ins(period_scale)
+                tax_ins_basis = "configured_escrow"
+            elif config_ann_tax_ins_usd > 0.01:
+                ann_tax_ins_usd = config_ann_tax_ins_usd * period_scale
+                tax_ins_basis = "configured_estimate"
+            else:
+                ann_tax_ins_usd = 0.0
+                tax_ins_basis = "none"
+
+        # ── 2. HOA composition (zero double-counting) ──
+        has_observed_hoa = (led_hoa_dues + led_hoa_assessment) > 0.01
+        observed_hoa_usd = led_hoa_dues * hoa_factor + led_hoa_assessment * lump_factor
+        if hoa_mode == "none" or hoa_freq == "none":
+            ann_hoa_usd = observed_hoa_usd if has_observed_hoa else 0.0
+            hoa_basis = "observed_ledger" if has_observed_hoa else "none"
+        elif hoa_mode in {"property_manager", "escrow"}:
+            ann_hoa_usd = observed_hoa_usd if has_observed_hoa else 0.0
+            hoa_basis = "observed_ledger" if has_observed_hoa else hoa_mode
+        elif hoa_mode == "owner_direct":
+            if has_observed_hoa:
+                ann_hoa_usd = observed_hoa_usd
+                hoa_basis = "observed_ledger"
+            elif config_ann_hoa_usd > 0.01:
+                ann_hoa_usd = config_ann_hoa_usd * period_scale
+                hoa_basis = "configured_estimate"
+            else:
+                ann_hoa_usd = 0.0
+                hoa_basis = "none"
+        else:  # "auto"
+            if has_observed_hoa:
+                ann_hoa_usd = observed_hoa_usd
+                hoa_basis = "observed_ledger"
+            elif sum_pm_tax_ins_hoa > 0.01:
+                ann_hoa_usd = 0.0
+                hoa_basis = "pm_statement"
+            elif config_ann_hoa_usd > 0.01:
+                ann_hoa_usd = config_ann_hoa_usd * period_scale
+                hoa_basis = "configured_estimate"
+            else:
+                ann_hoa_usd = 0.0
+                hoa_basis = "none"
+
+        # ── 3. Debt Service (P&I only; Escrow lives in OpEx above) ──
+        if led_mtg_pi > 0.01:
+            ann_debt_usd = led_mtg_pi * mtg_factor
+            ann_interest_usd, ann_principal_usd = _apportion_observed_pi(
+                ann_debt_usd,
+                led_mtg_interest * mtg_factor,
+                led_mtg_principal * mtg_factor,
+                est_first_year_interest_usd,
+                est_first_year_principal_usd,
+            )
+            debt_basis = "observed_ledger"
+        elif sum_pm_debt > 0.01:
+            ann_debt_usd = sum_pm_debt * ann_factor
+            ann_interest_usd, ann_principal_usd = _apportion_observed_pi(
+                ann_debt_usd,
+                0.0,
+                0.0,
+                est_first_year_interest_usd,
+                est_first_year_principal_usd,
+            )
+            debt_basis = "pm_statement"
+        elif prop_annual_pi_usd > 0.01:
+            ann_debt_usd = prop_annual_pi_usd * period_scale
+            ann_interest_usd = est_first_year_interest_usd * period_scale
+            ann_principal_usd = est_first_year_principal_usd * period_scale
+            debt_basis = "mortgage_schedule"
+        else:
+            ann_debt_usd = 0.0
+            ann_interest_usd = 0.0
+            ann_principal_usd = 0.0
+            debt_basis = "free_and_clear"
+
+        ann_gross_usd = sum_gross * ann_factor + led_rent_credit * lump_factor
+        ann_vac_usd = sum_vac * ann_factor
+        ann_mgmt_usd = sum_mgmt * ann_factor
+        ann_repairs_usd = sum_repairs * ann_factor + led_direct_repairs * lump_factor
+        ann_util_usd = sum_util * ann_factor + (led_direct_util_other + led_mtg_fees) * lump_factor
+        ann_opex_usd = ann_vac_usd + ann_mgmt_usd + ann_repairs_usd + ann_tax_ins_usd + ann_hoa_usd + ann_util_usd
+        ann_noi_usd = ann_gross_usd - ann_opex_usd
+        ann_capex_usd = sum_capex * ann_factor + led_direct_capex * lump_factor
+        ann_net_usd = ann_noi_usd - ann_capex_usd - ann_debt_usd
+        ann_owner_draw_usd = sum_owner_draw * ann_factor
+        cashflow_basis = "observed_statements"
+
+    elif bank_txs:
+        months_seen = sorted({str(t["booking_date"])[:7] for t in bank_txs if t.get("booking_date")})
+        months_observed = max(1, len(months_seen))
+        ann_factor = (12.0 / months_observed) if annualize else 1.0
+        lump_denom = max(months_observed, len(observed_ledger_months), calendar_span_months, 12)
+        lump_factor = (12.0 / lump_denom) if annualize else 1.0
+        hoa_denom = max(months_observed, hoa_cycles * hoa_min_mo) if hoa_cycles > 0 else max(months_observed, hoa_min_mo)
+        hoa_factor = (12.0 / hoa_denom) if annualize else 1.0
+        mtg_factor = (12.0 / max(1, len(led_mtg_months))) if annualize else 1.0
+        period_scale = 1.0 if annualize else (months_observed / 12.0)
+
+        # Deduplicate bank property_expense debits that exactly match an observed ledger outflow in the same month
+        remaining_ledger_sigs = list(ledger_outflow_sigs)
+        sum_rent_usd = 0.0
+        sum_exp_usd = 0.0
+        for t in bank_txs:
+            amt_usd = _convert_with_warn(
+                repo,
+                float(t.get("amount_local") or 0.0),
+                str(t.get("currency") or prop_ccy),
+                warnings,
+                seen_warnings,
+            )
+            if str(t["tx_type"]) == "rent" and amt_usd > 0.0:
+                sum_rent_usd += amt_usd
+            elif str(t["tx_type"]) == "property_expense" and amt_usd < 0.0:
+                abs_amt = abs(amt_usd)
+                tx_mo = str(t.get("booking_date") or "")[:7]
+                matched_idx: int | None = None
+                for idx_sig, (sig_mo, sig_amt) in enumerate(remaining_ledger_sigs):
+                    if sig_mo == tx_mo and abs(sig_amt - abs_amt) <= 0.05:
+                        matched_idx = idx_sig
+                        break
+                if matched_idx is not None:
+                    remaining_ledger_sigs.pop(matched_idx)
+                else:
+                    sum_exp_usd += abs_amt
+
+        cashflow_basis = "bank_transactions"
+        ann_gross_usd = sum_rent_usd * ann_factor + led_rent_credit * lump_factor
+        ann_vac_usd = 0.0
+        ann_mgmt_usd = 0.0
+        ann_repairs_usd = led_direct_repairs * lump_factor
+        if led_mtg_escrow > 0.01:
+            ann_tax_ins_usd = led_mtg_escrow * mtg_factor + led_direct_tax_ins * lump_factor
+            tax_ins_basis = "observed_escrow"
+        elif led_direct_tax_ins > 0.01:
+            ann_tax_ins_usd = led_direct_tax_ins * lump_factor
+            tax_ins_basis = "observed_ledger"
+        else:
+            ann_tax_ins_usd = 0.0
+            tax_ins_basis = "bank_transactions"
+
+        if (led_hoa_dues + led_hoa_assessment) > 0.01:
+            ann_hoa_usd = led_hoa_dues * hoa_factor + led_hoa_assessment * lump_factor
+            hoa_basis = "observed_ledger"
+        else:
+            ann_hoa_usd = 0.0
+            hoa_basis = "bank_transactions"
+
+        ann_util_usd = sum_exp_usd * ann_factor + (led_direct_util_other + led_mtg_fees) * lump_factor
+        ann_opex_usd = ann_repairs_usd + ann_tax_ins_usd + ann_hoa_usd + ann_util_usd
+        ann_noi_usd = ann_gross_usd - ann_opex_usd
+        ann_capex_usd = led_direct_capex * lump_factor
+        if led_mtg_pi > 0.01:
+            ann_debt_usd = led_mtg_pi * mtg_factor
+            ann_interest_usd, ann_principal_usd = _apportion_observed_pi(
+                ann_debt_usd,
+                led_mtg_interest * mtg_factor,
+                led_mtg_principal * mtg_factor,
+                est_first_year_interest_usd,
+                est_first_year_principal_usd,
+            )
+            debt_basis = "observed_ledger"
+        elif prop_annual_pi_usd > 0.01:
+            ann_debt_usd = prop_annual_pi_usd * period_scale
+            ann_interest_usd = est_first_year_interest_usd * period_scale
+            ann_principal_usd = est_first_year_principal_usd * period_scale
+            debt_basis = "mortgage_schedule"
+        else:
+            ann_debt_usd = 0.0
+            ann_interest_usd = 0.0
+            ann_principal_usd = 0.0
+            debt_basis = "free_and_clear"
+        ann_net_usd = ann_noi_usd - ann_capex_usd - ann_debt_usd
+        ann_owner_draw_usd = 0.0
+
+    elif not annualize:
+        # Calendar-year actuals (`annual_history`) with ledger entries only — NEVER fabricate target rent or config estimates!
+        cashflow_basis = "observed_ledger"
+        months_observed = len(observed_ledger_months)
+        ann_gross_usd = led_rent_credit
+        ann_vac_usd = 0.0
+        ann_mgmt_usd = 0.0
+        ann_repairs_usd = led_direct_repairs
+        ann_util_usd = led_direct_util_other + led_mtg_fees
+        ann_tax_ins_usd = led_mtg_escrow + led_direct_tax_ins
+        tax_ins_basis = "observed_escrow" if led_mtg_escrow > 0.01 else ("observed_ledger" if led_direct_tax_ins > 0.01 else "none")
+        ann_hoa_usd = led_hoa_dues + led_hoa_assessment
+        hoa_basis = "observed_ledger" if ann_hoa_usd > 0.01 else "none"
+        ann_opex_usd = ann_repairs_usd + ann_tax_ins_usd + ann_hoa_usd + ann_util_usd
+        ann_noi_usd = ann_gross_usd - ann_opex_usd
+        ann_capex_usd = led_direct_capex
+        if led_mtg_pi > 0.01:
+            ann_debt_usd = led_mtg_pi
+            ann_interest_usd, ann_principal_usd = _apportion_observed_pi(
+                ann_debt_usd,
+                led_mtg_interest,
+                led_mtg_principal,
+                est_first_year_interest_usd,
+                est_first_year_principal_usd,
+            )
+            debt_basis = "observed_ledger"
+        else:
+            ann_debt_usd = 0.0
+            ann_interest_usd = 0.0
+            ann_principal_usd = 0.0
+            debt_basis = "free_and_clear"
+        ann_net_usd = ann_noi_usd - ann_capex_usd - ann_debt_usd
+        ann_owner_draw_usd = 0.0
+
+    else:
+        # Estimated targets fallback (annualized KPI view incorporating observed ledger HOA/escrow/mortgage scaled cleanly)
+        cashflow_basis = "estimated_targets"
+        led_span_months = len(observed_ledger_months)
+        months_observed = led_span_months
+        lump_factor = 12.0 / max(led_span_months, calendar_span_months, 12)
+        hoa_denom = max(led_span_months, hoa_cycles * hoa_min_mo, 1)
+        hoa_factor = 12.0 / hoa_denom
+        mtg_factor = (12.0 / max(1, len(led_mtg_months))) if led_mtg_months else 1.0
+
+        ann_gross_usd = _convert_with_warn(
+            repo,
+            12.0 * float(prop.get("monthly_rent_target") or 0.0),
+            prop_ccy,
+            warnings,
+            seen_warnings,
+        )
+        ann_vac_usd = 0.0
+        ann_mgmt_usd = 0.0
+        ann_repairs_usd = led_direct_repairs * lump_factor
+        ann_util_usd = (led_direct_util_other + led_mtg_fees) * lump_factor
+
+        if led_mtg_escrow > 0.01:
+            ann_tax_ins_usd = led_mtg_escrow * mtg_factor + led_direct_tax_ins * lump_factor + _uncovered_escrow_tax_ins(1.0)
+            tax_ins_basis = "observed_escrow"
+        elif tax_ins_mode in {"escrow", "auto", "mixed"} and prop_annual_escrow_usd > 0.01:
+            ann_tax_ins_usd = prop_annual_escrow_usd + led_direct_tax_ins * lump_factor + _uncovered_escrow_tax_ins(1.0)
+            tax_ins_basis = "configured_escrow"
+        elif led_direct_tax > 0.01 or led_direct_ins > 0.01:
+            tax_part = led_direct_tax * lump_factor if led_direct_tax > 0.01 else config_ann_tax_usd
+            ins_part = led_direct_ins * lump_factor if led_direct_ins > 0.01 else config_ann_ins_usd
+            ann_tax_ins_usd = tax_part + ins_part
+            tax_ins_basis = "observed_ledger"
+        else:
+            ann_tax_ins_usd = config_ann_tax_ins_usd
+            tax_ins_basis = "configured_estimate" if config_ann_tax_ins_usd > 0.01 else "none"
+
+        if (led_hoa_dues + led_hoa_assessment) > 0.01:
+            ann_hoa_usd = led_hoa_dues * hoa_factor + led_hoa_assessment * lump_factor
+            hoa_basis = "observed_ledger"
+        elif hoa_mode in {"none", "escrow"} or hoa_freq == "none":
+            ann_hoa_usd = 0.0
+            hoa_basis = hoa_mode if hoa_mode != "auto" else "none"
+        else:
+            ann_hoa_usd = config_ann_hoa_usd
+            hoa_basis = "configured_estimate" if config_ann_hoa_usd > 0.01 else "none"
+
+        ann_opex_usd = ann_repairs_usd + ann_tax_ins_usd + ann_hoa_usd + ann_util_usd
+        ann_noi_usd = ann_gross_usd - ann_opex_usd
+        ann_capex_usd = led_direct_capex * lump_factor
+        if led_mtg_pi > 0.01:
+            ann_debt_usd = led_mtg_pi * mtg_factor
+            ann_interest_usd, ann_principal_usd = _apportion_observed_pi(
+                ann_debt_usd,
+                led_mtg_interest * mtg_factor,
+                led_mtg_principal * mtg_factor,
+                est_first_year_interest_usd,
+                est_first_year_principal_usd,
+            )
+            debt_basis = "observed_ledger"
+        elif prop_annual_pi_usd > 0.01:
+            ann_debt_usd = prop_annual_pi_usd
+            ann_interest_usd = est_first_year_interest_usd
+            ann_principal_usd = est_first_year_principal_usd
+            debt_basis = "mortgage_schedule"
+        else:
+            ann_debt_usd = 0.0
+            ann_interest_usd = 0.0
+            ann_principal_usd = 0.0
+            debt_basis = "free_and_clear"
+        ann_net_usd = ann_noi_usd - ann_capex_usd - ann_debt_usd
+        ann_owner_draw_usd = 0.0
+
+    return {
+        "cashflow_basis": cashflow_basis,
+        "months_observed": months_observed,
+        "gross_rent_usd": ann_gross_usd,
+        "vacancy_loss_usd": ann_vac_usd,
+        "management_fee_usd": ann_mgmt_usd,
+        "repairs_usd": ann_repairs_usd,
+        "taxes_insurance_usd": ann_tax_ins_usd,
+        "hoa_usd": ann_hoa_usd,
+        "utilities_other_usd": ann_util_usd,
+        "operating_expenses_usd": ann_opex_usd,
+        "noi_usd": ann_noi_usd,
+        "capex_usd": ann_capex_usd,
+        "debt_service_usd": ann_debt_usd,
+        "mortgage_interest_usd": ann_interest_usd,
+        "mortgage_principal_usd": ann_principal_usd,
+        "net_cashflow_usd": ann_net_usd,
+        "owner_draw_usd": ann_owner_draw_usd,
+        "tax_insurance_basis": tax_ins_basis,
+        "hoa_basis": hoa_basis,
+        "debt_service_basis": debt_basis,
+    }
+
+
 def get_real_estate_summary(
     repo: LedgerRepository,
     *,
     property_id: str | None = None,
     currency: str = "USD",
+    period: str = "TTM",
 ) -> dict[str, Any]:
-    """Compute primary residence vs. rental portfolio analytics, amortization payoff dates, and PDF provenance."""
+    """Compute primary residence vs. rental portfolio analytics, multi-year rollups, amortization, and provenance."""
     display_currency = str(currency or "USD").strip().upper()
     if display_currency not in VALID_CURRENCIES:
         raise ValueError(f"Unsupported currency '{display_currency}'. Expected one of {sorted(VALID_CURRENCIES)}.")
+    active_period = _normalize_period(period)
+    today = date.today()
 
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     warnings: list[str] = []
@@ -198,14 +963,17 @@ def get_real_estate_summary(
         warnings.append(msg)
         seen_warnings.add(msg)
 
-    properties = repo.list_properties_with_mortgages()
+    all_properties = repo.list_properties_with_mortgages()
+    all_portals = repo.list_property_portals(active_only=True)
+    portal_by_id = {str(pt["id"]): pt for pt in all_portals}
+
+    properties = all_properties
     if property_id is not None:
         cleaned_pid = str(property_id).strip()
-        properties = [p for p in properties if p["id"] == cleaned_pid]
+        properties = [p for p in all_properties if p["id"] == cleaned_pid]
         if not properties:
             warnings.append(f"Property '{cleaned_pid}' not found in active properties.")
 
-    # Load all property_cashflows with ingested_documents provenance
     with repo.connect() as conn:
         cf_rows = [
             dict(r)
@@ -218,6 +986,7 @@ def get_real_estate_summary(
                 """
             ).fetchall()
         ]
+        ledger_rows = repo.list_property_ledger_entries(conn=conn)
         bank_prop_rows = [
             dict(r)
             for r in conn.execute(
@@ -236,15 +1005,61 @@ def get_real_estate_summary(
         ]
 
     cfs_by_prop: dict[str, list[dict[str, Any]]] = {}
+    all_years_set: set[int] = set()
     for row in cf_rows:
         cfs_by_prop.setdefault(str(row["property_id"]), []).append(row)
+
+    ledger_by_prop: dict[str, list[dict[str, Any]]] = {}
+    for row in ledger_rows:
+        ledger_by_prop.setdefault(str(row["property_id"]), []).append(row)
 
     bank_txs_by_prop: dict[str, list[dict[str, Any]]] = {}
     for row in bank_prop_rows:
         bank_txs_by_prop.setdefault(str(row["property_id"]), []).append(row)
 
+    # Build enriched portal list showing 1-to-many linked properties and mortgages
+    portal_linked_props: dict[str, list[dict[str, str]]] = {pid: [] for pid in portal_by_id}
+    portal_linked_mtgs: dict[str, list[str]] = {pid: [] for pid in portal_by_id}
+    for p in all_properties:
+        p_ref = {"id": str(p["id"]), "name": str(p["name"])}
+        for fk_col in ("pm_portal_id", "hoa_portal_id"):
+            fk = p.get(fk_col)
+            if fk and str(fk) in portal_linked_props:
+                if not any(x["id"] == p_ref["id"] for x in portal_linked_props[str(fk)]):
+                    portal_linked_props[str(fk)].append(p_ref)
+        for m in p.get("mortgages") or []:
+            mfk = m.get("portal_id")
+            if mfk and str(mfk) in portal_linked_mtgs:
+                portal_linked_mtgs[str(mfk)].append(str(m["id"]))
+                if not any(x["id"] == p_ref["id"] for x in portal_linked_props[str(mfk)]):
+                    portal_linked_props[str(mfk)].append(p_ref)
+
+    portals_out: list[dict[str, Any]] = []
+    for pt in all_portals:
+        ptid = str(pt["id"])
+        linked_p = portal_linked_props.get(ptid, [])
+        portals_out.append(
+            {
+                "id": ptid,
+                "name": str(pt["name"]),
+                "portal_kind": str(pt["portal_kind"]),
+                "platform": pt.get("platform"),
+                "portal_url": str(pt["portal_url"]),
+                "country_group": str(pt.get("country_group") or "US"),
+                "require_vpn_match": bool(pt.get("require_vpn_match", True)),
+                "parser_hint": str(pt.get("parser_hint") or "auto"),
+                "last_synced_at": pt.get("last_synced_at"),
+                "last_sync_status": pt.get("last_sync_status"),
+                "notes": pt.get("notes"),
+                "linked_property_ids": [x["id"] for x in linked_p],
+                "linked_property_names": [x["name"] for x in linked_p],
+                "linked_mortgage_ids": portal_linked_mtgs.get(ptid, []),
+            }
+        )
+
     primary_residences: list[dict[str, Any]] = []
     rentals: list[dict[str, Any]] = []
+    portfolio_annual_agg: dict[int, dict[str, Any]] = {}
 
     total_re_value_usd = 0.0
     total_mortgage_debt_usd = 0.0
@@ -254,6 +1069,7 @@ def get_real_estate_summary(
     rental_annual_noi_usd = 0.0
     rental_annual_debt_service_usd = 0.0
     rental_annual_net_cashflow_usd = 0.0
+    rental_annual_principal_usd = 0.0
 
     for prop in properties:
         pid = str(prop["id"])
@@ -265,13 +1081,25 @@ def get_real_estate_summary(
         mortgages_out: list[dict[str, Any]] = []
         prop_debt_usd = 0.0
         prop_annual_pi_usd = 0.0
+        prop_annual_escrow_usd = 0.0
+        est_fy_interest_usd = 0.0
+        est_fy_principal_usd = 0.0
+
         for m in prop.get("mortgages") or []:
             m_ccy = str(m.get("currency") or prop_ccy).upper()
             m_bal_local = float(m.get("principal_balance") or 0.0)
             m_pi_local = float(m.get("monthly_pi") or 0.0)
+            m_esc_local = float(m.get("monthly_escrow") or 0.0)
             m_rate = float(m.get("interest_rate_pct") or 0.0)
             m_bal_usd = _convert_with_warn(repo, m_bal_local, m_ccy, warnings, seen_warnings)
             m_pi_usd = _convert_with_warn(repo, m_pi_local, m_ccy, warnings, seen_warnings)
+            m_esc_usd = _convert_with_warn(repo, m_esc_local, m_ccy, warnings, seen_warnings)
+            m_esc_bal_local = m.get("escrow_balance")
+            m_esc_bal_usd = (
+                round(_convert_with_warn(repo, float(m_esc_bal_local), m_ccy, warnings, seen_warnings), 2)
+                if m_esc_bal_local is not None
+                else None
+            )
 
             amort = compute_amortization_schedule(
                 m_bal_local,
@@ -294,17 +1122,47 @@ def get_real_estate_summary(
             prop_debt_usd += m_bal_usd
             if m_bal_local > 0.01:
                 prop_annual_pi_usd += 12.0 * m_pi_usd
+                prop_annual_escrow_usd += 12.0 * m_esc_usd
+                first_12 = amort["schedule"][:12]
+                if first_12:
+                    est_fy_interest_usd += _convert_with_warn(
+                        repo,
+                        sum(float(s["interest"]) for s in first_12),
+                        m_ccy,
+                        warnings,
+                        seen_warnings,
+                    )
+                    est_fy_principal_usd += _convert_with_warn(
+                        repo,
+                        sum(float(s["principal"]) for s in first_12),
+                        m_ccy,
+                        warnings,
+                        seen_warnings,
+                    )
+
+            m_portal = portal_by_id.get(str(m.get("portal_id") or ""))
             mortgages_out.append(
                 {
                     "id": str(m["id"]),
                     "servicer": m.get("servicer"),
+                    "portal_id": m.get("portal_id"),
+                    "portal_name": m_portal["name"] if m_portal else None,
+                    "portal_url": m_portal["portal_url"] if m_portal else None,
+                    "loan_suffix": m.get("loan_suffix"),
                     "currency": m_ccy,
                     "principal_balance_local": round(m_bal_local, 2),
                     "principal_balance_usd": round(m_bal_usd, 2),
                     "interest_rate_pct": round(m_rate, 4),
                     "monthly_pi_local": round(m_pi_local, 2),
                     "monthly_pi_usd": round(m_pi_usd, 2),
+                    "monthly_escrow_local": round(m_esc_local, 2),
+                    "monthly_escrow_usd": round(m_esc_usd, 2),
+                    "escrow_balance_local": round(float(m_esc_bal_local), 2) if m_esc_bal_local is not None else None,
+                    "escrow_balance_usd": m_esc_bal_usd,
+                    "escrow_includes_tax": bool(m.get("escrow_includes_tax", True)),
+                    "escrow_includes_insurance": bool(m.get("escrow_includes_insurance", True)),
                     "maturity_date": m.get("maturity_date"),
+                    "balance_as_of": m.get("balance_as_of"),
                     "projected_payoff_date": amort["projected_payoff_date"],
                     "months_remaining": amort["months_remaining"],
                     "total_interest_remaining_usd": tot_int_usd,
@@ -318,15 +1176,43 @@ def get_real_estate_summary(
         total_mortgage_debt_usd += prop_debt_usd
 
         role = str(prop.get("property_role") or "managed_rental").strip().lower()
+        pm_portal = portal_by_id.get(str(prop.get("pm_portal_id") or ""))
+        hoa_portal = portal_by_id.get(str(prop.get("hoa_portal_id") or ""))
+
+        active_mtgs = [m for m in (prop.get("mortgages") or []) if float(m.get("principal_balance") or 0.0) > 0.01]
+        escrowed_mtgs = [m for m in active_mtgs if float(m.get("monthly_escrow") or 0.0) > 0.01]
+        escrow_flag_pool = escrowed_mtgs or active_mtgs
+        escrow_covers_tax = (
+            any(bool(m.get("escrow_includes_tax", True)) for m in escrow_flag_pool) if escrow_flag_pool else True
+        )
+        escrow_covers_insurance = (
+            any(bool(m.get("escrow_includes_insurance", True)) for m in escrow_flag_pool) if escrow_flag_pool else True
+        )
 
         # ── Primary Residence (STRICTLY excluded from rental NOI / Cap Rate / ROE / DSCR) ──
         if role == "primary_residence":
-            carrying_local = (
-                float(prop.get("annual_property_tax") or 0.0)
-                + float(prop.get("annual_insurance") or 0.0)
-                + 12.0 * float(prop.get("monthly_hoa") or 0.0)
+            p_tax_local = float(prop.get("annual_property_tax") or 0.0)
+            p_ins_local = float(prop.get("annual_insurance") or 0.0)
+            p_hoa_mode = str(prop.get("hoa_paid_by") or "auto").strip().lower()
+            p_hoa_freq = str(prop.get("hoa_billing_frequency") or "monthly").strip().lower()
+            p_hoa_local = (
+                0.0
+                if (p_hoa_mode in {"none", "escrow"} or p_hoa_freq == "none")
+                else 12.0 * float(prop.get("monthly_hoa") or 0.0)
             )
-            carrying_usd = _convert_with_warn(repo, carrying_local, prop_ccy, warnings, seen_warnings) + prop_annual_pi_usd
+            p_mode = str(prop.get("tax_insurance_paid_by") or "auto").strip().lower()
+            if p_mode in {"escrow", "auto"} and prop_annual_escrow_usd > 0.01:
+                uncovered_local = (0.0 if escrow_covers_tax else p_tax_local) + (
+                    0.0 if escrow_covers_insurance else p_ins_local
+                )
+                carrying_usd = (
+                    _convert_with_warn(repo, p_hoa_local + uncovered_local, prop_ccy, warnings, seen_warnings)
+                    + prop_annual_escrow_usd
+                    + prop_annual_pi_usd
+                )
+            else:
+                carrying_local = p_tax_local + p_ins_local + p_hoa_local
+                carrying_usd = _convert_with_warn(repo, carrying_local, prop_ccy, warnings, seen_warnings) + prop_annual_pi_usd
             primary_equity_usd += equity_usd
             primary_residences.append(
                 {
@@ -337,9 +1223,20 @@ def get_real_estate_summary(
                     "currency": prop_ccy,
                     "estimated_value_local": round(est_val_local, 2),
                     "estimated_value_usd": round(est_val_usd, 2),
+                    "valuation_as_of": prop.get("valuation_as_of"),
                     "mortgage_balance_usd": round(prop_debt_usd, 2),
                     "equity_usd": round(equity_usd, 2),
                     "ltv_pct": round(ltv_pct, 2),
+                    "annual_property_tax": round(float(prop.get("annual_property_tax") or 0.0), 2),
+                    "annual_insurance": round(float(prop.get("annual_insurance") or 0.0), 2),
+                    "monthly_hoa": round(float(prop.get("monthly_hoa") or 0.0), 2),
+                    "hoa_portal_id": prop.get("hoa_portal_id"),
+                    "hoa_portal_url": hoa_portal["portal_url"] if hoa_portal else None,
+                    "hoa_name": prop.get("hoa_name"),
+                    "hoa_billing_frequency": str(prop.get("hoa_billing_frequency") or "monthly"),
+                    "hoa_paid_by": str(prop.get("hoa_paid_by") or "auto"),
+                    "tax_insurance_paid_by": str(prop.get("tax_insurance_paid_by") or "auto"),
+                    "statement_match_aliases": list(prop.get("statement_match_aliases") or []),
                     "annual_carrying_cost_usd": round(carrying_usd, 2),
                     "mortgages": mortgages_out,
                     "excluded_from_rental_noi": True,
@@ -348,127 +1245,301 @@ def get_real_estate_summary(
             continue
 
         # ── Rental Properties (`managed_rental` / `self_managed_rental`) ──
-        prop_cfs = cfs_by_prop.get(pid, [])
-        prop_bank_txs = bank_txs_by_prop.get(pid, [])
+        prop_cfs_all = cfs_by_prop.get(pid, [])
+        prop_ledger_all = ledger_by_prop.get(pid, [])
+        prop_bank_all = bank_txs_by_prop.get(pid, [])
+
+        # Deduplicate PM cashflows to latest row per YYYY-MM
+        cf_all_by_month: dict[str, dict[str, Any]] = {}
+        for cf in prop_cfs_all:
+            mo = str(cf["month"])
+            if mo not in cf_all_by_month:
+                cf_all_by_month[mo] = cf
+
+        all_prop_months = sorted(
+            {
+                *cf_all_by_month.keys(),
+                *(str(e.get("period_month") or "") for e in prop_ledger_all if e.get("period_month")),
+                *(str(t.get("booking_date") or "")[:7] for t in prop_bank_all if t.get("booking_date")),
+            },
+            reverse=True,
+        )
+        ttm_anchor = all_prop_months if (active_period == "TTM" and all_prop_months) else None
+        if ttm_anchor:
+            ttm_max = ttm_anchor[0]
+            ttm_min = _month_shift(ttm_max, -11)
+            selected_cf_months = sorted(
+                (mo for mo in cf_all_by_month if ttm_min <= mo <= ttm_max),
+                reverse=True,
+            )
+        else:
+            selected_cf_months = _filter_months_for_period(list(cf_all_by_month.keys()), active_period, today)
+        selected_cf_by_month = {mo: cf_all_by_month[mo] for mo in selected_cf_months}
+        selected_ledger = _ledger_in_window(
+            prop_ledger_all,
+            period=active_period,
+            today=today,
+            anchor_months=ttm_anchor,
+        )
+        selected_bank = _bank_txs_in_window(
+            prop_bank_all,
+            period=active_period,
+            today=today,
+            anchor_months=ttm_anchor,
+        )
+
+        # Build recent_statements list (capped at 24 most recent rows in selected period for payload compactness)
         recent_statements: list[dict[str, Any]] = []
+        for mo in selected_cf_months[:24]:
+            cf = selected_cf_by_month[mo]
+            cf_ccy = str(cf.get("currency") or prop_ccy).upper()
+            gross_u = _convert_with_warn(repo, float(cf.get("gross_rent") or 0.0), cf_ccy, warnings, seen_warnings)
+            vac_u = _convert_with_warn(repo, float(cf.get("vacancy_loss") or 0.0), cf_ccy, warnings, seen_warnings)
+            mgmt_u = _convert_with_warn(repo, float(cf.get("management_fee") or 0.0), cf_ccy, warnings, seen_warnings)
+            rep_u = _convert_with_warn(repo, float(cf.get("repairs_maintenance") or 0.0), cf_ccy, warnings, seen_warnings)
+            tih_u = _convert_with_warn(repo, float(cf.get("taxes_insurance_hoa") or 0.0), cf_ccy, warnings, seen_warnings)
+            util_u = _convert_with_warn(repo, float(cf.get("utilities_other") or 0.0), cf_ccy, warnings, seen_warnings)
+            capex_u = _convert_with_warn(repo, float(cf.get("capex") or 0.0), cf_ccy, warnings, seen_warnings)
+            debt_u = _convert_with_warn(repo, float(cf.get("debt_service") or 0.0), cf_ccy, warnings, seen_warnings)
+            draw_u = _convert_with_warn(repo, float(cf.get("owner_draw") or 0.0), cf_ccy, warnings, seen_warnings)
+            opex_u = vac_u + mgmt_u + rep_u + tih_u + util_u
+            chk_ok = bool(cf.get("checksum_verified"))
+            if not chk_ok:
+                w = f"{prop['name']} ({mo}): owner statement reserve checksum not verified."
+                if w not in seen_warnings:
+                    seen_warnings.add(w)
+                    warnings.append(w)
+            recent_statements.append(
+                {
+                    "month": mo,
+                    "source": str(cf.get("source") or "manual"),
+                    "gross_rent": round(gross_u, 2),
+                    "noi": round(gross_u - opex_u, 2),
+                    "net_cashflow": round(gross_u - opex_u - capex_u - debt_u, 2),
+                    "owner_draw": round(draw_u, 2),
+                    "checksum_verified": chk_ok,
+                    "source_document_id": cf.get("source_document_id"),
+                    "filename": cf.get("doc_filename"),
+                    "source_url": cf.get("doc_source_url"),
+                }
+            )
 
-        if prop_cfs:
-            # Deduplicate to latest row per month, trailing up to 12 distinct months
-            by_month: dict[str, dict[str, Any]] = {}
-            for cf in prop_cfs:
-                mo = str(cf["month"])
-                if mo not in by_month:
-                    by_month[mo] = cf
-            trailing_months = sorted(by_month.keys(), reverse=True)[:12]
-            months_observed = len(trailing_months)
-            ann_factor = 12.0 / months_observed
+        sole_mtg_id = str(active_mtgs[0]["id"]) if len(active_mtgs) == 1 else None
+        metrics = _compose_rental_metrics(
+            repo,
+            prop,
+            cf_rows_by_month=selected_cf_by_month,
+            ledger_entries=selected_ledger,
+            bank_txs=selected_bank,
+            prop_annual_pi_usd=prop_annual_pi_usd,
+            prop_annual_escrow_usd=prop_annual_escrow_usd,
+            est_first_year_interest_usd=est_fy_interest_usd,
+            est_first_year_principal_usd=est_fy_principal_usd,
+            escrow_covers_tax=escrow_covers_tax,
+            escrow_covers_insurance=escrow_covers_insurance,
+            sole_mortgage_id=sole_mtg_id,
+            annualize=True,
+            warnings=warnings,
+            seen_warnings=seen_warnings,
+            emit_warnings=True,
+        )
 
-            sum_gross_usd = 0.0
-            sum_opex_usd = 0.0
-            sum_capex_usd = 0.0
-            sum_debt_usd = 0.0
-            for mo in trailing_months:
-                cf = by_month[mo]
-                cf_ccy = str(cf.get("currency") or prop_ccy).upper()
-                gross = float(cf.get("gross_rent") or 0.0)
-                vac = float(cf.get("vacancy_loss") or 0.0)
-                mgmt = float(cf.get("management_fee") or 0.0)
-                repairs = float(cf.get("repairs_maintenance") or 0.0)
-                capex_v = float(cf.get("capex") or 0.0)
-                tax_ins = float(cf.get("taxes_insurance_hoa") or 0.0)
-                util = float(cf.get("utilities_other") or 0.0)
-                debt_v = float(cf.get("debt_service") or 0.0)
-                opex = vac + mgmt + repairs + tax_ins + util
-                noi_local = gross - opex
-                net_local = noi_local - capex_v - debt_v
+        # Multi-Year Annual Rollups (exact calendar-year actuals, never extrapolated)
+        prop_years = sorted(
+            {
+                *(int(mo[:4]) for mo in cf_all_by_month if len(mo) >= 4 and mo[:4].isdigit()),
+                *(
+                    int(str(e["period_month"])[:4])
+                    for e in prop_ledger_all
+                    if len(str(e.get("period_month") or "")) >= 4 and str(e["period_month"])[:4].isdigit()
+                ),
+                *(
+                    int(str(t["booking_date"])[:4])
+                    for t in prop_bank_all
+                    if len(str(t.get("booking_date") or "")) >= 4 and str(t["booking_date"])[:4].isdigit()
+                ),
+            },
+            reverse=True,
+        )
+        all_years_set.update(prop_years)
+        annual_history: list[dict[str, Any]] = []
+        for yr in prop_years:
+            yr_str = f"{yr:04d}-"
+            yr_cfs = {mo: cf for mo, cf in cf_all_by_month.items() if mo.startswith(yr_str)}
+            yr_led = [e for e in prop_ledger_all if str(e.get("period_month") or "").startswith(yr_str)]
+            yr_bank = [t for t in prop_bank_all if str(t.get("booking_date") or "").startswith(yr_str)]
+            if not yr_cfs and not yr_led and not yr_bank:
+                continue
+            yr_m = _compose_rental_metrics(
+                repo,
+                prop,
+                cf_rows_by_month=yr_cfs,
+                ledger_entries=yr_led,
+                bank_txs=yr_bank,
+                prop_annual_pi_usd=prop_annual_pi_usd,
+                prop_annual_escrow_usd=prop_annual_escrow_usd,
+                est_first_year_interest_usd=est_fy_interest_usd,
+                est_first_year_principal_usd=est_fy_principal_usd,
+                escrow_covers_tax=escrow_covers_tax,
+                escrow_covers_insurance=escrow_covers_insurance,
+                sole_mortgage_id=sole_mtg_id,
+                annualize=False,
+                warnings=warnings,
+                seen_warnings=seen_warnings,
+                emit_warnings=False,
+            )
+            yr_cap = (yr_m["noi_usd"] / est_val_usd * 100.0) if est_val_usd > 0.0 else None
+            yr_roe = (yr_m["net_cashflow_usd"] / equity_usd * 100.0) if equity_usd > 0.0 else None
+            annual_history.append(
+                {
+                    "year": yr,
+                    "months_observed": int(yr_m["months_observed"]),
+                    "gross_rent_usd": round(yr_m["gross_rent_usd"], 2),
+                    "management_fee_usd": round(yr_m["management_fee_usd"], 2),
+                    "repairs_usd": round(yr_m["repairs_usd"], 2),
+                    "taxes_insurance_usd": round(yr_m["taxes_insurance_usd"], 2),
+                    "hoa_usd": round(yr_m["hoa_usd"], 2),
+                    "utilities_other_usd": round(yr_m["utilities_other_usd"], 2),
+                    "operating_expenses_usd": round(yr_m["operating_expenses_usd"], 2),
+                    "noi_usd": round(yr_m["noi_usd"], 2),
+                    "capex_usd": round(yr_m["capex_usd"], 2),
+                    "debt_service_usd": round(yr_m["debt_service_usd"], 2),
+                    "mortgage_interest_usd": round(yr_m["mortgage_interest_usd"], 2),
+                    "mortgage_principal_usd": round(yr_m["mortgage_principal_usd"], 2),
+                    "owner_draw_usd": round(yr_m["owner_draw_usd"], 2),
+                    "net_cashflow_usd": round(yr_m["net_cashflow_usd"], 2),
+                    "cap_rate_pct": round(yr_cap, 2) if yr_cap is not None else None,
+                    "roe_pct": round(yr_roe, 2) if yr_roe is not None else None,
+                }
+            )
+            p_yr = portfolio_annual_agg.setdefault(
+                yr,
+                {
+                    "year": yr,
+                    "gross_rent_usd": 0.0,
+                    "operating_expenses_usd": 0.0,
+                    "noi_usd": 0.0,
+                    "capex_usd": 0.0,
+                    "debt_service_usd": 0.0,
+                    "mortgage_interest_usd": 0.0,
+                    "mortgage_principal_usd": 0.0,
+                    "net_cashflow_usd": 0.0,
+                },
+            )
+            p_yr["gross_rent_usd"] += yr_m["gross_rent_usd"]
+            p_yr["operating_expenses_usd"] += yr_m["operating_expenses_usd"]
+            p_yr["noi_usd"] += yr_m["noi_usd"]
+            p_yr["capex_usd"] += yr_m["capex_usd"]
+            p_yr["debt_service_usd"] += yr_m["debt_service_usd"]
+            p_yr["mortgage_interest_usd"] += yr_m["mortgage_interest_usd"]
+            p_yr["mortgage_principal_usd"] += yr_m["mortgage_principal_usd"]
+            p_yr["net_cashflow_usd"] += yr_m["net_cashflow_usd"]
 
-                gross_usd = _convert_with_warn(repo, gross, cf_ccy, warnings, seen_warnings)
-                opex_usd = _convert_with_warn(repo, opex, cf_ccy, warnings, seen_warnings)
-                capex_usd = _convert_with_warn(repo, capex_v, cf_ccy, warnings, seen_warnings)
-                debt_usd = _convert_with_warn(repo, debt_v, cf_ccy, warnings, seen_warnings)
+        # Recent ledger entries (capped at 40 in selected period for UI & 1 MiB safety)
+        recent_ledger_entries = [
+            {
+                "id": int(e["id"]),
+                "mortgage_id": e.get("mortgage_id"),
+                "entry_date": str(e["entry_date"]),
+                "period_month": str(e["period_month"]),
+                "entry_type": str(e["entry_type"]),
+                "currency": str(e.get("currency") or prop_ccy).upper(),
+                "amount_total": round(float(e.get("amount_total") or 0.0), 2),
+                "amount_usd": round(
+                    _convert_with_warn(
+                        repo,
+                        float(e.get("amount_total") or 0.0),
+                        str(e.get("currency") or prop_ccy),
+                        warnings,
+                        seen_warnings,
+                    ),
+                    2,
+                ),
+                "principal_amount": round(float(e.get("principal_amount") or 0.0), 2),
+                "interest_amount": round(float(e.get("interest_amount") or 0.0), 2),
+                "escrow_amount": round(float(e.get("escrow_amount") or 0.0), 2),
+                "fee_amount": round(float(e.get("fee_amount") or 0.0), 2),
+                "ending_balance": round(float(e["ending_balance"]), 2) if e.get("ending_balance") is not None else None,
+                "payee": e.get("payee"),
+                "description": e.get("description"),
+                "source": str(e.get("source") or "manual"),
+                "source_document_id": e.get("source_document_id"),
+                "filename": e.get("doc_filename"),
+                "source_url": e.get("doc_source_url"),
+            }
+            for e in selected_ledger[:40]
+        ]
 
-                sum_gross_usd += gross_usd
-                sum_opex_usd += opex_usd
-                sum_capex_usd += capex_usd
-                sum_debt_usd += debt_usd
-
-                chk_ok = bool(cf.get("checksum_verified"))
-                if not chk_ok:
-                    w = f"{prop['name']} ({mo}): owner statement reserve checksum not verified."
-                    if w not in seen_warnings:
-                        seen_warnings.add(w)
-                        warnings.append(w)
-
-                recent_statements.append(
-                    {
-                        "month": mo,
-                        "source": str(cf.get("source") or "manual"),
-                        "gross_rent": round(gross_usd, 2),
-                        "noi": round(gross_usd - opex_usd, 2),
-                        "net_cashflow": round(gross_usd - opex_usd - capex_usd - debt_usd, 2),
-                        "checksum_verified": chk_ok,
-                        "source_document_id": cf.get("source_document_id"),
-                        "filename": cf.get("doc_filename"),
-                        "source_url": cf.get("doc_source_url"),
-                    }
-                )
-
-            cashflow_basis = "observed_statements"
-            ann_gross_usd = sum_gross_usd * ann_factor
-            ann_opex_usd = sum_opex_usd * ann_factor
-            ann_noi_usd = ann_gross_usd - ann_opex_usd
-            ann_capex_usd = sum_capex_usd * ann_factor
-            ann_debt_usd = (sum_debt_usd * ann_factor) if sum_debt_usd > 0.01 else prop_annual_pi_usd
-            ann_net_usd = ann_noi_usd - ann_capex_usd - ann_debt_usd
-
-        elif prop_bank_txs:
-            months_seen = sorted({str(t["booking_date"])[:7] for t in prop_bank_txs}, reverse=True)[:12]
-            month_set = set(months_seen)
-            months_observed = max(1, len(months_seen))
-            ann_factor = 12.0 / months_observed
-            sum_rent_usd = 0.0
-            sum_exp_usd = 0.0
-            for t in prop_bank_txs:
-                if str(t["booking_date"])[:7] not in month_set:
-                    continue
-                amt_usd = _convert_with_warn(
+        # Bank-transaction reconciliation cross-check (never double-counts into NOI!)
+        bank_reconciliation: dict[str, Any] | None = None
+        if selected_bank and (selected_cf_by_month or selected_ledger):
+            deduped_selected_ledger = _dedup_mortgage_ledger_entries(selected_ledger, sole_mortgage_id=sole_mtg_id)
+            bank_inflow_usd = 0.0
+            bank_outflow_usd = 0.0
+            for t in selected_bank:
+                amt_u = _convert_with_warn(
                     repo,
                     float(t.get("amount_local") or 0.0),
                     str(t.get("currency") or prop_ccy),
                     warnings,
                     seen_warnings,
                 )
-                if str(t["tx_type"]) == "rent" and amt_usd > 0.0:
-                    sum_rent_usd += amt_usd
-                elif str(t["tx_type"]) == "property_expense" and amt_usd < 0.0:
-                    sum_exp_usd += abs(amt_usd)
+                if str(t["tx_type"]) == "rent" and amt_u > 0.0:
+                    bank_inflow_usd += amt_u
+                elif str(t["tx_type"]) == "property_expense" and amt_u < 0.0:
+                    bank_outflow_usd += abs(amt_u)
 
-            cashflow_basis = "bank_transactions"
-            ann_gross_usd = sum_rent_usd * ann_factor
-            ann_opex_usd = sum_exp_usd * ann_factor
-            ann_noi_usd = ann_gross_usd - ann_opex_usd
-            ann_capex_usd = 0.0
-            ann_debt_usd = prop_annual_pi_usd
-            ann_net_usd = ann_noi_usd - ann_debt_usd
-
-        else:
-            cashflow_basis = "estimated_targets"
-            months_observed = 0
-            ann_gross_local = 12.0 * float(prop.get("monthly_rent_target") or 0.0)
-            ann_opex_local = (
-                float(prop.get("annual_property_tax") or 0.0)
-                + float(prop.get("annual_insurance") or 0.0)
-                + 12.0 * float(prop.get("monthly_hoa") or 0.0)
+            pm_draws_period_usd = sum(
+                _convert_with_warn(
+                    repo,
+                    float(cf.get("owner_draw") or 0.0),
+                    str(cf.get("currency") or prop_ccy),
+                    warnings,
+                    seen_warnings,
+                )
+                for cf in selected_cf_by_month.values()
             )
-            ann_gross_usd = _convert_with_warn(repo, ann_gross_local, prop_ccy, warnings, seen_warnings)
-            ann_opex_usd = _convert_with_warn(repo, ann_opex_local, prop_ccy, warnings, seen_warnings)
-            ann_noi_usd = ann_gross_usd - ann_opex_usd
-            ann_capex_usd = 0.0
-            ann_debt_usd = prop_annual_pi_usd
-            ann_net_usd = ann_noi_usd - ann_debt_usd
+            ledger_outflows_period_usd = sum(
+                _convert_with_warn(
+                    repo,
+                    abs(float(e.get("amount_total") or 0.0)),
+                    str(e.get("currency") or prop_ccy),
+                    warnings,
+                    seen_warnings,
+                )
+                for e in deduped_selected_ledger
+                if str(e.get("entry_type") or "") != "rent_credit"
+            )
+            draw_comparable = bool(selected_cf_by_month) and bank_inflow_usd > 0.01
+            outflow_comparable = ledger_outflows_period_usd > 0.01 and bank_outflow_usd > 0.01
+            if draw_comparable or outflow_comparable:
+                draw_variance = round(bank_inflow_usd - pm_draws_period_usd, 2) if draw_comparable else None
+                outflow_variance = round(bank_outflow_usd - ledger_outflows_period_usd, 2) if outflow_comparable else None
+                bank_reconciliation = {
+                    "tagged_tx_count": len(selected_bank),
+                    "bank_rent_inflows_usd": round(bank_inflow_usd, 2),
+                    "pm_owner_draws_usd": round(pm_draws_period_usd, 2),
+                    "draw_variance_usd": draw_variance,
+                    "bank_expense_outflows_usd": round(bank_outflow_usd, 2),
+                    "ledger_outflows_usd": round(ledger_outflows_period_usd, 2),
+                    "outflow_variance_usd": outflow_variance,
+                    "reconciled": (
+                        (abs(draw_variance) <= 5.0 if draw_variance is not None else True)
+                        and (abs(outflow_variance) <= 5.0 if outflow_variance is not None else True)
+                    ),
+                }
+
+        ann_gross_usd = metrics["gross_rent_usd"]
+        ann_opex_usd = metrics["operating_expenses_usd"]
+        ann_noi_usd = metrics["noi_usd"]
+        ann_capex_usd = metrics["capex_usd"]
+        ann_debt_usd = metrics["debt_service_usd"]
+        ann_net_usd = metrics["net_cashflow_usd"]
+        ann_principal_usd = metrics["mortgage_principal_usd"]
 
         cap_rate_pct = (ann_noi_usd / est_val_usd * 100.0) if est_val_usd > 0.0 else None
         roe_pct = (ann_net_usd / equity_usd * 100.0) if equity_usd > 0.0 else None
+        total_return_roe_pct = ((ann_net_usd + ann_principal_usd) / equity_usd * 100.0) if equity_usd > 0.0 else None
         dscr = (ann_noi_usd / ann_debt_usd) if ann_debt_usd > 0.0 else None
 
         rental_value_usd += est_val_usd
@@ -476,6 +1547,7 @@ def get_real_estate_summary(
         rental_annual_noi_usd += ann_noi_usd
         rental_annual_debt_service_usd += ann_debt_usd
         rental_annual_net_cashflow_usd += ann_net_usd
+        rental_annual_principal_usd += ann_principal_usd
 
         rentals.append(
             {
@@ -483,6 +1555,22 @@ def get_real_estate_summary(
                 "name": str(prop["name"]),
                 "property_role": role,
                 "property_manager": prop.get("property_manager") or "self",
+                "pm_portal_id": prop.get("pm_portal_id"),
+                "pm_portal_name": pm_portal["name"] if pm_portal else None,
+                "pm_portal_url": pm_portal["portal_url"] if pm_portal else None,
+                "hoa_portal_id": prop.get("hoa_portal_id"),
+                "hoa_portal_name": hoa_portal["name"] if hoa_portal else None,
+                "hoa_portal_url": hoa_portal["portal_url"] if hoa_portal else None,
+                "hoa_name": prop.get("hoa_name"),
+                "hoa_billing_frequency": str(prop.get("hoa_billing_frequency") or "monthly"),
+                "hoa_paid_by": str(prop.get("hoa_paid_by") or "auto"),
+                "tax_insurance_paid_by": str(prop.get("tax_insurance_paid_by") or "auto"),
+                "statement_match_aliases": list(prop.get("statement_match_aliases") or []),
+                "monthly_rent_target": round(float(prop.get("monthly_rent_target") or 0.0), 2),
+                "annual_property_tax": round(float(prop.get("annual_property_tax") or 0.0), 2),
+                "annual_insurance": round(float(prop.get("annual_insurance") or 0.0), 2),
+                "monthly_hoa": round(float(prop.get("monthly_hoa") or 0.0), 2),
+                "valuation_as_of": prop.get("valuation_as_of"),
                 "country": str(prop.get("country") or "US").upper(),
                 "currency": prop_ccy,
                 "estimated_value_local": round(est_val_local, 2),
@@ -490,27 +1578,71 @@ def get_real_estate_summary(
                 "mortgage_balance_usd": round(prop_debt_usd, 2),
                 "equity_usd": round(equity_usd, 2),
                 "ltv_pct": round(ltv_pct, 2),
-                "cashflow_basis": cashflow_basis,
-                "months_observed": months_observed,
+                "cashflow_basis": metrics["cashflow_basis"],
+                "months_observed": int(metrics["months_observed"]),
                 "annual_gross_rent_usd": round(ann_gross_usd, 2),
                 "annual_operating_expenses_usd": round(ann_opex_usd, 2),
                 "annual_noi_usd": round(ann_noi_usd, 2),
                 "annual_capex_usd": round(ann_capex_usd, 2),
                 "annual_debt_service_usd": round(ann_debt_usd, 2),
                 "annual_net_cashflow_usd": round(ann_net_usd, 2),
+                "annual_mortgage_interest_usd": round(metrics["mortgage_interest_usd"], 2),
+                "annual_mortgage_principal_usd": round(ann_principal_usd, 2),
                 "cap_rate_pct": round(cap_rate_pct, 2) if cap_rate_pct is not None else None,
                 "cash_on_equity_roe_pct": round(roe_pct, 2) if roe_pct is not None else None,
+                "total_return_roe_pct": round(total_return_roe_pct, 2) if total_return_roe_pct is not None else None,
                 "dscr": round(dscr, 2) if dscr is not None else None,
+                "expense_breakdown": {
+                    "vacancy_loss_usd": round(metrics["vacancy_loss_usd"], 2),
+                    "management_fee_usd": round(metrics["management_fee_usd"], 2),
+                    "repairs_usd": round(metrics["repairs_usd"], 2),
+                    "taxes_insurance_usd": round(metrics["taxes_insurance_usd"], 2),
+                    "hoa_usd": round(metrics["hoa_usd"], 2),
+                    "utilities_other_usd": round(metrics["utilities_other_usd"], 2),
+                    "capex_usd": round(ann_capex_usd, 2),
+                    "debt_service_pi_usd": round(ann_debt_usd, 2),
+                },
+                "cost_sources": {
+                    "tax_insurance_basis": metrics["tax_insurance_basis"],
+                    "hoa_basis": metrics["hoa_basis"],
+                    "debt_service_basis": metrics["debt_service_basis"],
+                },
                 "mortgages": mortgages_out,
                 "recent_statements": recent_statements,
+                "recent_ledger_entries": recent_ledger_entries,
+                "ledger_entries_total_count": len(selected_ledger),
+                "annual_history": annual_history,
+                "bank_reconciliation": bank_reconciliation,
             }
         )
 
     portfolio_cap_rate_pct = (rental_annual_noi_usd / rental_value_usd * 100.0) if rental_value_usd > 0.0 else None
     portfolio_roe_pct = (rental_annual_net_cashflow_usd / rental_equity_usd * 100.0) if rental_equity_usd > 0.0 else None
+    portfolio_total_return_roe_pct = (
+        ((rental_annual_net_cashflow_usd + rental_annual_principal_usd) / rental_equity_usd * 100.0)
+        if rental_equity_usd > 0.0
+        else None
+    )
+
+    portfolio_annual_history = [
+        {
+            "year": yr,
+            "gross_rent_usd": round(agg["gross_rent_usd"], 2),
+            "operating_expenses_usd": round(agg["operating_expenses_usd"], 2),
+            "noi_usd": round(agg["noi_usd"], 2),
+            "capex_usd": round(agg["capex_usd"], 2),
+            "debt_service_usd": round(agg["debt_service_usd"], 2),
+            "mortgage_interest_usd": round(agg["mortgage_interest_usd"], 2),
+            "mortgage_principal_usd": round(agg["mortgage_principal_usd"], 2),
+            "net_cashflow_usd": round(agg["net_cashflow_usd"], 2),
+        }
+        for yr, agg in sorted(portfolio_annual_agg.items())
+    ]
 
     return {
         "display_currency": display_currency,
+        "period": active_period,
+        "available_years": sorted(all_years_set, reverse=True),
         "fx_usd_per_eur": round(fx_rate, 6),
         "fx_as_of": fx_as_of,
         "summary": {
@@ -521,13 +1653,20 @@ def get_real_estate_summary(
             "rental_annual_noi_usd": round(rental_annual_noi_usd, 2),
             "rental_annual_debt_service_usd": round(rental_annual_debt_service_usd, 2),
             "rental_annual_net_cashflow_usd": round(rental_annual_net_cashflow_usd, 2),
+            "rental_annual_principal_paydown_usd": round(rental_annual_principal_usd, 2),
             "portfolio_cap_rate_pct": round(portfolio_cap_rate_pct, 2) if portfolio_cap_rate_pct is not None else None,
             "portfolio_roe_pct": round(portfolio_roe_pct, 2) if portfolio_roe_pct is not None else None,
+            "portfolio_total_return_roe_pct": (
+                round(portfolio_total_return_roe_pct, 2) if portfolio_total_return_roe_pct is not None else None
+            ),
             "rental_count": len(rentals),
             "primary_residence_count": len(primary_residences),
+            "portals_count": len(portals_out),
         },
+        "portals": portals_out,
         "primary_residences": primary_residences,
         "rentals": rentals,
+        "portfolio_annual_history": portfolio_annual_history,
         "warnings": warnings,
         "advisory_disclaimer": ADVISORY_DISCLAIMER,
     }

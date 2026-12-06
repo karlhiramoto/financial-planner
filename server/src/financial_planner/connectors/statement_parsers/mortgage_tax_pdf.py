@@ -7,13 +7,14 @@ Never crashes on malformed, oversized, or encrypted PDFs (returns `None` so inge
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...db.repository import LedgerRepository
+from ...db.repository import LedgerRepository, normalize_loan_suffix
 from .broker_csv_ofx import normalize_date_str, parse_number
 
 MAX_PDF_PAGES = 25
@@ -25,14 +26,48 @@ _CCY = r"(?:[$€£]|USD|EUR|GBP)"
 _NUM_CORE = r"(?:\d{1,3}(?:\.\d{3})+,\d{2}|\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\d+(?:[.,]\d{2})?)(?!\d)"
 
 MONEY_TOKEN = (
-    rf"((?:{_CCY}\s*)?\(\s*(?:{_CCY}\s*)?{_NUM_CORE}(?:\s*{_CCY})?\s*\)"
-    rf"|[+-]?\s*(?:{_CCY}\s*)?[+-]?{_NUM_CORE}(?:\s*{_CCY})?)"
+    rf"((?:{_CCY}[ \t]{{0,8}})?\([ \t]{{0,4}}(?:{_CCY}[ \t]{{0,8}})?{_NUM_CORE}(?:[ \t]{{0,4}}{_CCY})?[ \t]{{0,4}}\)"
+    rf"|[+-]?[ \t]{{0,4}}(?:{_CCY}[ \t]{{0,8}})?[+-]?{_NUM_CORE}(?:[ \t]{{0,4}}{_CCY})?)"
 )
 SIGNED_MONEY_TOKEN = MONEY_TOKEN
 
-# Tight non-prose separator between a label and its value (never swallows '(' or '-' or '$')
-_VAL_SEP = r"[:.\t ]+"
-_OPT_PAREN_LABEL = r"(?:\s*\([^)\r\n]{1,40}\))?"
+# Tight bounded non-prose separator between a label and its value (never swallows '(' or '-' or '$')
+_VAL_SEP = r"[:.\t ]{1,32}"
+_OPT_PAREN_LABEL = r"(?:[ \t]{0,8}\([^)\r\n]{1,40}\))?"
+
+_STREET_SUFFIX_MAP = {
+    "street": "st",
+    "avenue": "ave",
+    "drive": "dr",
+    "road": "rd",
+    "lane": "ln",
+    "court": "ct",
+    "boulevard": "blvd",
+    "circle": "cir",
+    "parkway": "pkwy",
+    "place": "pl",
+    "terrace": "ter",
+    "trail": "trl",
+    "way": "way",
+    "north": "n",
+    "south": "s",
+    "east": "e",
+    "west": "w",
+}
+
+
+def _normalize_match_key(raw: str | None) -> str:
+    tokens = re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower()).strip().split()
+    normalized = [_STREET_SUFFIX_MAP.get(tok, tok) for tok in tokens]
+    return " ".join(normalized)
+
+
+def _extract_street_signature(norm_text: str) -> str | None:
+    """Return canonical '<house_number> <street_word>' signature when text starts with/contains a US street address."""
+    m = re.search(r"\b(\d{1,6})\s+(?:[nsew]\s+)?([a-z]{3,})\b", norm_text)
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+    return None
 
 # Reject numbers that are clearly IRS form/OMB/catalog identifiers rather than dollar amounts
 _NOISE_PREFIX_RE = re.compile(r"(?:OMB\s+No\.?|Cat\.?\s+No\.?|Form|Box|Line)\s*$", re.IGNORECASE)
@@ -109,8 +144,8 @@ def _sanitize_entity_name(raw: str | None) -> str | None:
     cleaned = re.sub(r"\s+", " ", raw).strip(" :-|")
     # Strip trailing identifier clauses (preserves words like 'Loan Servicing LLC' when not followed by ID marker/digits)
     cleaned = re.sub(
-        r"\b(?:SSN|SS#|Tax\s*ID|FEIN|TIN|EIN|Acct\.?|Account|Loan)\s*"
-        r"(?:(?:#|No\.?|Number|ID)\s*:?\s*|:\s*|\s+(?=\d)).*$",
+        r"\b(?:SSN|SS#|Tax[ ]?ID|FEIN|TIN|EIN|Acct\.?|Account|Loan)"
+        r"(?:[ ]?(?:#|No\.?|Number|ID)(?:[ ]?:)?|[ ]?:|[ ](?=\d)).*$",
         "",
         cleaned,
         flags=re.IGNORECASE,
@@ -132,9 +167,9 @@ def _sanitize_entity_name(raw: str | None) -> str | None:
 
 def _extract_payer_or_servicer(text: str) -> str | None:
     patterns = [
-        r"(?:Payer(?:'s)?|Recipient(?:'s)?\s+Lender|Lender(?:'s)?|Mortgage\s+Servicer|Servicer)\s*(?:Name)?\s*[:\-]\s*([^\r\n]+)",
-        r"PAYER'S\s+name[^\r\n]*\r?\n\s*([^\r\n]+)",
-        r"RECIPIENT'S/LENDER'S\s+name[^\r\n]*\r?\n\s*([^\r\n]+)",
+        r"(?:Payer(?:'s)?|Recipient(?:'s)?[ \t]+Lender|Lender(?:'s)?|Mortgage[ \t]+Servicer|Servicer)(?:[ \t]+Name)?[ \t]{0,16}[:\-][ \t]{0,16}([^\r\n]+)",
+        r"PAYER'S[ \t]+name[^\r\n]*\r?\n[ \t]*([^\r\n]+)",
+        r"RECIPIENT'S/LENDER'S[ \t]+name[^\r\n]*\r?\n[ \t]*([^\r\n]+)",
     ]
     for pat in patterns:
         m = re.search(pat, text, re.IGNORECASE)
@@ -142,6 +177,45 @@ def _extract_payer_or_servicer(text: str) -> str | None:
             candidate = _sanitize_entity_name(m.group(1))
             if candidate:
                 return candidate
+    return None
+
+
+_LABELED_LOAN_SUFFIX_RE = re.compile(
+    r"\b(?:Loan|Account|Acct\.?|Mortgage)"
+    r"(?:[ \t]{1,8}(?:Number|No\.?|#|ID)(?:[ \t]{0,8}[:\-_][ \t]{0,8}|[ \t]{1,8})"
+    r"|[ \t]{0,8}:[ \t]{0,8})"
+    r"([X*•.\-0-9]{3,28}(?:[ \t][X*•0-9]{2,6}(?![-/]\d)){0,5})",
+    re.IGNORECASE,
+)
+_LOOSE_LOAN_SUFFIX_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:Loan|Account|Acct|Mortgage)(?:[ \t]{1,8}|[_:\-])"
+    r"([X*•.\-0-9]{4,28}(?:[ \t][X*•0-9]{2,6}(?![-/]\d)){0,5})(?![ \t\-]*years?\b)",
+    re.IGNORECASE,
+)
+_BARE_YEAR_OR_YM_RE = re.compile(r"^(?:19|20)\d{2}(?:[-_](?:0[1-9]|1[0-2])(?:[-_]\d{2})?)?$")
+
+
+def extract_loan_suffix_from_text(text: str) -> str | None:
+    """Extract a masked last-4 loan suffix in linear time without misreading years or loan terms."""
+    if not text:
+        return None
+    for m in _LABELED_LOAN_SUFFIX_RE.finditer(text):
+        try:
+            suffix = normalize_loan_suffix(m.group(1))
+            if suffix:
+                return suffix
+        except ValueError:
+            continue
+    for m in _LOOSE_LOAN_SUFFIX_RE.finditer(text):
+        raw = m.group(1).strip()
+        if _BARE_YEAR_OR_YM_RE.fullmatch(raw):
+            continue
+        try:
+            suffix = normalize_loan_suffix(raw)
+            if suffix:
+                return suffix
+        except ValueError:
+            continue
     return None
 
 
@@ -447,6 +521,44 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     )
     statement_date = _parse_human_date(stmt_m.group(1)) if stmt_m else None
 
+    # Masked loan suffix (last 4 digits only — never persist full loan numbers!)
+    loan_suffix = extract_loan_suffix_from_text(text)
+
+    prop_addr_m = re.search(r"Property\s+Address\s*[:\-]\s*([^\r\n]+)", text, re.IGNORECASE)
+    property_address = _sanitize_entity_name(prop_addr_m.group(1)) if prop_addr_m else None
+
+    last_pay_date_m = re.search(
+        r"(?:Last\s+Payment\s+Date|Payment\s+(?:Received|Posted)\s+Date|Payment\s+Date)\s*[:\-]\s*"
+        r"([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        text,
+        re.IGNORECASE,
+    )
+    last_payment_date = _parse_human_date(last_pay_date_m.group(1)) if last_pay_date_m else None
+    last_principal_paid = _extract_first_amount(
+        text,
+        [
+            rf"(?:Last\s+Payment\s+)?(?:Applied\s+to\s+Principal|Principal\s+Paid){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+        ],
+    )
+    last_interest_paid = _extract_first_amount(
+        text,
+        [
+            rf"(?:Last\s+Payment\s+)?(?:Applied\s+to\s+Interest|Interest\s+Paid){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+        ],
+    )
+    last_escrow_paid = _extract_first_amount(
+        text,
+        [
+            rf"(?:Last\s+Payment\s+)?(?:Applied\s+to\s+Escrow|Escrow\s+Paid){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+        ],
+    )
+    last_total_payment = _extract_first_amount(
+        text,
+        [
+            rf"(?:Last\s+Payment\s+Amount|Total\s+Payment\s+Received|Total\s+Monthly\s+Payment|Regular\s+Monthly\s+Payment){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+        ],
+    )
+
     # Require at least one secondary mortgage attribute alongside principal balance for high confidence
     if all(v is None for v in (interest_rate_pct, monthly_pi, monthly_escrow, escrow_balance, maturity_date)):
         return None
@@ -460,6 +572,8 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
         {
             "record_type": "mortgage_statement",
             "servicer": _extract_payer_or_servicer(text),
+            "loan_suffix": loan_suffix,
+            "property_address": property_address,
             "currency": currency,
             "principal_balance": principal,
             "interest_rate_pct": interest_rate_pct,
@@ -468,6 +582,11 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
             "escrow_balance": escrow_balance,
             "maturity_date": maturity_date,
             "statement_date": statement_date,
+            "last_payment_date": last_payment_date,
+            "last_principal_paid": abs(last_principal_paid) if last_principal_paid is not None else None,
+            "last_interest_paid": abs(last_interest_paid) if last_interest_paid is not None else None,
+            "last_escrow_paid": abs(last_escrow_paid) if last_escrow_paid is not None else None,
+            "last_total_payment": abs(last_total_payment) if last_total_payment is not None else None,
         },
     )
 
@@ -543,6 +662,147 @@ def parse_tax_or_mortgage_text(
     return None
 
 
+def _norm_token_str(raw: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower()).strip()
+
+
+def resolve_matching_mortgage(
+    conn: sqlite3.Connection,
+    *,
+    default_property_id: str | None = None,
+    portal_id: str | None = None,
+    loan_suffix: str | None = None,
+    servicer: str | None = None,
+    property_address: str | None = None,
+    raw_text: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve an active `mortgages` row unambiguously using property_id, loan_suffix, portal_id, address/aliases, or servicer."""
+    rows = conn.execute(
+        """
+        SELECT m.*, p.name AS property_name, p.statement_match_aliases_json AS property_aliases_json
+        FROM mortgages m
+        JOIN properties p ON p.id = m.property_id
+        WHERE m.active = 1 AND p.active = 1
+        ORDER BY m.id ASC
+        """
+    ).fetchall()
+    if not rows:
+        return None
+    all_mtgs = [dict(r) for r in rows]
+    clean_suffix = str(loan_suffix or "").strip() or None
+    if clean_suffix:
+        # Never match/overwrite a mortgage whose configured loan_suffix explicitly conflicts with the incoming statement!
+        all_mtgs = [
+            m
+            for m in all_mtgs
+            if not str(m.get("loan_suffix") or "").strip()
+            or str(m.get("loan_suffix") or "").strip() == clean_suffix
+        ]
+        if not all_mtgs:
+            return None
+
+    def _matches_servicer(m: dict[str, Any], srv: str | None) -> bool:
+        ns = _norm_token_str(srv)
+        ms = _norm_token_str(m.get("servicer"))
+        if len(ns) < 4 or len(ms) < 4:
+            return False
+        return ns in ms or ms in ns
+
+    def _prop_keys(m: dict[str, Any]) -> list[str]:
+        keys = []
+        nk = _normalize_match_key(m.get("property_name"))
+        if nk:
+            keys.append(nk)
+        try:
+            parsed = json.loads(m.get("property_aliases_json") or "[]")
+            if isinstance(parsed, list):
+                for a in parsed:
+                    ak = _normalize_match_key(str(a))
+                    if ak and ak not in keys:
+                        keys.append(ak)
+        except (TypeError, json.JSONDecodeError):
+            pass
+        return keys
+
+    def _narrow_by_details(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not pool:
+            return None
+        if loan_suffix:
+            sfx_hits = [m for m in pool if str(m.get("loan_suffix") or "").strip() == loan_suffix]
+            if len(sfx_hits) == 1:
+                return sfx_hits[0]
+            if len(sfx_hits) > 1 and servicer:
+                srv_sub = [m for m in sfx_hits if _matches_servicer(m, servicer)]
+                if len(srv_sub) == 1:
+                    return srv_sub[0]
+            if len(sfx_hits) > 1:
+                return None
+
+        if property_address:
+            addr_norm = _normalize_match_key(property_address)
+            if len(addr_norm) >= 4:
+                addr_sig = _extract_street_signature(addr_norm)
+                addr_hits = [
+                    m
+                    for m in pool
+                    if any(
+                        (addr_sig is not None and _extract_street_signature(k) == addr_sig)
+                        or (len(k) >= 4 and (k in addr_norm or addr_norm in k))
+                        for k in _prop_keys(m)
+                    )
+                ]
+                if len(addr_hits) == 1:
+                    return addr_hits[0]
+                if len(addr_hits) > 1 and servicer:
+                    srv_sub = [m for m in addr_hits if _matches_servicer(m, servicer)]
+                    if len(srv_sub) == 1:
+                        return srv_sub[0]
+                if len(addr_hits) > 1:
+                    return None
+
+        if raw_text:
+            body_norm = f" {_normalize_match_key(raw_text[:20_000])} "
+            body_hits = [
+                m
+                for m in pool
+                if any(
+                    (len(k) >= 5 and f" {k} " in body_norm)
+                    or ((sig := _extract_street_signature(k)) is not None and f" {sig} " in body_norm)
+                    for k in _prop_keys(m)
+                )
+            ]
+            if len(body_hits) == 1:
+                return body_hits[0]
+
+        if servicer:
+            srv_hits = [m for m in pool if _matches_servicer(m, servicer)]
+            if len(srv_hits) == 1:
+                return srv_hits[0]
+        return None
+
+    if default_property_id:
+        p_pool = [m for m in all_mtgs if str(m["property_id"]) == default_property_id]
+        if not p_pool:
+            return None
+        if len(p_pool) == 1:
+            return p_pool[0]
+        return _narrow_by_details(p_pool)
+
+    if portal_id:
+        clean_pt = str(portal_id).strip()
+        pt_pool = [m for m in all_mtgs if str(m.get("portal_id") or "") == clean_pt]
+        if pt_pool:
+            hit = _narrow_by_details(pt_pool)
+            if hit is not None:
+                return hit
+            if len(pt_pool) == 1 and not loan_suffix and not property_address:
+                return pt_pool[0]
+            if len(pt_pool) > 1:
+                return None
+
+    return _narrow_by_details(all_mtgs)
+
+
 def parse_mortgage_or_tax_pdf(
     path: Path,
     repo: LedgerRepository,
@@ -550,16 +810,18 @@ def parse_mortgage_or_tax_pdf(
     document_id: int,
     parser_hint: str = "auto",
     default_account_id: str | None = None,
+    default_property_id: str | None = None,
+    portal_id: str | None = None,
     fx_usd_per_eur: float = 1.10,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Extract text from a local PDF via `pdfplumber` and parse tax (1099/1098) or mortgage statements.
 
-    Returns `("tax_doc_pdf", summary)` or `("mortgage_pdf", summary)` on deterministic match,
-    or `None` on oversized/malformed/unrecognized PDFs so the ingestion pipeline queues `needs_review`.
+    When a mortgage statement unambiguously matches an active `mortgages` row, monotonically updates
+    the loan balance (never letting older historical PDFs overwrite a newer balance) and records
+    monthly P/I/Escrow history in `property_ledger_entries`.
     """
-    # Parameters retained for uniform parser-registry contract
-    _ = (repo, document_id, default_account_id, fx_usd_per_eur, conn)
+    _ = (default_account_id, fx_usd_per_eur)
 
     try:
         if path.stat().st_size > MAX_PDF_BYTES:
@@ -587,4 +849,113 @@ def parse_mortgage_or_tax_pdf(
     if not full_text.strip():
         return None
 
-    return parse_tax_or_mortgage_text(full_text, filename=path.name, parser_hint=parser_hint)
+    parsed = parse_tax_or_mortgage_text(full_text, filename=path.name, parser_hint=parser_hint)
+    if parsed is None:
+        return None
+
+    parser_name, summary = parsed
+    if parser_name == "mortgage_pdf":
+        matched_mtg = resolve_matching_mortgage(
+            conn,
+            default_property_id=default_property_id,
+            portal_id=portal_id,
+            loan_suffix=summary.get("loan_suffix"),
+            servicer=summary.get("servicer"),
+            property_address=summary.get("property_address"),
+            raw_text=full_text,
+        )
+        if matched_mtg is not None:
+            stmt_date = summary.get("statement_date")
+            balance_as_of = stmt_date or summary.get("last_payment_date")
+            update_payload: dict[str, Any] = {
+                "id": matched_mtg["id"],
+                "property_id": matched_mtg["property_id"],
+                "servicer": summary.get("servicer") or matched_mtg.get("servicer"),
+                "currency": matched_mtg.get("currency") or summary.get("currency") or "USD",
+                "principal_balance": float(summary["principal_balance"]),
+                "interest_rate_pct": (
+                    float(summary["interest_rate_pct"])
+                    if summary.get("interest_rate_pct") is not None
+                    else float(matched_mtg.get("interest_rate_pct") or 0.0)
+                ),
+                "monthly_pi": (
+                    float(summary["monthly_pi"])
+                    if summary.get("monthly_pi") is not None
+                    else float(matched_mtg.get("monthly_pi") or 0.0)
+                ),
+                "monthly_escrow": (
+                    float(summary["monthly_escrow"])
+                    if summary.get("monthly_escrow") is not None
+                    else float(matched_mtg.get("monthly_escrow") or 0.0)
+                ),
+                "maturity_date": summary.get("maturity_date") or matched_mtg.get("maturity_date"),
+                "balance_as_of": balance_as_of,
+                "source_document_id": document_id,
+            }
+            if summary.get("escrow_balance") is not None:
+                update_payload["escrow_balance"] = float(summary["escrow_balance"])
+            if summary.get("loan_suffix") and not matched_mtg.get("loan_suffix"):
+                update_payload["loan_suffix"] = summary["loan_suffix"]
+
+            balance_updated = repo.upsert_mortgage(
+                update_payload,
+                monotonic_balance_date=True,
+                conn=conn,
+            )
+
+            pay_date = summary.get("last_payment_date") or stmt_date
+            p_paid = float(summary.get("last_principal_paid") or 0.0)
+            i_paid = float(summary.get("last_interest_paid") or 0.0)
+            esc_paid = float(
+                summary.get("last_escrow_paid")
+                if summary.get("last_escrow_paid") is not None
+                else (summary.get("monthly_escrow") or 0.0)
+            )
+            pi_fallback = float(summary.get("monthly_pi") or 0.0)
+            total_paid = float(
+                summary.get("last_total_payment")
+                if summary.get("last_total_payment") is not None
+                else ((p_paid + i_paid + esc_paid) if (p_paid + i_paid) > 0.0 else (pi_fallback + esc_paid))
+            )
+            ledger_recorded = False
+            if pay_date and total_paid > 0.01:
+                total_rounded = round(total_paid, 2)
+                repo.upsert_property_ledger_entry(
+                    {
+                        "property_id": matched_mtg["property_id"],
+                        "mortgage_id": matched_mtg["id"],
+                        "entry_date": pay_date,
+                        "period_month": pay_date[:7],
+                        "entry_type": "mortgage_payment",
+                        "currency": update_payload["currency"],
+                        "amount_total": total_rounded,
+                        "principal_amount": round(p_paid, 2),
+                        "interest_amount": round(i_paid, 2),
+                        "escrow_amount": round(esc_paid, 2),
+                        "ending_balance": round(float(summary["principal_balance"]), 2),
+                        "payee": update_payload["servicer"],
+                        "description": f"Mortgage Statement ({pay_date[:7]})",
+                        "external_ref": f"mtg_pdf:{matched_mtg['id']}:{pay_date}:{total_rounded:.2f}",
+                        "source": "mortgage_pdf",
+                        "source_document_id": document_id,
+                    },
+                    conn=conn,
+                )
+                ledger_recorded = True
+
+            summary["mortgage_id"] = matched_mtg["id"]
+            summary["property_id"] = matched_mtg["property_id"]
+            summary["persisted_to_mortgage"] = True
+            summary["balance_updated"] = balance_updated
+            summary["ledger_entry_recorded"] = ledger_recorded
+        else:
+            summary["mortgage_id"] = None
+            summary["property_id"] = None
+            summary["persisted_to_mortgage"] = False
+            summary["requires_review"] = True
+            summary.setdefault("warnings", []).append(
+                f"Unmatched mortgage statement (servicer '{summary.get('servicer') or 'unknown'}', "
+                f"suffix '{summary.get('loan_suffix') or 'none'}'): add loan_suffix or confirm via record_parsed_statement."
+            )
+
+    return parser_name, summary

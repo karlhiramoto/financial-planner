@@ -85,6 +85,7 @@ export interface SpendingTransactionItem {
   is_internal_transfer: boolean;
   transfer_pair_tx_id?: number | null;
   is_recurring: boolean;
+  property_id?: string | null;
 }
 
 export interface CategoryRuleItem {
@@ -92,6 +93,7 @@ export interface CategoryRuleItem {
   pattern: string;
   category: string;
   tx_type: string | null;
+  property_id?: string | null;
   priority: number;
 }
 
@@ -176,6 +178,7 @@ export interface SpendingAnalysisReport {
   uncategorized_summary?: UncategorizedSummary;
   uncategorized_groups?: UncategorizedMerchantGroup[];
   available_categories?: string[];
+  available_properties?: Array<{ id: string; name: string; property_role: string }>;
   transactions: SpendingTransactionItem[];
   transactions_total_count: number;
   transactions_filtered_count?: number;
@@ -425,6 +428,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const [rulePattern, setRulePattern] = useState('');
   const [ruleCategory, setRuleCategory] = useState('');
   const [ruleTxType, setRuleTxType] = useState('');
+  const [rulePropertyId, setRulePropertyId] = useState('');
   const [editingRuleId, setEditingRuleId] = useState<number | null>(null);
   const [busyRule, setBusyRule] = useState(false);
   const [busyPreview, setBusyPreview] = useState(false);
@@ -444,6 +448,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const [bulkCategory, setBulkCategory] = useState('');
   const [bulkCustomCategory, setBulkCustomCategory] = useState('');
   const [bulkTxType, setBulkTxType] = useState('');
+  const [bulkPropertyId, setBulkPropertyId] = useState('');
   const [busyBulk, setBusyBulk] = useState(false);
 
   const mountedRef = useRef<boolean>(true);
@@ -627,6 +632,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       setRulePattern('');
       setRuleCategory('');
       setRuleTxType('');
+      setRulePropertyId('');
     }
     if (confirmDeleteRuleId !== null && !ruleIds.has(confirmDeleteRuleId)) {
       setConfirmDeleteRuleId(null);
@@ -636,7 +642,23 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       setCustomRowTxId(null);
       setCustomRowCategory('');
     }
-  }, [spending?.category_rules, selectableVisibleIds, editingRuleId, confirmDeleteRuleId, customRowTxId]);
+    const validPropIds = new Set((spending?.available_properties ?? []).map((p) => p.id));
+    if (rulePropertyId && !validPropIds.has(rulePropertyId)) {
+      setRulePropertyId('');
+    }
+    if (bulkPropertyId && !validPropIds.has(bulkPropertyId)) {
+      setBulkPropertyId('');
+    }
+  }, [
+    spending?.category_rules,
+    spending?.available_properties,
+    selectableVisibleIds,
+    editingRuleId,
+    confirmDeleteRuleId,
+    customRowTxId,
+    rulePropertyId,
+    bulkPropertyId,
+  ]);
 
   // Restore focus to row <select> once inline custom save completes and control is re-enabled
   useEffect(() => {
@@ -1056,6 +1078,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     const cat = resolveTriageCategory(draft);
     setRuleCategory(cat);
     setRuleTxType(draft.txType || inferTransferTxType(cat));
+    setRulePropertyId('');
     setRuleFeedback(null);
     rulePatternRef.current?.focus();
   };
@@ -1076,6 +1099,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         ? lowerType
         : inferTransferTxType(prefillCat),
     );
+    setRulePropertyId(tx.property_id || '');
     setRuleFeedback(null);
     ruleCategoryRef.current?.focus();
   };
@@ -1089,6 +1113,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     setRulePattern(rule.pattern);
     setRuleCategory(rule.category);
     setRuleTxType(rule.tx_type || '');
+    setRulePropertyId(rule.property_id || '');
     setRuleFeedback(null);
     setConfirmDeleteRuleId(null);
     rulePatternRef.current?.focus();
@@ -1100,6 +1125,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     setRulePattern('');
     setRuleCategory('');
     setRuleTxType('');
+    setRulePropertyId('');
   };
 
   const handlePreviewRule = async () => {
@@ -1161,6 +1187,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         category,
         tx_type: effectiveTxType,
       };
+      if (
+        (effectiveTxType === 'property_expense' || effectiveTxType === 'rent') &&
+        ((spending.available_properties?.length ?? 0) > 0 || rulePropertyId)
+      ) {
+        toolArgs.property_id = rulePropertyId || '';
+      }
       if (editingRuleId !== null) {
         toolArgs.rule_id = editingRuleId;
       }
@@ -1169,6 +1201,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       setRulePattern('');
       setRuleCategory('');
       setRuleTxType('');
+      setRulePropertyId('');
       setEditingRuleId(null);
       setRulePreview(null);
       try {
@@ -1364,17 +1397,25 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     setTriageFeedback(null);
     const count = selectedTxIds.length;
     try {
-      const res = await bridge.callServerTool('app_categorize_transactions', {
+      const bulkArgs: Record<string, unknown> = {
         transaction_ids: selectedTxIds,
         category: chosenCat,
         tx_type: effectiveTxType,
         lock: shouldLock,
-      });
+      };
+      if (
+        (effectiveTxType === 'property_expense' || effectiveTxType === 'rent') &&
+        ((spending.available_properties?.length ?? 0) > 0 || bulkPropertyId)
+      ) {
+        bulkArgs.property_id = bulkPropertyId || '';
+      }
+      const res = await bridge.callServerTool('app_categorize_transactions', bulkArgs);
       if (!mountedRef.current) return;
       setSelectedTxIds([]);
       setBulkCategory('');
       setBulkCustomCategory('');
       setBulkTxType('');
+      setBulkPropertyId('');
       const pendingNote = formatPendingSkippedNote(res);
       try {
         await onRefresh();
@@ -2133,6 +2174,23 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
             <option value="property_expense">Type: Property Expense</option>
             <option value="rent">Type: Rent</option>
           </select>
+          {(ruleTxType === 'property_expense' || ruleTxType === 'rent') &&
+            (spending.available_properties?.length ?? 0) > 0 && (
+              <select
+                aria-label="Rule Property"
+                className="fp-select"
+                disabled={anyRuleBusy}
+                value={rulePropertyId}
+                onChange={(e) => setRulePropertyId(e.target.value)}
+              >
+                <option value="">Property: Unlinked</option>
+                {(spending.available_properties ?? []).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    Property: {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
           <button
             type="button"
             className="fp-btn"
@@ -2211,6 +2269,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                     <code>{r.pattern}</code> → {r.category}
                   </span>
                   {r.tx_type && <span className="fp-kpi-sub">({r.tx_type})</span>}
+                  {r.property_id && (
+                    <span className="fp-badge">
+                      {(spending.available_properties ?? []).find((p) => p.id === r.property_id)?.name ||
+                        r.property_id}
+                    </span>
+                  )}
                   {nid !== null && !isConfirming && (
                     <>
                       <button
@@ -2462,6 +2526,23 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
               <option value="property_expense">Property Expense</option>
               <option value="rent">Rent</option>
             </select>
+            {(bulkTxType === 'property_expense' || bulkTxType === 'rent') &&
+              (spending.available_properties?.length ?? 0) > 0 && (
+                <select
+                  aria-label="Bulk Property"
+                  className="fp-select fp-select--compact"
+                  disabled={busyBulk}
+                  value={bulkPropertyId}
+                  onChange={(e) => setBulkPropertyId(e.target.value)}
+                >
+                  <option value="">Property: None</option>
+                  {(spending.available_properties ?? []).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              )}
             <button
               type="button"
               className="fp-btn fp-btn--primary fp-btn--xs"
@@ -2633,6 +2714,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                           )}
                           {lowerType === 'pending' && (
                             <span className="fp-badge">Pending</span>
+                          )}
+                          {tx.property_id && (
+                            <span className="fp-badge fp-badge--readonly">
+                              {(spending.available_properties ?? []).find((p) => p.id === tx.property_id)?.name ||
+                                tx.property_id}
+                            </span>
                           )}
                         </div>
                         {tx.description && tx.description !== tx.merchant && (

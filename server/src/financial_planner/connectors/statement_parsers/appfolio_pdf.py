@@ -1,9 +1,10 @@
 """Deterministic AppFolio Owner Statement PDF parser (`appfolio_pdf`).
 
 Extracts monthly rental income, operating expenses, CapEx, debt service, owner draw,
-and beginning/ending owner reserve balances via `pdfplumber`, verifies Golden Vector #5
-balance equation (`abs(expected_ending - stated_ending) <= 0.05`), and atomically upserts
-into `property_cashflows` when matched to an active property.
+owner contributions, and beginning/ending owner reserve balances via `pdfplumber`,
+verifies Golden Vector #5 balance equation (`abs(expected_ending - stated_ending) <= 0.05`),
+supports alias-aware and multi-property consolidated statements, and atomically upserts
+into `property_cashflows` when matched to active rental properties.
 
 Enforces `MAX_PDF_BYTES` (25 MiB) and `MAX_TEXT_CHARS` (500k) DoS caps and never crashes
 on corrupt/unrecognized PDFs (returns `None` so ingestion queues `needs_review`).
@@ -11,9 +12,9 @@ on corrupt/unrecognized PDFs (returns `None` so ingestion queues `needs_review`)
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,11 @@ from .mortgage_tax_pdf import (
     MAX_TEXT_CHARS,
     MONEY_TOKEN,
     _OPT_PAREN_LABEL,
+    _STREET_SUFFIX_MAP,
     _VAL_SEP,
     _extract_first_amount,
+    _extract_street_signature,
+    _normalize_match_key,
     _sanitize_entity_name,
 )
 
@@ -35,6 +39,34 @@ PROPERTYWARE_MARKER_RE = re.compile(
     r"\bpropertyware\b|\bOwner\s+Statement\s+Detail\b|\bPortfolio\s+Balance\s+Summary\b",
     re.IGNORECASE,
 )
+PRIMARY_PROP_HEADER_RE = re.compile(
+    r"(?m)^[ \t]{0,16}(?:Property|Building|Rental[ \t]+Unit)(?:[ \t]+Name)?(?:[ \t]{0,16}:[ \t]{0,16}|[ \t]{1,16}-[ \t]{1,16})([^\r\n]+)$",
+    re.IGNORECASE,
+)
+PORTFOLIO_HEADER_RE = re.compile(
+    r"(?m)^[ \t]{0,16}Portfolio(?:[ \t]+Name)?(?:[ \t]{0,16}:[ \t]{0,16}|[ \t]{1,16}-[ \t]{1,16})([^\r\n]+)$",
+    re.IGNORECASE,
+)
+SECTION_PROP_HEADER_RE = re.compile(
+    r"(?m)^[ \t]{0,16}(?:Property|Portfolio|Building|Rental[ \t]+Unit)(?:[ \t]+Name)?(?:[ \t]{0,16}:[ \t]{0,16}|[ \t]{1,16}-[ \t]{1,16})([^\r\n]+)$",
+    re.IGNORECASE,
+)
+_PROP_HEADER_MONEY_RE = re.compile(r"[$€£]|\b\d{1,3}(?:,\d{3})*\.\d{2}\b|\b\d+,\d{2}\b")
+_PROP_HEADER_EXPENSE_PREFIX_RE = re.compile(
+    r"^(?:tax(?:es)?|insurance|management|mgmt|repairs?|maintenance|hoa|reserve|utilities?|"
+    r"fees?|expenses?|total|subtotal|balance|owner[ \t]+draw|distribution|income|rent)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_property_header_value(raw_value: str) -> bool:
+    """Reject expense/chart-of-accounts lines like `Property - Insurance: $150.00` from being treated as property headers."""
+    val = raw_value.strip()
+    if not val or _PROP_HEADER_MONEY_RE.search(val):
+        return False
+    if _PROP_HEADER_EXPENSE_PREFIX_RE.match(val):
+        return False
+    return bool(_sanitize_entity_name(val))
 
 MONTH_NAME_MAP = {
     "january": 1, "jan": 1,
@@ -54,17 +86,22 @@ MONTH_NAME_MAP = {
 
 def _extract_statement_month(text: str, filename: str) -> str | None:
     """Extract statement period as `YYYY-MM` from statement text or filename."""
-    # Explicit YYYY-MM in text or filename
-    m_iso = re.search(r"(?:Statement\s+(?:Period|Month|Date)|Period|Month)\s*[:\-]\s*(20\d{2})-(0[1-9]|1[0-2])\b", text, re.IGNORECASE)
+    m_iso = re.search(
+        r"(?:Statement[ \t]+(?:Period|Month|Date)|Period|Month)[ \t]{0,16}[:\-][ \t]{0,16}(20\d{2})-(0[1-9]|1[0-2])\b",
+        text,
+        re.IGNORECASE,
+    )
     if m_iso:
         return f"{m_iso.group(1)}-{m_iso.group(2)}"
 
-    # Date range e.g. 05/01/2026 - 05/31/2026 or 2026-05-01 to 2026-05-31
-    m_slash = re.search(r"(?:Statement\s+Period|Period|For\s+Period|Ending)\s*[:\-]?\s*(0?[1-9]|1[0-2])/\d{1,2}/(20\d{2})", text, re.IGNORECASE)
+    m_slash = re.search(
+        r"(?:Statement[ \t]+Period|Period|For[ \t]+Period|Ending|Date[ \t]+Range)(?:[ \t]{0,16}[:\-][ \t]{0,16}|[ \t]{1,16})(0?[1-9]|1[0-2])/\d{1,2}/(20\d{2})",
+        text,
+        re.IGNORECASE,
+    )
     if m_slash:
         return f"{m_slash.group(2)}-{int(m_slash.group(1)):02d}"
 
-    # Month name + year (e.g. "May 2026" or "May 31, 2026")
     m_word = re.search(
         r"\b(January|February|March|April|May|June|July|August|September|October|November|December|"
         r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(?:\d{1,2},?\s+)?(20\d{2})\b",
@@ -76,12 +113,10 @@ def _extract_statement_month(text: str, filename: str) -> str | None:
         if mo:
             return f"{m_word.group(2)}-{mo:02d}"
 
-    # Filename fallback (e.g. 2026-05_Owner_Statement.pdf or 2026_05_...)
     m_fn = re.search(r"\b(20\d{2})[-_](0[1-9]|1[0-2])\b", filename)
     if m_fn:
         return f"{m_fn.group(1)}-{m_fn.group(2)}"
 
-    # Fallback ISO date anywhere near top
     m_any = re.search(r"\b(20\d{2})-(0[1-9]|1[0-2])-\d{2}\b", text[:600])
     if m_any:
         return f"{m_any.group(1)}-{m_any.group(2)}"
@@ -89,20 +124,31 @@ def _extract_statement_month(text: str, filename: str) -> str | None:
 
 
 def _extract_property_name(text: str) -> str | None:
-    patterns = [
-        r"(?:Property|Portfolio|Building|Rental\s+Unit)\s*(?:Name)?\s*[:\-]\s*([^\r\n]+)",
-    ]
-    for pat in patterns:
-        m = re.search(pat, text, re.IGNORECASE)
-        if m:
-            cleaned = _sanitize_entity_name(m.group(1))
-            if cleaned:
-                return cleaned
+    for rx in (PRIMARY_PROP_HEADER_RE, PORTFOLIO_HEADER_RE):
+        for m in rx.finditer(text):
+            if _is_valid_property_header_value(m.group(1)):
+                cleaned = _sanitize_entity_name(m.group(1))
+                if cleaned:
+                    return cleaned
     return None
 
 
-def _normalize_match_key(raw: str | None) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower()).strip()
+def _property_keys(row: sqlite3.Row) -> list[str]:
+    keys: list[str] = []
+    name_k = _normalize_match_key(str(row["name"] or ""))
+    if name_k:
+        keys.append(name_k)
+    raw_aliases = row["statement_match_aliases_json"] if "statement_match_aliases_json" in row.keys() else "[]"
+    try:
+        parsed = json.loads(raw_aliases) if isinstance(raw_aliases, str) else raw_aliases
+        if isinstance(parsed, list):
+            for alias in parsed:
+                ak = _normalize_match_key(str(alias))
+                if ak and ak not in keys:
+                    keys.append(ak)
+    except (TypeError, json.JSONDecodeError):
+        pass
+    return keys
 
 
 def resolve_matching_property_id(
@@ -110,40 +156,106 @@ def resolve_matching_property_id(
     *,
     default_property_id: str | None,
     property_name: str | None,
+    raw_text: str | None = None,
+    portal_id: str | None = None,
+    exclude_primary: bool = True,
 ) -> str | None:
-    """Resolve an active rental `properties.id` cleanly without matching primary residences or tiny substrings."""
-    rows = conn.execute("SELECT id, name, property_role FROM properties WHERE active = 1").fetchall()
-    active = [(str(r["id"]), str(r["name"]), str(r["property_role"] or "").strip().lower()) for r in rows]
-    if not active:
-        return None
-    if default_property_id and any(pid == default_property_id for pid, _, _ in active):
-        return default_property_id
-
-    norm_target = _normalize_match_key(property_name)
-    if not norm_target:
+    """Resolve an active `properties.id` cleanly using name, aliases, street signatures, and optional portal scope."""
+    rows = conn.execute("SELECT * FROM properties WHERE active = 1").fetchall()
+    if not rows:
         return None
 
-    # Exclude primary residences from automatic rental owner-statement name matching
-    rentals = [(pid, pname) for pid, pname, role in active if role != "primary_residence"]
-    if not rentals:
-        return None
-
-    exact = [pid for pid, pname in rentals if _normalize_match_key(pname) == norm_target]
-    if len(exact) == 1:
-        return exact[0]
-
-    if len(norm_target) < 4:
-        return None
-
-    partial = [
-        pid
-        for pid, pname in rentals
-        if len(_normalize_match_key(pname)) >= 4
-        and (norm_target in _normalize_match_key(pname) or _normalize_match_key(pname) in norm_target)
+    candidates = [
+        r
+        for r in rows
+        if not exclude_primary or str(r["property_role"] or "").strip().lower() != "primary_residence"
     ]
-    if len(partial) == 1:
-        return partial[0]
-    return None
+    if not candidates:
+        return None
+
+    if default_property_id:
+        for r in candidates:
+            if str(r["id"]) == default_property_id:
+                return default_property_id
+        return None
+
+    def _match_pool(pool: list[sqlite3.Row]) -> str | None:
+        norm_target = _normalize_match_key(property_name)
+        if norm_target:
+            # 1. Exact match on name or any configured alias
+            exact = [str(r["id"]) for r in pool if norm_target in _property_keys(r)]
+            if len(exact) == 1:
+                return exact[0]
+            if len(exact) > 1:
+                return None
+
+            # 2. Street number + street name signature match (e.g. '123 Main St' <-> '123 Main Street Apt 2')
+            target_sig = _extract_street_signature(norm_target)
+            if target_sig:
+                sig_hits = [
+                    str(r["id"])
+                    for r in pool
+                    if any(_extract_street_signature(k) == target_sig for k in _property_keys(r))
+                ]
+                if len(sig_hits) == 1:
+                    return sig_hits[0]
+                if len(sig_hits) > 1:
+                    return None
+
+            # 3. Safe >= 4-char partial substring containment
+            if len(norm_target) >= 4:
+                partial = [
+                    str(r["id"])
+                    for r in pool
+                    if any(len(k) >= 4 and (norm_target in k or k in norm_target) for k in _property_keys(r))
+                ]
+                if len(partial) == 1:
+                    return partial[0]
+                if len(partial) > 1:
+                    return None
+
+        # 4. Full-text alias / street signature scan when statement omits explicit `Property:` header
+        if raw_text:
+            norm_body = _normalize_match_key(raw_text[:20_000])
+            if norm_body:
+                body_hits: list[str] = []
+                for r in pool:
+                    p_keys = _property_keys(r)
+                    matched = False
+                    for k in p_keys:
+                        if len(k) >= 5 and f" {k} " in f" {norm_body} ":
+                            matched = True
+                            break
+                        sig = _extract_street_signature(k)
+                        if sig and f" {sig} " in f" {norm_body} ":
+                            matched = True
+                            break
+                    if matched:
+                        body_hits.append(str(r["id"]))
+                if len(body_hits) == 1:
+                    return body_hits[0]
+        return None
+
+    # Scope by portal_id first when supplied (critical for multi-property Propertyware portals!)
+    if portal_id:
+        clean_portal = str(portal_id).strip()
+        portal_pool = [
+            r
+            for r in candidates
+            if str(r["pm_portal_id"] or "") == clean_portal or str(r["hoa_portal_id"] or "") == clean_portal
+        ]
+        if portal_pool:
+            hit = _match_pool(portal_pool)
+            if hit is not None:
+                return hit
+            # If this portal manages strictly 1 property and the statement had no conflicting property_name,
+            # attach directly; if portal manages 2+ properties, NEVER guess!
+            if len(portal_pool) == 1 and not _normalize_match_key(property_name):
+                return str(portal_pool[0]["id"])
+            if len(portal_pool) > 1:
+                return None
+
+    return _match_pool(candidates)
 
 
 def upsert_owner_statement_cashflow(
@@ -155,6 +267,9 @@ def upsert_owner_statement_cashflow(
     document_id: int,
 ) -> None:
     """Atomically upsert parsed owner statement fields into `property_cashflows` on caller's `conn`."""
+    mo = str(summary.get("month") or "").strip()
+    if not re.match(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$", mo):
+        raise ValueError(f"month must be YYYY-MM with month 01..12, got '{mo}'.")
     conn.execute(
         """
         INSERT INTO property_cashflows (
@@ -228,30 +343,70 @@ def extract_pdf_text_bounded(path: Path) -> str | None:
         return None
 
 
+def _split_multi_property_sections(text: str) -> list[str]:
+    """Split a consolidated multi-property owner statement into per-property blocks when >= 2 distinct properties appear.
+
+    Prefers explicit `Property:`/`Building:`/`Rental Unit:` headers over `Portfolio:` so a portfolio-level
+    banner above individual properties does not create a spurious unmatched section, and merges consecutive
+    continuation pages repeating the same property header.
+    """
+    matches = [m for m in PRIMARY_PROP_HEADER_RE.finditer(text) if _is_valid_property_header_value(m.group(1))]
+    if not matches:
+        matches = [m for m in PORTFOLIO_HEADER_RE.finditer(text) if _is_valid_property_header_value(m.group(1))]
+    if len(matches) < 2:
+        return [text]
+
+    distinct_names = {
+        _normalize_match_key(_sanitize_entity_name(m.group(1)))
+        for m in matches
+        if _normalize_match_key(_sanitize_entity_name(m.group(1)))
+    }
+    if len(distinct_names) < 2:
+        return [text]
+
+    merged_chunks: list[tuple[str, list[str]]] = []
+    for idx, m in enumerate(matches):
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        chunk = text[start:end].strip()
+        if not chunk:
+            continue
+        norm_name = _normalize_match_key(_sanitize_entity_name(m.group(1)))
+        if merged_chunks and norm_name and merged_chunks[-1][0] == norm_name:
+            merged_chunks[-1][1].append(chunk)
+        else:
+            merged_chunks.append((norm_name, [chunk]))
+
+    sections = ["\n\n".join(parts) for _, parts in merged_chunks]
+    return sections if len(sections) >= 2 else [text]
+
+
 def _parse_owner_statement_fields(
     text: str,
     *,
     filename: str,
     source_tag: str,
+    fallback_month: str | None = None,
 ) -> dict[str, Any] | None:
     """Extract canonical owner statement line items and compute Golden Vector #5 balance checksum."""
     bounded = text[:MAX_TEXT_CHARS]
-    month = _extract_statement_month(bounded, filename)
+    month = _extract_statement_month(bounded, filename) or fallback_month
     if not month:
         return None
 
     beg_res = _extract_first_amount(
         bounded,
         [
-            rf"\bBeginning\s+(?:Owner\s+)?(?:Reserve|Cash\s+Balance|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            rf"\bOpening\s+(?:Reserve|Cash\s+Balance|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"\bBeginning\s+(?:Owner\s+)?(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"\bOpening\s+(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
     end_res = _extract_first_amount(
         bounded,
         [
-            rf"\bEnding\s+(?:Owner\s+)?(?:Reserve|Cash\s+Balance|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            rf"\bClosing\s+(?:Reserve|Cash\s+Balance|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"\bEnding\s+(?:Owner\s+)?(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"\bClosing\s+(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"\bProperty\s+Reserve(?:\s+Balance)?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
 
@@ -259,8 +414,17 @@ def _parse_owner_statement_fields(
         _extract_first_amount(
             bounded,
             [
-                rf"\b(?:Gross\s+Rent|Total\s+Rent(?:al)?\s+Income|Rent(?:al)?\s+Income|Total\s+Operating\s+Income|Rent\s+Collected)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"\b(?:Gross\s+Rent|Total\s+Rent(?:al)?\s+Income|Rent(?:al)?\s+Income|Total\s+Operating\s+Income|Total\s+Income|Rent\s+Collected)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
                 rf"\bRent\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            ],
+        )
+        or 0.0
+    )
+    owner_contribution = abs(
+        _extract_first_amount(
+            bounded,
+            [
+                rf"\b(?:Owner\s+Contributions?|Contribution\s+from\s+Owner)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
             ],
         )
         or 0.0
@@ -284,11 +448,22 @@ def _parse_owner_statement_fields(
         )
         or 0.0
     )
+    leasing_fee = abs(
+        _extract_first_amount(
+            bounded,
+            [
+                rf"\b(?:Leasing|Lease\s+Renewal|Placement)\s+Fees?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            ],
+        )
+        or 0.0
+    )
+    management_fee = round(management_fee + leasing_fee, 2)
+
     repairs = abs(
         _extract_first_amount(
             bounded,
             [
-                rf"\b(?:Repairs?\s*(?:&|and|/)\s*Maintenance|Maintenance\s*(?:&|and|/)\s*Repairs?|Repairs?\s+Expense)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"\b(?:Repairs?\s*(?:&|and|/)\s*Maintenance|Maintenance\s*(?:&|and|/)\s*Repairs?|Repairs?\s+Expense|Total\s+Repairs?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
                 rf"\bRepairs\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
             ],
         )
@@ -303,15 +478,52 @@ def _parse_owner_statement_fields(
         )
         or 0.0
     )
-    taxes_ins_hoa = abs(
-        _extract_first_amount(
+    combined_tih = _extract_first_amount(
+        bounded,
+        [
+            rf"\b(?:Taxes\s*[,/&]\s*Insurance\s*[,/&]\s*HOA|Taxes/Ins/HOA)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+        ],
+    )
+    if combined_tih is not None:
+        taxes_ins_hoa = abs(combined_tih)
+    else:
+        combined_ti = _extract_first_amount(
             bounded,
             [
-                rf"\b(?:Taxes\s*[,/&]\s*Insurance(?:\s*[,/&]\s*HOA)?|Taxes/Ins/HOA|Property\s+Taxes?\s*(?:&|and)\s*Insurance|HOA\s+Dues?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"\b(?:Taxes\s*[,/&]\s*Insurance|Property\s+Taxes?\s*(?:&|and)\s*Insurance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
             ],
         )
-        or 0.0
-    )
+        prop_hoa = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:HOA\s+(?:Dues?|Fees?|Assessments?)|Homeowners?\s+Association\s+(?:Dues?|Fees?))\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
+        )
+        if combined_ti is not None:
+            taxes_ins_hoa = round(abs(combined_ti) + prop_hoa, 2)
+        else:
+            prop_tax = abs(
+                _extract_first_amount(
+                    bounded,
+                    [
+                        rf"\b(?:Property\s+Tax(?:es)?|Real\s+Estate\s+Tax(?:es)?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                    ],
+                )
+                or 0.0
+            )
+            prop_ins = abs(
+                _extract_first_amount(
+                    bounded,
+                    [
+                        rf"\b(?:Property\s+Insurance|Landlord\s+Insurance|Hazard\s+Insurance|Homeowners?\s+Insurance|Insurance\s+Expense)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                    ],
+                )
+                or 0.0
+            )
+            taxes_ins_hoa = round(prop_tax + prop_ins + prop_hoa, 2)
     utilities_other = abs(
         _extract_first_amount(
             bounded,
@@ -335,25 +547,32 @@ def _parse_owner_statement_fields(
         _extract_first_amount(
             bounded,
             [
-                rf"\b(?:Owner\s+Draw|Owner\s+Distributions?|Owner\s+Disbursements?|Disbursement\s+to\s+Owner)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"\b(?:Owner\s+Draws?|Owner\s+Distributions?|Owner\s+Disbursements?|Disbursement\s+to\s+Owner)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
             ],
         )
         or 0.0
     )
 
-    # Confidence guard: must find at least one financial line item alongside a valid month
-    if gross_rent == 0.0 and owner_draw == 0.0 and beg_res is None and end_res is None:
+    if gross_rent == 0.0 and owner_draw == 0.0 and owner_contribution == 0.0 and beg_res is None and end_res is None:
         return None
 
     eur_hits = len(re.findall(r"€|\bEUR\b", bounded))
     usd_hits = len(re.findall(r"\$|\bUSD\b", bounded))
-    currency = "EUR" if eur_hits > usd_hits else "USD"
+    gbp_hits = len(re.findall(r"£|\bGBP\b", bounded))
+    currency_explicit = max(eur_hits, usd_hits, gbp_hits) > 0
+    if gbp_hits > eur_hits and gbp_hits > usd_hits:
+        currency = "GBP"
+    elif eur_hits > usd_hits:
+        currency = "EUR"
+    else:
+        currency = "USD"
 
     warnings: list[str] = []
     checksum_discrepancy: float | None = None
     if beg_res is not None and end_res is not None:
         expected_ending = (
             beg_res
+            + owner_contribution
             + gross_rent
             - vacancy_loss
             - management_fee
@@ -386,7 +605,9 @@ def _parse_owner_statement_fields(
         "month": month,
         "property_name": _extract_property_name(bounded),
         "currency": currency,
+        "currency_explicit": currency_explicit,
         "beginning_reserve": round(beg_res, 2) if beg_res is not None else None,
+        "owner_contribution": round(owner_contribution, 2),
         "gross_rent": round(gross_rent, 2),
         "vacancy_loss": round(vacancy_loss, 2),
         "management_fee": round(management_fee, 2),
@@ -405,13 +626,158 @@ def _parse_owner_statement_fields(
     }
 
 
+def parse_owner_statement_sections(
+    text: str,
+    *,
+    filename: str,
+    source_tag: str,
+) -> dict[str, Any] | None:
+    """Parse single- or multi-property owner statement text into a normalized summary dict."""
+    bounded = text[:MAX_TEXT_CHARS]
+    doc_month = _extract_statement_month(bounded, filename)
+    raw_sections = _split_multi_property_sections(bounded)
+
+    if len(raw_sections) == 1:
+        return _parse_owner_statement_fields(
+            bounded,
+            filename=filename,
+            source_tag=source_tag,
+            fallback_month=doc_month,
+        )
+
+    parsed_sections: list[dict[str, Any]] = []
+    for chunk in raw_sections:
+        sec = _parse_owner_statement_fields(
+            chunk,
+            filename=filename,
+            source_tag=source_tag,
+            fallback_month=doc_month,
+        )
+        if sec is not None:
+            parsed_sections.append(sec)
+
+    if not parsed_sections:
+        return _parse_owner_statement_fields(
+            bounded,
+            filename=filename,
+            source_tag=source_tag,
+            fallback_month=doc_month,
+        )
+
+    if len(parsed_sections) == 1:
+        return parsed_sections[0]
+
+    all_warnings: list[str] = []
+    for sec in parsed_sections:
+        for w in sec.get("warnings") or []:
+            all_warnings.append(f"[{sec.get('property_name') or 'unknown'}] {w}")
+
+    return {
+        "record_type": "property_cashflow_batch",
+        "source": source_tag,
+        "month": doc_month or parsed_sections[0]["month"],
+        "currency": parsed_sections[0]["currency"],
+        "multi_property": True,
+        "sections_count": len(parsed_sections),
+        "sections": parsed_sections,
+        "gross_rent": round(sum(float(s["gross_rent"]) for s in parsed_sections), 2),
+        "noi": round(sum(float(s["noi"]) for s in parsed_sections), 2),
+        "net_cashflow": round(sum(float(s["net_cashflow"]) for s in parsed_sections), 2),
+        "checksum_verified": all(bool(s.get("checksum_verified")) for s in parsed_sections),
+        "warnings": all_warnings,
+    }
+
+
+def persist_parsed_owner_summary(
+    conn: sqlite3.Connection,
+    *,
+    summary: dict[str, Any],
+    source_tag: str,
+    document_id: int,
+    full_text: str,
+    default_property_id: str | None = None,
+    portal_id: str | None = None,
+) -> dict[str, Any]:
+    """Match and persist single- or multi-property owner statement summary; flags `requires_review` on any miss."""
+    if summary.get("multi_property") and isinstance(summary.get("sections"), list):
+        matched_ids: list[str] = []
+        unmatched_names: list[str] = []
+        for sec in summary["sections"]:
+            prop_id = resolve_matching_property_id(
+                conn,
+                default_property_id=None,  # Never assign all sections of a multi-property PDF to one property!
+                property_name=sec.get("property_name"),
+                raw_text=None,
+                portal_id=portal_id,
+            )
+            sec["property_id"] = prop_id
+            if prop_id is not None:
+                if not sec.get("currency_explicit"):
+                    prow = conn.execute("SELECT currency FROM properties WHERE id = ?", (prop_id,)).fetchone()
+                    if prow and prow["currency"]:
+                        sec["currency"] = str(prow["currency"]).upper()
+                upsert_owner_statement_cashflow(
+                    conn,
+                    property_id=prop_id,
+                    summary=sec,
+                    source=source_tag,
+                    document_id=document_id,
+                )
+                sec["persisted_to_cashflows"] = True
+                matched_ids.append(prop_id)
+            else:
+                sec["persisted_to_cashflows"] = False
+                unmatched_names.append(str(sec.get("property_name") or "unknown"))
+        summary["matched_property_ids"] = matched_ids
+        summary["unmatched_sections"] = unmatched_names
+        summary["persisted_to_cashflows"] = len(matched_ids) > 0 and len(unmatched_names) == 0
+        if unmatched_names:
+            summary["requires_review"] = True
+            summary.setdefault("warnings", []).append(
+                f"Unmatched rental property section(s) in multi-property statement: {', '.join(unmatched_names)}. "
+                "Add statement_match_aliases on the property or confirm via record_parsed_statement."
+            )
+        return summary
+
+    prop_id = resolve_matching_property_id(
+        conn,
+        default_property_id=default_property_id,
+        property_name=summary.get("property_name"),
+        raw_text=full_text,
+        portal_id=portal_id,
+    )
+    summary["property_id"] = prop_id
+    if prop_id is not None:
+        if not summary.get("currency_explicit"):
+            prow = conn.execute("SELECT currency FROM properties WHERE id = ?", (prop_id,)).fetchone()
+            if prow and prow["currency"]:
+                summary["currency"] = str(prow["currency"]).upper()
+        upsert_owner_statement_cashflow(
+            conn,
+            property_id=prop_id,
+            summary=summary,
+            source=source_tag,
+            document_id=document_id,
+        )
+        summary["persisted_to_cashflows"] = True
+        summary["matched_property_ids"] = [prop_id]
+    else:
+        summary["persisted_to_cashflows"] = False
+        summary["requires_review"] = True
+        summary.setdefault("warnings", []).append(
+            f"Unmatched rental property '{summary.get('property_name') or 'unknown'}': "
+            "statement summary recorded, but not persisted to property_cashflows."
+        )
+    return summary
+
+
 def parse_appfolio_owner_text(
     text: str,
     filename: str = "",
     *,
     parser_hint: str = "auto",
 ) -> tuple[str, dict[str, Any]] | None:
-    """Deterministically parse extracted AppFolio Owner Statement text."""
+    """Deterministically parse extracted AppFolio Owner Statement text (single or multi-property)."""
     if not text or not text.strip():
         return None
     hint = (parser_hint or "auto").strip().lower()
@@ -423,7 +789,7 @@ def parse_appfolio_owner_text(
         if not (APPFOLIO_MARKER_RE.search(combined) or OWNER_STATEMENT_RE.search(combined)):
             return None
 
-    summary = _parse_owner_statement_fields(text, filename=filename, source_tag="appfolio_pdf")
+    summary = parse_owner_statement_sections(text, filename=filename, source_tag="appfolio_pdf")
     if summary is None:
         return None
     return "appfolio_pdf", summary
@@ -436,6 +802,7 @@ def parse_appfolio_owner_pdf(
     document_id: int,
     parser_hint: str = "auto",
     default_property_id: str | None = None,
+    portal_id: str | None = None,
     fx_usd_per_eur: float = 1.10,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
@@ -450,26 +817,13 @@ def parse_appfolio_owner_pdf(
         return None
 
     parser_name, summary = parsed
-    prop_id = resolve_matching_property_id(
+    persist_parsed_owner_summary(
         conn,
+        summary=summary,
+        source_tag="appfolio_pdf",
+        document_id=document_id,
+        full_text=full_text,
         default_property_id=default_property_id,
-        property_name=summary.get("property_name"),
+        portal_id=portal_id,
     )
-    summary["property_id"] = prop_id
-    if prop_id is not None:
-        upsert_owner_statement_cashflow(
-            conn,
-            property_id=prop_id,
-            summary=summary,
-            source="appfolio_pdf",
-            document_id=document_id,
-        )
-        summary["persisted_to_cashflows"] = True
-    else:
-        summary["persisted_to_cashflows"] = False
-        summary.setdefault("warnings", []).append(
-            f"Unmatched rental property '{summary.get('property_name') or 'unknown'}': "
-            "statement summary recorded, but not persisted to property_cashflows."
-        )
-
     return parser_name, summary

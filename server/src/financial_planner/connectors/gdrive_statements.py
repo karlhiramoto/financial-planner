@@ -15,22 +15,115 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
-from ..db.repository import LedgerRepository, parse_iso_utc, utc_now_iso
+from ..db.repository import (
+    ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES,
+    LedgerRepository,
+    normalize_loan_suffix,
+    parse_iso_utc,
+    utc_now_iso,
+)
 from ..profile import GDriveFolderConfig
 from ..secrets import SecretStore
 from .market_data import normalize_ticker_for_yahoo
 from .statement_parsers.registry import dispatch_statement_parser
 
 MAX_PREVIEW_CHARS = 3000
+MAX_PDF_BYTES = 25 * 1024 * 1024
+MAX_NEEDS_REVIEW_ITEMS = 100
+MAX_TOTAL_PREVIEW_CHARS = 120_000
+MAX_COMMIT_BATCH_ITEMS = 500
+MAX_MONETARY_VALUE = 1e12
 GDRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
 TEXT_PREVIEW_EXTENSIONS = {".txt", ".csv", ".tsv", ".json", ".xml", ".ofx", ".qfx", ".md"}
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$")
+STRICT_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+STRICT_MONTH_RE = re.compile(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$")
+ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+GDRIVE_EXTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_EIN_RE = re.compile(r"\b\d{2}-\d{7}\b")
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ \t\-]?[A-Z0-9]{2,4}){3,8}\b")
+_LABELED_ACCT_RE = re.compile(
+    r"(?i)\b((?:loan|account|acct|mortgage|routing|iban)"
+    r"(?:[ \t]{1,8}(?:number|no\.?|#|id)(?:[ \t]{0,8}[:\-][ \t]{0,8}|[ \t]{1,8})"
+    r"|[ \t]{0,8}[:\-][ \t]{0,8}"
+    r"|[ \t]{1,8}(?=[*•xX0-9]{2,}[0-9])))"
+    r"([A-Za-z0-9*•.\-]{2,24}(?:[ \t][0-9]{2,6}){0,6})"
+)
+_EXPLICIT_ID_PREFIX_RE = re.compile(r"(?i)\b(?:number|no\.?|#|id|routing|iban)\b")
+_LONG_DIGIT_RE = re.compile(r"\b\d{7,}\b")
+
+
+def _validate_source_url(raw_url: Any) -> str | None:
+    """Validate that an optional provenance URL is a clean http/https URL without credentials or control chars."""
+    if raw_url is None:
+        return None
+    if not isinstance(raw_url, str):
+        raise ValueError("source_url must be a string.")
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+        raise ValueError("Invalid source_url: contains control characters, whitespace, or exceeds 2048 characters.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Invalid source_url: only http:// and https:// URLs with a hostname are allowed.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid source_url: embedded credentials are not allowed.")
+    return cleaned
+
+
+def _redact_sensitive_preview(text: str) -> str:
+    """Redact SSNs, TINs, IBANs, and long loan/account numbers from stored preview text."""
+    if not text:
+        return ""
+    out = _SSN_RE.sub("[REDACTED-SSN]", text)
+    out = _EIN_RE.sub("[REDACTED-TIN]", out)
+
+    def _mask_iban(match: re.Match[str]) -> str:
+        compact = re.sub(r"[^A-Z0-9]", "", match.group(0))
+        if len(compact) >= 14 and sum(ch.isdigit() for ch in compact) >= 4:
+            return "[REDACTED-IBAN]"
+        return match.group(0)
+
+    out = _IBAN_RE.sub(_mask_iban, out)
+
+    def _mask_labeled(match: re.Match[str]) -> str:
+        prefix, val = match.group(1), match.group(2)
+        if val.startswith("[REDACTED"):
+            return match.group(0)
+        digits = re.sub(r"\D", "", val)
+        if len(digits) >= 4:
+            return f"{prefix}****{digits[-4:]}"
+        if len(digits) >= 1 or any(ch in val for ch in "*•"):
+            return f"{prefix}[REDACTED]"
+        if _EXPLICIT_ID_PREFIX_RE.search(prefix):
+            return f"{prefix}[REDACTED]"
+        return match.group(0)
+
+    out = _LABELED_ACCT_RE.sub(_mask_labeled, out)
+    out = _LONG_DIGIT_RE.sub(lambda m: f"****{m.group(0)[-4:]}", out)
+    return out
+
+
+def _read_bounded_text_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
+    """Read a bounded prefix of a text/CSV statement without loading huge files into RAM, redacting PII."""
+    try:
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(max_chars * 4)
+        decoded = raw_bytes.decode("utf-8", errors="replace")[:max_chars]
+        return _redact_sensitive_preview(decoded)
+    except OSError as exc:
+        return f"[Text preview unavailable: {exc}]"
 
 
 def resolve_confined_path(raw_path: str | Path, allowed_root: Path) -> Path:
@@ -55,7 +148,12 @@ def sha256_file(path: Path) -> str:
 
 
 def extract_pdf_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
-    """Extract text preview from a PDF safely via pdfplumber."""
+    """Extract text preview from a PDF safely via pdfplumber with strict file-size and PII redaction guards."""
+    try:
+        if path.stat().st_size > MAX_PDF_BYTES:
+            return "[PDF preview skipped: file exceeds 25 MiB limit]"
+    except OSError as exc:
+        return f"[PDF text extraction unavailable: {exc}]"
     try:
         import pdfplumber  # noqa: PLC0415
 
@@ -69,9 +167,31 @@ def extract_pdf_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
                     total += len(txt)
                     if total >= max_chars:
                         break
-        return "\n\n".join(chunks)[:max_chars]
+        return _redact_sensitive_preview("\n\n".join(chunks)[:max_chars])
     except Exception as exc:  # noqa: BLE001
         return f"[PDF text extraction unavailable: {exc}]"
+
+
+def _infer_portal_from_path(
+    repo: LedgerRepository,
+    local_path: Path,
+    explicit_portal_id: str | None,
+    *,
+    conn: Any,
+) -> dict[str, Any] | None:
+    """Resolve a configured `property_portals` row from an explicit `portal_id` or parent folder slug."""
+    if explicit_portal_id:
+        found = repo.get_property_portal(str(explicit_portal_id).strip(), conn=conn)
+        if found is not None:
+            return found
+    for ancestor in (local_path.parent, local_path.parent.parent):
+        slug = ancestor.name.strip().lower()
+        if not slug or slug in {"manual", "gdrive", "imports", "bootstrap"}:
+            continue
+        found = repo.get_property_portal(slug, conn=conn)
+        if found is not None:
+            return found
+    return None
 
 
 def ingest_document_manifest(
@@ -80,16 +200,38 @@ def ingest_document_manifest(
     source: str,
     manifest: list[dict[str, Any]],
     allowed_root: Path | None = None,
+    reprocess_needs_review: bool = False,
 ) -> dict[str, Any]:
     """Deduplicate, parse, and record local or Google-Drive-downloaded statements atomically."""
     fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
     parsed_count = 0
     skipped_count = 0
     needs_review_items: list[dict[str, Any]] = []
+    needs_review_total = 0
+    total_preview_chars = 0
     errors: list[dict[str, Any]] = []
+    seen_paths_in_batch: set[Path] = set()
     seen_hashes_in_batch: set[str] = set()
 
+    def _append_needs_review(entry: dict[str, Any]) -> None:
+        nonlocal needs_review_total, total_preview_chars
+        needs_review_total += 1
+        if len(needs_review_items) >= MAX_NEEDS_REVIEW_ITEMS:
+            return
+        preview_txt = entry.get("raw_preview_text")
+        if isinstance(preview_txt, str):
+            redacted = _redact_sensitive_preview(preview_txt)
+            if total_preview_chars + len(redacted) > MAX_TOTAL_PREVIEW_CHARS:
+                entry = {**entry, "raw_preview_text": None, "preview_truncated": True}
+            else:
+                total_preview_chars += len(redacted)
+                entry = {**entry, "raw_preview_text": redacted}
+        needs_review_items.append(entry)
+
     for item in manifest:
+        if not isinstance(item, dict):
+            errors.append({"filename": "unknown", "error": "Manifest item must be a dict."})
+            continue
         raw_local = str(item.get("local_path") or "")
         filename = str(item.get("filename") or item.get("name") or Path(raw_local).name)
         try:
@@ -106,49 +248,76 @@ def ingest_document_manifest(
             errors.append({"filename": filename, "error": f"File not found: {filename}"})
             continue
 
-        file_hash = sha256_file(local_path)
+        if local_path in seen_paths_in_batch:
+            skipped_count += 1
+            continue
+        seen_paths_in_batch.add(local_path)
+
+        try:
+            file_hash = sha256_file(local_path)
+        except OSError as exc:
+            errors.append({"filename": filename, "error": f"Could not read file '{filename}': {exc}"})
+            continue
         if file_hash in seen_hashes_in_batch:
             skipped_count += 1
             continue
         seen_hashes_in_batch.add(file_hash)
 
-        external_id = item.get("file_id") or item.get("external_id")
+        raw_ext_id = item.get("file_id") or item.get("external_id")
+        external_id = str(raw_ext_id).strip() if raw_ext_id is not None and str(raw_ext_id).strip() else None
         modified_time = item.get("modified_time") or item.get("modifiedTime")
-        source_url = item.get("source_url")
-        if not source_url and source == "gdrive" and external_id:
-            source_url = f"https://drive.google.com/file/d/{external_id}/view"
-
-        existing = repo.find_existing_document(
-            source_type=source,
-            external_id=external_id,
-            modified_time=modified_time,
-            file_hash_sha256=file_hash,
-        )
-        if existing and existing["status"] == "parsed":
-            skipped_count += 1
+        raw_source_url = item.get("source_url")
+        try:
+            source_url = _validate_source_url(raw_source_url)
+        except ValueError as exc:
+            errors.append({"filename": filename, "error": str(exc)})
             continue
+        if not source_url and source == "gdrive" and external_id:
+            if GDRIVE_EXTERNAL_ID_RE.match(external_id):
+                source_url = f"https://drive.google.com/file/d/{external_id}/view"
+            else:
+                errors.append(
+                    {
+                        "filename": filename,
+                        "error": "Invalid Google Drive file_id/external_id format.",
+                    }
+                )
+                continue
+
         mime_type = str(item.get("mime_type") or item.get("mimeType") or "").lower()
-        existing_mime = str(existing.get("mime_type") or "").lower() if existing else ""
-        effective_mime = mime_type or existing_mime
         suffix = local_path.suffix.lower()
 
-        is_reparseable_structured = (
-            suffix in {".csv", ".tsv", ".ofx", ".qfx", ".xlsx"}
-            or "spreadsheetml.sheet" in effective_mime
-        )
-        if existing and existing["status"] == "needs_review" and not is_reparseable_structured:
-            needs_review_items.append(
-                {
-                    "document_id": existing["id"],
-                    "filename": existing["filename"],
-                    "source_url": existing.get("source_url"),
-                    "raw_preview_text": existing.get("raw_preview_text"),
-                }
-            )
-            continue
-
         try:
-            with repo.connect() as conn:
+            with repo.immediate_transaction() as conn:
+                existing = repo.find_existing_document(
+                    source_type=source,
+                    external_id=external_id,
+                    modified_time=modified_time,
+                    file_hash_sha256=file_hash,
+                    conn=conn,
+                )
+                if existing and existing["status"] == "parsed":
+                    skipped_count += 1
+                    continue
+                existing_mime = str(existing.get("mime_type") or "").lower() if existing else ""
+                effective_mime = mime_type or existing_mime
+
+                is_reparseable_structured = (
+                    suffix in {".csv", ".tsv", ".ofx", ".qfx", ".xlsx"}
+                    or "spreadsheetml.sheet" in effective_mime
+                    or bool(reprocess_needs_review)
+                )
+                if existing and existing["status"] == "needs_review" and not is_reparseable_structured:
+                    _append_needs_review(
+                        {
+                            "document_id": existing["id"],
+                            "filename": existing["filename"],
+                            "source_url": existing.get("source_url"),
+                            "raw_preview_text": existing.get("raw_preview_text"),
+                        }
+                    )
+                    continue
+
                 if existing:
                     doc_id = int(existing["id"])
                     repo.update_ingested_document_status(doc_id, status="needs_review", conn=conn)
@@ -170,58 +339,118 @@ def ingest_document_manifest(
                         conn=conn,
                     )
 
+                portal_row = _infer_portal_from_path(
+                    repo,
+                    local_path,
+                    item.get("portal_id"),
+                    conn=conn,
+                )
+                resolved_portal_id = str(portal_row["id"]) if portal_row else (item.get("portal_id") or None)
+                explicit_hint = str(item.get("parser_hint") or "").strip().lower()
+                effective_hint = (
+                    explicit_hint
+                    if explicit_hint and explicit_hint != "auto"
+                    else (str(portal_row.get("parser_hint") or "auto").lower() if portal_row else (explicit_hint or "auto"))
+                )
+
                 parsed_result = dispatch_statement_parser(
                     local_path,
                     repo,
                     document_id=doc_id,
-                    parser_hint=str(item.get("parser_hint") or "auto"),
+                    parser_hint=effective_hint,
                     mime_type=effective_mime,
                     default_account_id=item.get("account_id") or item.get("institution_id"),
                     default_property_id=item.get("property_id"),
+                    portal_id=resolved_portal_id,
                     fx_usd_per_eur=fx_rate,
                     conn=conn,
                 )
 
                 if parsed_result is not None:
                     parser_name, summary = parsed_result
-                    repo.update_ingested_document_status(
-                        doc_id,
-                        status="parsed",
-                        parser_used=parser_name,
-                        extracted_summary=summary,
-                        conn=conn,
-                    )
-                    if source == "browser_download":
-                        touched_accounts = sorted(
-                            {str(a) for a in (summary.get("accounts") or []) if isinstance(a, str) and a}
+                    if summary.get("requires_review"):
+                        if parser_name in {"mortgage_pdf", "mortgage_csv"}:
+                            preview = (
+                                f"[Unmatched mortgage statement ({parser_name}); review extracted_summary "
+                                "and confirm target mortgage/property]"
+                            )
+                        elif suffix == ".pdf" or "pdf" in effective_mime:
+                            preview = extract_pdf_preview(local_path)
+                        elif suffix in TEXT_PREVIEW_EXTENSIONS:
+                            preview = _read_bounded_text_preview(local_path)
+                        else:
+                            preview = f"[Unmatched statement ({parser_name}); confirm target property or mortgage]"
+                        repo.update_ingested_document_status(
+                            doc_id,
+                            status="needs_review",
+                            parser_used=parser_name,
+                            extracted_summary=summary,
+                            raw_preview_text=preview,
+                            conn=conn,
                         )
-                        if touched_accounts:
-                            placeholders = ",".join("?" for _ in touched_accounts)
-                            inst_rows = conn.execute(
-                                f"""
-                                SELECT DISTINCT i.id
-                                FROM accounts a
-                                JOIN institutions i ON i.id = a.institution_id
-                                WHERE a.id IN ({placeholders})
-                                  AND i.connector_type = 'browser_fallback'
-                                """,  # noqa: S608
-                                touched_accounts,
-                            ).fetchall()
-                            synced_now = utc_now_iso()
-                            for inst_row in inst_rows:
-                                repo.update_institution_sync_state(
-                                    str(inst_row["id"]),
-                                    status="ok",
-                                    synced_at=synced_now,
-                                    error=None,
-                                    conn=conn,
-                                )
-                    parsed_count += 1
+                        if resolved_portal_id and portal_row is not None:
+                            repo.update_property_portal_sync_state(
+                                resolved_portal_id,
+                                status="needs_review",
+                                conn=conn,
+                            )
+                        _append_needs_review(
+                            {
+                                "document_id": doc_id,
+                                "filename": filename,
+                                "source_url": source_url,
+                                "parser_used": parser_name,
+                                "parser_hint": effective_hint,
+                                "extracted_summary": summary,
+                                "raw_preview_text": preview,
+                            }
+                        )
+                    else:
+                        repo.update_ingested_document_status(
+                            doc_id,
+                            status="parsed",
+                            parser_used=parser_name,
+                            extracted_summary=summary,
+                            conn=conn,
+                        )
+                        synced_now = utc_now_iso()
+                        if source == "browser_download":
+                            touched_accounts = sorted(
+                                {str(a) for a in (summary.get("accounts") or []) if isinstance(a, str) and a}
+                            )
+                            if touched_accounts:
+                                placeholders = ",".join("?" for _ in touched_accounts)
+                                inst_rows = conn.execute(
+                                    f"""
+                                    SELECT DISTINCT i.id
+                                    FROM accounts a
+                                    JOIN institutions i ON i.id = a.institution_id
+                                    WHERE a.id IN ({placeholders})
+                                      AND i.connector_type = 'browser_fallback'
+                                    """,  # noqa: S608
+                                    touched_accounts,
+                                ).fetchall()
+                                for inst_row in inst_rows:
+                                    repo.update_institution_sync_state(
+                                        str(inst_row["id"]),
+                                        status="ok",
+                                        synced_at=synced_now,
+                                        error=None,
+                                        conn=conn,
+                                    )
+                        if resolved_portal_id and portal_row is not None:
+                            repo.update_property_portal_sync_state(
+                                resolved_portal_id,
+                                status="ok",
+                                synced_at=synced_now,
+                                conn=conn,
+                            )
+                        parsed_count += 1
                 else:
                     if suffix == ".pdf" or "pdf" in effective_mime:
                         preview = extract_pdf_preview(local_path)
                     elif suffix in TEXT_PREVIEW_EXTENSIONS:
-                        preview = local_path.read_text(encoding="utf-8", errors="replace")[:MAX_PREVIEW_CHARS]
+                        preview = _read_bounded_text_preview(local_path)
                     else:
                         preview = f"[Binary file ({suffix or effective_mime}); manual or dedicated parser required]"
 
@@ -231,26 +460,104 @@ def ingest_document_manifest(
                         raw_preview_text=preview,
                         conn=conn,
                     )
-                    needs_review_items.append(
+                    _append_needs_review(
                         {
                             "document_id": doc_id,
                             "filename": filename,
                             "source_url": source_url,
-                            "parser_hint": item.get("parser_hint", "auto"),
+                            "parser_hint": effective_hint,
                             "raw_preview_text": preview,
                         }
                     )
         except Exception as exc:  # noqa: BLE001
             errors.append({"filename": filename, "error": f"{type(exc).__name__}: {exc}"})
 
-    return {
+    result: dict[str, Any] = {
         "source": source,
         "parsed": parsed_count,
         "skipped_duplicate": skipped_count,
-        "needs_review_count": len(needs_review_items),
+        "needs_review_count": needs_review_total,
         "needs_review": needs_review_items,
         "errors": errors,
     }
+    if needs_review_total > len(needs_review_items):
+        result["needs_review_truncated"] = True
+    return result
+
+
+def _validate_finite_float(
+    raw: Any,
+    field: str,
+    *,
+    min_value: float = 0.0,
+    max_value: float = MAX_MONETARY_VALUE,
+    allow_none: bool = False,
+    default: float | None = None,
+) -> float | None:
+    if raw is None:
+        if default is not None:
+            return default
+        if allow_none:
+            return None
+        raise ValueError(f"Field '{field}' is required.")
+    if isinstance(raw, bool):
+        raise ValueError(f"Field '{field}' must be numeric, not boolean.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Field '{field}' must be numeric.") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Field '{field}' must be a finite number.")
+    if val < min_value or val > max_value:
+        raise ValueError(f"Field '{field}' must be between {min_value} and {max_value}.")
+    return round(val, 4)
+
+
+def _validate_strict_iso_day(raw: Any, field: str, *, allow_none: bool = False) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if allow_none:
+            return None
+        raise ValueError(f"Field '{field}' is required (YYYY-MM-DD).")
+    if not isinstance(raw, str):
+        raise ValueError(f"Field '{field}' must be a YYYY-MM-DD string.")
+    s = raw.strip()
+    if not STRICT_ISO_DAY_RE.match(s):
+        raise ValueError(f"Field '{field}' must match YYYY-MM-DD.")
+    try:
+        date.fromisoformat(s)
+    except ValueError as exc:
+        raise ValueError(f"Field '{field}' is not a valid calendar date: '{s}'.") from exc
+    return s
+
+
+def _validate_strict_month(raw: Any, field: str) -> str:
+    if not isinstance(raw, str) or not STRICT_MONTH_RE.match(raw.strip()):
+        raise ValueError(f"Field '{field}' must match YYYY-MM (1900-01..2099-12).")
+    return raw.strip()
+
+
+def _validate_strict_currency(raw: Any, *, default: str = "USD") -> str:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if not isinstance(raw, str):
+        raise ValueError("Field 'currency' must be a 3-letter ISO currency code.")
+    ccy = raw.strip().upper()
+    if not ISO_CURRENCY_RE.match(ccy):
+        raise ValueError(f"Invalid currency '{ccy}': expected a 3-letter ISO code (e.g. USD, EUR).")
+    return ccy
+
+
+def _require_active_property(conn: Any, raw_prop_id: Any) -> dict[str, Any]:
+    if not isinstance(raw_prop_id, str) or not raw_prop_id.strip():
+        raise ValueError("Field 'property_id' must be a non-empty string.")
+    prop_id = raw_prop_id.strip()
+    row = conn.execute(
+        "SELECT id, currency, property_role, active FROM properties WHERE id = ? AND active = 1",
+        (prop_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Active property '{prop_id}' not found.")
+    return dict(row)
 
 
 def commit_reviewed_statement(
@@ -260,63 +567,390 @@ def commit_reviewed_statement(
     record_type: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Commit human-verified structured fields from a `needs_review` document."""
+    """Commit human-verified structured fields from a `needs_review` document atomically."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a JSON object.")
     doc = repo.get_ingested_document(document_id)
     if not doc:
         raise ValueError(f"Document ID {document_id} not found")
 
-    if record_type == "property_cashflow":
-        repo.upsert_property_cashflow(
-            {
-                **payload,
-                "source": payload.get("source") or f"{doc['source_type']}_verified",
-                "source_document_id": document_id,
-            }
-        )
-    elif record_type == "mortgage_update":
-        repo.upsert_mortgage(
-            {
-                **payload,
-                "source_document_id": document_id,
-            }
-        )
-    elif record_type == "holding_snapshot":
-        fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
-        ccy = str(payload.get("currency", "USD")).upper()
-        mv_local = float(
-            payload.get("market_value_local")
-            or (float(payload["quantity"]) * float(payload["market_price_local"]))
-        )
-        mv_usd, _ = repo.convert_to_usd(mv_local, ccy)
-        repo.upsert_holding(
-            {
-                **payload,
-                "normalized_ticker": normalize_ticker_for_yahoo(str(payload["ticker"])),
-                "market_value_local": round(mv_local, 2),
-                "market_value_usd": round(mv_usd, 2),
-                "market_value_eur": round(mv_usd / fx_rate if fx_rate > 0 else mv_usd, 2),
-                "source": payload.get("source") or f"{doc['source_type']}_verified",
-                "source_document_id": document_id,
-            }
-        )
-    elif record_type == "tax_document_summary":
-        pass
-    else:
-        raise ValueError(
-            f"Unsupported record_type '{record_type}'. Expected one of: "
-            "property_cashflow, mortgage_update, holding_snapshot, tax_document_summary."
-        )
+    committed_count = 1
+    sanitized_summary: dict[str, Any] = {"record_type": record_type, "committed_count": 1}
 
-    repo.update_ingested_document_status(
-        document_id,
-        status="parsed",
-        parser_used=f"verified_{record_type}",
-        extracted_summary={"record_type": record_type, "payload": payload},
-    )
+    with repo.immediate_transaction() as conn:
+        if record_type == "property_cashflow":
+            batch = payload.get("cashflows")
+            if batch is not None:
+                if not isinstance(batch, list) or not batch or len(batch) > MAX_COMMIT_BATCH_ITEMS:
+                    raise ValueError(f"cashflows must be a non-empty list of at most {MAX_COMMIT_BATCH_ITEMS} objects.")
+                items = batch
+            else:
+                items = [payload]
+            committed_count = len(items)
+            prop_ids: list[str] = []
+            months: list[str] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError("Each property_cashflow item must be an object.")
+                prop_row = _require_active_property(conn, item.get("property_id"))
+                prop_id = str(prop_row["id"])
+                if str(prop_row.get("property_role") or "").strip().lower() == "primary_residence":
+                    raise ValueError(
+                        f"Property '{prop_id}' is a primary_residence and cannot record rental property_cashflow."
+                    )
+                mo = _validate_strict_month(item.get("month"), "month")
+                ccy = _validate_strict_currency(item.get("currency"), default=str(prop_row.get("currency") or "USD"))
+                clean_cf: dict[str, Any] = {
+                    "property_id": prop_id,
+                    "month": mo,
+                    "currency": ccy,
+                    "gross_rent": _validate_finite_float(item.get("gross_rent"), "gross_rent", default=0.0),
+                    "vacancy_loss": _validate_finite_float(item.get("vacancy_loss"), "vacancy_loss", default=0.0),
+                    "management_fee": _validate_finite_float(item.get("management_fee"), "management_fee", default=0.0),
+                    "repairs_maintenance": _validate_finite_float(
+                        item.get("repairs_maintenance"), "repairs_maintenance", default=0.0
+                    ),
+                    "capex": _validate_finite_float(item.get("capex"), "capex", default=0.0),
+                    "taxes_insurance_hoa": _validate_finite_float(
+                        item.get("taxes_insurance_hoa"), "taxes_insurance_hoa", default=0.0
+                    ),
+                    "utilities_other": _validate_finite_float(
+                        item.get("utilities_other"), "utilities_other", default=0.0
+                    ),
+                    "debt_service": _validate_finite_float(item.get("debt_service"), "debt_service", default=0.0),
+                    "owner_draw": _validate_finite_float(item.get("owner_draw"), "owner_draw", default=0.0),
+                    "beginning_reserve": _validate_finite_float(
+                        item.get("beginning_reserve"),
+                        "beginning_reserve",
+                        min_value=-MAX_MONETARY_VALUE,
+                        allow_none=True,
+                    ),
+                    "ending_reserve": _validate_finite_float(
+                        item.get("ending_reserve"),
+                        "ending_reserve",
+                        min_value=-MAX_MONETARY_VALUE,
+                        allow_none=True,
+                    ),
+                    "checksum_verified": bool(item.get("checksum_verified", False)),
+                    "source": (str(item.get("source") or "").strip()[:64] or f"{doc['source_type']}_verified"),
+                    "source_document_id": document_id,
+                }
+                repo.upsert_property_cashflow(clean_cf, conn=conn)
+                if prop_id not in prop_ids:
+                    prop_ids.append(prop_id)
+                if mo not in months:
+                    months.append(mo)
+            sanitized_summary = {
+                "record_type": "property_cashflow",
+                "property_ids": prop_ids[:25],
+                "months": sorted(months)[:24],
+                "committed_count": committed_count,
+            }
+        elif record_type == "mortgage_update":
+            raw_id = payload.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip() or len(raw_id.strip()) > 80:
+                raise ValueError("mortgage_update requires a non-empty string 'id' (<= 80 chars).")
+            mtg_id = raw_id.strip()
+            prop_row = _require_active_property(conn, payload.get("property_id"))
+            prop_id = str(prop_row["id"])
+            existing_mtg = repo.get_mortgage(mtg_id, conn=conn)
+            if existing_mtg is not None and str(existing_mtg["property_id"]) != prop_id:
+                raise ValueError(
+                    f"Mortgage '{mtg_id}' belongs to property '{existing_mtg['property_id']}', not '{prop_id}'."
+                )
+            raw_mono = payload.get("monotonic_balance_date", False)
+            if not isinstance(raw_mono, bool):
+                raise ValueError("monotonic_balance_date must be a boolean.")
+            ccy = _validate_strict_currency(
+                payload.get("currency"),
+                default=str((existing_mtg or prop_row).get("currency") or "USD"),
+            )
+            masked_suffix: str | None = None
+            has_loan_suffix = "loan_suffix" in payload
+            if has_loan_suffix:
+                masked_suffix = normalize_loan_suffix(payload.get("loan_suffix"))
+            elif existing_mtg is not None:
+                masked_suffix = existing_mtg.get("loan_suffix")
+
+            clean_mtg: dict[str, Any] = {
+                "id": mtg_id,
+                "property_id": prop_id,
+                "currency": ccy,
+                "principal_balance": _validate_finite_float(
+                    payload.get("principal_balance"),
+                    "principal_balance",
+                    default=float(existing_mtg["principal_balance"]) if existing_mtg is not None else None,
+                ),
+                "interest_rate_pct": _validate_finite_float(
+                    payload.get("interest_rate_pct"),
+                    "interest_rate_pct",
+                    min_value=0.0,
+                    max_value=50.0,
+                    default=float(existing_mtg["interest_rate_pct"]) if existing_mtg is not None else 0.0,
+                ),
+                "monthly_pi": _validate_finite_float(
+                    payload.get("monthly_pi"),
+                    "monthly_pi",
+                    default=float(existing_mtg["monthly_pi"]) if existing_mtg is not None else 0.0,
+                ),
+                "monthly_escrow": _validate_finite_float(
+                    payload.get("monthly_escrow"),
+                    "monthly_escrow",
+                    default=float(existing_mtg["monthly_escrow"]) if existing_mtg is not None else 0.0,
+                ),
+                "source_document_id": document_id,
+            }
+            if "servicer" in payload:
+                srv = payload.get("servicer")
+                if srv is not None and not isinstance(srv, str):
+                    raise ValueError("servicer must be a string.")
+                clean_mtg["servicer"] = _redact_sensitive_preview(srv.strip()[:120]) if isinstance(srv, str) and srv.strip() else None
+            if has_loan_suffix:
+                clean_mtg["loan_suffix"] = masked_suffix
+            if "maturity_date" in payload:
+                clean_mtg["maturity_date"] = _validate_strict_iso_day(payload.get("maturity_date"), "maturity_date", allow_none=True)
+            if "balance_as_of" in payload:
+                clean_mtg["balance_as_of"] = _validate_strict_iso_day(payload.get("balance_as_of"), "balance_as_of", allow_none=True)
+            if "escrow_balance" in payload:
+                clean_mtg["escrow_balance"] = _validate_finite_float(
+                    payload.get("escrow_balance"),
+                    "escrow_balance",
+                    min_value=-MAX_MONETARY_VALUE,
+                    allow_none=True,
+                )
+            for bfield in ("escrow_includes_tax", "escrow_includes_insurance"):
+                if bfield in payload:
+                    if not isinstance(payload[bfield], bool):
+                        raise ValueError(f"Field '{bfield}' must be a boolean.")
+                    clean_mtg[bfield] = payload[bfield]
+            repo.upsert_mortgage(clean_mtg, monotonic_balance_date=raw_mono, conn=conn)
+
+            pay_entry = payload.get("payment_entry")
+            if pay_entry is not None:
+                if not isinstance(pay_entry, dict):
+                    raise ValueError("payment_entry must be an object.")
+                pe_prop = str(pay_entry.get("property_id") or prop_id).strip()
+                pe_mtg = str(pay_entry.get("mortgage_id") or mtg_id).strip()
+                if pe_prop != prop_id or pe_mtg != mtg_id:
+                    raise ValueError("payment_entry property_id and mortgage_id must match the target mortgage.")
+                pe_date = _validate_strict_iso_day(pay_entry.get("entry_date"), "payment_entry.entry_date")
+                assert pe_date is not None
+                pe_month = _validate_strict_month(pay_entry.get("period_month") or pe_date[:7], "payment_entry.period_month")
+                pe_type = str(pay_entry.get("entry_type") or "mortgage_payment").strip()
+                if pe_type not in ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES:
+                    raise ValueError(f"Invalid payment_entry.entry_type '{pe_type}'.")
+                repo.upsert_property_ledger_entry(
+                    {
+                        "property_id": prop_id,
+                        "mortgage_id": mtg_id,
+                        "entry_date": pe_date,
+                        "period_month": pe_month,
+                        "entry_type": pe_type,
+                        "currency": _validate_strict_currency(pay_entry.get("currency"), default=ccy),
+                        "amount_total": _validate_finite_float(pay_entry.get("amount_total"), "payment_entry.amount_total"),
+                        "principal_amount": _validate_finite_float(pay_entry.get("principal_amount"), "payment_entry.principal_amount", default=0.0),
+                        "interest_amount": _validate_finite_float(pay_entry.get("interest_amount"), "payment_entry.interest_amount", default=0.0),
+                        "escrow_amount": _validate_finite_float(pay_entry.get("escrow_amount"), "payment_entry.escrow_amount", default=0.0),
+                        "fee_amount": _validate_finite_float(pay_entry.get("fee_amount"), "payment_entry.fee_amount", default=0.0),
+                        "ending_balance": _validate_finite_float(
+                            pay_entry.get("ending_balance"),
+                            "payment_entry.ending_balance",
+                            min_value=-MAX_MONETARY_VALUE,
+                            allow_none=True,
+                        ),
+                        "payee": _redact_sensitive_preview(str(pay_entry.get("payee") or clean_mtg.get("servicer") or "").strip()[:120]) or None,
+                        "description": _redact_sensitive_preview(str(pay_entry.get("description") or "").strip()[:240]) or None,
+                        "external_ref": str(pay_entry.get("external_ref") or "").strip()[:160] or None,
+                        "source": (str(pay_entry.get("source") or "").strip()[:64] or f"{doc['source_type']}_verified"),
+                        "source_document_id": document_id,
+                    },
+                    conn=conn,
+                )
+            sanitized_summary = {
+                "record_type": "mortgage_update",
+                "mortgage_id": mtg_id,
+                "property_id": prop_id,
+                "loan_suffix": masked_suffix,
+                "currency": ccy,
+                "principal_balance": clean_mtg["principal_balance"],
+                "balance_as_of": clean_mtg.get("balance_as_of"),
+                "committed_count": 1,
+            }
+        elif record_type == "property_ledger_entry":
+            batch = payload.get("entries")
+            if batch is not None:
+                if not isinstance(batch, list) or not batch or len(batch) > MAX_COMMIT_BATCH_ITEMS:
+                    raise ValueError(f"entries must be a non-empty list of at most {MAX_COMMIT_BATCH_ITEMS} objects.")
+                items = batch
+            else:
+                items = [payload]
+            committed_count = len(items)
+            prop_ids_le: list[str] = []
+            entry_types_le: list[str] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError("Each property_ledger_entry item must be an object.")
+                prop_row = _require_active_property(conn, item.get("property_id"))
+                prop_id = str(prop_row["id"])
+                e_date = _validate_strict_iso_day(item.get("entry_date"), "entry_date")
+                assert e_date is not None
+                e_month = _validate_strict_month(item.get("period_month") or e_date[:7], "period_month")
+                e_type = str(item.get("entry_type") or "").strip()
+                if e_type not in ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES:
+                    raise ValueError(f"Invalid entry_type '{e_type}'.")
+                if e_type == "rent_credit" and str(prop_row.get("property_role") or "").strip().lower() == "primary_residence":
+                    raise ValueError(
+                        f"Property '{prop_id}' is a primary_residence and cannot record rental 'rent_credit' entries."
+                    )
+                raw_mtg_id = item.get("mortgage_id")
+                mtg_id_val: str | None = None
+                if raw_mtg_id is not None and str(raw_mtg_id).strip():
+                    mtg_id_val = str(raw_mtg_id).strip()
+                    m_row = repo.get_mortgage(mtg_id_val, conn=conn)
+                    if m_row is None or not m_row.get("active"):
+                        raise ValueError(f"Active mortgage '{mtg_id_val}' not found.")
+                    if str(m_row["property_id"]) != prop_id:
+                        raise ValueError(
+                            f"Mortgage '{mtg_id_val}' belongs to property '{m_row['property_id']}', not '{prop_id}'."
+                        )
+                ccy = _validate_strict_currency(item.get("currency"), default=str(prop_row.get("currency") or "USD"))
+                clean_entry = {
+                    "property_id": prop_id,
+                    "mortgage_id": mtg_id_val,
+                    "entry_date": e_date,
+                    "period_month": e_month,
+                    "entry_type": e_type,
+                    "currency": ccy,
+                    "amount_total": _validate_finite_float(item.get("amount_total"), "amount_total"),
+                    "principal_amount": _validate_finite_float(item.get("principal_amount"), "principal_amount", default=0.0),
+                    "interest_amount": _validate_finite_float(item.get("interest_amount"), "interest_amount", default=0.0),
+                    "escrow_amount": _validate_finite_float(item.get("escrow_amount"), "escrow_amount", default=0.0),
+                    "fee_amount": _validate_finite_float(item.get("fee_amount"), "fee_amount", default=0.0),
+                    "ending_balance": _validate_finite_float(
+                        item.get("ending_balance"),
+                        "ending_balance",
+                        min_value=-MAX_MONETARY_VALUE,
+                        allow_none=True,
+                    ),
+                    "payee": _redact_sensitive_preview(str(item.get("payee") or "").strip()[:120]) or None,
+                    "description": _redact_sensitive_preview(str(item.get("description") or "").strip()[:240]) or None,
+                    "external_ref": str(item.get("external_ref") or "").strip()[:160] or None,
+                    "source": (str(item.get("source") or "").strip()[:64] or f"{doc['source_type']}_verified"),
+                    "source_document_id": document_id,
+                }
+                repo.upsert_property_ledger_entry(clean_entry, conn=conn)
+                if prop_id not in prop_ids_le:
+                    prop_ids_le.append(prop_id)
+                if e_type not in entry_types_le:
+                    entry_types_le.append(e_type)
+            sanitized_summary = {
+                "record_type": "property_ledger_entry",
+                "property_ids": prop_ids_le[:25],
+                "entry_types": sorted(entry_types_le),
+                "committed_count": committed_count,
+            }
+        elif record_type == "holding_snapshot":
+            raw_acc_id = payload.get("account_id")
+            if not isinstance(raw_acc_id, str) or not raw_acc_id.strip():
+                raise ValueError("holding_snapshot requires a non-empty 'account_id'.")
+            acc_id = raw_acc_id.strip()
+            acc_row = conn.execute("SELECT id FROM accounts WHERE id = ?", (acc_id,)).fetchone()
+            if acc_row is None:
+                raise ValueError(f"Account '{acc_id}' not found.")
+            raw_ticker = payload.get("ticker")
+            if not isinstance(raw_ticker, str) or not raw_ticker.strip() or len(raw_ticker.strip()) > 40:
+                raise ValueError("holding_snapshot requires a non-empty 'ticker' (<= 40 chars).")
+            ticker = raw_ticker.strip()
+            as_of = _validate_strict_iso_day(payload.get("as_of_date"), "as_of_date")
+            fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
+            ccy = _validate_strict_currency(payload.get("currency"), default="USD")
+            qty = _validate_finite_float(payload.get("quantity"), "quantity")
+            assert qty is not None
+            price_opt = _validate_finite_float(payload.get("market_price_local"), "market_price_local", allow_none=True)
+            mv_opt = _validate_finite_float(payload.get("market_value_local"), "market_value_local", allow_none=True)
+            if mv_opt is None:
+                if price_opt is None:
+                    raise ValueError("holding_snapshot requires market_value_local or market_price_local.")
+                mv_local = round(qty * price_opt, 2)
+            else:
+                mv_local = round(mv_opt, 2)
+            price_local = price_opt if price_opt is not None else (round(mv_local / qty, 4) if qty > 0 else 0.0)
+            mv_usd, _ = repo.convert_to_usd(mv_local, ccy)
+            cost_basis_local = _validate_finite_float(payload.get("cost_basis_local"), "cost_basis_local", default=0.0)
+            repo.upsert_holding(
+                {
+                    "account_id": acc_id,
+                    "as_of_date": as_of,
+                    "ticker": ticker,
+                    "normalized_ticker": normalize_ticker_for_yahoo(ticker),
+                    "name": _redact_sensitive_preview(str(payload.get("name") or ticker).strip()[:120]),
+                    "asset_category": str(payload.get("asset_category") or "Other").strip()[:64],
+                    "currency": ccy,
+                    "quantity": qty,
+                    "market_price_local": price_local,
+                    "market_value_local": mv_local,
+                    "market_value_usd": round(mv_usd, 2),
+                    "market_value_eur": round(mv_usd / fx_rate if fx_rate > 0 else mv_usd, 2),
+                    "cost_basis_local": cost_basis_local,
+                    "source": (str(payload.get("source") or "").strip()[:64] or f"{doc['source_type']}_verified"),
+                    "source_document_id": document_id,
+                },
+                conn=conn,
+            )
+            sanitized_summary = {
+                "record_type": "holding_snapshot",
+                "account_id": acc_id,
+                "ticker": ticker,
+                "as_of_date": as_of,
+                "currency": ccy,
+                "market_value_local": mv_local,
+                "committed_count": 1,
+            }
+        elif record_type == "tax_document_summary":
+            form_type = str(payload.get("form_type") or "tax_document").strip()[:64]
+            tax_year = payload.get("tax_year")
+            if tax_year is not None:
+                if isinstance(tax_year, bool) or not isinstance(tax_year, int) or not (1900 <= tax_year <= 2100):
+                    raise ValueError("tax_year must be an integer between 1900 and 2100.")
+            payer_raw = payload.get("payer")
+            payer = _redact_sensitive_preview(str(payer_raw).strip()[:120]) if isinstance(payer_raw, str) and payer_raw.strip() else None
+            raw_totals = payload.get("totals")
+            clean_totals: dict[str, float] = {}
+            if raw_totals is not None:
+                if not isinstance(raw_totals, dict) or len(raw_totals) > 50:
+                    raise ValueError("totals must be an object with at most 50 entries.")
+                for k, v in raw_totals.items():
+                    if not isinstance(k, str) or not k.strip() or len(k) > 80:
+                        raise ValueError("Each totals key must be a non-empty string (<= 80 chars).")
+                    val = _validate_finite_float(v, f"totals.{k}", min_value=-MAX_MONETARY_VALUE)
+                    assert val is not None
+                    clean_totals[k.strip()] = val
+            sanitized_summary = {
+                "record_type": "tax_document_summary",
+                "form_type": form_type,
+                "tax_year": tax_year,
+                "payer": payer,
+                "totals": clean_totals,
+                "committed_count": 1,
+            }
+        else:
+            raise ValueError(
+                f"Unsupported record_type '{record_type}'. Expected one of: "
+                "property_cashflow, mortgage_update, property_ledger_entry, holding_snapshot, tax_document_summary."
+            )
+
+        repo.update_ingested_document_status(
+            document_id,
+            status="parsed",
+            parser_used=f"verified_{record_type}",
+            extracted_summary=sanitized_summary,
+            conn=conn,
+        )
     return {
         "document_id": document_id,
         "status": "parsed",
         "record_type": record_type,
+        "committed_count": committed_count,
         "source_url": doc.get("source_url"),
     }
 

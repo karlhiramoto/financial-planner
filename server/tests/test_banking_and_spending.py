@@ -2334,3 +2334,154 @@ async def test_enable_banking_truncated_pagination_does_not_sweep_pending_rows(t
     assert "Coffee Page 1" in merchants
     # Deferred Pending MUST survive because pagination terminated early (cycle_detected)!
     assert "Deferred Pending" in merchants
+
+
+async def test_spending_property_id_tagging_via_rules_and_manual_override(tmp_path: Path) -> None:
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    repo = runtime.repo
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.10, "test")
+    repo.upsert_property(
+        {
+            "id": "prop_oak",
+            "name": "123 Oak St Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 250000.0,
+        }
+    )
+    repo.upsert_institution({"id": "us_chk_bank", "name": "Demo US Bank", "connector_type": "manual", "country_group": "US"})
+    repo.upsert_account(
+        {
+            "id": "us_chk_1",
+            "institution_id": "us_chk_bank",
+            "name": "Demo Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 5000.0,
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "us_chk_1",
+            "external_tx_id": "hoa_tx_1",
+            "booking_date": "2026-06-05",
+            "amount_local": -150.0,
+            "currency": "USD",
+            "merchant": "OAKRIDGE HOA DUES",
+            "description": "ACH Debit Oakridge HOA",
+            "category": "Uncategorized",
+            "tx_type": "spend",
+            "source": "manual",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "us_chk_1",
+            "external_tx_id": "pm_draw_1",
+            "booking_date": "2026-06-10",
+            "amount_local": 1650.0,
+            "currency": "USD",
+            "merchant": "DEMO PM OWNER DRAW",
+            "description": "ACH Credit Owner Draw",
+            "category": "Uncategorized",
+            "tx_type": "income",
+            "source": "manual",
+        }
+    )
+
+    # 1. Invalid property_id MUST raise validation error
+    with pytest.raises(Exception, match="Property 'does_not_exist' not found"):
+        await mcp.call_tool(
+            "app_update_category_rule",
+            {
+                "pattern": "OAKRIDGE HOA",
+                "category": "HOA",
+                "tx_type": "property_expense",
+                "property_id": "does_not_exist",
+            },
+        )
+
+    # 2. Valid property_id on rule tags matching HOA debit cleanly
+    res_rule = await mcp.call_tool(
+        "app_update_category_rule",
+        {
+            "pattern": "OAKRIDGE HOA",
+            "category": "HOA",
+            "tx_type": "property_expense",
+            "property_id": "prop_oak",
+        },
+    )
+    assert res_rule.structured_content["status"] == "saved"
+
+    # 3. Direct manual categorization tags PM owner draw with tx_type="rent" + property_id="prop_oak"
+    txs = {t["external_tx_id"]: t for t in repo.list_transactions()}
+    assert txs["hoa_tx_1"]["tx_type"] == "property_expense"
+    assert txs["hoa_tx_1"]["property_id"] == "prop_oak"
+
+    res_cat = await mcp.call_tool(
+        "app_categorize_transactions",
+        {
+            "transaction_ids": [int(txs["pm_draw_1"]["id"])],
+            "category": "Rental Income",
+            "tx_type": "rent",
+            "property_id": "prop_oak",
+            "lock": True,
+        },
+    )
+    assert res_cat.structured_content["property_id"] == "prop_oak"
+
+    # 4. analyze_spending exposes available_properties and property_id on rules + transactions
+    sp_res = await mcp.call_tool("app_get_dashboard_state", {"tab": "spending", "currency": "USD", "filters": {"window": "ALL"}})
+    sp = sp_res.structured_content["spending"]
+    assert any(p["id"] == "prop_oak" for p in sp["available_properties"])
+    assert any(r["property_id"] == "prop_oak" for r in sp["category_rules"])
+    tx_by_merch = {t["merchant"]: t for t in sp["transactions"]}
+    assert tx_by_merch["OAKRIDGE HOA DUES"]["property_id"] == "prop_oak"
+    assert tx_by_merch["DEMO PM OWNER DRAW"]["property_id"] == "prop_oak"
+
+    # 5. Higher-priority rule with property_id=None clears stale property_id from lower-priority rule!
+    await mcp.call_tool(
+        "app_update_category_rule",
+        {
+            "pattern": "OAKRIDGE HOA DUES",
+            "category": "Housing",
+            "tx_type": "spend",
+            "priority": 1,
+        },
+    )
+    txs_after_override = {t["external_tx_id"]: t for t in repo.list_transactions()}
+    assert txs_after_override["hoa_tx_1"]["category"] == "Housing"
+    assert txs_after_override["hoa_tx_1"]["property_id"] is None
+
+    # 6. app_categorize_transactions switching away from rent/property_expense clears property_id in DB & response
+    res_clear = await mcp.call_tool(
+        "app_categorize_transactions",
+        {
+            "transaction_ids": [int(txs["pm_draw_1"]["id"])],
+            "category": "Salary",
+            "tx_type": "income",
+            "property_id": "prop_oak",
+            "lock": True,
+        },
+    )
+    assert res_clear.structured_content["property_id"] is None
+    txs_after_clear = {t["external_tx_id"]: t for t in repo.list_transactions()}
+    assert txs_after_clear["pm_draw_1"]["property_id"] is None
+
+    # 7. Invalid property_id on app_categorize_transactions MUST be rejected
+    with pytest.raises(Exception, match="not found"):
+        await mcp.call_tool(
+            "app_categorize_transactions",
+            {
+                "transaction_ids": [int(txs["pm_draw_1"]["id"])],
+                "category": "Rental Income",
+                "tx_type": "rent",
+                "property_id": "nonexistent_prop",
+                "lock": True,
+            },
+        )
