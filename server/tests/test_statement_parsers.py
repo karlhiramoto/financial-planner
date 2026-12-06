@@ -3017,3 +3017,383 @@ def test_clicktrade_loop4_regressions_bond_etf_leading_zero_and_xlsx_edge_guards
     assert len([t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888"]) == 1
 
 
+def test_clicktrade_pr22_review_comment_regressions(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "ct_pr22.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "saxo",
+            "name": "Saxo Bank",
+            "connector_type": "browser_fallback",
+            "country_group": "EU",
+            "require_vpn_match": False,
+        }
+    )
+    imports = tmp_path / "imports"
+    saxo_dir = imports / "manual" / "saxo"
+    saxo_dir.mkdir(parents=True)
+
+    # 1. Generic English broker CSVs (Current Price + Market Value (USD), Instrument + Cost Price)
+    #    MUST NOT be detected as clicktrade_csv or attached to clicktrade!
+    gen_curr = imports / "generic_curr_price.csv"
+    gen_curr.write_text(
+        "Symbol,Quantity,Current Price,Market Value (USD),Account\n"
+        "VOO,10,500.00,5000.00,ACCT-99881122\n",
+        encoding="utf-8",
+    )
+    gen_inst = imports / "generic_instrument_cost.csv"
+    gen_inst.write_text(
+        "Instrument,Symbol,Quantity,Cost Price,Market Value (USD),Account\n"
+        "Demo ETF,VTI,5,250.00,1500.00,ACCT-99883344\n",
+        encoding="utf-8",
+    )
+
+    # 2. Saxo-format files saved under imports/manual/saxo/ MUST attach to `saxo` (NOT `clicktrade`!)
+    #    and update `saxo` freshness while leaving `clicktrade` untouched!
+    saxo_audit = saxo_dir / "AuditRequest_9990010_2026-12-06_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_audit,
+        [
+            (
+                "Solicitud de auditoría-9990010",
+                [
+                    ["ID de cuenta", "Divisa de la cuenta", "Dinero en efectivo", "Equidad total"],
+                    # Repeated rows for same masked account -> MUST sum (1000 + 500 = 1500), plus rounded EU text cells!
+                    ["12345/A999111", "EUR", "1.000 EUR", "10000.00"],
+                    ["12345/A999111", "EUR", "500.00", "5000.00"],
+                    # Mismatched currency duplicate row -> skipped with warning, does NOT add USD to EUR!
+                    ["12345/A999111", "USD", "999.00", "999.00"],
+                    # Rounded EU thousands text cell ("25.000 EUR" -> 25000.0, NOT 25.0!)
+                    ["12345/A999222", "EUR", "25.000 EUR", "25000.00"],
+                    # Multi-dot EU thousands ("1.250.000" -> 1250000.0) & leading-zero ("0.500 EUR" -> 0.5)
+                    ["12345/A999333", "EUR", "1.250.000", "1250000.00"],
+                    ["12345/A999444", "EUR", "0.500 EUR", "0.50"],
+                    # Negative EU-thousands variants & malformed double-sign / sign-with-parens rejection
+                    ["12345/A999555", "EUR", "-EUR 1.000", "-1000.00"],
+                    ["12345/A999666", "EUR", "(2.000 EUR)", "-2000.00"],
+                    ["12345/A999777", "EUR", "(-2.000 EUR)", "-2000.00"],
+                    ["12345/A999888", "EUR", "--100.00", "-100.00"],
+                    ["12345/A999778", "EUR", "+(2.000 EUR)", "-2000.00"],
+                    ["12345/A999779", "EUR", "-(2.000 EUR)", "-2000.00"],
+                ],
+            )
+        ],
+    )
+
+    # Customized English Saxo Positions CSV omitting BOTH L/S and Original value inside lowercase `saxobank` folder
+    # with a brand-new account (12345/A999193) AND existing account (12345/A999111) -> MUST resolve to `saxo`!
+    saxo_lower_dir = imports / "manual" / "saxobank"
+    saxo_lower_dir.mkdir(parents=True)
+    saxo_pos = saxo_lower_dir / "Positions_06-Dec-2026_minimal.csv"
+    saxo_pos.write_text(
+        "Exported from SaxoTrader\n\n"
+        '"Instrument","Currency","Amount","Current price","Market value (EUR)","Cost price","Symbol","Account","Asset type"\n'
+        '"Demo Euro Stock","EUR","10","100.00","1000.00","80.00","ANA:xmce","12345/A999111","Stocks"\n'
+        '"Demo Brand New SaxoBank","EUR","5","50.00","250.00","40.00","SAN:xmce","12345/A999193","Stocks"\n',
+        encoding="utf-8",
+    )
+    # CamelCase `SaxoBank` folder (in separate subdir so case-insensitive Windows/macOS filesystems keep both)
+    saxo_camel_dir = imports / "camel" / "SaxoBank"
+    saxo_camel_dir.mkdir(parents=True)
+    saxo_camel_pos = saxo_camel_dir / "Positions_06-Dec-2026_camel.csv"
+    saxo_camel_pos.write_text(
+        '"Instrument","Currency","Amount","Current price","Market value (EUR)","Symbol","Account"\n'
+        '"Demo Camel Stock","EUR","4","25.00","100.00","ELE:xmce","12345/A999192"\n',
+        encoding="utf-8",
+    )
+    # Unrelated word `saxophone` MUST NOT trigger Saxo/ClickTrade profile or institution
+    non_saxo_csv = imports / "saxophone_positions.csv"
+    non_saxo_csv.write_text(
+        "Symbol,Quantity,Current Price,Market Value (USD),Account\n"
+        "SPY,2,500.00,1000.00,ACCT-99885566\n",
+        encoding="utf-8",
+    )
+    # Non-positions dividend/cash CSV inside imports/manual/saxo/ with "Amount" and NO price/value col
+    # MUST NOT fabricate phantom holdings (must route cleanly to needs_review!)
+    saxo_non_pos_csv = saxo_dir / "CashDividends_2026.csv"
+    saxo_non_pos_csv.write_text(
+        "Value Date,Account,Instrument,Symbol,Event,Currency,Amount\n"
+        "2026-12-01,12345/A999111,Demo US Corp,AAPL:xnas,Cash Dividend,USD,125.00\n",
+        encoding="utf-8",
+    )
+    # Saxo-compound filename directly inside imports/ MUST resolve via filename stem to `saxo` (not `clicktrade`)
+    saxo_named_audit = imports / "SaxoTraderGO_AuditRequest_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_named_audit,
+        [
+            (
+                "Audit Request-9990012",
+                [
+                    ["Account ID", "Account Currency", "Cash", "Total Equity"],
+                    ["12345/A999195", "EUR", "325.00", "325.00"],
+                ],
+            )
+        ],
+    )
+
+    # 3. Transactions XLSX with BOTH "Divisa" (USD instrument currency) AND "Divisa de la cuenta" (EUR settlement)
+    #    plus unrecognized corporate-action events ("Cash Merger" +1200, "Reorganización" -25),
+    #    cash-in-lieu ("sell"), Transactions-first account creation, and blank Divisa de la cuenta + sub-account tag
+    saxo_tx = saxo_dir / "Transactions_9990010_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_tx,
+        [
+            (
+                "Transacciones",
+                [
+                    [
+                        "Fecha de transacción",
+                        "ID de cuenta",
+                        "Tipo de transacción",
+                        "Evento",
+                        "Importe liquidado",
+                        "Divisa",
+                        "Divisa de la cuenta",
+                        "Instrumento",
+                        "Símbolo del instrumento",
+                    ],
+                    # Sold AAPL (USD instrument) settled in EUR account -> MUST book as 180.00 EUR and keep account EUR!
+                    ["46328", "12345/A999111", "Operar", "Venta -1 @ 200.00 USD", "180.00", "USD", "EUR", "Demo US Corp", "AAPL:xnas"],
+                    # Unrecognized corporate action cash -> neutral `corporate_action` (neither dividend nor TWR deposit/withdrawal!)
+                    ["46328", "12345/A999111", "Corporate Action", "Cash Merger", "1200.00", "EUR", "EUR", "Demo Target SA", "ANA:xmce"],
+                    ["46328", "12345/A999111", "Acción corporativa", "Reorganización", "-25.00", "EUR", "EUR", "Demo Target SA", "ANA:xmce"],
+                    ["46328", "12345/A999111", "Corporate Action", "Cash in Lieu", "15.50", "EUR", "EUR", "Demo SpinCo", "ANA:xmce"],
+                    ["46328", "12345/A999111", "Acción corporativa", "Pago de fracción", "12.25", "EUR", "EUR", "Demo SpinCo", "ANA:xmce"],
+                    # Spanish stock split ("Fraccionamiento") MUST stay corporate_action (NOT match "fraccion" -> sell!)
+                    ["46328", "12345/A999111", "Acción corporativa", "Fraccionamiento 2:1", "0.00", "EUR", "EUR", "Demo Split SA", "ANA:xmce"],
+                    # Unknown top-level transaction type -> neutral `other` / `Uncategorized`
+                    ["46328", "12345/A999111", "Ajuste administrativo", "Manual Credit", "10.00", "EUR", "EUR", "", ""],
+                    # Blank Divisa de la cuenta on existing EUR non-tagged account -> uses known EUR currency (NOT USD!)
+                    ["46328", "12345/A999111", "Operar", "Venta -1 @ 20.00 USD", "18.00", "USD", "", "Demo US Corp", "AAPL:xnas"],
+                    # Brand-new Transactions-first account where Row 1 has blank Divisa de la cuenta and Row 2 has EUR -> both book EUR!
+                    ["46328", "12345/A999199", "Operar", "Venta -1 @ 100.00 USD", "90.00", "USD", "", "Demo US Corp", "AAPL:xnas"],
+                    ["46329", "12345/A999199", "Operar", "Venta -1 @ 100.00 USD", "91.00", "USD", "EUR", "Demo US Corp", "AAPL:xnas"],
+                    # Blank Divisa de la cuenta on row with sub-account currency tag -> prefers EUR tag over generic USD!
+                    ["46328", "12345/999198EUR", "Operar", "Venta -1 @ 50.00 USD", "45.00", "USD", "", "Demo US Corp", "AAPL:xnas"],
+                ],
+            )
+        ],
+    )
+
+    # Generic-only Divisa="USD" transaction against existing EUR account MUST preserve EUR account currency,
+    # blank generic Divisa on existing USD account MUST preserve USD, AND brand-new USD account with Row 1 USD
+    # + Row 2 blank generic Divisa MUST keep USD on Row 2 (not drop to EUR)!
+    repo.upsert_account(
+        {
+            "id": "clicktrade_9194",
+            "institution_id": "saxo",
+            "name": "Saxo USD (...9194)",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 400.0,
+        }
+    )
+    saxo_tx_generic = saxo_dir / "Transactions_9990011_2026-01-01_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        saxo_tx_generic,
+        [
+            (
+                "Transacciones",
+                [
+                    ["Fecha de transacción", "ID de cuenta", "Tipo de transacción", "Evento", "Importe liquidado", "Divisa"],
+                    ["46329", "12345/A999111", "Operar", "Venta -1 @ 50.00 USD", "50.00", "USD"],
+                    ["46329", "12345/A999194", "Operar", "Venta -1 @ 40.00 USD", "40.00", ""],
+                    ["46328", "12345/A999191", "Operar", "Venta -1 @ 30.00 USD", "30.00", "USD"],
+                    ["46329", "12345/A999191", "Operar", "Venta -1 @ 20.00 USD", "20.00", ""],
+                ],
+            )
+        ],
+    )
+
+    # Ambiguous mixed saxo+clicktrade filename MUST fall back to statement_imports (never tie-break to saxo or clicktrade!)
+    ambig_mixed_audit = imports / "clicktrade_saxo_AuditRequest_2026-12-06.xlsx"
+    _build_synthetic_xlsx(
+        ambig_mixed_audit,
+        [
+            (
+                "Audit Request-9990013",
+                [
+                    ["Account ID", "Account Currency", "Cash", "Total Equity"],
+                    ["12345/A999190", "EUR", "111.00", "111.00"],
+                ],
+            )
+        ],
+    )
+
+    # Seed an unrelated EUR checking account with a same-day -1200.00 EUR rent expense to verify
+    # Cash Merger (+1200.00 EUR) is NEVER falsely paired as an internal transfer by analyze_spending!
+    repo.upsert_account(
+        {
+            "id": "es_checking_demo",
+            "institution_id": "clicktrade",
+            "name": "Demo Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "EUR",
+            "balance_local": 5000.0,
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "es_checking_demo",
+            "external_tx_id": "rent_2026_11_02",
+            "booking_date": "2026-11-02",
+            "amount_local": -1200.00,
+            "currency": "EUR",
+            "amount_usd": -1320.00,
+            "amount_eur": -1200.00,
+            "merchant": "Landlord SA",
+            "description": "Monthly Rent",
+            "category": "Housing",
+            "tx_type": "spend",
+            "source": "test",
+        }
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(gen_curr), "filename": gen_curr.name},
+            {"local_path": str(gen_inst), "filename": gen_inst.name},
+            {"local_path": str(non_saxo_csv), "filename": non_saxo_csv.name},
+            {"local_path": str(saxo_non_pos_csv), "filename": saxo_non_pos_csv.name},
+            {"local_path": str(saxo_audit), "filename": saxo_audit.name},
+            {"local_path": str(saxo_named_audit), "filename": saxo_named_audit.name},
+            {"local_path": str(ambig_mixed_audit), "filename": ambig_mixed_audit.name},
+            {"local_path": str(saxo_pos), "filename": saxo_pos.name},
+            {"local_path": str(saxo_camel_pos), "filename": saxo_camel_pos.name},
+            {"local_path": str(saxo_tx), "filename": saxo_tx.name},
+            {"local_path": str(saxo_tx_generic), "filename": saxo_tx_generic.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 10
+    assert res["needs_review_count"] == 1
+    assert res["needs_review"][0]["filename"] == saxo_non_pos_csv.name
+    assert res["errors"] == []
+
+    # Generic English CSVs (including unrelated `saxophone_positions.csv`) stayed broker_csv_ofx + USD under statement_imports
+    a_gen1 = repo.get_account("broker_1122")
+    a_gen2 = repo.get_account("broker_3344")
+    a_gen3 = repo.get_account("broker_5566")
+    assert a_gen1 is not None and a_gen1["institution_id"] == "statement_imports" and a_gen1["currency"] == "USD"
+    assert a_gen2 is not None and a_gen2["institution_id"] == "statement_imports" and a_gen2["currency"] == "USD"
+    assert a_gen3 is not None and a_gen3["institution_id"] == "statement_imports" and a_gen3["currency"] == "USD"
+
+    # Lowercase `saxobank/`, CamelCase `SaxoBank/`, and `saxotrader_*` brand-new accounts all attached to `saxo`!
+    a193 = repo.get_account("clicktrade_9193")
+    a192 = repo.get_account("clicktrade_9192")
+    assert a193 is not None and a193["institution_id"] == "saxo"
+    assert a192 is not None and a192["institution_id"] == "saxo"
+    # Non-positions dividend CSV inside imports/manual/saxo/ did NOT create a phantom AAPL holding!
+    assert all(h["normalized_ticker"] != "AAPL" for h in repo.list_latest_holdings(primary_only=False))
+
+    # Parent-folder hint routed Saxo files (including no-L/S English CSV!) to `saxo` and updated only `saxo` freshness
+    ct_inst = repo.get_institution("clicktrade")
+    saxo_inst = repo.get_institution("saxo")
+    assert ct_inst is not None and ct_inst["last_synced_at"] is None
+    assert saxo_inst is not None and saxo_inst["last_sync_status"] == "ok" and saxo_inst["last_synced_at"] is not None
+
+    # Repeated account rows summed (1000 + 500 = 1500 EUR), mismatched USD row skipped with warning,
+    # rounded EU & negative EU text cells parsed accurately, and double-sign rows rejected
+    a111 = repo.get_account("clicktrade_9111")
+    a222 = repo.get_account("clicktrade_9222")
+    a333 = repo.get_account("clicktrade_9333")
+    a444 = repo.get_account("clicktrade_9444")
+    a555 = repo.get_account("clicktrade_9555")
+    a666 = repo.get_account("clicktrade_9666")
+    assert a111 is not None and a111["institution_id"] == "saxo" and a111["currency"] == "EUR" and a111["balance_local"] == 1500.00
+    assert a222 is not None and a222["balance_local"] == 25000.00  # NOT 25.00!
+    assert a333 is not None and a333["balance_local"] == 1250000.00
+    assert a444 is not None and a444["balance_local"] == 0.50
+    assert a555 is not None and a555["balance_local"] == -1000.00
+    assert a666 is not None and a666["balance_local"] == -2000.00
+    assert repo.get_account("clicktrade_9777") is None  # "(-2.000 EUR)" rejected!
+    assert repo.get_account("clicktrade_9888") is None  # "--100.00" rejected!
+    assert repo.get_account("clicktrade_9778") is None  # "+(2.000 EUR)" rejected!
+    assert repo.get_account("clicktrade_9779") is None  # "-(2.000 EUR)" rejected!
+    a195 = repo.get_account("clicktrade_9195")
+    assert a195 is not None and a195["institution_id"] == "saxo" and a195["balance_local"] == 325.00
+    audit_docs = [d for d in repo.list_ingested_documents() if d["filename"] == saxo_audit.name]
+    assert len(audit_docs) == 1
+    assert any("mismatched currency 'USD'" in w for w in (audit_docs[0]["extracted_summary"] or {}).get("warnings", []))
+
+    # Holdings from English no-L/S Saxo CSV unified cleanly onto clicktrade_9111 (not split to broker_9111!)
+    assert repo.get_account("broker_9111") is None
+    saxo_holdings = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "clicktrade_9111"]
+    assert len(saxo_holdings) == 1 and saxo_holdings[0]["normalized_ticker"] == "ANA.MC"
+
+    # Transactions-first account creation (Row 1 blank Divisa de la cuenta + Row 2 EUR -> both EUR!) + sub-account tag
+    a199 = repo.get_account("clicktrade_9199")
+    a198 = repo.get_account("clicktrade_9198_eur")
+    assert a199 is not None and a199["currency"] == "EUR"
+    txs_199 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9199"]
+    assert len(txs_199) == 2 and all(t["currency"] == "EUR" for t in txs_199)
+    assert a198 is not None and a198["currency"] == "EUR"
+    txs_198 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9198_eur"]
+    assert len(txs_198) == 1 and txs_198[0]["currency"] == "EUR"
+    # Blank generic Divisa on existing USD account AND Row-2 blank on brand-new USD account preserved USD!
+    txs_194 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9194"]
+    assert len(txs_194) == 1 and txs_194[0]["currency"] == "USD"
+    txs_191 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9191"]
+    assert len(txs_191) == 2 and all(t["currency"] == "USD" for t in txs_191)
+    # Mixed clicktrade_saxo filename stayed on statement_imports (never silently tie-broken)
+    a190 = repo.get_account("clicktrade_9190")
+    assert a190 is not None and a190["institution_id"] == "statement_imports"
+
+    # Explicit Saxo path when NO Saxo institution is enabled (only clicktrade) MUST fall back to statement_imports
+    repo2 = LedgerRepository(tmp_path / "ct_only.db")
+    repo2.upsert_institution(
+        {
+            "id": "clicktrade",
+            "name": "ClickTrade",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+            "require_vpn_match": False,
+        }
+    )
+    res_ct_only = ingest_document_manifest(
+        repo2,
+        source="browser_download",
+        manifest=[{"local_path": str(saxo_named_audit), "filename": saxo_named_audit.name}],
+        allowed_root=imports,
+    )
+    assert res_ct_only["parsed"] == 1
+    assert repo2.get_account("clicktrade_9195")["institution_id"] == "statement_imports"  # type: ignore[index]
+    assert repo2.get_institution("clicktrade")["last_synced_at"] is None  # type: ignore[index]
+
+    # Transactions booked in EUR account currency; unrecognized corporate actions mapped neutrally as `corporate_action`
+    txs_111 = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9111"]
+    assert len(txs_111) == 9
+    sell_txs = [t for t in txs_111 if t["tx_type"] == "sell"]
+    assert len(sell_txs) == 5  # AAPL sell + Cash in Lieu + Pago de fracción + blank-acct-ccy EUR sell + generic USD sell
+    assert any(t["amount_local"] == 12.25 for t in sell_txs)
+    aapl_sell = next(t for t in sell_txs if t["amount_local"] == 180.00)
+    assert aapl_sell["currency"] == "EUR" and abs(aapl_sell["amount_usd"] - 198.00) < 0.02
+    blank_acct_ccy_sell = next(t for t in sell_txs if t["amount_local"] == 18.00)
+    assert blank_acct_ccy_sell["currency"] == "EUR"  # Used known EUR account currency instead of instrument USD!
+    ca_txs = [t for t in txs_111 if t["tx_type"] == "corporate_action"]
+    assert len(ca_txs) == 3  # Cash Merger + Reorganización + Fraccionamiento 2:1
+    assert {t["amount_local"] for t in ca_txs} == {1200.00, -25.00, 0.00}
+    assert all(t["category"] == "Investment" for t in ca_txs)
+    other_txs = [t for t in txs_111 if t["tx_type"] == "other"]
+    assert len(other_txs) == 1 and other_txs[0]["category"] == "Uncategorized" and other_txs[0]["amount_local"] == 10.00
+
+    # Verify Cash Merger (+1200 EUR corporate_action) does NOT falsely pair with same-day -1200 EUR checking rent
+    # AND is NOT treated as an external deposit/withdrawal cashflow by Portfolio Analyst TWR/XIRR!
+    spend = analyze_spending(repo, start_date="2026-11-01", end_date="2026-11-30", currency="EUR")
+    assert spend["summary"]["total_spend_eur"] == 1200.00
+    assert spend["summary"]["internal_transfers_excluded_count"] == 0
+    assert repo.list_transactions(tx_types=["deposit", "withdrawal"]) == []
+

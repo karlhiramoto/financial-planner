@@ -837,25 +837,142 @@ def _normalize_header_name(raw: str) -> str:
 
 
 def _is_saxo_positions_headers(headers_lower: set[str]) -> bool:
-    """Return True when header set contains ClickTrade / Saxo Positions co-signals."""
+    """Return True when header set contains ClickTrade / Saxo-specific Positions co-signals.
+
+    English-only generic pairs (such as `Current Price` + `Market Value (USD)` or
+    `Instrument` + `Cost Price`) are intentionally excluded unless accompanied by a
+    Saxo-specific signal (`L/S`, paired `Market value (<CCY>)` + `Original value (<CCY>)`,
+    Spanish headers, or a `clicktrade`/`saxo` filename/folder hint).
+    """
     return bool(
         ("instrumento" in headers_lower and "precio actual" in headers_lower)
         or ("precio de coste" in headers_lower and bool(headers_lower & {"símbolo", "simbolo", "isin"}))
-        or ("open price" in headers_lower and "current price" in headers_lower)
-        or ("instrument" in headers_lower and "cost price" in headers_lower)
-        or ("l/s" in headers_lower and "current price" in headers_lower)
+        or (
+            bool(headers_lower & {"símbolo del instrumento", "simbolo del instrumento"})
+            and bool(headers_lower & {"cantidad", "precio actual", "valor de mercado"})
+        )
+        or (
+            "l/s" in headers_lower
+            and (
+                bool(headers_lower & {"open price", "current price", "cost price"})
+                or any(_CCY_QUALIFIED_MV_RE.match(h) for h in headers_lower)
+            )
+        )
         or any(_ES_CCY_QUALIFIED_MV_RE.match(h) for h in headers_lower)
         or (
             any(_CCY_QUALIFIED_MV_RE.match(h) for h in headers_lower)
-            and (
-                bool(headers_lower & {"open price", "current price", "cost price", "instrument", "l/s"})
-                or any(_CCY_QUALIFIED_ORIG_VAL_RE.match(h) for h in headers_lower)
-            )
+            and any(_CCY_QUALIFIED_ORIG_VAL_RE.match(h) for h in headers_lower)
         )
     )
 
 
-def _detect_csv_header_and_dialect(raw_text: str) -> tuple[str, str]:
+_SAXO_PATH_HINT_RE = re.compile(
+    r"(?<![a-z])saxo(?:bank|trader(?:go|pro)?|investor|markets|group)?(?![a-z])",
+    re.IGNORECASE,
+)
+_NON_POSITIONS_TX_HEADERS: frozenset[str] = frozenset(
+    TX_DATE_HEADERS
+    | {
+        "value date",
+        "booking date",
+        "settlement date",
+        "fecha de transacción",
+        "fecha de transaccion",
+        "fecha valor",
+        "event",
+        "evento",
+        "transaction type",
+        "tipo de transacción",
+        "tipo de transaccion",
+        "booked amount",
+        "importe liquidado",
+        "action",
+        "activity",
+    }
+)
+_HOLDINGS_PRICE_OR_VAL_HEADERS: frozenset[str] = frozenset(
+    {
+        "current price",
+        "open price",
+        "cost price",
+        "price",
+        "market price",
+        "market_price",
+        "last price",
+        "precio",
+        "precio actual",
+        "precio de coste",
+        "market value",
+        "market_value",
+        "valor de mercado",
+    }
+)
+
+
+def _has_clicktrade_or_saxo_path_hint(filename: str, parent_name: str) -> bool:
+    """Return True if filename or parent directory explicitly names ClickTrade or Saxo."""
+    combined_l = f"{filename or ''} {parent_name or ''}".lower()
+    if "clicktrade" in combined_l:
+        return True
+    return bool(_SAXO_PATH_HINT_RE.search(filename or "") or _SAXO_PATH_HINT_RE.search(parent_name or ""))
+
+
+def _can_use_saxo_amount_as_qty(col_set: set[str], *, allow_path_hint: bool) -> bool:
+    """Allow `'amount'` as Saxo share quantity only when non-tx holdings valuation headers are present."""
+    if "amount" not in col_set or bool(col_set & _NON_POSITIONS_TX_HEADERS):
+        return False
+    if _is_saxo_positions_headers(col_set):
+        return True
+    if not allow_path_hint:
+        return False
+    return bool(col_set & _HOLDINGS_PRICE_OR_VAL_HEADERS) or any(
+        _CCY_QUALIFIED_MV_RE.match(h) or _CCY_QUALIFIED_ORIG_VAL_RE.match(h) for h in col_set
+    )
+
+
+def resolve_clicktrade_institution_id(
+    repo: LedgerRepository,
+    path: Path,
+    *,
+    conn: sqlite3.Connection,
+) -> str:
+    """Resolve target institution preferring parent folder, then filename stem, then `'clicktrade'`.
+
+    Explicit Saxo-branded or ambiguous Saxo+ClickTrade paths fall back cleanly to
+    `'statement_imports'` rather than attaching to `'clicktrade'` if no unique Saxo match exists.
+    """
+    saw_explicit_saxo_hint = False
+    saw_ambiguous_brand_hint = False
+    for candidate in (path.parent.name, path.stem):
+        if not candidate:
+            continue
+        has_saxo = bool(_SAXO_PATH_HINT_RE.search(candidate))
+        has_ct = "clicktrade" in candidate.lower()
+        if has_saxo and has_ct:
+            saw_ambiguous_brand_hint = True
+            continue
+        matched = _resolve_import_institution_id(repo, conn=conn, hints=[candidate])
+        if matched != "statement_imports":
+            return matched
+        if has_saxo:
+            saw_explicit_saxo_hint = True
+            saxo_match = _resolve_import_institution_id(repo, conn=conn, hints=["saxo"])
+            if saxo_match != "statement_imports":
+                return saxo_match
+        if has_ct:
+            ct_match = _resolve_import_institution_id(repo, conn=conn, hints=["clicktrade"])
+            if ct_match != "statement_imports":
+                return ct_match
+    if saw_explicit_saxo_hint or saw_ambiguous_brand_hint:
+        return "statement_imports"
+    return _resolve_import_institution_id(repo, conn=conn, hints=["clicktrade"])
+
+
+def _detect_csv_header_and_dialect(
+    raw_text: str,
+    *,
+    allow_saxo_amount_qty: bool = False,
+) -> tuple[str, str]:
     """Skip leading broker banner/preamble rows and detect `,`, `;`, or `\\t` delimiter."""
     lines = raw_text.splitlines()
     for idx, line in enumerate(lines[:15]):
@@ -865,7 +982,7 @@ def _detect_csv_header_and_dialect(raw_text: str) -> tuple[str, str]:
         delim = _pick_delimiter(stripped)
         cols = [_normalize_header_name(c) for c in next(csv.reader([stripped], delimiter=delim))]
         col_set = set(cols)
-        has_saxo_amount_qty = "amount" in col_set and _is_saxo_positions_headers(col_set) and not (col_set & TX_DATE_HEADERS)
+        has_saxo_amount_qty = _can_use_saxo_amount_as_qty(col_set, allow_path_hint=allow_saxo_amount_qty)
         has_holdings = bool(col_set & HOLDING_TICKER_HEADERS) and (bool(col_set & HOLDING_QTY_HEADERS) or has_saxo_amount_qty)
         has_txs = bool(col_set & TX_DATE_HEADERS) and bool(col_set & TX_AMT_HEADERS)
         if has_holdings or has_txs:
@@ -1268,7 +1385,6 @@ def _detect_broker_profile(
     parent_name: str = "",
 ) -> str:
     fn = filename.lower()
-    parent_l = parent_name.lower()
     if is_schwab_banner or "qty (quantity)" in headers_lower or "mkt val (market value)" in headers_lower or "schwab" in fn:
         return "schwab_csv"
     if "investment name" in headers_lower and "share price" in headers_lower:
@@ -1279,8 +1395,7 @@ def _detect_broker_profile(
         "cantidad" in headers_lower
         or "valor de mercado" in headers_lower
         or _is_saxo_positions_headers(headers_lower)
-        or "clicktrade" in fn
-        or "clicktrade" in parent_l
+        or _has_clicktrade_or_saxo_path_hint(filename, parent_name)
     ):
         return "clicktrade_csv"
     return "broker_csv_ofx"
@@ -1316,7 +1431,8 @@ def parse_broker_or_bank_csv(
     """Parse brokerage holdings or bank/card transaction CSV/TSV exports inside an atomic transaction."""
     raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
     schwab_meta = _extract_schwab_meta(raw_text, path.name)
-    trimmed, delim = _detect_csv_header_and_dialect(raw_text)
+    has_ct_saxo_hint = _has_clicktrade_or_saxo_path_hint(path.name, path.parent.name)
+    trimmed, delim = _detect_csv_header_and_dialect(raw_text, allow_saxo_amount_qty=has_ct_saxo_hint)
     reader = csv.DictReader(io.StringIO(trimmed), delimiter=delim)
     if not reader.fieldnames:
         return None
@@ -1385,7 +1501,7 @@ def parse_broker_or_bank_csv(
             "titulos",
         ),
     )
-    if not qty_col and _is_saxo_positions_headers(headers_lower) and date_col is None:
+    if not qty_col and date_col is None and _can_use_saxo_amount_as_qty(headers_lower, allow_path_hint=has_ct_saxo_hint):
         qty_col = _first_header(headers, ("amount",))
     if not is_brokerage_tx_csv and ticker_col and qty_col:
         name_col = _first_header(
@@ -1488,22 +1604,23 @@ def parse_broker_or_bank_csv(
         else:
             as_of = utc_now_iso()[:10]
         is_schwab_profile = profile_name == "schwab_csv"
-        csv_inst_hints: list[str] = []
-        if is_schwab_profile:
-            csv_inst_hints = ["schwab"]
-        elif profile_name == "vanguard_csv":
-            csv_inst_hints = ["vanguard"]
-        elif profile_name == "t_rowe_price_csv":
-            csv_inst_hints = ["t_rowe_price", "t rowe price"]
-        elif profile_name == "clicktrade_csv":
-            csv_inst_hints = ["clicktrade"]
-        target_inst_id = (
-            _resolve_import_institution_id(repo, conn=conn, hints=csv_inst_hints)
-            if csv_inst_hints
-            else "statement_imports"
-        )
-        if target_inst_id == "statement_imports" and path.parent.name:
-            target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=[path.parent.name])
+        if profile_name == "clicktrade_csv":
+            target_inst_id = resolve_clicktrade_institution_id(repo, path, conn=conn)
+        else:
+            csv_inst_hints: list[str] = []
+            if is_schwab_profile:
+                csv_inst_hints = ["schwab"]
+            elif profile_name == "vanguard_csv":
+                csv_inst_hints = ["vanguard"]
+            elif profile_name == "t_rowe_price_csv":
+                csv_inst_hints = ["t_rowe_price", "t rowe price"]
+            target_inst_id = (
+                _resolve_import_institution_id(repo, conn=conn, hints=csv_inst_hints)
+                if csv_inst_hints
+                else "statement_imports"
+            )
+            if target_inst_id == "statement_imports" and path.parent.name:
+                target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=[path.parent.name])
         banner_acct_id = schwab_meta.get("account_id") if is_schwab_profile else None
         banner_acct_name = schwab_meta.get("account_name") if is_schwab_profile else None
         banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"

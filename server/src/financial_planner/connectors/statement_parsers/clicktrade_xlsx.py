@@ -43,11 +43,11 @@ from .broker_csv_ofx import (
     _extract_clicktrade_currency_tag,
     _first_header,
     _normalize_header_name,
-    _resolve_import_institution_id,
     extract_statement_date_from_filename,
     format_clicktrade_account_name,
     mask_clicktrade_account_id,
     normalize_date_str,
+    resolve_clicktrade_institution_id,
 )
 
 MAX_XLSX_BYTES = 25 * 1024 * 1024
@@ -85,10 +85,13 @@ _ANCHORED_STANDARD_DATE_RE = re.compile(
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SCIENTIFIC_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$")
 _PLAIN_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+_EU_THOUSANDS_INT_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
+_MULTI_DOT_EU_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3}){2,}$")
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
 _EDGE_CURRENCY_TOKEN = r"(?:EUR|USD|GBP|CHF|CAD|AUD|NZD|JPY|SEK|NOK|DKK|PLN|HKD|SGD|MXN|[$€£])"
 _LEADING_CURRENCY_RE = re.compile(rf"^{_EDGE_CURRENCY_TOKEN}[\s\u00a0]*", re.IGNORECASE)
 _TRAILING_CURRENCY_RE = re.compile(rf"[\s\u00a0]*{_EDGE_CURRENCY_TOKEN}$", re.IGNORECASE)
+_FRACTIONAL_SHARES_RE = re.compile(r"\b(?:fracci[oó]n(?:es)?|fractional\s+shares?)\b", re.IGNORECASE)
 
 _STRONG_AUDIT_SIGNATURE_HEADERS: frozenset[str] = frozenset(
     {
@@ -119,38 +122,45 @@ def _col_letters_to_index(letters: str) -> int:
     return idx - 1
 
 
-def _strip_edge_currency(text: str) -> str:
-    s = text.strip()
-    s = _LEADING_CURRENCY_RE.sub("", s).strip()
+def _strip_edge_currency(text: str) -> tuple[str, bool]:
+    orig = text.strip()
+    s = _LEADING_CURRENCY_RE.sub("", orig).strip()
     s = _TRAILING_CURRENCY_RE.sub("", s).strip()
-    return s
+    return s, (s != orig)
 
 
 def _parse_xlsx_number(raw: str) -> float | None:
     """Strictly parse an XLSX numeric cell (supports scientific notation, US/EU formats, edge currency symbols).
 
-    Returns `None` on placeholders, Excel error cells, non-numeric prose, embedded currency noise
-    (e.g. `'12EUR34'`), malformed multi-separator strings (e.g. `'1.2.3'`), or non-finite values —
+    Handles rounded EU-thousands currency strings like `'25.000 EUR'` / `'-EUR 25.000'` / `'(25.000 EUR)'`
+    (requiring a non-zero leading digit so `'0.500 EUR'` remains `0.5`) and multi-dot EU integers like
+    `'1.250.000'`. Returns `None` on placeholders, Excel error cells, non-numeric prose, embedded currency
+    noise (e.g. `'12EUR34'`), malformed multi-separator strings (e.g. `'1.2.3'`), or non-finite values —
     never silently coercing unparseable text to `0.0`.
     """
     s = (raw or "").strip()
     if not s or s.lower() in _PLACEHOLDER_CELL_VALUES or s.startswith("#"):
         return None
-    s = _strip_edge_currency(s)
+    s, had_ccy = _strip_edge_currency(s)
     negative = False
     if s.startswith("-"):
         negative = True
-        s = _strip_edge_currency(s[1:])
+        s, c2 = _strip_edge_currency(s[1:])
+        had_ccy = had_ccy or c2
     elif s.startswith("+"):
-        s = _strip_edge_currency(s[1:])
-    if s.startswith("(") and s.endswith(")"):
+        s, c2 = _strip_edge_currency(s[1:])
+        had_ccy = had_ccy or c2
+    elif s.startswith("(") and s.endswith(")"):
         negative = True
-        s = _strip_edge_currency(s[1:-1])
+        s, c3 = _strip_edge_currency(s[1:-1])
+        had_ccy = had_ccy or c3
     s = s.replace("\u00a0", "").replace(" ", "")
-    if not s:
+    if not s or s[0] in "+-":
         return None
 
-    if _SCIENTIFIC_NUM_RE.match(s) or _PLAIN_DECIMAL_RE.match(s):
+    if (had_ccy and _EU_THOUSANDS_INT_RE.match(s)) or _MULTI_DOT_EU_THOUSANDS_RE.match(s):
+        norm = s.replace(".", "")
+    elif _SCIENTIFIC_NUM_RE.match(s) or _PLAIN_DECIMAL_RE.match(s):
         norm = s
     elif EU_THOUSANDS_DECIMAL_RE.match(s):
         norm = s.replace(".", "").replace(",", ".")
@@ -517,7 +527,11 @@ def _map_clicktrade_tx_type(tx_type_raw: str, event_raw: str, amount: float) -> 
             return "tax", "Taxes"
         if any(k in ev for k in ("dividendo", "dividend")):
             return "dividend", "Dividends"
-        return ("dividend" if amount >= 0 else "fee"), "Investment"
+        if any(k in ev for k in ("cash in lieu", "efectivo en lugar")) or _FRACTIONAL_SHARES_RE.search(ev):
+            return "sell", "Investment"
+        # Neutral non-cashflow type so merger cash / return of capital / reorganizations neither inflate
+        # dividend income nor distort Modified Dietz TWR/XIRR external cashflows or spending transfer dedup.
+        return "corporate_action", "Investment"
 
     if any(k in tt for k in ("transferencia de efectivo", "cash transfer", "funding")):
         if any(k in ev for k in ("retirada", "withdrawal", "withdraw")):
@@ -541,7 +555,7 @@ def _map_clicktrade_tx_type(tx_type_raw: str, event_raw: str, amount: float) -> 
     ):
         return "tax", "Taxes"
 
-    return ("deposit" if amount >= 0 else "spend"), "Uncategorized"
+    return "other", "Uncategorized"
 
 
 def _resolve_clicktrade_account_id(raw_acct: str, default_account_id: str | None) -> str:
@@ -583,11 +597,10 @@ def _parse_audit_balance_sheet(
         return None
 
     as_of = extract_statement_date_from_filename(path.name) or utc_now_iso()[:10]
-    target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=["clicktrade"])
-    if target_inst_id == "statement_imports" and path.parent.name:
-        target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=[path.parent.name])
+    target_inst_id = resolve_clicktrade_institution_id(repo, path, conn=conn)
 
-    accounts_seen: list[str] = []
+    cash_by_account: dict[str, float] = {}
+    meta_by_account: dict[str, tuple[str, str]] = {}
     warnings: list[str] = []
     for row in rows:
         raw_acct = row.get(acct_col, "").strip()
@@ -604,6 +617,21 @@ def _parse_audit_balance_sheet(
             continue
         acc_id = _resolve_clicktrade_account_id(raw_acct, default_account_id)
         ccy = _normalize_xlsx_currency(row.get(ccy_col, ""), raw_acct)
+        if acc_id in meta_by_account and meta_by_account[acc_id][1] != ccy:
+            warnings.append(
+                f"Skipped duplicate audit row for '{acc_id}' with mismatched currency '{ccy}' "
+                f"(expected '{meta_by_account[acc_id][1]}')."
+            )
+            continue
+        meta_by_account.setdefault(acc_id, (raw_acct, ccy))
+        cash_by_account[acc_id] = cash_by_account.get(acc_id, 0.0) + cash_bal
+
+    if not cash_by_account:
+        return None
+
+    accounts_seen: list[str] = []
+    for acc_id, total_cash in cash_by_account.items():
+        raw_acct, ccy = meta_by_account[acc_id]
         warn = _ensure_import_account(
             repo,
             acc_id,
@@ -611,7 +639,7 @@ def _parse_audit_balance_sheet(
             account_type="taxable",
             tax_bucket="taxable",
             currency=ccy,
-            balance_local=round(cash_bal, 2) + 0.0,
+            balance_local=round(total_cash, 2) + 0.0,
             balance_as_of=as_of,
             target_institution_id=target_inst_id,
             conn=conn,
@@ -620,8 +648,6 @@ def _parse_audit_balance_sheet(
             warnings.append(warn)
         accounts_seen.append(acc_id)
 
-    if not accounts_seen:
-        return None
     summary: dict[str, Any] = {
         "record_type": "account_balances",
         "profile": "clicktrade_xlsx",
@@ -661,7 +687,10 @@ def _parse_transactions_sheet(
     if not (date_col and acct_col and type_col and event_col and amt_col):
         return None
 
-    ccy_col = _first_header(headers, ("divisa", "currency", "divisa de la cuenta", "account currency"))
+    # Prefer explicit account settlement currency headers ahead of generic "Divisa"/"Currency"
+    # so multi-currency trades settled in account currency are never misbooked in instrument currency.
+    acct_ccy_col = _first_header(headers, ("divisa de la cuenta", "account currency"))
+    generic_ccy_col = _first_header(headers, ("divisa", "currency"))
     sym_col = _first_header(
         headers,
         ("símbolo del instrumento", "simbolo del instrumento", "instrument symbol", "symbol"),
@@ -681,11 +710,39 @@ def _parse_transactions_sheet(
         ("id de acción corporativa", "id de accion corporativa", "corporate action id"),
     )
 
-    target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=["clicktrade"])
-    if target_inst_id == "statement_imports" and path.parent.name:
-        target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=[path.parent.name])
+    target_inst_id = resolve_clicktrade_institution_id(repo, path, conn=conn)
 
     ensured_accounts: set[str] = set()
+    db_acct_ccy: dict[str, str] = {
+        str(a["id"]): str(a["currency"]).strip().upper()
+        for a in repo.list_accounts(active_only=False, conn=conn)
+        if _CURRENCY_CODE_RE.match(str(a.get("currency") or "").strip().upper())
+    }
+    # Pre-scan explicit account-currency cells separately from existing DB currencies so row ordering
+    # never leaves a blank row-1 `Divisa de la cuenta` stuck on stale DB or instrument currency.
+    file_explicit_acct_ccy: dict[str, str] = {}
+    if acct_ccy_col:
+        for scan_row in rows:
+            if not _parse_clicktrade_xlsx_date(scan_row.get(date_col, ""), date1904=date1904):
+                continue
+            scan_raw_acct = scan_row.get(acct_col, "").strip()
+            if scan_raw_acct.lower() in _SUMMARY_ACCOUNT_LABELS or scan_raw_acct.startswith("#"):
+                continue
+            if scan_raw_acct.lower() in _PLACEHOLDER_CELL_VALUES:
+                scan_raw_acct = ""
+            if not scan_raw_acct and not default_account_id:
+                continue
+            if (
+                scan_row.get(type_col, "").strip().lower() in _SUMMARY_ACCOUNT_LABELS
+                or scan_row.get(event_col, "").strip().lower() in _SUMMARY_ACCOUNT_LABELS
+            ):
+                continue
+            if _parse_xlsx_number(scan_row.get(amt_col, "").strip()) is None:
+                continue
+            scan_ccy = scan_row.get(acct_ccy_col, "").strip().upper()
+            if _CURRENCY_CODE_RE.match(scan_ccy):
+                scan_acc_id = _resolve_clicktrade_account_id(scan_raw_acct, default_account_id)
+                file_explicit_acct_ccy.setdefault(scan_acc_id, scan_ccy)
     warnings: list[str] = []
     seen_sigs: dict[tuple[str, str, str, str, str, str], int] = {}
     count = 0
@@ -715,8 +772,30 @@ def _parse_transactions_sheet(
         amt_rounded = round(amt, 2) + 0.0
 
         acc_id = _resolve_clicktrade_account_id(raw_acct, default_account_id)
-        raw_ccy_val = row.get(ccy_col, "") if ccy_col else ""
-        ccy = _normalize_xlsx_currency(raw_ccy_val, raw_acct)
+        acct_ccy_raw = row.get(acct_ccy_col, "") if acct_ccy_col else ""
+        generic_ccy_raw = row.get(generic_ccy_col, "") if generic_ccy_col else ""
+        # Prefer explicit account settlement currency (row -> sub-account tag -> file pre-scan -> existing DB)
+        # before falling back to generic Divisa/Currency.
+        has_explicit_acct_ccy = bool(acct_ccy_col and _CURRENCY_CODE_RE.match(acct_ccy_raw.strip().upper()))
+        sub_acct_ccy = _extract_clicktrade_currency_tag(raw_acct)
+        generic_ccy_clean = generic_ccy_raw.strip().upper()
+        has_valid_generic_ccy = bool(generic_ccy_col and _CURRENCY_CODE_RE.match(generic_ccy_clean))
+        if has_explicit_acct_ccy:
+            ccy = acct_ccy_raw.strip().upper()
+        elif acct_ccy_col and sub_acct_ccy:
+            ccy = sub_acct_ccy
+        elif acct_ccy_col and acc_id in file_explicit_acct_ccy:
+            ccy = file_explicit_acct_ccy[acc_id]
+        elif acct_ccy_col and acc_id in db_acct_ccy:
+            ccy = db_acct_ccy[acc_id]
+        elif has_valid_generic_ccy:
+            ccy = generic_ccy_clean
+        elif sub_acct_ccy:
+            ccy = sub_acct_ccy
+        elif acc_id in db_acct_ccy:
+            ccy = db_acct_ccy[acc_id]
+        else:
+            ccy = "EUR"
 
         if acc_id not in ensured_accounts:
             warn = _ensure_import_account(
@@ -727,13 +806,14 @@ def _parse_transactions_sheet(
                 tax_bucket="taxable",
                 currency=ccy,
                 balance_local=None,
-                preserve_existing_currency=not bool(ccy_col and _CURRENCY_CODE_RE.match(raw_ccy_val.strip().upper())),
+                preserve_existing_currency=not (has_explicit_acct_ccy or acc_id in file_explicit_acct_ccy),
                 target_institution_id=target_inst_id,
                 conn=conn,
             )
             if warn:
                 warnings.append(warn)
             ensured_accounts.add(acc_id)
+            db_acct_ccy.setdefault(acc_id, ccy)
 
         raw_sym = row.get(sym_col, "").strip() if sym_col else ""
         if raw_sym.lower() in _PLACEHOLDER_CELL_VALUES:
