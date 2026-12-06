@@ -22,6 +22,7 @@ import { AccountsTab } from './components/AccountsTab';
 import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
+import { buildBrowserSyncPrompt } from './components/institutionGuides';
 import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
@@ -1571,6 +1572,27 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     });
   }, []);
 
+  const handleStartBrowserSync = useCallback(
+    async (institutionId: string) => {
+      if (!bridge.canMessage) return;
+      const inst = connections?.institutions.find((item) => item.id === institutionId);
+      if (!inst || !inst.enabled || inst.connector_type !== 'browser_fallback') return;
+      const startMode = dataModeRef.current;
+      try {
+        await bridge.sendMessage(buildBrowserSyncPrompt(inst, connections?.imports_dir));
+      } catch (err) {
+        if (!mountedRef.current || dataModeRef.current !== startMode) return;
+        setErrorBanner({
+          message: `Could not trigger browser sync for ${inst.name}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          source: 'action',
+        });
+      }
+    },
+    [bridge, connections],
+  );
+
   const institutionNames = useMemo<Record<string, string>>(() => {
     const map: Record<string, string> = {};
     for (const inst of connections?.institutions ?? []) {
@@ -1971,6 +1993,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           expanded={syncDrawerExpanded}
           institutionNames={institutionNames}
           institutionConnectors={institutionConnectors}
+          onStartBrowserSync={bridge.canMessage ? handleStartBrowserSync : undefined}
           onToggleExpanded={() => setSyncDrawerExpanded((v) => !v)}
           onDismiss={handleDismissSyncDrawer}
         />

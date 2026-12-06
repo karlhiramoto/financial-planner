@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Globe,
   RefreshCw,
   ShieldAlert,
   X,
@@ -308,6 +309,7 @@ interface SyncStatusDrawerProps {
   expanded: boolean;
   institutionNames: Readonly<Record<string, string>>;
   institutionConnectors?: Readonly<Record<string, string>>;
+  onStartBrowserSync?: (institutionId: string) => void | Promise<void>;
   onToggleExpanded: () => void;
   onDismiss: () => void;
 }
@@ -317,6 +319,7 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
   expanded,
   institutionNames,
   institutionConnectors,
+  onStartBrowserSync,
   onToggleExpanded,
   onDismiss,
 }) => {
@@ -644,9 +647,23 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                                 </>
                               )}
                             </span>
-                            <span className={badgeClassForStatus(item.status, manualResult)}>
-                              {formatStatusLabel(item.status, manualResult)}
-                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                              <span className={badgeClassForStatus(item.status, manualResult)}>
+                                {formatStatusLabel(item.status, manualResult)}
+                              </span>
+                              {connType === 'browser_fallback' &&
+                                item.status === 'needs_consent' &&
+                                onStartBrowserSync && (
+                                  <button
+                                    type="button"
+                                    className="fp-btn fp-btn--primary"
+                                    aria-label={`Browser Sync for ${displayName}`}
+                                    onClick={() => onStartBrowserSync(item.institution_id)}
+                                  >
+                                    <Globe size={12} aria-hidden="true" /> Browser Sync
+                                  </button>
+                                )}
+                            </div>
                           </div>
                           {countsText && <div className="fp-sync-row-counts">{countsText}</div>}
                           {item.warnings.map((w, wIdx) => (

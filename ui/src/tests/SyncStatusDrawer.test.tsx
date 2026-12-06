@@ -1308,4 +1308,305 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     expect(within(completed).queryByText('Needs Auth')).not.toBeInTheDocument();
     expect(within(completed).getAllByText('Manual')).toHaveLength(4);
   });
+
+  it('triggers guided Browser Sync in chat from both SyncStatusDrawer and ConnectionsTab for browser_fallback institutions', async () => {
+    const sendMessage = vi.fn().mockResolvedValue(undefined);
+    const connections = {
+      ...makeConnections(),
+      imports_dir: 'C:\\Users\\example\\imports',
+      institutions: [
+        {
+          id: 'ally_bank',
+          name: 'Ally Bank',
+          connector_type: 'browser_fallback',
+          country_group: 'US',
+          require_vpn_match: true,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://secure.ally.com',
+          config_json: '{}',
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+        {
+          id: 'manual_pension',
+          name: 'Manual Pension',
+          connector_type: 'manual',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config_json: '{}',
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+        {
+          id: 'disabled_portal',
+          name: 'Disabled Portal',
+          connector_type: 'browser_fallback',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: false,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://example.com',
+          config_json: '{}',
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    };
+    const bridge: HostBridge = {
+      ...makeBridge(async (name) => {
+        if (name === 'sync_sources') {
+          return {
+            scope_type: 'country',
+            scope_value: 'US',
+            detected_ip_country: 'US',
+            overall_status: 'ok',
+            results: [
+              {
+                institution_id: 'ally_bank',
+                status: 'needs_consent',
+                accounts_updated: 0,
+                holdings_updated: 0,
+                transactions_added: 0,
+                documents_ingested: 0,
+                warnings: [
+                  "Connector driver 'browser_fallback' is not yet active in this phase or requires statement/browser sync.",
+                ],
+                error: null,
+                synced_at: '2026-12-01T20:00:00Z',
+              },
+              {
+                institution_id: 'manual_pension',
+                status: 'needs_consent',
+                accounts_updated: 0,
+                holdings_updated: 0,
+                transactions_added: 0,
+                documents_ingested: 0,
+                warnings: [
+                  "Connector driver 'manual' is not yet active in this phase or requires statement/browser sync.",
+                ],
+                error: null,
+                synced_at: '2026-12-01T20:00:00Z',
+              },
+            ],
+          };
+        }
+        if (name === 'app_get_dashboard_state') {
+          return {
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            net_worth: SAMPLE_NET_WORTH,
+            connections,
+          };
+        }
+        return {};
+      }),
+      canMessage: true,
+      sendMessage,
+    };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          connections,
+        }}
+      />,
+    );
+
+    // Table row: enabled browser_fallback has active Browser Sync button; disabled one is disabled; manual has none
+    const allyTableBtn = within(screen.getByRole('table')).getByRole('button', {
+      name: 'Browser Sync for Ally Bank',
+    });
+    expect(allyTableBtn).toBeEnabled();
+    const disabledTableBtn = within(screen.getByRole('table')).getByRole('button', {
+      name: 'Browser Sync for Disabled Portal',
+    });
+    expect(disabledTableBtn).toBeDisabled();
+    expect(
+      within(screen.getByRole('table')).queryByRole('button', { name: 'Browser Sync for Manual Pension' }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(allyTableBtn);
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+    });
+    const prompt = sendMessage.mock.calls[0][0] as string;
+    expect(prompt).toContain('Ally Bank');
+    expect(prompt).toContain('institution_id: ally_bank');
+    expect(prompt).toContain('https://secure.ally.com');
+    expect(prompt).toContain('Verify my VPN matches US');
+    expect(prompt).toContain('C:\\Users\\example\\imports\\manual\\ally_bank\\');
+    expect(prompt).toContain('ingest_documents(source="browser_download")');
+    expect(screen.getByText(/Requested guided browser sync for Ally Bank in chat/i)).toBeInTheDocument();
+
+    // Sync US -> SyncStatusDrawer also renders Browser Sync only on browser_fallback rows
+    fireEvent.click(screen.getByRole('button', { name: /Sync US/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+    });
+
+    const drawer = screen.getByTestId('sync-status-drawer');
+    const drawerAllyBtn = within(drawer).getByRole('button', { name: 'Browser Sync for Ally Bank' });
+    expect(
+      within(drawer).queryByRole('button', { name: 'Browser Sync for Manual Pension' }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(drawerAllyBtn);
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+    });
+    expect(sendMessage.mock.calls[1][0]).toBe(prompt);
+  });
+
+  it('hides Browser Sync buttons when bridge.canMessage is false and surfaces drawer sendMessage errors', async () => {
+    const connections = {
+      ...makeConnections(),
+      institutions: [
+        {
+          id: 'ally_bank',
+          name: 'Ally Bank',
+          connector_type: 'browser_fallback',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://secure.ally.com',
+          config_json: '{}',
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    };
+
+    const syncUsResult = {
+      scope_type: 'country',
+      scope_value: 'US',
+      detected_ip_country: 'US',
+      overall_status: 'ok',
+      results: [
+        {
+          institution_id: 'ally_bank',
+          status: 'needs_consent',
+          accounts_updated: 0,
+          holdings_updated: 0,
+          transactions_added: 0,
+          documents_ingested: 0,
+          warnings: [
+            "Connector driver 'browser_fallback' is not yet active in this phase or requires statement/browser sync.",
+          ],
+          error: null,
+          synced_at: '2026-12-01T20:00:00Z',
+        },
+      ],
+    };
+
+    const makeTestBridge = (canMessage: boolean, sendMessageMock?: HostBridge['sendMessage']): HostBridge => ({
+      ...makeBridge(async (name) => {
+        if (name === 'sync_sources') return syncUsResult;
+        if (name === 'app_get_dashboard_state') {
+          return {
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            net_worth: SAMPLE_NET_WORTH,
+            connections,
+          };
+        }
+        return {};
+      }),
+      canMessage,
+      ...(sendMessageMock ? { sendMessage: sendMessageMock } : {}),
+    });
+
+    const { unmount } = render(
+      <App
+        testBridge={makeTestBridge(false)}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          connections,
+        }}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Browser Sync for Ally Bank' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Sync US/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+    });
+    expect(
+      within(screen.getByTestId('sync-status-drawer')).queryByRole('button', {
+        name: 'Browser Sync for Ally Bank',
+      }),
+    ).not.toBeInTheDocument();
+    unmount();
+
+    const failingBridge = makeTestBridge(
+      true,
+      vi.fn().mockRejectedValue(new Error('chat bridge disconnected')),
+    );
+    render(
+      <App
+        testBridge={failingBridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          connections,
+        }}
+      />,
+    );
+
+    // Table button failure -> ConnectionsTab inline alert
+    fireEvent.click(
+      within(screen.getByRole('table')).getByRole('button', { name: 'Browser Sync for Ally Bank' }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /Could not trigger browser sync: chat bridge disconnected/i,
+      );
+    });
+
+    // Drawer button failure -> App.tsx action error banner
+    fireEvent.click(screen.getByRole('button', { name: /Sync US/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+    });
+    fireEvent.click(
+      within(screen.getByTestId('sync-status-drawer')).getByRole('button', {
+        name: 'Browser Sync for Ally Bank',
+      }),
+    );
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert').map((el) => el.textContent || '');
+      expect(
+        alerts.some((text) =>
+          /Could not trigger browser sync for Ally Bank: chat bridge disconnected/i.test(text),
+        ),
+      ).toBe(true);
+    });
+  });
 });

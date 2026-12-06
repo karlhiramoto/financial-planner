@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
   CONNECTOR_TYPE_OPTIONS,
+  buildBrowserSyncPrompt,
   getInstitutionLinkingGuide,
   normalizeInstitutionSlugPreview,
 } from '../components/institutionGuides';
@@ -842,5 +843,35 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       expect(guide.steps.length).toBeGreaterThan(0);
     }
     expect(normalizeInstitutionSlugPreview('  My Bank  ')).toBe('my_bank');
+  });
+
+  it('builds sanitized read-only browser sync prompts with and without optional portal/VPN/importsDir', () => {
+    const basic = buildBrowserSyncPrompt({
+      id: 'ally_bank',
+      name: 'Ally\nBank\r\nPortal',
+      country_group: 'us',
+      portal_url: null,
+      require_vpn_match: false,
+    });
+    expect(basic).not.toContain('\n');
+    expect(basic).not.toContain('\r');
+    expect(basic).toContain('Ally Bank Portal (institution_id: ally_bank, country_group: US)');
+    expect(basic).not.toContain('portal_url:');
+    expect(basic).not.toContain('Verify my VPN');
+    expect(basic).toContain('${PLUGIN_DATA}/imports/manual/ally_bank/');
+
+    const full = buildBrowserSyncPrompt(
+      {
+        id: 'clicktrade',
+        name: 'ClickTrade',
+        country_group: 'es',
+        portal_url: 'https://www.clicktrade.es/',
+        require_vpn_match: true,
+      },
+      '/tmp/fp-imports',
+    );
+    expect(full).toContain('portal_url: https://www.clicktrade.es/');
+    expect(full).toContain('Verify my VPN matches ES before opening the portal.');
+    expect(full).toContain('/tmp/fp-imports/manual/clicktrade/');
   });
 });

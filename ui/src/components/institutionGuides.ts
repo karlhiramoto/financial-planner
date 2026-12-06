@@ -1131,3 +1131,41 @@ export function getInstitutionLinkingGuide(
       };
   }
 }
+
+const PROMPT_CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]+/g;
+
+function sanitizePromptValue(raw: string | null | undefined, fallback = ''): string {
+  const cleaned = (raw ?? '').replace(PROMPT_CONTROL_CHARS_RE, ' ').trim();
+  return cleaned || fallback;
+}
+
+export interface BrowserSyncPromptInput {
+  id: string;
+  name?: string | null;
+  country_group?: string | null;
+  portal_url?: string | null;
+  require_vpn_match?: boolean;
+}
+
+/** Builds a strictly read-only chat prompt for `browser-statement-sync`. */
+export function buildBrowserSyncPrompt(
+  inst: BrowserSyncPromptInput,
+  importsDir?: string | null,
+): string {
+  const slug = sanitizePromptValue(inst.id, 'institution');
+  const name = sanitizePromptValue(inst.name, slug);
+  const country = sanitizePromptValue(inst.country_group, 'US').toUpperCase();
+  const portalUrl = sanitizePromptValue(inst.portal_url);
+  const importPath = buildManualImportPath(sanitizePromptValue(importsDir) || undefined, slug);
+  const portalPart = portalUrl ? `, portal_url: ${portalUrl}` : '';
+  const vpnPart = inst.require_vpn_match
+    ? ` Verify my VPN matches ${country} before opening the portal.`
+    : '';
+  return (
+    `Run a strictly read-only guided browser statement sync for ${name} ` +
+    `(institution_id: ${slug}, country_group: ${country}${portalPart}) ` +
+    `using the browser-statement-sync workflow.${vpnPart} ` +
+    `Pause for my manual login, MFA, or CAPTCHA, save exported statements to ${importPath}, ` +
+    `and ingest them with ingest_documents(source="browser_download").`
+  );
+}
