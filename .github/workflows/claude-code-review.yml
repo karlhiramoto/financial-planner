@@ -53,8 +53,31 @@ jobs:
           printf '#!/bin/sh\nunset CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_ACTION\nexec "%s" "$@"\n' "$real" > "$RUNNER_TEMP/claude"
           chmod +x "$RUNNER_TEMP/claude"
 
+      # TEMPORARY DEBUG: check the credential on the runner outside the action,
+      # with a one-line prompt. Prints only the token's shape (never its value)
+      # and Claude's stream-json events, so a 401 / usage-limit error is visible.
+      - name: "Debug: probe Claude credential"
+        continue-on-error: true
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set +e -uo pipefail
+          tok="$CLAUDE_CODE_OAUTH_TOKEN"
+          echo "oauth token: length=${#tok}"
+          case "$tok" in sk-ant-oat*) echo "oauth token: prefix ok (sk-ant-oat)";; "") echo "oauth token: EMPTY";; *) echo "oauth token: UNEXPECTED prefix";; esac
+          if printf '%s' "$tok" | grep -q '[[:space:]]'; then echo "oauth token: CONTAINS WHITESPACE"; else echo "oauth token: no whitespace"; fi
+          echo "anthropic api key: length=${#ANTHROPIC_API_KEY}"
+          cd "$RUNNER_TEMP"
+          timeout 120 "$HOME/.local/bin/claude" -p 'Reply with just: ok' --max-turns 1 \
+            --output-format stream-json --verbose 2>&1 \
+            | grep -v '"subtype":"init"'
+          echo "probe exit status: ${PIPESTATUS[0]}"
+
       - uses: anthropics/claude-code-action@v1
         with:
+          # TEMPORARY DEBUG: show Claude's hidden output in the job log. Remove once fixed.
+          show_full_output: true
           path_to_claude_code_executable: ${{ runner.temp }}/claude
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
