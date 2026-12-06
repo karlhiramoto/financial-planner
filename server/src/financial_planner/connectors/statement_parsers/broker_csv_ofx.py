@@ -14,10 +14,12 @@ import html
 import io
 import re
 import sqlite3
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
+from ..asset_classification import infer_asset_category
 from ..market_data import normalize_ticker_for_yahoo
 from ..schwab import _infer_schwab_account_type_from_label
 
@@ -175,6 +177,15 @@ _INST_TOKEN_STOPWORDS: frozenset[str] = frozenset(
         "401k",
         "main",
         "primary",
+        "manual",
+        "gdrive",
+        "local",
+        "download",
+        "downloads",
+        "posiciones",
+        "transacciones",
+        "informes",
+        "cartera",
     }
 )
 
@@ -781,6 +792,8 @@ HOLDING_TICKER_HEADERS = {
     "codigo",
     "símbolo",
     "simbolo",
+    "símbolo del instrumento",
+    "instrument symbol",
 }
 HOLDING_QTY_HEADERS = {
     "quantity",
@@ -818,6 +831,30 @@ def _pick_delimiter(line: str) -> str:
     return best if counts[best] > 0 else ","
 
 
+def _normalize_header_name(raw: str) -> str:
+    """Trim quotes/NBSP and collapse whitespace for resilient CSV/XLSX header matching."""
+    return re.sub(r"\s+", " ", raw.strip().strip('"').strip()).lower()
+
+
+def _is_saxo_positions_headers(headers_lower: set[str]) -> bool:
+    """Return True when header set contains ClickTrade / Saxo Positions co-signals."""
+    return bool(
+        ("instrumento" in headers_lower and "precio actual" in headers_lower)
+        or ("precio de coste" in headers_lower and bool(headers_lower & {"símbolo", "simbolo", "isin"}))
+        or ("open price" in headers_lower and "current price" in headers_lower)
+        or ("instrument" in headers_lower and "cost price" in headers_lower)
+        or ("l/s" in headers_lower and "current price" in headers_lower)
+        or any(_ES_CCY_QUALIFIED_MV_RE.match(h) for h in headers_lower)
+        or (
+            any(_CCY_QUALIFIED_MV_RE.match(h) for h in headers_lower)
+            and (
+                bool(headers_lower & {"open price", "current price", "cost price", "instrument", "l/s"})
+                or any(_CCY_QUALIFIED_ORIG_VAL_RE.match(h) for h in headers_lower)
+            )
+        )
+    )
+
+
 def _detect_csv_header_and_dialect(raw_text: str) -> tuple[str, str]:
     """Skip leading broker banner/preamble rows and detect `,`, `;`, or `\\t` delimiter."""
     lines = raw_text.splitlines()
@@ -826,9 +863,10 @@ def _detect_csv_header_and_dialect(raw_text: str) -> tuple[str, str]:
         if not stripped:
             continue
         delim = _pick_delimiter(stripped)
-        cols = [c.strip().strip('"').lower() for c in next(csv.reader([stripped], delimiter=delim))]
+        cols = [_normalize_header_name(c) for c in next(csv.reader([stripped], delimiter=delim))]
         col_set = set(cols)
-        has_holdings = bool(col_set & HOLDING_TICKER_HEADERS) and bool(col_set & HOLDING_QTY_HEADERS)
+        has_saxo_amount_qty = "amount" in col_set and _is_saxo_positions_headers(col_set) and not (col_set & TX_DATE_HEADERS)
+        has_holdings = bool(col_set & HOLDING_TICKER_HEADERS) and (bool(col_set & HOLDING_QTY_HEADERS) or has_saxo_amount_qty)
         has_txs = bool(col_set & TX_DATE_HEADERS) and bool(col_set & TX_AMT_HEADERS)
         if has_holdings or has_txs:
             return "\n".join(lines[idx:]), delim
@@ -838,6 +876,140 @@ def _detect_csv_header_and_dialect(raw_text: str) -> tuple[str, str]:
 
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 BANNER_DATE_RE = re.compile(r"(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b")
+_MONTH_ABBR_TO_NUM: dict[str, int] = {
+    "jan": 1,
+    "ene": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "abr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "ago": 8,
+    "sep": 9,
+    "sept": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+    "dic": 12,
+}
+_NAMED_DMY_DATE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})[-_\s]+([A-Za-z]{3,4})\.?[-_\s]+((?:19|20)\d{2})(?!\d)"
+)
+_ISO_DATE_IN_NAME_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})-(\d{2})-(\d{2})(?!\d)")
+_ES_CCY_QUALIFIED_MV_RE = re.compile(r"^valor de mercado\s*\(([a-z]{3})\)$")
+_CCY_QUALIFIED_MV_RE = re.compile(r"^(?:valor de mercado|market value)\s*\(([a-z]{3})\)$")
+_CCY_QUALIFIED_ORIG_VAL_RE = re.compile(r"^(?:valor original|original value)\s*\(([a-z]{3})\)$")
+_PLACEHOLDER_CELL_VALUES: frozenset[str] = frozenset({"", "-", "--", "–", "—", "n/a", "none"})
+_KNOWN_ISO_CURRENCIES: frozenset[str] = frozenset(
+    {"EUR", "USD", "GBP", "CHF", "JPY", "CAD", "AUD", "NZD", "SEK", "NOK", "DKK", "PLN", "HKD", "SGD", "MXN"}
+)
+_TRAILING_CCY_TAG_RE = re.compile(r"[\d/_\s-]([A-Za-z]{3})$")
+_ROUNDED_EU_CCY_VAL_RE = re.compile(r"^(-?[1-9]\d{0,2}(?:\.\d{3})+)\s*(?:EUR|USD|GBP|CHF|€|\$|£)$", re.IGNORECASE)
+_ISO_CCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
+
+
+def _parse_rounded_eu_ccy_value(raw: str) -> float | None:
+    """Parse rounded EU-thousands currency strings like `'25.000 EUR'` -> `25000.0`."""
+    m = _ROUNDED_EU_CCY_VAL_RE.match((raw or "").strip())
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(".", ""))
+    except ValueError:
+        return None
+
+
+def _extract_clicktrade_currency_tag(raw_acct: str) -> str | None:
+    m = _TRAILING_CCY_TAG_RE.search((raw_acct or "").strip())
+    if m:
+        code = m.group(1).upper()
+        if code in _KNOWN_ISO_CURRENCIES:
+            return code
+    return None
+
+
+def mask_clicktrade_account_id(raw_acct: str) -> str:
+    """Mask a ClickTrade / Saxo account ID while preserving explicit trailing currency sub-account tags."""
+    base = mask_account_identifier(raw_acct, prefix="clicktrade")
+    if not base:
+        return ""
+    ccy_tag = _extract_clicktrade_currency_tag(raw_acct)
+    if ccy_tag and not base.endswith(ccy_tag.lower()):
+        return f"{base}_{ccy_tag.lower()}"
+    return base
+
+
+def extract_statement_date_from_filename(filename: str) -> str | None:
+    """Extract the latest valid calendar date (`YYYY-MM-DD`) from ClickTrade/broker filenames."""
+    iso_matches = _ISO_DATE_IN_NAME_RE.findall(filename)
+    for yr_s, mo_s, dy_s in reversed(iso_matches):
+        try:
+            return date(int(yr_s), int(mo_s), int(dy_s)).isoformat()
+        except ValueError:
+            continue
+    dmy_matches = _NAMED_DMY_DATE_RE.findall(filename)
+    for dy_s, mon_s, yr_s in reversed(dmy_matches):
+        mo = _MONTH_ABBR_TO_NUM.get(mon_s.lower())
+        if mo is None:
+            continue
+        try:
+            return date(int(yr_s), mo, int(dy_s)).isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def format_clicktrade_account_name(raw_acct: str, acc_id: str) -> str:
+    """Build a readable, PII-safe masked display name for a ClickTrade account."""
+    ccy_tag = _extract_clicktrade_currency_tag(raw_acct)
+    ccy_part = f" {ccy_tag}" if ccy_tag else ""
+    digits = re.findall(r"\d", raw_acct or "")
+    if len(digits) >= 4:
+        return f"ClickTrade{ccy_part} (...{''.join(digits[-4:])})"
+    tail_digits = re.findall(r"\d", acc_id or "")
+    if len(tail_digits) >= 4:
+        return f"ClickTrade{ccy_part} (...{''.join(tail_digits[-4:])})"
+    return f"ClickTrade{ccy_part} Brokerage" if ccy_part else "ClickTrade Brokerage"
+
+
+def _classify_clicktrade_raw_asset_class(raw_cat: str | None) -> str:
+    """Classify ClickTrade / Saxo instrument type before allocation-bucket inference."""
+    cleaned = (raw_cat or "").strip()
+    cleaned_l = cleaned.lower()
+    if cleaned_l in _PLACEHOLDER_CELL_VALUES:
+        return "STK"
+    if any(k in cleaned_l for k in ("opción", "opcion", "option")):
+        return "OPT"
+    if any(k in cleaned_l for k in ("etf", "etc", "etn", "fondo", "fund", "productos cotizados", "exchange traded")):
+        return "ETF"
+    if any(k in cleaned_l for k in ("bono", "bond", "renta fija", "fixed income")):
+        return "BOND"
+    if any(k in cleaned_l for k in ("efectivo", "cash", "divisa")):
+        return "CASH"
+    if any(k in cleaned_l for k in ("acción", "accion", "stock", "share", "equit")):
+        return "STK"
+    return cleaned
+
+
+def _map_clicktrade_asset_category(
+    raw_cat: str | None,
+    *,
+    ticker: str,
+    name: str,
+    currency: str,
+    raw_cls: str | None = None,
+) -> str:
+    """Map ClickTrade / Saxo asset classes into canonical allocation categories."""
+    mapped_cls = raw_cls if raw_cls is not None else _classify_clicktrade_raw_asset_class(raw_cat)
+    return infer_asset_category(
+        ticker,
+        raw_asset_class=mapped_cls,
+        description=name,
+        currency=currency,
+    )
 
 
 def _parse_valid_tx_date(raw_dt: str, *, day_first: bool) -> str | None:
@@ -928,15 +1100,20 @@ def _resolve_csv_account_id(
     fallback: str,
 ) -> str:
     """Resolve and mask account identifiers consistently across banner, filename, and Account column."""
-    if raw_acct:
+    cleaned_acct = (raw_acct or "").strip()
+    if cleaned_acct.lower() in _PLACEHOLDER_CELL_VALUES:
+        cleaned_acct = ""
+    if cleaned_acct:
         if profile_name == "schwab_csv":
-            safe_acct = _mask_digits_in_label(raw_acct)
+            safe_acct = _mask_digits_in_label(cleaned_acct)
             tail_match = _extract_schwab_tail_match(safe_acct)
             if tail_match:
                 tail, start_idx = tail_match
                 return _build_schwab_account_id(safe_acct[:start_idx], tail)
+        if profile_name == "clicktrade_csv":
+            return mask_clicktrade_account_id(cleaned_acct) or default_account_id or banner_acct_id or fallback
         return (
-            mask_account_identifier(raw_acct, prefix=profile_name.split("_")[0])
+            mask_account_identifier(cleaned_acct, prefix=profile_name.split("_")[0])
             or default_account_id
             or banner_acct_id
             or fallback
@@ -962,6 +1139,8 @@ def _resolve_row_account_meta(
         acct_type, tax_bucket = _infer_schwab_account_type_from_label(safe_raw)
         disp = safe_raw if "schwab" in safe_raw.lower() else f"Schwab {safe_raw}"
         return disp, acct_type, tax_bucket
+    if profile_name == "clicktrade_csv":
+        return format_clicktrade_account_name(raw_acct, acc_id), "taxable", "taxable"
     return None, "taxable", "taxable"
 
 
@@ -1081,15 +1260,28 @@ def _map_broker_csv_action(action_raw: str, amount: float, *, has_symbol: bool =
     return ("spend" if amount < 0 else "deposit"), "Uncategorized"
 
 
-def _detect_broker_profile(headers_lower: set[str], filename: str, *, is_schwab_banner: bool = False) -> str:
+def _detect_broker_profile(
+    headers_lower: set[str],
+    filename: str,
+    *,
+    is_schwab_banner: bool = False,
+    parent_name: str = "",
+) -> str:
     fn = filename.lower()
+    parent_l = parent_name.lower()
     if is_schwab_banner or "qty (quantity)" in headers_lower or "mkt val (market value)" in headers_lower or "schwab" in fn:
         return "schwab_csv"
     if "investment name" in headers_lower and "share price" in headers_lower:
         return "vanguard_csv"
     if ("fund name" in headers_lower and "share price" in headers_lower) or "trowe" in fn or "t_rowe" in fn:
         return "t_rowe_price_csv"
-    if "cantidad" in headers_lower or "valor de mercado" in headers_lower or "clicktrade" in fn:
+    if (
+        "cantidad" in headers_lower
+        or "valor de mercado" in headers_lower
+        or _is_saxo_positions_headers(headers_lower)
+        or "clicktrade" in fn
+        or "clicktrade" in parent_l
+    ):
         return "clicktrade_csv"
     return "broker_csv_ofx"
 
@@ -1099,6 +1291,17 @@ def _first_header(headers: dict[str, str], candidates: tuple[str, ...]) -> str |
         if c in headers:
             return headers[c]
     return None
+
+
+def _match_currency_qualified_header(
+    headers: dict[str, str],
+    pattern: re.Pattern[str],
+) -> tuple[str | None, str | None]:
+    for key, original in headers.items():
+        m = pattern.match(key)
+        if m:
+            return original, m.group(1).upper()
+    return None, None
 
 
 def parse_broker_or_bank_csv(
@@ -1117,11 +1320,17 @@ def parse_broker_or_bank_csv(
     reader = csv.DictReader(io.StringIO(trimmed), delimiter=delim)
     if not reader.fieldnames:
         return None
-    headers = {h.strip().lower(): h for h in reader.fieldnames if h and h.strip()}
+    headers = {_normalize_header_name(h): h for h in reader.fieldnames if h and h.strip()}
     headers_lower = set(headers.keys())
-    eu_locale = (
-        delim == ";"
-        or bool(headers_lower & {"fecha", "fecha operación", "fecha operacion", "importe", "cantidad", "valor de mercado"})
+    is_saxo_dot_decimal_csv = delim == "," and (
+        any(_CCY_QUALIFIED_MV_RE.match(h) or _CCY_QUALIFIED_ORIG_VAL_RE.match(h) for h in headers_lower)
+        or "precio actual" in headers_lower
+        or "precio de coste" in headers_lower
+        or ("open price" in headers_lower and "current price" in headers_lower)
+    )
+    eu_locale = delim == ";" or (
+        bool(headers_lower & {"fecha", "fecha operación", "fecha operacion", "importe", "cantidad", "valor de mercado"})
+        and not is_saxo_dot_decimal_csv
     )
 
     # Detect brokerage transaction history CSVs BEFORE holdings so exports containing Date+Action+Symbol+Quantity
@@ -1149,8 +1358,19 @@ def parse_broker_or_bank_csv(
     # Case 1: Brokerage Holdings CSV (T. Rowe Price, Vanguard, ClickTrade, Schwab, Generic)
     ticker_col = _first_header(
         headers,
-        ("ticker", "symbol", "stock / etf ticker symbol", "security symbol", "símbolo", "simbolo", "isin"),
+        (
+            "ticker",
+            "symbol",
+            "stock / etf ticker symbol",
+            "security symbol",
+            "símbolo",
+            "simbolo",
+            "símbolo del instrumento",
+            "instrument symbol",
+            "isin",
+        ),
     )
+    isin_col = _first_header(headers, ("isin", "instrument isin"))
     qty_col = _first_header(
         headers,
         (
@@ -1165,35 +1385,108 @@ def parse_broker_or_bank_csv(
             "titulos",
         ),
     )
+    if not qty_col and _is_saxo_positions_headers(headers_lower) and date_col is None:
+        qty_col = _first_header(headers, ("amount",))
     if not is_brokerage_tx_csv and ticker_col and qty_col:
-        name_col = _first_header(headers, ("name", "investment name", "fund name", "description", "instrument", "security", "nombre"))
-        price_col = _first_header(headers, ("price", "market_price", "market price", "share price", "last price", "precio"))
-        val_col = _first_header(
+        name_col = _first_header(
             headers,
             (
-                "market_value",
-                "market value",
-                "mkt val (market value)",
-                "total value",
-                "current value",
-                "balance",
-                "value",
-                "valor de mercado",
+                "name",
+                "investment name",
+                "fund name",
+                "description",
+                "instrumento",
+                "instrument",
+                "descripción del instrumento",
+                "descripcion del instrumento",
+                "security",
+                "nombre",
             ),
         )
-        cat_col = _first_header(headers, ("category", "asset_category", "investment category", "asset class", "asset type"))
+        price_col = _first_header(
+            headers,
+            (
+                "precio actual",
+                "current price",
+                "último precio",
+                "ultimo precio",
+                "price",
+                "market_price",
+                "market price",
+                "share price",
+                "last price",
+                "precio",
+            ),
+        )
+        val_col, val_col_ccy = _match_currency_qualified_header(headers, _CCY_QUALIFIED_MV_RE)
+        if not val_col:
+            val_col = _first_header(
+                headers,
+                (
+                    "market_value",
+                    "market value",
+                    "mkt val (market value)",
+                    "total value",
+                    "current value",
+                    "balance",
+                    "value",
+                    "valor de mercado",
+                ),
+            )
+            val_col_ccy = None
+        cat_col = _first_header(
+            headers,
+            (
+                "category",
+                "asset_category",
+                "investment category",
+                "tipo de activo",
+                "asset type",
+                "asset class",
+                "clase de activo",
+            ),
+        )
+        secondary_cat_col = _first_header(headers, ("asset class", "clase de activo"))
+        if secondary_cat_col == cat_col:
+            secondary_cat_col = None
         ccy_col = _first_header(headers, ("currency", "divisa", "moneda"))
-        acct_col = _first_header(headers, ("account", "account_id", "account number", "cuenta"))
-        cost_total_col = _first_header(headers, ("cost_basis", "total_cost_basis", "cost basis", "coste total"))
-        cost_unit_col = _first_header(headers, ("cost base", "avg_cost", "unit_cost", "average cost", "cost/share", "precio medio"))
+        acct_col = _first_header(headers, ("account", "account_id", "account number", "cuenta", "id de cuenta"))
+        cost_total_col, cost_total_ccy = _match_currency_qualified_header(headers, _CCY_QUALIFIED_ORIG_VAL_RE)
+        if not cost_total_col:
+            cost_total_col = _first_header(
+                headers,
+                ("cost_basis", "total_cost_basis", "cost basis", "coste total", "valor original"),
+            )
+            cost_total_ccy = None
+        cost_unit_col = _first_header(
+            headers,
+            (
+                "precio de coste",
+                "cost price",
+                "cost base",
+                "avg_cost",
+                "unit_cost",
+                "average cost",
+                "cost/share",
+                "precio medio",
+                "precio de apertura",
+                "open price",
+            ),
+        )
 
         profile_name = _detect_broker_profile(
             headers_lower,
             path.name,
             is_schwab_banner=bool(schwab_meta.get("is_schwab")),
+            parent_name=path.parent.name,
         )
-        default_ccy = "EUR" if (profile_name == "clicktrade_csv" or eu_locale) else "USD"
-        as_of = str(schwab_meta.get("as_of_date") or utc_now_iso()[:10])
+        default_ccy = val_col_ccy or ("EUR" if (profile_name == "clicktrade_csv" or eu_locale) else "USD")
+        if profile_name == "schwab_csv":
+            as_of = str(schwab_meta.get("as_of_date") or utc_now_iso()[:10])
+        elif profile_name == "clicktrade_csv":
+            as_of = extract_statement_date_from_filename(path.name) or utc_now_iso()[:10]
+        else:
+            as_of = utc_now_iso()[:10]
         is_schwab_profile = profile_name == "schwab_csv"
         csv_inst_hints: list[str] = []
         if is_schwab_profile:
@@ -1209,6 +1502,8 @@ def parse_broker_or_bank_csv(
             if csv_inst_hints
             else "statement_imports"
         )
+        if target_inst_id == "statement_imports" and path.parent.name:
+            target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=[path.parent.name])
         banner_acct_id = schwab_meta.get("account_id") if is_schwab_profile else None
         banner_acct_name = schwab_meta.get("account_name") if is_schwab_profile else None
         banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"
@@ -1221,13 +1516,27 @@ def parse_broker_or_bank_csv(
         raw_acct_by_id: dict[str, str] = {}
         seen_cash_accounts: set[str] = set()
         for row in reader:
+            qty = parse_number(row.get(qty_col), eu_locale=eu_locale)
+            raw_cat = (row.get(cat_col) or "").strip() if cat_col else ""
+            if raw_cat.lower() in _PLACEHOLDER_CELL_VALUES:
+                raw_cat = ""
+            if not raw_cat and secondary_cat_col:
+                cand_cat = (row.get(secondary_cat_col) or "").strip()
+                if cand_cat.lower() not in _PLACEHOLDER_CELL_VALUES:
+                    raw_cat = cand_cat
+            raw_cat_l = raw_cat.lower()
+
             raw_ticker = (row.get(ticker_col) or "").strip()
-            if not raw_ticker:
+            if raw_ticker.lower() in _PLACEHOLDER_CELL_VALUES:
+                raw_ticker = ""
+            if not raw_ticker and isin_col and abs(qty) >= 1e-9:
+                cand_isin = (row.get(isin_col) or "").strip()
+                if cand_isin.lower() not in _PLACEHOLDER_CELL_VALUES:
+                    raw_ticker = cand_isin
+            is_cash_cat_zero_qty = raw_cat_l in CASH_LABELS and abs(qty) < 1e-9
+            if not raw_ticker and not is_cash_cat_zero_qty:
                 continue
             raw_ticker_l = raw_ticker.lower()
-            raw_cat = (row.get(cat_col) or "").strip() if cat_col else ""
-            raw_cat_l = raw_cat.lower()
-            qty = parse_number(row.get(qty_col), eu_locale=eu_locale)
 
             raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
             acc_id = _resolve_csv_account_id(
@@ -1240,18 +1549,18 @@ def parse_broker_or_bank_csv(
             if raw_acct and acc_id not in raw_acct_by_id:
                 raw_acct_by_id[acc_id] = raw_acct
 
-            ccy = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "") or default_ccy
+            raw_ccy_cell = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "")
+            ccy = raw_ccy_cell if _ISO_CCY_CODE_RE.match(raw_ccy_cell) else default_ccy
 
-            if raw_ticker_l in {"total", "totals", "positions total", "account total"}:
+            if raw_ticker_l in {"total", "totals", "totales", "total general", "subtotal", "positions total", "account total"}:
                 continue
             is_cash_ticker = raw_ticker_l in CASH_LABELS
-            is_cash_cat_zero_qty = raw_cat_l in CASH_LABELS and abs(qty) < 1e-9
             if is_cash_ticker or is_cash_cat_zero_qty:
                 raw_val_str = (row.get(val_col) or "").strip() if val_col else ""
-                if raw_val_str and raw_val_str.lower() not in {"--", "-", "n/a"}:
+                if raw_val_str and raw_val_str.lower() not in _PLACEHOLDER_CELL_VALUES:
                     cash_val = parse_number(raw_val_str, eu_locale=eu_locale)
                     cash_by_account[acc_id] = cash_by_account.get(acc_id, 0.0) + cash_val
-                    cash_ccy_by_account[acc_id] = ccy
+                    cash_ccy_by_account[acc_id] = val_col_ccy or ccy
                     seen_cash_accounts.add(acc_id)
                 elif is_cash_ticker and abs(qty) >= 1e-9:
                     cash_price = parse_number(row.get(price_col), eu_locale=eu_locale) if price_col else 1.0
@@ -1263,24 +1572,91 @@ def parse_broker_or_bank_csv(
             if abs(qty) < 1e-9:
                 continue
 
+            holding_name = ((row.get(name_col) or "").strip() if name_col else "") or raw_ticker
+            norm_ticker = normalize_ticker_for_yahoo(raw_ticker)
+            ct_raw_cls = _classify_clicktrade_raw_asset_class(raw_cat) if profile_name == "clicktrade_csv" else ""
+            if profile_name == "schwab_csv" and raw_cat:
+                mapped_cat = _map_schwab_csv_asset_category(raw_cat)
+            elif profile_name == "clicktrade_csv":
+                mapped_cat = _map_clicktrade_asset_category(
+                    raw_cat,
+                    ticker=norm_ticker,
+                    name=holding_name,
+                    currency=ccy,
+                    raw_cls=ct_raw_cls,
+                )
+            else:
+                mapped_cat = raw_cat or "Uncategorized"
+
             price = parse_number(row.get(price_col), eu_locale=eu_locale) if price_col else 0.0
-            mv_local = parse_number(row.get(val_col), eu_locale=eu_locale) if val_col else qty * price
-            if price == 0.0 and qty != 0:
+            raw_val_cell = (row.get(val_col) or "").strip() if val_col else ""
+            has_val_cell = bool(raw_val_cell) and raw_val_cell.lower() not in _PLACEHOLDER_CELL_VALUES
+            rounded_eu_val = (
+                _parse_rounded_eu_ccy_value(raw_val_cell)
+                if (has_val_cell and (profile_name == "clicktrade_csv" or eu_locale))
+                else None
+            )
+            raw_mv_val = (
+                rounded_eu_val
+                if rounded_eu_val is not None
+                else (parse_number(raw_val_cell, eu_locale=eu_locale) if has_val_cell else 0.0)
+            )
+            # Gate contract/par-scaled valuation strictly on raw instrument class (`OPT`/`BOND`),
+            # NOT on inferred allocation bucket (`US Fixed Income`), so Bond ETFs stay equity-quoted in their native currency.
+            is_contract_scaled_ct = profile_name == "clicktrade_csv" and (
+                ct_raw_cls in {"OPT", "BOND"} or mapped_cat == "Options"
+            )
+            used_account_ccy_fallback = False
+            if val_col and val_col_ccy and val_col_ccy != ccy:
+                # Account-currency market value column (e.g. "Valor de mercado (EUR)") differs from instrument currency;
+                # prefer `qty * current_price` for equities so Yahoo quotes stay currency-aligned, while preserving
+                # contract-scaled account-currency valuations for Options/Fixed Income or missing prices.
+                if price > 0 and not is_contract_scaled_ct:
+                    mv_local = qty * price
+                elif has_val_cell:
+                    mv_local = raw_mv_val
+                    ccy = val_col_ccy
+                    used_account_ccy_fallback = True
+                else:
+                    mv_local = 0.0
+            elif (
+                profile_name == "clicktrade_csv"
+                and val_col_ccy is None
+                and not is_contract_scaled_ct
+                and price > 0
+                and (delim == "," or rounded_eu_val is not None)
+            ):
+                # Guard against ClickTrader CSVs (comma or re-saved semicolon) omitting "Valor de mercado (<CCY>)"
+                # while keeping rounded EU-thousands "Valor de Mercado" ("25.000 EUR").
+                mv_local = qty * price
+            elif val_col and has_val_cell:
+                mv_local = raw_mv_val
+            else:
+                mv_local = qty * price
+            if qty != 0 and (
+                price == 0.0
+                or used_account_ccy_fallback
+                or (is_contract_scaled_ct and val_col and has_val_cell)
+            ):
+                # Keep `market_price_local` consistent with `mv_local / qty` so carry-forward
+                # (`quantity * market_price_local`) never explodes by 100x on Options/Bonds or FX fallbacks.
                 price = mv_local / qty
 
-            if cost_total_col:
+            cost_unit_val = parse_number(row.get(cost_unit_col), eu_locale=eu_locale) if cost_unit_col else 0.0
+            if (
+                profile_name == "clicktrade_csv"
+                and cost_unit_col
+                and abs(cost_unit_val) > 1e-9
+                and not used_account_ccy_fallback
+                and not is_contract_scaled_ct
+            ):
+                cost_basis_local = cost_unit_val * qty
+            elif cost_total_col and (not cost_total_ccy or cost_total_ccy == ccy):
                 cost_basis_local = parse_number(row.get(cost_total_col), eu_locale=eu_locale)
-            elif cost_unit_col:
-                cost_basis_local = parse_number(row.get(cost_unit_col), eu_locale=eu_locale) * qty
+            elif cost_unit_col and not used_account_ccy_fallback and not is_contract_scaled_ct:
+                cost_basis_local = cost_unit_val * qty
             else:
                 cost_basis_local = 0.0
-
-            mapped_cat = (
-                _map_schwab_csv_asset_category(raw_cat)
-                if profile_name == "schwab_csv" and raw_cat
-                else (raw_cat or "Uncategorized")
-            )
-            norm_ticker = normalize_ticker_for_yahoo(raw_ticker)
             key = (acc_id, norm_ticker)
             if key not in aggregated:
                 aggregated[key] = {
@@ -1288,7 +1664,7 @@ def parse_broker_or_bank_csv(
                     "as_of_date": as_of,
                     "ticker": raw_ticker,
                     "normalized_ticker": norm_ticker,
-                    "name": ((row.get(name_col) or "").strip() if name_col else "") or raw_ticker,
+                    "name": holding_name,
                     "asset_category": mapped_cat,
                     "currency": ccy,
                     "quantity": 0.0,
@@ -1316,16 +1692,21 @@ def parse_broker_or_bank_csv(
                     banner_acct_type=banner_acct_type,
                     banner_tax_bucket=banner_tax_bucket,
                 )
+                acct_ccy = (
+                    (_extract_clicktrade_currency_tag(raw_acct_by_id.get(acc_id, "")) or val_col_ccy or h["currency"])
+                    if profile_name == "clicktrade_csv"
+                    else h["currency"]
+                )
                 warn = _ensure_import_account(
                     repo,
                     acc_id,
                     name=acct_name,
                     account_type=acct_type,
                     tax_bucket=tax_bucket,
-                    currency=h["currency"],
+                    currency=acct_ccy,
                     balance_local=round(cash_by_account[acc_id], 2) if acc_id in seen_cash_accounts else None,
                     balance_as_of=as_of if acc_id in seen_cash_accounts else None,
-                    preserve_existing_currency=not bool(ccy_col),
+                    preserve_existing_currency=not bool(ccy_col or val_col_ccy),
                     target_institution_id=target_inst_id,
                     conn=conn,
                 )
@@ -1368,7 +1749,7 @@ def parse_broker_or_bank_csv(
                 currency=cash_ccy_by_account.get(acc_id, default_ccy),
                 balance_local=round(cash_by_account[acc_id], 2),
                 balance_as_of=as_of,
-                preserve_existing_currency=not bool(ccy_col),
+                preserve_existing_currency=not bool(ccy_col or val_col_ccy),
                 target_institution_id=target_inst_id,
                 conn=conn,
             )
@@ -1379,6 +1760,7 @@ def parse_broker_or_bank_csv(
             summary: dict[str, Any] = {
                 "record_type": "holdings",
                 "profile": profile_name,
+                "accounts": sorted(ensured_accounts | seen_cash_accounts),
                 "holdings_ingested": len(aggregated),
                 "cash_accounts_updated": len(seen_cash_accounts),
             }
@@ -1416,7 +1798,8 @@ def parse_broker_or_bank_csv(
             action_raw = (row.get(action_col) or "").strip()
             sym = (row.get(symbol_col) or "").strip() if symbol_col else ""
             desc = (row.get(desc_col) or "").strip() if desc_col else ""
-            ccy = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "") or default_ccy
+            raw_ccy_cell = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "")
+            ccy = raw_ccy_cell if _ISO_CCY_CODE_RE.match(raw_ccy_cell) else default_ccy
 
             raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
             acc_id = _resolve_csv_account_id(
@@ -1524,7 +1907,8 @@ def parse_broker_or_bank_csv(
                 if warn:
                     bank_warnings.append(warn)
             amt = parse_number(row.get(amt_col), eu_locale=eu_locale)
-            ccy = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "") or default_ccy
+            raw_ccy_cell = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "")
+            ccy = raw_ccy_cell if _ISO_CCY_CODE_RE.match(raw_ccy_cell) else default_ccy
             amt_usd, _ = repo.convert_to_usd(amt, ccy)
             amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
             merchant = (row.get(merch_col) or "").strip() if merch_col else ""
@@ -1553,7 +1937,11 @@ def parse_broker_or_bank_csv(
             )
             count += 1
         if count > 0:
-            bank_summary: dict[str, Any] = {"record_type": "transactions", "transactions_ingested": count}
+            bank_summary: dict[str, Any] = {
+                "record_type": "transactions",
+                "accounts": [acc_id],
+                "transactions_ingested": count,
+            }
             if bank_warnings:
                 bank_summary["warnings"] = bank_warnings
             return "bank_csv_ofx", bank_summary

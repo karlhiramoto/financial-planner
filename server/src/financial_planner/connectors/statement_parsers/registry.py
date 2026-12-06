@@ -9,10 +9,12 @@ from typing import Any
 from ...db.repository import LedgerRepository
 from .appfolio_pdf import parse_appfolio_owner_pdf
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
+from .clicktrade_xlsx import parse_clicktrade_xlsx
 from .mortgage_tax_pdf import parse_mortgage_or_tax_pdf
 from .propertyware_pdf import parse_propertyware_owner_pdf
 
 TEXT_STATEMENT_EXTENSIONS = {".csv", ".tsv", ".txt"}
+XLSX_MIME_MARKER = "spreadsheetml.sheet"
 
 
 def _read_header_bytes(path: Path, max_bytes: int) -> bytes:
@@ -29,6 +31,11 @@ def _is_pdf_file(path: Path, suffix: str, mime_l: str) -> bool:
         return _read_header_bytes(path, 5) == b"%PDF-"
     except OSError:
         return False
+
+
+def _is_xlsx_file(suffix: str, mime_l: str) -> bool:
+    """Return True if the file looks like an OOXML `.xlsx` spreadsheet workbook."""
+    return suffix == ".xlsx" or XLSX_MIME_MARKER in mime_l
 
 
 def _is_binary_file(path: Path) -> bool:
@@ -129,7 +136,19 @@ def dispatch_statement_parser(
                 return result
         return None
 
-    # Never attempt text-based OFX/CSV parsing on binary files (XLSX, images, ZIP, etc.)
+    # 1.5. Supported OOXML spreadsheet statements (ClickTrade / Saxo Audit Balance & Transactions .xlsx);
+    # malformed or unrecognized .xlsx files return None and queue cleanly into `needs_review`.
+    if _is_xlsx_file(suffix, mime_l):
+        return parse_clicktrade_xlsx(
+            path,
+            repo,
+            document_id=document_id,
+            default_account_id=default_account_id,
+            fx_usd_per_eur=fx_usd_per_eur,
+            conn=conn,
+        )
+
+    # Never attempt text-based OFX/CSV parsing on binary files (other ZIPs, images, etc.)
     if _is_binary_file(path):
         return None
 

@@ -48,3 +48,14 @@ Use this workflow when a financial institution has no read-only API or official 
   3. Navigate to **Accounts → History → Export → CSV** for brokerage transaction history (`"Date"`, `"Action"`, `"Symbol"`, `"Amount"`).
   4. If an **Equity Award Center** account is present (vested shares/cash not included in standard Positions CSV), inspect **Equity Today / Equity Details** (read-only) and download the latest statement PDF under **Statements & Tax Forms** for `needs_review` confirmation via `record_parsed_statement(...)`.
 - **Save & Ingest:** Move downloaded files into `${PLUGIN_DATA}/imports/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.
+
+### ClickTrade / ClickTrader (Positions CSV, Audit Balance XLSX & Transactions XLSX)
+- **Portal & VPN:** Set `country_group: "ES"` (`https://www.clicktrade.es/`). Confirm a Spain (`ES`) connection/VPN if needed, then pause for manual sign-in and any 2FA/security check until ClickTrader loads.
+- **Read-Only Export:**
+  1. ClickTrade does **not** expose OFX/QFX downloads; export **Open Positions** as **CSV** and **Audit Balance** + **Transactions** as **Excel (`.xlsx`)** (never click any row-level Close/Buy/Sell/Order or Transfer buttons).
+  2. Navigate strictly read-only to **Cartera (`Portfolio`) → Mostrar cuenta (`Show Account`)**:
+     - **Open Positions CSV:** On **Visión General (`Overview`) → Posiciones (`Positions`)** table header, click **`...` (`Configuración` / Settings) → Exportar (`Export`) → `CSV (*.csv)`** (keep **Incluir encabezados** checked). Exports `Posiciones_*.csv` with exact `"Valor de mercado (<CCY>)"`, `"Precio actual"`, `"Precio de coste"`, and Saxo MIC symbols (`:xmce`, `:xetr`, `:xams`, `:xnas`, etc.).
+     - **Account Cash Balance XLSX:** Click **Informes históricos (`Historical Reports`) → Informe: `Informe de auditoria` (`Audit Request`) → Excel** for the latest available date. Exports `AuditRequest_*.xlsx` containing the exact cash balance (`Dinero en efectivo`) omitted from the Positions CSV.
+     - **YTD Transactions XLSX:** Open the **Transacciones (`Transactions`)** subtab (default `Año hasta la fecha` / YTD), wait for rows to load, click **Exportar (`Export`) → Excel** (`Transactions_*.xlsx`; the parser reads the primary `Transacciones`/`Transactions` summary sheet and strips IBAN/owner columns).
+     - *(Optional)* Download **Informe de la cartera (`Portfolio Report`)** PDF as a read-only archive; omit overlapping secondary reports (`AggregatedAmounts`, `ShareDividends`, `ClosedPositions`) from the ingest folder to avoid extra `needs_review` items.
+- **Save & Ingest:** Move `Posiciones_*.csv`, `AuditRequest_*.xlsx`, and `Transactions_*.xlsx` into `${PLUGIN_DATA}/imports/manual/clicktrade/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/clicktrade")`.

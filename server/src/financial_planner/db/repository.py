@@ -445,19 +445,22 @@ class LedgerRepository:
         synced_at: str | None = None,
         error: str | None = None,
         consent_expires_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                """
-                UPDATE institutions
-                SET last_sync_status = ?,
-                    last_synced_at = COALESCE(?, last_synced_at),
-                    last_sync_error = ?,
-                    consent_expires_at = COALESCE(?, consent_expires_at)
-                WHERE id = ?
-                """,
-                (status, synced_at, error, consent_expires_at, institution_id),
-            )
+        sql = """
+            UPDATE institutions
+            SET last_sync_status = ?,
+                last_synced_at = COALESCE(?, last_synced_at),
+                last_sync_error = ?,
+                consent_expires_at = COALESCE(?, consent_expires_at)
+            WHERE id = ?
+        """
+        params = (status, synced_at, error, consent_expires_at, institution_id)
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as local_conn:
+            local_conn.execute(sql, params)
 
     def list_institutions(
         self,
