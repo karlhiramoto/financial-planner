@@ -23,6 +23,7 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import normalize_ticker_for_yahoo
 from .statement_parsers.broker_csv_ofx import mask_account_identifier
@@ -368,14 +369,24 @@ class SimpleFinConnector:
                     price_local = (mv_local / shares) if shares > 0 else 0.0
                     mv_usd, _ = repo.convert_to_usd(mv_local, h_ccy)
                     mv_eur = (mv_usd / fx_rate) if fx_rate > 0 else mv_usd
+                    h_name = str(raw_h.get("description") or ticker).strip()[:120]
+                    raw_cls = str(raw_h.get("asset_class") or raw_h.get("type") or "").strip() or None
+                    inferred_cat = infer_asset_category(
+                        ticker,
+                        raw_asset_class=raw_cls,
+                        description=h_name,
+                        currency=h_ccy,
+                    )
                     holdings_to_persist.append(
                         {
                             "account_id": local_account_id,
                             "as_of_date": bal_as_of,
                             "ticker": ticker,
                             "normalized_ticker": normalize_ticker_for_yahoo(ticker),
-                            "name": str(raw_h.get("description") or ticker).strip()[:120],
-                            "asset_category": "Uncategorized",
+                            "name": h_name,
+                            "asset_category": inferred_cat,
+                            "raw_asset_class": raw_cls,
+                            "source_category": None,
                             "currency": h_ccy,
                             "quantity": shares,
                             "cost_basis_local": round(cost_local, 2),

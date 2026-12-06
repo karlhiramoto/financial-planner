@@ -2,35 +2,110 @@
 
 Reads exported JSON arrays produced by `gsheets readonly read ... --json`
 (strictly confined inside `${PLUGIN_DATA}/imports/`) and seeds historical Net
-Worth snapshots, holdings, and allocation targets into local SQLite. Contains
-zero hardcoded user spreadsheet IDs or account names.
+Worth snapshots, holdings, ticker category overrides (`Setup` tab), and
+allocation targets into local SQLite. Contains zero hardcoded user spreadsheet
+IDs or account names.
 """
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
+import math
+import re
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
+from .asset_classification import (
+    extract_explicit_source_category,
+    extract_generic_raw_asset_class,
+    infer_asset_category,
+    validate_investment_category_label,
+)
 from .gdrive_statements import resolve_confined_path
 from .market_data import normalize_ticker_for_yahoo
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ROW_INDEX_RE = re.compile(r"^#?\d+\.?$")
+_ISO_CURRENCIES: frozenset[str] = frozenset(
+    {
+        "USD",
+        "EUR",
+        "GBP",
+        "CHF",
+        "CAD",
+        "JPY",
+        "AUD",
+        "NZD",
+        "SEK",
+        "NOK",
+        "DKK",
+        "HKD",
+        "SGD",
+        "MXN",
+        "BRL",
+        "PLN",
+        "CZK",
+        "$",
+        "€",
+        "£",
+    }
+)
+_PRIMARY_TICKER_HEADER_TERMS: tuple[str, ...] = (
+    "ticker",
+    "symbol",
+    "stock / etf",
+    "código",
+    "codigo",
+    "símbolo",
+    "simbolo",
+)
+_FALLBACK_TICKER_HEADER_TERMS: tuple[str, ...] = ("security",)
+_TICKER_HEADER_TERMS: tuple[str, ...] = _PRIMARY_TICKER_HEADER_TERMS + _FALLBACK_TICKER_HEADER_TERMS
+_CATEGORY_HEADER_TERMS: tuple[str, ...] = (
+    "investment category",
+    "asset category",
+    "asset_category",
+    "category",
+    "asset class",
+    "categoría",
+    "categoria",
+)
+_SUMMARY_ROW_LABELS: frozenset[str] = frozenset(
+    {
+        "total",
+        "totals",
+        "sum",
+        "grand total",
+        "portfolio total",
+        "account total",
+        "positions total",
+        "cash",
+        "cash & cash investments",
+        "cash and cash investments",
+    }
+)
+
 
 def _clean_number(val: Any) -> float:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return 0.0
     if isinstance(val, (int, float)):
-        return float(val)
+        num = float(val)
+        return num if math.isfinite(num) else 0.0
     s = str(val).strip().replace(",", "").replace("$", "").replace("€", "").replace("%", "")
     if s in {"--", "-", "N/A", "#N/A", "#DIV/0!"}:
         return 0.0
     if s.startswith("(") and s.endswith(")"):
         s = "-" + s[1:-1]
     try:
-        return float(s)
+        num = float(s)
+        return num if math.isfinite(num) else 0.0
     except ValueError:
         return 0.0
 
@@ -50,11 +125,452 @@ def _normalize_date(raw: str) -> str | None:
 def _load_rows(json_path: Path, allowed_root: Path | None = None) -> tuple[Path, list[list[Any]]]:
     resolved = resolve_confined_path(json_path, allowed_root) if allowed_root is not None else json_path.resolve()
     data = json.loads(resolved.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and "values" in data:
+    if isinstance(data, dict) and isinstance(data.get("values"), list):
         return resolved, list(data["values"])
     if isinstance(data, list):
         return resolved, data
     raise ValueError(f"Unsupported JSON sheet export format in {resolved.name}")
+
+
+def _looks_like_currency(token: str) -> bool:
+    return token.strip().upper() in _ISO_CURRENCIES
+
+
+def _is_row_index_token(token: str) -> bool:
+    return bool(_ROW_INDEX_RE.fullmatch(token.strip()))
+
+
+def _is_header_cell(cell_lower: str, terms: tuple[str, ...]) -> bool:
+    return any(term in cell_lower for term in terms)
+
+
+def _detect_ticker_category_header(rows: list[list[Any]]) -> tuple[int, int, int] | None:
+    """Return `(header_row_idx, ticker_col_idx, category_col_idx)` if a header row is found.
+
+    Prefers explicit ticker/symbol headers over generic `security` headers (so
+    `["Security Name", "Ticker", "Currency", "Category"]` selects `"Ticker"`), and in
+    multi-table sheets prefers the nearest category header column to the right of the
+    ticker column before falling back to a reversed `[Category, Ticker]` layout.
+    """
+    for idx, row in enumerate(rows[:15]):
+        if not isinstance(row, (list, tuple)):
+            continue
+        lowered = [
+            str(c if c is not None else "").lstrip("\ufeff").strip().lower()
+            for c in row
+        ]
+        cat_indices = [
+            i for i, cell in enumerate(lowered) if cell and _is_header_cell(cell, _CATEGORY_HEADER_TERMS)
+        ]
+        if not cat_indices:
+            continue
+        primary_tickers = [
+            i for i, cell in enumerate(lowered) if cell and _is_header_cell(cell, _PRIMARY_TICKER_HEADER_TERMS)
+        ]
+        fallback_tickers = [
+            i
+            for i, cell in enumerate(lowered)
+            if cell and i not in primary_tickers and _is_header_cell(cell, _FALLBACK_TICKER_HEADER_TERMS)
+        ]
+        for ticker_group in (primary_tickers, fallback_tickers):
+            if not ticker_group:
+                continue
+            for ticker_idx in ticker_group:
+                right_cats = [i for i in cat_indices if i > ticker_idx]
+                if right_cats:
+                    return idx, ticker_idx, right_cats[0]
+            # Fallback for reversed 2-col [Category, Ticker] layouts
+            for ticker_idx in ticker_group:
+                left_cats = [i for i in cat_indices if i < ticker_idx]
+                if left_cats:
+                    return idx, ticker_idx, left_cats[-1]
+    return None
+
+
+def parse_ticker_category_rows(
+    rows: list[list[Any]],
+    *,
+    known_categories: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Parse 2-, 3-, or 4-column ticker -> category rows (TMOAP `Setup` tab or generic tables).
+
+    Supported layouts:
+    - Header-detected columns (`Ticker`/`Symbol` + `Category`/`Investment Category`)
+    - Headerless 2-col: `[Ticker, Category]`
+    - Headerless 3-col: `[Ticker, Currency, Category]` (or `[#, Ticker, Category]`)
+    - Headerless 4-col: `[#, Ticker, Currency, Category]` (or `["", Ticker, Currency, Category]`)
+
+    Returns `{"mappings": [...], "skipped_rows": int, "warnings": list[str]}`.
+    """
+    batch_known: list[str] = [str(c) for c in known_categories if isinstance(c, str) and c.strip()]
+    batch_known_cf: set[str] = {c.casefold() for c in batch_known}
+    header_info = _detect_ticker_category_header(rows)
+    if header_info is not None:
+        start_idx = header_info[0] + 1
+        header_ticker_idx: int | None = header_info[1]
+        header_cat_idx: int | None = header_info[2]
+    else:
+        start_idx = 0
+        header_ticker_idx = None
+        header_cat_idx = None
+
+    seen: dict[str, dict[str, str]] = {}
+    skipped_rows = 0
+    warnings: list[str] = []
+
+    for row_num, row in enumerate(rows[start_idx:], start=start_idx + 1):
+        if not isinstance(row, (list, tuple)):
+            skipped_rows += 1
+            continue
+        cells = [
+            str(c if c is not None else "").lstrip("\ufeff").strip() if i == 0 else str(c if c is not None else "").strip()
+            for i, c in enumerate(row)
+        ]
+        if not any(cells):
+            continue
+
+        if header_ticker_idx is not None and header_cat_idx is not None:
+            raw_ticker = cells[header_ticker_idx] if header_ticker_idx < len(cells) else ""
+            raw_cat = cells[header_cat_idx] if header_cat_idx < len(cells) else ""
+        else:
+            trimmed = list(cells)
+            while trimmed and not trimmed[-1]:
+                trimmed.pop()
+            if len(trimmed) < 2:
+                skipped_rows += 1
+                warnings.append(f"Row {row_num}: skipped incomplete row '{trimmed[0] if trimmed else ''}'.")
+                continue
+            if len(trimmed) == 2:
+                raw_ticker, raw_cat = trimmed[0], trimmed[1]
+            elif len(trimmed) == 3:
+                if not trimmed[0] or (
+                    _is_row_index_token(trimmed[0]) and not _looks_like_currency(trimmed[1])
+                ):
+                    raw_ticker, raw_cat = trimmed[1], trimmed[2]
+                else:
+                    raw_ticker, raw_cat = trimmed[0], trimmed[2]
+            else:
+                if not trimmed[0] or (
+                    _is_row_index_token(trimmed[0]) and not _looks_like_currency(trimmed[1])
+                ):
+                    raw_ticker = trimmed[1]
+                    raw_cat = (
+                        trimmed[3]
+                        if trimmed[3]
+                        else (trimmed[2] if not _looks_like_currency(trimmed[2]) else "")
+                    )
+                elif _looks_like_currency(trimmed[1]):
+                    raw_ticker, raw_cat = trimmed[0], trimmed[2]
+                elif _looks_like_currency(trimmed[2]):
+                    raw_ticker, raw_cat = trimmed[0], trimmed[3]
+                else:
+                    raw_ticker, raw_cat = trimmed[0], trimmed[1]
+
+        ticker_lower = raw_ticker.lower()
+        cat_lower = raw_cat.lower()
+
+        # Skip repeated header rows embedded inside pasted sheets
+        if (
+            raw_ticker
+            and raw_cat
+            and _is_header_cell(ticker_lower, _TICKER_HEADER_TERMS)
+            and _is_header_cell(cat_lower, _CATEGORY_HEADER_TERMS)
+        ):
+            continue
+
+        if not raw_ticker or not raw_cat:
+            skipped_rows += 1
+            continue
+
+        if ticker_lower in _SUMMARY_ROW_LABELS:
+            skipped_rows += 1
+            continue
+
+        if _CONTROL_CHAR_RE.search(raw_ticker):
+            skipped_rows += 1
+            warnings.append(f"Row {row_num}: skipped ticker containing control characters.")
+            continue
+
+        norm_ticker = normalize_ticker_for_yahoo(raw_ticker)
+        if not norm_ticker or len(norm_ticker) > 64:
+            skipped_rows += 1
+            warnings.append(f"Row {row_num}: skipped invalid ticker '{raw_ticker[:32]}'.")
+            continue
+
+        try:
+            clean_cat = validate_investment_category_label(
+                raw_cat,
+                allow_uncategorized=False,
+                known_categories=batch_known,
+            )
+        except ValueError as exc:
+            skipped_rows += 1
+            warnings.append(f"Row {row_num} ({norm_ticker}): {exc}")
+            continue
+
+        if clean_cat.casefold() not in batch_known_cf:
+            batch_known.append(clean_cat)
+            batch_known_cf.add(clean_cat.casefold())
+
+        prev = seen.get(norm_ticker)
+        if prev is not None:
+            if prev["category"].casefold() != clean_cat.casefold():
+                warnings.append(
+                    f"Conflicting categories for '{norm_ticker}': "
+                    f"'{prev['category']}' vs '{clean_cat}' (kept '{clean_cat}')."
+                )
+        seen[norm_ticker] = {
+            "ticker": raw_ticker,
+            "normalized_ticker": norm_ticker,
+            "category": clean_cat,
+        }
+
+    return {
+        "mappings": list(seen.values()),
+        "skipped_rows": skipped_rows,
+        "warnings": warnings,
+    }
+
+
+def parse_ticker_category_text(
+    raw_text: str,
+    *,
+    known_categories: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Auto-detect TSV/CSV delimiter and parse pasted ticker -> category text."""
+    if not isinstance(raw_text, str):
+        return {"mappings": [], "skipped_rows": 0, "warnings": []}
+    cleaned_text = raw_text.lstrip("\ufeff")
+    if not cleaned_text.strip():
+        return {"mappings": [], "skipped_rows": 0, "warnings": []}
+
+    sample_lines = [ln for ln in cleaned_text.splitlines() if ln.strip()][:10]
+    tab_lines = sum(1 for ln in sample_lines if "\t" in ln)
+    if tab_lines > 0 and tab_lines >= len(sample_lines) / 2:
+        delim = "\t"
+    else:
+        semicolons = sum(ln.count(";") for ln in sample_lines)
+        commas = sum(ln.count(",") for ln in sample_lines)
+        delim = ";" if semicolons > commas else ","
+
+    try:
+        rows = [list(row) for row in csv.reader(io.StringIO(cleaned_text), delimiter=delim)]
+    except csv.Error:
+        # Python 3.10 raises csv.Error on NUL bytes; split line-by-line so control-char
+        # rows are rejected with row warnings instead of crashing the whole import.
+        rows = [ln.split(delim) for ln in cleaned_text.splitlines()]
+    return parse_ticker_category_rows(rows, known_categories=known_categories)
+
+
+def import_tmoap_setup_json(
+    repo: LedgerRepository,
+    setup_json_path: Path,
+    *,
+    spreadsheet_id: str | None = None,
+    allowed_root: Path | None = None,
+) -> dict[str, Any]:
+    """Import TMOAP `Setup` tab ticker -> category mappings atomically into `ticker_categories`."""
+    resolved, rows = _load_rows(setup_json_path, allowed_root=allowed_root)
+    file_hash = hashlib.sha256(resolved.read_bytes()).hexdigest()
+
+    with repo.immediate_transaction() as conn:
+        known_categories = repo.list_available_investment_categories(conn=conn)
+        parsed = parse_ticker_category_rows(rows, known_categories=known_categories)
+        existing_doc = repo.find_existing_document(
+            source_type="sheets_bootstrap",
+            external_id=spreadsheet_id,
+            modified_time=None,
+            file_hash_sha256=file_hash,
+            conn=conn,
+        )
+        if not existing_doc:
+            repo.record_ingested_document(
+                {
+                    "source_type": "sheets_bootstrap",
+                    "external_id": spreadsheet_id,
+                    "filename": resolved.name,
+                    "mime_type": "application/json",
+                    "file_hash_sha256": file_hash,
+                    "parser_used": "sheets_tmoap_setup",
+                    "status": "parsed",
+                    "extracted_summary_json": {
+                        "mappings_parsed": len(parsed["mappings"]),
+                        "skipped_rows": parsed["skipped_rows"],
+                    },
+                },
+                conn=conn,
+            )
+
+        if parsed["mappings"]:
+            upsert_res = repo.bulk_upsert_ticker_categories(
+                parsed["mappings"],
+                source="sheets_setup",
+                conn=conn,
+            )
+        else:
+            upsert_res = {"imported_count": 0, "holdings_updated": 0, "mappings": []}
+
+    return {
+        "mappings_imported": upsert_res["imported_count"],
+        "holdings_updated": upsert_res["holdings_updated"],
+        "skipped_rows": parsed["skipped_rows"],
+        "warnings": parsed["warnings"],
+    }
+
+
+def parse_rebalancing_targets_with_warnings(
+    rebalancing_json_path: Path,
+    *,
+    allowed_root: Path | None = None,
+    known_categories: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Parse target asset allocation weights from a rebalancing JSON export without writing to SQLite.
+
+    Invalid per-row category labels (e.g. `Uncategorized`, >80-char labels, control chars) are
+    skipped with descriptive entries in `warnings` rather than aborting the whole bootstrap.
+    Returns `{"targets": list[dict[str, Any]], "warnings": list[str]}`.
+    """
+    _, r_rows = _load_rows(rebalancing_json_path, allowed_root=allowed_root)
+    r_header = -1
+    cat_col = -1
+    tgt_col = -1
+
+    for idx, row in enumerate(r_rows[:15]):
+        if not isinstance(row, (list, tuple)):
+            continue
+        lowered = [str(c if c is not None else "").lstrip("\ufeff").strip().lower() for c in row]
+        cat_candidates = [i for i, c in enumerate(lowered) if "investment category" in c]
+        tgt_candidates = [i for i, c in enumerate(lowered) if "target asset allocation" in c]
+        pair = next(
+            ((ci, ti) for ci in cat_candidates for ti in tgt_candidates if ti > ci),
+            None,
+        ) or next(
+            ((ci, ti) for ci in cat_candidates for ti in tgt_candidates if ci != ti),
+            None,
+        )
+        if pair is not None:
+            r_header = idx
+            cat_col, tgt_col = pair
+            break
+
+    if r_header < 0:
+        for idx, row in enumerate(r_rows[:15]):
+            if not isinstance(row, (list, tuple)):
+                continue
+            lowered = [str(c if c is not None else "").lstrip("\ufeff").strip().lower() for c in row]
+            cat_candidates = [i for i, c in enumerate(lowered) if "category" in c]
+            tgt_candidates = [i for i, c in enumerate(lowered) if "target" in c]
+            pair = next(
+                ((ci, ti) for ci in cat_candidates for ti in tgt_candidates if ti > ci),
+                None,
+            ) or next(
+                ((ci, ti) for ci in cat_candidates for ti in tgt_candidates if ci != ti),
+                None,
+            )
+            if pair is not None:
+                r_header = idx
+                cat_col, tgt_col = pair
+                break
+
+    if r_header < 0:
+        return {"targets": [], "warnings": []}
+
+    deduped_raw: dict[str, tuple[str, float]] = {}
+    batch_known: list[str] = [str(c) for c in known_categories if isinstance(c, str) and c.strip()]
+    batch_known_cf: set[str] = {c.casefold() for c in batch_known}
+    warnings: list[str] = []
+    skipped_w = 0.0
+    for row_num, row in enumerate(r_rows[r_header + 1 :], start=r_header + 2):
+        if not isinstance(row, (list, tuple)) or len(row) <= max(cat_col, tgt_col):
+            continue
+        cat_name = str(row[cat_col] if row[cat_col] is not None else "").strip()
+        if not cat_name or cat_name.lower() in {"total", "totals", "grand total", "portfolio total", "sum"}:
+            continue
+        pct = _clean_number(row[tgt_col])
+        if pct > 0:
+            try:
+                clean_cat = validate_investment_category_label(
+                    cat_name,
+                    allow_uncategorized=False,
+                    known_categories=batch_known,
+                )
+            except ValueError as exc:
+                skipped_w += pct
+                preview = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", cat_name)[:40].strip()
+                warnings.append(f"Row {row_num} ('{preview}'): skipped invalid target category — {exc}")
+                continue
+            key = clean_cat.casefold()
+            if key not in batch_known_cf:
+                batch_known.append(clean_cat)
+                batch_known_cf.add(key)
+            deduped_raw[key] = (clean_cat, pct)
+
+    if not deduped_raw:
+        return {"targets": [], "warnings": warnings}
+
+    # Auto-scale decimal weights (e.g., 0.30 + 0.70 == 1.0) to 0..100 percentages,
+    # accounting for positive weights on skipped invalid rows so valid decimal targets are not under-scaled 100x.
+    total_w = sum(v for _, v in deduped_raw.values())
+    is_decimal_weights = (0.9 <= total_w <= 1.1) or (
+        skipped_w > 0
+        and 0.9 <= (total_w + skipped_w) <= 1.1
+        and all(v <= 1.0 for _, v in deduped_raw.values())
+    )
+    scale = 100.0 if is_decimal_weights else 1.0
+
+    targets: list[dict[str, Any]] = []
+    for name, val in deduped_raw.values():
+        pct_val = round(val * scale, 4)
+        if not (0.0 <= pct_val <= 100.0):
+            warnings.append(
+                f"Skipped target '{name}' ({pct_val}%): target allocation must be between 0 and 100."
+            )
+            continue
+        targets.append(
+            {
+                "category": name,
+                "target_pct": pct_val,
+                "drift_band_abs_pct": 2.0,
+                "drift_band_rel_pct": 20.0,
+                "preferred_ticker": None,
+            }
+        )
+
+    return {"targets": targets, "warnings": warnings}
+
+
+def parse_rebalancing_targets_json(
+    rebalancing_json_path: Path,
+    *,
+    allowed_root: Path | None = None,
+    known_categories: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Parse target asset allocation weights from a rebalancing JSON export without writing to SQLite."""
+    return list(
+        parse_rebalancing_targets_with_warnings(
+            rebalancing_json_path,
+            allowed_root=allowed_root,
+            known_categories=known_categories,
+        )["targets"]
+    )
+
+
+def import_rebalancing_targets_json(
+    repo: LedgerRepository,
+    rebalancing_json_path: Path,
+    *,
+    allowed_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Import target asset allocation weights from a TMOAP or generic rebalancing JSON export."""
+    known = repo.list_available_investment_categories()
+    targets = parse_rebalancing_targets_json(
+        rebalancing_json_path,
+        allowed_root=allowed_root,
+        known_categories=known,
+    )
+    if targets:
+        repo.replace_allocation_targets(targets)
+    return targets
 
 
 def import_net_worth_totals_json(
@@ -212,7 +728,18 @@ def import_tmoap_holdings_json(
         if not raw_ticker or abs(qty) < 1e-6 or raw_ticker.upper() in skip_set:
             continue
         ccy = str(row[ccy_i]).strip().upper() if ccy_i is not None and len(row) > ccy_i and row[ccy_i] else "USD"
-        cat = str(row[cat_i]).strip() if cat_i is not None and len(row) > cat_i and row[cat_i] else "Uncategorized"
+        raw_cat_cell = str(row[cat_i]) if cat_i is not None and len(row) > cat_i and row[cat_i] is not None else ""
+        source_cat = extract_explicit_source_category(raw_cat_cell)
+        raw_cls = extract_generic_raw_asset_class(raw_cat_cell)
+        resolved_cat = (
+            source_cat
+            if source_cat is not None
+            else infer_asset_category(
+                raw_ticker,
+                raw_asset_class=raw_cls,
+                currency=ccy,
+            )
+        )
         cost_unit = _clean_number(row[cost_i]) if cost_i is not None and len(row) > cost_i else 0.0
         gf_px = _clean_number(row[gf_price_i]) if gf_price_i is not None and len(row) > gf_price_i else 0.0
         man_px = _clean_number(row[man_price_i]) if man_price_i is not None and len(row) > man_price_i else 0.0
@@ -227,7 +754,9 @@ def import_tmoap_holdings_json(
                 "as_of_date": as_of,
                 "ticker": raw_ticker,
                 "normalized_ticker": normalize_ticker_for_yahoo(raw_ticker),
-                "asset_category": cat,
+                "asset_category": resolved_cat,
+                "raw_asset_class": raw_cls,
+                "source_category": source_cat,
                 "currency": ccy,
                 "quantity": qty,
                 "cost_basis_local": round(qty * cost_unit, 2),
@@ -242,42 +771,11 @@ def import_tmoap_holdings_json(
 
     targets_imported = 0
     if rebalancing_json_path:
-        _, r_rows = _load_rows(rebalancing_json_path, allowed_root=allowed_root)
-        raw_targets: list[tuple[str, float]] = []
-        r_header = -1
-        cat_col = -1
-        tgt_col = -1
-        for idx, row in enumerate(r_rows[:15]):
-            lowered = [str(c).strip().lower() for c in row]
-            if any("investment category" in c for c in lowered) and any("target asset allocation" in c for c in lowered):
-                r_header = idx
-                cat_col = next(i for i, c in enumerate(lowered) if "investment category" in c)
-                tgt_col = next(i for i, c in enumerate(lowered) if "target asset allocation" in c)
-                break
-        if r_header >= 0:
-            for row in r_rows[r_header + 1 :]:
-                if len(row) <= max(cat_col, tgt_col):
-                    continue
-                cat_name = str(row[cat_col]).strip()
-                if not cat_name or cat_name.lower() == "total":
-                    continue
-                pct = _clean_number(row[tgt_col])
-                if pct > 0:
-                    raw_targets.append((cat_name, pct))
-            if raw_targets:
-                # Auto-scale decimal weights (e.g., 0.30 + 0.70 == 1.0) to 0..100 percentages
-                total_w = sum(v for _, v in raw_targets)
-                scale = 100.0 if 0.9 <= total_w <= 1.1 else 1.0
-                targets = [
-                    {
-                        "category": name,
-                        "target_pct": round(val * scale, 4),
-                        "drift_band_abs_pct": 2.0,
-                        "drift_band_rel_pct": 20.0,
-                    }
-                    for name, val in raw_targets
-                ]
-                repo.replace_allocation_targets(targets)
-                targets_imported = len(targets)
+        imported_targets = import_rebalancing_targets_json(
+            repo,
+            rebalancing_json_path,
+            allowed_root=allowed_root,
+        )
+        targets_imported = len(imported_targets)
 
     return {"holdings_imported": holdings_imported, "targets_imported": targets_imported}

@@ -30,6 +30,7 @@ import httpx
 
 from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
 from ..secrets import SecretStore
+from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import normalize_ticker_for_yahoo
 
@@ -1412,13 +1413,23 @@ class PlaidConnector:
                                 else:
                                     # Stamp unified `as_of_today` so `list_latest_holdings()` (MAX(as_of_date))
                                     # never drops mutual funds/bonds with older `institution_price_as_of` dates.
+                                    sec_name = str(sec.get("name") or raw_ticker).strip()[:120]
+                                    plaid_sec_type = str(sec.get("type") or "").strip() or None
+                                    inferred_cat = infer_asset_category(
+                                        None if raw_ticker.startswith("PLAID_") else raw_ticker,
+                                        raw_asset_class=plaid_sec_type,
+                                        description=sec_name,
+                                        currency=h_ccy,
+                                    )
                                     holdings_by_key[h_key] = {
                                         "account_id": local_acct_id,
                                         "as_of_date": as_of_today,
                                         "ticker": raw_ticker,
                                         "normalized_ticker": norm_ticker,
-                                        "name": str(sec.get("name") or raw_ticker).strip()[:120],
-                                        "asset_category": "Uncategorized",
+                                        "name": sec_name,
+                                        "asset_category": inferred_cat,
+                                        "raw_asset_class": plaid_sec_type,
+                                        "source_category": None,
                                         "currency": h_ccy,
                                         "quantity": qty,
                                         "cost_basis_local": round(cost_local, 2),
@@ -1544,6 +1555,8 @@ class PlaidConnector:
                                     "normalized_ticker": "CASH:ZERO",
                                     "name": "No Open Positions",
                                     "asset_category": "Cash",
+                                    "raw_asset_class": "CASH",
+                                    "source_category": None,
                                     "currency": acct_rec["currency"],
                                     "quantity": 0.0,
                                     "cost_basis_local": 0.0,

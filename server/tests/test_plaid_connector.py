@@ -1629,3 +1629,70 @@ async def test_plaid_stalled_cursor_breaks_early_and_lease_releases_on_credentia
     # Lease must have been released so immediate retry succeeds!
     ok_res = await mcp.call_tool("app_plaid_complete_link", {"institution_id": "flaky_bank"})
     assert ok_res.structured_content["status"] == "linked"
+
+
+@pytest.mark.asyncio
+async def test_plaid_foreign_stock_currency_and_raw_asset_class_reset_to_auto(tmp_path: Path) -> None:
+    """PR #24 Comments #2 & #4: Plaid CAD equity -> International Equity & bond CUSIP Reset-to-Auto via raw_asset_class."""
+    repo = LedgerRepository(tmp_path / "plaid_v5.db")
+    repo.upsert_fx_rate("2026-12-06", "CAD", "USD", 0.72, "test")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "secret", SYNTH_SANDBOX_SECRET)
+    inst_id = "plaid_ca_inv"
+    secrets.set_secret(inst_id, "access_token", "access-sandbox-demo-99999")
+    repo.upsert_institution(
+        {
+            "id": inst_id,
+            "name": "Demo CA Broker",
+            "connector_type": "plaid",
+            "country_group": "CA",
+            "config_json": json.dumps({"environment": "sandbox"}),
+        }
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "ca_acct_1",
+                            "name": "Brokerage",
+                            "type": "investment",
+                            "subtype": "brokerage",
+                            "balances": {"current": 5000.0, "iso_currency_code": "CAD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": "c1", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            return _json_response(
+                {
+                    "securities": [
+                        {"security_id": "s_ry", "ticker_symbol": "RY.TO", "name": "Royal Bank of Canada", "type": "equity", "iso_currency_code": "CAD"},
+                        {"security_id": "s_bond", "ticker_symbol": "912828XY9", "name": "DEMO NOTE 2029", "type": "fixed income", "iso_currency_code": "USD"},
+                    ],
+                    "holdings": [
+                        {"account_id": "ca_acct_1", "security_id": "s_ry", "quantity": 10, "institution_price": 150.0, "institution_value": 1500.0, "iso_currency_code": "CAD"},
+                        {"account_id": "ca_acct_1", "security_id": "s_bond", "quantity": 10, "institution_price": 100.0, "institution_value": 1000.0, "iso_currency_code": "USD"},
+                    ],
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    res = await PlaidConnector(secrets, http_transport=httpx.MockTransport(handler)).sync(
+        repo.get_institution(inst_id) or {}, repo
+    )
+    assert res.status == "ok", res.error
+    rows = {h["ticker"]: h for h in repo.list_latest_holdings()}
+    assert rows["RY.TO"]["asset_category"] == "International Equity"
+    assert rows["RY.TO"]["raw_asset_class"] == "EQUITY"
+    assert rows["912828XY9"]["asset_category"] == "US Fixed Income"
+    assert rows["912828XY9"]["raw_asset_class"] == "FIXED INCOME"
+
+    repo.set_ticker_category("912828XY9", "Short Duration")
+    assert repo.delete_ticker_category("912828XY9", reclassify=True)["new_category"] == "US Fixed Income"

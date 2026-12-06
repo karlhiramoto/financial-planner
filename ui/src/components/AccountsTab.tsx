@@ -11,6 +11,8 @@ import {
   MessageSquare,
   RotateCcw,
   Search,
+  Sparkles,
+  Tags,
   Wallet,
 } from 'lucide-react';
 import {
@@ -25,11 +27,22 @@ import {
   BrokerInstitutionGroup,
   CurrencyCode,
   HostBridge,
+  ImportTickerCategoriesRequest,
+  ImportTickerCategoriesResult,
+  ReclassifyHoldingsResult,
+  SetTickerCategoryRequest,
+  SetTickerCategoryResult,
   TAX_BUCKET_OPTIONS,
   TaxBucket,
+  TickerCategoryMapping,
   formatMoney,
   formatSignedCurrency,
 } from '../types';
+import {
+  InlineHoldingCategoryCell,
+  TickerCategoryManager,
+  mergeInvestmentCategories,
+} from './TickerCategoryManager';
 
 type GroupFilter = 'all' | 'brokers' | 'banks' | 'debt';
 
@@ -40,8 +53,13 @@ interface Props {
   canEdit?: boolean;
   focusInstitutionId?: string | null;
   focusNonce?: number;
+  tickerCategories?: TickerCategoryMapping[];
+  availableCategories?: string[];
   onClearFocusInstitution?: () => void;
   onUpdateAccount: (req: AccountUpdateRequest) => Promise<void>;
+  onSetTickerCategory?: (req: SetTickerCategoryRequest) => Promise<SetTickerCategoryResult>;
+  onImportTickerCategories?: (req: ImportTickerCategoriesRequest) => Promise<ImportTickerCategoriesResult>;
+  onReclassifyHoldings?: () => Promise<ReclassifyHoldingsResult>;
   onOpenConnections: () => void;
 }
 
@@ -526,8 +544,13 @@ export const AccountsTab: React.FC<Props> = ({
   canEdit = true,
   focusInstitutionId,
   focusNonce,
+  tickerCategories = [],
+  availableCategories,
   onClearFocusInstitution,
   onUpdateAccount,
+  onSetTickerCategory,
+  onImportTickerCategories,
+  onReclassifyHoldings,
   onOpenConnections,
 }) => {
   const [groupFilter, setGroupFilter] = useState<GroupFilter>('all');
@@ -538,6 +561,10 @@ export const AccountsTab: React.FC<Props> = ({
   const [searchCollapsedKeys, setSearchCollapsedKeys] = useState<Set<string>>(() => new Set());
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const [savingAccountId, setSavingAccountId] = useState<string | null>(null);
+  const [showCategoryManager, setShowCategoryManager] = useState<boolean>(false);
+  const [busyReclassify, setBusyReclassify] = useState<boolean>(false);
+  const [busyTickers, setBusyTickers] = useState<Record<string, boolean>>({});
+  const [busyManagerCount, setBusyManagerCount] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -545,14 +572,21 @@ export const AccountsTab: React.FC<Props> = ({
   const instSelectId = useId();
   const searchInputId = useId();
   const hideZeroId = useId();
+  const categoryManagerId = useId();
   const editButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const manageCategoriesBtnRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const prevFocusNonceRef = useRef<number | undefined>(focusNonce);
   const prevFocusInstRef = useRef<string | null | undefined>(focusInstitutionId);
   const editingAccountIdRef = useRef<string | null>(editingAccountId);
   const savingAccountIdRef = useRef<string | null>(savingAccountId);
+  const busyReclassifyRef = useRef<boolean>(false);
+  const busyTickersRef = useRef<Set<string>>(new Set());
+  const busyManagerCountRef = useRef<number>(0);
   const pendingFocusAccountIdRef = useRef<string | null>(null);
+  const pendingFocusManageBtnRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
+  const busyManager = busyManagerCount > 0;
 
   editingAccountIdRef.current = editingAccountId;
   savingAccountIdRef.current = savingAccountId;
@@ -604,6 +638,12 @@ export const AccountsTab: React.FC<Props> = ({
   }, [canEdit]);
 
   useEffect(() => {
+    if (!pendingFocusManageBtnRef.current || showCategoryManager) return;
+    pendingFocusManageBtnRef.current = false;
+    manageCategoriesBtnRef.current?.focus();
+  }, [showCategoryManager]);
+
+  useEffect(() => {
     const targetId = pendingFocusAccountIdRef.current;
     if (!targetId || editingAccountId !== null || savingAccountId !== null) return;
     pendingFocusAccountIdRef.current = null;
@@ -617,6 +657,23 @@ export const AccountsTab: React.FC<Props> = ({
 
   const brokerInstitutions = overview?.broker_institutions ?? [];
   const bankInstitutions = overview?.bank_institutions ?? [];
+
+  const mergedCategories = useMemo(() => {
+    const holdingCats: string[] = [];
+    for (const inst of brokerInstitutions) {
+      for (const acct of inst.accounts) {
+        for (const h of acct.holdings) {
+          holdingCats.push(h.asset_category);
+        }
+      }
+    }
+    return mergeInvestmentCategories(
+      availableCategories,
+      overview?.available_categories,
+      tickerCategories.map((m) => m.category),
+      holdingCats,
+    );
+  }, [availableCategories, overview?.available_categories, tickerCategories, brokerInstitutions]);
 
   const availableInstitutions = useMemo(() => {
     const seen = new Set<string>();
@@ -820,6 +877,7 @@ export const AccountsTab: React.FC<Props> = ({
     savingAccountIdRef.current = acct.id;
     setSavingAccountId(acct.id);
     setSaveError(null);
+    setStatusMessage(null);
     try {
       await onUpdateAccount(req);
       if (!mountedRef.current) return;
@@ -850,6 +908,120 @@ export const AccountsTab: React.FC<Props> = ({
         if (mountedRef.current) {
           setSavingAccountId(null);
         }
+      }
+    }
+  };
+
+  const runManagerMutation = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    busyManagerCountRef.current += 1;
+    setBusyManagerCount((c) => c + 1);
+    try {
+      return await fn();
+    } finally {
+      busyManagerCountRef.current = Math.max(0, busyManagerCountRef.current - 1);
+      if (mountedRef.current) {
+        setBusyManagerCount((c) => Math.max(0, c - 1));
+      }
+    }
+  };
+
+  const handleSelectHoldingCategory = async (ticker: string, category: string) => {
+    if (!canEdit || !onSetTickerCategory) return;
+    const key = ticker.trim().toUpperCase();
+    if (!key || busyTickersRef.current.has(key) || busyReclassifyRef.current || busyManagerCountRef.current > 0) return;
+    busyTickersRef.current.add(key);
+    setBusyTickers((prev) => ({ ...prev, [key]: true }));
+    setSaveError(null);
+    setStatusMessage(null);
+    try {
+      const res = await onSetTickerCategory({ ticker, category });
+      if (!mountedRef.current) return;
+      const finalCat = res.category || category;
+      setStatusMessage(
+        `Set ${res.normalized_ticker || ticker} → ${finalCat} across ${res.holdings_updated} holding${res.holdings_updated === 1 ? '' : 's'} (sync-locked).`,
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSaveError(`Could not update category for '${ticker}': ${msg}`);
+      }
+      throw err;
+    } finally {
+      busyTickersRef.current.delete(key);
+      if (mountedRef.current) {
+        setBusyTickers((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleResetHoldingCategory = async (ticker: string) => {
+    if (!canEdit || !onSetTickerCategory) return;
+    const key = ticker.trim().toUpperCase();
+    if (!key || busyTickersRef.current.has(key) || busyReclassifyRef.current || busyManagerCountRef.current > 0) return;
+    busyTickersRef.current.add(key);
+    setBusyTickers((prev) => ({ ...prev, [key]: true }));
+    setSaveError(null);
+    setStatusMessage(null);
+    try {
+      const res = await onSetTickerCategory({ ticker, reset_to_auto: true });
+      if (!mountedRef.current) return;
+      const autoLabel = res.new_category ? ` → ${res.new_category}` : '';
+      setStatusMessage(
+        `Reset ${res.normalized_ticker || ticker} to automatic classification${autoLabel}.`,
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSaveError(`Could not reset category for '${ticker}': ${msg}`);
+      }
+      throw err;
+    } finally {
+      busyTickersRef.current.delete(key);
+      if (mountedRef.current) {
+        setBusyTickers((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleReclassify = async () => {
+    if (
+      !canEdit ||
+      !onReclassifyHoldings ||
+      busyReclassifyRef.current ||
+      busyTickersRef.current.size > 0 ||
+      busyManagerCountRef.current > 0
+    ) {
+      return;
+    }
+    busyReclassifyRef.current = true;
+    setBusyReclassify(true);
+    setSaveError(null);
+    setStatusMessage(null);
+    try {
+      const res = await onReclassifyHoldings();
+      if (!mountedRef.current) return;
+      setStatusMessage(
+        `Auto-categorized holdings: ${res.updated_count} updated, ${res.unchanged_count} unchanged, ${res.locked_count} sync-locked.`,
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSaveError(`Could not auto-categorize holdings: ${msg}`);
+      }
+    } finally {
+      busyReclassifyRef.current = false;
+      if (mountedRef.current) {
+        setBusyReclassify(false);
       }
     }
   };
@@ -968,6 +1140,41 @@ export const AccountsTab: React.FC<Props> = ({
           </div>
 
           <div className="fp-controls fp-wrap">
+            <button
+              type="button"
+              className="fp-btn fp-btn--xs"
+              disabled={
+                !canEdit ||
+                busyReclassify ||
+                busyManager ||
+                Object.keys(busyTickers).length > 0 ||
+                !onReclassifyHoldings
+              }
+              title={
+                !canEdit
+                  ? 'Auto-categorize unavailable: host server tools disabled.'
+                  : 'Re-run automatic taxonomy classification on unlocked holdings'
+              }
+              onClick={() => void handleReclassify()}
+            >
+              <Sparkles size={11} aria-hidden="true" />{' '}
+              {busyReclassify ? 'Auto-Categorizing…' : 'Auto-Categorize'}
+            </button>
+            <button
+              ref={manageCategoriesBtnRef}
+              type="button"
+              className={`fp-btn fp-btn--xs ${showCategoryManager ? 'fp-btn--primary' : ''}`}
+              aria-expanded={showCategoryManager}
+              aria-controls={showCategoryManager ? categoryManagerId : undefined}
+              disabled={showCategoryManager && busyManager}
+              onClick={() => {
+                if (showCategoryManager && busyManagerCountRef.current > 0) return;
+                setShowCategoryManager((prev) => !prev);
+              }}
+            >
+              <Tags size={11} aria-hidden="true" /> Manage Categories
+              {tickerCategories.length > 0 ? ` (${tickerCategories.length})` : ''}
+            </button>
             <button type="button" className="fp-btn fp-btn--xs" onClick={handleExpandAll}>
               Expand All
             </button>
@@ -1087,6 +1294,30 @@ export const AccountsTab: React.FC<Props> = ({
           </div>
         )}
       </div>
+
+      {showCategoryManager && (
+        <TickerCategoryManager
+          id={categoryManagerId}
+          tickerCategories={tickerCategories}
+          availableCategories={mergedCategories}
+          canEdit={canEdit}
+          externalBusy={busyReclassify || Object.keys(busyTickers).length > 0}
+          onSetTickerCategory={
+            onSetTickerCategory ? (req) => runManagerMutation(() => onSetTickerCategory(req)) : undefined
+          }
+          onImportTickerCategories={
+            onImportTickerCategories ? (req) => runManagerMutation(() => onImportTickerCategories(req)) : undefined
+          }
+          onReclassifyHoldings={
+            onReclassifyHoldings ? () => runManagerMutation(() => onReclassifyHoldings()) : undefined
+          }
+          onClose={() => {
+            if (busyManagerCountRef.current > 0) return;
+            pendingFocusManageBtnRef.current = true;
+            setShowCategoryManager(false);
+          }}
+        />
+      )}
 
       <div className="fp-grid">
         <div className="fp-card">
@@ -1412,7 +1643,28 @@ export const AccountsTab: React.FC<Props> = ({
                                                 </td>
                                                 <td className="fp-cell-wrap">{h.name}</td>
                                                 <td>
-                                                  <span className="fp-badge">{h.asset_category}</span>
+                                                  <InlineHoldingCategoryCell
+                                                    ticker={h.ticker}
+                                                    normalizedTicker={h.normalized_ticker}
+                                                    category={h.asset_category}
+                                                    categoryLocked={Boolean(h.category_locked)}
+                                                    availableCategories={mergedCategories}
+                                                    canEdit={canEdit}
+                                                    busy={
+                                                      busyReclassify ||
+                                                      busyManager ||
+                                                      Boolean(
+                                                        busyTickers[(h.normalized_ticker || h.ticker).trim().toUpperCase()],
+                                                      )
+                                                    }
+                                                    suppressServerErrorAlert={true}
+                                                    onSelectCategory={
+                                                      onSetTickerCategory ? handleSelectHoldingCategory : undefined
+                                                    }
+                                                    onResetToAuto={
+                                                      onSetTickerCategory ? handleResetHoldingCategory : undefined
+                                                    }
+                                                  />
                                                 </td>
                                                 <td className="num">{formatQty(h.quantity)}</td>
                                                 <td className="num">

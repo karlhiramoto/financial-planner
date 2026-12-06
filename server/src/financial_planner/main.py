@@ -34,6 +34,10 @@ from keyring.errors import PasswordDeleteError
 from mcp.types import TextContent
 from pydantic import StrictBool, StrictInt
 
+from .connectors.asset_classification import (
+    canonicalize_investment_category,
+    validate_investment_category_label,
+)
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.enable_banking import (
     MAX_PSD2_CONSENT_DAYS,
@@ -55,7 +59,7 @@ from .connectors.gdrive_statements import (
     resolve_confined_path,
 )
 from .connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector
-from .connectors.market_data import MarketDataConnector
+from .connectors.market_data import MarketDataConnector, normalize_ticker_for_yahoo
 from .connectors.mcp_readonly_client import load_oauth_token_json
 from .connectors.plaid import (
     DEFAULT_PLAID_ENVIRONMENT,
@@ -88,7 +92,13 @@ from .connectors.robinhood import (
     validate_robinhood_redirect_uri,
 )
 from .connectors.schwab import SchwabApiConnector, SchwabMcpConnector
-from .connectors.sheets_bootstrap import import_net_worth_totals_json, import_tmoap_holdings_json
+from .connectors.sheets_bootstrap import (
+    import_net_worth_totals_json,
+    import_tmoap_holdings_json,
+    import_tmoap_setup_json,
+    parse_rebalancing_targets_with_warnings,
+    parse_ticker_category_text,
+)
 from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
 from .db.enums import AccountType, TaxBucket
@@ -131,7 +141,9 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 6
+SERVER_API_VERSION = 7
+MAX_TICKER_CATEGORY_IMPORT_ROWS = 1000
+MAX_TICKER_CATEGORY_TEXT_BYTES = 256 * 1024
 
 ALLOWED_CONNECTOR_TYPES = {
     "ibkr_flex",
@@ -548,6 +560,31 @@ class AppRuntime:
                 self._live_profile_bytes = written_bytes
                 self._last_profile_reload_warning = None
 
+    def validate_live_profile_on_disk(self) -> None:
+        """Validate live profile.yaml readability/schema without mutating memory, disk, or SQLite."""
+        with self._profile_lock:
+            if self.demo:
+                return
+            path = self.data_dir / "profile.yaml"
+            try:
+                raw_bytes = path.read_bytes()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise ValueError(
+                    f"profile.yaml on disk is currently unreadable ({exc}). "
+                    "Fix file permissions before updating settings."
+                ) from exc
+            if raw_bytes == self._live_profile_bytes:
+                return
+            try:
+                parse_profile_bytes(raw_bytes, allow_empty=False)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(
+                    f"profile.yaml on disk was modified but is currently invalid or empty ({exc}). "
+                    "Fix or finish saving profile.yaml before updating settings."
+                ) from exc
+
     def reload_live_profile_if_changed(self) -> bool:
         """Reload live profile.yaml from disk if modified externally (strictly local)."""
         if self.demo:
@@ -555,14 +592,23 @@ class AppRuntime:
         with self._profile_lock:
             return self._reload_live_profile_locked(strict=False)
 
-    def mutate_active_profile(self, mutator: Callable[[UserProfile], UserProfile]) -> UserProfile:
-        """Atomically reload (in live mode), apply mutator, sync targets if changed, and persist."""
-        if self.demo:
-            current = self._demo_profile or UserProfile()
-            updated = mutator(current)
-            self._demo_profile = updated
-            return updated
+    def mutate_active_profile(
+        self,
+        mutator: Callable[[UserProfile], UserProfile],
+        *,
+        force_sync_targets: bool = False,
+    ) -> UserProfile:
+        """Atomically reload (in live mode), apply mutator, sync targets inside lock, and persist."""
         with self._profile_lock:
+            if self.demo:
+                current = self._demo_profile or UserProfile()
+                prev_targets = [t.model_dump() for t in current.allocation_targets]
+                updated = mutator(current)
+                new_targets = [t.model_dump() for t in updated.allocation_targets]
+                self._demo_profile = updated
+                if force_sync_targets or new_targets != prev_targets:
+                    self.repo.replace_allocation_targets(new_targets)
+                return updated
             self._reload_live_profile_locked(strict=True)
             prev_targets = [t.model_dump() for t in self.live_profile.allocation_targets]
             updated = mutator(self.live_profile)
@@ -571,7 +617,7 @@ class AppRuntime:
             self.live_profile = updated
             self._live_profile_bytes = written_bytes
             self._last_profile_reload_warning = None
-            if new_targets != prev_targets and new_targets:
+            if force_sync_targets or (new_targets != prev_targets and new_targets):
                 self.live_repo.replace_allocation_targets(new_targets)
             return updated
 
@@ -1190,6 +1236,8 @@ def create_server(
             "net_worth": nw,
             "rebalancing": rebal,
             "connections": conns,
+            "ticker_categories": runtime.repo.list_ticker_categories(),
+            "available_categories": runtime.repo.list_available_investment_categories(),
         }
         if tab == "accounts":
             structured["accounts_overview"] = compute_accounts_overview(
@@ -1319,6 +1367,7 @@ def create_server(
         max_drift_pct: float | None = None,
     ) -> dict[str, Any]:
         """Analyze asset-allocation drift and generate a strictly read-only rebalancing checklist."""
+        runtime.reload_live_profile_if_changed()
         return compute_rebalancing_plan(
             runtime.repo,
             contribution_usd=contribution_usd,
@@ -1484,28 +1533,141 @@ def create_server(
     def import_sheets_bootstrap(
         net_worth_json_path: str | None = None,
         tmoap_json_path: str | None = None,
+        setup_json_path: str | None = None,
         rebalancing_json_path: str | None = None,
         dedup_tickers: list[str] | None = None,
     ) -> dict[str, Any]:
         """One-time strictly read-only migration from exported `gsheets readonly` JSON inside `${PLUGIN_DATA}/imports/`."""
-        if not net_worth_json_path and not tmoap_json_path:
-            raise ValueError("Provide at least one of net_worth_json_path or tmoap_json_path")
+        nw_path = (
+            net_worth_json_path.strip()
+            if isinstance(net_worth_json_path, str) and net_worth_json_path.strip()
+            else None
+        )
+        tmoap_path = (
+            tmoap_json_path.strip()
+            if isinstance(tmoap_json_path, str) and tmoap_json_path.strip()
+            else None
+        )
+        setup_path = (
+            setup_json_path.strip()
+            if isinstance(setup_json_path, str) and setup_json_path.strip()
+            else None
+        )
+        rebal_path = (
+            rebalancing_json_path.strip()
+            if isinstance(rebalancing_json_path, str) and rebalancing_json_path.strip()
+            else None
+        )
+        if not any((nw_path, tmoap_path, setup_path, rebal_path)):
+            raise ValueError(
+                "Provide at least one of net_worth_json_path, tmoap_json_path, "
+                "setup_json_path, or rebalancing_json_path"
+            )
+
+        # Pre-validate confinement, file existence, and JSON readability for ALL paths before mutating state
+        def _precheck_json(raw_p: str | None, label: str) -> Path | None:
+            if raw_p is None:
+                return None
+            resolved = resolve_confined_path(raw_p, runtime.imports_dir)
+            if not resolved.is_file():
+                raise ValueError(f"{label} file not found inside imports directory: '{resolved.name}'.")
+            try:
+                parsed_json = json.loads(resolved.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"{label} is not a readable UTF-8 JSON file: {exc}") from exc
+            if not (
+                isinstance(parsed_json, list)
+                or (isinstance(parsed_json, dict) and isinstance(parsed_json.get("values"), list))
+            ):
+                raise ValueError(f"Unsupported JSON sheet export format in {resolved.name}")
+            return resolved
+
+        rebal_resolved = _precheck_json(rebal_path, "rebalancing_json_path")
+        nw_resolved = _precheck_json(nw_path, "net_worth_json_path")
+        setup_resolved = _precheck_json(setup_path, "setup_json_path")
+        tmoap_resolved = _precheck_json(tmoap_path, "tmoap_json_path")
+
+        # Parse & validate rebalancing targets upfront (without mutating SQLite or profile.yaml yet)
+        # and fail fast if live profile.yaml on disk is corrupt before running any SQLite imports.
+        validated_targets: list[AllocationTargetConfig] = []
+        rebal_warnings: list[str] = []
+        if rebal_resolved is not None:
+            rebal_parsed = parse_rebalancing_targets_with_warnings(
+                rebal_resolved,
+                allowed_root=runtime.imports_dir,
+                known_categories=runtime.repo.list_available_investment_categories(),
+            )
+            imported_targets = list(rebal_parsed.get("targets") or [])
+            rebal_warnings = list(rebal_parsed.get("warnings") or [])
+            if imported_targets:
+                validated_targets = [AllocationTargetConfig.model_validate(t) for t in imported_targets]
+                runtime.validate_live_profile_on_disk()
+
         summary: dict[str, Any] = {"status": "ok", "read_only": True}
-        if net_worth_json_path:
+        if nw_resolved is not None:
             summary["net_worth"] = import_net_worth_totals_json(
                 runtime.repo,
-                Path(net_worth_json_path),
+                nw_resolved,
                 allowed_root=runtime.imports_dir,
             )
-        if tmoap_json_path:
-            summary["portfolio"] = import_tmoap_holdings_json(
+        if setup_resolved is not None:
+            summary["setup"] = import_tmoap_setup_json(
                 runtime.repo,
-                Path(tmoap_json_path),
-                rebalancing_json_path=Path(rebalancing_json_path) if rebalancing_json_path else None,
+                setup_resolved,
+                allowed_root=runtime.imports_dir,
+            )
+        if tmoap_resolved is not None:
+            portfolio_res = import_tmoap_holdings_json(
+                runtime.repo,
+                tmoap_resolved,
+                rebalancing_json_path=None,
                 dedup_tickers=set(dedup_tickers or []),
                 allowed_root=runtime.imports_dir,
             )
-        compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            if rebal_resolved is not None:
+                portfolio_res["targets_imported"] = len(validated_targets)
+            summary["portfolio"] = portfolio_res
+
+        # Commit allocation targets LAST, strictly after net_worth/setup/tmoap imports succeed,
+        # so any failure in earlier imports leaves existing targets in profile.yaml & SQLite untouched.
+        if rebal_resolved is not None:
+            if validated_targets:
+                if setup_resolved is not None or tmoap_resolved is not None:
+                    post_known = runtime.repo.list_available_investment_categories()
+                    validated_targets = [
+                        t.model_copy(
+                            update={
+                                "category": canonicalize_investment_category(
+                                    t.category, known_categories=post_known
+                                )
+                            }
+                        )
+                        for t in validated_targets
+                    ]
+
+                def _sync_imported_targets(profile: UserProfile) -> UserProfile:
+                    data = profile.model_dump(mode="json")
+                    data["allocation_targets"] = [t.model_dump(mode="json") for t in validated_targets]
+                    return UserProfile.model_validate(data)
+
+                runtime.mutate_active_profile(_sync_imported_targets, force_sync_targets=True)
+            rebal_summary: dict[str, Any] = {
+                "targets_imported": len(validated_targets),
+                "warnings": list(rebal_warnings),
+            }
+            summary["rebalancing_targets"] = rebal_summary
+            summary["targets_imported"] = len(validated_targets)
+            if rebal_warnings:
+                summary["rebalancing_warnings"] = list(rebal_warnings)
+
+        combined_warnings = [*(summary.get("setup", {}).get("warnings") or []), *rebal_warnings]
+        if combined_warnings:
+            summary["warnings"] = combined_warnings
+        elif rebal_resolved is not None:
+            summary["warnings"] = []
+
+        if nw_resolved is not None or tmoap_resolved is not None:
+            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return summary
 
     @mcp.tool(name="ingest_documents", title="Ingest Financial Statements")
@@ -1572,6 +1734,63 @@ def create_server(
 
     # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
+    def _resolve_strict_currency(currency: str | None) -> str:
+        if currency is not None and not isinstance(currency, str):
+            raise ValueError("currency must be 'USD' or 'EUR'.")
+        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
+        req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
+        if req_ccy not in {"USD", "EUR"}:
+            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected 'USD' or 'EUR'.")
+        return req_ccy
+
+    def _parse_allocation_filters(
+        allocation_filters: dict[str, Any] | None,
+    ) -> tuple[float, Literal["cash_only", "tax_advantaged_first", "full_tax_aware"], float | None]:
+        if allocation_filters is not None and not isinstance(allocation_filters, dict):
+            raise ValueError("allocation_filters must be a JSON object or null.")
+        af = allocation_filters or {}
+        raw_contrib = af.get("contribution_usd")
+        if raw_contrib is None or (isinstance(raw_contrib, str) and not raw_contrib.strip()):
+            contribution = 0.0
+        else:
+            contribution = _parse_finite_float(raw_contrib, field="contribution_usd", default=0.0)
+        raw_mode = af.get("mode")
+        if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+            mode_val: Literal["cash_only", "tax_advantaged_first", "full_tax_aware"] = "cash_only"
+        elif isinstance(raw_mode, str) and raw_mode.strip() in {
+            "cash_only",
+            "tax_advantaged_first",
+            "full_tax_aware",
+        }:
+            mode_val = raw_mode.strip()  # type: ignore[assignment]
+        else:
+            raise ValueError(
+                f"Unsupported rebalancing mode '{raw_mode}'. "
+                "Expected one of ['cash_only', 'full_tax_aware', 'tax_advantaged_first']."
+            )
+        raw_max_drift = af.get("max_drift_pct")
+        if raw_max_drift is None or (isinstance(raw_max_drift, str) and not raw_max_drift.strip()):
+            max_drift: float | None = None
+        else:
+            max_drift = _parse_non_negative_float(
+                raw_max_drift, field="max_drift_pct", default=2.0, max_value=100.0
+            )
+        return contribution, mode_val, max_drift
+
+    def _validate_ticker_input(raw: Any) -> str:
+        if not isinstance(raw, str):
+            raise ValueError("ticker must be a non-empty string.")
+        if re.search(r"[\x00-\x1f\x7f-\x9f]", raw):
+            raise ValueError("ticker cannot contain control characters.")
+        clean = raw.strip()
+        if not clean:
+            raise ValueError("ticker cannot be empty.")
+        if len(clean) > 64:
+            raise ValueError("ticker must be <= 64 characters.")
+        if not normalize_ticker_for_yahoo(clean):
+            raise ValueError(f"Invalid ticker '{clean}'.")
+        return clean
+
     @_app_tool("app_get_dashboard_state")
     def app_get_dashboard_state(
         tab: str = "overview",
@@ -1626,13 +1845,19 @@ def create_server(
                 include_zero_balance=include_zero_balance,
                 holdings_limit_per_account=None,
             )
+            base_info["ticker_categories"] = runtime.repo.list_ticker_categories()
+            base_info["available_categories"] = runtime.repo.list_available_investment_categories()
         elif tab == "allocation":
+            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(f)
             base_info["rebalancing"] = compute_rebalancing_plan(
                 runtime.repo,
-                contribution_usd=float(f.get("contribution_usd", 0.0)),
-                mode=f.get("mode", "cash_only"),
+                contribution_usd=alloc_contrib,
+                mode=alloc_mode,
+                max_drift_pct=alloc_max_drift,
             )
             base_info["holdings"] = runtime.repo.list_latest_holdings()
+            base_info["ticker_categories"] = runtime.repo.list_ticker_categories()
+            base_info["available_categories"] = runtime.repo.list_available_investment_categories()
         elif tab == "analyst":
             raw_tf = str(f.get("timeframe") or "1Y").upper()
             tf: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = (
@@ -1811,11 +2036,86 @@ def create_server(
         """Persist validated profile edits eagerly from the MCP App UI into `${PLUGIN_DATA}/profile.yaml`."""
         if section not in {"general", "allocation_targets", "planning_assumptions"}:
             raise ValueError(f"Unsupported profile section: {section}")
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object.")
 
-        targets_to_sync: list[dict[str, Any]] | None = None
+        validated_targets_list: list[AllocationTargetConfig] | None = None
+        alloc_contrib = 0.0
+        alloc_mode: Literal["cash_only", "tax_advantaged_first", "full_tax_aware"] = "cash_only"
+        alloc_max_drift: float | None = None
+
+        if section == "allocation_targets":
+            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(payload.get("allocation_filters"))
+            raw_targets = payload.get("targets")
+            if not isinstance(raw_targets, list):
+                raise ValueError("payload.targets must be a list of allocation target objects.")
+            if len(raw_targets) > 100:
+                raise ValueError("Cannot configure more than 100 allocation targets.")
+            validated_targets_list = []
+            seen_cats_cf: set[str] = set()
+            for item in raw_targets:
+                if not isinstance(item, dict):
+                    raise ValueError("Each allocation target must be a JSON object.")
+                clean_cat = validate_investment_category_label(
+                    item.get("category"),
+                    allow_uncategorized=False,
+                )
+                cat_cf = clean_cat.casefold()
+                if cat_cf in seen_cats_cf:
+                    raise ValueError(
+                        f"Duplicate allocation target category '{clean_cat}' "
+                        "(categories are matched case-insensitively)."
+                    )
+                seen_cats_cf.add(cat_cf)
+                if item.get("target_pct") is None:
+                    raise ValueError(f"target_pct is required for category '{clean_cat}'.")
+                target_pct = _parse_finite_float(
+                    item.get("target_pct"),
+                    field="target_pct",
+                    default=0.0,
+                    min_val=0.0,
+                    max_val=100.0,
+                )
+                drift_abs = _parse_finite_float(
+                    item.get("drift_band_abs_pct"),
+                    field="drift_band_abs_pct",
+                    default=2.0,
+                    min_val=0.0,
+                    max_val=50.0,
+                )
+                drift_rel = _parse_finite_float(
+                    item.get("drift_band_rel_pct"),
+                    field="drift_band_rel_pct",
+                    default=20.0,
+                    min_val=0.0,
+                    max_val=200.0,
+                )
+                raw_pref = item.get("preferred_ticker")
+                if raw_pref is None:
+                    pref_ticker: str | None = None
+                elif isinstance(raw_pref, str):
+                    if re.search(r"[\x00-\x1f\x7f-\x9f]", raw_pref):
+                        raise ValueError("preferred_ticker cannot contain control characters.")
+                    trimmed_pref = raw_pref.strip()
+                    if not trimmed_pref:
+                        pref_ticker = None
+                    else:
+                        if len(trimmed_pref) > 32:
+                            raise ValueError("preferred_ticker must be <= 32 characters.")
+                        pref_ticker = trimmed_pref
+                else:
+                    raise ValueError("preferred_ticker must be a string or null.")
+                validated_targets_list.append(
+                    AllocationTargetConfig(
+                        category=clean_cat,
+                        target_pct=target_pct,
+                        drift_band_abs_pct=drift_abs,
+                        drift_band_rel_pct=drift_rel,
+                        preferred_ticker=pref_ticker,
+                    )
+                )
 
         def _apply(profile: UserProfile) -> UserProfile:
-            nonlocal targets_to_sync
             current_data = profile.model_dump(mode="json")
             if section == "general":
                 for key in ("base_currency", "secondary_currency", "ip_preflight_enabled", "tax_residency_pack"):
@@ -1824,19 +2124,250 @@ def create_server(
                         current_data[key] = val
                 return UserProfile.model_validate(current_data)
             if section == "allocation_targets":
-                targets = [AllocationTargetConfig.model_validate(item) for item in payload.get("targets", [])]
-                current_data["allocation_targets"] = [t.model_dump(mode="json") for t in targets]
-                validated = UserProfile.model_validate(current_data)
-                targets_to_sync = [t.model_dump() for t in targets]
-                return validated
+                if validated_targets_list is None:
+                    raise RuntimeError("allocation_targets were not validated before profile mutation.")
+                current_data["allocation_targets"] = [t.model_dump(mode="json") for t in validated_targets_list]
+                return UserProfile.model_validate(current_data)
             assumptions = PlanningAssumptions.model_validate(payload)
             current_data["planning_assumptions"] = assumptions.model_dump(mode="json")
             return UserProfile.model_validate(current_data)
 
-        runtime.mutate_active_profile(_apply)
-        if targets_to_sync is not None and (runtime.demo or not targets_to_sync):
-            runtime.repo.replace_allocation_targets(targets_to_sync)
+        runtime.mutate_active_profile(
+            _apply,
+            force_sync_targets=(section == "allocation_targets"),
+        )
+        if section == "allocation_targets":
+            return {
+                "status": "saved",
+                "section": section,
+                "rebalancing": compute_rebalancing_plan(
+                    runtime.repo,
+                    contribution_usd=alloc_contrib,
+                    mode=alloc_mode,
+                    max_drift_pct=alloc_max_drift,
+                ),
+                "available_categories": runtime.repo.list_available_investment_categories(),
+                "ticker_categories": runtime.repo.list_ticker_categories(),
+            }
         return {"status": "saved", "section": section}
+
+    @_app_tool("app_set_ticker_category")
+    def app_set_ticker_category(
+        ticker: str,
+        category: str | None = None,
+        reset_to_auto: StrictBool = False,
+        currency: str | None = None,
+        allocation_filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Set or reset a sync-safe ticker -> investment category override and refresh Accounts & Allocation."""
+        runtime.reload_live_profile_if_changed()
+        clean_ticker = _validate_ticker_input(ticker)
+        if not isinstance(reset_to_auto, bool):
+            raise ValueError("reset_to_auto must be a boolean.")
+        req_ccy = _resolve_strict_currency(currency)
+        alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+
+        if reset_to_auto:
+            res = runtime.repo.delete_ticker_category(clean_ticker, reclassify=True)
+        else:
+            if not isinstance(category, str) or not category.strip():
+                raise ValueError("category is required when reset_to_auto is false.")
+            res = runtime.repo.set_ticker_category(clean_ticker, category, source="user")
+
+        overview = compute_accounts_overview(
+            runtime.repo,
+            currency=req_ccy,
+            include_holdings=True,
+            include_zero_balance=True,
+            holdings_limit_per_account=None,
+        )
+        rebal = compute_rebalancing_plan(
+            runtime.repo,
+            contribution_usd=alloc_contrib,
+            mode=alloc_mode,
+            max_drift_pct=alloc_max_drift,
+        )
+        return {
+            "status": "ok",
+            "mapping": res,
+            "accounts_overview": overview,
+            "rebalancing": rebal,
+            "ticker_categories": runtime.repo.list_ticker_categories(),
+            "available_categories": runtime.repo.list_available_investment_categories(),
+        }
+
+    @_app_tool("app_import_ticker_categories")
+    def app_import_ticker_categories(
+        mappings: list[dict[str, str]] | None = None,
+        raw_text: str | None = None,
+        apply_auto_reclassify: StrictBool = False,
+        currency: str | None = None,
+        allocation_filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Bulk-import sync-safe ticker -> category overrides from structured rows or pasted CSV/TSV text."""
+        runtime.reload_live_profile_if_changed()
+        if not isinstance(apply_auto_reclassify, bool):
+            raise ValueError("apply_auto_reclassify must be a boolean.")
+        req_ccy = _resolve_strict_currency(currency)
+        alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+
+        if raw_text is not None:
+            if not isinstance(raw_text, str):
+                raise ValueError("raw_text must be a string or null.")
+            if len(raw_text.encode("utf-8")) > MAX_TICKER_CATEGORY_TEXT_BYTES:
+                raise ValueError("raw_text exceeds maximum size of 256 KB.")
+        if mappings is not None:
+            if not isinstance(mappings, list):
+                raise ValueError("mappings must be a list of {ticker, category} objects or null.")
+            if len(mappings) > MAX_TICKER_CATEGORY_IMPORT_ROWS:
+                raise ValueError(f"mappings cannot exceed {MAX_TICKER_CATEGORY_IMPORT_ROWS} entries per call.")
+
+        has_raw = isinstance(raw_text, str) and bool(raw_text.strip())
+        has_mappings = isinstance(mappings, list) and len(mappings) > 0
+        if not has_raw and not has_mappings:
+            raise ValueError("Provide either non-empty 'mappings' or non-empty 'raw_text' to import ticker categories.")
+
+        batch_known = list(runtime.repo.list_available_investment_categories())
+        batch_known_cf = {c.casefold() for c in batch_known}
+        combined_by_ticker: dict[str, dict[str, str]] = {}
+        skipped_rows = 0
+        warnings: list[str] = []
+
+        if has_raw and isinstance(raw_text, str):
+            parsed = parse_ticker_category_text(raw_text, known_categories=batch_known)
+            skipped_rows += int(parsed.get("skipped_rows", 0))
+            warnings.extend(str(w) for w in (parsed.get("warnings") or []))
+            for item in parsed.get("mappings") or []:
+                raw_t = item.get("normalized_ticker") or item.get("ticker")
+                clean_t = _validate_ticker_input(raw_t)
+                canon_t = normalize_ticker_for_yahoo(clean_t)
+                if not canon_t:
+                    continue
+                clean_c = validate_investment_category_label(
+                    item.get("category"),
+                    allow_uncategorized=False,
+                    known_categories=batch_known,
+                )
+                if clean_c.casefold() not in batch_known_cf:
+                    batch_known.append(clean_c)
+                    batch_known_cf.add(clean_c.casefold())
+                combined_by_ticker[canon_t] = {
+                    "ticker": str(item.get("ticker") or canon_t),
+                    "normalized_ticker": canon_t,
+                    "category": clean_c,
+                }
+
+        if has_mappings and isinstance(mappings, list):
+            for idx, item in enumerate(mappings):
+                if not isinstance(item, dict):
+                    raise ValueError(f"mappings[{idx}] must be an object with 'ticker' and 'category'.")
+                raw_t = item.get("ticker") if item.get("ticker") is not None else item.get("normalized_ticker")
+                clean_t = _validate_ticker_input(raw_t)
+                canon_t = normalize_ticker_for_yahoo(clean_t)
+                if not canon_t:
+                    raise ValueError(f"mappings[{idx}] contains an invalid ticker.")
+                clean_c = validate_investment_category_label(
+                    item.get("category"),
+                    allow_uncategorized=False,
+                    known_categories=batch_known,
+                )
+                if clean_c.casefold() not in batch_known_cf:
+                    batch_known.append(clean_c)
+                    batch_known_cf.add(clean_c.casefold())
+                prev = combined_by_ticker.get(canon_t)
+                if prev is not None and prev["category"].casefold() != clean_c.casefold():
+                    warnings.append(
+                        f"Conflicting categories for '{canon_t}' ('{prev['category']}' vs '{clean_c}'); "
+                        f"using '{clean_c}'."
+                    )
+                combined_by_ticker[canon_t] = {
+                    "ticker": clean_t,
+                    "normalized_ticker": canon_t,
+                    "category": clean_c,
+                }
+
+        deduped_mappings = list(combined_by_ticker.values())
+        if not deduped_mappings:
+            detail = f": {'; '.join(warnings[:3])}" if warnings else "."
+            raise ValueError(f"No valid ticker-to-category mappings found{detail}")
+        if len(deduped_mappings) > MAX_TICKER_CATEGORY_IMPORT_ROWS:
+            raise ValueError(
+                f"Cannot import more than {MAX_TICKER_CATEGORY_IMPORT_ROWS} unique ticker mappings in a single call "
+                f"(received {len(deduped_mappings)})."
+            )
+
+        reclassified_count = 0
+        with runtime.repo.immediate_transaction() as conn:
+            bulk_res = runtime.repo.bulk_upsert_ticker_categories(
+                deduped_mappings,
+                source="csv_import",
+                conn=conn,
+            )
+            if apply_auto_reclassify:
+                reclass_res = runtime.repo.reclassify_unlocked_holdings(conn=conn)
+                reclassified_count = int(reclass_res.get("updated_count", 0))
+
+        overview = compute_accounts_overview(
+            runtime.repo,
+            currency=req_ccy,
+            include_holdings=True,
+            include_zero_balance=True,
+            holdings_limit_per_account=None,
+        )
+        rebal = compute_rebalancing_plan(
+            runtime.repo,
+            contribution_usd=alloc_contrib,
+            mode=alloc_mode,
+            max_drift_pct=alloc_max_drift,
+        )
+        return {
+            "status": "ok",
+            "imported_count": int(bulk_res["imported_count"]),
+            "holdings_updated": int(bulk_res["holdings_updated"]),
+            "skipped_rows": skipped_rows,
+            "warnings": warnings,
+            "reclassified_count": reclassified_count,
+            "accounts_overview": overview,
+            "rebalancing": rebal,
+            "ticker_categories": runtime.repo.list_ticker_categories(),
+            "available_categories": runtime.repo.list_available_investment_categories(),
+        }
+
+    @_app_tool("app_reclassify_holdings")
+    def app_reclassify_holdings(
+        currency: str | None = None,
+        allocation_filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Re-apply sync-safe overrides and built-in taxonomy classification across all latest active holdings."""
+        runtime.reload_live_profile_if_changed()
+        req_ccy = _resolve_strict_currency(currency)
+        alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+
+        res = runtime.repo.reclassify_unlocked_holdings()
+        overview = compute_accounts_overview(
+            runtime.repo,
+            currency=req_ccy,
+            include_holdings=True,
+            include_zero_balance=True,
+            holdings_limit_per_account=None,
+        )
+        rebal = compute_rebalancing_plan(
+            runtime.repo,
+            contribution_usd=alloc_contrib,
+            mode=alloc_mode,
+            max_drift_pct=alloc_max_drift,
+        )
+        return {
+            "status": "ok",
+            "updated_count": int(res["updated_count"]),
+            "unchanged_count": int(res["unchanged_count"]),
+            "locked_count": int(res["locked_count"]),
+            "changes": list(res["changes"]),
+            "accounts_overview": overview,
+            "rebalancing": rebal,
+            "ticker_categories": runtime.repo.list_ticker_categories(),
+            "available_categories": runtime.repo.list_available_investment_categories(),
+        }
 
     @_app_tool("app_add_gdrive_folder")
     def app_add_gdrive_folder(

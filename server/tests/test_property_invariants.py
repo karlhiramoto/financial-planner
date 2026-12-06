@@ -436,18 +436,27 @@ def test_normalize_ticker_us_mic_beats_three_char_exchange_symbol(symbol: str, u
     assert normalize_ticker_for_yahoo("LON:BATS") == "BATS.L"
 
 
+_ALPHA_MIC_BASE = st.from_regex(r"[A-Z]{1,5}(?:[ _][AB])?", fullmatch=True).filter(
+    lambda s: not f"{s}:".startswith(PRESERVE_PREFIXES)
+)
+# Real Tokyo Stock Exchange codes are digit-led (e.g. `7203`, `130A`). Bare `.T` is only
+# preserved for digit-led stems so US class-T shares like `FOO.T` normalize to `FOO-T`.
+_TSE_CODE_BASE = st.from_regex(r"[0-9]{3}[0-9A-Z]", fullmatch=True)
+
+
 @BASE_SETTINGS
 @given(
-    base=st.from_regex(r"[A-Z]{1,5}(?:[ _][AB])?", fullmatch=True).filter(
-        lambda s: not f"{s}:".startswith(PRESERVE_PREFIXES)
-    ),
+    data=st.data(),
     mic=st.sampled_from(sorted(MIC_SUFFIX_MAP.keys())),
     lowercase_mic=st.booleans(),
 )
-def test_normalize_ticker_known_mic_mapping_is_idempotent(base: str, mic: str, lowercase_mic: bool) -> None:
+def test_normalize_ticker_known_mic_mapping_is_idempotent(
+    data: st.DataObject, mic: str, lowercase_mic: bool
+) -> None:
+    expected_sfx = MIC_SUFFIX_MAP[mic]
+    base = data.draw(_TSE_CODE_BASE if expected_sfx == ".T" else _ALPHA_MIC_BASE, label="base")
     raw = f"{base}:{mic.lower() if lowercase_mic else mic}"
     first = normalize_ticker_for_yahoo(raw)
-    expected_sfx = MIC_SUFFIX_MAP[mic]
     assert first.endswith(expected_sfx), f"{raw!r} -> {first!r} missing {expected_sfx}"
     assert normalize_ticker_for_yahoo(first) == first, f"Not idempotent: {raw!r} -> {first!r}"
 

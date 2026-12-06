@@ -33,9 +33,12 @@ from .enums import (
 )
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 5
 _LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+MAX_BULK_TICKER_CATEGORIES = 1000
+MAX_TICKER_LEN = 64
+MAX_TICKER_SOURCE_LEN = 40
 
 
 def utc_now_iso() -> str:
@@ -133,8 +136,12 @@ class LedgerRepository:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(ddl)
-        # Idempotent v1 -> v2 -> v3 migrations serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
+        # Idempotent v1 -> v2 -> v3 -> v4 -> v5 migrations serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
         with self.immediate_transaction() as tx_conn:
+            existing_versions = {
+                int(row["version"])
+                for row in tx_conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
             tx_cols = {
                 str(row["name"])
                 for row in tx_conn.execute("PRAGMA table_info(transactions)").fetchall()
@@ -151,18 +158,51 @@ class LedgerRepository:
                 str(row["name"])
                 for row in tx_conn.execute("PRAGMA table_info(accounts)").fetchall()
             }
+            migrated_v3 = False
             if "display_name" not in acc_cols:
                 tx_conn.execute("ALTER TABLE accounts ADD COLUMN display_name TEXT")
+                migrated_v3 = True
             if "account_type_locked" not in acc_cols:
                 tx_conn.execute(
                     "ALTER TABLE accounts ADD COLUMN account_type_locked INTEGER NOT NULL DEFAULT 0"
                 )
+                migrated_v3 = True
             if "institution_locked" not in acc_cols:
                 tx_conn.execute(
                     "ALTER TABLE accounts ADD COLUMN institution_locked INTEGER NOT NULL DEFAULT 0"
                 )
+                migrated_v3 = True
             if "origin_institution_id" not in acc_cols:
                 tx_conn.execute("ALTER TABLE accounts ADD COLUMN origin_institution_id TEXT")
+                migrated_v3 = True
+            if migrated_v3:
+                tx_conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (3, utc_now_iso()),
+                )
+            tx_conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ticker_categories (
+                    normalized_ticker TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'user',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            if existing_versions and max(existing_versions) < 4:
+                tx_conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (4, utc_now_iso()),
+                )
+            holding_cols = {
+                str(row["name"])
+                for row in tx_conn.execute("PRAGMA table_info(holdings)").fetchall()
+            }
+            if "raw_asset_class" not in holding_cols:
+                tx_conn.execute("ALTER TABLE holdings ADD COLUMN raw_asset_class TEXT")
+            if "source_category" not in holding_cols:
+                tx_conn.execute("ALTER TABLE holdings ADD COLUMN source_category TEXT")
             tx_conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (CURRENT_SCHEMA_VERSION, utc_now_iso()),
@@ -185,6 +225,7 @@ class LedgerRepository:
             "fx_rates",
             "benchmark_prices",
             "allocation_targets",
+            "ticker_categories",
             "institutions",
         ]
         with self.connect() as conn:
@@ -803,40 +844,30 @@ class LedgerRepository:
 
     # ── Holdings & Tax Lots ───────────────────────────────────────────────
 
-    def upsert_holding(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
-        params = (
-            data["account_id"],
-            data["as_of_date"],
-            data["ticker"],
-            data["normalized_ticker"],
-            data.get("name"),
-            data.get("asset_category", "Uncategorized"),
-            data.get("currency", "USD"),
-            float(data["quantity"]),
-            float(data.get("cost_basis_local", 0.0)),
-            float(data.get("market_price_local", 0.0)),
-            float(data.get("market_value_local", 0.0)),
-            float(data.get("market_value_usd", 0.0)),
-            float(data.get("market_value_eur", 0.0)),
-            data.get("expense_ratio_bps"),
-            data.get("dividend_yield_pct"),
-            data.get("geography"),
-            data.get("sector"),
-            data.get("source", "manual"),
-            data.get("source_document_id"),
-        )
+    def upsert_holding(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+        respect_ticker_overrides: bool = True,
+    ) -> None:
+        from ..connectors.asset_classification import extract_explicit_source_category  # noqa: PLC0415
+        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
         sql = """
             INSERT INTO holdings (
                 account_id, as_of_date, ticker, normalized_ticker, name,
-                asset_category, currency, quantity, cost_basis_local,
-                market_price_local, market_value_local, market_value_usd,
-                market_value_eur, expense_ratio_bps, dividend_yield_pct,
-                geography, sector, source, source_document_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                asset_category, raw_asset_class, source_category, currency, quantity,
+                cost_basis_local, market_price_local, market_value_local,
+                market_value_usd, market_value_eur, expense_ratio_bps,
+                dividend_yield_pct, geography, sector, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, as_of_date, normalized_ticker) DO UPDATE SET
                 ticker = excluded.ticker,
                 name = COALESCE(excluded.name, holdings.name),
                 asset_category = excluded.asset_category,
+                raw_asset_class = COALESCE(excluded.raw_asset_class, holdings.raw_asset_class),
+                source_category = COALESCE(excluded.source_category, holdings.source_category),
                 currency = excluded.currency,
                 quantity = excluded.quantity,
                 cost_basis_local = excluded.cost_basis_local,
@@ -851,11 +882,542 @@ class LedgerRepository:
                 source = excluded.source,
                 source_document_id = COALESCE(excluded.source_document_id, holdings.source_document_id)
         """
+
+        def _exec(c: sqlite3.Connection) -> None:
+            resolved_category = data.get("asset_category") or "Uncategorized"
+            raw_cls_in = data.get("raw_asset_class")
+            norm_raw_asset_class: str | None = None
+            if isinstance(raw_cls_in, str) and not _CONTROL_CHAR_RE.search(raw_cls_in):
+                cleaned_raw = re.sub(r"\s+", " ", raw_cls_in).strip().upper()
+                if cleaned_raw:
+                    norm_raw_asset_class = cleaned_raw[:64]
+            raw_src_in = data.get("source_category")
+            norm_source_category = (
+                extract_explicit_source_category(raw_src_in)
+                if isinstance(raw_src_in, str)
+                else None
+            )
+            if respect_ticker_overrides:
+                raw_norm = str(data.get("normalized_ticker") or data.get("ticker") or "").strip()
+                if raw_norm:
+                    canon = normalize_ticker_for_yahoo(raw_norm)
+                    override_row = c.execute(
+                        "SELECT category FROM ticker_categories WHERE normalized_ticker = ?",
+                        (canon,),
+                    ).fetchone()
+                    if override_row is not None:
+                        resolved_category = str(override_row["category"])
+            params = (
+                data["account_id"],
+                data["as_of_date"],
+                data["ticker"],
+                data["normalized_ticker"],
+                data.get("name"),
+                resolved_category,
+                norm_raw_asset_class,
+                norm_source_category,
+                data.get("currency", "USD"),
+                float(data["quantity"]),
+                float(data.get("cost_basis_local", 0.0)),
+                float(data.get("market_price_local", 0.0)),
+                float(data.get("market_value_local", 0.0)),
+                float(data.get("market_value_usd", 0.0)),
+                float(data.get("market_value_eur", 0.0)),
+                data.get("expense_ratio_bps"),
+                data.get("dividend_yield_pct"),
+                data.get("geography"),
+                data.get("sector"),
+                data.get("source", "manual"),
+                data.get("source_document_id"),
+            )
+            c.execute(sql, params)
+
         if conn is not None:
-            conn.execute(sql, params)
+            _exec(conn)
             return
         with self.connect() as c:
-            c.execute(sql, params)
+            _exec(c)
+
+    # ── Sync-Safe Ticker Category Overrides ───────────────────────────────
+
+    @staticmethod
+    def _normalize_override_ticker(raw_ticker: Any) -> str:
+        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        if not isinstance(raw_ticker, str):
+            raise ValueError("ticker must be a non-empty string.")
+        if _CONTROL_CHAR_RE.search(raw_ticker):
+            raise ValueError("ticker cannot contain control characters.")
+        trimmed = raw_ticker.strip()
+        if not trimmed:
+            raise ValueError("ticker must be a non-empty string.")
+        canon = normalize_ticker_for_yahoo(trimmed)
+        if not canon or len(canon) > MAX_TICKER_LEN:
+            raise ValueError(f"ticker must be a non-empty symbol <= {MAX_TICKER_LEN} characters.")
+        return canon
+
+    @staticmethod
+    def _normalize_override_source(source: Any) -> str:
+        if not isinstance(source, str):
+            raise ValueError("source must be a string.")
+        if _CONTROL_CHAR_RE.search(source):
+            raise ValueError("source cannot contain control characters.")
+        cleaned = source.strip()
+        if not cleaned or len(cleaned) > MAX_TICKER_SOURCE_LEN:
+            raise ValueError(f"source must be 1..{MAX_TICKER_SOURCE_LEN} characters.")
+        return cleaned
+
+    @staticmethod
+    def _list_active_latest_holding_rows(
+        c: sqlite3.Connection,
+        *,
+        account_id: str | None = None,
+    ) -> list[sqlite3.Row]:
+        acct_clause = "AND h.account_id = ?" if account_id is not None else ""
+        params: tuple[Any, ...] = (account_id,) if account_id is not None else ()
+        return c.execute(
+            f"""
+            SELECT h.id, h.account_id, h.as_of_date, h.ticker, h.normalized_ticker,
+                   h.name, h.asset_category, h.raw_asset_class, h.source_category, h.currency
+            FROM holdings h
+            JOIN accounts a ON a.id = h.account_id
+            JOIN (
+                SELECT account_id, MAX(as_of_date) AS max_date
+                FROM holdings
+                GROUP BY account_id
+            ) latest
+              ON latest.account_id = h.account_id
+             AND latest.max_date = h.as_of_date
+            WHERE a.active = 1
+              AND ABS(h.quantity) > 1e-9
+              {acct_clause}
+            ORDER BY h.account_id ASC, h.normalized_ticker ASC
+            """,  # noqa: S608
+            params,
+        ).fetchall()
+
+    def list_ticker_categories(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        sql = """
+            SELECT normalized_ticker, category, source, updated_at
+            FROM ticker_categories
+            ORDER BY normalized_ticker ASC
+        """
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_ticker_category_map(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, str]:
+        sql = "SELECT normalized_ticker, category FROM ticker_categories"
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql).fetchall()
+        return {str(r["normalized_ticker"]): str(r["category"]) for r in rows}
+
+    def set_ticker_category(
+        self,
+        ticker: str,
+        category: str,
+        *,
+        source: str = "user",
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """Atomically persist a sync-safe ticker category override and apply it to matching latest holdings."""
+        from ..connectors.asset_classification import validate_investment_category_label  # noqa: PLC0415
+        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        canon = self._normalize_override_ticker(ticker)
+        clean_source = self._normalize_override_source(source)
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            known = self.list_available_investment_categories(conn=c)
+            clean_cat = validate_investment_category_label(
+                category,
+                allow_uncategorized=False,
+                known_categories=known,
+            )
+            now = utc_now_iso()
+            c.execute(
+                """
+                INSERT INTO ticker_categories (normalized_ticker, category, source, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(normalized_ticker) DO UPDATE SET
+                    category = excluded.category,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (canon, clean_cat, clean_source, now),
+            )
+            # Count every matching active latest holding bound to this sync-locked override.
+            holdings_updated = 0
+            for h in self._list_active_latest_holding_rows(c):
+                h_canon = normalize_ticker_for_yahoo(str(h["normalized_ticker"] or h["ticker"]))
+                if h_canon == canon:
+                    c.execute(
+                        "UPDATE holdings SET asset_category = ? WHERE id = ?",
+                        (clean_cat, h["id"]),
+                    )
+                    holdings_updated += 1
+            return {
+                "normalized_ticker": canon,
+                "category": clean_cat,
+                "source": clean_source,
+                "holdings_updated": holdings_updated,
+            }
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as tx_conn:
+            return _exec(tx_conn)
+
+    @staticmethod
+    def _preserved_raw_asset_class(
+        current_category: str,
+        canon_ticker: str,
+        ticker_asset_categories: dict[str, str],
+    ) -> str | None:
+        """Map stored non-equity holding categories to `raw_asset_class` for unlocked re-inference.
+
+        Only applies when `canon_ticker` is NOT in `TICKER_ASSET_CATEGORIES` so mislabeled known
+        ETFs/funds still reclassify cleanly, while unlisted MMFs, individual bond CUSIPs,
+        options, and crypto holdings retain their asset class across Auto-Categorize.
+        """
+        if canon_ticker in ticker_asset_categories:
+            return None
+        curr_cf = current_category.casefold()
+        if curr_cf == "options":
+            return "OPT"
+        if curr_cf == "crypto":
+            return "CRYPTO"
+        if curr_cf == "cash":
+            return "CASH"
+        if curr_cf == "us fixed income":
+            return "FIXED_INCOME"
+        return None
+
+    def delete_ticker_category(
+        self,
+        ticker: str,
+        *,
+        reclassify: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """Delete a ticker category override and optionally reclassify matching latest holdings.
+
+        Restores stored `source_category` and `raw_asset_class` metadata cleanly without feeding a
+        deleted override's own category back into `infer_asset_category`.
+        `holdings_updated` counts matching holdings whose stored `asset_category` changed.
+        """
+        from ..connectors.asset_classification import (  # noqa: PLC0415
+            TICKER_ASSET_CATEGORIES,
+            extract_explicit_source_category,
+            infer_asset_category,
+        )
+        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        if not isinstance(reclassify, bool):
+            raise ValueError("reclassify must be a boolean.")
+        canon = self._normalize_override_ticker(ticker)
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            cur = c.execute(
+                "DELETE FROM ticker_categories WHERE normalized_ticker = ?",
+                (canon,),
+            )
+            deleted = cur.rowcount > 0
+            holdings_updated = 0
+            new_category: str | None = None
+            if reclassify:
+                matched_any = False
+                for h in self._list_active_latest_holding_rows(c):
+                    h_canon = normalize_ticker_for_yahoo(str(h["normalized_ticker"] or h["ticker"]))
+                    if h_canon != canon:
+                        continue
+                    matched_any = True
+                    curr = str(h["asset_category"] or "Uncategorized").strip()
+                    stored_source = extract_explicit_source_category(h["source_category"])
+                    stored_raw = str(h["raw_asset_class"] or "").strip().upper() or None
+                    if deleted:
+                        effective_raw = stored_raw
+                    else:
+                        effective_raw = stored_raw or self._preserved_raw_asset_class(
+                            curr, h_canon, TICKER_ASSET_CATEGORIES
+                        )
+                    inferred = infer_asset_category(
+                        str(h["ticker"] or h["normalized_ticker"]),
+                        raw_asset_class=effective_raw,
+                        description=h["name"],
+                        currency=str(h["currency"] or "USD"),
+                        existing_category=stored_source,
+                    )
+                    if new_category is None:
+                        new_category = inferred
+                    if curr != inferred:
+                        c.execute(
+                            "UPDATE holdings SET asset_category = ? WHERE id = ?",
+                            (inferred, h["id"]),
+                        )
+                        holdings_updated += 1
+                if not matched_any and deleted:
+                    new_category = infer_asset_category(canon)
+            return {
+                "normalized_ticker": canon,
+                "deleted": deleted,
+                "new_category": new_category,
+                "holdings_updated": holdings_updated,
+            }
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as tx_conn:
+            return _exec(tx_conn)
+
+    def bulk_upsert_ticker_categories(
+        self,
+        mappings: list[dict[str, str]],
+        *,
+        source: str = "user",
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """Atomically validate, upsert (up to 1,000), and apply ticker category overrides."""
+        from ..connectors.asset_classification import validate_investment_category_label  # noqa: PLC0415
+        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        if not isinstance(mappings, list):
+            raise ValueError("mappings must be a list of {ticker, category} dicts.")
+        if len(mappings) > MAX_BULK_TICKER_CATEGORIES:
+            raise ValueError(
+                f"Cannot import more than {MAX_BULK_TICKER_CATEGORIES} ticker category mappings at once."
+            )
+        clean_source = self._normalize_override_source(source)
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            if not mappings:
+                return {"imported_count": 0, "holdings_updated": 0, "mappings": []}
+            batch_known = self.list_available_investment_categories(conn=c)
+            batch_known_cf = {cat.casefold() for cat in batch_known}
+            deduped: dict[str, str] = {}
+            for idx, item in enumerate(mappings):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Mapping at index {idx} must be an object.")
+                raw_ticker = (
+                    item.get("ticker")
+                    if item.get("ticker") is not None
+                    else item.get("normalized_ticker")
+                )
+                canon = self._normalize_override_ticker(raw_ticker)
+                clean_cat = validate_investment_category_label(
+                    item.get("category"),
+                    allow_uncategorized=False,
+                    known_categories=batch_known,
+                )
+                if clean_cat.casefold() not in batch_known_cf:
+                    batch_known.append(clean_cat)
+                    batch_known_cf.add(clean_cat.casefold())
+                deduped[canon] = clean_cat
+
+            now = utc_now_iso()
+            for canon, clean_cat in deduped.items():
+                c.execute(
+                    """
+                    INSERT INTO ticker_categories (normalized_ticker, category, source, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(normalized_ticker) DO UPDATE SET
+                        category = excluded.category,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (canon, clean_cat, clean_source, now),
+                )
+
+            holdings_updated = 0
+            for h in self._list_active_latest_holding_rows(c):
+                h_canon = normalize_ticker_for_yahoo(str(h["normalized_ticker"] or h["ticker"]))
+                if h_canon in deduped:
+                    c.execute(
+                        "UPDATE holdings SET asset_category = ? WHERE id = ?",
+                        (deduped[h_canon], h["id"]),
+                    )
+                    holdings_updated += 1
+
+            return {
+                "imported_count": len(deduped),
+                "holdings_updated": holdings_updated,
+                "mappings": [
+                    {"normalized_ticker": k, "category": v}
+                    for k, v in deduped.items()
+                ],
+            }
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as tx_conn:
+            return _exec(tx_conn)
+
+    def reclassify_unlocked_holdings(
+        self,
+        *,
+        account_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """Apply `ticker_categories` overrides where present and re-infer unlocked latest holdings."""
+        from ..connectors.asset_classification import (  # noqa: PLC0415
+            STANDARD_INVESTMENT_CATEGORIES,
+            TICKER_ASSET_CATEGORIES,
+            extract_explicit_source_category,
+            infer_asset_category,
+        )
+        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        standard_categories_cf = {cat.casefold() for cat in STANDARD_INVESTMENT_CATEGORIES}
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            override_map = self.get_ticker_category_map(conn=c)
+            rows = self._list_active_latest_holding_rows(c, account_id=account_id)
+            updated_count = 0
+            unchanged_count = 0
+            locked_count = 0
+            changes: list[dict[str, Any]] = []
+
+            for h in rows:
+                curr = str(h["asset_category"] or "Uncategorized").strip()
+                canon = normalize_ticker_for_yahoo(str(h["normalized_ticker"] or h["ticker"]))
+                if canon in override_map:
+                    locked_count += 1
+                    next_cat = override_map[canon]
+                    is_locked = True
+                else:
+                    stored_source = extract_explicit_source_category(h["source_category"])
+                    stored_raw = str(h["raw_asset_class"] or "").strip().upper() or None
+                    if stored_source is not None:
+                        next_cat = stored_source
+                    elif (
+                        h["source_category"] is None
+                        and stored_raw is None
+                        and extract_explicit_source_category(curr) is not None
+                        and curr.casefold() not in standard_categories_cf
+                    ):
+                        next_cat = curr
+                    else:
+                        effective_raw = stored_raw or self._preserved_raw_asset_class(
+                            curr, canon, TICKER_ASSET_CATEGORIES
+                        )
+                        next_cat = infer_asset_category(
+                            str(h["ticker"] or h["normalized_ticker"]),
+                            raw_asset_class=effective_raw,
+                            description=h["name"],
+                            currency=str(h["currency"] or "USD"),
+                            existing_category=None,
+                        )
+                    is_locked = False
+
+                if next_cat != curr:
+                    c.execute(
+                        "UPDATE holdings SET asset_category = ? WHERE id = ?",
+                        (next_cat, h["id"]),
+                    )
+                    updated_count += 1
+                    changes.append(
+                        {
+                            "account_id": str(h["account_id"]),
+                            "ticker": str(h["ticker"]),
+                            "normalized_ticker": canon,
+                            "old_category": curr,
+                            "new_category": next_cat,
+                            "locked": is_locked,
+                        }
+                    )
+                else:
+                    unchanged_count += 1
+
+            return {
+                "updated_count": updated_count,
+                "unchanged_count": unchanged_count,
+                "locked_count": locked_count,
+                "changes": changes,
+            }
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as tx_conn:
+            return _exec(tx_conn)
+
+    def list_available_investment_categories(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[str]:
+        """Return case-insensitively deduplicated union of targets, standards, overrides, and active holdings."""
+        from ..connectors.asset_classification import STANDARD_INVESTMENT_CATEGORIES  # noqa: PLC0415
+
+        def _exec(c: sqlite3.Connection) -> list[str]:
+            ordered: list[str] = []
+            seen: set[str] = set()
+
+            def _add(raw_cat: Any) -> None:
+                if not isinstance(raw_cat, str):
+                    return
+                cleaned = re.sub(r"\s+", " ", raw_cat).strip()
+                if not cleaned:
+                    return
+                cf = cleaned.casefold()
+                if cf == "uncategorized" or cf in seen:
+                    return
+                seen.add(cf)
+                ordered.append(cleaned)
+
+            for r in c.execute(
+                "SELECT category FROM allocation_targets ORDER BY target_pct DESC, category ASC"
+            ).fetchall():
+                _add(r["category"])
+
+            for std in STANDARD_INVESTMENT_CATEGORIES:
+                _add(std)
+
+            for r in c.execute(
+                "SELECT DISTINCT category FROM ticker_categories ORDER BY category ASC"
+            ).fetchall():
+                _add(r["category"])
+
+            for r in c.execute(
+                """
+                SELECT DISTINCT h.asset_category AS category
+                FROM holdings h
+                JOIN accounts a ON a.id = h.account_id
+                JOIN (
+                    SELECT account_id, MAX(as_of_date) AS max_date
+                    FROM holdings
+                    GROUP BY account_id
+                ) latest
+                  ON latest.account_id = h.account_id
+                 AND latest.max_date = h.as_of_date
+                WHERE a.active = 1
+                  AND ABS(h.quantity) > 1e-9
+                  AND h.asset_category IS NOT NULL
+                  AND TRIM(h.asset_category) != ''
+                ORDER BY h.asset_category ASC
+                """
+            ).fetchall():
+                _add(r["category"])
+
+            return ordered
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
 
     def list_latest_holdings(
         self,

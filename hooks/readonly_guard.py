@@ -128,6 +128,9 @@ LOCAL_SAFE_TOOLS = {
     "app_delete_category_rule",
     "app_categorize_transactions",
     "app_preview_category_rule",
+    "app_set_ticker_category",
+    "app_import_ticker_categories",
+    "app_reclassify_holdings",
 }
 
 WORKSPACE_MUTATE_CMD_RE = re.compile(

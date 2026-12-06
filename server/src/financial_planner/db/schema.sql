@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS holdings (
     normalized_ticker TEXT NOT NULL,
     name TEXT,
     asset_category TEXT NOT NULL DEFAULT 'Uncategorized',
+    raw_asset_class TEXT,
+    source_category TEXT,
     currency TEXT NOT NULL DEFAULT 'USD',
     quantity REAL NOT NULL,
     cost_basis_local REAL NOT NULL DEFAULT 0.0,
@@ -223,6 +225,13 @@ CREATE TABLE IF NOT EXISTS allocation_targets (
     drift_band_abs_pct REAL NOT NULL DEFAULT 2.0,
     drift_band_rel_pct REAL NOT NULL DEFAULT 20.0,
     preferred_ticker TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ticker_categories (
+    normalized_ticker TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'user',
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sync_runs (

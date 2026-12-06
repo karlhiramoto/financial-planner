@@ -21,7 +21,11 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
-from .asset_classification import infer_asset_category
+from .asset_classification import (
+    extract_explicit_source_category,
+    extract_generic_raw_asset_class,
+    infer_asset_category,
+)
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
@@ -248,6 +252,7 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
 
             key = (pos_acct, norm)
             if key not in agg_positions:
+                raw_asset_cls = (a.get("assetCategory") or "").strip().upper() or None
                 agg_positions[key] = {
                     "account_external_id": pos_acct,
                     "as_of_date": as_of,
@@ -255,11 +260,13 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
                     "normalized_ticker": norm,
                     "name": (a.get("description") or raw_sym).strip(),
                     "asset_category": _map_ibkr_asset_category(
-                        a.get("assetCategory"),
+                        raw_asset_cls,
                         ccy,
                         ticker=raw_sym,
                         description=a.get("description"),
                     ),
+                    "raw_asset_class": raw_asset_cls,
+                    "source_category": None,
                     "currency": ccy,
                     "quantity": 0.0,
                     "cost_basis_local": 0.0,
@@ -654,6 +661,11 @@ def normalize_generic_broker_mcp_payload(
             cost_total = _safe_float(p.get("avg_cost") or p.get("average_buy_price") or p.get("avgPrice")) * qty
         ext_acct = str(p.get("account_id") or p.get("accountId") or default_ext)
         pos_desc = str(p.get("description") or p.get("name") or "").strip()
+        raw_cls_val = p.get("asset_class") if p.get("asset_class") is not None else p.get("assetCategory")
+        raw_cls = str(raw_cls_val).strip() if raw_cls_val is not None and str(raw_cls_val).strip() else None
+        raw_src_cat = p.get("asset_category") if isinstance(p.get("asset_category"), str) else None
+        src_cat = extract_explicit_source_category(raw_src_cat)
+        stored_raw_cls = raw_cls or extract_generic_raw_asset_class(raw_src_cat)
         holdings.append(
             {
                 "account_external_id": ext_acct,
@@ -662,12 +674,14 @@ def normalize_generic_broker_mcp_payload(
                 "normalized_ticker": normalize_ticker_for_yahoo(sym),
                 "name": str(p.get("name") or p.get("description") or sym),
                 "asset_category": _map_ibkr_asset_category(
-                    p.get("asset_class") or p.get("assetCategory"),
+                    raw_cls,
                     ccy,
                     ticker=sym,
                     description=pos_desc or None,
-                    existing_category=str(p.get("asset_category") or "").strip() or None,
+                    existing_category=raw_src_cat,
                 ),
+                "raw_asset_class": stored_raw_cls,
+                "source_category": src_cat,
                 "currency": ccy,
                 "quantity": qty,
                 "cost_basis_local": round(cost_total, 2),
@@ -805,6 +819,8 @@ def _persist_broker_snapshot(
                     "normalized_ticker": h["normalized_ticker"],
                     "name": h.get("name"),
                     "asset_category": h.get("asset_category", "Uncategorized"),
+                    "raw_asset_class": h.get("raw_asset_class"),
+                    "source_category": h.get("source_category"),
                     "currency": ccy,
                     "quantity": float(h["quantity"]),
                     "cost_basis_local": float(h.get("cost_basis_local", 0.0)),
@@ -851,6 +867,8 @@ def _persist_broker_snapshot(
                         "normalized_ticker": "CASH:ZERO",
                         "name": "No Open Positions",
                         "asset_category": "Cash",
+                        "raw_asset_class": "CASH",
+                        "source_category": None,
                         "currency": "USD",
                         "quantity": 0.0,
                         "cost_basis_local": 0.0,

@@ -14,14 +14,29 @@ from .db.repository import LedgerRepository, utc_now_iso
 from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
 
 DEMO_FX_USD_PER_EUR = 1.14
-# Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG)
-# so `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 2
+# Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG,
+# v3 explicit `source_category` on demo holdings) so `activate_demo_mode(reset=False)` auto-refreshes older
+# `demo_ledger.db` files seamlessly.
+DEMO_SEED_VERSION = 3
+
+
+def _demo_allocation_targets() -> list[AllocationTargetConfig]:
+    """Explicit 6-sleeve allocation targets matching the 14 seeded demo holdings."""
+    return [
+        AllocationTargetConfig(category="S&P 500", target_pct=30.0, drift_band_abs_pct=2.0, preferred_ticker="VOO"),
+        AllocationTargetConfig(category="US Fixed Income", target_pct=15.0, drift_band_abs_pct=2.0, preferred_ticker="BND"),
+        AllocationTargetConfig(category="International Equity", target_pct=20.0, drift_band_abs_pct=2.0, preferred_ticker="VEA"),
+        AllocationTargetConfig(category="European Equity", target_pct=15.0, drift_band_abs_pct=2.0, preferred_ticker="VGK"),
+        AllocationTargetConfig(category="Growth", target_pct=10.0, drift_band_abs_pct=2.0, preferred_ticker="SCHG"),
+        AllocationTargetConfig(category="REIT", target_pct=10.0, drift_band_abs_pct=1.5, preferred_ticker="VNQ"),
+    ]
 
 
 def ensure_demo_profile_defaults(profile: UserProfile | None, *, synced_at: str | None = None) -> None:
-    """Attach fictional demo Google Drive folder defaults to an in-memory demo profile."""
-    if profile is not None and not profile.gdrive_folders:
+    """Attach fictional demo Google Drive folder and 6-sleeve target defaults to an in-memory demo profile."""
+    if profile is None:
+        return
+    if not profile.gdrive_folders:
         profile.gdrive_folders.append(
             GDriveFolderConfig(
                 folder_id="DEMO_FOLDER_RENTALS",
@@ -31,6 +46,7 @@ def ensure_demo_profile_defaults(profile: UserProfile | None, *, synced_at: str 
                 last_synced_at=synced_at or utc_now_iso(),
             )
         )
+    profile.allocation_targets = _demo_allocation_targets()
 
 
 def is_demo_seed_current(repo: LedgerRepository) -> bool:
@@ -205,6 +221,7 @@ def _seed_demo_data_locked(
                 "normalized_ticker": ticker,
                 "name": name,
                 "asset_category": cat,
+                "source_category": cat,
                 "currency": ccy,
                 "quantity": qty,
                 "cost_basis_local": qty * cost,
@@ -364,15 +381,8 @@ def _seed_demo_data_locked(
     repo.upsert_transaction({"account_id": "demo_us_checking", "external_tx_id": "demo_fx_out", "booking_date": fx_out_date, "amount_local": -2280.0, "currency": "USD", "amount_usd": -2280.0, "merchant": "FX Wire Out", "category": "Transfer", "tx_type": "fx_conversion", "is_internal_transfer": True, "source": "demo"})
     repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": "demo_fx_in", "booking_date": fx_in_date, "amount_local": 2000.0, "currency": "EUR", "amount_usd": 2280.0, "amount_eur": 2000.0, "merchant": "FX Wire In", "category": "Transfer", "tx_type": "fx_conversion", "is_internal_transfer": True, "source": "demo"})
 
-    # 8. Allocation Targets
-    targets = profile.allocation_targets if profile else [
-        AllocationTargetConfig(category="S&P 500", target_pct=30.0, drift_band_abs_pct=2.0, preferred_ticker="VOO"),
-        AllocationTargetConfig(category="US Fixed Income", target_pct=15.0, drift_band_abs_pct=2.0, preferred_ticker="BND"),
-        AllocationTargetConfig(category="International Equity", target_pct=20.0, drift_band_abs_pct=2.0, preferred_ticker="VEA"),
-        AllocationTargetConfig(category="European Equity", target_pct=15.0, drift_band_abs_pct=2.0, preferred_ticker="VGK"),
-        AllocationTargetConfig(category="Growth", target_pct=10.0, drift_band_abs_pct=2.0, preferred_ticker="SCHG"),
-        AllocationTargetConfig(category="REIT", target_pct=10.0, drift_band_abs_pct=1.5, preferred_ticker="VNQ"),
-    ]
+    # 8. Allocation Targets (explicit 6 demo sleeves matching the 14 demo holdings)
+    targets = _demo_allocation_targets()
     repo.replace_allocation_targets([t.model_dump() for t in targets])
 
     # 9. Historical Net Worth Snapshots (23 quarterly points)

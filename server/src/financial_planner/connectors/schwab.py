@@ -20,6 +20,7 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .ibkr import _persist_broker_snapshot, _safe_float, normalize_generic_broker_mcp_payload
 from .market_data import normalize_ticker_for_yahoo
@@ -62,15 +63,19 @@ def _infer_schwab_account_type_from_label(raw_label: str | None) -> tuple[str, s
     return "taxable", "taxable"
 
 
-def _map_schwab_asset_category(asset_type: str | None) -> str:
-    t = (asset_type or "").upper()
-    if t in {"FIXED_INCOME", "BOND"}:
-        return "US Fixed Income"
-    if t == "CASH_EQUIVALENT":
-        return "Cash"
-    if t in {"EQUITY", "ETF", "COLLECTIVE_INVESTMENT", "MUTUAL_FUND"}:
-        return "S&P 500"
-    return "Uncategorized"
+def _map_schwab_asset_category(
+    asset_type: str | None,
+    *,
+    ticker: str | None = None,
+    description: str | None = None,
+    currency: str = "USD",
+) -> str:
+    return infer_asset_category(
+        ticker,
+        raw_asset_class=asset_type,
+        description=description,
+        currency=currency,
+    )
 
 
 def _map_schwab_tx_type(raw_type: str | None, amount: float) -> tuple[str, str]:
@@ -301,14 +306,23 @@ class SchwabApiConnector:
                         avg_px = _safe_float(pos.get("averagePrice"))
                         mkt_px = (mv / qty) if qty != 0 else avg_px
                         cost_basis = avg_px * qty if avg_px > 0 else 0.0
+                        desc = str(inst_obj.get("description") or sym)
+                        raw_asset_type = str(inst_obj.get("assetType") or "").strip() or None
                         holdings.append(
                             {
                                 "account_external_id": acct_num,
                                 "as_of_date": today_str,
                                 "ticker": sym,
                                 "normalized_ticker": normalize_ticker_for_yahoo(sym),
-                                "name": str(inst_obj.get("description") or sym),
-                                "asset_category": _map_schwab_asset_category(inst_obj.get("assetType")),
+                                "name": desc,
+                                "asset_category": _map_schwab_asset_category(
+                                    raw_asset_type,
+                                    ticker=sym,
+                                    description=desc,
+                                    currency="USD",
+                                ),
+                                "raw_asset_class": raw_asset_type,
+                                "source_category": None,
                                 "currency": "USD",
                                 "quantity": qty,
                                 "cost_basis_local": round(cost_basis, 2),

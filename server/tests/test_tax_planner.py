@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from financial_planner.connectors.asset_classification import infer_asset_category
 from financial_planner.connectors.statement_parsers import mortgage_tax_pdf
 from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import (
     parse_mortgage_or_tax_pdf,
@@ -25,7 +26,7 @@ from financial_planner.engines.tax_planner import (
     analyze_tax_loss_harvesting,
     simulate_tax_plan,
 )
-from financial_planner.profile import UserProfile
+from financial_planner.profile import UserProfile, _default_swap_pairs
 
 
 def _build_minimal_pdf(lines: list[str]) -> bytes:
@@ -198,7 +199,7 @@ def test_golden_vector_4_cross_account_roth_wash_sale(tmp_path: Path) -> None:
     assert opp["conflicting_account_bucket"] == "tax_free"
     assert opp["safe_after_date"] == (buy_date + timedelta(days=31)).isoformat()
     assert opp["status"] == "wash_sale_blocked"
-    assert opp["swap_candidates"] == ["VTI", "ITOT", "SCHB"]
+    assert opp["swap_candidates"] == ["RSP", "XLG"]
     assert "Rev. Rul. 2008-5" in opp["note"]
 
     assert len(opp["conflicting_transactions"]) == 1
@@ -1078,3 +1079,30 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
         assert parse_mortgage_or_tax_pdf(unrecognized_pdf, repo, document_id=14, conn=conn) is None
         monkeypatch.setattr(mortgage_tax_pdf, "MAX_PDF_BYTES", 100)
         assert parse_mortgage_or_tax_pdf(pdf_1099b, repo, document_id=15, conn=conn) is None
+
+
+def test_default_swap_pairs_stay_strictly_within_same_asset_category() -> None:
+    """Every default TLH swap pair key and candidate must map to the exact same asset category."""
+    swap_pairs = _default_swap_pairs()
+    assert swap_pairs
+    assert swap_pairs["VOO"] == ["RSP", "XLG"]
+    assert swap_pairs["SPY"] == ["RSP", "XLG"]
+    assert swap_pairs["VTI"] == ["ITOT", "SCHB"]
+    assert swap_pairs["QQQ"] == ["VGT", "XLK", "FTEC"]
+    assert swap_pairs["VUG"] == ["SCHG", "IWF", "VOOG"]
+    assert swap_pairs["VBR"] == ["AVUV", "IWN", "SLYV"]
+    assert swap_pairs["VTWO"] == ["VB", "IJR", "SCHA"]
+    assert "IWM" not in swap_pairs["VTWO"]
+    assert swap_pairs["XLE"] == ["VDE", "FENY"]
+
+    for key, candidates in swap_pairs.items():
+        assert candidates, f"Swap candidates for {key} must not be empty"
+        key_cat = infer_asset_category(key)
+        assert key_cat != "Uncategorized", f"Swap key {key} must classify cleanly"
+        assert len(set(candidates)) == len(candidates), f"Duplicate swap candidates for {key}"
+        for cand in candidates:
+            assert cand != key, f"Swap pair for {key} must not contain self"
+            cand_cat = infer_asset_category(cand)
+            assert cand_cat == key_cat, (
+                f"TLH swap candidate {cand} ({cand_cat}) does not match key {key} ({key_cat})"
+            )
