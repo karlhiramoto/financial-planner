@@ -4880,3 +4880,196 @@ def test_spanish_csv_explicit_category_column_preserved_under_clicktrade_profile
     assert repo.delete_ticker_category("AGG", reclassify=True)["new_category"] == "Global Bonds"
     assert repo.delete_ticker_category("CHEM.DE", reclassify=True)["new_category"] == "Petchem"
 
+
+
+def test_troweprice_tx_and_holdings_csv_pii_free_and_filtered(tmp_path: Path) -> None:
+    """T. Rowe Price CSV parser filters account types, normalizes signs, and never stores PII."""
+    import json
+    import math
+
+    repo = LedgerRepository(tmp_path / "trowe.db")
+    repo.upsert_fx_rate("2026-12-04", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "troweprice",
+            "name": "T. Rowe Price",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": 1,
+            "enabled": 1,
+            "config_json": '{"exclude_account_types": ["Trust", "UGMA_UTMA", "UGMA/UTMA"]}',
+        }
+    )
+
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    tx_csv = imports / "troweprice_transaction_history_3yr_2026-12-07.csv"
+    tx_csv.write_text(
+        '"Account Type","Trade Date","Transaction Type","Transaction Details","Account Name","Account Ticker","Account Number","Owners","Net Dollar Amount","Quantity","Price","Cost Basis"\n'
+        '"Trust","12/04/2026","CASH DIVIDEND RECEIVED","100 SHRS ACME CORP","Brokerage - Trust","ACME","1000000001-1","John Doe, Mary Doe","$50.00","0.0000","$0.00",\n'
+        '"UGMA_UTMA","12/03/2026","INCOME REINVEST","Dividend Reinv","Equity Index 500 Fund","PREIX","2000000002-2","Child Doe, Jane Doe","$12.34","0.0650","$189.65",\n'
+        '"Traditional IRA","11/05/2026","XXXX CONTRIBUTION","CONTRIBUTION","Equity Index 500 Fund - I Class","PRUIX","3000000003-3","Jane Doe","$625.00","3.2730","$190.95",\n'
+        '"Roth IRA","07/20/2026","ROTH CONVERSION EXCHANGE IN","CONVERSION IN","Equity Index 500 Fund - I Class","PRUIX","4000000004-4","Jane Doe","$15,000.00","77.6200","$193.25",\n'
+        '"Traditional IRA","07/20/2026","ROTH CONVERSION EXCHANGE OUT","CONVERSION OUT","Equity Index 500 Fund - I Class","PRUIX","3000000003-3","Jane Doe","$15,000.00","77.6200","$193.25",\n'
+        '"Rollover IRA","06/26/2026","INCOME REINVEST","Dividend Reinv","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$176.58","1.7665","$99.96",\n'
+        '"Rollover IRA","05/01/2026","DIRECT REGISTRATION FEE","ANNUAL FEE","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$20.00","0.2000","$100.00",\n'
+        '"Rollover IRA","04/15/2026","INTEREST PAYMENT","MONEY MARKET INTEREST","U.S. Treasury Money Fund","PRTXX","5000000005-5","Jane Doe","$14.25","14.2500","$1.00",\n'
+        '"Rollover IRA","04/15/2026","TAX WITHHELD","FEDERAL WITHHOLDING","U.S. Treasury Money Fund","PRTXX","5000000005-5","Jane Doe","$0.00","0.0000","$1.00",\n'
+        '"Rollover IRA","04/14/2026","DIVIDEND WITHHOLDING","NONRESIDENT TAX","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$15.00","0.0000","$1.00",\n'
+        '"Rollover IRA","03/10/2026","SELL","REDEMPTION","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$500.00","5.0000","$100.00",\n'
+        '"Rollover IRA","03/01/2026","TRANSFER OUT","OUTGOING TRANSFER","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$250.00","2.5000","$100.00",\n',
+        encoding="utf-8",
+    )
+
+    hold_csv = imports / "troweprice_holdings_2026-12-04.csv"
+    hold_csv.write_text(
+        '"Account Type","Account Name","Account Ticker","Account Number","Owners","Quantity","Price","Market Value"\n'
+        '"Trust","Brokerage - Trust","ACME","1000000001-1","John Doe, Mary Doe","100.0","$50.00","$5,000.00"\n'
+        '"Rollover IRA","Equity Index 500 Fund - I Class","PRUIX","5000000006-6","Jane Doe","345.713","$189.73","$65,592.13"\n'
+        '"Roth IRA","Latin America Fund","PRLAX","4000000007-7","Jane Doe","450.971","$21.77","$9,817.64"\n',
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(tx_csv), "filename": tx_csv.name},
+            {"local_path": str(hold_csv), "filename": hold_csv.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 2
+    assert res["needs_review_count"] == 0
+
+    accts = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    assert set(accts.keys()) == {
+        "troweprice_rollover_ira",
+        "troweprice_roth_ira",
+        "troweprice_traditional_ira",
+    }
+    assert accts["troweprice_rollover_ira"]["account_type"] == "traditional_ira"
+    assert accts["troweprice_rollover_ira"]["tax_bucket"] == "tax_deferred"
+    assert accts["troweprice_roth_ira"]["account_type"] == "roth_ira"
+    assert accts["troweprice_roth_ira"]["tax_bucket"] == "tax_free"
+    assert accts["troweprice_traditional_ira"]["institution_id"] == "troweprice"
+
+    txs = repo.list_transactions()
+    assert len(txs) == 10
+    by_type_date = {(t["account_id"], t["tx_type"], t["booking_date"]): t["amount_local"] for t in txs}
+    assert by_type_date[("troweprice_traditional_ira", "deposit", "2026-11-05")] == 625.00
+    assert by_type_date[("troweprice_roth_ira", "transfer", "2026-07-20")] == 15000.00
+    assert by_type_date[("troweprice_traditional_ira", "transfer", "2026-07-20")] == -15000.00
+    assert by_type_date[("troweprice_rollover_ira", "dividend", "2026-06-26")] == 176.58
+    assert by_type_date[("troweprice_rollover_ira", "fee", "2026-05-01")] == -20.00
+    assert by_type_date[("troweprice_rollover_ira", "interest", "2026-04-15")] == 14.25
+    assert by_type_date[("troweprice_rollover_ira", "tax", "2026-04-15")] == 0.0
+    assert not math.copysign(1.0, by_type_date[("troweprice_rollover_ira", "tax", "2026-04-15")]) < 0
+    assert by_type_date[("troweprice_rollover_ira", "tax", "2026-04-14")] == -15.00
+    assert by_type_date[("troweprice_rollover_ira", "sell", "2026-03-10")] == -500.00
+    assert by_type_date[("troweprice_rollover_ira", "transfer", "2026-03-01")] == -250.00
+
+    # Re-import idempotency: zero duplicate transactions or holdings
+    res_re = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(tx_csv), "filename": tx_csv.name},
+            {"local_path": str(hold_csv), "filename": hold_csv.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res_re["skipped_duplicate"] == 2
+    assert len(repo.list_transactions()) == 10
+
+    holdings = repo.list_latest_holdings(primary_only=False)
+    assert len(holdings) == 2
+    assert {h["normalized_ticker"] for h in holdings} == {"PRUIX", "PRLAX"}
+
+    # Zero-PII check across accounts, transactions, holdings, and extracted_summary_json
+    with repo.connect() as conn:
+        docs = [dict(r) for r in conn.execute("SELECT extracted_summary_json FROM ingested_documents").fetchall()]
+    summaries = [json.loads(d["extracted_summary_json"]) for d in docs]
+    assert summaries[0]["skipped_filtered_rows"] == 2
+    assert summaries[1]["skipped_filtered_rows"] == 1
+    blob = repr(accts) + repr(txs) + repr(holdings) + repr(docs)
+    for pii_token in ("John Doe", "Mary Doe", "Jane Doe", "Child Doe", "1000000001", "2000000002", "3000000003", "4000000004", "5000000005"):
+        assert pii_token not in blob
+
+    # Filtered-all-rows case + include_account_types allowlist still marks document parsed (not needs_review)
+    with repo.connect() as conn:
+        conn.execute(
+            "UPDATE institutions SET config_json = ? WHERE id = ?",
+            ('{"include_account_types": ["Roth IRA"]}', "troweprice"),
+        )
+        conn.commit()
+    all_filtered_csv = imports / "troweprice_trust_only_2026-12-07.csv"
+    all_filtered_csv.write_text(
+        '"Account Type","Trade Date","Transaction Type","Transaction Details","Account Name","Account Ticker","Account Number","Owners","Net Dollar Amount","Quantity","Price","Cost Basis"\n'
+        '"Trust","12/04/2026","CASH DIVIDEND RECEIVED","100 SHRS ACME CORP","Brokerage - Trust","ACME","1000000001-1","John Doe","$50.00","0.0000","$0.00",\n',
+        encoding="utf-8",
+    )
+    res_filtered = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(all_filtered_csv), "filename": all_filtered_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_filtered["parsed"] == 1
+    assert res_filtered["needs_review_count"] == 0
+
+    # Missing Account Type column on troweprice_* CSV still never reads Account Number PII
+    no_type_csv = imports / "troweprice_no_type_2026-12-07.csv"
+    no_type_csv.write_text(
+        '"Account Number","Fund Name","Ticker","Shares","Share Price","Balance"\n'
+        '"999888777","Blue Chip Growth","TRBCX","10.0","$100.00","$1,000.00"\n',
+        encoding="utf-8",
+    )
+    res_no_type = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(no_type_csv), "filename": no_type_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_no_type["parsed"] == 1
+    assert "999888777" not in repr(repo.list_accounts(active_only=False))
+
+    # Negative-match isolation: generic CSV with Account Type + Net Dollar Amount is not misclassified as T. Rowe Price
+    generic_bank = imports / "generic_checking_2026-12-07.csv"
+    generic_bank.write_text(
+        '"Account Type","Date","Description","Net Dollar Amount"\n'
+        '"Checking","12/01/2026","Coffee Shop","-5.25"\n',
+        encoding="utf-8",
+    )
+    res_gen = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(generic_bank), "filename": generic_bank.name, "account_id": "gen_chk"}],
+        allowed_root=imports,
+    )
+    assert res_gen["parsed"] == 1
+    assert any(t["account_id"] == "gen_chk" for t in repo.list_transactions())
+
+    # Backup & main institution config validation preserves exclude_account_types / include_account_types
+    from financial_planner.backup import (
+        ALLOWED_CONFIG_KEYS_BY_CONNECTOR as BACKUP_ALLOWED_KEYS,
+        validate_and_sanitize_institution,
+    )
+    from financial_planner.main import ALLOWED_CONFIG_KEYS_BY_CONNECTOR as MAIN_ALLOWED_KEYS
+
+    for conn_type in ("browser_fallback", "gdrive_folder", "manual"):
+        assert {"include_account_types", "exclude_account_types"} <= BACKUP_ALLOWED_KEYS[conn_type]
+        assert {"include_account_types", "exclude_account_types"} <= MAIN_ALLOWED_KEYS[conn_type]
+
+    sanitized_inst, _ = validate_and_sanitize_institution(
+        {
+            "id": "troweprice",
+            "name": "T. Rowe Price",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "config_json": '{"exclude_account_types": ["Trust", "UGMA_UTMA", "trust"]}',
+        },
+        strip_ledger_coupled=False,
+    )
+    assert sanitized_inst["config"] == {"exclude_account_types": ["Trust", "UGMA_UTMA"]}

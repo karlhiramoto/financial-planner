@@ -27,6 +27,14 @@ from ..asset_classification import (
 )
 from ..market_data import normalize_ticker_for_yahoo
 from ..schwab import _infer_schwab_account_type_from_label
+from .troweprice_csv import (
+    is_troweprice_holdings_headers,
+    is_troweprice_tx_headers,
+    load_institution_config,
+    normalize_troweprice_tx_action_and_amount,
+    resolve_troweprice_account_meta,
+    should_include_troweprice_account_type,
+)
 
 # ── Number, Account Masking & Date Parsing Helpers ────────────────────────
 
@@ -1596,7 +1604,7 @@ def _detect_broker_profile(
         return "schwab_csv"
     if "investment name" in headers_lower and "share price" in headers_lower:
         return "vanguard_csv"
-    if ("fund name" in headers_lower and "share price" in headers_lower) or "trowe" in fn or "t_rowe" in fn:
+    if is_troweprice_tx_headers(headers_lower) or is_troweprice_holdings_headers(headers_lower, filename):
         return "t_rowe_price_csv"
     if (
         "cantidad" in headers_lower
@@ -1662,9 +1670,9 @@ def parse_broker_or_bank_csv(
         headers,
         ("date", "booking_date", "transaction date", "trade date", "posting date", "fecha", "fecha operación", "fecha operacion"),
     )
-    amt_col = _first_header(headers, ("amount", "amount_local", "net amount", "importe", "monto"))
+    amt_col = _first_header(headers, ("amount", "amount_local", "net amount", "net dollar amount", "importe", "monto"))
     action_col = _first_header(headers, ("action", "activity", "transaction type"))
-    symbol_col = _first_header(headers, ("symbol", "ticker", "security symbol"))
+    symbol_col = _first_header(headers, ("symbol", "ticker", "account ticker", "security symbol"))
     is_schwab_file = bool(
         schwab_meta.get("is_schwab")
         or "qty (quantity)" in headers_lower
@@ -1684,6 +1692,7 @@ def parse_broker_or_bank_csv(
         (
             "ticker",
             "symbol",
+            "account ticker",
             "stock / etf ticker symbol",
             "security symbol",
             "símbolo",
@@ -1823,7 +1832,7 @@ def parse_broker_or_bank_csv(
             elif profile_name == "vanguard_csv":
                 csv_inst_hints = ["vanguard"]
             elif profile_name == "t_rowe_price_csv":
-                csv_inst_hints = ["t_rowe_price", "t rowe price"]
+                csv_inst_hints = ["troweprice", "t_rowe_price", "t rowe price"]
             target_inst_id = (
                 _resolve_import_institution_id(repo, conn=conn, hints=csv_inst_hints)
                 if csv_inst_hints
@@ -1837,12 +1846,26 @@ def parse_broker_or_bank_csv(
         banner_tax_bucket = str(schwab_meta.get("tax_bucket") or "taxable") if is_schwab_profile else "taxable"
 
         # Aggregate rows sharing (account_id, normalized_ticker) so tax-lot CSVs do not overwrite earlier rows!
+        tp_acct_type_col = _first_header(headers, ("account type",)) if profile_name == "t_rowe_price_csv" else None
+        tp_inst_cfg = (
+            load_institution_config(repo, target_inst_id, conn=conn)
+            if profile_name == "t_rowe_price_csv"
+            else {}
+        )
+        tp_meta_by_id: dict[str, tuple[str | None, str, str]] = {}
+        skipped_filtered_rows = 0
         aggregated: dict[tuple[str, str], dict[str, Any]] = {}
         cash_by_account: dict[str, float] = {}
         cash_ccy_by_account: dict[str, str] = {}
         raw_acct_by_id: dict[str, str] = {}
         seen_cash_accounts: set[str] = set()
         for row in reader:
+            if profile_name == "t_rowe_price_csv" and tp_acct_type_col:
+                raw_tp_type = (row.get(tp_acct_type_col) or "").strip()
+                if not should_include_troweprice_account_type(raw_tp_type, tp_inst_cfg):
+                    if raw_tp_type:
+                        skipped_filtered_rows += 1
+                    continue
             qty = parse_number(row.get(qty_col), eu_locale=eu_locale)
             raw_cat = (row.get(cat_col) or "").strip() if cat_col else ""
             if raw_cat.lower() in _PLACEHOLDER_CELL_VALUES:
@@ -1866,16 +1889,24 @@ def parse_broker_or_bank_csv(
                 continue
             raw_ticker_l = raw_ticker.lower()
 
-            raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
-            acc_id = _resolve_csv_account_id(
-                raw_acct,
-                profile_name=profile_name,
-                default_account_id=default_account_id,
-                banner_acct_id=banner_acct_id,
-                fallback="imported_holdings",
-            )
-            if raw_acct and acc_id not in raw_acct_by_id:
-                raw_acct_by_id[acc_id] = raw_acct
+            if profile_name == "t_rowe_price_csv":
+                raw_tp_type = (row.get(tp_acct_type_col) or "").strip() if tp_acct_type_col else ""
+                acc_id, tp_name, tp_type, tp_bucket = resolve_troweprice_account_meta(
+                    raw_tp_type, default_account_id=default_account_id
+                )
+                tp_meta_by_id[acc_id] = (tp_name, tp_type, tp_bucket)
+                raw_acct = ""
+            else:
+                raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
+                acc_id = _resolve_csv_account_id(
+                    raw_acct,
+                    profile_name=profile_name,
+                    default_account_id=default_account_id,
+                    banner_acct_id=banner_acct_id,
+                    fallback="imported_holdings",
+                )
+                if raw_acct and acc_id not in raw_acct_by_id:
+                    raw_acct_by_id[acc_id] = raw_acct
 
             raw_ccy_cell = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "")
             ccy = raw_ccy_cell if _ISO_CCY_CODE_RE.match(raw_ccy_cell) else default_ccy
@@ -2060,15 +2091,18 @@ def parse_broker_or_bank_csv(
         for h in aggregated.values():
             acc_id = h["account_id"]
             if acc_id not in ensured_accounts:
-                acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
-                    acc_id,
-                    raw_acct_by_id.get(acc_id, ""),
-                    profile_name=profile_name,
-                    banner_acct_id=banner_acct_id,
-                    banner_acct_name=banner_acct_name,
-                    banner_acct_type=banner_acct_type,
-                    banner_tax_bucket=banner_tax_bucket,
-                )
+                if profile_name == "t_rowe_price_csv" and acc_id in tp_meta_by_id:
+                    acct_name, acct_type, tax_bucket = tp_meta_by_id[acc_id]
+                else:
+                    acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
+                        acc_id,
+                        raw_acct_by_id.get(acc_id, ""),
+                        profile_name=profile_name,
+                        banner_acct_id=banner_acct_id,
+                        banner_acct_name=banner_acct_name,
+                        banner_acct_type=banner_acct_type,
+                        banner_tax_bucket=banner_tax_bucket,
+                    )
                 acct_ccy = (
                     (_extract_clicktrade_currency_tag(raw_acct_by_id.get(acc_id, "")) or val_col_ccy or h["currency"])
                     if profile_name == "clicktrade_csv"
@@ -2108,15 +2142,18 @@ def parse_broker_or_bank_csv(
             )
 
         for acc_id in seen_cash_accounts - ensured_accounts:
-            acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
-                acc_id,
-                raw_acct_by_id.get(acc_id, ""),
-                profile_name=profile_name,
-                banner_acct_id=banner_acct_id,
-                banner_acct_name=banner_acct_name,
-                banner_acct_type=banner_acct_type,
-                banner_tax_bucket=banner_tax_bucket,
-            )
+            if profile_name == "t_rowe_price_csv" and acc_id in tp_meta_by_id:
+                acct_name, acct_type, tax_bucket = tp_meta_by_id[acc_id]
+            else:
+                acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
+                    acc_id,
+                    raw_acct_by_id.get(acc_id, ""),
+                    profile_name=profile_name,
+                    banner_acct_id=banner_acct_id,
+                    banner_acct_name=banner_acct_name,
+                    banner_acct_type=banner_acct_type,
+                    banner_tax_bucket=banner_tax_bucket,
+                )
             warn = _ensure_import_account(
                 repo,
                 acc_id,
@@ -2133,7 +2170,7 @@ def parse_broker_or_bank_csv(
             if warn:
                 warnings.append(warn)
 
-        if aggregated or seen_cash_accounts:
+        if aggregated or seen_cash_accounts or (profile_name == "t_rowe_price_csv" and skipped_filtered_rows > 0):
             summary: dict[str, Any] = {
                 "record_type": "holdings",
                 "profile": profile_name,
@@ -2141,22 +2178,41 @@ def parse_broker_or_bank_csv(
                 "holdings_ingested": len(aggregated),
                 "cash_accounts_updated": len(seen_cash_accounts),
             }
+            if skipped_filtered_rows > 0:
+                summary["skipped_filtered_rows"] = skipped_filtered_rows
             if warnings:
                 summary["warnings"] = warnings
             return profile_name, summary
 
-    # Case 1.5: Brokerage Transaction History CSV (e.g. Schwab Date, Action, Symbol, Description, Quantity, Price, Fees & Comm, Amount)
+    # Case 1.5: Brokerage Transaction History CSV (Schwab, T. Rowe Price, Generic)
     if is_brokerage_tx_csv:
-        desc_col = _first_header(headers, ("description", "memo", "concepto"))
+        desc_col = _first_header(headers, ("description", "transaction details", "memo", "concepto"))
         ccy_col = _first_header(headers, ("currency", "divisa", "moneda"))
         acct_col = _first_header(headers, ("account", "account_id", "account number", "cuenta"))
+        acct_type_col = _first_header(headers, ("account type",))
         default_ccy = "EUR" if eu_locale else "USD"
-        profile_name = "schwab_csv" if is_schwab_file else "broker_csv_ofx"
+        is_troweprice_tx = is_troweprice_tx_headers(headers_lower) or (
+            not is_schwab_file and ("trowe" in path.name.lower() or "t_rowe" in path.name.lower())
+        )
+        if is_schwab_file:
+            profile_name = "schwab_csv"
+            target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=["schwab"])
+        elif is_troweprice_tx:
+            profile_name = "t_rowe_price_csv"
+            target_inst_id = _resolve_import_institution_id(
+                repo, conn=conn, hints=["troweprice", "t_rowe_price", "t rowe price"]
+            )
+            if target_inst_id == "statement_imports" and path.parent.name:
+                target_inst_id = _resolve_import_institution_id(repo, conn=conn, hints=[path.parent.name])
+        else:
+            profile_name = "broker_csv_ofx"
+            target_inst_id = "statement_imports"
         is_schwab_profile = profile_name == "schwab_csv"
-        target_inst_id = (
-            _resolve_import_institution_id(repo, conn=conn, hints=["schwab"])
-            if is_schwab_profile
-            else "statement_imports"
+        is_troweprice_profile = profile_name == "t_rowe_price_csv"
+        tp_inst_cfg = (
+            load_institution_config(repo, target_inst_id, conn=conn)
+            if is_troweprice_profile
+            else {}
         )
         banner_acct_id = schwab_meta.get("account_id") if is_schwab_profile else None
         banner_acct_name = schwab_meta.get("account_name") if is_schwab_profile else None
@@ -2166,8 +2222,15 @@ def parse_broker_or_bank_csv(
         broker_day_seen: dict[tuple[str, str, str, str, str], int] = {}
         tx_ensured_accounts: set[str] = set()
         tx_warnings: list[str] = []
+        skipped_filtered_rows = 0
         count = 0
         for row in reader:
+            if is_troweprice_profile and acct_type_col:
+                raw_tp_type = (row.get(acct_type_col) or "").strip()
+                if not should_include_troweprice_account_type(raw_tp_type, tp_inst_cfg):
+                    if raw_tp_type:
+                        skipped_filtered_rows += 1
+                    continue
             dt = _parse_valid_tx_date(row.get(date_col) or "", day_first=eu_locale)
             if dt is None:
                 continue
@@ -2178,25 +2241,33 @@ def parse_broker_or_bank_csv(
             raw_ccy_cell = ((row.get(ccy_col) or "").strip().upper() if ccy_col else "")
             ccy = raw_ccy_cell if _ISO_CCY_CODE_RE.match(raw_ccy_cell) else default_ccy
 
-            raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
-            acc_id = _resolve_csv_account_id(
-                raw_acct,
-                profile_name=profile_name,
-                default_account_id=default_account_id,
-                banner_acct_id=banner_acct_id,
-                fallback="imported_broker_tx",
-            )
-
-            if acc_id not in tx_ensured_accounts:
-                acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
-                    acc_id,
+            if is_troweprice_profile:
+                raw_tp_type = (row.get(acct_type_col) or "").strip() if acct_type_col else ""
+                acc_id, acct_name, acct_type, tax_bucket = resolve_troweprice_account_meta(
+                    raw_tp_type, default_account_id=default_account_id
+                )
+                raw_acct = ""
+            else:
+                raw_acct = (row.get(acct_col) or "").strip() if acct_col else ""
+                acc_id = _resolve_csv_account_id(
                     raw_acct,
                     profile_name=profile_name,
+                    default_account_id=default_account_id,
                     banner_acct_id=banner_acct_id,
-                    banner_acct_name=banner_acct_name,
-                    banner_acct_type=banner_acct_type,
-                    banner_tax_bucket=banner_tax_bucket,
+                    fallback="imported_broker_tx",
                 )
+
+            if acc_id not in tx_ensured_accounts:
+                if not is_troweprice_profile:
+                    acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
+                        acc_id,
+                        raw_acct,
+                        profile_name=profile_name,
+                        banner_acct_id=banner_acct_id,
+                        banner_acct_name=banner_acct_name,
+                        banner_acct_type=banner_acct_type,
+                        banner_tax_bucket=banner_tax_bucket,
+                    )
                 warn = _ensure_import_account(
                     repo,
                     acc_id,
@@ -2213,7 +2284,12 @@ def parse_broker_or_bank_csv(
                     tx_warnings.append(warn)
                 tx_ensured_accounts.add(acc_id)
 
-            tx_type, category = _map_broker_csv_action(action_raw, amt, has_symbol=bool(sym))
+            if is_troweprice_profile:
+                tx_type, category, amt = normalize_troweprice_tx_action_and_amount(
+                    action_raw, amt, has_symbol=bool(sym)
+                )
+            else:
+                tx_type, category = _map_broker_csv_action(action_raw, amt, has_symbol=bool(sym))
             amt_usd, _ = repo.convert_to_usd(amt, ccy)
             amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
             merchant = sym or action_raw or "Brokerage"
@@ -2243,13 +2319,15 @@ def parse_broker_or_bank_csv(
                 conn=conn,
             )
             count += 1
-        if count > 0:
+        if count > 0 or (is_troweprice_profile and skipped_filtered_rows > 0):
             summary = {
                 "record_type": "brokerage_transactions",
                 "profile": profile_name,
                 "accounts": sorted(tx_ensured_accounts),
                 "transactions_ingested": count,
             }
+            if skipped_filtered_rows > 0:
+                summary["skipped_filtered_rows"] = skipped_filtered_rows
             if tx_warnings:
                 summary["warnings"] = tx_warnings
             return profile_name, summary

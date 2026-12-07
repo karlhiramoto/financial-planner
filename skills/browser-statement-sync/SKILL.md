@@ -49,6 +49,16 @@ Use this workflow when a financial institution has no read-only API or official 
   4. If an **Equity Award Center** account is present (vested shares/cash not included in standard Positions CSV), inspect **Equity Today / Equity Details** (read-only) and download the latest statement PDF under **Statements & Tax Forms** for `needs_review` confirmation via `record_parsed_statement(...)`.
 - **Save & Ingest:** Move downloaded files into `<imports_dir>/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.
 
+### T. Rowe Price (Transaction History CSV, Holdings & Quarterly/Year-End Statements)
+- **Portal & VPN:** Set `country_group: "US"` (`https://www.troweprice.com/usis/client-portal/holdings`). Confirm a US VPN is active before navigating, then pause for manual sign-in, passkey/MFA, and any security check.
+- **Account Filtering (Optional):** If the login includes View-Only Trust or UTMA/UGMA accounts that should stay out of your personal ledger, configure `exclude_account_types` or `include_account_types` in the `troweprice` institution's `config_json` (e.g., `{"exclude_account_types": ["Trust", "UGMA_UTMA", "UGMA/UTMA"]}`) before ingesting.
+- **Read-Only Export:**
+  1. T. Rowe Price does **not** expose OFX/QFX downloads.
+  2. **Activity / Transactions CSV:** Navigate strictly read-only to **My Accounts → Transactions** (`/usis/my-accounts/transactions`), select the widest date range (up to 3 years), and click **Download** (`transaction_history_*.csv`). The `t_rowe_price_csv` parser strips `Owners` and raw `Account Number` PII, groups accounts by `Account Type` (`Rollover IRA`, `Traditional IRA`, `Roth IRA`, `401(k)`, etc.), applies `include_account_types`/`exclude_account_types`, and normalizes outflow signs.
+  3. **Holdings:** Navigate to **Holdings** (`/usis/client-portal/holdings`) and click **Download** if supported; if the `blob:` CSV download is interrupted by the browser, capture the Holdings table from the page or latest statement and record verified positions via `record_parsed_statement(record_type="holding_snapshot", ...)`.
+  4. **Historical Statements (PDF):** Navigate to **My Accounts → Statements** (`/usis/my-accounts/statements`) to download quarterly/year-end statement PDFs (up to 8 years of archive) for historical tracking or `needs_review` verification.
+- **Save & Ingest:** Save downloaded files into `<imports_dir>/manual/troweprice/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/troweprice")`.
+
 ### ClickTrade / ClickTrader (Positions CSV, Audit Balance XLSX & Transactions XLSX)
 - **Portal & VPN:** Set `country_group: "ES"` (`https://www.clicktrade.es/`). Confirm a Spain (`ES`) connection/VPN if needed, then pause for manual sign-in and any 2FA/security check until ClickTrader loads.
 - **Read-Only Export:**

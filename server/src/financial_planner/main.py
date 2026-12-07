@@ -235,11 +235,11 @@ ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
     "plaid": frozenset({"environment", "api_base_url", "country_codes"}),
     "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
-    "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
-    "browser_fallback": frozenset({"parser_hint"}),
+    "gdrive_folder": frozenset({"folder_id", "parser_hint", "include_account_types", "exclude_account_types"}),
+    "browser_fallback": frozenset({"parser_hint", "include_account_types", "exclude_account_types"}),
     "sheets_bootstrap": frozenset({"spreadsheet_label"}),
     "market_data": frozenset(),
-    "manual": frozenset(),
+    "manual": frozenset({"include_account_types", "exclude_account_types"}),
 }
 KNOWN_INSTITUTION_SECRET_FIELDS: tuple[str, ...] = (
     "token",
@@ -3608,6 +3608,11 @@ def create_server(
             raise ValueError(
                 f"Unsupported config key(s) for connector '{connector_type}': {', '.join(unknown_keys)}."
             )
+        from .connectors.statement_parsers.troweprice_csv import sanitize_account_type_filter_list
+
+        for filter_key in ("include_account_types", "exclude_account_types"):
+            if filter_key in raw_cfg and raw_cfg[filter_key] is not None:
+                raw_cfg[filter_key] = sanitize_account_type_filter_list(raw_cfg[filter_key], field=filter_key)
 
         country_group = str(payload.get("country_group") or "GLOBAL").strip().upper()
         if "sync_cadence_hours" in payload:
