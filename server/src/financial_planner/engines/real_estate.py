@@ -352,6 +352,15 @@ def _dedup_mortgage_ledger_entries(
 
         winning_source_by_key[key] = max(by_src.keys(), key=_src_score)
 
+    # Winning-source amounts per key: a losing `manual` row is only a duplicate when it matches one of them
+    unabsorbed_win_amounts: dict[tuple[str, str], list[float]] = {}
+    for e in entries:
+        if str(e.get("entry_type") or "").strip().lower() == "mortgage_payment":
+            eff_mid = str(e.get("mortgage_id") or "").strip() or (sole_mortgage_id or "")
+            key = (eff_mid, str(e.get("period_month") or ""))
+            if winning_source_by_key.get(key) == str(e.get("source") or "manual").strip().lower():
+                unabsorbed_win_amounts.setdefault(key, []).append(float(e.get("amount_total") or 0.0))
+
     out: list[dict[str, Any]] = []
     for e in entries:
         if str(e.get("entry_type") or "").strip().lower() == "mortgage_payment":
@@ -360,9 +369,50 @@ def _dedup_mortgage_ledger_entries(
             key = (eff_mid, str(e.get("period_month") or ""))
             src = str(e.get("source") or "manual").strip().lower()
             if winning_source_by_key.get(key) != src:
-                continue
+                if src != "manual":
+                    continue
+                # Keep manual entries (e.g. extra principal curtailments) that duplicate no winning-source payment
+                amt = float(e.get("amount_total") or 0.0)
+                win_amts = unabsorbed_win_amounts.get(key, [])
+                match_idx = next((i for i, w in enumerate(win_amts) if abs(w - amt) <= 0.05), None)
+                if match_idx is not None:
+                    win_amts.pop(match_idx)
+                    continue
         out.append(e)
     return out
+
+
+_HOA_SOURCE_PRIORITY = {"hoa_csv": 3, "hoa_pdf": 1}
+
+
+def _dedup_hoa_ledger_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop cross-source duplicate HOA rows (same `period_month` and amount), e.g. a billing PDF + the ledger CSV.
+
+    The highest-priority source in each `(period_month, amount)` group wins; every other source loses at most as many
+    rows as the winner has, so genuinely separate same-amount payments from one source are preserved.
+    """
+    groups: dict[tuple[str, float], list[int]] = {}
+    for idx, e in enumerate(entries):
+        if str(e.get("entry_type") or "").strip().lower() in {"hoa_dues", "hoa_assessment"}:
+            key = (str(e.get("period_month") or ""), round(abs(float(e.get("amount_total") or 0.0)), 2))
+            groups.setdefault(key, []).append(idx)
+
+    def _src(i: int) -> str:
+        return str(entries[i].get("source") or "manual").strip().lower()
+
+    drop: set[int] = set()
+    for idxs in groups.values():
+        by_src: dict[str, list[int]] = {}
+        for i in idxs:
+            by_src.setdefault(_src(i), []).append(i)
+        if len(by_src) < 2:
+            continue
+        top_src = max(by_src, key=lambda name: (_HOA_SOURCE_PRIORITY.get(name, 2), len(by_src[name])))
+        n_keep = len(by_src[top_src])
+        for name, rows in by_src.items():
+            if name != top_src:
+                drop.update(rows[:n_keep])
+    return [e for i, e in enumerate(entries) if i not in drop]
 
 
 def _apportion_observed_pi(
@@ -444,7 +494,9 @@ def _compose_rental_metrics(
         seen_warnings,
     )
 
-    deduped_ledger = _dedup_mortgage_ledger_entries(ledger_entries, sole_mortgage_id=sole_mortgage_id)
+    deduped_ledger = _dedup_hoa_ledger_entries(
+        _dedup_mortgage_ledger_entries(ledger_entries, sole_mortgage_id=sole_mortgage_id)
+    )
 
     # Aggregate observed external ledger entries in USD
     led_mtg_pi = 0.0
@@ -1475,7 +1527,9 @@ def get_real_estate_summary(
         # Bank-transaction reconciliation cross-check (never double-counts into NOI!)
         bank_reconciliation: dict[str, Any] | None = None
         if selected_bank and (selected_cf_by_month or selected_ledger):
-            deduped_selected_ledger = _dedup_mortgage_ledger_entries(selected_ledger, sole_mortgage_id=sole_mtg_id)
+            deduped_selected_ledger = _dedup_hoa_ledger_entries(
+                _dedup_mortgage_ledger_entries(selected_ledger, sole_mortgage_id=sole_mtg_id)
+            )
             bank_inflow_usd = 0.0
             bank_outflow_usd = 0.0
             for t in selected_bank:

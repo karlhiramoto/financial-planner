@@ -120,6 +120,7 @@ from .engines.accumulation import simulate_working_years_plan as compute_working
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from .engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
 from .engines.net_worth import compute_net_worth_summary
+from .engines.real_estate import _normalize_period as normalize_real_estate_period
 from .engines.real_estate import get_real_estate_summary as compute_real_estate_summary
 from .engines.rebalancer import compute_rebalancing_plan
 from .engines.spending import (
@@ -4369,6 +4370,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Create or update a property from the Real Estate tab and return refreshed real_estate + net_worth."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         prop = _validate_property_upsert(payload, persist_net_worth=False)
         return {"status": "saved", "property": prop, **_real_estate_refresh_bundle(currency, period, persist_snapshot=True)}
 
@@ -4379,6 +4381,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Delete a property and its cascaded mortgages/cashflows/ledger entries from the local ledger."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         clean_id = str(property_id or "").strip()
         if not clean_id:
             raise ValueError("property_id is required.")
@@ -4396,6 +4399,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Create or update a mortgage linked to a property and return refreshed real_estate + net_worth."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         mtg = _validate_mortgage_upsert(payload, persist_net_worth=False)
         return {"status": "saved", "mortgage": mtg, **_real_estate_refresh_bundle(currency, period, persist_snapshot=True)}
 
@@ -4406,6 +4410,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Delete a mortgage from the local SQLite ledger."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         clean_id = str(mortgage_id or "").strip()
         if not clean_id:
             raise ValueError("mortgage_id is required.")
@@ -4423,6 +4428,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Create or update a real estate portal (PM, Mortgage Servicer, or HOA) with optional multi-property links."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         portal = _validate_portal_upsert(payload)
         return {"status": "saved", "portal": portal, **_real_estate_refresh_bundle(currency, period)}
 
@@ -4433,6 +4439,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Delete a real estate portal from the local SQLite ledger (unlinking properties/mortgages cleanly)."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         clean_id = str(portal_id or "").strip()
         if not clean_id:
             raise ValueError("portal_id is required.")
@@ -4450,6 +4457,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Create or update a mortgage, HOA, or direct property expense entry from the Real Estate tab."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         ids = _validate_ledger_entries_upsert(payload)
         return {
             "status": "saved",
@@ -4465,6 +4473,7 @@ def create_server(
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Delete a property ledger entry by ID from the Real Estate tab."""
+        period = normalize_real_estate_period(period)  # validate before mutating
         if isinstance(entry_id, bool) or not isinstance(entry_id, int) or not (1 <= entry_id <= _SQLITE_MAX_INT64):
             raise ValueError("entry_id must be a positive 64-bit integer.")
         deleted = runtime.repo.delete_property_ledger_entry(entry_id)

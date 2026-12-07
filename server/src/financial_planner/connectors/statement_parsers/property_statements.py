@@ -128,6 +128,48 @@ HOA_CHARGE_ROW_RE = re.compile(
     r"\b(?:assessment|dues|charge|fee|fine|late\s+fee|billing|invoice)\b",
     re.IGNORECASE,
 )
+REVERSAL_DESC_RE = re.compile(
+    r"\b(?:revers(?:al|ed)|nsf|returned|chargeback|bounced|void(?:ed)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _net_reversal_rows(records: list[dict[str, Any]], *, amount_key: str) -> list[dict[str, Any]]:
+    """Drop reversal / NSF rows and the payment each one cancels (same amount, on or before the reversal date).
+
+    A row is a reversal when its description says so (`REVERSAL_DESC_RE`) or its signed `_signed` value is opposite to
+    the dominant sign of the export. Unmatched reversals are dropped, never counted as extra payments.
+    """
+    pos = sum(1 for r in records if float(r.get("_signed") or 0.0) > 0.01)
+    neg = sum(1 for r in records if float(r.get("_signed") or 0.0) < -0.01)
+    dominant = 1.0 if pos >= neg else -1.0
+    kept: list[dict[str, Any]] = []
+    pending: list[tuple[str, float]] = []
+    for rec in sorted(records, key=lambda r: str(r["entry_date"])):
+        signed = float(rec.get("_signed") or 0.0)
+        amt = float(rec[amount_key])
+        is_rev = bool(rec.get("_reversal_desc")) or (abs(signed) > 0.01 and signed * dominant < 0.0)
+        if is_rev:
+            for idx in range(len(kept) - 1, -1, -1):
+                if abs(float(kept[idx][amount_key]) - amt) <= 0.01:
+                    kept.pop(idx)
+                    break
+            else:
+                # Same-day reversal listed before its payment (descending exports): cancel the next matching payment
+                pending.append((str(rec["entry_date"]), amt))
+            continue
+        match_idx = next(
+            (i for i, (p_dt, p_amt) in enumerate(pending) if p_dt == rec["entry_date"] and abs(p_amt - amt) <= 0.01),
+            None,
+        )
+        if match_idx is not None:
+            pending.pop(match_idx)
+            continue
+        kept.append(rec)
+    for rec in kept:
+        rec.pop("_signed", None)
+        rec.pop("_reversal_desc", None)
+    return kept
 
 
 def _read_bounded_csv_lines(path: Path) -> tuple[str, list[list[str]], str] | None:
@@ -195,12 +237,15 @@ def _col_index(
     candidates: tuple[str, ...],
     *,
     exclude: set[int] | None = None,
+    exact_only: bool = False,
 ) -> int | None:
     skip = exclude or set()
     for cand in candidates:
         for idx, h in enumerate(headers):
             if idx not in skip and h == cand:
                 return idx
+    if exact_only:
+        return None
     for cand in candidates:
         for idx, h in enumerate(headers):
             if idx not in skip and cand in h:
@@ -352,17 +397,19 @@ def parse_mortgage_payment_csv(
             continue
         desc = _scrub_pii_text(raw_desc)
 
-        def _val(col: int | None, row: list[str] = row) -> float:
+        def _sval(col: int | None, row: list[str] = row) -> float:
             if col is None or col >= len(row):
                 return 0.0
             parsed_num = _parse_optional_number(row[col])
-            return abs(parsed_num) if parsed_num is not None else 0.0
+            return parsed_num if parsed_num is not None else 0.0
 
-        p_amt = _val(prin_col)
-        i_amt = _val(int_col)
-        e_amt = _val(esc_col)
-        f_amt = _val(fee_col)
-        tot_amt = _val(total_col)
+        s_tot = _sval(total_col)
+        s_split = _sval(prin_col) + _sval(int_col) + _sval(esc_col) + _sval(fee_col)
+        p_amt = abs(_sval(prin_col))
+        i_amt = abs(_sval(int_col))
+        e_amt = abs(_sval(esc_col))
+        f_amt = abs(_sval(fee_col))
+        tot_amt = abs(s_tot)
         if tot_amt <= 0.01:
             tot_amt = round(p_amt + i_amt + e_amt + f_amt, 2)
         if tot_amt <= 0.01 and (p_amt + i_amt + e_amt) <= 0.01:
@@ -385,9 +432,13 @@ def parse_mortgage_payment_csv(
                 "fee_amount": round(f_amt, 2),
                 "ending_balance": end_bal,
                 "description": desc or f"Mortgage Payment ({dt[:7]})",
+                "_signed": s_tot if abs(s_tot) > 0.01 else s_split,
+                "_reversal_desc": bool(raw_desc and REVERSAL_DESC_RE.search(raw_desc)),
             }
         )
 
+    # Net payment reversals / NSF returns against the payments they cancel instead of counting them as extra payments
+    parsed_rows = _net_reversal_rows(parsed_rows, amount_key="amount_total")
     if not parsed_rows:
         return None
 
@@ -540,6 +591,51 @@ def _resolve_hoa_property_id(
     return _match_hoa_pool(rows)
 
 
+def _reconcile_hoa_entry_type(
+    conn: sqlite3.Connection,
+    *,
+    property_id: str,
+    entry_date: str,
+    external_ref: str,
+    entry_type: str,
+) -> str:
+    """Keep one row per HOA payment across re-imports whose dues/assessment label differs.
+
+    The ledger conflict key includes `entry_type`, so a payment labelled `hoa_assessment` in one export and `hoa_dues`
+    in an overlapping export would otherwise be stored twice. `hoa_assessment` (which needed the charge row to be seen)
+    wins: an existing dues row is relabelled, and a new dues label reuses an existing assessment row.
+    """
+    if entry_type not in {"hoa_dues", "hoa_assessment"}:
+        return entry_type
+    other = "hoa_assessment" if entry_type == "hoa_dues" else "hoa_dues"
+    existing = conn.execute(
+        """
+        SELECT id FROM property_ledger_entries
+        WHERE property_id = ? AND entry_date = ? AND external_ref = ? AND entry_type = ?
+        """,
+        (property_id, entry_date, external_ref, other),
+    ).fetchone()
+    if existing is None:
+        return entry_type
+    if entry_type == "hoa_dues":
+        return "hoa_assessment"
+    already_assessment = conn.execute(
+        """
+        SELECT 1 FROM property_ledger_entries
+        WHERE property_id = ? AND entry_date = ? AND external_ref = ? AND entry_type = 'hoa_assessment'
+        """,
+        (property_id, entry_date, external_ref),
+    ).fetchone()
+    if already_assessment is not None:
+        conn.execute("DELETE FROM property_ledger_entries WHERE id = ?", (existing["id"],))
+    else:
+        conn.execute(
+            "UPDATE property_ledger_entries SET entry_type = 'hoa_assessment' WHERE id = ?",
+            (existing["id"],),
+        )
+    return "hoa_assessment"
+
+
 def parse_hoa_statement_csv(
     path: Path,
     repo: LedgerRepository,
@@ -624,8 +720,10 @@ def parse_hoa_statement_csv(
             parsed_num = _parse_optional_number(row[col])
             return parsed_num if parsed_num is not None else 0.0
 
-        pay_v = abs(_num(pay_col))
-        chg_v = abs(_num(chg_col))
+        pay_s = _num(pay_col)
+        chg_s = _num(chg_col)
+        pay_v = abs(pay_s)
+        chg_v = abs(chg_s)
         amt_v = _num(amt_col)
         bal_v: float | None = None
         if bal_col is not None and bal_col < len(row):
@@ -638,8 +736,11 @@ def parse_hoa_statement_csv(
                 "description": desc,
                 "pay_v": pay_v,
                 "chg_v": chg_v,
+                "pay_s": pay_s,
+                "chg_s": chg_s,
                 "amt_v": amt_v,
                 "ending_balance": bal_v,
+                "reversal_desc": bool(raw_desc and REVERSAL_DESC_RE.search(raw_desc)),
             }
         )
 
@@ -679,10 +780,27 @@ def parse_hoa_statement_csv(
 
     selected_entries: list[dict[str, Any]] = []
     if has_separate_pay_and_chg:
-        pay_rows = [r for r in raw_records if r["pay_v"] > 0.01]
+        # Payment reversals / NSF returns may be posted to the charge column: keep them so they cancel their payment
+        pay_rows = [
+            r
+            for r in raw_records
+            if r["pay_v"] > 0.01 or (r["reversal_desc"] and r["chg_v"] > 0.01 and HOA_PAYMENT_ROW_RE.search(r["description"]))
+        ]
         use_rows = pay_rows if pay_rows else [r for r in raw_records if r["chg_v"] > 0.01]
+        use_rows = _net_reversal_rows(
+            [
+                {
+                    **r,
+                    "_val": round((r["pay_v"] or r["chg_v"]) if pay_rows else r["chg_v"], 2),
+                    "_signed": (r["pay_s"] or -r["chg_s"]) if pay_rows else r["chg_s"],
+                    "_reversal_desc": r["reversal_desc"],
+                }
+                for r in use_rows
+            ],
+            amount_key="_val",
+        )
         for r in use_rows:
-            val = round(r["pay_v"] if pay_rows else r["chg_v"], 2)
+            val = r["_val"]
             is_special = (
                 _matches_special_charge(r["entry_date"], val, r["description"])
                 if pay_rows
@@ -707,9 +825,21 @@ def parse_hoa_statement_csv(
             use_rows = payment_like
         else:
             use_rows = [r for r in raw_records if abs(r["amt_v"] or r["pay_v"] or r["chg_v"]) > 0.01]
+        use_rows = _net_reversal_rows(
+            [
+                {
+                    **r,
+                    "_val": round(abs(r["pay_v"] or r["amt_v"] or r["chg_v"]), 2),
+                    "_signed": r["pay_s"] or r["amt_v"] or r["chg_s"],
+                    "_reversal_desc": r["reversal_desc"],
+                }
+                for r in use_rows
+            ],
+            amount_key="_val",
+        )
 
         for r in use_rows:
-            val = round(abs(r["pay_v"] or r["amt_v"] or r["chg_v"]), 2)
+            val = r["_val"]
             if val <= 0.01:
                 continue
             is_special = (
@@ -775,18 +905,25 @@ def parse_hoa_statement_csv(
     summary["currency"] = eff_ccy
 
     for e in selected_entries:
+        ext_ref = f"hoa:{prop_id}:{e['entry_date']}:{e['amount_total']:.2f}"
         repo.upsert_property_ledger_entry(
             {
                 "property_id": prop_id,
                 "entry_date": e["entry_date"],
                 "period_month": e["entry_date"][:7],
-                "entry_type": e["entry_type"],
+                "entry_type": _reconcile_hoa_entry_type(
+                    conn,
+                    property_id=prop_id,
+                    entry_date=e["entry_date"],
+                    external_ref=ext_ref,
+                    entry_type=e["entry_type"],
+                ),
                 "currency": eff_ccy,
                 "amount_total": e["amount_total"],
                 "ending_balance": e["ending_balance"],
                 "payee": eff_payee,
                 "description": e["description"],
-                "external_ref": f"hoa:{prop_id}:{e['entry_date']}:{e['amount_total']:.2f}",
+                "external_ref": ext_ref,
                 "source": "hoa_csv",
                 "source_document_id": document_id,
             },
@@ -856,10 +993,12 @@ def parse_hoa_statement_text(
         rf"\b(?:Total\s+Amount\s+Due|Amount\s+Due)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
     ]
     amount: float | None = None
-    for pat in candidate_patterns:
+    matched_idx = -1
+    for pat_idx, pat in enumerate(candidate_patterns):
         val = _extract_first_amount(bounded, [pat])
         if val is not None and abs(val) > 0.01:
             amount = val
+            matched_idx = pat_idx
             break
     if amount is None or abs(amount) <= 0.01:
         return None
@@ -881,14 +1020,30 @@ def parse_hoa_statement_text(
     usd_hits = len(re.findall(r"\$|\bUSD\b", bounded))
     ccy = "EUR" if eur_hits > usd_hits else "USD"
 
+    # A statement listing both regular dues and a special assessment yields two entries: dues (primary) + assessment.
+    entry_type = "hoa_assessment" if is_special else "hoa_dues"
+    primary_amount = round(abs(amount), 2)
+    special_extra: float | None = None
+    if special_amt is not None and abs(special_amt) > 0.01 and matched_idx != 2:
+        sa = round(abs(special_amt), 2)
+        # Dues line matched directly; otherwise a paid/due total includes the assessment, so the remainder is dues
+        dues_part = primary_amount if matched_idx == 1 else round(primary_amount - sa, 2)
+        if dues_part > 0.01:
+            entry_type = "hoa_dues"
+            primary_amount = dues_part
+            special_extra = sa
+        else:
+            primary_amount = sa
+
     return (
         "hoa_pdf",
         {
             "record_type": "hoa_statement",
-            "entry_type": "hoa_assessment" if is_special else "hoa_dues",
+            "entry_type": entry_type,
             "entry_date": entry_date,
             "period_month": entry_date[:7],
-            "amount_total": round(abs(amount), 2),
+            "amount_total": primary_amount,
+            "special_assessment_amount": special_extra,
             "currency": ccy,
             "hoa_name": hoa_name,
             "warnings": [],
@@ -937,23 +1092,35 @@ def parse_hoa_statement_pdf(
     eff_payee = summary.get("hoa_name") or (str(prop_row["hoa_name"]) if (prop_row and prop_row["hoa_name"]) else "HOA")
     summary["currency"] = eff_ccy
 
-    repo.upsert_property_ledger_entry(
-        {
-            "property_id": prop_id,
-            "entry_date": summary["entry_date"],
-            "period_month": summary["period_month"],
-            "entry_type": summary["entry_type"],
-            "currency": eff_ccy,
-            "amount_total": summary["amount_total"],
-            "payee": eff_payee,
-            "description": f"HOA {'Special Assessment' if summary['entry_type'] == 'hoa_assessment' else 'Dues'} ({summary['period_month']})",
-            "external_ref": f"hoa:{prop_id}:{summary['entry_date']}:{summary['amount_total']:.2f}",
-            "source": "hoa_pdf",
-            "source_document_id": document_id,
-        },
-        conn=conn,
-    )
-    summary["persisted_entries"] = 1
+    pdf_entries: list[tuple[str, float]] = [(str(summary["entry_type"]), float(summary["amount_total"]))]
+    if summary.get("special_assessment_amount"):
+        pdf_entries.append(("hoa_assessment", float(summary["special_assessment_amount"])))
+    for e_type, e_amt in pdf_entries:
+        ext_ref = f"hoa:{prop_id}:{summary['entry_date']}:{e_amt:.2f}"
+        e_type = _reconcile_hoa_entry_type(
+            conn,
+            property_id=prop_id,
+            entry_date=summary["entry_date"],
+            external_ref=ext_ref,
+            entry_type=e_type,
+        )
+        repo.upsert_property_ledger_entry(
+            {
+                "property_id": prop_id,
+                "entry_date": summary["entry_date"],
+                "period_month": summary["period_month"],
+                "entry_type": e_type,
+                "currency": eff_ccy,
+                "amount_total": e_amt,
+                "payee": eff_payee,
+                "description": f"HOA {'Special Assessment' if e_type == 'hoa_assessment' else 'Dues'} ({summary['period_month']})",
+                "external_ref": ext_ref,
+                "source": "hoa_pdf",
+                "source_document_id": document_id,
+            },
+            conn=conn,
+        )
+    summary["persisted_entries"] = len(pdf_entries)
     summary["matched_property_ids"] = [prop_id]
     return parser_name, summary
 
@@ -998,13 +1165,17 @@ def parse_pm_owner_csv(
 
     used_cols: set[int] = set()
 
-    def _claim(candidates: tuple[str, ...]) -> int | None:
-        idx = _col_index(headers, candidates, exclude=used_cols)
+    def _claim(candidates: tuple[str, ...], *, exact_only: bool = False) -> int | None:
+        idx = _col_index(headers, candidates, exclude=used_cols, exact_only=exact_only)
         if idx is not None:
             used_cols.add(idx)
         return idx
 
-    prop_col = _claim(("property", "property name", "portfolio", "building", "unit"))
+    # Exact header match only: substring matching would claim e.g. 'Property Management Fee' as the property column
+    prop_col = _claim(
+        ("property", "property name", "property address", "portfolio", "building", "unit"),
+        exact_only=True,
+    )
     mo_col = _claim(("month", "period", "statement month", "date"))
     beg_col = _claim(("beginning reserve", "beginning cash", "opening reserve"))
     end_col = _claim(("ending reserve", "ending cash", "closing reserve"))
