@@ -26,6 +26,8 @@
 
 ### 2.1 Model + App Tools (Implemented Incrementally Across Phases 1–5)
 
+- **Live profile freshness:** Every model-facing tool that reads `runtime.profile` or builds `runtime.orchestrator` (including `analyze_tax_loss_harvesting`, `simulate_tax_plan`, `simulate_working_years_plan`, `simulate_retirement_drawdown`, and `sync_sources`) first calls `reload_live_profile_if_changed()`, outside `_lifecycle_lock`, so external `profile.yaml` edits apply without restarting the server.
+
 #### `open_financial_dashboard`
 - **Phase:** 1
 - **Arguments:** `tab: str = "overview"`, `currency: str | None = None`
