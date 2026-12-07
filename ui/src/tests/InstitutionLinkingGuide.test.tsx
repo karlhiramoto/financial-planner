@@ -8,20 +8,8 @@ import {
   getInstitutionLinkingGuide,
   normalizeInstitutionSlugPreview,
 } from '../components/institutionGuides';
-import { ConnectionsPayload, HostBridge } from '../types';
-
-function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
-  return {
-    canMessage: true,
-    canUpdateContext: true,
-    canOpenLinks: true,
-    callServerTool: vi.fn(async () => ({})),
-    sendMessage: vi.fn(async () => undefined),
-    updateModelContext: vi.fn(async () => undefined),
-    openLink: vi.fn(async () => undefined),
-    ...overrides,
-  };
-}
+import { ConnectionsPayload } from '../types';
+import { makeBridge } from './fixtures';
 
 function makeConnections(overrides: Partial<ConnectionsPayload> = {}): ConnectionsPayload {
   return {

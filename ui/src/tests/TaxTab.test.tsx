@@ -6,7 +6,7 @@ import {
   TaxTab,
   TaxTabFilters,
 } from '../components/TaxTab';
-import { HostBridge } from '../types';
+import { makeBridge } from './fixtures';
 
 const DEFAULT_FILTERS: TaxTabFilters = {
   min_loss_usd: 500,
@@ -271,19 +271,6 @@ const SAMPLE_TAX_PLAN: TaxPlanSimulation = {
   advisory_disclaimer:
     'Deterministic tax planning estimates only; confirm wash-sale and cross-border filings with a qualified CPA.',
 };
-
-function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
-  return {
-    canMessage: true,
-    canUpdateContext: true,
-    canOpenLinks: true,
-    callServerTool: vi.fn(async () => ({})),
-    sendMessage: vi.fn(async () => {}),
-    updateModelContext: vi.fn(async () => {}),
-    openLink: vi.fn(async () => {}),
-    ...overrides,
-  };
-}
 
 describe('TaxTab', () => {
   it('renders loading placeholder when both tlh and taxPlan are null', () => {
