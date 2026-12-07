@@ -1655,6 +1655,7 @@ def create_server(
         tax_residency_pack: str | None = None,
     ) -> dict[str, Any]:
         """Scan open taxable lots for read-only TLH opportunities with US §1091 and Spain ±2m wash-sale checks."""
+        runtime.reload_live_profile_if_changed()
         validated_min_loss_usd = _parse_non_negative_float(min_loss_usd, field="min_loss_usd", default=500.0)
         validated_min_loss_pct = _parse_non_negative_float(
             min_loss_pct, field="min_loss_pct", default=5.0, max_value=100.0
@@ -1675,6 +1676,7 @@ def create_server(
         tax_residency_pack: str | None = None,
     ) -> dict[str, Any]:
         """Simulate YTD realized gains, gain harvesting, Roth ladder, asset location audit, and cross-border watchpoints."""
+        runtime.reload_live_profile_if_changed()
         validated_year = _parse_optional_tax_year(tax_year)
         validated_roth = _parse_non_negative_float(roth_conversion_usd, field="roth_conversion_usd", default=0.0)
         validated_gain = _parse_non_negative_float(
@@ -2261,6 +2263,7 @@ def create_server(
         extra_mortgage_usd: float = 0.0,
     ) -> dict[str, Any]:
         """Simulate surplus waterfall, mortgage paydown vs. invest NPV, RSU diversification, and FI/Coast-FI trajectory."""
+        runtime.reload_live_profile_if_changed()
         return compute_working_years_plan(
             runtime.repo,
             runtime.profile,
@@ -2281,6 +2284,7 @@ def create_server(
         fx_stress_pct: float = 0.0,
     ) -> dict[str, Any]:
         """Run seeded Monte Carlo retirement drawdown with rental mortgage payoff step-ups, age-73 RMDs, and stress tests."""
+        runtime.reload_live_profile_if_changed()
         pa = runtime.profile.planning_assumptions
         return compute_retirement_drawdown(
             runtime.repo,
@@ -2298,6 +2302,7 @@ def create_server(
     @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
     def get_connections_status(country: str | None = None) -> dict[str, Any]:
         """List configured financial institutions, linked Google Drive folders, freshness, and consent status."""
+        runtime.reload_live_profile_if_changed()
         return _build_connections_payload(country=country)
 
     @mcp.tool(name="sync_sources", title="Sync Financial Sources (On-Demand)")
@@ -2309,6 +2314,7 @@ def create_server(
     ) -> dict[str, Any]:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
         with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
             runtime._active_sync_count += 1
             mode_demo = runtime.demo
             start_epoch = runtime._restore_epoch[mode_demo]
@@ -3824,10 +3830,12 @@ def create_server(
                     f"institutions still exist ({', '.join(other_plaid[:5])}). Uncheck 'Also delete credentials' "
                     "or remove those institutions first."
                 )
-        if delete_credentials and clean_id == "gdrive_oauth" and runtime.profile.gdrive_folders:
-            raise ValueError(
-                "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
-            )
+        if delete_credentials and clean_id == "gdrive_oauth":
+            runtime.reload_live_profile_if_changed()
+            if runtime.profile.gdrive_folders:
+                raise ValueError(
+                    "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
+                )
 
         # M7: Clear per-institution session_id BEFORE committing DB deletion so re-creating the slug
         # never silently inherits an old session (and track honestly whether session cleanup succeeded).
@@ -3882,6 +3890,7 @@ def create_server(
         currency: str | None = None,
     ) -> dict[str, Any]:
         """Update sync-safe account nickname, classification, institution, or net-worth inclusion from the UI."""
+        runtime.reload_live_profile_if_changed()
         if include_in_net_worth is not None and not isinstance(include_in_net_worth, bool):
             raise ValueError("include_in_net_worth must be a boolean.")
         if not isinstance(reset_overrides, bool):
@@ -5050,6 +5059,7 @@ def create_server(
         *,
         persist_snapshot: bool = False,
     ) -> dict[str, Any]:
+        runtime.reload_live_profile_if_changed()
         req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         return {

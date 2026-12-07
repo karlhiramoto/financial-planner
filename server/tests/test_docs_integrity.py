@@ -7,6 +7,8 @@ import importlib.util
 import re
 from pathlib import Path
 
+import yaml
+
 from financial_planner.main import SERVER_API_VERSION, create_server
 from financial_planner.secrets import MemorySecretStore
 
@@ -99,3 +101,107 @@ def test_readonly_guard_local_safe_tools_matches_server(tmp_path: Path) -> None:
     assert not missing, f"Registered MCP tools missing from hooks/readonly_guard.py allow/gate sets: {missing}"
     assert not extra, f"Stale entries in hooks/readonly_guard.py allow/gate sets not registered by server: {extra}"
     assert local_known == registered
+
+
+def test_dependabot_config_covers_all_repo_ecosystems_on_weekend_schedule() -> None:
+    config_path = REPO_ROOT / ".github" / "dependabot.yml"
+    assert config_path.is_file(), "Missing .github/dependabot.yml"
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    assert data.get("version") == 2
+
+    updates = data.get("updates")
+    assert isinstance(updates, list) and updates
+
+    by_key: dict[tuple[str, str], dict[str, object]] = {}
+    for entry in updates:
+        assert isinstance(entry, dict)
+        eco = entry.get("package-ecosystem")
+        directory = entry.get("directory")
+        assert isinstance(eco, str) and isinstance(directory, str)
+        key = (eco, directory)
+        assert key not in by_key, f"Duplicate Dependabot entry: {key}"
+        by_key[key] = entry
+
+    expected_manifests: dict[tuple[str, str], tuple[str, ...]] = {
+        ("uv", "/server"): ("pyproject.toml", "uv.lock"),
+        ("npm", "/ui"): ("package.json", "package-lock.json"),
+        ("github-actions", "/"): (".github/workflows/ci.yml",),
+    }
+    assert set(by_key) == set(expected_manifests)
+
+    for (eco, directory), manifests in expected_manifests.items():
+        entry = by_key[(eco, directory)]
+        rel_dir = directory.lstrip("/")
+        base_dir = REPO_ROOT / rel_dir if rel_dir else REPO_ROOT
+        assert base_dir.is_dir(), f"Dependabot directory does not exist: {directory}"
+        for manifest in manifests:
+            assert (base_dir / manifest).is_file(), f"Missing manifest {manifest} in {directory}"
+
+        schedule = entry.get("schedule")
+        assert isinstance(schedule, dict)
+        assert schedule.get("interval") == "weekly"
+        assert schedule.get("day") == "saturday"
+        assert schedule.get("time") == "03:00"
+        assert schedule.get("timezone") == "UTC"
+
+        cooldown = entry.get("cooldown")
+        assert isinstance(cooldown, dict)
+        default_days = cooldown.get("default-days")
+        assert isinstance(default_days, int) and not isinstance(default_days, bool) and default_days >= 1
+        if eco == "github-actions":
+            # GitHub rejects semver-*-days cooldown keys on non-SemVer ecosystems like github-actions.
+            forbidden_keys = {"semver-major-days", "semver-minor-days", "semver-patch-days"}
+            assert forbidden_keys.isdisjoint(cooldown.keys())
+        else:
+            for key_name in ("semver-major-days", "semver-minor-days", "semver-patch-days"):
+                val = cooldown.get(key_name)
+                assert isinstance(val, int) and not isinstance(val, bool) and val >= 1, (
+                    f"{eco} missing positive {key_name}"
+                )
+
+        limit = entry.get("open-pull-requests-limit")
+        assert isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
+
+        commit_msg = entry.get("commit-message")
+        assert isinstance(commit_msg, dict)
+        assert isinstance(commit_msg.get("prefix"), str) and commit_msg["prefix"].strip()
+        assert commit_msg.get("include") == "scope"
+
+        groups = entry.get("groups")
+        assert isinstance(groups, dict) and groups
+        seen_dep_types: set[str] = set()
+        for group_name, group_cfg in groups.items():
+            assert isinstance(group_name, str) and group_name.strip()
+            assert isinstance(group_cfg, dict)
+            assert group_cfg.get("applies-to") == "version-updates"
+            patterns = group_cfg.get("patterns")
+            assert isinstance(patterns, list) and patterns
+            update_types = group_cfg.get("update-types")
+            assert isinstance(update_types, list) and set(update_types) == {"minor", "patch"}
+            dep_type = group_cfg.get("dependency-type")
+            if eco == "github-actions":
+                assert dep_type is None, "github-actions does not support dependency-type grouping"
+            elif dep_type is not None:
+                assert dep_type in {"production", "development"}
+                seen_dep_types.add(dep_type)
+        if eco == "npm":
+            assert seen_dep_types == {"production", "development"}
+
+
+def test_claude_code_review_workflow_skips_dependabot_prs() -> None:
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "claude-code-review.yml"
+    assert workflow_path.is_file()
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    review_job = data["jobs"]["review"]
+    condition = review_job.get("if", "")
+    assert isinstance(condition, str)
+    assert "||" not in condition
+    clauses = {part.strip() for part in condition.split("&&")}
+    assert {
+        "github.event.pull_request.draft == false",
+        "github.event.pull_request.head.repo.full_name == github.repository",
+        "github.actor != 'dependabot[bot]'",
+        "github.event.pull_request.user.login != 'dependabot[bot]'",
+    } <= clauses
