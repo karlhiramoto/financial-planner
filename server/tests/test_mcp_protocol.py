@@ -2738,8 +2738,11 @@ async def test_import_sheets_bootstrap_row_warnings_targets_last_and_demo_source
 
 async def test_ingestion_and_reviewed_holding_auto_unblock_prices(tmp_path: Path) -> None:
     """ingest_documents, record_parsed_statement, and import_sheets_bootstrap auto-unblock unpriced holdings via market_data_global."""
+    from datetime import datetime, timezone
+
     from financial_planner.connectors.market_data import MarketDataConnector
 
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     quoted: list[str] = []
     md_mock = MarketDataConnector(
         benchmarks=["^GSPC"],
@@ -2752,7 +2755,7 @@ async def test_ingestion_and_reviewed_holding_auto_unblock_prices(tmp_path: Path
         secret_store=MemorySecretStore(),
         connector_overrides=[md_mock],
     )
-    runtime.live_repo.upsert_fx_rate("2026-12-07", "EUR", "USD", 1.10, "test")
+    runtime.live_repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
 
     # 1. ingest_documents with an unpriced broker CSV automatically quotes VTWO and updates Net Worth
     csv_path = runtime.imports_dir / "unpriced_positions.csv"
@@ -2795,7 +2798,7 @@ async def test_ingestion_and_reviewed_holding_auto_unblock_prices(tmp_path: Path
                 "payload": {
                     "account_id": acct_id,
                     "ticker": "IWM",
-                    "as_of_date": "2026-12-07",
+                    "as_of_date": today_str,
                     "quantity": 5.0,
                     "currency": "USD",
                 },
@@ -2828,5 +2831,257 @@ async def test_ingestion_and_reviewed_holding_auto_unblock_prices(tmp_path: Path
     assert quoted == ["VEA"]
     latest_after_boot = {h["normalized_ticker"]: h for h in runtime.live_repo.list_latest_holdings()}
     assert latest_after_boot["VEA"]["market_value_usd"] == pytest.approx(1040.0)
+
+
+async def test_post_write_price_unblock_lifecycle_demo_scoping_and_recommit_regressions(tmp_path: Path) -> None:
+    """PR #33 deep-review MCP regressions: async lifecycle lock, Demo Mode zero-network guard, record_parsed_statement summary refresh & re-commit, reprocessed needs_review scoping, and offline bootstrap warning merge."""
+    import asyncio
+    from datetime import datetime, timezone
+    from typing import Any
+
+    from financial_planner.connectors.market_data import MarketDataConnector
+
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    # 1. Lifecycle concurrency guard: switch_data_mode / load_demo_data blocked while ingest_documents awaits Yahoo!
+    in_flight = asyncio.Event()
+    release_quote = asyncio.Event()
+
+    class _SlowMdConnector:
+        connector_type = "market_data"
+        uses_live_network = False
+
+        async def check_health(self, institution: dict) -> Any:
+            from financial_planner.connectors.base import HealthStatus
+
+            return HealthStatus(institution_id=institution["id"], ok=True, has_credentials=True)
+
+        async def sync(self, institution: dict, repo: Any, force: bool = False) -> Any:
+            del institution, repo, force
+            raise AssertionError("Expected targeted resolve_unpriced_holdings")
+
+        async def resolve_unpriced_holdings(
+            self,
+            institution: dict,
+            repo: Any,
+            *,
+            unpriced_holdings: list[dict[str, Any]],
+            fallback_prices: Any = None,
+        ) -> Any:
+            in_flight.set()
+            await release_quote.wait()
+            inner = MarketDataConnector(price_fetcher=lambda s: {"VTWO": 115.0, "IWM": 225.0, "EURUSD=X": 1.10}.get(s))
+            return await inner.resolve_unpriced_holdings(
+                institution,
+                repo,
+                unpriced_holdings=unpriced_holdings,
+                fallback_prices=fallback_prices,
+            )
+
+    mcp, runtime = create_server(
+        data_dir=tmp_path / "live_case",
+        demo=False,
+        secret_store=MemorySecretStore(),
+        connector_overrides=[_SlowMdConnector()],
+    )
+    runtime.live_repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+
+    # Pre-seed an unrelated unpriced holding in the same account to prove exact doc-scoped targeting!
+    runtime.live_repo.upsert_institution(
+        {"id": "statement_imports", "name": "Statement Imports", "connector_type": "browser_fallback", "country_group": "GLOBAL"}
+    )
+    runtime.live_repo.upsert_account(
+        {"id": "demo_broker", "institution_id": "statement_imports", "name": "Demo Broker", "account_type": "taxable", "currency": "USD"}
+    )
+    runtime.live_repo.upsert_holding(
+        {
+            "account_id": "demo_broker", "as_of_date": today_str, "ticker": "UNRELATED", "normalized_ticker": "UNRELATED",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "manual",
+        }
+    )
+
+    csv_path = runtime.imports_dir / "slow_positions.csv"
+    csv_path.write_text("Ticker,Currency,Category,Quantity,Price,Account\nVTWO,USD,Small Cap,10,0,demo_broker\n", encoding="utf-8")
+
+    ingest_task = asyncio.create_task(
+        mcp.call_tool(
+            "ingest_documents",
+            {"source": "local_import", "manifest": [{"local_path": str(csv_path), "filename": csv_path.name}]},
+        )
+    )
+    await asyncio.wait_for(in_flight.wait(), timeout=5.0)
+    with pytest.raises(Exception, match="in progress"):
+        await mcp.call_tool("switch_data_mode", {"mode": "demo"})
+    with pytest.raises(Exception, match="in progress"):
+        await mcp.call_tool("load_demo_data", {"reset": False})
+    release_quote.set()
+    ing_res = (await ingest_task).structured_content
+    assert ing_res["price_resolution"]["holdings_updated"] == 1
+    latest_live = {h["normalized_ticker"]: h for h in runtime.live_repo.list_latest_holdings() if h["account_id"] == "demo_broker"}
+    assert latest_live["VTWO"]["market_value_usd"] == pytest.approx(1150.0)
+    # Unrelated pre-existing unpriced holding in the same account MUST NOT be touched!
+    assert latest_live["UNRELATED"]["market_price_local"] == 0.0
+
+    # 2. record_parsed_statement(holding_snapshot): re-committing an already-unpriced key enters scope,
+    #    refreshes res["summary"]["market_value_local"] and extracted_summary_json, and rejects negative prices!
+    in_flight.clear()
+    release_quote.set()
+    runtime.live_repo.upsert_holding(
+        {
+            "account_id": "demo_broker", "as_of_date": today_str, "ticker": "IWM", "normalized_ticker": "IWM",
+            "asset_category": "Small Cap", "currency": "USD", "quantity": 4.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "manual",
+        }
+    )
+    doc_id = runtime.live_repo.record_ingested_document(
+        {
+            "source_type": "local_import",
+            "filename": "recommit_iwm.txt",
+            "file_hash_sha256": "b" * 64,
+            "status": "needs_review",
+        }
+    )
+    rec = (
+        await mcp.call_tool(
+            "record_parsed_statement",
+            {
+                "document_id": doc_id,
+                "record_type": "holding_snapshot",
+                "payload": {
+                    "account_id": "demo_broker",
+                    "ticker": "IWM",
+                    "as_of_date": today_str,
+                    "quantity": 4.0,
+                    "currency": "USD",
+                },
+            },
+        )
+    ).structured_content
+    assert rec["price_resolution"]["holdings_updated"] == 1
+    assert rec["summary"]["market_value_local"] == pytest.approx(900.0)
+    assert rec["summary"]["market_price_local"] == pytest.approx(225.0)
+    with runtime.live_repo.connect() as conn:
+        stored_sum = json.loads(
+            conn.execute("SELECT extracted_summary_json FROM ingested_documents WHERE id = ?", (doc_id,)).fetchone()[0]
+        )
+    assert stored_sum["market_value_local"] == pytest.approx(900.0)
+
+    # Negative price on holding_snapshot still raises ValueError
+    with pytest.raises(Exception, match="between"):
+        await mcp.call_tool(
+            "record_parsed_statement",
+            {
+                "document_id": doc_id,
+                "record_type": "holding_snapshot",
+                "payload": {
+                    "account_id": "demo_broker",
+                    "ticker": "IWM",
+                    "as_of_date": today_str,
+                    "quantity": 4.0,
+                    "market_price_local": -10.0,
+                },
+            },
+        )
+
+    # 3. Reprocessed needs_review document (doc_id <= max_doc_id_before) still resolves unpriced holding!
+    reproc_csv = runtime.imports_dir / "reproc_vtwo.csv"
+    reproc_csv.write_text("Ticker,Currency,Category,Quantity,Price,Account\nVTWO,USD,Small Cap,8,0,demo_broker\n", encoding="utf-8")
+    import hashlib
+
+    reproc_hash = hashlib.sha256(reproc_csv.read_bytes()).hexdigest()
+    # Record a pre-existing needs_review doc with an older id, then create a newer doc so existing_id < max_doc_id_before
+    older_doc_id = runtime.live_repo.record_ingested_document(
+        {
+            "source_type": "local_import",
+            "filename": reproc_csv.name,
+            "file_hash_sha256": reproc_hash,
+            "status": "needs_review",
+        }
+    )
+    newer_doc_id = runtime.live_repo.record_ingested_document(
+        {
+            "source_type": "local_import",
+            "filename": "later_dummy.pdf",
+            "file_hash_sha256": "c" * 64,
+            "status": "parsed",
+        }
+    )
+    assert older_doc_id < newer_doc_id
+    # Put VTWO back to 0 so it's in pre_unpriced_keys before reprocess
+    runtime.live_repo.upsert_holding(
+        {
+            "account_id": "demo_broker", "as_of_date": today_str, "ticker": "VTWO", "normalized_ticker": "VTWO",
+            "asset_category": "Small Cap", "currency": "USD", "quantity": 8.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    reproc_res = (
+        await mcp.call_tool(
+            "ingest_documents",
+            {
+                "source": "local_import",
+                "manifest": [{"local_path": str(reproc_csv), "filename": reproc_csv.name}],
+                "reprocess_needs_review": True,
+            },
+        )
+    ).structured_content
+    assert reproc_res["parsed"] == 1
+    assert reproc_res["price_resolution"]["holdings_updated"] == 1
+    assert {h["normalized_ticker"]: h["market_price_local"] for h in runtime.live_repo.list_latest_holdings() if h["account_id"] == "demo_broker"}["VTWO"] == pytest.approx(115.0)
+
+    # 4. Disabled market_data_global during import_sheets_bootstrap falls back offline & merges warnings
+    with runtime.live_repo.connect() as conn:
+        conn.execute("UPDATE institutions SET enabled = 0 WHERE id = 'market_data_global'")
+    tmoap_json = runtime.imports_dir / "tmoap_offline.json"
+    tmoap_json.write_text(
+        json.dumps(
+            [
+                ["Stock / ETF Ticker Symbol", "Currency", "Investment Category", "Quantity of Units", "Cost Base", "Market Value (from Google Finance)", "Market Value (MANUAL INPUT)"],
+                ["VTWO", "USD", "Small Cap", "5", "400.00", "0.00", ""],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    boot_off = (await mcp.call_tool("import_sheets_bootstrap", {"tmoap_json_path": str(tmoap_json)})).structured_content
+    assert boot_off["price_resolution"]["source"] == "last_known_price"
+    assert boot_off["price_resolution"]["holdings_updated"] == 1
+    assert any("fell back to last known price" in w for w in boot_off.get("warnings", []))
+
+    # 5. Demo Mode with default live MarketDataConnector MUST NEVER make outbound Yahoo network calls
+    mcp_demo, runtime_demo = create_server(
+        data_dir=tmp_path / "demo_case",
+        demo=True,
+        secret_store=MemorySecretStore(),
+    )
+    demo_acct = runtime_demo.repo.list_accounts()[0]["id"]
+    demo_doc_id = runtime_demo.repo.record_ingested_document(
+        {
+            "source_type": "local_import",
+            "filename": "demo_unpriced.txt",
+            "file_hash_sha256": "d" * 64,
+            "status": "needs_review",
+        }
+    )
+    # Without connector_overrides, default MarketDataConnector.uses_live_network is True -> Demo Mode MUST run offline fallback!
+    demo_rec = (
+        await mcp_demo.call_tool(
+            "record_parsed_statement",
+            {
+                "document_id": demo_doc_id,
+                "record_type": "holding_snapshot",
+                "payload": {
+                    "account_id": demo_acct,
+                    "ticker": "VTI",
+                    "as_of_date": today_str,
+                    "quantity": 2.0,
+                    "currency": "USD",
+                },
+            },
+        )
+    ).structured_content
+    assert demo_rec["price_resolution"]["source"] == "last_known_price"
+    assert any("demo mode offline fallback" in w for w in demo_rec["price_resolution"]["warnings"])
+
 
 

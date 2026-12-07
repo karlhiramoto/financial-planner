@@ -1696,3 +1696,170 @@ async def test_plaid_foreign_stock_currency_and_raw_asset_class_reset_to_auto(tm
 
     repo.set_ticker_category("912828XY9", "Short Duration")
     assert repo.delete_ticker_category("912828XY9", reclassify=True)["new_category"] == "US Fixed Income"
+
+
+@pytest.mark.asyncio
+async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale_cleanup(tmp_path: Path) -> None:
+    """Unpriced Plaid holdings skip residual-cash inference (no double-count after market_data), and same-day partial/full sales clean up 'market_data'-tagged rows."""
+    from datetime import datetime, timezone
+
+    from financial_planner.connectors.base import SyncOrchestrator
+    from financial_planner.connectors.market_data import MarketDataConnector
+    from financial_planner.engines.net_worth import compute_net_worth_summary
+    from financial_planner.profile import load_profile
+
+    repo = LedgerRepository(tmp_path / "plaid_unpriced.db")
+    profile = load_profile(tmp_path)
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
+    secrets.set_secret(SHARED_PLAID_SECRET_ID, "secret", SYNTH_PROD_SECRET)
+    inst_id = "plaid_inv"
+    secrets.set_secret(inst_id, "access_token", SYNTH_ACCESS_TOKEN)
+    repo.upsert_institution(
+        {
+            "id": "market_data_global",
+            "name": "Market Data",
+            "connector_type": "market_data",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": inst_id,
+            "name": "Plaid Broker",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "config_json": json.dumps({"environment": "production"}),
+        }
+    )
+
+    stage = {"step": 1}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "p_inv_1",
+                            "name": "Brokerage",
+                            "type": "investment",
+                            "subtype": "brokerage",
+                            "balances": {"current": 2500.0, "iso_currency_code": "USD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": f"c{stage['step']}", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            if stage["step"] == 1:
+                # Two unpriced holdings, NO cash-equivalent security -> must NOT dump $2500 into balance_local!
+                return _json_response(
+                    {
+                        "securities": [
+                            {"security_id": "s_vti", "ticker_symbol": "VTI", "name": "Vanguard Total", "type": "etf", "iso_currency_code": "USD"},
+                            {"security_id": "s_vxus", "ticker_symbol": "VXUS", "name": "Vanguard Intl", "type": "etf", "iso_currency_code": "USD"},
+                        ],
+                        "holdings": [
+                            {"account_id": "p_inv_1", "security_id": "s_vti", "quantity": 5, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"},
+                            {"account_id": "p_inv_1", "security_id": "s_vxus", "quantity": 10, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"},
+                        ],
+                    }
+                )
+            if stage["step"] == 2:
+                # Partial same-day sale: VXUS sold, only VTI remains
+                return _json_response(
+                    {
+                        "securities": [
+                            {"security_id": "s_vti", "ticker_symbol": "VTI", "name": "Vanguard Total", "type": "etf", "iso_currency_code": "USD"},
+                        ],
+                        "holdings": [
+                            {"account_id": "p_inv_1", "security_id": "s_vti", "quantity": 5, "institution_price": 300.0, "institution_value": 1500.0, "iso_currency_code": "USD"},
+                        ],
+                    }
+                )
+            # Step 3: Full same-day liquidation to cash (0 non-cash holdings)
+            return _json_response(
+                {
+                    "securities": [
+                        {"security_id": "s_usd", "ticker_symbol": "CUR:USD", "name": "US Dollar", "type": "cash", "is_cash_equivalent": True, "iso_currency_code": "USD"},
+                    ],
+                    "holdings": [
+                        {"account_id": "p_inv_1", "security_id": "s_usd", "quantity": 2500, "institution_price": 1.0, "institution_value": 2500.0, "iso_currency_code": "USD"},
+                    ],
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    plaid_conn = PlaidConnector(secrets, http_transport=httpx.MockTransport(handler))
+    md_conn = MarketDataConnector(
+        benchmarks=["^GSPC"],
+        price_fetcher=lambda s: {"VTI": 300.0, "VXUS": 100.0, "EURUSD=X": 1.10}.get(s),
+        benchmark_fetcher=lambda _: [],
+    )
+    orch = SyncOrchestrator(repo, profile, connectors={"plaid": plaid_conn, "market_data": md_conn})
+
+    # Step 1: Sync + auto-unblock -> balance_local must be 0.0 (not 2500.0!) so Net Worth == $2,500 (not $5,000!)
+    res1 = await orch.run_sync(institution_ids=[inst_id], force=True)
+    assert res1["overall_status"] == "ok"
+    acct = repo.list_accounts()[0]
+    assert acct["balance_local"] == pytest.approx(0.0)
+    nw1 = compute_net_worth_summary(repo)
+    assert nw1["totals"]["brokers_usd"] == pytest.approx(2500.0, abs=0.05)
+
+    # Step 2: Same-day partial sale of 'market_data'-retagged VXUS must delete VXUS (no ghost!)
+    stage["step"] = 2
+    res2 = await plaid_conn.sync(repo.get_institution(inst_id) or {}, repo, force=True)
+    assert res2.status == "ok"
+    assert {h["normalized_ticker"] for h in repo.list_latest_holdings()} == {"VTI"}
+
+    # Step 3: Same-day full liquidation of 'market_data'-retagged VTI must leave zero open non-cash positions
+    stage["step"] = 3
+    res3 = await plaid_conn.sync(repo.get_institution(inst_id) or {}, repo, force=True)
+    assert res3.status == "ok"
+    assert repo.list_latest_holdings() == []
+
+    # Step 4 (Loop 2 regression): worthless $0.00 option alongside priced equity + uninvested cash MUST preserve residual cash!
+    def opt_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "p_inv_1",
+                            "name": "Brokerage",
+                            "type": "investment",
+                            "subtype": "brokerage",
+                            "balances": {"current": 3500.0, "iso_currency_code": "USD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": "c4", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            return _json_response(
+                {
+                    "securities": [
+                        {"security_id": "s_vti", "ticker_symbol": "VTI", "name": "Vanguard Total", "type": "etf", "iso_currency_code": "USD"},
+                        {"security_id": "s_opt", "ticker_symbol": "AAPL260116C00200000", "name": "AAPL Jan Call", "type": "derivative", "iso_currency_code": "USD"},
+                    ],
+                    "holdings": [
+                        {"account_id": "p_inv_1", "security_id": "s_vti", "quantity": 10, "institution_price": 300.0, "institution_value": 3000.0, "iso_currency_code": "USD"},
+                        {"account_id": "p_inv_1", "security_id": "s_opt", "quantity": 1, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"},
+                    ],
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    res4 = await PlaidConnector(secrets, http_transport=httpx.MockTransport(opt_handler)).sync(
+        repo.get_institution(inst_id) or {}, repo, force=True
+    )
+    assert res4.status == "ok"
+    assert repo.list_accounts()[0]["balance_local"] == pytest.approx(500.0)
+
