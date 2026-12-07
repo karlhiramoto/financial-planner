@@ -32,7 +32,7 @@ ALLOWED_CONNECTOR_TYPES: frozenset[str] = frozenset(
     }
 )
 
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}\Z")
 
 ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     "enable_banking": frozenset(
@@ -61,11 +61,11 @@ RESERVED_SHARED_CREDENTIAL_SLUGS: frozenset[str] = frozenset(
 ALLOWED_PORTAL_PARSER_HINTS: frozenset[str] = frozenset(
     {"auto", "appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement", "tax_doc_pdf"}
 )
-PORTAL_COUNTRY_GROUP_RE = re.compile(r"^[A-Z0-9_-]{2,16}$")
+PORTAL_COUNTRY_GROUP_RE = re.compile(r"^[A-Z0-9_-]{2,16}\Z")
 
 
 def validate_portal_url(url: object) -> str | None:
-    """Return a cleaned http(s) property-portal URL, `None` for blank input, or raise `ValueError`."""
+    """Return a cleaned http(s) institution or property-portal URL, `None` for blank input, or raise `ValueError`."""
     if url is None:
         return None
     if not isinstance(url, str):

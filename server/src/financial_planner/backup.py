@@ -1317,8 +1317,8 @@ def build_credential_setup_checklist(
                 encrypted_keys_set=enc_set,
             )
         )
-        has_standalone_gd = target_secrets.has_secret("gdrive_oauth", "token_json")
-        gd_was_on_source = (source_map or {}).get("gdrive_oauth:token_json") is True
+        has_standalone_gd = target_secrets.has_secret(SHARED_GDRIVE_OAUTH_SLUG, "token_json")
+        gd_was_on_source = (source_map or {}).get(f"{SHARED_GDRIVE_OAUTH_SLUG}:token_json") is True
         items.append(
             _make_checklist_item(
                 scope="shared",
@@ -1367,7 +1367,7 @@ def collect_exportable_credentials(
         for f in ("client_id", "secret", "sandbox_secret"):
             _add(SHARED_PLAID_SECRET_ID, f)
     if has_gdrive:
-        _add("gdrive_oauth", "token_json")
+        _add(SHARED_GDRIVE_OAUTH_SLUG, "token_json")
 
     for inst in institutions:
         iid = str(inst["id"])

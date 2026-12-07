@@ -32,6 +32,17 @@ def test_modules_share_portal_url_validator(module: object) -> None:
     assert module._validate_portal_url is connector_config.validate_portal_url  # type: ignore[attr-defined]
 
 
+def test_backup_reexports_shared_gdrive_oauth_slug() -> None:
+    assert backup.SHARED_GDRIVE_OAUTH_SLUG is connector_config.SHARED_GDRIVE_OAUTH_SLUG
+
+
+def test_slug_and_country_group_regexes_reject_trailing_newline() -> None:
+    assert connector_config.SLUG_RE.match("my_slug") is not None
+    assert connector_config.SLUG_RE.match("my_slug\n") is None
+    assert connector_config.PORTAL_COUNTRY_GROUP_RE.match("US") is not None
+    assert connector_config.PORTAL_COUNTRY_GROUP_RE.match("US\n") is None
+
+
 def test_every_connector_type_has_a_config_key_allowlist() -> None:
     assert set(connector_config.ALLOWED_CONFIG_KEYS_BY_CONNECTOR) == set(connector_config.ALLOWED_CONNECTOR_TYPES)
 
@@ -56,6 +67,8 @@ def test_validate_portal_url_accepts(raw: str | None, expected: str | None) -> N
         "ftp://portal.example.invalid",
         "https://",
         "https://user:pw@portal.example.invalid",
+        "https://user@portal.example.invalid",
+        "https://:pw@portal.example.invalid",
         "https://portal.example.invalid/a b",
         "https://portal.example.invalid/\x7f",
         "https://portal.example.invalid/" + "a" * 2048,
