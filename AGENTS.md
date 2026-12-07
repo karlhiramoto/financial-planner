@@ -11,7 +11,7 @@
    - Any upstream official broker MCP client (IBKR, Robinhood, Schwab) MUST connect strictly **on demand** (never at startup) and enforce a **read-only tool allowlist**.
    - [`hooks/readonly_guard.py`](./hooks/readonly_guard.py) (registered in [`hooks.json`](./hooks.json)) MUST hard-`deny` any trade/order/transfer/payment tool call and `force_ask` any `gsheets mutate` or `gdrive mutate` shell call.
 2. **Open-Source Zero-Leak Privacy:**
-   - **Never** commit real user account names, balances, property addresses, spreadsheet IDs, Google Drive folder IDs, emails, API keys, `.db`, `.env`, `.pem`, `.pdf`, or personal `profile.yaml` into git.
+   - **Never** commit real user account names, balances, property addresses, spreadsheet IDs, Google Drive folder IDs, emails, OS user home paths, API keys, tokens, `.db`, `.env`, `.pem`, `.pdf`, or personal `profile.yaml` into git.
    - All personal state lives strictly outside the repo in `${PLUGIN_DATA}` (`profile.yaml`, `ledger.db`, `imports/`).
    - All API tokens, OAuth refresh tokens, and private keys live strictly in the OS Keyring via `financial_planner.secrets` (`keyring`).
    - All tests and demo mode (`--demo`) use strictly anonymized synthetic fixtures.
@@ -44,7 +44,7 @@ Read the relevant spec(s) before designing, implementing, or rebuilding any comp
 ```text
 financial-planner/
 ├── AGENTS.md                   # This file (Master rebuild & contributor guide)
-├── CLAUDE.md                   # Claude Code / automated PR review instructions
+├── CLAUDE.md                   # Claude Code-only notes (imports this file)
 ├── REVIEW_CHECKLIST.md         # Living domain-specific code review checklist
 ├── .github/workflows/          # GitHub Actions CI (`ci.yml`) & Claude Code Review (`claude-code-review.yml`)
 ├── rebuild.py                  # Cross-platform setup & post-pull rebuild script (Windows/macOS/Linux)
@@ -130,4 +130,9 @@ Run `GetAllPlugins` against the local Antigravity Language Server (see `design/0
 - Update matching `design/*.md` docs alongside every code change.
 - Run the full verification suite (`ruff`, `mypy`, `pytest`, `vitest`, `npm run build`, zero-leak check) — also enforced on every PR via [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
 - Run a fresh independent pre-commit code review against [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md) before committing and opening a GitHub PR.
+- When reviewing any PR (local or automated), audit the diff **and its downstream consumers** against [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md):
+  - Trace changed DB columns, enums, `tx_type`, `account_type`, and `institution_id` values through every engine (`net_worth`, `accounts`, `analyst`, `spending`, `rebalancer`, `tax_planner`, `real_estate`) and the sync lifecycle (`deactivate_missing_institution_accounts`, `reset_overrides`).
+  - Probe parsers, sniffers, regexes, and archive/file readers for negative-match isolation, keyword/surname collisions, EU/US numeric edge cases, OOM/XXE/traversal bounds, and idempotent re-import of blank or repeated rows.
+  - Verify sign conventions, cent-level cross-engine reconciliation, primary-residence exclusion from rental NOI, and `NaN`/payload-budget guards.
+  - Confirm tests genuinely fail if a new guard or condition is inverted.
 - Every non-draft PR is also reviewed automatically by Claude Code via [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) (`anthropics/claude-code-action@v1` + `code-review` plugin, anchored by [`CLAUDE.md`](./CLAUDE.md) & [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md)). It needs the Claude GitHub App installed and a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` repository secret; it is advisory and does not replace the local verification suite.
