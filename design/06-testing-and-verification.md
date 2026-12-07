@@ -38,6 +38,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Yahoo ticker normalization, Drive ingestion & path-traversal confinement, Sheets bootstrap, `MarketDataConnector` carry-forward, automatic `market_data_global` price unblocking & offline last-known-price fallback, VPN pre-flight (`vpn_mismatch`), and 24h freshness cache.
 - **`tests/test_mcp_protocol.py`**
   - In-process FastMCP protocol verification across all model-facing and `visibility: ["app"]` tools, live `profile.yaml` reload, `demo` vs. `live` isolation, automatic price unblocking on ingestion/bootstrap, and single-file CSP bundle compliance.
+- **`tests/test_live_profile_reload_tools.py`**
+  - Reload-before-read ordering, `_lifecycle_lock` → `_profile_lock` lock ordering in `sync_sources`, end-to-end external `profile.yaml` edits across tax/planning/connections/sync and `app_*` profile-reading tools (including the H6 `gdrive_oauth` guard), `demo`-mode isolation, and corrupt-YAML graceful fallback.
 - **`tests/test_analyst.py`**
   - Golden vector tests for TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta/Correlation, blended `60/40` & custom benchmarks, and Portfolio X-Ray.
 - **`tests/test_account_type_mapping.py`**
