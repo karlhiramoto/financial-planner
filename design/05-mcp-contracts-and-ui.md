@@ -22,61 +22,328 @@
 
 ## 2. Complete MCP Tool Catalog
 
+> **Formatting note:** Tools are documented as subsections with nested bullets (one behavior per bullet) rather than wide single-line Markdown tables so parallel PRs rarely conflict.
+
 ### 2.1 Model + App Tools (Implemented Incrementally Across Phases 1–5)
 
-| Tool Name | Phase | Arguments (All Validated via Pydantic) | Summary Output (`structuredContent`) |
-| :--- | :---: | :--- | :--- |
-| `open_financial_dashboard` | 1 | `tab: str = "overview"`, `currency: str \| None = None` | Opens/focuses side pane (`aux_pane`) with initial tab (including `accounts`, populating `accounts_overview`), active currency (defaults to `profile.base_currency`, reloading live `profile.yaml` if externally edited), data mode (`live`/`demo`), `server_api_version` (`9`), and top KPIs (`ToolResult` with concise text `content` + `structuredContent`; omits hidden `server_app_tools`). |
-| `get_net_worth_summary` | 1 | `currency: str = "USD"`, `start_date: str \| None = None`, `end_date: str \| None = None` | Latest USD/EUR net worth, asset breakdown (brokers, cash, primary residence, rental RE, debt), compact `institution_summary` per institution, FX attribution, historical snapshots, staleness & missing-FX warnings. |
-| `get_accounts_overview` | 5+ | `currency: str \| None = None`, `group: Literal["all","brokers","banks","debt"] = "all"`, `institution_id: str \| None = None`, `include_holdings: bool = True`, `include_zero_balance: bool = True`, `holdings_limit_per_account: int \| None = 25` | Per-broker (`broker_institutions` with sub-accounts & sorted holdings — each annotated with `category_locked: bool` — bounded to `25`/account by default [strict int `1..500` or `None`, setting `holdings_truncated` while keeping full `holdings_count`] for the LLM 1 MiB trajectory cap; `currency` defaults to `profile.base_currency`, reloading live `profile.yaml` if externally edited) and per-bank (`bank_institutions` with sub-accounts) balances reconciling with Net Worth, `totals`, `available_institutions`, `available_categories`, `needs_review_documents_count`, and FX metadata. |
-| `analyze_rebalancing` | 1 | `contribution_usd: float = 0.0`, `mode: Literal["cash_only","tax_advantaged_first","full_tax_aware"] = "cash_only"`, `max_drift_pct: float \| None = None` | Reloads live `profile.yaml` if externally edited (`reload_live_profile_if_changed()`); returns current vs. target across categories (matched case-insensitively against configured targets), configured per-category `drift_band_abs_pct`, `drift_band_rel_pct`, `has_target: bool`, `holdings_count`, and `holdings` breakdown (`ticker`, `normalized_ticker`, `name`, `value_usd`, `weight_pct`, `account_count`, `category_locked`), top-level `available_categories` and `uncategorized_count`, drift alerts, single-stock concentration warnings, lot-ordered tax notes, and strictly read-only rebalancing checklist. |
-| `get_connections_status` | 1 | `country: str \| None = None` | Configured institutions grouped by `country_group`, linked Google Drive folders, `last_synced_at`, 24h freshness state, consent expiry countdowns, and `has_credentials` booleans (never secrets). |
-| `sync_sources` | 1–4 | `country: str \| None = None`, `institution_ids: list[str] \| None = None`, `force: bool = False`, `skip_vpn_check: bool = False` | Runs VPN pre-flight + 24h freshness guard + on-demand read-only sync for requested scope; automatically unblocks any unpriced non-cash/non-option holdings via `market_data_global` (targeted when fresh, full when stale) or offline last-known-price fallback before persisting `net_worth_snapshots`; returns per-source `SyncResult` list. |
-| `import_sheets_bootstrap` | 1 | `net_worth_json_path: str \| None = None`, `tmoap_json_path: str \| None = None`, `setup_json_path: str \| None = None`, `rebalancing_json_path: str \| None = None`, `dedup_tickers: list[str] \| None = None` | Strictly read-only one-time bootstrap from any non-empty subset of exported `gsheets readonly` JSON files confined inside `${PLUGIN_DATA}/imports/` into local SQLite ledger (never mutates sheets): pre-validates confinement & UTF-8 JSON readability for all provided paths, parses `rebalancing_json_path` upfront via `parse_rebalancing_targets_with_warnings` (skipping invalid target rows like `Uncategorized` or values outside `0..100%` with warnings rather than aborting) without mutating DB/profile yet, validates live `profile.yaml` readability upfront (when non-empty targets will be written in live mode) before touching SQLite, runs `net_worth`, `setup` (`summary["setup"]` via `import_tmoap_setup_json`), and `tmoap` holdings imports **first**, re-canonicalizes imported rebalancing target categories against post-import `list_available_investment_categories()` when `setup_json_path` or `tmoap_json_path` is provided, and applies `rebalancing` targets **last** atomically to active `profile.yaml` + SQLite `allocation_targets` via `mutate_active_profile(..., force_sync_targets=True)` only after all other imports succeed (preventing partial-failure target mutations); returns `targets_imported`, any `price_resolution` summary when unpriced imported holdings are automatically resolved via `market_data_global` or offline last-known-price fallback before persisting `net_worth_snapshots`, and any skipped target row warnings (`warnings` / `rebalancing_warnings`). |
-| `ingest_documents` | 1–5 | `source: Literal["gdrive","local_import","browser_download"] = "gdrive"`, `manifest: list[dict] \| None = None`, `folder_path: str \| None = None`, `portal_id: str \| None = None`, `property_id: str \| None = None`, `parser_hint: str \| None = None`, `reprocess_needs_review: bool = False` | Strictly confined to `${PLUGIN_DATA}/imports/`; deduplicates by Drive `fileId`/`modifiedTime` + `sha256`, infers `portal_id` from folder slug when omitted, dispatches parsers atomically (including multi-property AppFolio/Propertyware PDFs, `mortgage_csv`, `hoa_csv`/`hoa_pdf`, `pm_owner_csv`), records `ingested_documents`, stamps `property_portals` sync status, automatically resolves any unpriced holdings via `market_data_global` or offline last-known-price fallback (`price_resolution`) before persisting `net_worth_snapshots`, and returns parsed counts + any `needs_review` items. |
-| `record_parsed_statement` | 1 | `document_id: int`, `record_type: Literal["property_cashflow","mortgage_update","property_ledger_entry","holding_snapshot","tax_document_summary"]`, `payload: dict` | Commits user-verified structured fields (single or batch `cashflows`/`entries` arrays, plus optional `payment_entry` on `mortgage_update`; `holding_snapshot` also supports omitted/zero price with automatic `market_data_global` / last-known-price resolution before `net_worth_snapshots` recomputation) extracted from a `needs_review` document and marks it `parsed`. |
-| `load_demo_data` | 1 | `reset: bool = True` | Switches to isolated `demo_ledger.db` and in-memory demo profile (never touching live `ledger.db` or `profile.yaml`). |
-| `switch_data_mode` | 1 | `mode: Literal["live","demo"]` | Toggles active server ledger cleanly between private `ledger.db` (`live`) and isolated `demo_ledger.db` (`demo`). |
-| `export_database_backup` | 5+ | `scope: Literal["full","connections_config"] = "full"`, `label: str \| None = None` | Exports a strictly secret-free portable `.zip` backup to `${PLUGIN_DATA}/backups/` containing `manifest.json` (SHA-256 checksums, schema version, row counts, `required_credentials` inventory), `profile.yaml`, and WAL-safe `ledger.db` snapshot (for `scope="full"`). Never exports or reads OS Keyring secret values via chat. |
-| `inspect_database_backup` | 5+ | `backup_path: str \| None = None` | Read-only listing (when `backup_path` omitted) or inspection of a `.zip` backup / raw legacy SQLite `.db` inside `${PLUGIN_DATA}/backups/` or `imports/`, reporting schema version, pending migrations (`v0`..`v5` → `v6`), encrypted-key metadata, row/connection counts, and a live `credential_setup_checklist` vs. the target computer's OS Keyring. |
-| `import_database_backup` | 5+ | `backup_path: str`, `import_mode: Literal["full","connections_only"] = "full"`, `confirm_replace: StrictBool = False`, `allow_demo_into_live: StrictBool = False` | Gated by `force_ask` in `hooks/readonly_guard.py`. Strictly secret-free (never accepts passphrases or decrypts `credentials.enc` via chat). Returns a dry-run preview when `import_mode="full"` and `confirm_replace=False`; otherwise stages, validates SSRF/portal URLs & `property_portals` rows, auto-upgrades older schemas (`v0`..`v5` → `v6`), saves an automatic `pre-import-*.zip` safety backup, restores `ledger.db` + `profile.yaml` (or non-destructively merges connections & config), and returns the live `credential_setup_checklist`. |
-| `analyze_portfolio_performance` | 2 | `timeframe: Literal["1M","3M","YTD","1Y","3Y","5Y","ALL"] = "1Y"`, `benchmarks: list[str] \| None = None`, `currency: str = "USD"`, `risk_free_rate: float = 0.04`, `custom_benchmark: dict[str, float] \| None = None` | TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta/Correlation vs. benchmarks (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`, `60/40`, custom), growth-of-10k series, underwater drawdown, X-Ray (MER, yield, currency/geo/sector/concentration). |
-| `analyze_tax_loss_harvesting` | 3 | `min_loss_usd: float = 500.0`, `min_loss_pct: float = 5.0`, `tax_residency_pack: str \| None = None` | Harvestable taxable lots, US IRS §1091 ±30d cross-account wash-sale flags (including IRA/Roth permanent disallowance risk per Rev. Rul. 2008-5), Spain ±2 calendar months anti-application flags, safe clearance dates, swap-pair ETF suggestions, estimated tax savings, and CPA disclaimer. |
-| `simulate_tax_plan` | 3 | `tax_year: int \| None = None`, `roth_conversion_usd: float = 0.0`, `gain_harvest_target_usd: float = 0.0`, `tax_residency_pack: str \| None = None` | YTD realized ST/LT gains, dividend/interest/tax-withheld & ingested 1099/1098 totals, appreciated LT gain-harvest candidates, multi-year Roth conversion ladder to RMD age, asset location audit, FBAR/PFIC/Modelo 720 cross-border watchpoints + CPA disclaimer. |
-| `analyze_spending` | 4 | `start_date: str \| None = None`, `end_date: str \| None = None`, `currency: str = "USD"`, `include_pending: bool = False` | Multi-currency checking + credit card spend by category & currency, monthly income vs. spend trend, internal transfer/FX count & volume excluded, recurring charges list, monthly burn rate, savings rate (`null` if zero income), full-window `uncategorized_summary`, ranked `uncategorized_groups`, `available_categories`, `available_properties`, top 25 recent transactions (`transaction_limit=25` for 1 MiB cap), and advisory disclaimer. |
-| `get_real_estate_summary` | 5 | `property_id: str \| None = None`, `currency: str = "USD"`, `period: str = "TTM"` | Primary residence equity/carrying-cost/payoff cards (strictly excluded from rental NOI) + Managed/Self-Managed rental NOI, Cap Rate, ROE, Total Return ROE, LTV, DSCR, period filter (`TTM`/`YTD`/`YYYY`/`ALL`), `available_years`, enriched 1-to-many `portals`, non-double-counting `expense_breakdown` & `cost_sources`, multi-year `annual_history`/`portfolio_annual_history`, mortgage amortization payoff dates, `recent_ledger_entries`, `bank_reconciliation`, and clickable Google Drive source PDF provenance + checksum status. |
-| `manage_real_estate_asset` | 5+ | `action: Literal["upsert_property","upsert_mortgage","upsert_portal","record_ledger_entries"]`, `payload: dict` | Strictly local SQLite upsert for properties (roles, aliases, cost responsibility flags), mortgages (masked `loan_suffix`, escrow metadata, portal link), 1-to-many real estate portals (PM/Mortgage/HOA), and verified HOA/mortgage/direct ledger entries; refreshes Net Worth snapshots on property/mortgage changes. |
-| `simulate_working_years_plan` | 5 | `monthly_surplus_usd: float`, `horizon_years: int = 10`, `extra_mortgage_usd: float = 0.0` | Monthly surplus priority waterfall, highest-APR mortgage paydown vs. invest comparison, read-only RSU / single-stock diversification schedule, FI & Coast-FI targets with rental cash-flow offsets, and annual portfolio trajectory. |
-| `simulate_retirement_drawdown` | 5 | `retirement_age: int \| None = None`, `life_expectancy: int \| None = None`, `annual_spend_usd: float \| None = None`, `annual_spend_eur: float \| None = None`, `strategy: Literal["fixed_real","guardrails","vpw"] = "guardrails"`, `runs: int = 2000`, `seed: int = 42`, `fx_stress_pct: float = 0.0` | Seeded Monte Carlo success probability (omitted args default to `profile.planning_assumptions`), 10/25/50/75/90 percentile fan trajectories, 4 historical sequence stress tests (1966/2000/2008/2022), mortgage payoff inflection events, and yearly cash-flow bridge (with rental NOI step-ups, pensions, and age-73 RMDs). |
+#### `open_financial_dashboard`
+- **Phase:** 1
+- **Arguments:** `tab: str = "overview"`, `currency: str | None = None`
+- **Output (`structuredContent`):**
+  - Opens/focuses side pane (`aux_pane`) with initial tab (including `accounts`, populating `accounts_overview`).
+  - Defaults `currency` to `profile.base_currency`, reloading live `profile.yaml` if externally edited.
+  - Returns data mode (`live`/`demo`), `server_api_version` (`9`), and top KPIs (`ToolResult` with concise text `content` + `structuredContent`; omits hidden `server_app_tools`).
+
+#### `get_net_worth_summary`
+- **Phase:** 1
+- **Arguments:** `currency: str = "USD"`, `start_date: str | None = None`, `end_date: str | None = None`
+- **Output (`structuredContent`):**
+  - Latest USD/EUR net worth and asset breakdown (brokers, cash, primary residence, rental RE, debt).
+  - Compact `institution_summary` per institution, FX attribution, historical snapshots, and staleness / missing-FX warnings.
+
+#### `get_accounts_overview`
+- **Phase:** 5+
+- **Arguments:** `currency: str | None = None`, `group: Literal["all","brokers","banks","debt"] = "all"`, `institution_id: str | None = None`, `include_holdings: bool = True`, `include_zero_balance: bool = True`, `holdings_limit_per_account: int | None = 25`
+- **Output (`structuredContent`):**
+  - Per-broker (`broker_institutions` with sub-accounts & sorted holdings, each annotated with `category_locked: bool`) bounded to `25`/account by default (strict int `1..500` or `None`, setting `holdings_truncated` while keeping full `holdings_count`) for the LLM 1 MiB trajectory cap.
+  - Defaults `currency` to `profile.base_currency`, reloading live `profile.yaml` if externally edited.
+  - Per-bank (`bank_institutions` with sub-accounts) balances reconciling with Net Worth, `totals`, `available_institutions`, `available_categories`, `needs_review_documents_count`, and FX metadata.
+
+#### `analyze_rebalancing`
+- **Phase:** 1
+- **Arguments:** `contribution_usd: float = 0.0`, `mode: Literal["cash_only","tax_advantaged_first","full_tax_aware"] = "cash_only"`, `max_drift_pct: float | None = None`
+- **Output (`structuredContent`):**
+  - Reloads live `profile.yaml` if externally edited (`reload_live_profile_if_changed()`).
+  - Returns current vs. target across categories (matched case-insensitively against configured targets) with configured per-category `drift_band_abs_pct`, `drift_band_rel_pct`, `has_target: bool`, `holdings_count`, and `holdings` breakdown (`ticker`, `normalized_ticker`, `name`, `value_usd`, `weight_pct`, `account_count`, `category_locked`).
+  - Includes top-level `available_categories`, `uncategorized_count`, drift alerts, single-stock concentration warnings, lot-ordered tax notes, and strictly read-only rebalancing checklist.
+
+#### `get_connections_status`
+- **Phase:** 1
+- **Arguments:** `country: str | None = None`
+- **Output (`structuredContent`):**
+  - Configured institutions grouped by `country_group`, linked Google Drive folders, `last_synced_at`, 24h freshness state, consent expiry countdowns, and `has_credentials` booleans (never secrets).
+
+#### `sync_sources`
+- **Phase:** 1–4
+- **Arguments:** `country: str | None = None`, `institution_ids: list[str] | None = None`, `force: bool = False`, `skip_vpn_check: bool = False`
+- **Output (`structuredContent`):**
+  - Runs VPN pre-flight + 24h freshness guard + on-demand read-only sync for the requested scope.
+  - Automatically unblocks unpriced non-cash/non-option holdings via `market_data_global` (targeted when fresh, full when stale) or offline last-known-price fallback before persisting `net_worth_snapshots`.
+  - Returns per-source `SyncResult` list.
+
+#### `import_sheets_bootstrap`
+- **Phase:** 1
+- **Arguments:** `net_worth_json_path: str | None = None`, `tmoap_json_path: str | None = None`, `setup_json_path: str | None = None`, `rebalancing_json_path: str | None = None`, `dedup_tickers: list[str] | None = None`
+- **Output (`structuredContent`):**
+  - Strictly read-only one-time bootstrap from any non-empty subset of exported `gsheets readonly` JSON files confined inside `${PLUGIN_DATA}/imports/` into local SQLite ledger (never mutates sheets).
+  - Pre-validates confinement, UTF-8 JSON readability, `rebalancing_json_path` (`parse_rebalancing_targets_with_warnings`, skipping invalid rows with warnings), and live `profile.yaml` readability before touching SQLite.
+  - Runs `net_worth`, `setup` (`import_tmoap_setup_json` → `summary["setup"]`), and `tmoap` holdings imports first; re-canonicalizes imported rebalancing target categories against post-import `list_available_investment_categories()`; commits `rebalancing` targets last atomically via `mutate_active_profile(..., force_sync_targets=True)`.
+  - Automatically resolves unpriced imported holdings via `market_data_global` or offline last-known-price fallback (`price_resolution`) before persisting `net_worth_snapshots`; returns `targets_imported` and any `warnings` / `rebalancing_warnings`.
+
+#### `ingest_documents`
+- **Phase:** 1–5
+- **Arguments:** `source: Literal["gdrive","local_import","browser_download"] = "gdrive"`, `manifest: list[dict] | None = None`, `folder_path: str | None = None`, `portal_id: str | None = None`, `property_id: str | None = None`, `parser_hint: str | None = None`, `reprocess_needs_review: bool = False`
+- **Output (`structuredContent`):**
+  - Strictly confined to `${PLUGIN_DATA}/imports/`; deduplicates by Drive `fileId`/`modifiedTime` + `sha256` and infers `portal_id` from folder slug when omitted.
+  - Dispatches parsers atomically (including multi-property AppFolio/Propertyware PDFs, `mortgage_csv`, `hoa_csv`/`hoa_pdf`, `pm_owner_csv`), records `ingested_documents`, and stamps `property_portals` sync status.
+  - Automatically resolves unpriced holdings via `market_data_global` or offline last-known-price fallback (`price_resolution`) before persisting `net_worth_snapshots`; returns parsed counts and any `needs_review` items.
+
+#### `record_parsed_statement`
+- **Phase:** 1
+- **Arguments:** `document_id: int`, `record_type: Literal["property_cashflow","mortgage_update","property_ledger_entry","holding_snapshot","tax_document_summary"]`, `payload: dict`
+- **Output (`structuredContent`):**
+  - Commits user-verified structured fields (single or batch `cashflows`/`entries` arrays, plus optional `payment_entry` on `mortgage_update`) extracted from a `needs_review` document and marks it `parsed`.
+  - `holding_snapshot` also supports omitted/zero price with automatic `market_data_global` / last-known-price resolution before `net_worth_snapshots` recomputation.
+
+#### `load_demo_data`
+- **Phase:** 1
+- **Arguments:** `reset: bool = True`
+- **Output (`structuredContent`):**
+  - Switches to isolated `demo_ledger.db` and in-memory demo profile (never touching live `ledger.db` or `profile.yaml`).
+
+#### `switch_data_mode`
+- **Phase:** 1
+- **Arguments:** `mode: Literal["live","demo"]`
+- **Output (`structuredContent`):**
+  - Toggles active server ledger cleanly between private `ledger.db` (`live`) and isolated `demo_ledger.db` (`demo`).
+
+#### `export_database_backup`
+- **Phase:** 5+
+- **Arguments:** `scope: Literal["full","connections_config"] = "full"`, `label: str | None = None`
+- **Output (`structuredContent`):**
+  - Exports a strictly secret-free portable `.zip` backup to `${PLUGIN_DATA}/backups/` containing `manifest.json` (SHA-256 checksums, schema version, row counts, `required_credentials` inventory), `profile.yaml`, and WAL-safe `ledger.db` snapshot (for `scope="full"`).
+  - Never exports or reads OS Keyring secret values via chat.
+
+#### `inspect_database_backup`
+- **Phase:** 5+
+- **Arguments:** `backup_path: str | None = None`
+- **Output (`structuredContent`):**
+  - Read-only listing (when `backup_path` omitted) or inspection of a `.zip` backup / raw legacy SQLite `.db` inside `${PLUGIN_DATA}/backups/` or `imports/`.
+  - Reports schema version, pending migrations (`v0`..`v5` → `v6`), encrypted-key metadata, row/connection counts, and a live `credential_setup_checklist` vs. the target computer's OS Keyring.
+
+#### `import_database_backup`
+- **Phase:** 5+
+- **Arguments:** `backup_path: str`, `import_mode: Literal["full","connections_only"] = "full"`, `confirm_replace: StrictBool = False`, `allow_demo_into_live: StrictBool = False`
+- **Output (`structuredContent`):**
+  - Gated by `force_ask` in `hooks/readonly_guard.py`; strictly secret-free (never accepts passphrases or decrypts `credentials.enc` via chat).
+  - Returns a dry-run preview when `import_mode="full"` and `confirm_replace=False`; otherwise stages, validates SSRF/portal URLs & `property_portals` rows, auto-upgrades older schemas (`v0`..`v5` → `v6`), saves an automatic `pre-import-*.zip` safety backup, restores `ledger.db` + `profile.yaml` (or non-destructively merges connections & config), and returns the live `credential_setup_checklist`.
+
+#### `analyze_portfolio_performance`
+- **Phase:** 2
+- **Arguments:** `timeframe: Literal["1M","3M","YTD","1Y","3Y","5Y","ALL"] = "1Y"`, `benchmarks: list[str] | None = None`, `currency: str = "USD"`, `risk_free_rate: float = 0.04`, `custom_benchmark: dict[str, float] | None = None`
+- **Output (`structuredContent`):**
+  - TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta/Correlation vs. benchmarks (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`, `60/40`, custom).
+  - Growth-of-10k series, underwater drawdown, and Portfolio X-Ray (MER, yield, currency/geo/sector/concentration).
+
+#### `analyze_tax_loss_harvesting`
+- **Phase:** 3
+- **Arguments:** `min_loss_usd: float = 500.0`, `min_loss_pct: float = 5.0`, `tax_residency_pack: str | None = None`
+- **Output (`structuredContent`):**
+  - Harvestable taxable lots, US IRS §1091 ±30d cross-account wash-sale flags (including IRA/Roth permanent disallowance risk per Rev. Rul. 2008-5), Spain ±2 calendar months anti-application flags, safe clearance dates, swap-pair ETF suggestions, estimated tax savings, and CPA disclaimer.
+
+#### `simulate_tax_plan`
+- **Phase:** 3
+- **Arguments:** `tax_year: int | None = None`, `roth_conversion_usd: float = 0.0`, `gain_harvest_target_usd: float = 0.0`, `tax_residency_pack: str | None = None`
+- **Output (`structuredContent`):**
+  - YTD realized ST/LT gains, dividend/interest/tax-withheld & ingested 1099/1098 totals, appreciated LT gain-harvest candidates, multi-year Roth conversion ladder to RMD age, asset location audit, FBAR/PFIC/Modelo 720 cross-border watchpoints, and CPA disclaimer.
+
+#### `analyze_spending`
+- **Phase:** 4
+- **Arguments:** `start_date: str | None = None`, `end_date: str | None = None`, `currency: str = "USD"`, `include_pending: bool = False`
+- **Output (`structuredContent`):**
+  - Multi-currency checking + credit card spend by category & currency, monthly income vs. spend trend, internal transfer/FX count & volume excluded, recurring charges list, monthly burn rate, and savings rate (`null` if zero income).
+  - Full-window `uncategorized_summary`, ranked `uncategorized_groups`, `available_categories`, `available_properties`, top 25 recent transactions (`transaction_limit=25` for 1 MiB cap), and advisory disclaimer.
+
+#### `get_real_estate_summary`
+- **Phase:** 5
+- **Arguments:** `property_id: str | None = None`, `currency: str = "USD"`, `period: str = "TTM"`
+- **Output (`structuredContent`):**
+  - Primary residence equity/carrying-cost/payoff cards (strictly excluded from rental NOI) + Managed/Self-Managed rental NOI, Cap Rate, ROE, Total Return ROE, LTV, and DSCR.
+  - Period filter (`TTM`/`YTD`/`YYYY`/`ALL`), `available_years`, enriched 1-to-many `portals`, non-double-counting `expense_breakdown` & `cost_sources`, multi-year `annual_history`/`portfolio_annual_history`, mortgage amortization payoff dates, `recent_ledger_entries`, `bank_reconciliation`, and clickable Google Drive source PDF provenance + checksum status.
+
+#### `manage_real_estate_asset`
+- **Phase:** 5+
+- **Arguments:** `action: Literal["upsert_property","upsert_mortgage","upsert_portal","record_ledger_entries"]`, `payload: dict`
+- **Output (`structuredContent`):**
+  - Strictly local SQLite upsert for properties (roles, aliases, cost responsibility flags), mortgages (masked `loan_suffix`, escrow metadata, portal link), 1-to-many real estate portals (PM/Mortgage/HOA), and verified HOA/mortgage/direct ledger entries; refreshes Net Worth snapshots on property/mortgage changes.
+
+#### `simulate_working_years_plan`
+- **Phase:** 5
+- **Arguments:** `monthly_surplus_usd: float`, `horizon_years: int = 10`, `extra_mortgage_usd: float = 0.0`
+- **Output (`structuredContent`):**
+  - Monthly surplus priority waterfall, highest-APR mortgage paydown vs. invest comparison, read-only RSU / single-stock diversification schedule, FI & Coast-FI targets with rental cash-flow offsets, and annual portfolio trajectory.
+
+#### `simulate_retirement_drawdown`
+- **Phase:** 5
+- **Arguments:** `retirement_age: int | None = None`, `life_expectancy: int | None = None`, `annual_spend_usd: float | None = None`, `annual_spend_eur: float | None = None`, `strategy: Literal["fixed_real","guardrails","vpw"] = "guardrails"`, `runs: int = 2000`, `seed: int = 42`, `fx_stress_pct: float = 0.0`
+- **Output (`structuredContent`):**
+  - Seeded Monte Carlo success probability (omitted args default to `profile.planning_assumptions`), 10/25/50/75/90 percentile fan trajectories, 4 historical sequence stress tests (1966/2000/2008/2022), mortgage payoff inflection events, and yearly cash-flow bridge (with rental NOI step-ups, pensions, and age-73 RMDs).
 
 ### 2.2 App-Only Tools (`meta={"ui": {"visibility": ["app"]}}`)
 
 Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServerTool()`:
-- `app_get_dashboard_state(tab: str, currency: str, filters: dict)` — Returns full chart/table payload for the active tab without consuming LLM context tokens, reloading live `${PLUGIN_DATA}/profile.yaml` if modified externally (atomically under `_profile_lock`, rejecting empty/truncated writes, syncing changed `allocation_targets` to SQLite, and surfacing optional `profile_reload_warning` on syntax/schema errors) and including `server_api_version` (`9`) + sorted `server_app_tools` so the UI can detect stale running server binaries (`tab="accounts"` accepts optional `group` in `all`/`brokers`/`banks`/`debt` [default `all`], `institution_id`, strict-boolean `include_holdings` [default `True`], and strict-boolean `include_zero_balance` [default `True`] and returns `accounts_overview` with `holdings_limit_per_account=None` [unlimited holdings for the UI] plus `ticker_categories` and `available_categories`; `tab="allocation"` returns `rebalancing` plus `ticker_categories` and `available_categories`; `tab="connections"` includes `backups_dir`, `current_schema_version`, `backups`, `credential_setup_checklist`, and `credential_setup_summary`; `tab="tax"` accepts `min_loss_usd`, `min_loss_pct`, `tax_residency_pack`, `roth_conversion_usd`, `gain_harvest_target_usd`, `tax_year` and returns `tlh` + `tax_plan`; `tab="spending"` accepts `window` in `30D`/`90D`/`6M`/`12M`/`ALL` or explicit `start_date`/`end_date`, `include_pending`, and optional server-side `category` filter and returns `spending` with `transaction_limit=250`, full-window `uncategorized_summary`, `uncategorized_groups`, `available_categories`, and `available_properties`; `tab="real_estate"` accepts `period` in `TTM`/`YTD`/`YYYY`/`ALL` and returns `real_estate`; `tab="planning"` accepts accumulation & drawdown filter parameters and returns both `accumulation` and `drawdown`).
-- `app_update_account` (`app_update_account(account_id: str, display_name: str | None = None, account_type: AccountType | None = None, tax_bucket: TaxBucket | None = None, institution_id: str | None = None, include_in_net_worth: bool | None = None, reset_overrides: bool = False, currency: str | None = None)`) — Applies sync-safe inline account metadata overrides from the **Accounts & Holdings** tab inside an atomic `BEGIN IMMEDIATE` transaction (`update_account_metadata`). Strictly validates `AccountType` / `TaxBucket` enum values (emitting JSON Schema `"enum"` constraints), `StrictBool` boolean flags, trimmed non-control `display_name` (`<= 80` chars; `""` clears to `NULL`), and existing non-`market_data_global` `institution_id`, sets `account_type_locked = 1` / `institution_locked = 1` as modified (preserving `origin_institution_id` before reassigning `institution_id`, or when `reset_overrides=True` restoring `origin_institution_id` — recreating `"statement_imports"` only when restoring to it without an explicit replacement `institution_id` — or retaining `institution_locked = 1` if another origin institution was deleted or a legacy migrated locked row has `origin_institution_id IS NULL`), refreshes today's `net_worth_snapshots` row, masks `external_id` on the returned `account`, and returns `{status: "ok", account, accounts_overview, net_worth}` (with `holdings_limit_per_account=None` for the UI) so both **Accounts** and **Overview** update in one round-trip.
-- `app_set_ticker_category` (`app_set_ticker_category(ticker: str, category: str | None = None, reset_to_auto: StrictBool = False, currency: str | None = None, allocation_filters: dict[str, Any] | None = None)`) — Sets or resets a sync-safe ticker category override in `ticker_categories` from the **Accounts** or **Allocation** tab. Strictly validates `StrictBool` `reset_to_auto` and `currency` (`USD`/`EUR` or `None`); when `reset_to_auto=True`, deletes the override and immediately reclassifies matching latest holdings via `delete_ticker_category(ticker, reclassify=True)`; otherwise validates `category` (`validate_investment_category_label(..., allow_uncategorized=False)`) and persists via `set_ticker_category(ticker, category, source="user")`. Returns `{status: "ok", mapping, accounts_overview, rebalancing, ticker_categories, available_categories}` (with `holdings_limit_per_account=None`) so both **Accounts** and **Allocation** refresh atomically in one round-trip.
-- `app_import_ticker_categories` (`app_import_ticker_categories(mappings: list[dict[str, str]] | None = None, raw_text: str | None = None, apply_auto_reclassify: StrictBool = False, currency: str | None = None, allocation_filters: dict[str, Any] | None = None)`) — Validates and bulk-imports ticker → category overrides from structured `mappings` and/or copy-pasted TSV/CSV `raw_text` (`<= 256 KB`, up to `1,000` mappings, strict `StrictBool` `apply_auto_reclassify`, keeping custom-category casing consistent across the batch), parsing text via `parse_ticker_category_text(...)`, persisting atomically via `bulk_upsert_ticker_categories(..., source="csv_import")`, optionally running `reclassify_unlocked_holdings()` when `apply_auto_reclassify=True`, and returning `{status: "ok", imported_count, holdings_updated, skipped_rows, warnings, reclassified_count, accounts_overview, rebalancing, ticker_categories, available_categories}`.
-- `app_reclassify_holdings` (`app_reclassify_holdings(currency: str | None = None, allocation_filters: dict[str, Any] | None = None)`) — Runs `reclassify_unlocked_holdings()` across all latest active holdings (applying `ticker_categories` overrides where locked and re-inferring unlocked holdings via the expanded `asset_classification.py` taxonomy) and returns `{status: "ok", updated_count, unchanged_count, locked_count, changes, accounts_overview, rebalancing, ticker_categories, available_categories}`.
-- `app_save_profile_settings(section: str, payload: dict)` — Persists edits from the **Connections**, **Allocation**, or **Planning** tabs eagerly to `${PLUGIN_DATA}/profile.yaml` and SQLite. For `section="allocation_targets"`, validates every target's `category` via `validate_investment_category_label(..., allow_uncategorized=False)` (rejecting blank, `> 80` chars, control characters, reserved sentinels, and case-insensitive duplicate categories), validates `preferred_ticker` for control characters before trimming (blank → `None`), checks finite bounds (`target_pct` `0..100`, `drift_band_abs_pct` `0..50`, `drift_band_rel_pct` `0..200`), unconditionally syncs the validated list into SQLite via `replace_allocation_targets()` strictly inside `mutate_active_profile(..., force_sync_targets=True)` under `_profile_lock` (preventing concurrent-save SQLite races and `profile.yaml` ↔ SQLite divergence), and returns `{status: "saved", section, rebalancing, available_categories, ticker_categories}` (honoring optional `payload.allocation_filters`).
-- `app_add_gdrive_folder(folder_url_or_id: str, label: str, parser_hint: str, recursive: bool)` — Registers a linked Google Drive statement folder privately in `${PLUGIN_DATA}/profile.yaml`.
-- `app_remove_gdrive_folder(folder_id: str)` — Unlinks a Google Drive folder from `profile.yaml`.
-- `app_add_institution(payload: dict)` / `app_toggle_institution(institution_id: str, enabled: bool)` / `app_delete_institution(institution_id: str, delete_credentials: bool = False)` — Manages linked broker/bank/portal institutions inside atomic `BEGIN IMMEDIATE` transactions (create/update with optional `mode: "create" | "update"`, connector-type immutability on existing rows, per-connector config key allowlisting and type validation, reserved shared keyring slug protection for `enable_banking`/`plaid`/`gdrive_oauth`, server-side config merging, legacy `config.session_id` keyring migration, enable/disable, and delete with cascaded account cleanup, `dedup_group` primary promotion, built-in `market_data_global` protection, pre-commit `<slug>:session_id` cleanup, and opt-in standard OS Keyring secret removal).
-- `app_enable_banking_list_aspsps(country: str = "ES", institution_id: str | None = None)` / `app_enable_banking_start_auth(...)` / `app_enable_banking_complete_auth(institution_id: str, callback_url_or_code: str)` — Strictly read-only Enable Banking AIS bank discovery (`GET /aspsps`, host-pinned to `api.enablebanking.com`), SCA consent initiation (`POST /auth` with bank max-consent clamping, `psu_types` check, and mode-scoped server-side CSRF `state` + `valid_until` tracking), and session exchange (`POST /sessions` strictly requiring the full redirect URL with `code` and verified CSRF `state` via two-phase in-flight leasing so transient 5xx/timeouts remain retryable while blocking replay, normalizing `consent_expires_at` to UTC, persisting `session_id` directly in OS Keyring, and resetting `needs_consent` sync state).
-- `app_robinhood_start_auth(institution_id: str, redirect_url: str | None = None)` / `app_robinhood_complete_auth(institution_id: str, callback_url: str)` — Strictly read-only Robinhood Official MCP OAuth 2.1 PKCE (`S256`) + RFC 7591 Dynamic Client Registration handshake (host-pinned to `agent.robinhood.com`, `robinhood.com`, `api.robinhood.com`, validating loopback `redirect_uri`, reusing registered `client_id` when redirect matches, and tracking mode-scoped PKCE verifier + CSRF `state` + RFC 9207 `issuer` with two-phase in-flight leasing so transient 429/5xx/network failures remain retryable while blocking replay, persisting `oauth_token_json` + `client_id` directly in OS Keyring, and resetting `needs_consent` sync state without returning any secret tokens to the UI or LLM).
-- `app_plaid_start_link(institution_id: str, environment: str | None = None, update_mode: bool = False, country_codes: list[str] | None = None)` / `app_plaid_complete_link(institution_id: str, public_token: str | None = None)` — Strictly read-only Plaid Hosted Link handshake (host-pinned to `production.plaid.com` / `sandbox.plaid.com` and `https://hosted.plaid.com` / `*.plaid.com`, resolving shared `plaid:client_id` + `plaid:secret`/`plaid:sandbox_secret` with per-institution overrides, supporting both new bank linking with `optional_products` fallback and **Update Mode** login repair without consuming another slot of Plaid's 10-Item free Trial cap, tracking mode-scoped pending `link_token` leases so unfinished/transient polls remain retryable, exchanging `public_token` via `/item/public_token/exchange` into OS Keyring `<inst_id>:access_token`, resetting `transactions_cursor` when a new Item replaces a prior Item, and clearing `needs_consent` sync state without returning any secret tokens to the UI or LLM).
-- `app_store_credential(connector_id: str, field: str, value: str)` — Writes a user-entered API key/token directly into OS Keyring (never passed through the LLM!).
-- `app_update_category_rule(pattern: str, category: str, tx_type: str | None = None, rule_id: int | None = None, priority: int | None = None, enabled: bool = True, property_id: str | None = None)` — Creates or edits a spending categorization rule Unicode case-insensitively (`casefold()`) from the Spending tab (strictly validates 64-bit `StrictInt` IDs, `StrictBool`, multiplicative ReDoS-safe regex syntax, canonical non-reserved category label rejecting `'Uncategorized'` / `'__custom__'`, priority `1..10000` preserving existing priority when omitted on upsert, allowed banking `tx_type`, and optional active `property_id` for `property_expense`/`rent` rules; resets stale non-locked primary matches including any deduplicated legacy rows when an enabled rule changes; and immediately runs `apply_categorization_and_dedup` inside `BEGIN IMMEDIATE`).
-- `app_delete_category_rule(rule_id: int, recategorize: bool = True)` — Deletes a category rule atomically (validating positive 64-bit `StrictInt` and `StrictBool`) and, when `recategorize=True` on an enabled rule, resets non-locked matching primary banking rows and re-runs `apply_categorization_and_dedup` so lower-priority rules or built-in fallbacks reclaim them without touching manual overrides, shadow/brokerage rows, paired internal transfers, or pending `tx_type`.
-- `app_categorize_transactions(transaction_ids: list[int], category: str, tx_type: str | None = None, lock: bool = True, property_id: str | None = None)` — Directly categorizes one or up to 500 banking transactions (validating positive 64-bit `StrictInt`s, `StrictBool`, and optional active `property_id` for `property_expense`/`rent` tagging, strictly rejecting brokerage accounts, `buy`/`sell`/`dividend`/`interest` rows, reserved `'__custom__'`, and locked `'Uncategorized'`, preserving `pending` and paired `is_internal_transfer` `tx_type` with explicit skip counts); sets `category_locked = 1` on manual overrides (clearing stale `property_id`/`is_recurring` as appropriate) so future syncs/rules preserve them, or unlocks (`lock=False`, `category="Uncategorized"`) resetting non-spend/income `tx_type` (while preserving positive credit-card refunds on `spend`) and re-running automatic categorization.
-- `app_preview_category_rule(pattern: str, window: str | None = None, start_date: str | None = None, end_date: str | None = None, include_pending: bool = False)` — Read-only dry run compiling `pattern` with Python `re` across primary banking transactions in the active window, returning `valid`, `error`, `match_count`, `uncategorized_match_count`, `already_categorized_match_count`, `locked_match_count`, and up to 5 sample rows.
-- `app_list_backups()` — Lists saved `.zip` / `.db` backup files in `${PLUGIN_DATA}/backups/` and top-level `imports/` (newest 50 user backups plus up to 5 pre-import safety snapshots), returning `backups_dir`, `current_schema_version`, `max_upload_bytes` (`5 MiB`), `backups`, and live `credential_setup_checklist`.
-- `app_export_backup(scope: Literal["full","connections_config"] = "full", label: str | None = None, include_encrypted_credentials: StrictBool = False, passphrase: str | None = None)` — Exports a portable `.zip` backup directly from the Connections tab UI, optionally bundling `credentials.enc` (`Scrypt + AES-256-GCM`) strictly outside LLM context (never returning secret values or passphrases).
-- `app_inspect_backup(backup_path: str | None = None, archive_base64: str | None = None, filename: str | None = None)` — Read-only inspection of either a disk backup inside `backups/`/`imports/` or a UI-uploaded `.zip`/`.db` file (`<= 5 MiB` raw), returning schema upgrade steps, warnings, encrypted-key summary, and live `credential_setup_checklist`.
-- `app_import_backup(backup_path: str | None = None, archive_base64: str | None = None, filename: str | None = None, import_mode: Literal["full","connections_only"] = "full", passphrase: str | None = None, overwrite_existing_credentials: StrictBool = False, allow_demo_into_live: StrictBool = False, credentials_only: StrictBool = False)` — Imports a `.zip` backup or raw legacy `.db` (auto-upgrading `v0`..`v5` → `v6` with automatic `pre-import-*.zip` safety backup), optionally decrypting & restoring `credentials.enc` directly into OS Keyring (or unlocking keys only when `credentials_only=True`), and returning refreshed `connections`, `backups`, and live `credential_setup_checklist`.
-- `app_upsert_property(payload: dict, currency: str | None = None, period: str = "TTM")` / `app_delete_property(property_id: str, currency: str | None = None, period: str = "TTM")` — Creates, edits, or deletes a primary or rental property from the Real Estate tab, refreshing Net Worth snapshots and returning updated `{real_estate, net_worth}` in one round-trip.
-- `app_upsert_mortgage(payload: dict, currency: str | None = None, period: str = "TTM")` / `app_delete_mortgage(mortgage_id: str, currency: str | None = None, period: str = "TTM")` — Creates, edits, or deletes a mortgage (with masked `loan_suffix`, escrow metadata, and optional `portal_id` link), refreshing Net Worth snapshots and returning `{real_estate, net_worth}`.
-- `app_upsert_property_portal(payload: dict, currency: str | None = None, period: str = "TTM")` / `app_delete_property_portal(portal_id: str, currency: str | None = None, period: str = "TTM")` — Creates, edits (including 1-to-many `linked_property_ids` assignment for Property Manager and HOA portals), or deletes a real estate portal (unlinking properties/mortgages cleanly) and returns `{real_estate, net_worth}`.
-- `app_upsert_property_ledger_entry(payload: dict, currency: str | None = None, period: str = "TTM")` / `app_delete_property_ledger_entry(entry_id: int, currency: str | None = None, period: str = "TTM")` — Records or deletes observed mortgage payment, HOA dues/assessment, or direct property expense entries from the Real Estate tab and returns refreshed `{real_estate, net_worth}`.
+
+#### `app_get_dashboard_state`
+- **Signature:** `app_get_dashboard_state(tab: str, currency: str, filters: dict)`
+- **Behavior:**
+  - Returns full chart/table payload for the active tab without consuming LLM context tokens.
+  - Reloads live `${PLUGIN_DATA}/profile.yaml` if modified externally (atomically under `_profile_lock`, rejecting empty/truncated writes, syncing changed `allocation_targets` to SQLite, and surfacing optional `profile_reload_warning` on syntax/schema errors).
+  - Includes `server_api_version` (`9`) + sorted `server_app_tools` so the UI can detect stale running server binaries.
+  - Per-tab payloads:
+    - `accounts`: accepts optional `group` in `all`/`brokers`/`banks`/`debt` (default `all`), `institution_id`, strict-boolean `include_holdings` (default `True`), and strict-boolean `include_zero_balance` (default `True`); returns `accounts_overview` with `holdings_limit_per_account=None` (unlimited holdings for the UI) plus `ticker_categories` and `available_categories`.
+    - `allocation`: returns `rebalancing` plus `ticker_categories` and `available_categories`.
+    - `connections`: includes `backups_dir`, `current_schema_version`, `backups`, `credential_setup_checklist`, and `credential_setup_summary`.
+    - `tax`: accepts `min_loss_usd`, `min_loss_pct`, `tax_residency_pack`, `roth_conversion_usd`, `gain_harvest_target_usd`, `tax_year`; returns `tlh` + `tax_plan`.
+    - `spending`: accepts `window` in `30D`/`90D`/`6M`/`12M`/`ALL` or explicit `start_date`/`end_date`, `include_pending`, and optional server-side `category` filter; returns `spending` with `transaction_limit=250`, full-window `uncategorized_summary`, `uncategorized_groups`, `available_categories`, and `available_properties`.
+    - `real_estate`: accepts `period` in `TTM`/`YTD`/`YYYY`/`ALL`; returns `real_estate`.
+    - `planning`: accepts accumulation & drawdown filter parameters; returns both `accumulation` and `drawdown`.
+
+#### `app_update_account`
+- **Signature:** `app_update_account(account_id: str, display_name: str | None = None, account_type: AccountType | None = None, tax_bucket: TaxBucket | None = None, institution_id: str | None = None, include_in_net_worth: bool | None = None, reset_overrides: bool = False, currency: str | None = None)`
+- **Behavior:**
+  - Applies sync-safe inline account metadata overrides from the **Accounts & Holdings** tab inside an atomic `BEGIN IMMEDIATE` transaction (`update_account_metadata`).
+  - Strictly validates `AccountType` / `TaxBucket` enum values (emitting JSON Schema `"enum"` constraints), `StrictBool` boolean flags, trimmed non-control `display_name` (`<= 80` chars; `""` clears to `NULL`), and existing non-`market_data_global` `institution_id`.
+  - Sets `account_type_locked = 1` / `institution_locked = 1` as modified, preserving `origin_institution_id` before reassigning `institution_id`; when `reset_overrides=True`, restores `origin_institution_id` (recreating `"statement_imports"` only when restoring to it without an explicit replacement `institution_id`, or retaining `institution_locked = 1` if another origin institution was deleted or a legacy migrated locked row has `origin_institution_id IS NULL`).
+  - Refreshes today's `net_worth_snapshots` row, masks `external_id` on the returned `account`, and returns `{status: "ok", account, accounts_overview, net_worth}` (with `holdings_limit_per_account=None` for the UI) so both **Accounts** and **Overview** update in one round-trip.
+
+#### `app_set_ticker_category`
+- **Signature:** `app_set_ticker_category(ticker: str, category: str | None = None, reset_to_auto: StrictBool = False, currency: str | None = None, allocation_filters: dict[str, Any] | None = None)`
+- **Behavior:**
+  - Sets or resets a sync-safe ticker category override in `ticker_categories` from the **Accounts** or **Allocation** tab, strictly validating `StrictBool` `reset_to_auto` and `currency` (`USD`/`EUR` or `None`).
+  - When `reset_to_auto=True`, deletes the override and immediately reclassifies matching latest holdings via `delete_ticker_category(ticker, reclassify=True)`; otherwise validates `category` (`validate_investment_category_label(..., allow_uncategorized=False)`) and persists via `set_ticker_category(ticker, category, source="user")`.
+  - Returns `{status: "ok", mapping, accounts_overview, rebalancing, ticker_categories, available_categories}` (with `holdings_limit_per_account=None`) so both **Accounts** and **Allocation** refresh atomically in one round-trip.
+
+#### `app_import_ticker_categories`
+- **Signature:** `app_import_ticker_categories(mappings: list[dict[str, str]] | None = None, raw_text: str | None = None, apply_auto_reclassify: StrictBool = False, currency: str | None = None, allocation_filters: dict[str, Any] | None = None)`
+- **Behavior:**
+  - Validates and bulk-imports ticker → category overrides from structured `mappings` and/or copy-pasted TSV/CSV `raw_text` (`<= 256 KB`, up to `1,000` mappings, strict `StrictBool` `apply_auto_reclassify`, keeping custom-category casing consistent across the batch).
+  - Parses text via `parse_ticker_category_text(...)`, persists atomically via `bulk_upsert_ticker_categories(..., source="csv_import")`, and optionally runs `reclassify_unlocked_holdings()` when `apply_auto_reclassify=True`.
+  - Returns `{status: "ok", imported_count, holdings_updated, skipped_rows, warnings, reclassified_count, accounts_overview, rebalancing, ticker_categories, available_categories}`.
+
+#### `app_reclassify_holdings`
+- **Signature:** `app_reclassify_holdings(currency: str | None = None, allocation_filters: dict[str, Any] | None = None)`
+- **Behavior:**
+  - Runs `reclassify_unlocked_holdings()` across all latest active holdings (applying `ticker_categories` overrides where locked and re-inferring unlocked holdings via the expanded `asset_classification.py` taxonomy).
+  - Returns `{status: "ok", updated_count, unchanged_count, locked_count, changes, accounts_overview, rebalancing, ticker_categories, available_categories}`.
+
+#### `app_save_profile_settings`
+- **Signature:** `app_save_profile_settings(section: str, payload: dict)`
+- **Behavior:**
+  - Persists edits from the **Connections**, **Allocation**, or **Planning** tabs eagerly to `${PLUGIN_DATA}/profile.yaml` and SQLite.
+  - For `section="allocation_targets"`, validates every target's `category` via `validate_investment_category_label(..., allow_uncategorized=False)` (rejecting blank, `> 80` chars, control characters, reserved sentinels, and case-insensitive duplicate categories), validates `preferred_ticker` for control characters before trimming (blank → `None`), and checks finite bounds (`target_pct` `0..100`, `drift_band_abs_pct` `0..50`, `drift_band_rel_pct` `0..200`).
+  - Unconditionally syncs the validated list into SQLite via `replace_allocation_targets()` strictly inside `mutate_active_profile(..., force_sync_targets=True)` under `_profile_lock` (preventing concurrent-save SQLite races and `profile.yaml` ↔ SQLite divergence).
+  - Returns `{status: "saved", section, rebalancing, available_categories, ticker_categories}` (honoring optional `payload.allocation_filters`).
+
+#### `app_add_gdrive_folder` & `app_remove_gdrive_folder`
+- **Signatures:**
+  - `app_add_gdrive_folder(folder_url_or_id: str, label: str, parser_hint: str, recursive: bool)` — Registers a linked Google Drive statement folder privately in `${PLUGIN_DATA}/profile.yaml`.
+  - `app_remove_gdrive_folder(folder_id: str)` — Unlinks a Google Drive folder from `profile.yaml`.
+
+#### `app_add_institution`, `app_toggle_institution`, & `app_delete_institution`
+- **Signatures:**
+  - `app_add_institution(payload: dict)`
+  - `app_toggle_institution(institution_id: str, enabled: bool)`
+  - `app_delete_institution(institution_id: str, delete_credentials: bool = False)`
+- **Behavior:**
+  - Manages linked broker/bank/portal institutions inside atomic `BEGIN IMMEDIATE` transactions.
+  - Supports create/update with optional `mode: "create" | "update"`, connector-type immutability on existing rows, per-connector config key allowlisting and type validation, reserved shared keyring slug protection for `enable_banking`/`plaid`/`gdrive_oauth`, server-side config merging, and legacy `config.session_id` keyring migration.
+  - Supports enable/disable and delete with cascaded account cleanup, `dedup_group` primary promotion, built-in `market_data_global` protection, pre-commit `<slug>:session_id` cleanup, and opt-in standard OS Keyring secret removal.
+
+#### `app_enable_banking_list_aspsps`, `app_enable_banking_start_auth`, & `app_enable_banking_complete_auth`
+- **Signatures:**
+  - `app_enable_banking_list_aspsps(country: str = "ES", institution_id: str | None = None)`
+  - `app_enable_banking_start_auth(...)`
+  - `app_enable_banking_complete_auth(institution_id: str, callback_url_or_code: str)`
+- **Behavior:**
+  - Strictly read-only Enable Banking AIS bank discovery (`GET /aspsps`, host-pinned to `api.enablebanking.com`).
+  - SCA consent initiation (`POST /auth`) with bank max-consent clamping, `psu_types` check, and mode-scoped server-side CSRF `state` + `valid_until` tracking.
+  - Session exchange (`POST /sessions`) strictly requiring the full redirect URL with `code` and verified CSRF `state` via two-phase in-flight leasing so transient 5xx/timeouts remain retryable while blocking replay, normalizing `consent_expires_at` to UTC, persisting `session_id` directly in OS Keyring, and resetting `needs_consent` sync state.
+
+#### `app_robinhood_start_auth` & `app_robinhood_complete_auth`
+- **Signatures:**
+  - `app_robinhood_start_auth(institution_id: str, redirect_url: str | None = None)`
+  - `app_robinhood_complete_auth(institution_id: str, callback_url: str)`
+- **Behavior:**
+  - Strictly read-only Robinhood Official MCP OAuth 2.1 PKCE (`S256`) + RFC 7591 Dynamic Client Registration handshake (host-pinned to `agent.robinhood.com`, `robinhood.com`, `api.robinhood.com`).
+  - Validates loopback `redirect_uri`, reuses registered `client_id` when redirect matches, and tracks mode-scoped PKCE verifier + CSRF `state` + RFC 9207 `issuer` with two-phase in-flight leasing so transient 429/5xx/network failures remain retryable while blocking replay.
+  - Persists `oauth_token_json` + `client_id` directly in OS Keyring and resets `needs_consent` sync state without returning any secret tokens to the UI or LLM.
+
+#### `app_plaid_start_link` & `app_plaid_complete_link`
+- **Signatures:**
+  - `app_plaid_start_link(institution_id: str, environment: str | None = None, update_mode: bool = False, country_codes: list[str] | None = None)`
+  - `app_plaid_complete_link(institution_id: str, public_token: str | None = None)`
+- **Behavior:**
+  - Strictly read-only Plaid Hosted Link handshake (host-pinned to `production.plaid.com` / `sandbox.plaid.com` and `https://hosted.plaid.com` / `*.plaid.com`), resolving shared `plaid:client_id` + `plaid:secret`/`plaid:sandbox_secret` with per-institution overrides.
+  - Supports both new bank linking with `optional_products` fallback and **Update Mode** login repair without consuming another slot of Plaid's 10-Item free Trial cap.
+  - Tracks mode-scoped pending `link_token` leases so unfinished/transient polls remain retryable, exchanges `public_token` via `/item/public_token/exchange` into OS Keyring `<inst_id>:access_token`, resets `transactions_cursor` when a new Item replaces a prior Item, and clears `needs_consent` sync state without returning any secret tokens to the UI or LLM.
+
+#### `app_store_credential`
+- **Signature:** `app_store_credential(connector_id: str, field: str, value: str)`
+- **Behavior:** Writes a user-entered API key/token directly into OS Keyring (never passed through the LLM!).
+
+#### `app_update_category_rule`
+- **Signature:** `app_update_category_rule(pattern: str, category: str, tx_type: str | None = None, rule_id: int | None = None, priority: int | None = None, enabled: bool = True, property_id: str | None = None)`
+- **Behavior:**
+  - Creates or edits a spending categorization rule Unicode case-insensitively (`casefold()`) from the Spending tab.
+  - Strictly validates 64-bit `StrictInt` IDs, `StrictBool`, multiplicative ReDoS-safe regex syntax, canonical non-reserved category label rejecting `'Uncategorized'` / `'__custom__'`, priority `1..10000` (preserving existing priority when omitted on upsert), allowed banking `tx_type`, and optional active `property_id` for `property_expense`/`rent` rules.
+  - Resets stale non-locked primary matches (including any deduplicated legacy rows) when an enabled rule changes, and immediately runs `apply_categorization_and_dedup` inside `BEGIN IMMEDIATE`.
+
+#### `app_delete_category_rule`
+- **Signature:** `app_delete_category_rule(rule_id: int, recategorize: bool = True)`
+- **Behavior:**
+  - Deletes a category rule atomically (validating positive 64-bit `StrictInt` and `StrictBool`).
+  - When `recategorize=True` on an enabled rule, resets non-locked matching primary banking rows and re-runs `apply_categorization_and_dedup` so lower-priority rules or built-in fallbacks reclaim them without touching manual overrides, shadow/brokerage rows, paired internal transfers, or pending `tx_type`.
+
+#### `app_categorize_transactions`
+- **Signature:** `app_categorize_transactions(transaction_ids: list[int], category: str, tx_type: str | None = None, lock: bool = True, property_id: str | None = None)`
+- **Behavior:**
+  - Directly categorizes one or up to 500 banking transactions (validating positive 64-bit `StrictInt`s, `StrictBool`, and optional active `property_id` for `property_expense`/`rent` tagging).
+  - Strictly rejects brokerage accounts, `buy`/`sell`/`dividend`/`interest` rows, reserved `'__custom__'`, and locked `'Uncategorized'`, preserving `pending` and paired `is_internal_transfer` `tx_type` with explicit skip counts.
+  - Sets `category_locked = 1` on manual overrides (clearing stale `property_id`/`is_recurring` as appropriate) so future syncs/rules preserve them, or unlocks (`lock=False`, `category="Uncategorized"`) resetting non-spend/income `tx_type` (while preserving positive credit-card refunds on `spend`) and re-running automatic categorization.
+
+#### `app_preview_category_rule`
+- **Signature:** `app_preview_category_rule(pattern: str, window: str | None = None, start_date: str | None = None, end_date: str | None = None, include_pending: bool = False)`
+- **Behavior:** Read-only dry run compiling `pattern` with Python `re` across primary banking transactions in the active window, returning `valid`, `error`, `match_count`, `uncategorized_match_count`, `already_categorized_match_count`, `locked_match_count`, and up to 5 sample rows.
+
+#### `app_list_backups`
+- **Signature:** `app_list_backups()`
+- **Behavior:** Lists saved `.zip` / `.db` backup files in `${PLUGIN_DATA}/backups/` and top-level `imports/` (newest 50 user backups plus up to 5 pre-import safety snapshots), returning `backups_dir`, `current_schema_version`, `max_upload_bytes` (`5 MiB`), `backups`, and live `credential_setup_checklist`.
+
+#### `app_export_backup`
+- **Signature:** `app_export_backup(scope: Literal["full","connections_config"] = "full", label: str | None = None, include_encrypted_credentials: StrictBool = False, passphrase: str | None = None)`
+- **Behavior:** Exports a portable `.zip` backup directly from the Connections tab UI, optionally bundling `credentials.enc` (`Scrypt + AES-256-GCM`) strictly outside LLM context (never returning secret values or passphrases).
+
+#### `app_inspect_backup`
+- **Signature:** `app_inspect_backup(backup_path: str | None = None, archive_base64: str | None = None, filename: str | None = None)`
+- **Behavior:** Read-only inspection of either a disk backup inside `backups/`/`imports/` or a UI-uploaded `.zip`/`.db` file (`<= 5 MiB` raw), returning schema upgrade steps, warnings, encrypted-key summary, and live `credential_setup_checklist`.
+
+#### `app_import_backup`
+- **Signature:** `app_import_backup(backup_path: str | None = None, archive_base64: str | None = None, filename: str | None = None, import_mode: Literal["full","connections_only"] = "full", passphrase: str | None = None, overwrite_existing_credentials: StrictBool = False, allow_demo_into_live: StrictBool = False, credentials_only: StrictBool = False)`
+- **Behavior:** Imports a `.zip` backup or raw legacy `.db` (auto-upgrading `v0`..`v5` → `v6` with automatic `pre-import-*.zip` safety backup), optionally decrypting & restoring `credentials.enc` directly into OS Keyring (or unlocking keys only when `credentials_only=True`), and returning refreshed `connections`, `backups`, and live `credential_setup_checklist`.
+
+#### `app_upsert_property` & `app_delete_property`
+- **Signatures:**
+  - `app_upsert_property(payload: dict, currency: str | None = None, period: str = "TTM")`
+  - `app_delete_property(property_id: str, currency: str | None = None, period: str = "TTM")`
+- **Behavior:** Creates, edits, or deletes a primary or rental property from the Real Estate tab, refreshing Net Worth snapshots and returning updated `{real_estate, net_worth}` in one round-trip.
+
+#### `app_upsert_mortgage` & `app_delete_mortgage`
+- **Signatures:**
+  - `app_upsert_mortgage(payload: dict, currency: str | None = None, period: str = "TTM")`
+  - `app_delete_mortgage(mortgage_id: str, currency: str | None = None, period: str = "TTM")`
+- **Behavior:** Creates, edits, or deletes a mortgage (with masked `loan_suffix`, escrow metadata, and optional `portal_id` link), refreshing Net Worth snapshots and returning `{real_estate, net_worth}`.
+
+#### `app_upsert_property_portal` & `app_delete_property_portal`
+- **Signatures:**
+  - `app_upsert_property_portal(payload: dict, currency: str | None = None, period: str = "TTM")`
+  - `app_delete_property_portal(portal_id: str, currency: str | None = None, period: str = "TTM")`
+- **Behavior:** Creates, edits (including 1-to-many `linked_property_ids` assignment for Property Manager and HOA portals), or deletes a real estate portal (unlinking properties/mortgages cleanly) and returns `{real_estate, net_worth}`.
+
+#### `app_upsert_property_ledger_entry` & `app_delete_property_ledger_entry`
+- **Signatures:**
+  - `app_upsert_property_ledger_entry(payload: dict, currency: str | None = None, period: str = "TTM")`
+  - `app_delete_property_ledger_entry(entry_id: int, currency: str | None = None, period: str = "TTM")`
+- **Behavior:** Records or deletes observed mortgage payment, HOA dues/assessment, or direct property expense entries from the Real Estate tab and returns refreshed `{real_estate, net_worth}`.
 
 ## 3. MCP App Frontend Specification (`ui/`)
 

@@ -22,6 +22,7 @@
    - All math (net worth, FX attribution, TWR/XIRR, Sharpe/Sortino/Beta/Alpha, rebalancing, wash-sale checks, amortization, Monte Carlo) executes deterministically in Python (`server/src/financial_planner/engines/`), never via LLM mental arithmetic.
 5. **Doc-Synchronized Changes (No Drift):**
    - Every PR that adds or modifies a SQLite table, `profile.yaml` field, MCP tool, hook pattern, connector, financial formula, or UI tab MUST update the matching `design/*.md` file in the same branch.
+   - **Merge-conflict-friendly Markdown style:** Prefer `###`/`####` subsections with nested bulleted lists (one behavior/item per line) over wide single-line Markdown table cells in `design/*.md`, and keep `design/06-testing-and-verification.md` at module-level scope (pytest docstrings are the authoritative per-test inventory).
    - Automated tests (`server/tests/test_docs_integrity.py`) verify rule-size budgets, broken links, table coverage, and MCP tool coverage on every run.
 
 ## 2. Clean-Room Specification Map (`design/`)
