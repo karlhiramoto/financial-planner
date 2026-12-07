@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
+
+from factories import FakeMcpSession, make_mcp_factory
 
 from financial_planner.connectors.asset_classification import (
     STANDARD_INVESTMENT_CATEGORIES,
@@ -36,7 +35,6 @@ from financial_planner.connectors.market_data import (
     normalize_ticker_for_yahoo,
 )
 from financial_planner.connectors.mcp_readonly_client import (
-    McpSessionProtocol,
     ReadOnlyMcpClient,
     ReadOnlyViolationError,
     _build_mcp_http_client,
@@ -49,31 +47,6 @@ from financial_planner.connectors.simplefin import SimpleFinConnector
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.main import create_server
 from financial_planner.secrets import MemorySecretStore
-
-
-class FakeMcpSession:
-    """In-memory mock MCP session for strictly offline broker MCP testing."""
-
-    def __init__(self, tools: list[str], responses: dict[str, Any]) -> None:
-        self._tools = tools
-        self._responses = responses
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    async def list_tools(self) -> list[str]:
-        return list(self._tools)
-
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-        self.calls.append((name, arguments or {}))
-        return self._responses.get(name, {})
-
-
-def _make_factory(session: FakeMcpSession):
-    @asynccontextmanager
-    async def _factory(url: str, headers: dict[str, str]) -> AsyncIterator[McpSessionProtocol]:
-        del url, headers
-        yield session
-
-    return _factory
 
 
 # ── 1. ReadOnlyMcpClient Double Read-Only Gate Tests ──────────────────────
@@ -109,7 +82,7 @@ async def test_readonly_mcp_client_filters_write_tools_and_blocks_violations() -
         endpoint_url="https://broker.example.invalid/mcp",
         allowed_tools=unsafe_allowlist,
         access_token="synthetic-test-token",
-        session_factory=_make_factory(session),
+        session_factory=make_mcp_factory(session),
     ) as client:
         permitted = await client.discover_readonly_tools()
         assert set(permitted) == {"getAccounts", "getPositions", "get_order_history"}
@@ -329,7 +302,7 @@ async def test_broker_mcp_connectors_sync_readonly(tmp_path: Path) -> None:
             "get_crypto_holdings": {"holdings": [{"account_id": "RH1", "symbol": "BTC-USD", "quantity": 0.1, "market_price": 80000.0, "market_value": 8000.0}]},
         },
     )
-    rh_res = await RobinhoodMcpConnector(secrets, session_factory=_make_factory(rh_session)).sync(rh_inst, repo)
+    rh_res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(rh_session)).sync(rh_inst, repo)
     assert rh_res.status == "ok"
     assert rh_res.holdings_updated == 2
     assert any("Agentic Account" in w for w in rh_res.warnings)
@@ -342,7 +315,7 @@ async def test_broker_mcp_connectors_sync_readonly(tmp_path: Path) -> None:
             "get_positions": [{"account_id": "RH1", "symbol": "QQQ", "quantity": 10, "market_price": 500.0, "market_value": 5000.0}],
         },
     )
-    rh_res2 = await RobinhoodMcpConnector(secrets, session_factory=_make_factory(rh_session_after_sale)).sync(rh_inst, repo)
+    rh_res2 = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(rh_session_after_sale)).sync(rh_inst, repo)
     assert rh_res2.status == "ok"
     rh_holdings = [h["normalized_ticker"] for h in repo.list_latest_holdings() if h["institution_id"] == "my_rh"]
     assert rh_holdings == ["QQQ"]
@@ -358,7 +331,7 @@ async def test_broker_mcp_connectors_sync_readonly(tmp_path: Path) -> None:
             "getPortfolioPositions": [{"accountId": "U99", "symbol": "VEA", "position": 200, "mktPrice": 50.0, "mktValue": 10000.0}],
         },
     )
-    ibkr_res = await IbkrMcpConnector(secrets, session_factory=_make_factory(ibkr_session)).sync(ibkr_inst, repo)
+    ibkr_res = await IbkrMcpConnector(secrets, session_factory=make_mcp_factory(ibkr_session)).sync(ibkr_inst, repo)
     assert ibkr_res.status == "ok"
     assert ibkr_res.holdings_updated == 1
 
@@ -1139,7 +1112,7 @@ async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification
             ],
         },
     )
-    res = await IbkrMcpConnector(secrets, session_factory=_make_factory(mcp_session)).sync(inst, repo)
+    res = await IbkrMcpConnector(secrets, session_factory=make_mcp_factory(mcp_session)).sync(inst, repo)
     assert res.status == "ok"
     saved_acct = repo.list_accounts()[0]
     assert saved_acct["account_type"] == "roth_ira"
@@ -1163,7 +1136,6 @@ async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification
     assert saved_holdings["MSFT"]["source_category"] is None
 
 
-@pytest.mark.asyncio
 async def test_prague_xpra_idempotency_across_market_data_and_ticker_category_overrides(
     tmp_path: Path,
 ) -> None:

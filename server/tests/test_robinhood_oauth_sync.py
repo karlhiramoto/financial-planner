@@ -16,6 +16,8 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
+from factories import FakeSchemaMcpSession, make_mcp_factory
+
 from financial_planner.connectors.mcp_readonly_client import (
     ReadOnlyMcpClient,
     ReadOnlyViolationError,
@@ -44,41 +46,6 @@ from financial_planner.db.repository import LedgerRepository
 from financial_planner.engines.net_worth import compute_net_worth_summary
 from financial_planner.main import create_server
 from financial_planner.secrets import MemorySecretStore
-
-
-class FakeSchemaMcpSession:
-    """In-memory MCP session supporting tool inputSchemas and inspecting calls."""
-
-    def __init__(
-        self,
-        tool_defs: list[tuple[str, dict[str, Any]]],
-        handler: Any,
-    ) -> None:
-        self._tool_defs = tool_defs
-        self._handler = handler
-        self.called: list[tuple[str, dict[str, Any]]] = []
-
-    async def list_tools(self) -> list[str]:
-        return [name for name, _ in self._tool_defs]
-
-    async def list_tool_definitions(self) -> list[tuple[str, dict[str, Any]]]:
-        return list(self._tool_defs)
-
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
-        args = dict(arguments or {})
-        self.called.append((name, args))
-        return self._handler(name, args)
-
-
-def _make_schema_factory(session: FakeSchemaMcpSession, *, seen_headers: list[dict[str, str]] | None = None):
-    @asynccontextmanager
-    async def factory(url: str, headers: dict[str, str]) -> AsyncIterator[FakeSchemaMcpSession]:
-        del url
-        if seen_headers is not None:
-            seen_headers.append(dict(headers))
-        yield session
-
-    return factory
 
 
 def _make_robinhood_oauth_transport(
@@ -382,7 +349,7 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
         raise AssertionError(f"Unexpected tool called: {name}")
 
     session = FakeSchemaMcpSession(tool_defs, mcp_handler)
-    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(session)).sync(inst, repo)
     assert res.status == "ok"
     assert res.accounts_updated == 5  # Individual + Roth IRA + MCP + Checking + Credit Card
     assert res.holdings_updated == 4  # VTI + SCHD + BTC-USD + AAPL call option
@@ -391,7 +358,7 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
     assert not any("Funded Robinhood Agentic" in w for w in res.warnings)
 
     # Verify mutating tools were NEVER called
-    called_names = {c[0] for c in session.called}
+    called_names = {c[0] for c in session.calls}
     assert "place_equity_order" not in called_names
     assert "review_equity_order" not in called_names
     assert "exercise_option" not in called_names
@@ -461,7 +428,7 @@ async def test_robinhood_optional_banking_failure_does_not_break_brokerage_sync(
         return {}
 
     session = FakeSchemaMcpSession(tool_defs, handler)
-    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(session)).sync(inst, repo)
     assert res.status == "ok"
     assert res.holdings_updated == 1
     assert any("get_credit_card_account" in w for w in res.warnings)
@@ -503,7 +470,7 @@ async def test_robinhood_token_refresh_and_401_exception_group_retry(tmp_path: P
     )
     conn = RobinhoodMcpConnector(
         secrets,
-        session_factory=_make_schema_factory(session, seen_headers=seen_headers),
+        session_factory=make_mcp_factory(session, seen_headers=seen_headers),
         http_transport=transport,
     )
     res = await conn.sync(inst, repo)
@@ -549,7 +516,7 @@ async def test_robinhood_token_refresh_and_401_exception_group_retry(tmp_path: P
         json.dumps({"access_token": "expired", "refresh_token": "revoked-ref", "expires_at": time.time() - 10}),
     )
     revoked_transport = _make_robinhood_oauth_transport(token_status_sequence=[400])
-    conn3 = RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session), http_transport=revoked_transport)
+    conn3 = RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(session), http_transport=revoked_transport)
     res3 = await conn3.sync(inst, repo)
     assert res3.status == "needs_consent"
     assert "re-authorize" in (res3.error or "").lower()
@@ -708,7 +675,7 @@ async def test_readonly_mcp_client_blocks_robinhood_mutating_calls_directly() ->
         endpoint_url=ROBINHOOD_MCP_DEFAULT_URL,
         allowed_tools=ROBINHOOD_READONLY_ALLOWLIST,
         access_token="tok",
-        session_factory=_make_schema_factory(session),
+        session_factory=make_mcp_factory(session),
     ) as client:
         discovered = await client.discover_readonly_tools()
         assert discovered == ["get_accounts"]
@@ -803,7 +770,7 @@ async def test_robinhood_per_account_attribution_options_market_data_and_entitle
         return {}
 
     session = FakeSchemaMcpSession(tool_defs, handler)
-    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(session)).sync(inst, repo)
     assert res.status == "ok"
     assert not any("Agentic" in w for w in res.warnings)  # "false"/"0" must NOT trigger warning
     assert any("get_credit_card_account" in w for w in res.warnings)
@@ -874,7 +841,7 @@ async def test_robinhood_zero_tools_error_and_refresh_without_expires_in(tmp_pat
     # Zero allowlisted tools discovered -> status="error" (not silent ok)
     secrets.set_secret("rh_us", "oauth_token_json", json.dumps({"access_token": "tok-1"}))
     empty_session = FakeSchemaMcpSession([("place_equity_order", {})], lambda n, a: {})
-    res_empty = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(empty_session)).sync(inst, repo)
+    res_empty = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(empty_session)).sync(inst, repo)
     assert res_empty.status == "error"
     assert "zero allowlisted" in (res_empty.error or "").lower()
 
@@ -893,7 +860,7 @@ async def test_robinhood_zero_tools_error_and_refresh_without_expires_in(tmp_pat
     ok_session = FakeSchemaMcpSession([("get_accounts", {})], lambda n, a: {"accounts": []})
     res_ref = await RobinhoodMcpConnector(
         secrets,
-        session_factory=_make_schema_factory(ok_session),
+        session_factory=make_mcp_factory(ok_session),
         http_transport=httpx.MockTransport(no_exp_handler),
     ).sync(inst, repo)
     assert res_ref.status == "ok"
@@ -1037,7 +1004,7 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
         return {}
 
     session = FakeSchemaMcpSession(tool_defs, mcp_handler)
-    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(session)).sync(inst, repo)
     assert res.status == "ok"
 
     rows_by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
@@ -1168,7 +1135,7 @@ async def test_robinhood_data_envelope_rhs_account_number_and_zero_accounts_warn
         return {}
 
     session = FakeSchemaMcpSession(tool_defs, mcp_handler)
-    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(session)).sync(inst, repo)
     assert res.status == "ok"
     assert res.accounts_updated == 2
     assert res.holdings_updated == 2
@@ -1187,7 +1154,7 @@ async def test_robinhood_data_envelope_rhs_account_number_and_zero_accounts_warn
         [("get_accounts", {}), ("get_portfolio", {})],
         lambda name, args: {"data": {"accounts": []}} if name == "get_accounts" else {"data": {}},
     )
-    empty_res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(empty_session)).sync(inst, repo)
+    empty_res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(empty_session)).sync(inst, repo)
     assert empty_res.status == "ok"
     assert empty_res.accounts_updated == 0
     assert any("0 accounts" in w for w in empty_res.warnings)
@@ -1308,11 +1275,11 @@ async def test_robinhood_review_followups_rhs_lots_uuid_aliases_credit_account_a
         raise AssertionError(f"Unexpected tool called: {name}")
 
     session = FakeSchemaMcpSession(tool_defs, mcp_handler)
-    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    res = await RobinhoodMcpConnector(secrets, session_factory=make_mcp_factory(session)).sync(inst, repo)
     assert res.status == "ok"
 
     calls: dict[str, list[dict[str, Any]]] = {}
-    for tool, args in session.called:
+    for tool, args in session.calls:
         calls.setdefault(tool, []).append(args)
     # Empty-schema crypto positions are queried per rhs_account_number (prefer_rhs path)
     assert sorted(a["rhs_account_number"] for a in calls["get_crypto_positions"]) == ["900111111", "900222222"]
