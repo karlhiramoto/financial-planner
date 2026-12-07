@@ -22,7 +22,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
+import { ConnectionsPayload, CredentialChecklistItem, HostBridge, InstitutionItem } from '../types';
+import { BackupRestoreCard } from './BackupRestoreCard';
 import {
   CONNECTOR_TYPE_OPTIONS,
   GuideSegment,
@@ -205,12 +206,17 @@ interface Props {
   canSync: boolean;
   syncPending: boolean;
   syncingCountry: string | null;
+  browserSyncPendingId?: string | null;
+  onStartBrowserSync?: (
+    institutionId: string,
+  ) => Promise<{ ok: boolean; name?: string; error?: string; ignored?: boolean }>;
   onSyncCountry: (
     country: string,
     force: boolean,
     triggerEl?: HTMLButtonElement | null,
   ) => Promise<void>;
   onRefresh: () => Promise<void>;
+  onBackupImported?: (mode: 'full' | 'connections_only' | 'credentials_only') => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onSwitchToLive: () => Promise<void>;
 }
@@ -221,8 +227,11 @@ export const ConnectionsTab: React.FC<Props> = ({
   canSync,
   syncPending,
   syncingCountry,
+  browserSyncPendingId = null,
+  onStartBrowserSync,
   onSyncCountry,
   onRefresh,
+  onBackupImported,
   onLoadDemo,
   onSwitchToLive,
 }) => {
@@ -756,6 +765,25 @@ export const ConnectionsTab: React.FC<Props> = ({
       savingInstRef.current = false;
       if (mountedRef.current) setSavingInst(false);
     }
+  };
+
+  const resetEnableBankingAuthState = () => {
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    setAuthLinkData(null);
+    setAuthCallbackInput('');
+    setAuthFeedback(null);
+    setAuthAvailableAspsps([]);
+    authTriggerRef.current = null;
   };
 
   const resetRobinhoodAuthState = () => {
@@ -1469,6 +1497,44 @@ export const ConnectionsTab: React.FC<Props> = ({
     setCredFocusRequest((prev) => ({ target: focusTarget, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  const handleChecklistAction = (item: CredentialChecklistItem) => {
+    if (!connections) return;
+    if (item.action_type === 'prefill_keyring') {
+      if (savingCredential) return;
+      const isKnownOption = CREDENTIAL_FIELD_OPTIONS.some((opt) => opt.value === item.field);
+      setCredInst(item.secret_id);
+      if (isKnownOption) {
+        setCredFieldMode(item.field);
+        setCustomFieldDraft('');
+        setCommittedCustomField('');
+      } else {
+        setCredFieldMode(CUSTOM_FIELD_OPTION);
+        setCustomFieldDraft(item.field);
+        setCommittedCustomField(item.field);
+      }
+      applyFieldTransition(true);
+      setCredFeedback({
+        kind: 'status',
+        text: `Pre-filled OS Keyring for '${item.secret_id}' (${item.field}). Enter or select the value and click Save to Keyring.`,
+      });
+      const focusTarget: 'secret' | 'pem' = isPemCredentialField(item.field) ? 'pem' : 'secret';
+      setCredFocusRequest((prev) => ({ target: focusTarget, seq: (prev?.seq ?? 0) + 1 }));
+      return;
+    }
+
+    const targetInst = connections.institutions.find((i) => i.id === item.secret_id);
+    if (!targetInst) return;
+    if (item.action_type === 'enable_banking_sca') {
+      openEnableBankingAuth(targetInst, null);
+    } else if (item.action_type === 'robinhood_oauth') {
+      openRobinhoodAuth(targetInst, null);
+    } else if (item.action_type === 'plaid_link') {
+      openPlaidLink(targetInst, null);
+    } else if (item.action_type === 'edit_institution') {
+      startEditInstitution(targetInst);
+    }
+  };
+
   const handlePemFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     // Reset input immediately so re-selecting the same file still fires onChange.
@@ -1784,6 +1850,24 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const handleTriggerBrowserSyncChat = async (inst: InstitutionItem) => {
+    if (!bridge.canMessage || !inst.enabled || !onStartBrowserSync) return;
+    if (browserSyncPendingId !== null) return;
+    const res = await onStartBrowserSync(inst.id);
+    if (!mountedRef.current || res.ignored) return;
+    if (res.ok) {
+      setFeedback({
+        kind: 'status',
+        text: `Requested guided browser sync for ${inst.name} in chat.`,
+      });
+    } else {
+      setFeedback({
+        kind: 'error',
+        text: `Could not trigger browser sync: ${res.error || 'Unknown error'}`,
+      });
+    }
+  };
+
   const linkingGuide = getInstitutionLinkingGuide(instConnector, {
     slug: instId,
     countryGroup: instCountry,
@@ -1906,7 +1990,8 @@ export const ConnectionsTab: React.FC<Props> = ({
             <option value="propertyware_pdf">Propertyware Owner PDF</option>
             <option value="broker_csv_ofx">Broker CSV / OFX</option>
             <option value="bank_csv_ofx">Bank / Card CSV / OFX</option>
-            <option value="mortgage_pdf">Mortgage Statement PDF</option>
+            <option value="mortgage_pdf">Mortgage Statement PDF / CSV</option>
+            <option value="hoa_statement">HOA Statement / Ledger (PDF / CSV)</option>
             <option value="tax_doc_pdf">Tax Forms (1099 / 1098)</option>
           </select>
           <button type="submit" className="fp-btn">
@@ -2126,6 +2211,31 @@ export const ConnectionsTab: React.FC<Props> = ({
                           <Link2 size={12} aria-hidden="true" /> {inst.has_credentials ? 'Repair / Re-Link' : 'Connect Plaid'}
                         </button>
                       )}
+                      {inst.connector_type === 'browser_fallback' && bridge.canMessage && onStartBrowserSync && (() => {
+                        const isSendingThis = browserSyncPendingId === inst.id;
+                        const isAnySending = browserSyncPendingId !== null;
+                        return (
+                          <button
+                            type="button"
+                            className="fp-btn fp-btn--primary"
+                            disabled={!inst.enabled}
+                            aria-label={`Browser Sync for ${inst.name}`}
+                            aria-busy={isSendingThis || undefined}
+                            aria-disabled={(inst.enabled && isAnySending) || undefined}
+                            title={
+                              !inst.enabled
+                                ? `Enable ${inst.name} to start Browser Sync.`
+                                : isAnySending
+                                  ? 'Waiting for browser sync prompt to finish.'
+                                  : undefined
+                            }
+                            onClick={() => handleTriggerBrowserSyncChat(inst)}
+                          >
+                            <Globe size={12} aria-hidden="true" />{' '}
+                            {isSendingThis ? 'Sending…' : 'Browser Sync'}
+                          </button>
+                        );
+                      })()}
                       {!isBuiltInMarketData && (
                         <button
                           type="button"
@@ -3192,6 +3302,30 @@ export const ConnectionsTab: React.FC<Props> = ({
           )}
         </form>
       </div>
+
+      <BackupRestoreCard
+        connections={connections}
+        bridge={bridge}
+        onRefresh={onRefresh}
+        onBackupImported={async (mode) => {
+          // Server clears pending OAuth/SCA/Plaid auth leases on all backup/credential imports,
+          // so fully reset all interactive auth dialogs, seq refs, in-flight locks, and pasted inputs.
+          resetEnableBankingAuthState();
+          resetRobinhoodAuthState();
+          resetPlaidLinkState();
+          if (mode === 'full' || mode === 'connections_only') {
+            setEditingInstId(null);
+            editingInstIdRef.current = null;
+            setConfirmDeleteInst(null);
+          }
+          if (onBackupImported) {
+            await onBackupImported(mode);
+          } else {
+            await onRefresh();
+          }
+        }}
+        onChecklistAction={handleChecklistAction}
+      />
 
       {connections.recent_documents.length > 0 && (
         <div className="fp-card">

@@ -34,6 +34,7 @@ description: >-
 - **Top Categories, Currency Split & Recurring Bills:**
   - Break down top spending categories (total, monthly average, share %) and USD vs. EUR currency exposure.
   - List detected **recurring monthly and annual subscriptions/bills** with their annualized cost.
-- **Categorization Cleanup:**
+- **Categorization Cleanup & Rental Property Tagging:**
   - If notable `Uncategorized` spend exists (`uncategorized_summary` / `uncategorized_groups`), highlight the top uncategorized merchant groups and suggest clean categories and case-insensitive regex patterns the user can apply directly in the **Spending** tab's **Uncategorized Spending Triage** panel (**Save Rule** for recurring merchants, **Only These** or inline per-row dropdown for one-off manual overrides, or **Transfer** to exclude unmatched external transfers). Remind the user they can also preview matches (**Test**), edit, or delete rules inline.
+  - When a rule or bulk-selected transaction has `tx_type` set to `property_expense` or `rent`, link it to the matching rental from `available_properties` using the conditional **Rule Property** or **Bulk Property** selector so self-managed rentals populate observed cash flow automatically and managed rentals get bank-vs-PM-draw / bank-vs-ledger cross-checks on the **Real Estate** tab without double-counting into NOI.
 - **Disclaimer:** Remind the user that figures reflect synced local statements/transactions and cached FX rates; review uncategorized items and internal transfer pairs before budgeting or tax filing.

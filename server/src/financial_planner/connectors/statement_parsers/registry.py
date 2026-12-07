@@ -1,4 +1,4 @@
-"""Statement parser dispatch registry (routes AppFolio, Propertyware, Tax/Mortgage PDF, OFX/QFX, and CSV/TSV parsers)."""
+"""Statement parser dispatch registry (routes AppFolio, Propertyware, Tax/Mortgage, HOA, OFX/QFX, XLSX, and CSV/TSV parsers)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,12 @@ from .appfolio_pdf import parse_appfolio_owner_pdf
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
 from .clicktrade_xlsx import parse_clicktrade_xlsx
 from .mortgage_tax_pdf import parse_mortgage_or_tax_pdf
+from .property_statements import (
+    parse_hoa_statement_csv,
+    parse_hoa_statement_pdf,
+    parse_mortgage_payment_csv,
+    parse_pm_owner_csv,
+)
 from .propertyware_pdf import parse_propertyware_owner_pdf
 
 TEXT_STATEMENT_EXTENSIONS = {".csv", ".tsv", ".txt"}
@@ -60,6 +66,7 @@ def dispatch_statement_parser(
     mime_type: str = "",
     default_account_id: str | None = None,
     default_property_id: str | None = None,
+    portal_id: str | None = None,
     fx_usd_per_eur: float = 1.10,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
@@ -68,8 +75,7 @@ def dispatch_statement_parser(
     mime_l = (mime_type or "").lower()
     hint = (parser_hint or "auto").lower()
 
-    # 1. PDF statements (AppFolio, Propertyware, 1099/1098, mortgage servicer) — dispatched before binary rejection;
-    # unrecognized or malformed PDFs return None and queue cleanly into `needs_review`.
+    # 1. PDF statements (AppFolio, Propertyware, 1099/1098, Mortgage, HOA)
     if _is_pdf_file(path, suffix, mime_l):
         if hint == "appfolio_pdf":
             return parse_appfolio_owner_pdf(
@@ -78,6 +84,7 @@ def dispatch_statement_parser(
                 document_id=document_id,
                 parser_hint=hint,
                 default_property_id=default_property_id,
+                portal_id=portal_id,
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             )
@@ -88,6 +95,7 @@ def dispatch_statement_parser(
                 document_id=document_id,
                 parser_hint=hint,
                 default_property_id=default_property_id,
+                portal_id=portal_id,
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             )
@@ -98,7 +106,19 @@ def dispatch_statement_parser(
                 document_id=document_id,
                 parser_hint=hint,
                 default_account_id=default_account_id,
+                default_property_id=default_property_id,
+                portal_id=portal_id,
                 fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
+        if hint == "hoa_statement":
+            return parse_hoa_statement_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                portal_id=portal_id,
                 conn=conn,
             )
         pdf_parsers = (
@@ -108,6 +128,7 @@ def dispatch_statement_parser(
                 document_id=document_id,
                 parser_hint=hint,
                 default_property_id=default_property_id,
+                portal_id=portal_id,
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             ),
@@ -117,6 +138,7 @@ def dispatch_statement_parser(
                 document_id=document_id,
                 parser_hint=hint,
                 default_property_id=default_property_id,
+                portal_id=portal_id,
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             ),
@@ -126,7 +148,18 @@ def dispatch_statement_parser(
                 document_id=document_id,
                 parser_hint=hint,
                 default_account_id=default_account_id,
+                default_property_id=default_property_id,
+                portal_id=portal_id,
                 fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            ),
+            lambda: parse_hoa_statement_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                portal_id=portal_id,
                 conn=conn,
             ),
         )
@@ -136,8 +169,7 @@ def dispatch_statement_parser(
                 return result
         return None
 
-    # 1.5. Supported OOXML spreadsheet statements (ClickTrade / Saxo Audit Balance & Transactions .xlsx);
-    # malformed or unrecognized .xlsx files return None and queue cleanly into `needs_review`.
+    # 1.5. Supported OOXML spreadsheet statements (ClickTrade / Saxo .xlsx)
     if _is_xlsx_file(suffix, mime_l):
         return parse_clicktrade_xlsx(
             path,
@@ -171,8 +203,73 @@ def dispatch_statement_parser(
             conn=conn,
         )
 
-    # 3. Brokerage or bank CSV/TSV statements
+    # 3. Specialized Real Estate CSVs (Mortgage Payment History, PM Owner Statements, HOA Ledgers)
+    #    followed by Brokerage / Bank CSV/TSV statements
     if suffix in TEXT_STATEMENT_EXTENSIONS or "csv" in mime_l or "tab-separated" in mime_l:
+        if hint == "hoa_statement":
+            return parse_hoa_statement_csv(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                portal_id=portal_id,
+                conn=conn,
+            )
+        if hint in {"mortgage_pdf", "mortgage_csv"}:
+            return parse_mortgage_payment_csv(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                portal_id=portal_id,
+                conn=conn,
+            )
+        if hint in {"appfolio_pdf", "propertyware_pdf"}:
+            return parse_pm_owner_csv(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                default_property_id=default_property_id,
+                portal_id=portal_id,
+                conn=conn,
+            )
+        if hint == "auto":
+            for re_csv_fn in (
+                lambda: parse_mortgage_payment_csv(
+                    path,
+                    repo,
+                    document_id=document_id,
+                    parser_hint=hint,
+                    default_property_id=default_property_id,
+                    portal_id=portal_id,
+                    conn=conn,
+                ),
+                lambda: parse_pm_owner_csv(
+                    path,
+                    repo,
+                    document_id=document_id,
+                    parser_hint=hint,
+                    default_property_id=default_property_id,
+                    portal_id=portal_id,
+                    conn=conn,
+                ),
+                lambda: parse_hoa_statement_csv(
+                    path,
+                    repo,
+                    document_id=document_id,
+                    parser_hint=hint,
+                    default_property_id=default_property_id,
+                    portal_id=portal_id,
+                    conn=conn,
+                ),
+            ):
+                re_res = re_csv_fn()
+                if re_res is not None:
+                    return re_res
+
         return parse_broker_or_bank_csv(
             path,
             repo,

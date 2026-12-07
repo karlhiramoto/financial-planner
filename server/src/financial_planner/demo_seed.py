@@ -15,9 +15,10 @@ from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
 
 DEMO_FX_USD_PER_EUR = 1.14
 # Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG,
-# v3 explicit `source_category` on demo holdings) so `activate_demo_mode(reset=False)` auto-refreshes older
+# v3 explicit `source_category` on demo holdings,
+# v4 real-estate portals/ledger fixtures) so `activate_demo_mode(reset=False)` auto-refreshes older
 # `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 3
+DEMO_SEED_VERSION = 4
 
 
 def _demo_allocation_targets() -> list[AllocationTargetConfig]:
@@ -261,7 +262,48 @@ def _seed_demo_data_locked(
             }
         )
 
-    # 6. Properties & Mortgages (Primary Residence vs. Managed Rental vs. Self-Managed Rental)
+    # 6. Fictional Real Estate Portals, Properties & Mortgages
+    property_portals = [
+        {
+            "id": "demo_pm_appfolio",
+            "name": "Demo Sunbelt Property Manager (AppFolio)",
+            "portal_kind": "property_manager",
+            "platform": "appfolio",
+            "portal_url": "https://demo-pm.appfolio.example/oportal/users/log_in",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "parser_hint": "appfolio_pdf",
+            "last_synced_at": now_iso,
+            "last_sync_status": "ok",
+        },
+        {
+            "id": "demo_mtg_servicer",
+            "name": "Demo Loan Servicer Portal",
+            "portal_kind": "mortgage_servicer",
+            "platform": "mortgage_servicer",
+            "portal_url": "https://loans.demo-servicer.example/login",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "parser_hint": "mortgage_pdf",
+            "last_synced_at": now_iso,
+            "last_sync_status": "ok",
+        },
+        {
+            "id": "demo_hoa_portal",
+            "name": "Demo Sunbelt HOA Portal",
+            "portal_kind": "hoa",
+            "platform": "hoa_portal",
+            "portal_url": "https://hoa.demo-community.example/login",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "parser_hint": "hoa_statement",
+            "last_synced_at": now_iso,
+            "last_sync_status": "ok",
+        },
+    ]
+    for portal in property_portals:
+        repo.upsert_property_portal(portal)
+
     properties = [
         {
             "id": "demo_primary_home",
@@ -272,6 +314,9 @@ def _seed_demo_data_locked(
             "estimated_value": 420000.0,
             "valuation_as_of": as_of_str,
             "property_manager": "self",
+            "hoa_billing_frequency": "monthly",
+            "hoa_paid_by": "owner_direct",
+            "tax_insurance_paid_by": "owner_direct",
             "monthly_rent_target": 0.0,
             "annual_property_tax": 1200.0,
             "annual_insurance": 650.0,
@@ -286,6 +331,13 @@ def _seed_demo_data_locked(
             "estimated_value": 285000.0,
             "valuation_as_of": as_of_str,
             "property_manager": "appfolio",
+            "pm_portal_id": "demo_pm_appfolio",
+            "hoa_portal_id": "demo_hoa_portal",
+            "hoa_name": "Demo Sunbelt HOA",
+            "hoa_billing_frequency": "monthly",
+            "hoa_paid_by": "property_manager",
+            "tax_insurance_paid_by": "property_manager",
+            "statement_match_aliases": ["Demo Sunbelt Rental", "100 Sunbelt Way"],
             "monthly_rent_target": 2150.0,
             "annual_property_tax": 3200.0,
             "annual_insurance": 1450.0,
@@ -300,6 +352,9 @@ def _seed_demo_data_locked(
             "estimated_value": 195000.0,
             "valuation_as_of": as_of_str,
             "property_manager": "self",
+            "hoa_billing_frequency": "monthly",
+            "hoa_paid_by": "owner_direct",
+            "tax_insurance_paid_by": "owner_direct",
             "monthly_rent_target": 1150.0,
             "annual_property_tax": 550.0,
             "annual_insurance": 320.0,
@@ -311,7 +366,7 @@ def _seed_demo_data_locked(
 
     mortgages = [
         {"id": "demo_mtg_primary", "property_id": "demo_primary_home", "servicer": "Demo Euro Bank", "currency": "EUR", "principal_balance": 165000.0, "interest_rate_pct": 2.45, "monthly_pi": 920.0, "monthly_escrow": 0.0, "maturity_date": f"{today.year + 15}-06-01", "balance_as_of": as_of_str},
-        {"id": "demo_mtg_us1", "property_id": "demo_us_rental_1", "servicer": "Demo Loan Servicer", "currency": "USD", "principal_balance": 172000.0, "interest_rate_pct": 4.25, "monthly_pi": 1080.0, "monthly_escrow": 390.0, "maturity_date": f"{today.year + 23}-09-01", "balance_as_of": as_of_str},
+        {"id": "demo_mtg_us1", "property_id": "demo_us_rental_1", "servicer": "Demo Loan Servicer", "portal_id": "demo_mtg_servicer", "loan_suffix": "...4821", "currency": "USD", "principal_balance": 172000.0, "interest_rate_pct": 4.25, "monthly_pi": 1080.0, "monthly_escrow": 390.0, "escrow_balance": 2850.0, "maturity_date": f"{today.year + 23}-09-01", "balance_as_of": as_of_str},
         {"id": "demo_mtg_eu1", "property_id": "demo_eu_rental_1", "servicer": "Demo Euro Bank", "currency": "EUR", "principal_balance": 42000.0, "interest_rate_pct": 2.10, "monthly_pi": 540.0, "monthly_escrow": 0.0, "maturity_date": f"{today.year + 7}-11-01", "balance_as_of": as_of_str},
     ]
     for mtg in mortgages:

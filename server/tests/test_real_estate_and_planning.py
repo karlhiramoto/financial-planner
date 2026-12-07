@@ -521,3 +521,1634 @@ def test_b4_b5_paid_off_non_amortizing_mortgages_and_matched_horizon_mortgage_vs
     repo_hi.upsert_mortgage({"id": "m_hi", "property_id": "p2", "currency": "USD", "principal_balance": 35000.0, "interest_rate_pct": 8.5, "monthly_pi": 1105.0})
     plan_hi = simulate_working_years_plan(repo_hi, profile, monthly_surplus_usd=3000.0, horizon_years=20, extra_mortgage_usd=500.0)
     assert plan_hi["mortgage_vs_invest"]["net_invest_advantage_usd"] < 0.0
+
+
+def test_multi_property_propertyware_pdf_splitting_aliases_and_unmatched_needs_review(tmp_path: Path) -> None:
+    """One Propertyware portal managing 2 homes splits consolidated PDFs accurately and never guesses on unknown homes."""
+    from financial_planner.connectors.gdrive_statements import ingest_document_manifest
+
+    repo = LedgerRepository(tmp_path / "pw_multi.db")
+    imports = tmp_path / "imports" / "manual" / "pm_pw_demo"
+    imports.mkdir(parents=True)
+
+    repo.upsert_property_portal(
+        {
+            "id": "pm_pw_demo",
+            "name": "Demo Regional Propertyware PM",
+            "portal_kind": "property_manager",
+            "platform": "propertyware",
+            "portal_url": "https://app.propertyware.com/pw/index.html#/login/owner/demo_pm",
+            "country_group": "US",
+            "parser_hint": "propertyware_pdf",
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "prop_maple",
+            "name": "Maple Duplex",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 240000.0,
+            "pm_portal_id": "pm_pw_demo",
+            "property_manager": "propertyware",
+            "statement_match_aliases": ["101 Maple St", "101 Maple Street"],
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "prop_cedar",
+            "name": "Cedar Bungalow",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 210000.0,
+            "pm_portal_id": "pm_pw_demo",
+            "property_manager": "propertyware",
+            "statement_match_aliases": ["202 Cedar Ave", "202 Cedar Avenue"],
+        }
+    )
+
+    # 1. Consolidated 2-property Propertyware PDF splits & persists BOTH properties with verified checksums
+    consolidated_pdf = imports / "2025-11_consolidated_owner_statement.pdf"
+    consolidated_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Propertyware Owner Statement Detail",
+                "Statement Period: November 2025",
+                "Building: 101 Maple Street",
+                "Beginning Cash: $500.00",
+                "Gross Rent: $1,800.00",
+                "Management Fee: $180.00",
+                "Repairs & Maintenance: $120.00",
+                "Owner Distribution: $1,500.00",
+                "Ending Cash: $500.00",
+                "Building: 202 Cedar Avenue",
+                "Beginning Cash: $400.00",
+                "Gross Rent: $1,600.00",
+                "Management Fee: $160.00",
+                "Owner Distribution: $1,440.00",
+                "Ending Cash: $400.00",
+            ]
+        )
+    )
+    res_ok = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(consolidated_pdf), "filename": consolidated_pdf.name}],
+        allowed_root=tmp_path / "imports",
+    )
+    assert res_ok["parsed"] == 1
+    assert res_ok["needs_review_count"] == 0
+    # Portal sync timestamp stamped via inferred folder slug 'pm_pw_demo'
+    pt = repo.get_property_portal("pm_pw_demo")
+    assert pt is not None and pt["last_sync_status"] == "ok" and pt["last_synced_at"] is not None
+
+    with repo.connect() as conn:
+        cfs = {str(r["property_id"]): dict(r) for r in conn.execute("SELECT * FROM property_cashflows").fetchall()}
+    assert set(cfs.keys()) == {"prop_maple", "prop_cedar"}
+    assert cfs["prop_maple"]["gross_rent"] == pytest.approx(1800.0)
+    assert cfs["prop_maple"]["checksum_verified"] == 1
+    assert cfs["prop_cedar"]["gross_rent"] == pytest.approx(1600.0)
+    assert cfs["prop_cedar"]["checksum_verified"] == 1
+
+    # 2. PDF containing an unknown property on a 2-property portal MUST NOT guess -> routes to needs_review!
+    unknown_pdf = imports / "2025-12_unmatched_owner_statement.pdf"
+    unknown_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Propertyware Owner Statement Detail",
+                "Statement Period: December 2025",
+                "Building: 999 Mystery Boulevard",
+                "Beginning Cash: $500.00",
+                "Gross Rent: $2,000.00",
+                "Management Fee: $200.00",
+                "Owner Distribution: $1,800.00",
+                "Ending Cash: $500.00",
+            ]
+        )
+    )
+    res_unmatched = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(unknown_pdf), "filename": unknown_pdf.name}],
+        allowed_root=tmp_path / "imports",
+    )
+    assert res_unmatched["needs_review_count"] == 1
+    assert res_unmatched["parsed"] == 0
+
+
+def test_real_estate_four_payment_models_zero_double_counting_multi_year_and_bank_reconciliation(
+    tmp_path: Path,
+) -> None:
+    """Verifies all 4 rental payment models, multi-year rollups, quarterly HOA math, bank cross-check, and Net Worth portal exclusion."""
+    from financial_planner.engines.net_worth import infer_empty_institution_kind
+
+    repo = LedgerRepository(tmp_path / "re_four_models.db")
+    repo.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+
+    # Ensure browser_fallback institution with real-estate parser_hint NEVER shows as a $0 Broker!
+    assert infer_empty_institution_kind({"connector_type": "browser_fallback", "config": {"parser_hint": "appfolio_pdf"}}) is None
+    assert infer_empty_institution_kind({"connector_type": "browser_fallback", "config": {"parser_hint": "propertyware_pdf"}}) is None
+    assert infer_empty_institution_kind({"connector_type": "browser_fallback", "config": {"parser_hint": "mortgage_pdf"}}) is None
+    assert infer_empty_institution_kind({"connector_type": "browser_fallback", "config": {"parser_hint": "hoa_statement"}}) is None
+    assert infer_empty_institution_kind({"connector_type": "browser_fallback", "config": {}}) == "broker"
+
+    # Model 1: Escrowed tax/insurance + owner-direct quarterly HOA + PM statements (2024 & 2025) + bank cross-check
+    repo.upsert_property(
+        {
+            "id": "r_escrow_hoa",
+            "name": "Escrow + Quarterly HOA Home",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 300000.0,
+            "tax_insurance_paid_by": "escrow",
+            "hoa_paid_by": "owner_direct",
+            "hoa_billing_frequency": "quarterly",
+            "annual_property_tax": 3600.0,
+            "annual_insurance": 1200.0,
+            "monthly_hoa": 100.0,
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "m_escrow",
+            "property_id": "r_escrow_hoa",
+            "servicer": "Demo Loan Servicer",
+            "currency": "USD",
+            "principal_balance": 200000.0,
+            "interest_rate_pct": 4.5,
+            "monthly_pi": 1000.0,
+            "monthly_escrow": 400.0,
+            "balance_as_of": "2025-12-01",
+        }
+    )
+    # 3 months in 2025 (Oct-Dec) + 12 months in 2024
+    for yr, mos in [(2024, range(1, 13)), (2025, range(10, 13))]:
+        for mo in mos:
+            ym = f"{yr:04d}-{mo:02d}"
+            repo.upsert_property_cashflow(
+                {
+                    "property_id": "r_escrow_hoa",
+                    "month": ym,
+                    "currency": "USD",
+                    "gross_rent": 2500.0,
+                    "management_fee": 250.0,
+                    "repairs_maintenance": 50.0,
+                    "taxes_insurance_hoa": 0.0,
+                    "owner_draw": 2200.0,
+                    "checksum_verified": True,
+                    "source": "appfolio_pdf",
+                }
+            )
+            repo.upsert_property_ledger_entry(
+                {
+                    "property_id": "r_escrow_hoa",
+                    "mortgage_id": "m_escrow",
+                    "entry_date": f"{ym}-01",
+                    "period_month": ym,
+                    "entry_type": "mortgage_payment",
+                    "currency": "USD",
+                    "amount_total": 1400.0,
+                    "principal_amount": 300.0,
+                    "interest_amount": 700.0,
+                    "escrow_amount": 400.0,
+                    "source": "mortgage_csv",
+                }
+            )
+    # 1 quarterly HOA payment ($300) in Q4 2025 + 4 quarterly payments ($1200) in 2024
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "r_escrow_hoa",
+            "entry_date": "2025-10-05",
+            "period_month": "2025-10",
+            "entry_type": "hoa_dues",
+            "currency": "USD",
+            "amount_total": 300.0,
+            "source": "hoa_csv",
+        }
+    )
+    for q_mo in ("2024-01", "2024-04", "2024-07", "2024-10"):
+        repo.upsert_property_ledger_entry(
+            {
+                "property_id": "r_escrow_hoa",
+                "entry_date": f"{q_mo}-05",
+                "period_month": q_mo,
+                "entry_type": "hoa_dues",
+                "currency": "USD",
+                "amount_total": 300.0,
+                "source": "hoa_csv",
+            }
+        )
+
+    # Tagged bank transactions matching Q4 2025 PM draws (3 * $2200 = $6600) and outflows (3 * $1400 + $300 = $4500)
+    repo.upsert_institution({"id": "b_recon", "name": "Recon Bank", "connector_type": "manual", "country_group": "US"})
+    repo.upsert_account({"id": "a_recon", "institution_id": "b_recon", "name": "Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "USD", "balance_local": 10000.0})
+    for idx, mo in enumerate(("2025-10", "2025-11", "2025-12")):
+        repo.upsert_transaction({"account_id": "a_recon", "external_tx_id": f"draw_{idx}", "booking_date": f"{mo}-15", "amount_local": 2200.0, "currency": "USD", "merchant": "PM Draw", "tx_type": "rent", "property_id": "r_escrow_hoa", "source": "manual"})
+        repo.upsert_transaction({"account_id": "a_recon", "external_tx_id": f"mtg_{idx}", "booking_date": f"{mo}-01", "amount_local": -1400.0, "currency": "USD", "merchant": "Mtg Pay", "tx_type": "property_expense", "property_id": "r_escrow_hoa", "source": "manual"})
+    repo.upsert_transaction({"account_id": "a_recon", "external_tx_id": "hoa_q4", "booking_date": "2025-10-06", "amount_local": -300.0, "currency": "USD", "merchant": "HOA Q4", "tx_type": "property_expense", "property_id": "r_escrow_hoa", "source": "manual"})
+
+    # Model 2: PM deducts taxes/ins/HOA directly on statement (configured fallbacks MUST NOT double-count)
+    repo.upsert_property(
+        {
+            "id": "r_pm_paid",
+            "name": "PM Deducted Home",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 200000.0,
+            "tax_insurance_paid_by": "property_manager",
+            "hoa_paid_by": "property_manager",
+            "annual_property_tax": 9999.0,  # Fallback estimate must NOT be double-counted!
+            "monthly_hoa": 999.0,
+        }
+    )
+    repo.upsert_property_cashflow(
+        {
+            "property_id": "r_pm_paid",
+            "month": "2025-12",
+            "currency": "USD",
+            "gross_rent": 2000.0,
+            "management_fee": 200.0,
+            "taxes_insurance_hoa": 350.0,
+            "owner_draw": 1450.0,
+            "checksum_verified": True,
+            "source": "appfolio_pdf",
+        }
+    )
+
+    # Model 3: Free-and-clear, no HOA
+    repo.upsert_property(
+        {
+            "id": "r_free_clear",
+            "name": "Free & Clear No HOA",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 180000.0,
+            "tax_insurance_paid_by": "owner_direct",
+            "hoa_paid_by": "none",
+            "hoa_billing_frequency": "none",
+            "annual_property_tax": 2400.0,
+            "annual_insurance": 1200.0,
+            "monthly_hoa": 200.0,  # Ignored when hoa_paid_by='none'!
+        }
+    )
+    repo.upsert_property_cashflow(
+        {
+            "property_id": "r_free_clear",
+            "month": "2025-12",
+            "currency": "USD",
+            "gross_rent": 1500.0,
+            "management_fee": 150.0,
+            "owner_draw": 1350.0,
+            "checksum_verified": True,
+            "source": "propertyware_pdf",
+        }
+    )
+
+    # Model 4: Mixed (PM + direct insurance + mortgage escrow)
+    repo.upsert_property(
+        {
+            "id": "r_mixed",
+            "name": "Mixed Cost Home",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 220000.0,
+            "tax_insurance_paid_by": "mixed",
+            "hoa_paid_by": "none",
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "m_mixed",
+            "property_id": "r_mixed",
+            "servicer": "Mixed Bank",
+            "currency": "USD",
+            "principal_balance": 100000.0,
+            "interest_rate_pct": 5.0,
+            "monthly_pi": 600.0,
+            "monthly_escrow": 200.0,
+            "balance_as_of": "2025-12-01",
+        }
+    )
+    repo.upsert_property_cashflow(
+        {
+            "property_id": "r_mixed",
+            "month": "2025-12",
+            "currency": "USD",
+            "gross_rent": 1800.0,
+            "management_fee": 180.0,
+            "taxes_insurance_hoa": 100.0,
+            "owner_draw": 1520.0,
+            "checksum_verified": True,
+            "source": "appfolio_pdf",
+        }
+    )
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "r_mixed",
+            "entry_date": "2025-12-10",
+            "period_month": "2025-12",
+            "entry_type": "insurance",
+            "currency": "USD",
+            "amount_total": 600.0,
+            "source": "manual",
+        }
+    )
+
+    # Check period='2025'
+    res_2025 = get_real_estate_summary(repo, currency="USD", period="2025")
+    assert res_2025["period"] == "2025"
+    assert res_2025["available_years"] == [2025, 2024]
+    by_id_2025 = {r["id"]: r for r in res_2025["rentals"]}
+
+    # Model 1 in 2025 (3 months observed):
+    # Rent = 2500*12 = 30000; Mgmt+Rep = 300*12 = 3600; Escrow = 400*12 = 4800;
+    # Quarterly HOA = 300 * (12 / max(3, 3)) = 1200 (NOT over-extrapolated to 3600!);
+    # NOI = 30000 - 3600 - 4800 - 1200 = 20400; Debt P&I = 1000*12 = 12000 (escrow NOT double-counted in debt!);
+    # Net CF = 8400; Principal Paydown = 300*12 = 3600; Total Return ROE = (8400 + 3600) / 100000 = 12.0%
+    r1 = by_id_2025["r_escrow_hoa"]
+    assert r1["annual_gross_rent_usd"] == pytest.approx(30000.0)
+    assert r1["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(4800.0)
+    assert r1["expense_breakdown"]["hoa_usd"] == pytest.approx(1200.0)
+    assert r1["annual_noi_usd"] == pytest.approx(20400.0)
+    assert r1["annual_debt_service_usd"] == pytest.approx(12000.0)
+    assert r1["annual_net_cashflow_usd"] == pytest.approx(8400.0)
+    assert r1["annual_mortgage_principal_usd"] == pytest.approx(3600.0)
+    assert r1["total_return_roe_pct"] == pytest.approx(12.0)
+    assert r1["cost_sources"] == {
+        "tax_insurance_basis": "observed_escrow",
+        "hoa_basis": "observed_ledger",
+        "debt_service_basis": "observed_ledger",
+    }
+    assert r1["bank_reconciliation"] is not None
+    assert r1["bank_reconciliation"]["reconciled"] is True
+
+    # Annual history MUST report exact un-extrapolated calendar actuals for 2025 (3m) and 2024 (12m)!
+    hist_by_yr = {h["year"]: h for h in r1["annual_history"]}
+    assert hist_by_yr[2025]["months_observed"] == 3
+    assert hist_by_yr[2025]["gross_rent_usd"] == pytest.approx(7500.0)
+    assert hist_by_yr[2025]["hoa_usd"] == pytest.approx(300.0)
+    assert hist_by_yr[2025]["mortgage_interest_usd"] == pytest.approx(2100.0)
+    assert hist_by_yr[2024]["months_observed"] == 12
+    assert hist_by_yr[2024]["gross_rent_usd"] == pytest.approx(30000.0)
+    assert hist_by_yr[2024]["hoa_usd"] == pytest.approx(1200.0)
+    assert len(res_2025["portfolio_annual_history"]) == 2
+
+    # Model 2 (PM deducted): Taxes/Ins = 350*12 = 4200, HOA = 0 (included in PM line), no double-counting!
+    r2 = by_id_2025["r_pm_paid"]
+    assert r2["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(4200.0)
+    assert r2["expense_breakdown"]["hoa_usd"] == pytest.approx(0.0)
+    assert r2["annual_noi_usd"] == pytest.approx((2000.0 - 200.0 - 350.0) * 12.0)
+
+    # Model 3 (Free & Clear, no HOA): Debt Service = 0, DSCR = None, HOA = 0, Tax/Ins = $3600 configured estimate
+    r3 = by_id_2025["r_free_clear"]
+    assert r3["dscr"] is None
+    assert r3["annual_debt_service_usd"] == pytest.approx(0.0)
+    assert r3["expense_breakdown"]["hoa_usd"] == pytest.approx(0.0)
+    assert r3["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(3600.0)
+    assert r3["cost_sources"]["debt_service_basis"] == "free_and_clear"
+
+    # Model 4 (Mixed): PM (100*12=1200) + Configured Escrow (200*12=2400) + Direct Insurance ($600 lump sum, NOT *12!) = 4200
+    r4 = by_id_2025["r_mixed"]
+    assert r4["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(4200.0)
+    assert r4["cost_sources"]["tax_insurance_basis"] == "mixed"
+
+
+async def test_mcp_manage_real_estate_asset_and_app_crud_tools(tmp_path: Path) -> None:
+    """In-process FastMCP round-trip for manage_real_estate_asset and all 8 app_* real estate CRUD tools."""
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    runtime.repo.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+
+    # 1. Create portal + 2 properties + mortgage + ledger entry via model tool `manage_real_estate_asset`
+    p1 = await mcp.call_tool(
+        "manage_real_estate_asset",
+        {
+            "action": "upsert_portal",
+            "payload": {
+                "id": "pm_shared",
+                "name": "Demo Shared PM",
+                "portal_kind": "property_manager",
+                "platform": "propertyware",
+                "portal_url": "https://app.propertyware.com/pw/index.html#/login/owner/demo_shared",
+                "country_group": "US",
+                "parser_hint": "propertyware_pdf",
+            },
+        },
+    )
+    assert p1.structured_content["status"] == "saved"
+
+    for pid, pname in [("prop_a", "101 Maple St"), ("prop_b", "202 Cedar Ave")]:
+        pr = await mcp.call_tool(
+            "manage_real_estate_asset",
+            {
+                "action": "upsert_property",
+                "payload": {
+                    "id": pid,
+                    "name": pname,
+                    "property_role": "managed_rental",
+                    "country": "US",
+                    "currency": "USD",
+                    "estimated_value": 250000.0,
+                    "pm_portal_id": "pm_shared",
+                    "statement_match_aliases": [pname],
+                },
+            },
+        )
+        assert pr.structured_content["status"] == "saved"
+
+    m_res = await mcp.call_tool(
+        "manage_real_estate_asset",
+        {
+            "action": "upsert_mortgage",
+            "payload": {
+                "id": "mtg_a",
+                "property_id": "prop_a",
+                "servicer": "Demo Lender",
+                "loan_suffix": "12345678904821",
+                "currency": "USD",
+                "principal_balance": 150000.0,
+                "interest_rate_pct": 4.75,
+                "monthly_pi": 950.0,
+                "monthly_escrow": 325.0,
+            },
+        },
+    )
+    assert m_res.structured_content["mortgage"]["loan_suffix"] == "...4821"
+
+    l_res = await mcp.call_tool(
+        "manage_real_estate_asset",
+        {
+            "action": "record_ledger_entries",
+            "payload": {
+                "entries": [
+                    {
+                        "property_id": "prop_a",
+                        "entry_date": "2026-03-01",
+                        "entry_type": "hoa_dues",
+                        "currency": "USD",
+                        "amount_total": 125.0,
+                        "payee": "Maple HOA",
+                    }
+                ]
+            },
+        },
+    )
+    assert l_res.structured_content["recorded_count"] == 1
+    entry_id = l_res.structured_content["entry_ids"][0]
+
+    # 2. Verify get_real_estate_summary & app_get_dashboard_state reflect 1-to-many portal links & Net Worth equity
+    re_sum = (await mcp.call_tool("get_real_estate_summary", {"currency": "USD", "period": "ALL"})).structured_content
+    assert re_sum["summary"]["rental_count"] == 2
+    assert re_sum["summary"]["rental_equity_usd"] == pytest.approx(350000.0)
+    shared_portal = next(pt for pt in re_sum["portals"] if pt["id"] == "pm_shared")
+    assert set(shared_portal["linked_property_ids"]) == {"prop_a", "prop_b"}
+
+    # 3. Exercise all 8 app_* CRUD tools cleanly (relinking portal, editing property/mortgage, recording & deleting)
+    up_pt = (
+        await mcp.call_tool(
+            "app_upsert_property_portal",
+            {
+                "payload": {
+                    "id": "pm_shared",
+                    "name": "Demo Shared PM Updated",
+                    "portal_kind": "property_manager",
+                    "platform": "propertyware",
+                    "portal_url": "https://app.propertyware.com/pw/index.html#/login/owner/demo_shared",
+                    "linked_property_ids": ["prop_a"],
+                },
+                "currency": "USD",
+                "period": "ALL",
+            },
+        )
+    ).structured_content
+    assert up_pt["status"] == "saved"
+    assert next(pt for pt in up_pt["real_estate"]["portals"] if pt["id"] == "pm_shared")["linked_property_ids"] == ["prop_a"]
+
+    up_prop = (
+        await mcp.call_tool(
+            "app_upsert_property",
+            {
+                "payload": {
+                    "id": "prop_b",
+                    "name": "202 Cedar Ave Updated",
+                    "property_role": "managed_rental",
+                    "country": "US",
+                    "currency": "USD",
+                    "estimated_value": 265000.0,
+                },
+                "currency": "USD",
+            },
+        )
+    ).structured_content
+    assert up_prop["net_worth"]["totals"]["rental_real_estate_net_usd"] == pytest.approx(365000.0)
+
+    up_mtg = (
+        await mcp.call_tool(
+            "app_upsert_mortgage",
+            {
+                "payload": {
+                    "id": "mtg_a",
+                    "property_id": "prop_a",
+                    "servicer": "Demo Lender",
+                    "currency": "USD",
+                    "principal_balance": 145000.0,
+                    "interest_rate_pct": 4.75,
+                    "monthly_pi": 950.0,
+                },
+                "currency": "USD",
+            },
+        )
+    ).structured_content
+    assert up_mtg["real_estate"]["summary"]["total_mortgage_debt_usd"] == pytest.approx(145000.0)
+
+    up_led = (
+        await mcp.call_tool(
+            "app_upsert_property_ledger_entry",
+            {
+                "payload": {
+                    "property_id": "prop_a",
+                    "entry_date": "2026-04-01",
+                    "entry_type": "hoa_dues",
+                    "currency": "USD",
+                    "amount_total": 125.0,
+                },
+                "currency": "USD",
+            },
+        )
+    ).structured_content
+    assert up_led["status"] == "saved"
+
+    del_led = (await mcp.call_tool("app_delete_property_ledger_entry", {"entry_id": entry_id})).structured_content
+    assert del_led["status"] == "deleted"
+
+    del_mtg = (await mcp.call_tool("app_delete_mortgage", {"mortgage_id": "mtg_a"})).structured_content
+    assert del_mtg["status"] == "deleted"
+    assert del_mtg["real_estate"]["summary"]["total_mortgage_debt_usd"] == pytest.approx(0.0)
+
+    del_prop = (await mcp.call_tool("app_delete_property", {"property_id": "prop_b"})).structured_content
+    assert del_prop["status"] == "deleted"
+    assert del_prop["real_estate"]["summary"]["rental_count"] == 1
+
+    del_pt = (await mcp.call_tool("app_delete_property_portal", {"portal_id": "pm_shared"})).structured_content
+    assert del_pt["status"] == "deleted"
+    assert del_pt["real_estate"]["portals"] == []
+
+
+@pytest.mark.asyncio
+async def test_real_estate_loop1_validation_edge_math_and_parser_regressions(tmp_path: Path) -> None:
+    """Covers Loop 1 validation, partial-update semantics, multi-page/separate-line PM PDFs,
+    strict TTM 12-month anchor, multi-cycle quarterly HOA scaling, ledger-only annual_history,
+    bank_transactions + ledger composition, single-side bank_reconciliation, and P/I apportionment."""
+    from financial_planner.connectors.statement_parsers.appfolio_pdf import (
+        parse_appfolio_owner_text,
+        persist_parsed_owner_summary,
+    )
+    from financial_planner.connectors.statement_parsers.propertyware_pdf import parse_propertyware_owner_text
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    repo = runtime.repo
+    repo.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+
+    # 1. Input validation matrix across manage_real_estate_asset & app_* CRUD tools
+    for bad_url in (
+        "javascript:alert(1)",
+        "ftp://example.com/login",
+        "https://user:pass@example.com/login",
+        "https://example.com/has space",
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "manage_real_estate_asset",
+                {
+                    "action": "upsert_portal",
+                    "payload": {"id": "bad_pt", "name": "Bad", "portal_kind": "hoa", "portal_url": bad_url},
+                },
+            )
+
+    # GLOBAL country_group forces require_vpn_match=False
+    g_pt = (
+        await mcp.call_tool(
+            "manage_real_estate_asset",
+            {
+                "action": "upsert_portal",
+                "payload": {
+                    "id": "pt_global_hoa",
+                    "name": "Global HOA",
+                    "portal_kind": "hoa",
+                    "portal_url": "https://hoa.example.com/login",
+                    "country_group": "GLOBAL",
+                    "require_vpn_match": True,
+                },
+            },
+        )
+    ).structured_content
+    assert g_pt["portal"]["require_vpn_match"] is False
+
+    # Create primary residence + verify PM portal link is rejected on primary_residence
+    await mcp.call_tool(
+        "manage_real_estate_asset",
+        {
+            "action": "upsert_portal",
+            "payload": {
+                "id": "pt_pm1",
+                "name": "Demo PM",
+                "portal_kind": "property_manager",
+                "platform": "propertyware",
+                "portal_url": "https://app.propertyware.com/pw/index.html#/login/owner/demo",
+            },
+        },
+    )
+    with pytest.raises(Exception, match="Primary residences cannot"):
+        await mcp.call_tool(
+            "app_upsert_property",
+            {
+                "payload": {
+                    "id": "home_primary",
+                    "name": "Primary Home",
+                    "property_role": "primary_residence",
+                    "country": "US",
+                    "currency": "USD",
+                    "estimated_value": 500000.0,
+                    "pm_portal_id": "pt_pm1",
+                }
+            },
+        )
+
+    # Primary residence with escrow-only tax/insurance includes monthly_escrow*12 in annual_carrying_cost_usd
+    await mcp.call_tool(
+        "app_upsert_property",
+        {
+            "payload": {
+                "id": "home_primary",
+                "name": "Primary Home",
+                "property_role": "primary_residence",
+                "country": "US",
+                "currency": "USD",
+                "estimated_value": 500000.0,
+                "tax_insurance_paid_by": "escrow",
+                "annual_property_tax": 0.0,
+                "annual_insurance": 0.0,
+                "monthly_hoa": 100.0,
+            }
+        },
+    )
+    await mcp.call_tool(
+        "app_upsert_mortgage",
+        {
+            "payload": {
+                "id": "mtg_primary",
+                "property_id": "home_primary",
+                "servicer": "Primary Servicer",
+                "currency": "USD",
+                "principal_balance": 250000.0,
+                "interest_rate_pct": 3.5,
+                "monthly_pi": 1500.0,
+                "monthly_escrow": 400.0,
+            }
+        },
+    )
+    # Invalid mortgage values (negative / APR > 50 / bad currency / NaN) rejected
+    with pytest.raises(Exception):
+        await mcp.call_tool(
+            "app_upsert_mortgage",
+            {
+                "payload": {
+                    "id": "mtg_bad",
+                    "property_id": "home_primary",
+                    "currency": "USD",
+                    "principal_balance": 100000.0,
+                    "interest_rate_pct": 75.0,
+                    "monthly_pi": 500.0,
+                }
+            },
+        )
+    with pytest.raises(Exception):
+        await mcp.call_tool(
+            "app_upsert_property",
+            {
+                "payload": {
+                    "id": "bad_ccy",
+                    "name": "Bad Currency",
+                    "property_role": "managed_rental",
+                    "currency": "US1",
+                }
+            },
+        )
+
+    # Create rental property linked to pt_pm1, then verify changing pt_pm1 portal_kind -> 'hoa' clears pm_portal_id!
+    await mcp.call_tool(
+        "app_upsert_property",
+        {
+            "payload": {
+                "id": "rental_maple",
+                "name": "101 Maple St",
+                "property_role": "managed_rental",
+                "country": "US",
+                "currency": "USD",
+                "estimated_value": 300000.0,
+                "pm_portal_id": "pt_pm1",
+                "tax_insurance_paid_by": "escrow",
+                "annual_insurance": 1200.0,
+                "hoa_paid_by": "owner_direct",
+                "hoa_billing_frequency": "quarterly",
+                "monthly_rent_target": 2500.0,
+                "statement_match_aliases": ["101 Maple St"],
+            }
+        },
+    )
+    # Partial update preserving existing pm_portal_id & tax_insurance_paid_by
+    await mcp.call_tool(
+        "app_upsert_property",
+        {
+            "payload": {
+                "id": "rental_maple",
+                "name": "101 Maple St",
+                "property_role": "managed_rental",
+                "estimated_value": 305000.0,
+            }
+        },
+    )
+    assert repo.get_property("rental_maple")["pm_portal_id"] == "pt_pm1"
+    assert repo.get_property("rental_maple")["tax_insurance_paid_by"] == "escrow"
+
+    # Changing portal_kind clears stale cross-kind FK!
+    await mcp.call_tool(
+        "app_upsert_property_portal",
+        {
+            "payload": {
+                "id": "pt_pm1",
+                "name": "Demo PM Turned HOA",
+                "portal_kind": "hoa",
+                "portal_url": "https://hoa.example.com/login",
+            }
+        },
+    )
+    assert repo.get_property("rental_maple")["pm_portal_id"] is None
+    # Delete non-existent returns not_found
+    nf_res = (await mcp.call_tool("app_delete_property", {"property_id": "does_not_exist"})).structured_content
+    assert nf_res["status"] == "not_found"
+
+    # 2. Multi-page merge + Portfolio banner skip + non-tautological street-suffix match + separate Tax/Ins/HOA lines
+    pw_text = (
+        "Propertyware Owner Statement Detail\n"
+        "Portfolio: Demo Multi-Home Portfolio\n"
+        "Statement Period: 2026-04\n"
+        "Property: 101 Maple Street Unit B\n"
+        "Beginning Reserve Balance: $500.00\n"
+        "Owner Contribution: $100.00\n"
+        "Gross Rent: $2,200.00\n"
+        "Management Fee: $180.00\n"
+        "Leasing Fee: $120.00\n"
+        "Property: 101 Maple Street Unit B\n"
+        "Property Taxes: $150.00\n"
+        "Landlord Insurance: $100.00\n"
+        "HOA Dues: $50.00\n"
+        "Owner Draw: $1,700.00\n"
+        "Ending Reserve Balance: $500.00\n"
+        "Property: 999 Unmatched Lane\n"
+        "Beginning Reserve Balance: $500.00\n"
+        "Gross Rent: $1,800.00\n"
+        "Management Fee: $180.00\n"
+        "Owner Draw: $1,620.00\n"
+        "Ending Reserve Balance: $500.00\n"
+    )
+    parsed_pw = parse_propertyware_owner_text(pw_text, filename="2026-04_pw.pdf")
+    assert parsed_pw is not None
+    assert parsed_pw[1]["sections_count"] == 2  # Portfolio banner skipped & 2-page Maple merged!
+    maple_sec = parsed_pw[1]["sections"][0]
+    assert maple_sec["management_fee"] == pytest.approx(300.0)  # 180 + 120 leasing fee
+    assert maple_sec["taxes_insurance_hoa"] == pytest.approx(300.0)  # 150 + 100 + 50 summed!
+    assert maple_sec["checksum_verified"] is True  # 500 + 100 + 2200 - 300 - 300 - 1700 == 500
+
+    with repo.connect() as conn:
+        doc_id = repo.record_ingested_document(
+            {
+                "source_type": "browser_download",
+                "filename": "2026-04_pw.pdf",
+                "file_hash_sha256": "pw_hash_loop1_test",
+                "status": "needs_review",
+            },
+            conn=conn,
+        )
+        persisted_pw = persist_parsed_owner_summary(
+            conn,
+            summary=parsed_pw[1],
+            source_tag="propertyware_pdf",
+            document_id=doc_id,
+            full_text=pw_text,
+        )
+    # 101 Maple Street Unit B matched '101 Maple St' via street signature; 999 Unmatched Lane triggered requires_review!
+    assert persisted_pw["matched_property_ids"] == ["rental_maple"]
+    assert persisted_pw["unmatched_sections"] == ["999 Unmatched Lane"]
+    assert persisted_pw["requires_review"] is True
+
+    # AppFolio multi-property check (separate Tax + Insurance lines)
+    af_res = parse_appfolio_owner_text(
+        "AppFolio Owner Statement\nStatement Period: 2026-05\nProperty: 101 Maple St\n"
+        "Beginning Reserve: $500.00\nGross Rent: $2,200.00\nManagement Fee: $200.00\n"
+        "Property Taxes: $100.00\nHazard Insurance: $80.00\nOwner Draw: $1,820.00\nEnding Reserve: $500.00\n"
+    )
+    assert af_res is not None and af_res[1]["taxes_insurance_hoa"] == pytest.approx(180.0) and af_res[1]["checksum_verified"] is True
+
+    # 3. Strict TTM 12-month gap anchor + multi-cycle quarterly HOA scaling + escrow_includes_insurance=False + P/I apportionment + ledger-only year!
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_maple",
+            "property_id": "rental_maple",
+            "servicer": "Maple Lender",
+            "currency": "USD",
+            "principal_balance": 180000.0,
+            "interest_rate_pct": 5.0,
+            "monthly_pi": 1000.0,
+            "monthly_escrow": 250.0,
+            "escrow_includes_tax": True,
+            "escrow_includes_insurance": False,  # Insurance NOT in escrow -> uncovered $1,200/yr MUST be added!
+        }
+    )
+    # Add 2 more 2026 PM months (total 3 months in 2026: 2026-04, 2026-05, 2026-06) + 1 old PM month in 2024-01 (>12m gap!)
+    for mo in ("2026-05", "2026-06", "2024-01"):
+        repo.upsert_property_cashflow(
+            {
+                "property_id": "rental_maple",
+                "month": mo,
+                "currency": "USD",
+                "gross_rent": 2200.0,
+                "management_fee": 200.0,
+                "owner_draw": 2000.0,
+                "checksum_verified": True,
+                "source": "appfolio_pdf",
+            }
+        )
+    # 2 quarterly HOA dues payments ($300 each = $600) in 2026 -> over 3 PM months, hoa_factor = 12/max(3, 2*3) = 2.0 -> $1,200/yr (NOT $2,400!)
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "rental_maple",
+            "entry_date": "2026-01-15",
+            "period_month": "2026-01",
+            "entry_type": "hoa_dues",
+            "currency": "USD",
+            "amount_total": 300.0,
+            "source": "hoa_csv",
+        }
+    )
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "rental_maple",
+            "entry_date": "2026-04-15",
+            "period_month": "2026-04",
+            "entry_type": "hoa_dues",
+            "currency": "USD",
+            "amount_total": 300.0,
+            "source": "hoa_csv",
+        }
+    )
+    # Mortgage payment entry in 2026-06 WITHOUT explicit P/I split -> MUST apportion via schedule!
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "rental_maple",
+            "mortgage_id": "mtg_maple",
+            "entry_date": "2026-06-01",
+            "period_month": "2026-06",
+            "entry_type": "mortgage_payment",
+            "currency": "USD",
+            "amount_total": 1250.0,
+            "principal_amount": 0.0,
+            "interest_amount": 0.0,
+            "escrow_amount": 250.0,
+            "source": "mortgage_pdf",
+        }
+    )
+    # Ledger-only year 2025 (no PM statements, no bank txs) -> annual_history[2025] MUST NOT fabricate target rent!
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "rental_maple",
+            "entry_date": "2025-07-01",
+            "period_month": "2025-07",
+            "entry_type": "hoa_dues",
+            "currency": "USD",
+            "amount_total": 300.0,
+            "source": "hoa_csv",
+        }
+    )
+
+    re_ttm = get_real_estate_summary(repo, currency="USD", period="TTM")
+    # Primary residence carrying cost includes 100*12 HOA + 400*12 escrow + 1500*12 P&I = 24,000
+    assert re_ttm["primary_residences"][0]["annual_carrying_cost_usd"] == pytest.approx(24000.0)
+    r_maple = next(r for r in re_ttm["rentals"] if r["id"] == "rental_maple")
+    # Strict TTM excludes 2024-01 (>12m before 2026-06), so months_observed == 3!
+    assert r_maple["months_observed"] == 3
+    # Multi-cycle quarterly HOA: $600 * (12 / max(3, 2*3)) = $1,200/yr!
+    assert r_maple["expense_breakdown"]["hoa_usd"] == pytest.approx(1200.0)
+    # Escrow ($250 * 12 = $3,000) + uncovered insurance ($1,200) = $4,200!
+    assert r_maple["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(4200.0)
+    # Mortgage P/I split apportioned from amortization schedule (>0 interest & >0 principal, summing to $12,000)
+    assert r_maple["annual_debt_service_usd"] == pytest.approx(12000.0)
+    assert r_maple["annual_mortgage_interest_usd"] > 0.0
+    assert r_maple["annual_mortgage_principal_usd"] > 0.0
+    assert (r_maple["annual_mortgage_interest_usd"] + r_maple["annual_mortgage_principal_usd"]) == pytest.approx(12000.0, abs=1.0)
+
+    # Ledger-only 2025 in annual_history MUST report exact $0 rent and $300 HOA (no fabricated target rent!)
+    hist_by_yr = {h["year"]: h for h in r_maple["annual_history"]}
+    assert hist_by_yr[2025]["gross_rent_usd"] == pytest.approx(0.0)
+    assert hist_by_yr[2025]["hoa_usd"] == pytest.approx(300.0)
+    assert hist_by_yr[2025]["months_observed"] == 1
+
+    # Invalid period rejected via dashboard tool; valid period round-trips cleanly
+    with pytest.raises(Exception, match="Unsupported period"):
+        await mcp.call_tool("app_get_dashboard_state", {"tab": "real_estate", "filters": {"period": "INVALID"}})
+    re_all_state = (
+        await mcp.call_tool("app_get_dashboard_state", {"tab": "real_estate", "currency": "USD", "filters": {"period": "ALL"}})
+    ).structured_content
+    assert re_all_state["real_estate"]["period"] == "ALL"
+
+    # 4. Self-managed bank_transactions branch incorporates ledger escrow/HOA + deduplicates matching bank outflow
+    repo.upsert_property(
+        {
+            "id": "rental_self",
+            "name": "505 Birch Self-Managed",
+            "property_role": "self_managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 200000.0,
+        }
+    )
+    repo.upsert_institution({"id": "bank_chk", "name": "Demo Checking Bank", "connector_type": "manual", "country_group": "US"})
+    repo.upsert_account({"id": "chk_1", "institution_id": "bank_chk", "name": "Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "USD"})
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_1",
+            "external_tx_id": "self_rent_1",
+            "booking_date": "2026-06-02",
+            "amount_local": 1800.0,
+            "currency": "USD",
+            "merchant": "Tenant Rent",
+            "tx_type": "rent",
+            "property_id": "rental_self",
+            "source": "manual",
+        }
+    )
+    # Bank debit matching HOA ledger ($150) + non-ledger plumber ($200)
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_1",
+            "external_tx_id": "self_hoa_bank",
+            "booking_date": "2026-06-05",
+            "amount_local": -150.0,
+            "currency": "USD",
+            "merchant": "Birch HOA",
+            "tx_type": "property_expense",
+            "property_id": "rental_self",
+            "source": "manual",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_1",
+            "external_tx_id": "self_plumb_bank",
+            "booking_date": "2026-06-12",
+            "amount_local": -200.0,
+            "currency": "USD",
+            "merchant": "Plumber",
+            "tx_type": "property_expense",
+            "property_id": "rental_self",
+            "source": "manual",
+        }
+    )
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "rental_self",
+            "entry_date": "2026-06-05",
+            "period_month": "2026-06",
+            "entry_type": "hoa_dues",
+            "currency": "USD",
+            "amount_total": 150.0,
+            "source": "hoa_csv",
+        }
+    )
+    re_self = get_real_estate_summary(repo, property_id="rental_self", currency="USD", period="2026")
+    rs = re_self["rentals"][0]
+    assert rs["cashflow_basis"] == "bank_transactions"
+    assert rs["expense_breakdown"]["hoa_usd"] == pytest.approx(1800.0)  # 150 * 12
+    assert rs["expense_breakdown"]["utilities_other_usd"] == pytest.approx(2400.0)  # 200 * 12 (HOA NOT double-counted!)
+    # Bank reconciliation compares ONLY outflow side (no PM draws -> draw_variance_usd is None; $350 bank vs $150 ledger -> variance $200!)
+    assert rs["bank_reconciliation"] is not None
+    assert rs["bank_reconciliation"]["draw_variance_usd"] is None
+    assert rs["bank_reconciliation"]["outflow_variance_usd"] == pytest.approx(200.0)
+    assert rs["bank_reconciliation"]["reconciled"] is False
+
+
+@pytest.mark.asyncio
+async def test_loop2_real_estate_engine_and_mcp_hardening(tmp_path: Path) -> None:
+    """Loop 2 regressions: explicit-None partial updates, unified TTM anchor, HOA distinct-month cycles, mixed P/I apportionment, component-wise owner_direct, escrowed-only flags, primary HOA/escrow, YTD, mortgage dedup, role switch."""
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    data_dir = tmp_path / "data"
+    mcp, runtime = create_server(data_dir=data_dir, secret_store=MemorySecretStore())
+    repo = runtime.repo
+    repo.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+
+    # 1. Explicit None on non-nullable fields MUST preserve existing values across portal, property, and mortgage upserts
+    await mcp.call_tool(
+        "app_upsert_property_portal",
+        {
+            "payload": {
+                "id": "pm_keep",
+                "name": "Keep PM",
+                "portal_kind": "property_manager",
+                "platform": "appfolio",
+                "portal_url": "https://demo.appfolio.com/oportal/users/log_in",
+                "country_group": "ES",
+                "require_vpn_match": True,
+                "parser_hint": "appfolio_pdf",
+                "notes": "Initial notes",
+            }
+        },
+    )
+    await mcp.call_tool(
+        "app_upsert_property_portal",
+        {
+            "payload": {
+                "id": "pm_keep",
+                "name": None,
+                "portal_kind": None,
+                "portal_url": None,
+                "country_group": None,
+                "require_vpn_match": None,
+                "parser_hint": None,
+                "notes": None,  # nullable -> cleared
+            }
+        },
+    )
+    pt = repo.get_property_portal("pm_keep")
+    assert pt is not None
+    assert pt["name"] == "Keep PM"
+    assert pt["portal_kind"] == "property_manager"
+    assert pt["country_group"] == "ES"
+    assert pt["require_vpn_match"] is True
+    assert pt["parser_hint"] == "appfolio_pdf"
+    assert pt["notes"] is None
+
+    await mcp.call_tool(
+        "app_upsert_property",
+        {
+            "payload": {
+                "id": "prop_es",
+                "name": "Valencia Rental",
+                "property_role": "managed_rental",
+                "country": "ES",
+                "currency": "EUR",
+                "estimated_value": 300000.0,
+                "monthly_rent_target": 1500.0,
+                "annual_property_tax": 1200.0,
+                "annual_insurance": 600.0,
+                "monthly_hoa": 80.0,
+                "hoa_billing_frequency": "quarterly",
+                "hoa_paid_by": "owner_direct",
+                "tax_insurance_paid_by": "owner_direct",
+                "pm_portal_id": "pm_keep",
+                "property_manager": "appfolio",
+            }
+        },
+    )
+    # Explicit None on non-nullable fields preserves existing values
+    await mcp.call_tool(
+        "app_upsert_property",
+        {
+            "payload": {
+                "id": "prop_es",
+                "name": None,
+                "property_role": None,
+                "country": None,
+                "currency": None,
+                "estimated_value": None,
+                "monthly_rent_target": None,
+                "annual_property_tax": None,
+                "annual_insurance": None,
+                "monthly_hoa": None,
+                "hoa_billing_frequency": None,
+                "hoa_paid_by": None,
+                "tax_insurance_paid_by": None,
+            }
+        },
+    )
+    prop_es = repo.get_property("prop_es")
+    assert prop_es is not None
+    assert prop_es["name"] == "Valencia Rental"
+    assert prop_es["currency"] == "EUR"
+    assert prop_es["estimated_value"] == pytest.approx(300000.0)
+    assert prop_es["hoa_billing_frequency"] == "quarterly"
+    assert prop_es["tax_insurance_paid_by"] == "owner_direct"
+
+    # Mortgage & ledger currency default to property currency (EUR), signed escrow_balance & ending_balance accepted, reassignment rejected
+    await mcp.call_tool(
+        "app_upsert_mortgage",
+        {
+            "payload": {
+                "id": "mtg_es",
+                "property_id": "prop_es",
+                "servicer": "Iberia Bank",
+                "principal_balance": 150000.0,
+                "interest_rate_pct": 3.5,
+                "monthly_pi": 750.0,
+                "escrow_balance": -250.0,
+                "escrow_includes_tax": False,
+                "escrow_includes_insurance": True,
+            }
+        },
+    )
+    mtg_es = repo.get_mortgage("mtg_es")
+    assert mtg_es is not None
+    assert mtg_es["currency"] == "EUR"
+    assert mtg_es["escrow_balance"] == pytest.approx(-250.0)
+    assert mtg_es["escrow_includes_tax"] is False
+
+    # Partial update with explicit None preserves mortgage numeric/bool fields
+    await mcp.call_tool(
+        "app_upsert_mortgage",
+        {
+            "payload": {
+                "id": "mtg_es",
+                "property_id": None,
+                "currency": None,
+                "principal_balance": None,
+                "interest_rate_pct": None,
+                "monthly_pi": None,
+                "escrow_includes_tax": None,
+            }
+        },
+    )
+    mtg_es2 = repo.get_mortgage("mtg_es")
+    assert mtg_es2 is not None
+    assert mtg_es2["principal_balance"] == pytest.approx(150000.0)
+    assert mtg_es2["currency"] == "EUR"
+    assert mtg_es2["escrow_includes_tax"] is False
+
+    # Reject reassigning existing mortgage to a different property
+    repo.upsert_property({"id": "prop_other", "name": "Other Rental", "property_role": "managed_rental", "country": "US"})
+    with pytest.raises(Exception):
+        await mcp.call_tool("app_upsert_mortgage", {"payload": {"id": "mtg_es", "property_id": "prop_other"}})
+
+    # Ledger entry defaults currency to EUR and accepts negative HOA credit ending_balance
+    await mcp.call_tool(
+        "app_upsert_property_ledger_entry",
+        {
+            "payload": {
+                "property_id": "prop_es",
+                "entry_date": "2026-06-05",
+                "entry_type": "hoa_dues",
+                "amount_total": 240.0,
+                "ending_balance": -120.0,
+            }
+        },
+    )
+    es_led = repo.list_property_ledger_entries(property_id="prop_es")
+    assert len(es_led) == 1 and es_led[0]["currency"] == "EUR" and es_led[0]["ending_balance"] == pytest.approx(-120.0)
+
+    # Switching rental -> primary_residence clears pm_portal_id, property_manager, and monthly_rent_target even without pm_portal_id in payload
+    await mcp.call_tool(
+        "app_upsert_property",
+        {"payload": {"id": "prop_es", "property_role": "primary_residence"}},
+    )
+    prop_es_primary = repo.get_property("prop_es")
+    assert prop_es_primary is not None
+    assert prop_es_primary["property_role"] == "primary_residence"
+    assert prop_es_primary["pm_portal_id"] is None
+    assert prop_es_primary["property_manager"] is None
+    assert prop_es_primary["monthly_rent_target"] == pytest.approx(0.0)
+
+    # 2. Unified TTM anchor + Master/Sub HOA distinct-month cycle + component-wise owner_direct + mixed P/I + cross-source mortgage dedup + curtailment
+    repo2 = LedgerRepository(tmp_path / "engine_loop2.db")
+    repo2.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+    cur_yr = date.today().year
+
+    repo2.upsert_property(
+        {
+            "id": "r_complex",
+            "name": "Complex Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 350000.0,
+            "annual_property_tax": 3600.0,
+            "annual_insurance": 1200.0,
+            "hoa_billing_frequency": "quarterly",
+            "hoa_paid_by": "owner_direct",
+            "tax_insurance_paid_by": "owner_direct",
+        }
+    )
+    repo2.upsert_mortgage(
+        {
+            "id": "m_complex",
+            "property_id": "r_complex",
+            "servicer": "First Lender",
+            "currency": "USD",
+            "principal_balance": 200000.0,
+            "interest_rate_pct": 6.0,
+            "monthly_pi": 1200.0,
+            "monthly_escrow": 0.0,
+        }
+    )
+    # PM statements for Jan..Mar of current year (3 months), plus a newer Apr ledger entry (unified TTM anchor includes BOTH!)
+    for mo_num in (1, 2, 3):
+        repo2.upsert_property_cashflow(
+            {
+                "property_id": "r_complex",
+                "month": f"{cur_yr:04d}-{mo_num:02d}",
+                "gross_rent": 2500.0,
+                "management_fee": 250.0,
+                "owner_draw": 2250.0,
+                "checksum_verified": True,
+                "source": "appfolio_pdf",
+            }
+        )
+    # Master + Sub HOA in SAME month (cur_yr-04) -> 1 distinct quarterly cycle (NOT 2!)
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "entry_date": f"{cur_yr:04d}-04-02",
+            "period_month": f"{cur_yr:04d}-04",
+            "entry_type": "hoa_dues",
+            "amount_total": 300.0,
+            "description": "Master HOA Q2",
+            "source": "hoa_csv",
+        }
+    )
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "entry_date": f"{cur_yr:04d}-04-05",
+            "period_month": f"{cur_yr:04d}-04",
+            "entry_type": "hoa_dues",
+            "amount_total": 150.0,
+            "description": "Sub HOA Q2",
+            "source": "hoa_csv",
+        }
+    )
+    # Component-wise owner_direct: direct property_tax paid ($3,600), insurance NOT yet in ledger -> keeps configured $1,200 insurance!
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "entry_date": f"{cur_yr:04d}-02-15",
+            "period_month": f"{cur_yr:04d}-02",
+            "entry_type": "property_tax",
+            "amount_total": 3600.0,
+            "source": "manual",
+        }
+    )
+    # Mixed split + unsplit mortgage ledger + cross-source CSV vs PDF dedup + same-month curtailment preservation!
+    # Month 1: mortgage_csv (split + extra curtailment) AND duplicate mortgage_pdf -> CSV wins, both CSV rows kept!
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "mortgage_id": "m_complex",
+            "entry_date": f"{cur_yr:04d}-01-01",
+            "period_month": f"{cur_yr:04d}-01",
+            "entry_type": "mortgage_payment",
+            "amount_total": 1200.0,
+            "principal_amount": 200.0,
+            "interest_amount": 1000.0,
+            "source": "mortgage_csv",
+            "external_ref": "csv_jan_reg",
+        }
+    )
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "mortgage_id": "m_complex",
+            "entry_date": f"{cur_yr:04d}-01-15",
+            "period_month": f"{cur_yr:04d}-01",
+            "entry_type": "mortgage_payment",
+            "amount_total": 500.0,
+            "principal_amount": 500.0,
+            "interest_amount": 0.0,
+            "source": "mortgage_csv",
+            "external_ref": "csv_jan_curt",
+        }
+    )
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "mortgage_id": "m_complex",
+            "entry_date": f"{cur_yr:04d}-01-01",
+            "period_month": f"{cur_yr:04d}-01",
+            "entry_type": "mortgage_payment",
+            "amount_total": 1200.0,
+            "principal_amount": 200.0,
+            "interest_amount": 1000.0,
+            "source": "mortgage_pdf",
+            "external_ref": "pdf_jan_dup",
+        }
+    )
+    # Month 2: unsplit mortgage_csv row ($1,200 P&I with 0/0 split) -> remainder apportioned by schedule!
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "mortgage_id": "m_complex",
+            "entry_date": f"{cur_yr:04d}-02-01",
+            "period_month": f"{cur_yr:04d}-02",
+            "entry_type": "mortgage_payment",
+            "amount_total": 1200.0,
+            "source": "mortgage_csv",
+            "external_ref": "csv_feb_unsplit",
+        }
+    )
+
+    rep_ttm = get_real_estate_summary(repo2, property_id="r_complex", period="TTM")
+    r_c = rep_ttm["rentals"][0]
+    # Unified TTM anchor includes the newer Apr HOA entries alongside Jan-Mar PM statements!
+    assert any(e["period_month"] == f"{cur_yr:04d}-04" for e in r_c["recent_ledger_entries"])
+    assert r_c["months_observed"] == 3
+    # Master ($300) + Sub ($150) = $450 in 1 distinct month (1 quarterly cycle -> denom=max(3, 1*3)=3 -> 450 * 4 = $1,800/yr)
+    assert r_c["expense_breakdown"]["hoa_usd"] == pytest.approx(1800.0)
+    # Component-wise owner_direct: $3,600 observed tax + $1,200 configured insurance = $4,800/yr
+    assert r_c["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(4800.0)
+    # Mixed split+unsplit mortgage: Jan CSV (1200 + 500 curtailment, PDF dup excluded) + Feb unsplit (1200) = 2900 across 2 mo -> * 6 = 17400/yr
+    assert r_c["annual_debt_service_usd"] == pytest.approx(17400.0)
+    assert r_c["annual_mortgage_interest_usd"] > 6000.0
+    assert r_c["annual_mortgage_principal_usd"] > 4200.0
+    assert (r_c["annual_mortgage_interest_usd"] + r_c["annual_mortgage_principal_usd"]) == pytest.approx(
+        r_c["annual_debt_service_usd"], rel=1e-3
+    )
+
+    # Prior-year row added right before YTD check proves YTD excludes prior years while ALL includes all 4 months!
+    prior_yr = cur_yr - 1
+    repo2.upsert_property_cashflow(
+        {
+            "property_id": "r_complex",
+            "month": f"{prior_yr:04d}-12",
+            "gross_rent": 2400.0,
+            "management_fee": 240.0,
+            "owner_draw": 2160.0,
+            "checksum_verified": True,
+            "source": "appfolio_pdf",
+        }
+    )
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "r_complex",
+            "entry_date": f"{prior_yr:04d}-12-10",
+            "period_month": f"{prior_yr:04d}-12",
+            "entry_type": "property_tax",
+            "amount_total": 3600.0,
+            "source": "manual",
+        }
+    )
+    rep_ytd = get_real_estate_summary(repo2, property_id="r_complex", period="YTD")
+    assert rep_ytd["period"] == "YTD"
+    assert rep_ytd["rentals"][0]["months_observed"] == 3
+    assert all(not e["period_month"].startswith(f"{prior_yr:04d}-") for e in rep_ytd["rentals"][0]["recent_ledger_entries"])
+    rep_all = get_real_estate_summary(repo2, property_id="r_complex", period="ALL")
+    assert rep_all["rentals"][0]["months_observed"] == 4
+
+    # 3. Escrowed-only flags (2nd mortgage HELOC without escrow must not mask uncovered insurance) & Primary Residence HOA/escrow
+    repo2.upsert_property(
+        {
+            "id": "home_esc",
+            "name": "Primary Escrowed Home",
+            "property_role": "primary_residence",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 500000.0,
+            "annual_property_tax": 6000.0,
+            "annual_insurance": 1800.0,
+            "monthly_hoa": 200.0,
+            "hoa_paid_by": "none",
+            "tax_insurance_paid_by": "auto",
+        }
+    )
+    repo2.upsert_mortgage(
+        {
+            "id": "m_home_1st",
+            "property_id": "home_esc",
+            "servicer": "Primary Lender",
+            "principal_balance": 300000.0,
+            "interest_rate_pct": 5.0,
+            "monthly_pi": 1610.0,
+            "monthly_escrow": 500.0,  # $6,000/yr covers tax ONLY
+            "escrow_includes_tax": True,
+            "escrow_includes_insurance": False,
+        }
+    )
+    repo2.upsert_mortgage(
+        {
+            "id": "m_home_heloc",
+            "property_id": "home_esc",
+            "servicer": "HELOC Bank",
+            "principal_balance": 40000.0,
+            "interest_rate_pct": 7.5,
+            "monthly_pi": 350.0,
+            "monthly_escrow": 0.0,  # unescrowed, default True/True flags must NOT mask 1st mortgage's insurance gap!
+            "escrow_includes_tax": True,
+            "escrow_includes_insurance": True,
+        }
+    )
+    rep_home = get_real_estate_summary(repo2, property_id="home_esc", period="TTM")
+    home_out = rep_home["primary_residences"][0]
+    # Expected carrying cost: 12*(1610 + 350) P&I + 12*500 escrow (tax) + 1800 uncovered insurance + 0 HOA (hoa_paid_by='none')
+    assert home_out["annual_carrying_cost_usd"] == pytest.approx(12.0 * 1960.0 + 6000.0 + 1800.0)
+
+    # 4. Loop 3 engine regressions: available_years excludes primary residence; auto mode preserves escrow + component-wise tax/ins;
+    #    escrow fallback does NOT double-count; period="ALL" 24-month lump_factor; single-mortgage empty-mortgage_id manual+CSV dedup!
+    repo2.upsert_property_ledger_entry(
+        {
+            "property_id": "home_esc",
+            "entry_date": "2021-05-01",
+            "period_month": "2021-05",
+            "entry_type": "hoa_dues",
+            "amount_total": 100.0,
+            "source": "manual",
+        }
+    )
+    rep_all_years = get_real_estate_summary(repo2, period="ALL")
+    assert 2021 not in rep_all_years["available_years"]
+
+    repo3 = LedgerRepository(tmp_path / "engine_loop3.db")
+    repo3.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+    # 4a. Default auto mode with escrowed tax + direct insurance bill preserves BOTH escrow and direct insurance
+    repo3.upsert_property(
+        {
+            "id": "r_auto_esc",
+            "name": "Auto Escrow Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 250000.0,
+            "annual_property_tax": 3000.0,
+            "annual_insurance": 1200.0,
+            "tax_insurance_paid_by": "auto",
+        }
+    )
+    repo3.upsert_mortgage(
+        {
+            "id": "m_auto_esc",
+            "property_id": "r_auto_esc",
+            "servicer": "Escrow Servicer",
+            "principal_balance": 150000.0,
+            "interest_rate_pct": 5.0,
+            "monthly_pi": 900.0,
+            "monthly_escrow": 250.0,  # $3,000/yr tax escrow
+            "escrow_includes_tax": True,
+            "escrow_includes_insurance": False,
+        }
+    )
+    for m_idx in range(1, 13):
+        repo3.upsert_property_cashflow(
+            {
+                "property_id": "r_auto_esc",
+                "month": f"2025-{m_idx:02d}",
+                "gross_rent": 2000.0,
+                "management_fee": 200.0,
+                "owner_draw": 1800.0,
+                "checksum_verified": True,
+                "source": "appfolio_pdf",
+            }
+        )
+    # 2024 + 2025 annual direct insurance bills ($1,200 each) + 2024-01 mortgage payment -> 24-month calendar span!
+    repo3.upsert_property_ledger_entry(
+        {
+            "property_id": "r_auto_esc",
+            "entry_date": "2024-01-01",
+            "period_month": "2024-01",
+            "entry_type": "insurance",
+            "amount_total": 1200.0,
+            "source": "manual",
+        }
+    )
+    repo3.upsert_property_ledger_entry(
+        {
+            "property_id": "r_auto_esc",
+            "entry_date": "2025-12-01",
+            "period_month": "2025-12",
+            "entry_type": "insurance",
+            "amount_total": 1200.0,
+            "source": "manual",
+        }
+    )
+    # Single-mortgage empty-mortgage_id manual payment colliding with mortgage_csv for 2025-12 -> CSV wins, no double count!
+    repo3.upsert_property_ledger_entry(
+        {
+            "property_id": "r_auto_esc",
+            "mortgage_id": None,
+            "entry_date": "2025-12-01",
+            "period_month": "2025-12",
+            "entry_type": "mortgage_payment",
+            "amount_total": 900.0,
+            "principal_amount": 250.0,
+            "interest_amount": 650.0,
+            "source": "manual",
+            "external_ref": "manual_no_mid",
+        }
+    )
+    repo3.upsert_property_ledger_entry(
+        {
+            "property_id": "r_auto_esc",
+            "mortgage_id": "m_auto_esc",
+            "entry_date": "2025-12-01",
+            "period_month": "2025-12",
+            "entry_type": "mortgage_payment",
+            "amount_total": 900.0,
+            "principal_amount": 250.0,
+            "interest_amount": 650.0,
+            "source": "mortgage_csv",
+            "external_ref": "csv_with_mid",
+        }
+    )
+    rep_2025 = get_real_estate_summary(repo3, property_id="r_auto_esc", period="2025")
+    r_25 = rep_2025["rentals"][0]
+    # Auto mode keeps configured $3,000 escrow + $1,200 direct insurance = $4,200/yr!
+    assert r_25["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(4200.0)
+    # Single-mortgage empty-mortgage_id manual entry deduped against mortgage_csv -> $900 * 12 = $10,800 (NOT $21,600!)
+    assert r_25["annual_debt_service_usd"] == pytest.approx(10800.0)
+
+    # Under period="ALL", 2024-01..2025-12 spans 24 calendar months -> $2,400 direct insurance scales by 12/24 = $1,200/yr (+ $3,000 escrow = $4,200/yr!)
+    rep_all_span = get_real_estate_summary(repo3, property_id="r_auto_esc", period="ALL")
+    assert rep_all_span["rentals"][0]["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(4200.0)
+
+    # 5. Loop 4 regressions: direct repository partial-update explicit-None safety, mixed mode escrow in estimated_targets, and MCP rent_credit rejection on primary_residence
+    repo3.upsert_property(
+        {
+            "id": "r_mixed_est",
+            "name": "Mixed Target Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 200000.0,
+            "monthly_rent_target": 1800.0,
+            "annual_property_tax": 2400.0,
+            "annual_insurance": 900.0,
+            "tax_insurance_paid_by": "mixed",
+        }
+    )
+    repo3.upsert_mortgage(
+        {
+            "id": "m_mixed_est",
+            "property_id": "r_mixed_est",
+            "servicer": "Mixed Servicer",
+            "principal_balance": 120000.0,
+            "interest_rate_pct": 5.0,
+            "monthly_pi": 700.0,
+            "monthly_escrow": 200.0,  # $2,400/yr tax escrow
+            "escrow_includes_tax": True,
+            "escrow_includes_insurance": False,
+        }
+    )
+    # Direct repo partial update with explicit None on NOT NULL fields MUST NOT deactivate or zero values!
+    repo3.upsert_property(
+        {
+            "id": "r_mixed_est",
+            "name": "Mixed Target Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "estimated_value": None,
+            "active": None,
+        }
+    )
+    repo3.upsert_mortgage(
+        {
+            "id": "m_mixed_est",
+            "property_id": "r_mixed_est",
+            "principal_balance": None,
+            "escrow_includes_tax": None,
+            "active": None,
+        }
+    )
+    p_chk = repo3.get_property("r_mixed_est")
+    m_chk = repo3.get_mortgage("m_mixed_est")
+    assert p_chk is not None and p_chk["active"] is True and p_chk["estimated_value"] == pytest.approx(200000.0)
+    assert m_chk is not None and m_chk["active"] is True and m_chk["principal_balance"] == pytest.approx(120000.0)
+    assert m_chk["escrow_includes_tax"] is True
+
+    rep_mixed = get_real_estate_summary(repo3, property_id="r_mixed_est", period="TTM")
+    r_m = rep_mixed["rentals"][0]
+    assert r_m["cashflow_basis"] == "estimated_targets"
+    # Includes $2,400 configured escrow + $900 uncovered insurance = $3,300/yr!
+    assert r_m["expense_breakdown"]["taxes_insurance_usd"] == pytest.approx(3300.0)
+
+    # MCP app_upsert_property_ledger_entry rejects rent_credit on primary_residence
+    with pytest.raises(Exception):
+        await mcp.call_tool(
+            "app_upsert_property_ledger_entry",
+            {
+                "payload": {
+                    "property_id": "prop_es",  # switched to primary_residence earlier in this test
+                    "entry_date": "2026-06-06",
+                    "entry_type": "rent_credit",
+                    "amount_total": 1000.0,
+                }
+            },
+        )
+
+
+
+

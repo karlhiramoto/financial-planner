@@ -1857,4 +1857,90 @@ describe('SpendingTab', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss spending error' }));
     expect(screen.queryByText(/Could not send spending summary to chat/i)).not.toBeInTheDocument();
   });
+
+  it('shows Property selector for property_expense/rent category rules and bulk categorization and forwards property_id', async () => {
+    const callServerTool = vi.fn(async () => ({ status: 'saved', updated_count: 1 }));
+    const onRefresh = vi.fn(async () => {});
+    const spendingWithProps: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      available_properties: [
+        { id: 'prop_oak', name: '123 Oak St Rental', property_role: 'managed_rental' },
+        { id: 'prop_cedar', name: '202 Cedar Ave', property_role: 'managed_rental' },
+      ],
+      category_rules: [
+        {
+          id: 99,
+          pattern: 'OAKRIDGE HOA',
+          category: 'HOA',
+          tx_type: 'property_expense',
+          property_id: 'prop_oak',
+          priority: 100,
+        },
+      ],
+    };
+
+    render(
+      <SpendingTab
+        spending={spendingWithProps}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 1. Rule Property dropdown hidden until tx_type is property_expense or rent
+    expect(screen.queryByLabelText('Rule Property')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Regex \/ Merchant Pattern/i), { target: { value: 'CEDAR HOA' } });
+    fireEvent.change(screen.getByLabelText(/^Category$/i), { target: { value: 'HOA' } });
+    fireEvent.change(screen.getByLabelText(/Rule Transaction Type/i), { target: { value: 'property_expense' } });
+    const rulePropSelect = screen.getByLabelText('Rule Property') as HTMLSelectElement;
+    fireEvent.change(rulePropSelect, { target: { value: 'prop_cedar' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Save Rule$/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        pattern: 'CEDAR HOA',
+        category: 'HOA',
+        tx_type: 'property_expense',
+        property_id: 'prop_cedar',
+      });
+    });
+
+    // 2. Bulk Property dropdown appears when bulk tx_type is 'rent'
+    fireEvent.click(screen.getByLabelText(/Select Mercadona/i));
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Rental Income' } });
+    fireEvent.change(screen.getByLabelText('Bulk Transaction Type'), { target: { value: 'rent' } });
+    fireEvent.change(screen.getByLabelText('Bulk Property'), { target: { value: 'prop_oak' } });
+    fireEvent.click(screen.getByRole('button', { name: /Apply to 1/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_categorize_transactions',
+        expect.objectContaining({
+          category: 'Rental Income',
+          tx_type: 'rent',
+          property_id: 'prop_oak',
+          lock: true,
+        }),
+      );
+    });
+
+    // 3. Editing an existing property_expense rule and switching tx_type back to ordinary spend omits property_id
+    fireEvent.click(screen.getByRole('button', { name: /Edit rule OAKRIDGE HOA/i }));
+    expect((screen.getByLabelText('Rule Property') as HTMLSelectElement).value).toBe('prop_oak');
+    fireEvent.change(screen.getByLabelText(/Rule Transaction Type/i), { target: { value: '' } });
+    expect(screen.queryByLabelText('Rule Property')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Update Rule/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        rule_id: 99,
+        pattern: 'OAKRIDGE HOA',
+        category: 'HOA',
+        tx_type: null,
+      });
+    });
+  });
 });

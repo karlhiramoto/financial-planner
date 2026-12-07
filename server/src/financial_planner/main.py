@@ -13,6 +13,7 @@ Demo Mode Isolation:
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import json
 import math
@@ -37,6 +38,15 @@ from pydantic import StrictBool, StrictInt
 from .connectors.asset_classification import (
     canonicalize_investment_category,
     validate_investment_category_label,
+)
+from .backup import (
+    MAX_UPLOAD_ARCHIVE_BYTES,
+    build_credential_setup_checklist,
+    create_backup_archive,
+    import_backup_source,
+    inspect_backup_source,
+    list_available_backups,
+    summarize_credential_checklist,
 )
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.enable_banking import (
@@ -102,13 +112,26 @@ from .connectors.sheets_bootstrap import (
 from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
 from .db.enums import AccountType, TaxBucket
-from .db.repository import LedgerRepository, normalize_iso_utc
-from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
+from .db.migrations import CURRENT_SCHEMA_VERSION
+from .db.repository import (
+    ALLOWED_HOA_BILLING_FREQUENCIES,
+    ALLOWED_HOA_PAID_BY,
+    ALLOWED_PORTAL_KINDS,
+    ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES,
+    ALLOWED_PROPERTY_ROLES,
+    ALLOWED_TAX_INS_PAID_BY,
+    LedgerRepository,
+    normalize_iso_utc,
+    normalize_loan_suffix,
+    normalize_property_aliases,
+)
+from .demo_seed import DEMO_SEED_VERSION, ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
 from .engines.accounts import _mask_external_id, compute_accounts_overview
 from .engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from .engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
 from .engines.net_worth import compute_net_worth_summary
+from .engines.real_estate import _normalize_period as normalize_real_estate_period
 from .engines.real_estate import get_real_estate_summary as compute_real_estate_summary
 from .engines.rebalancer import compute_rebalancing_plan
 from .engines.spending import (
@@ -141,7 +164,8 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 7
+SERVER_API_VERSION = 9
+MAX_UPLOAD_ARCHIVE_B64_CHARS = ((MAX_UPLOAD_ARCHIVE_BYTES + 2) // 3) * 4 + 64
 MAX_TICKER_CATEGORY_IMPORT_ROWS = 1000
 MAX_TICKER_CATEGORY_TEXT_BYTES = 256 * 1024
 
@@ -266,13 +290,23 @@ def resolve_data_dir_arg(raw: str | Path | None) -> Path:
     return candidate
 
 
-def _validate_portal_url(url: str | None) -> str | None:
-    if not url:
+def _validate_portal_url(url: Any) -> str | None:
+    if url is None:
         return None
+    if not isinstance(url, str):
+        raise ValueError("portal_url must be a string.")
     cleaned = url.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 2048:
+        raise ValueError("portal_url must be <= 2048 characters.")
+    if re.search(r"[\x00-\x20\x7f-\x9f]", cleaned):
+        raise ValueError("portal_url cannot contain whitespace or control characters.")
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("portal_url must be a valid http:// or https:// URL")
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("portal_url must be a valid http:// or https:// URL.")
+    if parsed.username or parsed.password:
+        raise ValueError("portal_url must not contain embedded username or password credentials.")
     return cleaned
 
 
@@ -296,6 +330,24 @@ def _parse_non_negative_float(
         raise ValueError(f"{field} must be a finite number >= 0.")
     if max_value is not None and val > max_value:
         raise ValueError(f"{field} must be <= {max_value}.")
+    return val
+
+
+def _parse_signed_float(
+    raw: Any,
+    *,
+    field: str,
+    min_value: float = -1e12,
+    max_value: float = 1e12,
+) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"{field} must be a finite number, not a boolean.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a valid number.") from exc
+    if not math.isfinite(val) or val < min_value or val > max_value:
+        raise ValueError(f"{field} must be a finite number between {min_value} and {max_value}.")
     return val
 
 
@@ -398,6 +450,7 @@ class AppRuntime:
     ) -> None:
         self.data_dir = ensure_private_dir(Path(data_dir))
         self.imports_dir = ensure_private_dir(self.data_dir / "imports")
+        self.backups_dir = ensure_private_dir(self.data_dir / "backups")
         self.live_secrets: SecretStore = secret_store or KeyringSecretStore()
         # Demo mode uses an isolated in-memory SecretStore so demo actions NEVER mutate live OS Keyring.
         # When tests explicitly instantiate demo=True with a MemorySecretStore, reuse that injected store.
@@ -409,7 +462,13 @@ class AppRuntime:
         self._pending_eb_auth_lock = threading.Lock()
         self._pending_rh_auth_lock = threading.Lock()
         self._pending_plaid_auth_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._profile_lock = threading.Lock()
+        # Mode-scoped DB restore/reset epoch (False=live, True=demo): incremented on DB restore or Demo reset
+        # so in-flight async auth/sync tasks abort stale writes if their target DB was replaced underneath them,
+        # without breaking Demo <-> Live mode-switch isolation.
+        self._restore_epoch: dict[bool, int] = {False: 0, True: 0}
+        self._active_sync_count = 0
         # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
         self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
         # Maps (demo_mode, institution_id) -> pending Robinhood OAuth PKCE/DCR state dict
@@ -507,6 +566,8 @@ class AppRuntime:
         self._demo_repo = demo_repo
         self._demo_profile = demo_profile
         self.demo = True
+        if reset:
+            self._restore_epoch[True] += 1
         return counts
 
     def activate_live_mode(self) -> None:
@@ -515,6 +576,15 @@ class AppRuntime:
         if not self._live_sessions_migrated:
             self._migrate_legacy_eb_sessions(self.live_repo, self.live_secrets)
             self._live_sessions_migrated = True
+
+    def assert_no_active_sync(self, operation: str) -> None:
+        """Reject mode switches or database restores while an institution sync is running."""
+        with self._lifecycle_lock:
+            if self._active_sync_count > 0:
+                raise RuntimeError(
+                    f"Cannot run {operation} while an institution sync is in progress. "
+                    "Wait for sync_sources to finish and try again."
+                )
 
     @property
     def last_profile_reload_warning(self) -> str | None:
@@ -551,6 +621,32 @@ class AppRuntime:
         if new_targets != prev_targets and new_targets:
             self.live_repo.replace_allocation_targets(new_targets)
         return True
+
+    def replace_active_profile(self, new_profile: UserProfile) -> UserProfile:
+        """Atomically replace the active profile (live disk + memory, or demo in-memory)."""
+        validated = UserProfile.model_validate(new_profile.model_dump(mode="json"))
+        with self._profile_lock:
+            if self.demo:
+                self._demo_profile = validated
+                return validated
+            _, written_bytes = save_profile_with_bytes(self.data_dir, validated)
+            self.live_profile = validated
+            self._live_profile_bytes = written_bytes
+            self._last_profile_reload_warning = None
+            return validated
+
+    def clear_all_pending_auth(self, *, demo: bool | None = None) -> None:
+        """Clear all pending OAuth/SCA/Plaid auth leases for the specified mode."""
+        mode_demo = self.demo if demo is None else demo
+        with self._pending_eb_auth_lock:
+            for k in [k for k in self._pending_eb_auth if k[0] == mode_demo]:
+                self._pending_eb_auth.pop(k, None)
+        with self._pending_rh_auth_lock:
+            for k in [k for k in self._pending_rh_auth if k[0] == mode_demo]:
+                self._pending_rh_auth.pop(k, None)
+        with self._pending_plaid_auth_lock:
+            for k in [k for k in self._pending_plaid_auth if k[0] == mode_demo]:
+                self._pending_plaid_auth.pop(k, None)
 
     def save_active_profile(self) -> None:
         """Persist live profile.yaml (demo profile remains strictly in-memory)."""
@@ -1195,9 +1291,11 @@ def create_server(
         for inst in enriched:
             grouped.setdefault(inst["country_group"], []).append(inst)
 
-        return {
+        payload: dict[str, Any] = {
             "data_mode": "demo" if runtime.demo else "live",
             "imports_dir": str(runtime.imports_dir),
+            "backups_dir": str(runtime.backups_dir),
+            "current_schema_version": CURRENT_SCHEMA_VERSION,
             "ip_preflight_enabled": runtime.profile.ip_preflight_enabled,
             "country_groups": {k: v.model_dump() for k, v in runtime.profile.country_groups.items()},
             "institutions": enriched,
@@ -1209,6 +1307,13 @@ def create_server(
             "recent_documents": runtime.repo.list_ingested_documents(limit=25, include_preview=False),
             "recent_sync_runs": runtime.repo.list_recent_sync_runs(limit=10),
         }
+        if include_ui_config:
+            gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
+            checklist = build_credential_setup_checklist(institutions, gdrive_dump, runtime.secrets)
+            payload["credential_setup_checklist"] = checklist
+            payload["credential_setup_summary"] = summarize_credential_checklist(checklist)
+            payload["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+        return payload
 
     # ── Model + App Tools (Phase 1) ───────────────────────────────────────
 
@@ -1457,13 +1562,547 @@ def create_server(
     def get_real_estate_summary(
         property_id: str | None = None,
         currency: str = "USD",
+        period: str = "TTM",
     ) -> dict[str, Any]:
-        """Analyze Primary Residence equity/payoff (excluded from rental NOI) and Managed/Self-Managed rental metrics."""
+        """Analyze Primary Residence equity/payoff (excluded from rental NOI) and Managed/Self-Managed rental metrics across TTM, YTD, YYYY, or ALL."""
         return compute_real_estate_summary(
             runtime.repo,
             property_id=property_id,
             currency=currency,
+            period=period,
         )
+
+    def _validate_clean_slug(raw: Any, label: str) -> str:
+        if not isinstance(raw, str):
+            raise ValueError(f"{label} must be a 2-49 char lowercase slug (a-z, 0-9, _, -).")
+        slug = raw.strip().lower().replace(" ", "_")
+        if not SLUG_RE.match(slug):
+            raise ValueError(f"{label} must be a 2-49 char lowercase slug (a-z, 0-9, _, -).")
+        return slug
+
+    def _validate_opt_text(raw: Any, label: str, *, max_len: int = 120) -> str | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            raise ValueError(f"{label} must be a string or null.")
+        if re.search(r"[\x00-\x1f\x7f-\x9f]", raw):
+            raise ValueError(f"{label} cannot contain control characters.")
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > max_len:
+            raise ValueError(f"{label} must be <= {max_len} characters.")
+        return cleaned
+
+    def _validate_opt_iso_date(raw: Any, label: str) -> str | None:
+        cleaned = _validate_opt_text(raw, label, max_len=32)
+        if cleaned is None:
+            return None
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned):
+            raise ValueError(f"{label} must be YYYY-MM-DD.")
+        try:
+            date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"{label} must be a valid YYYY-MM-DD calendar date.") from exc
+        return cleaned
+
+    def _validate_portal_upsert(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Portal payload must be an object.")
+        portal_id = _validate_clean_slug(payload.get("id"), "Portal id")
+        allowed_hints = {"auto", "appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement", "tax_doc_pdf"}
+
+        linked_prop_ids: list[str] | None = None
+        if "linked_property_ids" in payload and payload["linked_property_ids"] is not None:
+            raw_linked = payload["linked_property_ids"]
+            if not isinstance(raw_linked, list) or not all(isinstance(x, str) for x in raw_linked):
+                raise ValueError("linked_property_ids must be a list of property ID strings.")
+            linked_prop_ids = [x.strip() for x in raw_linked if x.strip()]
+
+        with runtime.repo.immediate_transaction() as conn:
+            existing = runtime.repo.get_property_portal(portal_id, conn=conn)
+
+            if existing is None or payload.get("name") is not None:
+                name = _validate_opt_text(payload.get("name"), "Portal name", max_len=120)
+                if not name:
+                    raise ValueError("Portal name cannot be empty.")
+            else:
+                name = str(existing["name"])
+
+            if existing is None or payload.get("portal_kind") is not None:
+                raw_kind = payload.get("portal_kind")
+                portal_kind = (
+                    "property_manager"
+                    if (existing is None and raw_kind is None)
+                    else str(raw_kind).strip().lower()
+                )
+                if portal_kind not in ALLOWED_PORTAL_KINDS:
+                    raise ValueError(
+                        f"Unsupported portal_kind '{portal_kind}'. Expected one of {sorted(ALLOWED_PORTAL_KINDS)}."
+                    )
+            else:
+                portal_kind = str(existing["portal_kind"])
+
+            if existing is None or payload.get("portal_url") is not None:
+                portal_url = _validate_portal_url(payload.get("portal_url"))
+                if not portal_url:
+                    raise ValueError("portal_url is required and must be a valid http:// or https:// URL.")
+            else:
+                portal_url = str(existing["portal_url"])
+
+            data: dict[str, Any] = {
+                "id": portal_id,
+                "name": name,
+                "portal_kind": portal_kind,
+                "portal_url": portal_url,
+                "active": True,
+            }
+
+            platform: str | None = existing.get("platform") if existing else None
+            if "platform" in payload or existing is None:
+                raw_plat = _validate_opt_text(payload.get("platform"), "platform", max_len=40)
+                platform = raw_plat.lower() if raw_plat else None
+                data["platform"] = platform
+
+            eff_country = str(existing.get("country_group") or "US") if existing else "US"
+            if existing is None or payload.get("country_group") is not None:
+                raw_cg = payload.get("country_group")
+                country_group = "US" if (existing is None and raw_cg is None) else str(raw_cg).strip().upper()
+                if not re.match(r"^[A-Z0-9_-]{2,16}$", country_group):
+                    raise ValueError("country_group must be a 2-16 char uppercase code (e.g. 'US', 'ES', 'GLOBAL').")
+                eff_country = country_group
+                data["country_group"] = country_group
+                if country_group == "GLOBAL":
+                    data["require_vpn_match"] = False
+
+            if existing is None or payload.get("require_vpn_match") is not None:
+                data["require_vpn_match"] = (
+                    False
+                    if eff_country == "GLOBAL"
+                    else (
+                        _parse_strict_bool(payload["require_vpn_match"], field="require_vpn_match")
+                        if payload.get("require_vpn_match") is not None
+                        else True
+                    )
+                )
+
+            if existing is None or payload.get("parser_hint") is not None:
+                raw_hint = payload.get("parser_hint")
+                parser_hint = "auto" if (existing is None and raw_hint is None) else str(raw_hint).strip().lower()
+                if parser_hint not in allowed_hints:
+                    raise ValueError(f"Unsupported parser_hint '{parser_hint}'. Expected one of {sorted(allowed_hints)}.")
+                data["parser_hint"] = parser_hint
+
+            if "notes" in payload:
+                data["notes"] = _validate_opt_text(payload.get("notes"), "notes", max_len=300)
+
+            # Clear stale cross-kind FKs if portal_kind changed on an existing portal
+            if existing is not None and str(existing["portal_kind"]) != portal_kind:
+                if existing["portal_kind"] == "property_manager":
+                    conn.execute("UPDATE properties SET pm_portal_id = NULL WHERE pm_portal_id = ?", (portal_id,))
+                elif existing["portal_kind"] == "hoa":
+                    conn.execute("UPDATE properties SET hoa_portal_id = NULL WHERE hoa_portal_id = ?", (portal_id,))
+                elif (
+                    existing["portal_kind"] in {"mortgage_servicer", "other"}
+                    and portal_kind not in {"mortgage_servicer", "other"}
+                ):
+                    conn.execute("UPDATE mortgages SET portal_id = NULL WHERE portal_id = ?", (portal_id,))
+
+            portal = runtime.repo.upsert_property_portal(data, conn=conn)
+
+            if linked_prop_ids is not None and portal_kind in {"property_manager", "hoa"}:
+                for pid in linked_prop_ids:
+                    prow = conn.execute(
+                        "SELECT property_role FROM properties WHERE id = ? AND active = 1",
+                        (pid,),
+                    ).fetchone()
+                    if prow is None:
+                        raise ValueError(f"Linked property '{pid}' not found.")
+                    if portal_kind == "property_manager" and str(prow["property_role"]).lower() == "primary_residence":
+                        raise ValueError(f"Primary residence '{pid}' cannot be linked to a property manager portal.")
+                if portal_kind == "property_manager":
+                    conn.execute("UPDATE properties SET pm_portal_id = NULL WHERE pm_portal_id = ?", (portal_id,))
+                    for pid in linked_prop_ids:
+                        conn.execute("UPDATE properties SET pm_portal_id = ? WHERE id = ?", (portal_id, pid))
+                        if platform:
+                            conn.execute(
+                                "UPDATE properties SET property_manager = COALESCE(NULLIF(TRIM(property_manager), ''), ?) WHERE id = ?",
+                                (platform, pid),
+                            )
+                else:
+                    conn.execute("UPDATE properties SET hoa_portal_id = NULL WHERE hoa_portal_id = ?", (portal_id,))
+                    for pid in linked_prop_ids:
+                        conn.execute("UPDATE properties SET hoa_portal_id = ? WHERE id = ?", (portal_id, pid))
+        return portal
+
+    def _validate_property_upsert(
+        payload: dict[str, Any],
+        *,
+        persist_net_worth: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Property payload must be an object.")
+        prop_id = _validate_clean_slug(payload.get("id"), "Property id")
+
+        with runtime.repo.immediate_transaction() as conn:
+            existing = runtime.repo.get_property(prop_id, conn=conn)
+
+            if existing is None or payload.get("name") is not None:
+                name = _validate_opt_text(payload.get("name"), "Property name", max_len=120)
+                if not name:
+                    raise ValueError("Property name cannot be empty.")
+            else:
+                name = str(existing["name"])
+
+            if existing is None or payload.get("property_role") is not None:
+                raw_role = payload.get("property_role")
+                role = "managed_rental" if (existing is None and raw_role is None) else str(raw_role).strip().lower()
+                if role not in ALLOWED_PROPERTY_ROLES:
+                    raise ValueError(
+                        f"Unsupported property_role '{role}'. Expected one of {sorted(ALLOWED_PROPERTY_ROLES)}."
+                    )
+            else:
+                role = str(existing["property_role"])
+
+            if existing is None or payload.get("country") is not None:
+                raw_country = payload.get("country")
+                country = "US" if (existing is None and raw_country is None) else str(raw_country).strip().upper()
+                if len(country) != 2 or not country.isalpha():
+                    raise ValueError("country must be a 2-letter ISO-3166 code (e.g. 'US', 'ES').")
+            else:
+                country = str(existing["country"])
+
+            data: dict[str, Any] = {
+                "id": prop_id,
+                "name": name,
+                "property_role": role,
+                "country": country,
+                "active": True,
+            }
+
+            if existing is None or payload.get("currency") is not None:
+                raw_ccy = payload.get("currency")
+                ccy = "USD" if (existing is None and raw_ccy is None) else str(raw_ccy).strip().upper()
+                if len(ccy) != 3 or not ccy.isalpha():
+                    raise ValueError("currency must be a 3-letter ISO-4217 code (e.g. 'USD', 'EUR').")
+                data["currency"] = ccy
+
+            if payload.get("estimated_value") is not None:
+                data["estimated_value"] = _parse_non_negative_float(
+                    payload.get("estimated_value"), field="estimated_value", default=0.0, max_value=1e12
+                )
+            if payload.get("monthly_rent_target") is not None:
+                data["monthly_rent_target"] = _parse_non_negative_float(
+                    payload.get("monthly_rent_target"), field="monthly_rent_target", default=0.0, max_value=1e12
+                )
+            if payload.get("annual_property_tax") is not None:
+                data["annual_property_tax"] = _parse_non_negative_float(
+                    payload.get("annual_property_tax"), field="annual_property_tax", default=0.0, max_value=1e12
+                )
+            if payload.get("annual_insurance") is not None:
+                data["annual_insurance"] = _parse_non_negative_float(
+                    payload.get("annual_insurance"), field="annual_insurance", default=0.0, max_value=1e12
+                )
+            if payload.get("monthly_hoa") is not None:
+                data["monthly_hoa"] = _parse_non_negative_float(
+                    payload.get("monthly_hoa"), field="monthly_hoa", default=0.0, max_value=1e12
+                )
+            if "valuation_as_of" in payload:
+                data["valuation_as_of"] = _validate_opt_iso_date(payload.get("valuation_as_of"), "valuation_as_of")
+            if "property_manager" in payload:
+                data["property_manager"] = _validate_opt_text(payload.get("property_manager"), "property_manager", max_len=80)
+            if "hoa_name" in payload:
+                data["hoa_name"] = _validate_opt_text(payload.get("hoa_name"), "hoa_name", max_len=120)
+
+            if payload.get("hoa_billing_frequency") is not None:
+                hoa_freq = str(payload.get("hoa_billing_frequency")).strip().lower()
+                if hoa_freq not in ALLOWED_HOA_BILLING_FREQUENCIES:
+                    raise ValueError(f"Unsupported hoa_billing_frequency '{hoa_freq}'.")
+                data["hoa_billing_frequency"] = hoa_freq
+            if payload.get("hoa_paid_by") is not None:
+                hoa_paid_by = str(payload.get("hoa_paid_by")).strip().lower()
+                if hoa_paid_by not in ALLOWED_HOA_PAID_BY:
+                    raise ValueError(f"Unsupported hoa_paid_by '{hoa_paid_by}'.")
+                data["hoa_paid_by"] = hoa_paid_by
+            if payload.get("tax_insurance_paid_by") is not None:
+                tax_ins_paid_by = str(payload.get("tax_insurance_paid_by")).strip().lower()
+                if tax_ins_paid_by not in ALLOWED_TAX_INS_PAID_BY:
+                    raise ValueError(f"Unsupported tax_insurance_paid_by '{tax_ins_paid_by}'.")
+                data["tax_insurance_paid_by"] = tax_ins_paid_by
+
+            if "pm_portal_id" in payload:
+                pm_portal_id = _validate_opt_text(payload.get("pm_portal_id"), "pm_portal_id", max_len=60)
+                if pm_portal_id:
+                    if role == "primary_residence":
+                        raise ValueError("Primary residences cannot be linked to a property manager portal.")
+                    pt = runtime.repo.get_property_portal(pm_portal_id, conn=conn)
+                    if pt is None or not pt.get("active"):
+                        raise ValueError(f"Property manager portal '{pm_portal_id}' not found.")
+                    if pt["portal_kind"] != "property_manager":
+                        raise ValueError(
+                            f"Portal '{pm_portal_id}' has kind '{pt['portal_kind']}', expected 'property_manager'."
+                        )
+                data["pm_portal_id"] = pm_portal_id
+
+            switched_to_primary = (
+                role == "primary_residence"
+                and existing is not None
+                and str(existing.get("property_role") or "").strip().lower() != "primary_residence"
+            )
+            if switched_to_primary:
+                # Switching rental -> primary_residence clears stale PM & rent-target fields cleanly
+                if "pm_portal_id" not in data:
+                    data["pm_portal_id"] = None
+                if "property_manager" not in payload:
+                    data["property_manager"] = None
+                if payload.get("monthly_rent_target") is None:
+                    data["monthly_rent_target"] = 0.0
+
+            if "hoa_portal_id" in payload:
+                hoa_portal_id = _validate_opt_text(payload.get("hoa_portal_id"), "hoa_portal_id", max_len=60)
+                if hoa_portal_id:
+                    pt = runtime.repo.get_property_portal(hoa_portal_id, conn=conn)
+                    if pt is None or not pt.get("active"):
+                        raise ValueError(f"HOA portal '{hoa_portal_id}' not found.")
+                    if pt["portal_kind"] != "hoa":
+                        raise ValueError(f"Portal '{hoa_portal_id}' has kind '{pt['portal_kind']}', expected 'hoa'.")
+                data["hoa_portal_id"] = hoa_portal_id
+
+            if "statement_match_aliases" in payload:
+                data["statement_match_aliases"] = normalize_property_aliases(payload.get("statement_match_aliases"))
+
+            saved = runtime.repo.upsert_property(data, conn=conn)
+        if persist_net_worth:
+            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return saved
+
+    def _validate_mortgage_upsert(
+        payload: dict[str, Any],
+        *,
+        persist_net_worth: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Mortgage payload must be an object.")
+        mtg_id = _validate_clean_slug(payload.get("id"), "Mortgage id")
+
+        with runtime.repo.immediate_transaction() as conn:
+            existing = runtime.repo.get_mortgage(mtg_id, conn=conn)
+
+            if existing is None or payload.get("property_id") is not None:
+                prop_id = _validate_opt_text(payload.get("property_id"), "property_id", max_len=60)
+                if not prop_id:
+                    raise ValueError("property_id is required.")
+                if existing is not None and str(existing["property_id"]) != prop_id:
+                    raise ValueError(
+                        f"Mortgage '{mtg_id}' belongs to property '{existing['property_id']}', "
+                        f"and cannot be reassigned to '{prop_id}'."
+                    )
+            else:
+                prop_id = str(existing["property_id"])
+
+            prop_row = runtime.repo.get_property(prop_id, conn=conn)
+            if prop_row is None or not prop_row.get("active", True):
+                raise ValueError(f"Property '{prop_id}' not found.")
+
+            data: dict[str, Any] = {
+                "id": mtg_id,
+                "property_id": prop_id,
+                "active": True,
+            }
+
+            if "servicer" in payload:
+                data["servicer"] = _validate_opt_text(payload.get("servicer"), "servicer", max_len=120)
+            if "portal_id" in payload:
+                portal_id = _validate_opt_text(payload.get("portal_id"), "portal_id", max_len=60)
+                if portal_id:
+                    pt = runtime.repo.get_property_portal(portal_id, conn=conn)
+                    if pt is None or not pt.get("active"):
+                        raise ValueError(f"Mortgage portal '{portal_id}' not found.")
+                    if pt["portal_kind"] not in {"mortgage_servicer", "other"}:
+                        raise ValueError(
+                            f"Portal '{portal_id}' has kind '{pt['portal_kind']}', expected 'mortgage_servicer'."
+                        )
+                data["portal_id"] = portal_id
+            if existing is None or payload.get("currency") is not None:
+                raw_ccy = payload.get("currency")
+                default_prop_ccy = str(prop_row.get("currency") or "USD").strip().upper()
+                ccy = default_prop_ccy if (existing is None and raw_ccy is None) else str(raw_ccy).strip().upper()
+                if len(ccy) != 3 or not ccy.isalpha():
+                    raise ValueError("currency must be a 3-letter ISO-4217 code.")
+                data["currency"] = ccy
+            if payload.get("principal_balance") is not None:
+                data["principal_balance"] = _parse_non_negative_float(
+                    payload.get("principal_balance"), field="principal_balance", default=0.0, max_value=1e12
+                )
+            if payload.get("interest_rate_pct") is not None:
+                data["interest_rate_pct"] = _parse_non_negative_float(
+                    payload.get("interest_rate_pct"), field="interest_rate_pct", default=0.0, max_value=50.0
+                )
+            if payload.get("monthly_pi") is not None:
+                data["monthly_pi"] = _parse_non_negative_float(
+                    payload.get("monthly_pi"), field="monthly_pi", default=0.0, max_value=1e12
+                )
+            if payload.get("monthly_escrow") is not None:
+                data["monthly_escrow"] = _parse_non_negative_float(
+                    payload.get("monthly_escrow"), field="monthly_escrow", default=0.0, max_value=1e12
+                )
+            if "escrow_balance" in payload:
+                data["escrow_balance"] = (
+                    _parse_signed_float(payload.get("escrow_balance"), field="escrow_balance", min_value=-1e12, max_value=1e12)
+                    if payload.get("escrow_balance") not in (None, "")
+                    else None
+                )
+            if "maturity_date" in payload:
+                data["maturity_date"] = _validate_opt_iso_date(payload.get("maturity_date"), "maturity_date")
+            if "balance_as_of" in payload:
+                data["balance_as_of"] = _validate_opt_iso_date(payload.get("balance_as_of"), "balance_as_of")
+            if "loan_suffix" in payload:
+                data["loan_suffix"] = (
+                    normalize_loan_suffix(payload.get("loan_suffix"))
+                    if payload.get("loan_suffix") not in (None, "")
+                    else None
+                )
+            if payload.get("escrow_includes_tax") is not None:
+                data["escrow_includes_tax"] = _parse_strict_bool(
+                    payload["escrow_includes_tax"], field="escrow_includes_tax"
+                )
+            if payload.get("escrow_includes_insurance") is not None:
+                data["escrow_includes_insurance"] = _parse_strict_bool(
+                    payload["escrow_includes_insurance"], field="escrow_includes_insurance"
+                )
+
+            runtime.repo.upsert_mortgage(data, conn=conn)
+            saved = runtime.repo.get_mortgage(mtg_id, conn=conn)
+            if saved is None:
+                raise RuntimeError(f"Mortgage {mtg_id!r} missing after upsert.")
+        if persist_net_worth:
+            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return saved
+
+    def _validate_ledger_entries_upsert(payload: dict[str, Any]) -> list[int]:
+        if not isinstance(payload, dict):
+            raise ValueError("Ledger entry payload must be an object.")
+        if "entries" in payload and payload["entries"] is not None:
+            if not isinstance(payload["entries"], list):
+                raise ValueError("entries must be a list of ledger entry objects.")
+            raw_items = payload["entries"]
+        else:
+            raw_items = [payload]
+        if not raw_items:
+            raise ValueError("Provide at least one property ledger entry.")
+        if len(raw_items) > 500:
+            raise ValueError("Cannot record more than 500 property ledger entries per call.")
+
+        saved_ids: list[int] = []
+        with runtime.repo.immediate_transaction() as conn:
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    raise ValueError("Each ledger entry must be an object.")
+                prop_id = _validate_opt_text(item.get("property_id"), "property_id", max_len=60)
+                prop_row = runtime.repo.get_property(prop_id, conn=conn) if prop_id else None
+                if not prop_id or prop_row is None or not prop_row.get("active", True):
+                    raise ValueError(f"Property '{prop_id}' not found.")
+                mtg_id = _validate_opt_text(item.get("mortgage_id"), "mortgage_id", max_len=60)
+                if mtg_id:
+                    mtg_row = runtime.repo.get_mortgage(mtg_id, conn=conn)
+                    if mtg_row is None or not mtg_row.get("active", True):
+                        raise ValueError(f"Mortgage '{mtg_id}' not found.")
+                    if str(mtg_row["property_id"]) != prop_id:
+                        raise ValueError(
+                            f"Mortgage '{mtg_id}' belongs to property '{mtg_row['property_id']}', not '{prop_id}'."
+                        )
+                entry_date = _validate_opt_iso_date(item.get("entry_date"), "entry_date")
+                if not entry_date:
+                    raise ValueError("entry_date (YYYY-MM-DD) is required.")
+                raw_pm = item.get("period_month")
+                if raw_pm is not None and str(raw_pm).strip():
+                    period_month = str(raw_pm).strip()
+                    if not re.match(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$", period_month):
+                        raise ValueError("period_month must be YYYY-MM with month 01..12.")
+                else:
+                    period_month = entry_date[:7]
+                entry_type = str(item.get("entry_type") or "").strip().lower()
+                if entry_type not in ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES:
+                    raise ValueError(f"Unsupported entry_type '{entry_type}'.")
+                if entry_type == "rent_credit" and str(prop_row.get("property_role") or "").strip().lower() == "primary_residence":
+                    raise ValueError(
+                        f"Property '{prop_id}' is a primary_residence and cannot record rental 'rent_credit' entries."
+                    )
+                default_prop_ccy = str(prop_row.get("currency") or "USD").strip().upper()
+                ccy = str(item.get("currency") or default_prop_ccy).strip().upper()
+                if len(ccy) != 3 or not ccy.isalpha():
+                    raise ValueError("currency must be a 3-letter ISO-4217 code.")
+                amt_total = _parse_non_negative_float(
+                    item.get("amount_total"), field="amount_total", default=0.0, max_value=1e12
+                )
+                if amt_total <= 0.0:
+                    raise ValueError("amount_total must be > 0.")
+                p_amt = _parse_non_negative_float(
+                    item.get("principal_amount"), field="principal_amount", default=0.0, max_value=1e12
+                )
+                i_amt = _parse_non_negative_float(
+                    item.get("interest_amount"), field="interest_amount", default=0.0, max_value=1e12
+                )
+                e_amt = _parse_non_negative_float(
+                    item.get("escrow_amount"), field="escrow_amount", default=0.0, max_value=1e12
+                )
+                f_amt = _parse_non_negative_float(
+                    item.get("fee_amount"), field="fee_amount", default=0.0, max_value=1e12
+                )
+                end_bal = (
+                    _parse_signed_float(
+                        item.get("ending_balance"), field="ending_balance", min_value=-1e12, max_value=1e12
+                    )
+                    if item.get("ending_balance") not in (None, "")
+                    else None
+                )
+                payee = _validate_opt_text(item.get("payee"), "payee", max_len=120)
+                desc = _validate_opt_text(item.get("description"), "description", max_len=240)
+                ext_ref = _validate_opt_text(item.get("external_ref"), "external_ref", max_len=120)
+                src = _validate_opt_text(item.get("source"), "source", max_len=40) or "manual"
+                entry_id = runtime.repo.upsert_property_ledger_entry(
+                    {
+                        "property_id": prop_id,
+                        "mortgage_id": mtg_id,
+                        "entry_date": entry_date,
+                        "period_month": period_month,
+                        "entry_type": entry_type,
+                        "currency": ccy,
+                        "amount_total": amt_total,
+                        "principal_amount": p_amt,
+                        "interest_amount": i_amt,
+                        "escrow_amount": e_amt,
+                        "fee_amount": f_amt,
+                        "ending_balance": end_bal,
+                        "payee": payee,
+                        "description": desc,
+                        "external_ref": ext_ref,
+                        "source": src,
+                    },
+                    conn=conn,
+                )
+                saved_ids.append(entry_id)
+        return saved_ids
+
+    @mcp.tool(name="manage_real_estate_asset", title="Manage Local Real Estate Records")
+    def manage_real_estate_asset(
+        action: Literal["upsert_property", "upsert_mortgage", "upsert_portal", "record_ledger_entries"],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Strictly local SQLite upsert for properties, mortgages, real estate portals, and verified HOA/mortgage ledger entries."""
+        if action == "upsert_portal":
+            portal = _validate_portal_upsert(payload)
+            return {"status": "saved", "action": action, "portal": portal}
+        if action == "upsert_property":
+            prop = _validate_property_upsert(payload)
+            return {"status": "saved", "action": action, "property": prop}
+        if action == "upsert_mortgage":
+            mtg = _validate_mortgage_upsert(payload)
+            return {"status": "saved", "action": action, "mortgage": mtg}
+        if action == "record_ledger_entries":
+            ids = _validate_ledger_entries_upsert(payload)
+            return {"status": "saved", "action": action, "recorded_count": len(ids), "entry_ids": ids}
+        raise ValueError(f"Unsupported action '{action}'.")
 
     @mcp.tool(name="simulate_working_years_plan", title="Simulate Working-Years Accumulation Plan")
     def simulate_working_years_plan(
@@ -1519,15 +2158,27 @@ def create_server(
         skip_vpn_check: bool = False,
     ) -> dict[str, Any]:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
-        result = await runtime.orchestrator.run_sync(
-            country=country,
-            institution_ids=institution_ids,
-            force=force,
-            skip_vpn_check=skip_vpn_check,
-        )
-        if any(r["status"] == "ok" for r in result.get("results", [])):
-            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
-        return result
+        with runtime._lifecycle_lock:
+            runtime._active_sync_count += 1
+            mode_demo = runtime.demo
+            start_epoch = runtime._restore_epoch[mode_demo]
+            target_repo = runtime.repo
+            orch = runtime.orchestrator
+        try:
+            result = await orch.run_sync(
+                country=country,
+                institution_ids=institution_ids,
+                force=force,
+                skip_vpn_check=skip_vpn_check,
+            )
+            if any(r["status"] == "ok" for r in result.get("results", [])):
+                with runtime._lifecycle_lock:
+                    if runtime._restore_epoch[mode_demo] == start_epoch:
+                        compute_net_worth_summary(target_repo, persist_snapshot=True)
+            return result
+        finally:
+            with runtime._lifecycle_lock:
+                runtime._active_sync_count = max(0, runtime._active_sync_count - 1)
 
     @mcp.tool(name="import_sheets_bootstrap", title="Import Google Sheets Bootstrap (Read-Only)")
     def import_sheets_bootstrap(
@@ -1675,20 +2326,44 @@ def create_server(
         source: Literal["gdrive", "local_import", "browser_download"] = "gdrive",
         manifest: list[dict[str, Any]] | None = None,
         folder_path: str | None = None,
+        portal_id: str | None = None,
+        property_id: str | None = None,
+        parser_hint: str | None = None,
+        reprocess_needs_review: StrictBool = False,
     ) -> dict[str, Any]:
-        """Deduplicate and parse downloaded PDF/CSV/OFX statements strictly within `${PLUGIN_DATA}/imports/`."""
-        items = list(manifest or [])
+        """Deduplicate and parse downloaded PDF/CSV/OFX/XLSX statements strictly within `${PLUGIN_DATA}/imports/`."""
+        if not isinstance(reprocess_needs_review, bool):
+            raise ValueError("reprocess_needs_review must be a boolean.")
+        if manifest is not None and len(manifest) > 200:
+            raise ValueError("manifest cannot exceed 200 items per call.")
+        items: list[dict[str, Any]] = []
+        for raw_entry in manifest or []:
+            if not isinstance(raw_entry, dict):
+                raise ValueError("Every manifest entry must be a JSON object.")
+            items.append(dict(raw_entry))
         if folder_path:
             confined_dir = resolve_confined_path(folder_path, runtime.imports_dir)
             if confined_dir.is_dir():
+                scanned = 0
                 for child in sorted(confined_dir.rglob("*")):
                     if child.is_file() and child.suffix.lower() in {".pdf", ".csv", ".tsv", ".ofx", ".qfx", ".xlsx"}:
+                        scanned += 1
+                        if scanned > 200:
+                            break
                         items.append({"local_path": str(child), "filename": child.name})
+        for entry in items:
+            if portal_id and "portal_id" not in entry:
+                entry["portal_id"] = portal_id
+            if property_id and "property_id" not in entry:
+                entry["property_id"] = property_id
+            if parser_hint and "parser_hint" not in entry:
+                entry["parser_hint"] = parser_hint
         result = ingest_document_manifest(
             runtime.repo,
             source=source,
             manifest=items,
             allowed_root=runtime.imports_dir,
+            reprocess_needs_review=reprocess_needs_review,
         )
         if result["parsed"] > 0:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
@@ -1696,11 +2371,19 @@ def create_server(
 
     @mcp.tool(name="record_parsed_statement", title="Commit Verified Statement Data")
     def record_parsed_statement(
-        document_id: int,
-        record_type: Literal["property_cashflow", "mortgage_update", "holding_snapshot", "tax_document_summary"],
+        document_id: StrictInt,
+        record_type: Literal[
+            "property_cashflow",
+            "mortgage_update",
+            "property_ledger_entry",
+            "holding_snapshot",
+            "tax_document_summary",
+        ],
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         """Commit user-verified structured fields extracted from a `needs_review` document."""
+        if isinstance(document_id, bool) or not isinstance(document_id, int) or not (1 <= document_id <= _SQLITE_MAX_INT64):
+            raise ValueError("document_id must be a positive 64-bit integer.")
         res = commit_reviewed_statement(
             runtime.repo,
             document_id=document_id,
@@ -1713,8 +2396,10 @@ def create_server(
     @mcp.tool(name="load_demo_data", title="Load Isolated Demo Dataset")
     def load_demo_data(reset: bool = True) -> dict[str, Any]:
         """Switch to an isolated anonymized demo ledger (`demo_ledger.db`) without touching live data."""
-        counts = runtime.activate_demo_mode(reset=reset)
-        nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        with runtime._lifecycle_lock:
+            runtime.assert_no_active_sync("load_demo_data")
+            counts = runtime.activate_demo_mode(reset=reset)
+            nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return {
             "status": "seeded",
             "data_mode": "demo",
@@ -1726,11 +2411,136 @@ def create_server(
     @mcp.tool(name="switch_data_mode", title="Switch Between Live and Demo Ledger")
     def switch_data_mode(mode: Literal["live", "demo"]) -> dict[str, Any]:
         """Switch active ledger between private live `ledger.db` and isolated `demo_ledger.db`."""
-        if mode == "demo":
-            runtime.activate_demo_mode(reset=False)
-        else:
-            runtime.activate_live_mode()
+        with runtime._lifecycle_lock:
+            runtime.assert_no_active_sync("switch_data_mode")
+            if mode == "demo":
+                runtime.activate_demo_mode(reset=False)
+            else:
+                runtime.activate_live_mode()
         return {"status": "switched", "data_mode": "demo" if runtime.demo else "live"}
+
+    @mcp.tool(name="export_database_backup", title="Export Database & Connections Backup (Secret-Free)")
+    def export_database_backup(
+        scope: Literal["full", "connections_config"] = "full",
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Export a strictly secret-free portable `.zip` backup to `${PLUGIN_DATA}/backups/`.
+
+        Includes `ledger.db` (WAL-safe snapshot, when `scope='full'`), `profile.yaml` (country groups,
+        Google Drive folders, targets, planning assumptions), and `manifest.json` with SHA-256 checksums
+        plus a Required Keys inventory for importing on another computer. For an optional passphrase-encrypted
+        OS Keyring bundle (`credentials.enc`), use the Connections tab UI directly (bypasses chat).
+        """
+        with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            res = create_backup_archive(
+                repo=runtime.repo,
+                profile=runtime.profile,
+                source_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                data_mode=mode,
+                scope=scope,
+                label=label,
+                include_encrypted_credentials=False,
+                passphrase=None,
+            )
+        res["encrypted_keyring_note"] = (
+            "This chat export is strictly secret-free. To create a backup that also includes "
+            "passphrase-encrypted OS Keyring credentials, use the Connections tab in Financial Planner."
+        )
+        return res
+
+    @mcp.tool(name="inspect_database_backup", title="Inspect or List Financial Planner Backups")
+    def inspect_database_backup(backup_path: str | None = None) -> dict[str, Any]:
+        """List backups in `${PLUGIN_DATA}/backups/` & `imports/`, or inspect a `.zip`/`.db` backup read-only.
+
+        Reports schema version, required migrations (`v0`/`v1`/`v2`/`v3`/`v4`/`v5` -> `v6`), row & connection counts,
+        whether an encrypted `credentials.enc` bundle is present, and a live Required Keys Setup Checklist
+        compared against this computer's OS Keyring.
+        """
+        with runtime._lifecycle_lock:
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            if not backup_path or not backup_path.strip():
+                return {
+                    "status": "listed",
+                    "data_mode": mode,
+                    "backups_dir": str(runtime.backups_dir),
+                    "imports_dir": str(runtime.imports_dir),
+                    "current_schema_version": CURRENT_SCHEMA_VERSION,
+                    "backups": list_available_backups(runtime.backups_dir, runtime.imports_dir),
+                }
+            return inspect_backup_source(
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                backup_path=backup_path,
+            )
+
+    @mcp.tool(name="import_database_backup", title="Import Database or Connections Backup (Secret-Free)")
+    def import_database_backup(
+        backup_path: str,
+        import_mode: Literal["full", "connections_only"] = "full",
+        confirm_replace: StrictBool = False,
+        allow_demo_into_live: StrictBool = False,
+    ) -> dict[str, Any]:
+        """Import a `.zip` backup or raw legacy SQLite `.db` from `${PLUGIN_DATA}/backups/` or `imports/`.
+
+        Automatically upgrades older schema versions (`v0`..`v5` -> `v6`) and saves a `pre-import-*.zip`
+        safety snapshot before modifying local data. Strictly secret-free (never accepts passphrases or
+        decrypts `credentials.enc` via chat; unlock encrypted credentials in the Connections tab UI).
+        For `import_mode='full'`, requires `confirm_replace=True` (otherwise returns a dry-run preview).
+        """
+        if not isinstance(confirm_replace, bool):
+            raise ValueError("confirm_replace must be a boolean.")
+        if not isinstance(allow_demo_into_live, bool):
+            raise ValueError("allow_demo_into_live must be a boolean.")
+        with runtime._lifecycle_lock:
+            runtime.assert_no_active_sync("import_database_backup")
+            runtime.reload_live_profile_if_changed()
+            if import_mode == "connections_only" and not runtime.demo:
+                runtime.validate_live_profile_on_disk()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            if import_mode == "full" and not confirm_replace:
+                preview = inspect_backup_source(
+                    target_secrets=runtime.secrets,
+                    backups_dir=runtime.backups_dir,
+                    imports_dir=runtime.imports_dir,
+                    active_data_mode=mode,
+                    backup_path=backup_path,
+                )
+                return {
+                    "status": "confirmation_required",
+                    "message": (
+                        "Full restore replaces the active local ledger.db and profile.yaml "
+                        "(after saving an automatic pre-import safety backup). Review the preview below "
+                        "and re-run with confirm_replace=True to proceed, or use import_mode='connections_only'."
+                    ),
+                    "preview": preview,
+                }
+            res = import_backup_source(
+                target_repo=runtime.repo,
+                current_profile=runtime.profile,
+                replace_profile_fn=runtime.replace_active_profile,
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                ensure_default_global_fn=runtime.ensure_default_global_sources,
+                backup_path=backup_path,
+                import_mode=import_mode,
+                passphrase=None,
+                overwrite_existing_credentials=False,
+                allow_demo_into_live=allow_demo_into_live,
+                credentials_only=False,
+                demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
+            )
+            runtime._restore_epoch[runtime.demo] += 1
+            runtime.clear_all_pending_auth(demo=runtime.demo)
+            if import_mode == "full":
+                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            return res
 
     # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
@@ -1953,10 +2763,15 @@ def create_server(
             if raw_prop_id is not None and not isinstance(raw_prop_id, str):
                 raise ValueError("property_id must be a string.")
             prop_id = raw_prop_id.strip() if isinstance(raw_prop_id, str) and raw_prop_id.strip() else None
+            raw_period = f.get("period")
+            if raw_period is not None and not isinstance(raw_period, str):
+                raise ValueError("period must be a string ('TTM', 'YTD', 'ALL', or 'YYYY').")
+            period_val = raw_period.strip() if isinstance(raw_period, str) and raw_period.strip() else "TTM"
             base_info["real_estate"] = compute_real_estate_summary(
                 runtime.repo,
                 property_id=prop_id,
                 currency=active_ccy,
+                period=period_val,
             )
         elif tab == "planning":
             pa = runtime.profile.planning_assumptions
@@ -2374,7 +3189,14 @@ def create_server(
         folder_url_or_id: str,
         label: str,
         parser_hint: Literal[
-            "auto", "appfolio_pdf", "propertyware_pdf", "broker_csv_ofx", "bank_csv_ofx", "mortgage_pdf", "tax_doc_pdf"
+            "auto",
+            "appfolio_pdf",
+            "propertyware_pdf",
+            "broker_csv_ofx",
+            "bank_csv_ofx",
+            "mortgage_pdf",
+            "hoa_statement",
+            "tax_doc_pdf",
         ] = "auto",
         recursive: bool = True,
     ) -> dict[str, Any]:
@@ -2931,6 +3753,10 @@ def create_server(
             raise ValueError("Enable Banking 'private_key_pem' and 'app_id' are missing.")
 
         code, received_state = parse_enable_banking_callback(callback_url_or_code)
+        mode_demo = runtime.demo
+        start_epoch = runtime._restore_epoch[mode_demo]
+        target_repo = runtime.repo
+        target_secrets = runtime.secrets
         fallback_valid_until, lease_token = runtime.acquire_pending_eb_auth(clean_id, received_state)
 
         api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
@@ -2955,29 +3781,35 @@ def create_server(
         runtime.commit_pending_eb_auth(clean_id, lease_token)
 
         effective_valid_until = normalize_iso_utc(session_res["valid_until"]) or normalize_iso_utc(fallback_valid_until)
-        with runtime.repo.immediate_transaction() as conn:
-            # Verify institution still exists before writing session_id to keyring (prevents orphan secrets)
-            row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Institution '{clean_id}' was deleted while completing authorization.")
-            runtime.secrets.set_secret(clean_id, "session_id", session_res["session_id"])
-            latest_cfg = json.loads(row["config_json"] or "{}")
-            if "session_id" in latest_cfg:
-                latest_cfg.pop("session_id", None)
-                conn.execute(
-                    "UPDATE institutions SET config_json = ? WHERE id = ?",
-                    (json.dumps(latest_cfg), clean_id),
+        with runtime._lifecycle_lock:
+            if runtime._restore_epoch[mode_demo] != start_epoch:
+                raise RuntimeError(
+                    "Active database or data mode changed while completing Enable Banking authorization; "
+                    "aborted saving stale session. Please re-authorize."
                 )
-            conn.execute(
-                """
-                UPDATE institutions
-                SET consent_expires_at = COALESCE(?, consent_expires_at),
-                    last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                    last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                WHERE id = ?
-                """,
-                (effective_valid_until, clean_id),
-            )
+            with target_repo.immediate_transaction() as conn:
+                # Verify institution still exists before writing session_id to keyring (prevents orphan secrets)
+                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while completing authorization.")
+                target_secrets.set_secret(clean_id, "session_id", session_res["session_id"])
+                latest_cfg = json.loads(row["config_json"] or "{}")
+                if "session_id" in latest_cfg:
+                    latest_cfg.pop("session_id", None)
+                    conn.execute(
+                        "UPDATE institutions SET config_json = ? WHERE id = ?",
+                        (json.dumps(latest_cfg), clean_id),
+                    )
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET consent_expires_at = COALESCE(?, consent_expires_at),
+                        last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                        last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                    WHERE id = ?
+                    """,
+                    (effective_valid_until, clean_id),
+                )
 
         return {
             "status": "authorized",
@@ -3089,6 +3921,7 @@ def create_server(
             )
 
         code, received_state, received_iss = parse_robinhood_callback(callback_url)
+        start_epoch = runtime._restore_epoch[mode_demo]
         pending, lease_token = runtime.acquire_pending_rh_auth(
             clean_id, received_state, received_iss, demo=mode_demo
         )
@@ -3129,22 +3962,28 @@ def create_server(
         # Only track consent_expires_at in DB when no refresh_token is available
         consent_exp_for_db = None if has_refresh else exp_iso
 
-        with target_repo.immediate_transaction() as conn:
-            row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Institution '{clean_id}' was deleted while completing Robinhood authorization.")
-            target_secrets.set_secret(clean_id, "oauth_token_json", json.dumps(token_bundle))
-            target_secrets.set_secret(clean_id, "client_id", str(pending["client_id"]))
-            conn.execute(
-                """
-                UPDATE institutions
-                SET consent_expires_at = ?,
-                    last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                    last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                WHERE id = ?
-                """,
-                (consent_exp_for_db, clean_id),
-            )
+        with runtime._lifecycle_lock:
+            if runtime._restore_epoch[mode_demo] != start_epoch:
+                raise RuntimeError(
+                    "Active database or data mode changed while completing Robinhood authorization; "
+                    "aborted saving stale OAuth tokens. Please re-authorize."
+                )
+            with target_repo.immediate_transaction() as conn:
+                row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while completing Robinhood authorization.")
+                target_secrets.set_secret(clean_id, "oauth_token_json", json.dumps(token_bundle))
+                target_secrets.set_secret(clean_id, "client_id", str(pending["client_id"]))
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET consent_expires_at = ?,
+                        last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                        last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                    WHERE id = ?
+                    """,
+                    (consent_exp_for_db, clean_id),
+                )
 
         return {
             "status": "authorized",
@@ -3255,9 +4094,11 @@ def create_server(
     ) -> dict[str, Any]:
         """Complete a Plaid Hosted Link session (via /link/token/get) or exchange a manual public_token into OS Keyring."""
         clean_id = str(institution_id or "").strip()
-        mode_demo = runtime.demo
-        target_repo = runtime.repo
-        target_secrets = runtime.secrets
+        with runtime._lifecycle_lock:
+            mode_demo = runtime.demo
+            target_repo = runtime.repo
+            target_secrets = runtime.secrets
+            start_epoch = runtime._restore_epoch[mode_demo]
 
         inst = target_repo.get_institution(clean_id)
         if not inst:
@@ -3298,40 +4139,46 @@ def create_server(
                 raise ValueError(str(exc)) from exc
 
             runtime.clear_pending_plaid_auth(clean_id, demo=mode_demo)
-            with target_repo.immediate_transaction() as conn:
-                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-                if row is None:
-                    raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
-                target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
-                latest_cfg = json.loads(row["config_json"] or "{}")
-                prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-                prev_env = (
-                    str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
-                    or DEFAULT_PLAID_ENVIRONMENT
-                )
-                new_item_id = str(exchanged.get("item_id") or "").strip()
-                item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (inferred_env != prev_env)
-                latest_cfg["environment"] = inferred_env
-                if new_item_id:
-                    latest_cfg["plaid_item_id"] = new_item_id
-                elif item_changed:
-                    latest_cfg.pop("plaid_item_id", None)
-                if item_changed:
-                    latest_cfg.pop("transactions_cursor", None)
-                    latest_cfg.pop("plaid_institution_name", None)
-                if inferred_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
-                    latest_cfg.pop("api_base_url", None)
-                conn.execute(
-                    """
-                    UPDATE institutions
-                    SET config_json = ?,
-                        last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
-                        last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                        last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                    WHERE id = ?
-                    """,
-                    (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
-                )
+            with runtime._lifecycle_lock:
+                if runtime._restore_epoch[mode_demo] != start_epoch:
+                    raise RuntimeError(
+                        "Active database or data mode changed while completing Plaid Link; "
+                        "aborted saving stale access_token. Please re-link."
+                    )
+                with target_repo.immediate_transaction() as conn:
+                    row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                    if row is None:
+                        raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
+                    target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
+                    latest_cfg = json.loads(row["config_json"] or "{}")
+                    prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
+                    prev_env = (
+                        str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                        or DEFAULT_PLAID_ENVIRONMENT
+                    )
+                    new_item_id = str(exchanged.get("item_id") or "").strip()
+                    item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (inferred_env != prev_env)
+                    latest_cfg["environment"] = inferred_env
+                    if new_item_id:
+                        latest_cfg["plaid_item_id"] = new_item_id
+                    elif item_changed:
+                        latest_cfg.pop("plaid_item_id", None)
+                    if item_changed:
+                        latest_cfg.pop("transactions_cursor", None)
+                        latest_cfg.pop("plaid_institution_name", None)
+                    if inferred_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
+                        latest_cfg.pop("api_base_url", None)
+                    conn.execute(
+                        """
+                        UPDATE institutions
+                        SET config_json = ?,
+                            last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
+                            last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                            last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                        WHERE id = ?
+                        """,
+                        (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
+                    )
             return {
                 "status": "linked",
                 "institution_id": clean_id,
@@ -3363,19 +4210,24 @@ def create_server(
             )
             if pending_update_mode:
                 runtime.commit_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
-                with target_repo.immediate_transaction() as conn:
-                    row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-                    if row is None:
-                        raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid repair.")
-                    conn.execute(
-                        """
-                        UPDATE institutions
-                        SET last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                            last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                        WHERE id = ?
-                        """,
-                        (clean_id,),
-                    )
+                with runtime._lifecycle_lock:
+                    if runtime._restore_epoch[mode_demo] != start_epoch:
+                        raise RuntimeError(
+                            "Active database or data mode changed while completing Plaid repair; please retry."
+                        )
+                    with target_repo.immediate_transaction() as conn:
+                        row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                        if row is None:
+                            raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid repair.")
+                        conn.execute(
+                            """
+                            UPDATE institutions
+                            SET last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                                last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                            WHERE id = ?
+                            """,
+                            (clean_id,),
+                        )
                 return {
                     "status": "updated",
                     "institution_id": clean_id,
@@ -3406,45 +4258,51 @@ def create_server(
         runtime.commit_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
         linked_bank_name = poll_res.get("plaid_institution_name")
 
-        with target_repo.immediate_transaction() as conn:
-            row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
-            target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
-            latest_cfg = json.loads(row["config_json"] or "{}")
-            prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-            prev_env = (
-                str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
-                or DEFAULT_PLAID_ENVIRONMENT
-            )
-            new_item_id = str(exchanged.get("item_id") or "").strip()
-            item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (pending_env != prev_env)
-            latest_cfg["environment"] = pending_env
-            if pending.get("country_codes"):
-                latest_cfg["country_codes"] = list(pending["country_codes"])
-            if new_item_id:
-                latest_cfg["plaid_item_id"] = new_item_id
-            elif item_changed:
-                latest_cfg.pop("plaid_item_id", None)
-            if linked_bank_name:
-                latest_cfg["plaid_institution_name"] = linked_bank_name
-            elif item_changed:
-                latest_cfg.pop("plaid_institution_name", None)
-            if item_changed:
-                latest_cfg.pop("transactions_cursor", None)
-            if pending_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
-                latest_cfg.pop("api_base_url", None)
-            conn.execute(
-                """
-                UPDATE institutions
-                SET config_json = ?,
-                    last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
-                    last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                    last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                WHERE id = ?
-                """,
-                (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
-            )
+        with runtime._lifecycle_lock:
+            if runtime._restore_epoch[mode_demo] != start_epoch:
+                raise RuntimeError(
+                    "Active database or data mode changed while completing Plaid Link; "
+                    "aborted saving stale access_token. Please re-link."
+                )
+            with target_repo.immediate_transaction() as conn:
+                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
+                target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
+                latest_cfg = json.loads(row["config_json"] or "{}")
+                prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
+                prev_env = (
+                    str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                    or DEFAULT_PLAID_ENVIRONMENT
+                )
+                new_item_id = str(exchanged.get("item_id") or "").strip()
+                item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (pending_env != prev_env)
+                latest_cfg["environment"] = pending_env
+                if pending.get("country_codes"):
+                    latest_cfg["country_codes"] = list(pending["country_codes"])
+                if new_item_id:
+                    latest_cfg["plaid_item_id"] = new_item_id
+                elif item_changed:
+                    latest_cfg.pop("plaid_item_id", None)
+                if linked_bank_name:
+                    latest_cfg["plaid_institution_name"] = linked_bank_name
+                elif item_changed:
+                    latest_cfg.pop("plaid_institution_name", None)
+                if item_changed:
+                    latest_cfg.pop("transactions_cursor", None)
+                if pending_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
+                    latest_cfg.pop("api_base_url", None)
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET config_json = ?,
+                        last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
+                        last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                        last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                    WHERE id = ?
+                    """,
+                    (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
+                )
 
         return {
             "status": "linked",
@@ -3521,6 +4379,7 @@ def create_server(
         rule_id: StrictInt | None = None,
         priority: StrictInt | None = None,
         enabled: StrictBool = True,
+        property_id: str | None = None,
     ) -> dict[str, Any]:
         """Persist or edit a transaction categorization rule eagerly from the UI and re-categorize banking rows."""
         if not isinstance(pattern, str):
@@ -3533,6 +4392,12 @@ def create_server(
             raise ValueError("Category rules cannot target 'Uncategorized'. Delete or disable conflicting rules instead.")
         compile_safe_category_regex(clean_pattern)
         clean_tx_type = _validate_rule_tx_type(tx_type)
+        prop_supplied = property_id is not None
+        clean_prop_id: str | None = None
+        if prop_supplied:
+            if not isinstance(property_id, str):
+                raise ValueError("property_id must be a string or null.")
+            clean_prop_id = property_id.strip() or None
 
         if rule_id is not None and (
             isinstance(rule_id, bool) or not isinstance(rule_id, int) or not (1 <= rule_id <= _SQLITE_MAX_INT64)
@@ -3551,6 +4416,8 @@ def create_server(
                 pattern=clean_pattern,
                 category=clean_category,
                 tx_type=clean_tx_type,
+                property_id=clean_prop_id,
+                property_id_supplied=prop_supplied,
                 priority=priority,
                 rule_id=rule_id,
                 enabled=enabled,
@@ -3562,8 +4429,8 @@ def create_server(
                 else (priority if priority is not None else 100)
             )
             eff_property_id = (
-                prev.get("property_id")
-                if (prev is not None and clean_tx_type in {"property_expense", "rent"})
+                (clean_prop_id if prop_supplied else (prev.get("property_id") if prev is not None else None))
+                if clean_tx_type in {"property_expense", "rent"}
                 else None
             )
             if prev is not None and bool(prev.get("enabled", 1)) and (
@@ -3636,6 +4503,7 @@ def create_server(
         category: str,
         tx_type: str | None = None,
         lock: StrictBool = True,
+        property_id: str | None = None,
     ) -> dict[str, Any]:
         """Directly categorize one or more banking transactions with manual-override protection."""
         if not isinstance(transaction_ids, list) or not transaction_ids:
@@ -3650,6 +4518,12 @@ def create_server(
 
         clean_category = _validate_category_label(category)
         clean_tx_type = _validate_rule_tx_type(tx_type)
+        prop_supplied = property_id is not None
+        clean_prop_id: str | None = None
+        if prop_supplied:
+            if not isinstance(property_id, str):
+                raise ValueError("property_id must be a string or null.")
+            clean_prop_id = property_id.strip() or None
         if not isinstance(lock, bool):
             raise ValueError("lock must be a boolean.")
         if clean_category == "Uncategorized" and lock:
@@ -3663,6 +4537,8 @@ def create_server(
                 validated_ids,
                 clean_category,
                 tx_type=clean_tx_type,
+                property_id=clean_prop_id,
+                property_id_supplied=prop_supplied,
                 lock=lock,
                 banking_account_types=BANKING_ACCOUNT_TYPES,
                 protected_tx_types=BROKERAGE_PROTECTED_TX_TYPES,
@@ -3680,6 +4556,11 @@ def create_server(
             "recategorized_count": recategorized_count,
             "category": clean_category,
             "tx_type": clean_tx_type,
+            "property_id": (
+                clean_prop_id
+                if (prop_supplied and (clean_tx_type is None or clean_tx_type in {"property_expense", "rent"}))
+                else None
+            ),
             "locked": lock,
         }
 
@@ -3708,6 +4589,289 @@ def create_server(
             end_date=s_end,
             include_pending=include_pending,
         )
+
+    def _decode_archive_base64(raw_b64: str | None) -> bytes | None:
+        if raw_b64 is None:
+            return None
+        if not isinstance(raw_b64, str):
+            raise ValueError("archive_base64 must be a base64 string.")
+        if len(raw_b64) > MAX_UPLOAD_ARCHIVE_B64_CHARS * 2:
+            raise ValueError(
+                f"Uploaded archive exceeds direct upload limit ({MAX_UPLOAD_ARCHIVE_BYTES // (1024 * 1024)} MiB). "
+                f"Copy it into '{runtime.backups_dir}' and open it in Saved Local Backups instead."
+            )
+        compact = "".join(raw_b64.split())
+        if not compact:
+            raise ValueError("archive_base64 cannot be empty.")
+        if len(compact) > MAX_UPLOAD_ARCHIVE_B64_CHARS:
+            raise ValueError(
+                f"Uploaded archive exceeds direct upload limit ({MAX_UPLOAD_ARCHIVE_BYTES // (1024 * 1024)} MiB). "
+                f"Copy it into '{runtime.backups_dir}' and open it in Saved Local Backups instead."
+            )
+        try:
+            decoded = base64.b64decode(compact.encode("ascii"), validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("Invalid base64 encoding for uploaded archive.") from exc
+        if len(decoded) > MAX_UPLOAD_ARCHIVE_BYTES:
+            raise ValueError(
+                f"Uploaded archive exceeds direct upload limit ({MAX_UPLOAD_ARCHIVE_BYTES // (1024 * 1024)} MiB)."
+            )
+        return decoded
+
+    @_app_tool("app_list_backups")
+    def app_list_backups() -> dict[str, Any]:
+        """List saved `.zip`/`.db` backups and live credential readiness for the Connections tab UI."""
+        with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            insts = runtime.repo.list_institutions(enabled_only=False)
+            gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
+            checklist = build_credential_setup_checklist(insts, gdrive_dump, runtime.secrets)
+            return {
+                "data_mode": mode,
+                "backups_dir": str(runtime.backups_dir),
+                "imports_dir": str(runtime.imports_dir),
+                "current_schema_version": CURRENT_SCHEMA_VERSION,
+                "max_upload_bytes": MAX_UPLOAD_ARCHIVE_BYTES,
+                "backups": list_available_backups(runtime.backups_dir, runtime.imports_dir),
+                "credential_setup_checklist": checklist,
+                "credential_setup_summary": summarize_credential_checklist(checklist),
+            }
+
+    @_app_tool("app_export_backup")
+    def app_export_backup(
+        scope: Literal["full", "connections_config"] = "full",
+        label: str | None = None,
+        include_encrypted_credentials: StrictBool = False,
+        passphrase: str | None = None,
+    ) -> dict[str, Any]:
+        """Export a portable `.zip` backup (with optional passphrase-encrypted keyring bundle; bypasses LLM)."""
+        if not isinstance(include_encrypted_credentials, bool):
+            raise ValueError("include_encrypted_credentials must be a boolean.")
+        with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            res = create_backup_archive(
+                repo=runtime.repo,
+                profile=runtime.profile,
+                source_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                data_mode=mode,
+                scope=scope,
+                label=label,
+                include_encrypted_credentials=include_encrypted_credentials,
+                passphrase=passphrase if include_encrypted_credentials else None,
+            )
+            res["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+            return res
+
+    @_app_tool("app_inspect_backup")
+    def app_inspect_backup(
+        backup_path: str | None = None,
+        archive_base64: str | None = None,
+        filename: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect a local backup file or UI-uploaded `.zip`/`.db` read-only with live Required Keys Checklist."""
+        decoded = _decode_archive_base64(archive_base64)
+        with runtime._lifecycle_lock:
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            return inspect_backup_source(
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                backup_path=backup_path,
+                archive_bytes=decoded,
+                filename=filename,
+            )
+
+    @_app_tool("app_import_backup")
+    def app_import_backup(
+        backup_path: str | None = None,
+        archive_base64: str | None = None,
+        filename: str | None = None,
+        import_mode: Literal["full", "connections_only"] = "full",
+        passphrase: str | None = None,
+        overwrite_existing_credentials: StrictBool = False,
+        allow_demo_into_live: StrictBool = False,
+        credentials_only: StrictBool = False,
+    ) -> dict[str, Any]:
+        """Import a `.zip` backup or raw legacy `.db` (and optionally unlock `credentials.enc`; bypasses LLM)."""
+        if not isinstance(overwrite_existing_credentials, bool):
+            raise ValueError("overwrite_existing_credentials must be a boolean.")
+        if not isinstance(allow_demo_into_live, bool):
+            raise ValueError("allow_demo_into_live must be a boolean.")
+        if not isinstance(credentials_only, bool):
+            raise ValueError("credentials_only must be a boolean.")
+        decoded = _decode_archive_base64(archive_base64)
+        clean_pass = passphrase if (isinstance(passphrase, str) and passphrase != "") else None
+        with runtime._lifecycle_lock:
+            if not credentials_only:
+                runtime.assert_no_active_sync("app_import_backup")
+            runtime.reload_live_profile_if_changed()
+            if (not credentials_only) and import_mode == "connections_only" and not runtime.demo:
+                runtime.validate_live_profile_on_disk()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            res = import_backup_source(
+                target_repo=runtime.repo,
+                current_profile=runtime.profile,
+                replace_profile_fn=runtime.replace_active_profile,
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                ensure_default_global_fn=runtime.ensure_default_global_sources,
+                backup_path=backup_path,
+                archive_bytes=decoded,
+                filename=filename,
+                import_mode=import_mode,
+                passphrase=clean_pass,
+                overwrite_existing_credentials=overwrite_existing_credentials,
+                allow_demo_into_live=allow_demo_into_live,
+                credentials_only=credentials_only,
+                demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
+            )
+            if not credentials_only:
+                runtime._restore_epoch[runtime.demo] += 1
+            runtime.clear_all_pending_auth(demo=runtime.demo)
+            if (not credentials_only) and import_mode == "full":
+                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            res["connections"] = _build_connections_payload(include_ui_config=True)
+            res["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+            return res
+
+    def _real_estate_refresh_bundle(
+        currency: str | None,
+        period: str = "TTM",
+        *,
+        persist_snapshot: bool = False,
+    ) -> dict[str, Any]:
+        req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
+        active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
+        return {
+            "real_estate": compute_real_estate_summary(runtime.repo, currency=active_ccy, period=period),
+            "net_worth": compute_net_worth_summary(runtime.repo, currency=active_ccy, persist_snapshot=persist_snapshot),
+        }
+
+    @_app_tool("app_upsert_property")
+    def app_upsert_property(
+        payload: dict[str, Any],
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Create or update a property from the Real Estate tab and return refreshed real_estate + net_worth."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        prop = _validate_property_upsert(payload, persist_net_worth=False)
+        return {"status": "saved", "property": prop, **_real_estate_refresh_bundle(currency, period, persist_snapshot=True)}
+
+    @_app_tool("app_delete_property")
+    def app_delete_property(
+        property_id: str,
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Delete a property and its cascaded mortgages/cashflows/ledger entries from the local ledger."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        clean_id = str(property_id or "").strip()
+        if not clean_id:
+            raise ValueError("property_id is required.")
+        deleted = runtime.repo.delete_property(clean_id)
+        return {
+            "status": "deleted" if deleted else "not_found",
+            "property_id": clean_id,
+            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted),
+        }
+
+    @_app_tool("app_upsert_mortgage")
+    def app_upsert_mortgage(
+        payload: dict[str, Any],
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Create or update a mortgage linked to a property and return refreshed real_estate + net_worth."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        mtg = _validate_mortgage_upsert(payload, persist_net_worth=False)
+        return {"status": "saved", "mortgage": mtg, **_real_estate_refresh_bundle(currency, period, persist_snapshot=True)}
+
+    @_app_tool("app_delete_mortgage")
+    def app_delete_mortgage(
+        mortgage_id: str,
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Delete a mortgage from the local SQLite ledger."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        clean_id = str(mortgage_id or "").strip()
+        if not clean_id:
+            raise ValueError("mortgage_id is required.")
+        deleted = runtime.repo.delete_mortgage(clean_id)
+        return {
+            "status": "deleted" if deleted else "not_found",
+            "mortgage_id": clean_id,
+            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted),
+        }
+
+    @_app_tool("app_upsert_property_portal")
+    def app_upsert_property_portal(
+        payload: dict[str, Any],
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Create or update a real estate portal (PM, Mortgage Servicer, or HOA) with optional multi-property links."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        portal = _validate_portal_upsert(payload)
+        return {"status": "saved", "portal": portal, **_real_estate_refresh_bundle(currency, period)}
+
+    @_app_tool("app_delete_property_portal")
+    def app_delete_property_portal(
+        portal_id: str,
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Delete a real estate portal from the local SQLite ledger (unlinking properties/mortgages cleanly)."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        clean_id = str(portal_id or "").strip()
+        if not clean_id:
+            raise ValueError("portal_id is required.")
+        deleted = runtime.repo.delete_property_portal(clean_id)
+        return {
+            "status": "deleted" if deleted else "not_found",
+            "portal_id": clean_id,
+            **_real_estate_refresh_bundle(currency, period),
+        }
+
+    @_app_tool("app_upsert_property_ledger_entry")
+    def app_upsert_property_ledger_entry(
+        payload: dict[str, Any],
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Create or update a mortgage, HOA, or direct property expense entry from the Real Estate tab."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        ids = _validate_ledger_entries_upsert(payload)
+        return {
+            "status": "saved",
+            "entry_id": ids[0],
+            "recorded_count": len(ids),
+            **_real_estate_refresh_bundle(currency, period),
+        }
+
+    @_app_tool("app_delete_property_ledger_entry")
+    def app_delete_property_ledger_entry(
+        entry_id: StrictInt,
+        currency: str | None = None,
+        period: str = "TTM",
+    ) -> dict[str, Any]:
+        """Delete a property ledger entry by ID from the Real Estate tab."""
+        period = normalize_real_estate_period(period)  # validate before mutating
+        if isinstance(entry_id, bool) or not isinstance(entry_id, int) or not (1 <= entry_id <= _SQLITE_MAX_INT64):
+            raise ValueError("entry_id must be a positive 64-bit integer.")
+        deleted = runtime.repo.delete_property_ledger_entry(entry_id)
+        return {
+            "status": "deleted" if deleted else "not_found",
+            "entry_id": entry_id,
+            **_real_estate_refresh_bundle(currency, period),
+        }
 
     return mcp, runtime
 

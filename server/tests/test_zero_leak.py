@@ -38,7 +38,7 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Personal OS user home path", re.compile(r"(?:[A-Za-z]:[/\\]Users[/\\]|/Users/|/home/)(?!your-user|example|runner|user\b)[a-zA-Z0-9._-]+")),
 ]
 
-FORBIDDEN_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx", ".cer", ".der", ".pdf", ".ofx", ".qfx"}
+FORBIDDEN_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx", ".cer", ".der", ".pdf", ".ofx", ".qfx", ".fpbackup", ".enc"}
 
 
 def _iter_repo_files() -> list[Path]:
@@ -67,11 +67,15 @@ def test_no_secrets_or_personal_data_in_repo() -> None:
 
 
 def test_no_private_data_files_or_extensions_in_repo() -> None:
-    forbidden_names = {"ledger.db", "demo_ledger.db", "profile.yaml", "credentials.json", "token.json", ".env"}
+    forbidden_names = {"ledger.db", "demo_ledger.db", "profile.yaml", "credentials.json", "credentials.enc", "token.json", ".env"}
     found: list[str] = []
     for p in _iter_repo_files():
         rel = p.relative_to(REPO_ROOT)
         if p.name in forbidden_names or p.name.startswith(".env."):
+            found.append(str(rel))
+        elif p.name.startswith(("financial-planner-backup-", "financial-planner-connections-", "pre-import-")) and p.suffix.lower() == ".zip":
+            found.append(str(rel))
+        elif "backups" in rel.parts and "fixtures" not in rel.parts:
             found.append(str(rel))
         elif p.suffix.lower() in FORBIDDEN_EXTENSIONS and "fixtures" not in rel.parts:
             found.append(str(rel))

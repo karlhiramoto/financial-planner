@@ -689,7 +689,7 @@ describe('ConnectionsTab Linked Financial Institutions interactive column sortin
       if (name === 'app_toggle_institution') return { status: 'ok' };
       if (name === 'app_get_dashboard_state') {
         return {
-          server_api_version: 7,
+          server_api_version: 9,
           connections: makeConnections(updated),
         };
       }
@@ -753,7 +753,7 @@ describe('ConnectionsTab Linked Financial Institutions interactive column sortin
       }
       if (name === 'app_get_dashboard_state') {
         return {
-          server_api_version: 7,
+          server_api_version: 9,
           data_mode: mode,
           connections:
             mode === 'demo'

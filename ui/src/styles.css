@@ -1609,3 +1609,36 @@ textarea:focus-visible {
     justify-self: start;
   }
 }
+
+/* Database Backup, Export & Import panel */
+.fp-backup-pass-box {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--fp-border);
+  background: var(--fp-bg);
+}
+
+.fp-backup-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.fp-backup-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--fp-border);
+  background: var(--fp-bg);
+}
+
+.fp-backup-checklist {
+  margin-top: 6px;
+}
