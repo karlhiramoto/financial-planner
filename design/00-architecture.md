@@ -154,6 +154,12 @@ To rebuild the entire application from zero using only `AGENTS.md` and `design/0
 1. Initialize repo with `LICENSE` (MIT), `.gitignore` (blocking all private data/artifacts), `plugin.json`, `mcp_config.json`, `hooks.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `assets/logo.svg`, and `rules/AGENTS.md`.
 2. Implement `hooks/readonly_guard.py` (Antigravity + `--format claude`) and `hooks/session_rules.py` per `design/01-security-and-readonly.md` and verify with the full hook security test matrix.
 3. Implement `server/` (`pyproject.toml`, `db/schema.sql`, `db/repository.py`, `profile.py`, `secrets.py`, `demo_seed.py`) per `design/02-data-model.md`.
+   - `util/` holds stdlib-only leaf helpers shared across layers, so any module can import them without cycles:
+     - `util/numbers.py`: `safe_float`/`safe_optional_float` (reject `bool`, `NaN`, `±inf`), `round2`, `validate_finite`, `validate_int_range`.
+     - `util/dates.py`: `add_months`, `month_shift`, `parse_iso_date_lenient`, `parse_iso_date_strict`, `ISO_DATE_RE`.
+     - `util/text.py`: `CONTROL_CHAR_RE`, `mask_digits`, SSN/EIN/long-digit PII patterns, `sha256_file`, `stable_id` (reproduces existing `sha256(...)[:24]` ledger IDs).
+     - `util/currency.py`: `SUPPORTED_DISPLAY_CURRENCIES`, `norm_currency`, `resolve_display_currency`, `DEFAULT_FX_USD_PER_EUR`.
+     - New code uses these instead of private copies; existing modules move over one area per PR and keep their old private names as re-exports.
 4. Implement read-only connectors and statement parsers (`connectors/`) per `design/03-connectors-and-sync.md`.
    - `connector_config.py` is the single source of truth for `ALLOWED_CONNECTOR_TYPES`, `ALLOWED_CONFIG_KEYS_BY_CONNECTOR`, `SLUG_RE`, `RESERVED_SHARED_CREDENTIAL_SLUGS`, the property-portal parser hints and country-group pattern, and `validate_portal_url`. `main.py` (MCP tools) and `backup.py` (import/export) import and re-export these instead of keeping their own copies.
 5. Implement all 9 deterministic engines (`engines/`) per `design/04-financial-engines.md` and verify against the golden vectors in `design/06-testing-and-verification.md`.
