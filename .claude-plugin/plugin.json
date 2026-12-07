@@ -1,0 +1,55 @@
+{
+  "name": "financial-planner",
+  "displayName": "Financial Planner",
+  "version": "0.1.0",
+  "description": "Strictly read-only personal wealth planner: VPN-safe broker, EU PSD2/XS2A & US bank sync, linked Google Drive statements, portfolio benchmarks, tax-loss harvesting, real estate, and retirement drawdown.",
+  "author": {
+    "name": "Karl Hiramoto",
+    "url": "https://github.com/karlhiramoto"
+  },
+  "homepage": "https://github.com/karlhiramoto/financial-planner",
+  "repository": "https://github.com/karlhiramoto/financial-planner",
+  "license": "MIT",
+  "keywords": ["finance", "portfolio", "net-worth", "tax", "retirement", "read-only"],
+  "mcpServers": {
+    "planner": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${CLAUDE_PLUGIN_ROOT}/server",
+        "run",
+        "financial-planner-mcp",
+        "--host-mode",
+        "claude-code"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(mcp__.*|Bash|PowerShell|Monitor)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --quiet --no-config --offline --no-sync --directory \"${CLAUDE_PLUGIN_ROOT}/server\" python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/readonly_guard.py\" --format claude",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --quiet --no-config --offline --no-sync --directory \"${CLAUDE_PLUGIN_ROOT}/server\" python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/session_rules.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

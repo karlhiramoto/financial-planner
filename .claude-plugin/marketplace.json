@@ -1,0 +1,17 @@
+{
+  "name": "financial-planner",
+  "owner": {
+    "name": "Karl Hiramoto",
+    "url": "https://github.com/karlhiramoto"
+  },
+  "metadata": {
+    "description": "Local marketplace for the strictly read-only Financial Planner personal wealth plugin."
+  },
+  "plugins": [
+    {
+      "name": "financial-planner",
+      "source": "./",
+      "description": "Strictly read-only personal wealth planner with deterministic portfolio, tax, real estate, and retirement analytics."
+    }
+  ]
+}

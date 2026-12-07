@@ -348,6 +348,55 @@ def test_fails_closed_on_unparseable_app_export_backup_args() -> None:
     assert res["decision"] == "force_ask"
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "tool_args", "expected_decision"),
+    [
+        ("import_database_backup ", {"backup_path": "backups/b.zip"}, "force_ask"),
+        ("import_database_backup:v1", {"backup_path": "backups/b.zip"}, "force_ask"),
+        ("import_database_backup__v1", {"backup_path": "backups/b.zip"}, "force_ask"),
+        (
+            "app_export_backup ",
+            {"include_encrypted_credentials": True, "passphrase": "secret"},
+            "deny",
+        ),
+        (
+            "app_export_backup:v1",
+            {"include_encrypted_credentials": True, "passphrase": "secret"},
+            "deny",
+        ),
+        (
+            "foo__app_export_backup",
+            {"include_encrypted_credentials": True, "passphrase": "secret"},
+            "deny",
+        ),
+        (
+            "app_import_backup:v1",
+            {"backup_path": "enc.zip", "credentials_only": True},
+            "deny",
+        ),
+    ],
+)
+def test_padded_or_colon_qualified_backup_tools_do_not_bypass_gates(
+    tool_name: str,
+    tool_args: dict,
+    expected_decision: str,
+) -> None:
+    res = run_guard(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "financial-planner_planner",
+                    "ToolName": tool_name,
+                    "Arguments": tool_args,
+                },
+            },
+        }
+    )
+    assert res["decision"] == expected_decision
+
+
 def test_handles_utf8_non_ascii_payload_on_windows() -> None:
     payload = {
         "hookEventName": "PreToolUse",

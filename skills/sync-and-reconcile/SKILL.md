@@ -34,20 +34,20 @@ Always call `get_connections_status` before triggering any remote sync:
 Use this **only** when the user wants to migrate existing Net Worth or TMOAP-style Google Spreadsheets into the local SQLite ledger:
 
 1. Never hardcode or commit spreadsheet IDs into the repository.
-2. Export spreadsheet tabs strictly via `gsheets readonly` to temporary local files inside `${PLUGIN_DATA}/imports/bootstrap/` (never `gsheets mutate`; `import_sheets_bootstrap` confines reads strictly to `${PLUGIN_DATA}/imports/`):
+2. Export spreadsheet tabs strictly via `gsheets readonly` to temporary local files inside `<imports_dir>/bootstrap/` (never `gsheets mutate`; `import_sheets_bootstrap` confines reads strictly to `<imports_dir>/`):
    - `gsheets readonly read <NET_WORTH_ID> "'Totals'!A1:M100" --json` → `totals.json`
    - `gsheets readonly read <TMOAP_ID> "'Your Portfolio Holdings'!A1:T120" --json` → `holdings.json`
    - `gsheets readonly read <TMOAP_ID> "'Setup'!A1:E200" --json` → `setup.json` *(optional; imports sync-safe ticker → investment category overrides into `ticker_categories`)*
    - `gsheets readonly read <TMOAP_ID> "'Re-Balancing'!A1:P45" --json` → `rebalancing.json` *(optional; also works standalone and syncs imported target weights back into `profile.yaml`)*
-3. Call `import_sheets_bootstrap(net_worth_json_path=..., tmoap_json_path=..., setup_json_path=..., rebalancing_json_path=..., dedup_tickers=[...])` with any non-empty subset of those files to import historical net worth snapshots, holdings, sync-safe ticker category overrides, and/or target allocation weights into `${PLUGIN_DATA}/ledger.db`.
+3. Call `import_sheets_bootstrap(net_worth_json_path=..., tmoap_json_path=..., setup_json_path=..., rebalancing_json_path=..., dedup_tickers=[...])` with any non-empty subset of those files to import historical net worth snapshots, holdings, sync-safe ticker category overrides, and/or target allocation weights into the local SQLite ledger.
 4. Verify with `get_net_worth_summary` (and `analyze_rebalancing` when holdings/categories/targets were imported) and confirm zero double-counting across `dedup_group` accounts. Once migrated, remind the user that the spreadsheets are no longer required for day-to-day planning.
 
 ## 4. Portable Backups, Migration to Another Computer & Key Setup
 
 1. **Exporting via Chat (Strictly Secret-Free):**
-   - Call `export_database_backup(scope="full" | "connections_config", label=...)` to write a checksummed `.zip` archive into `${PLUGIN_DATA}/backups/`.
+   - Call `export_database_backup(scope="full" | "connections_config", label=...)` to write a checksummed `.zip` archive into the `backups/` folder of the planner's private data directory.
    - Never ask for a passphrase or API keys in chat. If the user wants an optional passphrase-encrypted keyring bundle (`credentials.enc`), direct them to the **Connections → Database Backup, Export & Import** panel in the Financial Planner dashboard UI (which bypasses chat).
 2. **Inspecting & Importing on Another Computer:**
-   - Call `inspect_database_backup()` (no args) to list available `.zip` / raw `.db` backups in `${PLUGIN_DATA}/backups/` and `imports/`, or `inspect_database_backup(backup_path=...)` to preview schema upgrades (`v0`..`v5` → `v6`), warnings, and the live **Required Keys Setup Checklist** compared against the target computer's OS Keyring.
+   - Call `inspect_database_backup()` (no args) to list available `.zip` / raw `.db` backups in the data directory's `backups/` and `imports/` folders, or `inspect_database_backup(backup_path=...)` to preview schema upgrades (`v0`..`v5` → `v6`), warnings, and the live **Required Keys Setup Checklist** compared against the target computer's OS Keyring.
    - Call `import_database_backup(backup_path=..., import_mode="full" | "connections_only", confirm_replace=True)` only after reviewing the preview with the user (`hooks/readonly_guard.py` enforces `force_ask` host confirmation). Full imports automatically save a `pre-import-*.zip` safety snapshot before replacing `ledger.db` and `profile.yaml`.
    - After import, report every missing key (`secret_id:field`) and interactive OAuth/SCA/Plaid Link step from `credential_setup_checklist`, and direct the user to the **Connections** tab to enter keys or unlock any `credentials.enc` bundle securely.

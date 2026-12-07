@@ -20,8 +20,8 @@ description: >-
 ## Procedure
 1. **Run Seeded Retirement Drawdown Simulation:**
    - Call `simulate_retirement_drawdown(retirement_age=<age>, life_expectancy=<age>, annual_spend_usd=<usd>, annual_spend_eur=<eur>, strategy=<guardrails|fixed_real|vpw>, runs=2000, seed=42, fx_stress_pct=<pct>)`.
-2. **Open Interactive Planning & Drawdown View:**
-   - Call `open_financial_dashboard(tab="planning")` so the user can inspect the Monte Carlo percentile fan chart, yearly cash-flow bridge (with rental mortgage payoff step-ups and RMDs), and historical stress table side-by-side.
+2. **Open Interactive Planning & Drawdown View (Antigravity only):**
+   - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="planning")` so the user can inspect the Monte Carlo percentile fan chart, yearly cash-flow bridge (with rental mortgage payoff step-ups and RMDs), and historical stress table side-by-side.
 
 ## Presenting Structured Findings
 - **Headline Readiness Metrics:** Success Probability %, starting portfolio at retirement, initial withdrawal rate %, and p10 / Median (p50) / p90 ending balances at life expectancy.

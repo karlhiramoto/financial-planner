@@ -17,6 +17,7 @@
   }
   ```
 - **Rule:** All arguments on `open_financial_dashboard` MUST be optional because Antigravity entrypoint launches invoke the tool with `{}`.
+- **Host Modes (`create_server(host_mode=...)` / `financial-planner-mcp --host-mode`):** `"antigravity"` (default) registers every tool in §2.1 and §2.2 plus the `ui://financial-planner/dashboard.html` resource and `DASHBOARD_META`. `"claude-code"` (set by `.claude-plugin/plugin.json`) registers only the §2.1 model-facing tools, **skips every §2.2 `app_*` tool and the unrenderable `ui://` resource**, omits `DASHBOARD_META` on `open_financial_dashboard`, bounds `open_financial_dashboard(tab="accounts")` to `holdings_limit_per_account=25`, and returns chat-accurate summary text noting the interactive dashboard is Antigravity-only: Claude Code does not render MCP Apps and would otherwise expose `visibility: ["app"]` tools (including `app_store_credential`) as ordinary tools. Any other value raises `ValueError` (`argparse` rejects it at the CLI). Verified by `tests/test_host_mode.py`.
 - **1 MiB Trajectory Cap Rule:** Model-facing tools return compact human-readable `content` + concise `structuredContent` summary (`< 200 KB`). Full historical time-series, transaction tables, and document lists are fetched by the UI via `visibility: ["app"]` tools (`app_*`).
 
 ## 2. Complete MCP Tool Catalog

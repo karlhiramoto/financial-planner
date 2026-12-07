@@ -21,9 +21,9 @@ description: >-
 1. **Run Deterministic Real Estate Summary:**
    - Call `get_real_estate_summary(property_id=<id_or_none>, currency=<USD|EUR>, period=<"TTM"|"YTD"|"YYYY"|"ALL">)`.
 2. **Manage Local Real Estate Records (When User Requests Setup/Edits):**
-   - Use `manage_real_estate_asset(action="upsert_portal"|"upsert_property"|"upsert_mortgage"|"record_ledger_entries", payload={...})` to privately save property metadata, 1-to-many PM/Mortgage/HOA portals, masked `loan_suffix` mortgages, and verified HOA/mortgage ledger entries in `${PLUGIN_DATA}/ledger.db` (never in git).
-3. **Open Interactive Real Estate View:**
-   - Call `open_financial_dashboard(tab="real_estate", currency=<USD|EUR>)` so the user can inspect primary residence cards, rental KPIs, period selector (`TTM`/`YTD`/`YYYY`/`ALL`), portals, expense breakdown, multi-year Schedule E rollups, mortgage payoff timelines, and clickable Google Drive PDF provenance badges side-by-side.
+   - Use `manage_real_estate_asset(action="upsert_portal"|"upsert_property"|"upsert_mortgage"|"record_ledger_entries", payload={...})` to privately save property metadata, 1-to-many PM/Mortgage/HOA portals, masked `loan_suffix` mortgages, and verified HOA/mortgage ledger entries in the local SQLite ledger (never in git).
+3. **Open Interactive Real Estate View (Antigravity only):**
+   - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="real_estate", currency=<USD|EUR>)` so the user can inspect primary residence cards, rental KPIs, period selector (`TTM`/`YTD`/`YYYY`/`ALL`), portals, expense breakdown, multi-year Schedule E rollups, mortgage payoff timelines, and clickable Google Drive PDF provenance badges side-by-side.
 
 ## Presenting Structured Findings
 - **Portfolio Snapshot:** Total Real Estate Value, Total Mortgage Debt, Primary Residence Equity, Rental Equity, Total Rental Annual NOI, Portfolio Cap Rate %, Annual Net Cash Flow, Portfolio ROE %, and Total Return ROE % (including principal paydown).

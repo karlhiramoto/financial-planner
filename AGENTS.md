@@ -1,6 +1,6 @@
 # Financial Planner — Master Rebuild & Contributor Guide (`AGENTS.md`)
 
-> **Authority & Scope:** This root `AGENTS.md` and the specifications in [`design/`](./design/) are the **complete, authoritative blueprint** for the `financial-planner` Antigravity plugin. An engineer or AI agent with no prior context MUST be able to rebuild the entire application from scratch solely from this file and `design/00`–`06`.
+> **Authority & Scope:** This root `AGENTS.md` and the specifications in [`design/`](./design/) are the **complete, authoritative blueprint** for the `financial-planner` Antigravity plugin (also packaged for Claude Code via `.claude-plugin/`). An engineer or AI agent with no prior context MUST be able to rebuild the entire application from scratch solely from this file and `design/00`–`06`.
 >
 > **Separation from Runtime Plugin Rules:** [`rules/AGENTS.md`](./rules/AGENTS.md) is loaded globally by Antigravity whenever the plugin is enabled and contains **only lean runtime advisor guardrails** (strictly under 6 KB). Do NOT copy engineering build docs into `rules/AGENTS.md`. Keep both `AGENTS.md` and `rules/AGENTS.md` strictly under Antigravity's 24 KB per-file rule cap.
 
@@ -48,12 +48,14 @@ financial-planner/
 ├── .github/workflows/          # GitHub Actions CI (`ci.yml`) & Claude Code Review (`claude-code-review.yml`)
 ├── rebuild.py                  # Cross-platform setup & post-pull rebuild script (Windows/macOS/Linux)
 ├── design/                     # Complete clean-room rebuild specs (00..06)
+├── .claude-plugin/             # Claude Code manifest + marketplace (inline MCP server & hooks; see design/00 §2.5)
 ├── plugin.json                 # Antigravity plugin manifest (name, logo, 3 suggestedPrompts)
 ├── mcp_config.json             # Local stdio MCP server launcher (uses ${PLUGIN_ROOT}, ${PLUGIN_DATA})
 ├── hooks.json                  # PreToolUse safety gate wiring
 ├── assets/logo.svg             # 128x128+ square icon with ~10% margin
 ├── rules/AGENTS.md             # Lean global runtime advisor guardrails (<= 6 KB)
-├── hooks/readonly_guard.py     # Deterministic PreToolUse safety gate script
+├── hooks/readonly_guard.py     # Deterministic PreToolUse safety gate (Antigravity default; `--format claude`)
+├── hooks/session_rules.py      # Claude Code SessionStart hook injecting rules/AGENTS.md
 ├── skills/<skill>/SKILL.md     # Progressive-disclosure advisor & sync workflows
 ├── server/                     # Python 3.10+ FastMCP server, SQLite ledger, connectors, engines, pytest suite
 └── ui/                         # React + Vite + @modelcontextprotocol/ext-apps single-file MCP App + vitest suite

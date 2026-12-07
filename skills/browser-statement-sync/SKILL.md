@@ -15,15 +15,15 @@ Use this workflow when a financial institution has no read-only API or official 
 
 ## Procedure
 1. **Identify Target Portal & Imports Folder:**
-   - Call `get_connections_status()` to look up the institution's configured `portal_url`, `country_group`, and `${PLUGIN_DATA}/imports` path (`imports_dir`).
+   - Call `get_connections_status()` to look up the institution's configured `portal_url`, `country_group`, and `imports_dir` path.
    - Confirm VPN alignment if `require_vpn_match` is enabled.
 2. **Human Login & MFA Hand-Off:**
-   - Open `portal_url` in the browser (or let the user open it via the **Portal** button in the Connections tab).
+   - Open `portal_url` in the browser (or, in Antigravity, let the user open it via the **Portal** button in the Connections tab).
    - Pause and let the user sign in, complete 2FA/MFA, and solve any bot verification manually.
 3. **Export Read-Only Statements:**
    - Once the user confirms they are logged in, guide or navigate strictly to the **Statements / Positions / Export** page.
    - Prefer machine-readable formats in priority order: **OFX / QFX** → **CSV** (Holdings & Transactions) → **PDF** (Monthly Statement).
-   - Save downloaded files into `${PLUGIN_DATA}/imports/manual/<institution_id>/`.
+   - Save downloaded files into `<imports_dir>/manual/<institution_id>/`.
 4. **Deduplicated Local Ingestion:**
    - Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
    - Report how many holdings/transactions were parsed, skipped as duplicates, or queued in `needs_review`.
@@ -38,7 +38,7 @@ Use this workflow when a financial institution has no read-only API or official 
   2. Next to **Transaction History**, click **Download** (*Download Account Activity*; supports up to 18 months — older statements live under **Statements**).
   3. Set **Select File Format** → **Quicken** (downloads `.qfx`, which includes both `<LEDGERBAL>` account balance and `<STMTTRN>` transactions) and **Date Range** → **90 days** (or `30`/`60`/`120` days, `Custom`, or `All available dates`), then click **Download**.
   4. Return to **Snapshot** / **Accounts** and repeat for each additional account.
-- **Save & Ingest:** Ally names every export `transactions.qfx` (`transactions_1.qfx`, etc.), so move/rename each file with an account label and date (e.g., `ally_spending_YYYY-MM-DD.qfx`, `ally_savings_YYYY-MM-DD.qfx`) inside `${PLUGIN_DATA}/imports/manual/<institution_id>/` before calling `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
+- **Save & Ingest:** Ally names every export `transactions.qfx` (`transactions_1.qfx`, etc.), so move/rename each file with an account label and date (e.g., `ally_spending_YYYY-MM-DD.qfx`, `ally_savings_YYYY-MM-DD.qfx`) inside `<imports_dir>/manual/<institution_id>/` before calling `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
 
 ### Charles Schwab (Positions CSV, Transaction History CSV & Statements)
 - **Portal & VPN:** Set `country_group: "US"` (`https://client.schwab.com/retail/accounts/statements/`). Confirm a US VPN is active before navigating, then pause for manual sign-in, passkey/MFA, and any security check.
@@ -47,7 +47,7 @@ Use this workflow when a financial institution has no read-only API or official 
   2. Navigate strictly read-only to **Accounts → Positions → Export** to download the Positions CSV **per account** (avoid `"All-Accounts"` when mixing taxable and IRA/Roth accounts so each account preserves its own `tax_bucket`; exports include `"Symbol"`, `"Qty (Quantity)"`, `"Mkt Val (Market Value)"`, `"Cost Basis"`, `"Cash & Cash Investments"`).
   3. Navigate to **Accounts → History → Export → CSV** for brokerage transaction history (`"Date"`, `"Action"`, `"Symbol"`, `"Amount"`).
   4. If an **Equity Award Center** account is present (vested shares/cash not included in standard Positions CSV), inspect **Equity Today / Equity Details** (read-only) and download the latest statement PDF under **Statements & Tax Forms** for `needs_review` confirmation via `record_parsed_statement(...)`.
-- **Save & Ingest:** Move downloaded files into `${PLUGIN_DATA}/imports/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.
+- **Save & Ingest:** Move downloaded files into `<imports_dir>/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.
 
 ### ClickTrade / ClickTrader (Positions CSV, Audit Balance XLSX & Transactions XLSX)
 - **Portal & VPN:** Set `country_group: "ES"` (`https://www.clicktrade.es/`). Confirm a Spain (`ES`) connection/VPN if needed, then pause for manual sign-in and any 2FA/security check until ClickTrader loads.
@@ -58,14 +58,14 @@ Use this workflow when a financial institution has no read-only API or official 
      - **Account Cash Balance XLSX:** Click **Informes históricos (`Historical Reports`) → Informe: `Informe de auditoria` (`Audit Request`) → Excel** for the latest available date. Exports `AuditRequest_*.xlsx` containing the exact cash balance (`Dinero en efectivo`) omitted from the Positions CSV.
      - **YTD Transactions XLSX:** Open the **Transacciones (`Transactions`)** subtab (default `Año hasta la fecha` / YTD), wait for rows to load, click **Exportar (`Export`) → Excel** (`Transactions_*.xlsx`; the parser reads the primary `Transacciones`/`Transactions` summary sheet and strips IBAN/owner columns).
      - *(Optional)* Download **Informe de la cartera (`Portfolio Report`)** PDF as a read-only archive; omit overlapping secondary reports (`AggregatedAmounts`, `ShareDividends`, `ClosedPositions`) from the ingest folder to avoid extra `needs_review` items.
-- **Save & Ingest:** Move `Posiciones_*.csv`, `AuditRequest_*.xlsx`, and `Transactions_*.xlsx` into `${PLUGIN_DATA}/imports/manual/clicktrade/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/clicktrade")`.
+- **Save & Ingest:** Move `Posiciones_*.csv`, `AuditRequest_*.xlsx`, and `Transactions_*.xlsx` into `<imports_dir>/manual/clicktrade/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/clicktrade")`.
 
 ### AppFolio Owner Portal (`https://<manager>.appfolio.com/oportal/users/log_in`)
 - **Portal & VPN:** Configure a `property_manager` portal with `platform: "appfolio"`, `parser_hint: "appfolio_pdf"`, `country_group: "US"` in the Real Estate tab (or via `manage_real_estate_asset(action="upsert_portal", ...)`). Confirm US VPN before opening the portal, then pause for manual owner sign-in and 2FA/MFA.
 - **Read-Only Export:**
   1. Navigate strictly read-only to **Statements** / **Owner Statements** and **Reports** (never click Contribute Funds, Pay, or Bank Account Settings).
   2. Download monthly **Owner Statement** PDFs across the desired multi-year history (plus any annual **Income Statement / Cash Flow** CSV export if available).
-  3. Rename/save files cleanly with month prefixes (e.g. `YYYY-MM_owner_statement.pdf`) inside `${PLUGIN_DATA}/imports/manual/<portal_id>/`.
+  3. Rename/save files cleanly with month prefixes (e.g. `YYYY-MM_owner_statement.pdf`) inside `<imports_dir>/manual/<portal_id>/`.
 - **Save & Ingest:** Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. The parser verifies the reserve balance equation (`beginning + owner_contribution + rent - expenses - draw == ending`), flags any checksum discrepancy as a warning (`checksum_verified=False`), and queues any unmatched property into `needs_review`.
 
 ### Propertyware Owner Portal (`https://app.propertyware.com/pw/index.html#/login/owner/<manager>`)
@@ -74,18 +74,18 @@ Use this workflow when a financial institution has no read-only API or official 
   1. Confirm US VPN, open the portal URL, and pause for manual sign-in / MFA until the Owner Portal loads.
   2. Navigate strictly read-only to **Statements** / **Documents** / **My Account → Statements**.
   3. Download monthly **Owner Statement Detail** PDFs (either consolidated multi-property PDFs or per-property PDFs) and/or **Owner Ledger / Income Statement CSV** exports for the target multi-year window.
-- **Save & Ingest:** Save into `${PLUGIN_DATA}/imports/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Consolidated PDFs automatically split per property section; any unmatched section routes safely to `needs_review` for explicit confirmation via `record_parsed_statement(...)`.
+- **Save & Ingest:** Save into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Consolidated PDFs automatically split per property section; any unmatched section routes safely to `needs_review` for explicit confirmation via `record_parsed_statement(...)`.
 
 ### Mortgage Servicer Portals (Monthly Billing Statements, Payment History CSV & Year-End 1098)
-- **Portal & VPN:** Save a `mortgage_servicer` portal (`parser_hint: "mortgage_pdf"`) and link each mortgage row (`portal_id`, masked `loan_suffix` last-4 digits) in the Real Estate tab. Confirm VPN matches `country_group`, then pause for manual sign-in / MFA.
+- **Portal & VPN:** Save a `mortgage_servicer` portal (`parser_hint: "mortgage_pdf"`) and link each mortgage row (`portal_id`, masked `loan_suffix` last-4 digits) in the Real Estate tab (or via `manage_real_estate_asset(action="upsert_portal", ...)` / `action="upsert_mortgage"`). Confirm VPN matches `country_group`, then pause for manual sign-in / MFA.
 - **Read-Only Export:**
   1. Navigate strictly read-only to **Statements / Documents**, **Payment History / Activity**, and **Tax Documents** (NEVER click Make a Payment, AutoPay, or Escrow Settings).
   2. Prefer downloading the multi-year **Payment History CSV** (containing Date, Total Payment, Principal, Interest, Escrow, and Ending Principal Balance) alongside recent **Monthly Mortgage Statement PDFs** and annual **Form 1098 PDFs**.
-- **Save & Ingest:** Save into `${PLUGIN_DATA}/imports/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Historical statements never overwrite newer mortgage balances (monotonic `balance_as_of` guard) while still recording full multi-year `mortgage_payment` P/I/Escrow ledger history.
+- **Save & Ingest:** Save into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Historical statements never overwrite newer mortgage balances (monotonic `balance_as_of` guard) while still recording full multi-year `mortgage_payment` P/I/Escrow ledger history.
 
 ### HOA Owner Portals (Account Ledger CSV & Assessment Statements)
 - **Portal & VPN:** Save an `hoa` portal (`parser_hint: "hoa_statement"`) and link the property (`hoa_portal_id`, `hoa_paid_by: "owner_direct"`, `hoa_billing_frequency`). Pause for manual sign-in / MFA.
 - **Read-Only Export:**
   1. Navigate strictly read-only to **Account History / Ledger**, **Statements**, or **Billing History** (NEVER click Make a Payment or Auto-Draft).
   2. Export the multi-year **Account Ledger CSV** (preferred) or download **Assessment / Statement PDFs**.
-- **Save & Ingest:** Save into `${PLUGIN_DATA}/imports/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. The HOA CSV parser deduplicates paired Charge + Payment rows so dues are never double-counted and classifies special assessments separately as `hoa_assessment`.
+- **Save & Ingest:** Save into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. The HOA CSV parser deduplicates paired Charge + Payment rows so dues are never double-counted and classifies special assessments separately as `hoa_assessment`.

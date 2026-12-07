@@ -1,3 +1,4 @@
 # Ensure executable Python CLI scripts always check out with Unix LF endings across Windows/macOS/Linux
 rebuild.py text eol=lf
 hooks/readonly_guard.py text eol=lf
+hooks/session_rules.py text eol=lf
