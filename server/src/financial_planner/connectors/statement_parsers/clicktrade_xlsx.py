@@ -34,20 +34,24 @@ from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
 from ..market_data import normalize_ticker_for_yahoo
-from .broker_csv_ofx import (
+from ._common import (
+    _PLACEHOLDER_CELL_VALUES,
+    ISO_DATE_RE,
     _MONTH_ABBR_TO_NUM,
     EU_THOUSANDS_DECIMAL_RE,
     SHORT_EU_COMMA_RE,
     US_THOUSANDS_RE,
+    _strip_bounded_edge_currency,
+    normalize_date_str,
+)
+from .broker_csv_ofx import (
     _ensure_import_account,
     _extract_clicktrade_currency_tag,
     _first_header,
     _normalize_header_name,
-    _strip_bounded_edge_currency,
     extract_statement_date_from_filename,
     format_clicktrade_account_name,
     mask_clicktrade_account_id,
-    normalize_date_str,
     resolve_clicktrade_institution_id,
 )
 
@@ -83,7 +87,6 @@ _ANCHORED_STANDARD_DATE_RE = re.compile(
     r"^(?:(?:19|20)\d{2}(?:[-/]\d{1,2}[-/]\d{1,2}|\d{4})|\d{1,2}[/-]\d{1,2}[/-](?:19|20)\d{2})"
     r"(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:Z)?)?$"
 )
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SCIENTIFIC_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$")
 _PLAIN_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 _EU_THOUSANDS_INT_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
@@ -106,7 +109,6 @@ _DETAIL_SHEET_NAMES: frozenset[str] = frozenset({"bookings", "reservas", "_trans
 _SUMMARY_ACCOUNT_LABELS: frozenset[str] = frozenset(
     {"total", "totals", "totales", "total general", "grand total", "subtotal", "summary", "resumen"}
 )
-_PLACEHOLDER_CELL_VALUES: frozenset[str] = frozenset({"", "-", "--", "–", "—", "n/a", "none"})
 
 
 def _local_name(tag: str) -> str:
@@ -415,7 +417,7 @@ def _iter_xlsx_sheets_lazy(path: Path) -> Generator[tuple[bool, str, list[list[s
 
 
 def _validate_iso_calendar_date(iso_str: str) -> str | None:
-    if not _ISO_DATE_RE.match(iso_str):
+    if not ISO_DATE_RE.match(iso_str):
         return None
     try:
         return date.fromisoformat(iso_str).isoformat()

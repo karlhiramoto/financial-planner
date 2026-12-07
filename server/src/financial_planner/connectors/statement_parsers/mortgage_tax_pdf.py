@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, normalize_loan_suffix
-from .broker_csv_ofx import normalize_date_str, parse_number
+from ._common import normalize_date_str, parse_number
 
 MAX_PDF_PAGES = 25
 MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MiB DoS cap before opening with pdfplumber
