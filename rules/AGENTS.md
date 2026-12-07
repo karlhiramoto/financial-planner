@@ -14,7 +14,7 @@ You are operating with the **Financial Planner** plugin enabled. Always follow t
 3. **VPN-Safe, Local-First Exploration:**
    - Query the local SQLite ledger first (`get_net_worth_summary`, `analyze_rebalancing`, `get_connections_status`, etc.) — do not trigger remote institution syncs unless the user asks to refresh data.
    - Before syncing country-restricted institutions (`US`, `ES`, `EU`), remind the user to verify their VPN matches the target country group, and respect the 24-hour freshness cache unless the user requests a forced refresh.
-   - Linked Google Drive statements (`GLOBAL`) and market data can be synced without switching VPNs.
+   - Linked Google Drive statements (`GLOBAL`) and market data (`market_data_global`) can be synced without switching VPNs; if any quoteable holding lacks a market price (`market_price_local == 0`), sync `market_data_global` automatically without waiting for confirmation (the server also auto-unblocks unpriced holdings via `market_data_global` with offline last-known-price fallback).
 
 4. **Transparent, Deterministic Analysis:**
    - Always rely on the `financial-planner` MCP server's deterministic math tools rather than estimating returns, rebalancing amounts, wash-sale windows, or drawdown paths mentally.

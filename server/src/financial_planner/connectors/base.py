@@ -181,6 +181,12 @@ class SyncOrchestrator:
             scope_type = "country"
             scope_value = "GLOBAL"
 
+        # Run non-market_data institutions first so `market_data_global` prices any freshly synced
+        # holdings when both are requested together (e.g., institution_ids=["robinhood", "market_data_global"]).
+        targets = [t for t in targets if t["connector_type"] != "market_data"] + [
+            t for t in targets if t["connector_type"] == "market_data"
+        ]
+
         detected_country: str | None = None
         needs_ip_check = (
             self.profile.ip_preflight_enabled
@@ -193,6 +199,10 @@ class SyncOrchestrator:
         results: list[SyncResult] = []
         blocked_any_vpn = False
         had_errors = False
+        market_data_synced_ok = False
+        market_data_attempted_ids: set[str] = set()
+        market_data_result_idx: dict[str, int] = {}
+        pre_sync_prices = self.repo.snapshot_known_holding_prices()
 
         for inst in targets:
             inst_id = inst["id"]
@@ -203,6 +213,8 @@ class SyncOrchestrator:
                     warnings=[f"Synced within last {inst['sync_cadence_hours']}h; pass force=True to refresh."],
                     synced_at=inst.get("last_synced_at") or utc_now_iso(),
                 )
+                if inst["connector_type"] == "market_data":
+                    market_data_result_idx[inst_id] = len(results)
                 results.append(res)
                 continue
 
@@ -236,7 +248,12 @@ class SyncOrchestrator:
                 continue
 
             try:
-                res = await connector.sync(inst, self.repo, force=force)
+                if inst["connector_type"] == "market_data":
+                    market_data_attempted_ids.add(inst_id)
+                if inst["connector_type"] == "market_data" and hasattr(connector, "resolve_unpriced_holdings"):
+                    res = await connector.sync(inst, self.repo, force=force, fallback_prices=pre_sync_prices)  # type: ignore[call-arg]
+                else:
+                    res = await connector.sync(inst, self.repo, force=force)
                 safe_err = redact_secrets(res.error)
                 if safe_err != res.error:
                     res = res.model_copy(update={"error": safe_err})
@@ -248,12 +265,208 @@ class SyncOrchestrator:
                 )
                 if res.status == "error":
                     had_errors = True
+                elif res.status == "ok" and inst["connector_type"] == "market_data":
+                    market_data_synced_ok = True
+                if inst["connector_type"] == "market_data":
+                    market_data_result_idx[inst_id] = len(results)
                 results.append(res)
             except Exception as exc:  # noqa: BLE001
                 had_errors = True
                 err_msg = redact_secrets(f"{type(exc).__name__}: {exc}") or "Sync error"
                 self.repo.update_institution_sync_state(inst_id, status="error", error=err_msg)
+                if inst["connector_type"] == "market_data":
+                    market_data_result_idx[inst_id] = len(results)
                 results.append(SyncResult(institution_id=inst_id, status="error", error=err_msg))
+
+        # Auto-unblock unpriced holdings in institutions that actually synced `ok` via
+        # `market_data_global` (GLOBAL, no VPN) or offline last-known-price fallback.
+        synced_inst_ids = {r.institution_id for r in results if r.status == "ok"}
+        if synced_inst_ids and not market_data_synced_ok:
+            from .market_data import (  # noqa: PLC0415
+                apply_last_known_price_fallback,
+                is_market_quoteable_holding,
+                is_unpriced_holding,
+            )
+
+            unpriced = [
+                h
+                for h in self.repo.list_latest_holdings(primary_only=False)
+                if str(h.get("institution_id") or "") in synced_inst_ids and is_unpriced_holding(h)
+            ]
+            if unpriced:
+                has_quoteable = any(is_market_quoteable_holding(h) for h in unpriced)
+                all_insts = self.repo.list_institutions(enabled_only=False)
+                md_inst = next(
+                    (i for i in all_insts if i["id"] == "market_data_global"),
+                    next((i for i in all_insts if i["connector_type"] == "market_data"), None),
+                )
+                md_connector = self.connectors.get("market_data")
+                md_id_opt = str(md_inst["id"]) if md_inst else None
+                md_already_attempted = bool(md_id_opt and md_id_opt in market_data_attempted_ids)
+
+                def _store_md_result(mid: str, res_obj: SyncResult) -> None:
+                    if mid in market_data_result_idx:
+                        results[market_data_result_idx[mid]] = res_obj
+                    else:
+                        market_data_result_idx[mid] = len(results)
+                        results.append(res_obj)
+
+                if (
+                    has_quoteable
+                    and md_inst
+                    and md_id_opt
+                    and not md_already_attempted
+                    and bool(md_inst.get("enabled", True))
+                    and md_connector is not None
+                ):
+                    md_id = md_id_opt
+                    try:
+                        md_is_fresh = self.repo.is_institution_fresh(md_inst, now=ref_now)
+                        if not md_is_fresh:
+                            if hasattr(md_connector, "resolve_unpriced_holdings"):
+                                md_res = await md_connector.sync(
+                                    md_inst, self.repo, force=True, fallback_prices=pre_sync_prices  # type: ignore[call-arg]
+                                )
+                            else:
+                                md_res = await md_connector.sync(md_inst, self.repo, force=True)
+                            safe_err = redact_secrets(md_res.error)
+                            safe_warns = [redact_secrets(w) or w for w in md_res.warnings]
+                            md_res = md_res.model_copy(update={"error": safe_err, "warnings": safe_warns})
+                            self.repo.update_institution_sync_state(
+                                md_id,
+                                status=md_res.status,
+                                synced_at=md_res.synced_at if md_res.status == "ok" else None,
+                                error=md_res.error,
+                            )
+                        elif hasattr(md_connector, "resolve_unpriced_holdings"):
+                            md_res = await md_connector.resolve_unpriced_holdings(
+                                md_inst,
+                                self.repo,
+                                unpriced_holdings=unpriced,
+                                fallback_prices=pre_sync_prices,
+                            )
+                            md_res = md_res.model_copy(
+                                update={
+                                    "error": redact_secrets(md_res.error),
+                                    "warnings": [redact_secrets(w) or w for w in md_res.warnings],
+                                }
+                            )
+                        else:
+                            md_res = await md_connector.sync(md_inst, self.repo, force=True)
+                            md_res = md_res.model_copy(
+                                update={
+                                    "error": redact_secrets(md_res.error),
+                                    "warnings": [redact_secrets(w) or w for w in md_res.warnings],
+                                }
+                            )
+
+                        # Catch any holdings still unpriced after a generic/stub market_data connector
+                        still_unpriced = [
+                            h
+                            for h in self.repo.list_latest_holdings(primary_only=False)
+                            if str(h.get("institution_id") or "") in synced_inst_ids and is_unpriced_holding(h)
+                        ]
+                        if still_unpriced and not hasattr(md_connector, "resolve_unpriced_holdings"):
+                            fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+                                self.repo,
+                                still_unpriced,
+                                pre_snapshot=pre_sync_prices,
+                                reason="market_data_global returned no quote",
+                            )
+                            merged_warnings = list(md_res.warnings)
+                            for w in fb_warnings:
+                                if w not in merged_warnings:
+                                    merged_warnings.append(w)
+                            md_res = md_res.model_copy(
+                                update={
+                                    "holdings_updated": md_res.holdings_updated + fb_updated,
+                                    "warnings": merged_warnings,
+                                }
+                            )
+
+                        if md_res.status == "error":
+                            had_errors = True
+                        _store_md_result(md_id, md_res)
+                    except Exception as exc:  # noqa: BLE001
+                        err_msg = redact_secrets(f"{type(exc).__name__}: {exc}") or "Market data price unblock failed"
+                        fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+                            self.repo,
+                            unpriced,
+                            pre_snapshot=pre_sync_prices,
+                            reason=f"market_data_global error: {err_msg}",
+                        )
+                        if fb_updated > 0:
+                            _store_md_result(
+                                md_id,
+                                SyncResult(
+                                    institution_id=md_id,
+                                    status="ok",
+                                    holdings_updated=fb_updated,
+                                    warnings=[f"market_data_global failed ({err_msg}); applied last known prices.", *fb_warnings],
+                                ),
+                            )
+                        else:
+                            had_errors = True
+                            self.repo.update_institution_sync_state(md_id, status="error", error=err_msg)
+                            _store_md_result(
+                                md_id,
+                                SyncResult(
+                                    institution_id=md_id,
+                                    status="error",
+                                    warnings=fb_warnings,
+                                    error=err_msg,
+                                ),
+                            )
+                else:
+                    reason = (
+                        "non-market holding"
+                        if not has_quoteable
+                        else (
+                            "market_data_global failed earlier in sync"
+                            if md_already_attempted
+                            else (
+                                "market_data_global disabled"
+                                if md_inst and not bool(md_inst.get("enabled", True))
+                                else "market_data_global unavailable"
+                            )
+                        )
+                    )
+                    fb_updated, fb_warnings, fb_by_inst = apply_last_known_price_fallback(
+                        self.repo,
+                        unpriced,
+                        pre_snapshot=pre_sync_prices,
+                        reason=reason,
+                    )
+                    if md_already_attempted and md_id_opt and md_id_opt in market_data_result_idx:
+                        existing_md = results[market_data_result_idx[md_id_opt]]
+                        merged_md_warns = list(existing_md.warnings)
+                        for w in fb_warnings:
+                            if w not in merged_md_warns:
+                                merged_md_warns.append(w)
+                        results[market_data_result_idx[md_id_opt]] = existing_md.model_copy(
+                            update={
+                                "holdings_updated": existing_md.holdings_updated + fb_updated,
+                                "warnings": merged_md_warns,
+                            }
+                        )
+                    elif fb_warnings or fb_updated > 0:
+                        attached: set[str] = set()
+                        for idx, r in enumerate(results):
+                            inst_warns = fb_by_inst.get(r.institution_id)
+                            if inst_warns:
+                                merged = list(r.warnings)
+                                for w in inst_warns:
+                                    if w not in merged:
+                                        merged.append(w)
+                                results[idx] = r.model_copy(update={"warnings": merged})
+                                attached.add(r.institution_id)
+                        unattached = [w for iid, ws in fb_by_inst.items() if iid not in attached for w in ws]
+                        if unattached and results:
+                            merged = list(results[-1].warnings)
+                            for w in unattached:
+                                if w not in merged:
+                                    merged.append(w)
+                            results[-1] = results[-1].model_copy(update={"warnings": merged})
 
         overall = "blocked_vpn" if blocked_any_vpn and not any(r.status == "ok" for r in results) else (
             "partial" if (had_errors or blocked_any_vpn) else "ok"

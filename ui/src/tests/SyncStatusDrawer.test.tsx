@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App, EXPECTED_SERVER_API_VERSION, REQUIRED_APP_TOOLS } from '../App';
 import {
+  SyncStatusDrawer,
   deriveSyncTone,
   formatSyncDuration,
   isManualConnectorType,
@@ -1818,5 +1819,77 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       await Promise.resolve();
     });
     expect(screen.queryByText(/Requested guided browser sync for Fresh Portal in chat/i)).not.toBeInTheDocument();
+  });
+
+  it('renders auto-triggered market_data_global result and fallback warnings inside a country sync response', () => {
+    const session: SyncSessionState = {
+      id: 42,
+      country: 'US',
+      countryLabel: 'United States',
+      force: true,
+      phase: 'completed',
+      ipPreflightEnabled: true,
+      startedAtMs: 1_000,
+      finishedAtMs: 2_500,
+      targets: [
+        {
+          institution_id: 'robinhood',
+          name: 'Robinhood',
+          connector_type: 'robinhood_mcp',
+          require_vpn_match: true,
+          is_fresh_24h: false,
+          has_credentials: true,
+        },
+      ],
+      overallStatus: 'ok',
+      detectedIpCountry: 'US',
+      results: [
+        {
+          institution_id: 'robinhood',
+          status: 'ok',
+          accounts_updated: 3,
+          holdings_updated: 1,
+          transactions_added: 168,
+          documents_ingested: 0,
+          warnings: [],
+          error: null,
+          synced_at: '2026-12-07T09:48:00Z',
+        },
+        {
+          institution_id: 'market_data_global',
+          status: 'ok',
+          accounts_updated: 0,
+          holdings_updated: 1,
+          transactions_added: 0,
+          documents_ingested: 0,
+          warnings: ['VTWO missing market price (Yahoo quote unavailable); fell back to last known price 111.4400 USD from 2026-12-07.'],
+          error: null,
+          synced_at: '2026-12-07T09:48:01Z',
+        },
+      ],
+      errorMessage: null,
+    };
+
+    render(
+      <SyncStatusDrawer
+        session={session}
+        expanded={true}
+        institutionNames={{
+          robinhood: 'Robinhood',
+          market_data_global: 'Daily Market Prices, FX & Benchmarks',
+        }}
+        institutionConnectors={{
+          robinhood: 'robinhood_mcp',
+          market_data_global: 'market_data',
+        }}
+        onToggleExpanded={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    const drawer = screen.getByTestId('sync-status-drawer');
+    expect(drawer).toHaveAttribute('data-sync-tone', 'ok');
+    expect(within(drawer).getByText('Daily Market Prices, FX & Benchmarks')).toBeInTheDocument();
+    expect(within(drawer).getByText(/fell back to last known price 111\.4400 USD/i)).toBeInTheDocument();
   });
 });
