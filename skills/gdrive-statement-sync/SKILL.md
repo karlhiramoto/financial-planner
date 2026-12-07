@@ -22,7 +22,7 @@ Google Drive sync belongs to `country_group = "GLOBAL"` and works safely while t
 
 1. **Discover Linked Folders:**
    Call `get_connections_status(country="GLOBAL")` to retrieve configured `gdrive_folders` (`folder_id`, `label`, `recursive`, `parser_hint`, `last_synced_at`) and the target local import directory path.
-   - If no folders are linked yet, call `open_financial_dashboard(tab="connections")` and invite the user to paste a Google Drive folder URL/ID directly into the **Linked Google Drive Statement Folders** form in the **Connections** tab (stored privately in `${PLUGIN_DATA}/profile.yaml`).
+   - If no folders are linked yet, call `open_financial_dashboard(tab="connections")` and invite the user to paste a Google Drive folder URL/ID directly into the **Linked Google Drive Statement Folders** form in the **Connections** tab (stored privately in the planner's `profile.yaml`, outside git).
 
 2. **Incremental Read-Only Listing via `gdrive readonly`:**
    For each enabled folder:

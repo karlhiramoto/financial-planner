@@ -813,6 +813,11 @@ def test_run_rebuild_workflows_check_only_dry_run_e2e_scope_and_pull_guards(
         if "readonly_guard.py" in " ".join(cmd_list):
             assert stdin_text is not None
             payload = json.loads(stdin_text)
+            if "--format" in cmd_list:
+                if "place_order" not in payload["tool_name"]:
+                    return rebuild.CommandResult(0, stdout="")
+                out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}
+                return rebuild.CommandResult(0, stdout=json.dumps(out))
             decision = "deny" if "place_order" in payload["toolCall"]["name"] else "allow"
             return rebuild.CommandResult(0, stdout=json.dumps({"decision": decision}))
         return rebuild.CommandResult(0)
@@ -1000,6 +1005,16 @@ def test_verify_server_smoke_exercises_real_readonly_guard_and_fails_if_hook_mis
         return rebuild.default_command_runner(cmd, cwd, env, capture, tee, stdin_text)
 
     rebuild.verify_server_smoke(REPO_ROOT, toolchain, dry_run=False, runner=hybrid_runner)
+
+    # A Claude-format guard that emits an explicit `allow` would bypass Claude Code's permission prompt.
+    def allow_emitting_runner(cmd, cwd, env, capture, tee, stdin_text):
+        if "--format" in [str(c) for c in cmd]:
+            out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+            return rebuild.CommandResult(0, stdout=json.dumps(out))
+        return hybrid_runner(cmd, cwd, env, capture, tee, stdin_text)
+
+    with pytest.raises(rebuild.RebuildError, match="print nothing"):
+        rebuild.verify_server_smoke(REPO_ROOT, toolchain, dry_run=False, runner=allow_emitting_runner)
 
     # Missing hooks/readonly_guard.py MUST fail loudly
     repo_no_hook = _make_fake_repo(tmp_path)

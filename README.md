@@ -1,6 +1,6 @@
 # Financial Planner — Antigravity Plugin
 
-An open-source, **strictly read-only**, local-first personal wealth planner plugin for **Google Antigravity**.
+An open-source, **strictly read-only**, local-first personal wealth planner plugin for **Google Antigravity** that also installs in **Claude Code** from the same checkout.
 
 It pairs a local Python MCP server + SQLite ledger with an interactive **Antigravity Side-Pane Dashboard (MCP App)** docked alongside your Antigravity chat window, letting you discuss asset allocation, rebalancing, benchmark performance, tax-loss harvesting, multi-currency spending, real estate, and retirement drawdown while keeping **100% of your financial data private on your machine**.
 
@@ -8,7 +8,7 @@ It pairs a local Python MCP server + SQLite ledger with an interactive **Antigra
 
 1. **Strictly Read-Only (4-Layer Defense-in-Depth):**
    - Protocol/API read-only scopes (IBKR Flex, Enable Banking AIS-only, SimpleFIN, Plaid read-only allowlist, Schwab `GET`-only, read-only tool allowlists for official broker MCP clients).
-   - Deterministic Antigravity `PreToolUse` safety hook (`hooks/readonly_guard.py`) that hard-blocks trade/order/payment/transfer tools and gates `gdrive mutate` / `gsheets mutate`.
+   - Deterministic `PreToolUse` safety hook (Antigravity and Claude Code) (`hooks/readonly_guard.py`) that hard-blocks trade/order/payment/transfer tools and gates `gdrive mutate` / `gsheets mutate`.
    - Zero order-placement or payment-initiation code in the local MCP server.
    - Always-on plugin guardrails (`rules/AGENTS.md`).
 2. **Open-Source Code, Strictly Private Data:**
@@ -92,6 +92,17 @@ Run `python rebuild.py --register` (which safely merges this checkout into `~/.g
 ```
 
 Then open **Financial Planner** from Antigravity's side-pane `+` menu, the left sidebar, or one of the plugin's starter prompts.
+
+### 4. Install in Claude Code (Optional)
+
+The same checkout is also a Claude Code plugin (`.claude-plugin/`). After `python rebuild.py`, add the checkout as a local marketplace and install it:
+
+```bash
+claude plugin marketplace add /path/to/financial-planner
+claude plugin install financial-planner@financial-planner
+```
+
+In Claude Code you get the MCP tools, the skills, the runtime guardrails (injected at session start), and the same read-only `PreToolUse` guard. The interactive dashboard and its `app_*` tools are Antigravity-only for now, and Claude Code keeps its data in the platform user-data directory (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` elsewhere), separate from Antigravity's `${PLUGIN_DATA}`.
 
 ## Documentation & Clean-Room Rebuild Specs
 

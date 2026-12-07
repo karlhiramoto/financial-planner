@@ -21,9 +21,11 @@ The Financial Planner handles sensitive personal wealth data and connects to liv
 - **Plaid (`plaid`):** Pins API calls strictly to canonical origin matching the selected environment (`production.plaid.com` for `production`, `sandbox.plaid.com` for `sandbox`, rejecting any path/query/fragment injection) and Hosted Link URLs to `hosted.plaid.com` / `*.plaid.com`; disables HTTP redirects (`follow_redirects=False`) and enforces an explicit read-only + Link endpoint allowlist (`/link/token/create`, `/link/token/get`, `/item/public_token/exchange`, `/accounts/get`, `/transactions/sync`, `/investments/holdings/get`) with zero `/transfer/*`, `/payment_initiation/*`, `/bank_transfer/*`, `/wallet/transaction/execute`, or `/item/remove` calls.
 - **Google Drive & Google Sheets:** Uses strictly `gdrive readonly` and `gsheets readonly` commands (and `drive.readonly` OAuth scope if standalone mode is used).
 
-### Layer 2 — Deterministic Antigravity `PreToolUse` Hook (`hooks/readonly_guard.py`)
+### Layer 2 — Deterministic `PreToolUse` Hook for Antigravity & Claude Code (`hooks/readonly_guard.py`)
 
-Configured in `hooks.json`:
+One script serves both hosts. `--format antigravity` (the default) speaks the Antigravity contract below; `--format claude` translates Claude Code's payload into the same shape, runs the identical evaluation rules, and translates the decision back (see **Claude Code Adapter** below).
+
+Antigravity: configured in `hooks.json`:
 ```json
 {
   "financial-readonly-guard": {
@@ -80,11 +82,21 @@ Configured in `hooks.json`:
    - If command invokes `curl|wget|invoke-restmethod|invoke-webrequest|python` targeting known broker order or bank payment/transfer endpoints (`api\.ibkr\.com.*/iserver/account/.*/order|api\.schwabapi\.com/trader/v1/accounts/.*/orders|agent\.robinhood\.com.*order|api\.enablebanking\.com.*/payments|(?:production|sandbox|development)\.plaid\.com.*/(?:transfer|payment_initiation|bank_transfer|wallet/transaction/execute|wallet/create|item/remove|item/access_token/invalidate)`) with mutating HTTP methods (`-X\s*(POST|PUT|DELETE)|Method\s*(Post|Put|Delete)|requests\.(post|put|delete)`), return **hard `deny`**.
 4. **Default `allow`:** All other tools (including all `financial-planner` read-only tools, `gsheets readonly`, `gdrive readonly`, standard workspace dev tools) return `{"decision": "allow"}`.
 
+#### Claude Code Adapter (`--format claude`)
+Configured inline in `.claude-plugin/plugin.json` (never `hooks/hooks.json`, which Antigravity warns about), matcher `mcp__.*|Bash|PowerShell|Monitor`, command `python "${CLAUDE_PLUGIN_ROOT}/hooks/readonly_guard.py" --format claude` (Claude Code runs hooks in the user's project directory, so the path must be absolute).
+- **Stdin input (snake_case):** `{"hook_event_name": "PreToolUse", "tool_name": "<name>", "tool_input": {...}, ...}`.
+- **Normalization (`normalize_claude_payload`) into the Antigravity shape before the rules above run:**
+  - `mcp__<server>__<tool>` → `call_mcp_tool` with `ServerName=<server>`, `ToolName=<tool>`, `Arguments=tool_input`. Only this plugin's exact server key `plugin_financial-planner_planner` maps to the local planner (`financial-planner_planner`); every other server keeps its own name, so look-alikes such as `plugin_financial-planner_other` or `plugin_evil_financial-planner_planner` never inherit `LOCAL_SAFE_TOOLS`.
+  - `Bash` / `PowerShell` / `Monitor` → `run_command` with `CommandLine=tool_input.command`.
+  - A missing `tool_name` normalizes to `{}`, which the rules treat as a missing `toolCall` (`force_ask`).
+- **Stdout output (`to_claude_output`):** `deny` → `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}`; `force_ask` (including malformed JSON) → `permissionDecision: "ask"`; `allow` → **no output at all** (exit 0). An explicit Claude Code `allow` would skip the user's normal permission prompt, so the guard must never emit it; `rebuild.py`'s smoke probes and `tests/test_rebuild.py` fail if it does.
+
 ### Layer 3 — Local MCP Server Read-Only Implementation
 - `server/src/financial_planner/` contains zero HTTP `POST`/`PUT`/`DELETE` calls to trading or payment endpoints (only OAuth 2.0/2.1 token exchange & RFC 7591 Dynamic Client Registration, IBKR Flex read-only report request, Enable Banking AIS consent creation, and allowlisted Plaid Link / read-only data sync endpoints).
 - `connectors/mcp_readonly_client.py` enforces a **positive allowlist** per upstream broker MCP server AND applies the mirrored denylist regexes (`UNAMBIGUOUS_WRITE_RE` / `START_WRITE_VERB_RE` including `update`, plus `FORBIDDEN_ACTION_PREFIXES` including `update_`) as a second check before calling any remote MCP tool.
 
 ### Layer 4 — Runtime Advisor Guardrails (`rules/AGENTS.md`)
+- Antigravity loads `rules/AGENTS.md` itself. Claude Code has no plugin rules folder, so the `SessionStart` hook `hooks/session_rules.py` (stdlib-only) emits the same file as `hookSpecificOutput.additionalContext`. The file stays host-neutral (no `${PLUGIN_DATA}`) and well under Claude Code's 10,000-character inline context limit (`tests/test_session_rules.py`).
 - Instructs the model to refuse trade execution requests, never solicit credentials in chat, check VPN/country group before syncing, always report data freshness + FX rate, and attach tax/investment planning disclaimers.
 
 ## 3. Secrets & Credential Storage (`server/src/financial_planner/secrets.py`)

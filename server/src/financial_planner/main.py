@@ -175,6 +175,7 @@ DASHBOARD_META: dict[str, Any] = {
 }
 
 APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
+HOST_MODES = frozenset({"antigravity", "claude-code"})
 PENDING_EB_AUTH_TTL_SECONDS = 1800.0
 MAX_PENDING_EB_AUTH_ENTRIES = 64
 PENDING_RH_AUTH_TTL_SECONDS = 1800.0
@@ -1092,8 +1093,16 @@ def create_server(
     secret_store: SecretStore | None = None,
     ip_checker: IpCountryChecker | None = None,
     connector_overrides: Sequence[BaseConnector] | None = None,
+    host_mode: str = "antigravity",
 ) -> tuple[FastMCP, AppRuntime]:
-    """Build and configure the FastMCP server and runtime state."""
+    """Build and configure the FastMCP server and runtime state.
+
+    `host_mode="claude-code"` skips registering the MCP App-only `app_*` tools: Claude Code
+    does not render MCP Apps and would otherwise expose them to the model as ordinary tools.
+    """
+    if host_mode not in HOST_MODES:
+        raise ValueError(f"Unsupported host_mode '{host_mode}'. Expected one of {sorted(HOST_MODES)}.")
+    register_app_tools = host_mode == "antigravity"
     runtime = AppRuntime(
         data_dir=resolve_data_dir_arg(data_dir),
         demo=demo,
@@ -1106,6 +1115,8 @@ def create_server(
     registered_app_tools: list[str] = []
 
     def _app_tool(name: str) -> Any:
+        if not register_app_tools:
+            return lambda fn: fn
         if name not in registered_app_tools:
             registered_app_tools.append(name)
         return mcp.tool(name=name, meta=APP_ONLY_META)
@@ -3716,9 +3727,19 @@ def cli(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server")
     parser.add_argument("--data-dir", type=str, default=None, help="Private data directory (${PLUGIN_DATA})")
     parser.add_argument("--demo", action="store_true", help="Launch with isolated anonymized demo ledger")
+    parser.add_argument(
+        "--host-mode",
+        choices=sorted(HOST_MODES),
+        default="antigravity",
+        help="Agent host: 'antigravity' (MCP App dashboard + app_* tools) or 'claude-code' (no app_* tools)",
+    )
     args = parser.parse_args(argv)
 
-    mcp, _ = create_server(data_dir=resolve_data_dir_arg(args.data_dir), demo=args.demo)
+    mcp, _ = create_server(
+        data_dir=resolve_data_dir_arg(args.data_dir),
+        demo=args.demo,
+        host_mode=args.host_mode,
+    )
     mcp.run()
 
 

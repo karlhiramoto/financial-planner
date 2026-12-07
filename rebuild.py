@@ -967,6 +967,7 @@ def verify_server_smoke(
     if dry_run:
         print(f"  [dry-run] {_format_cmd(mcp_cmd)}")
         print(f"  [dry-run] {_format_cmd(hook_cmd)} < PreToolUse allow + deny JSON probes")
+        print(f"  [dry-run] {_format_cmd([*hook_cmd, '--format', 'claude'])} < Claude Code PreToolUse probes")
         return
 
     res = runner(mcp_cmd, repo_root, None, True, False, None)
@@ -999,6 +1000,32 @@ def verify_server_smoke(
             raise RebuildError(
                 f"Safety hook returned unexpected smoke-check decision "
                 f"(expected {expected_decision!r}): {decision!r}"
+            )
+
+    # Claude Code format: deny -> hookSpecificOutput.permissionDecision; no objection -> no output at all
+    # (an explicit `allow` would skip Claude Code's own permission prompt).
+    claude_hook_cmd = [*hook_cmd, "--format", "claude"]
+    claude_probes = (
+        (None, {"hook_event_name": "PreToolUse", "tool_name": "mcp__plugin_financial-planner_planner__open_financial_dashboard", "tool_input": {}}),
+        ("deny", {"hook_event_name": "PreToolUse", "tool_name": "mcp__ibkr__place_order", "tool_input": {}}),
+    )
+    for expected_claude, claude_payload in claude_probes:
+        hook_res = runner(claude_hook_cmd, repo_root, None, True, False, json.dumps(claude_payload))
+        if hook_res.returncode != 0:
+            detail = (hook_res.stderr or hook_res.stdout).strip()
+            raise RebuildError(f"Claude Code safety hook smoke check failed (exit {hook_res.returncode}):\n{detail}")
+        out = (hook_res.stdout or "").strip()
+        if expected_claude is None:
+            if out:
+                raise RebuildError(f"Claude Code safety hook must print nothing for allowed tools, got: {out!r}")
+            continue
+        try:
+            got = json.loads(out).get("hookSpecificOutput", {}).get("permissionDecision")
+        except (json.JSONDecodeError, AttributeError) as exc:
+            raise RebuildError(f"Claude Code safety hook returned non-JSON output: {out!r}") from exc
+        if got != expected_claude:
+            raise RebuildError(
+                f"Claude Code safety hook returned unexpected decision (expected {expected_claude!r}): {out!r}"
             )
 
 

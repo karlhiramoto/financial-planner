@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Deterministic Antigravity PreToolUse read-only safety guard.
+"""Deterministic PreToolUse read-only safety guard for Antigravity and Claude Code.
 
-Reads camelCase PreToolUse JSON from stdin and emits a JSON decision object
-(`allow`, `deny`, or `force_ask`) on stdout. Uses Python standard library only
-so startup latency remains minimal inside the synchronous Antigravity hook loop.
+Default (`--format antigravity`): reads camelCase PreToolUse JSON from stdin and emits a
+JSON decision object (`allow`, `deny`, or `force_ask`) on stdout.
 
-See `design/01-security-and-readonly.md` for the authoritative specification.
+`--format claude`: reads Claude Code's snake_case payload (`tool_name`, `tool_input`),
+evaluates it with the same rules, and emits `hookSpecificOutput.permissionDecision`
+(`deny` / `ask`) — or nothing at all when there is no objection.
+
+Uses Python standard library only so startup latency remains minimal inside the
+synchronous hook loop. See `design/01-security-and-readonly.md` for the specification.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -328,7 +333,74 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
     return {"decision": "allow"}
 
 
-def main() -> int:
+# ── Claude Code adapter ──────────────────────────────────────────────────────
+# Claude Code names MCP tools `mcp__<server>__<tool>`; this plugin's own server is
+# `plugin_financial-planner_planner`. Its shell tools are `Bash` / `PowerShell` / `Monitor`.
+CLAUDE_MCP_TOOL_RE = re.compile(r"^mcp__(?P<server>.+?)__(?P<tool>.+)$")
+CLAUDE_LOCAL_PLANNER_SERVER = "plugin_financial-planner_planner"
+CLAUDE_SHELL_TOOLS = frozenset({"Bash", "PowerShell", "Monitor"})
+CLAUDE_DECISIONS = {"deny": "deny", "force_ask": "ask"}
+
+
+def normalize_claude_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate a Claude Code PreToolUse payload into the Antigravity shape `evaluate_pre_tool_use` reads."""
+    tool_name = payload.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return {}
+    raw_input = payload.get("tool_input")
+    tool_input: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
+
+    if tool_name in CLAUDE_SHELL_TOOLS:
+        return {"toolCall": {"name": "run_command", "args": {"CommandLine": str(tool_input.get("command") or "")}}}
+
+    mcp_match = CLAUDE_MCP_TOOL_RE.match(tool_name)
+    if mcp_match:
+        server = mcp_match.group("server")
+        # Only this plugin's exact server key is the local planner; every other server keeps its
+        # own name so FINANCIAL_NAMESPACE_RE still sees e.g. `ibkr` or `plugin_robinhood_trading`.
+        server_name = "financial-planner_planner" if server == CLAUDE_LOCAL_PLANNER_SERVER else server
+        return {
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": server_name, "ToolName": mcp_match.group("tool"), "Arguments": tool_input},
+            }
+        }
+
+    return {"toolCall": {"name": tool_name, "args": tool_input}}
+
+
+def to_claude_output(result: dict[str, str]) -> dict[str, Any] | None:
+    """Map a guard decision to Claude Code hook output; `None` means print nothing.
+
+    `allow` is never emitted: in Claude Code it would skip the user's normal permission prompt.
+    """
+    decision = CLAUDE_DECISIONS.get(result.get("decision", ""))
+    if decision is None:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": result.get("reason", "Financial Planner read-only guard."),
+        }
+    }
+
+
+def _write_json(obj: dict[str, Any]) -> None:
+    sys.stdout.buffer.write((json.dumps(obj) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Financial Planner read-only PreToolUse guard")
+    parser.add_argument(
+        "--format",
+        choices=("antigravity", "claude"),
+        default="antigravity",
+        help="Hook payload/response format of the host (default: antigravity)",
+    )
+    fmt = parser.parse_args(argv).format
+
     # Read raw UTF-8 bytes directly so Windows cp1252 console locales never crash on Unicode tool args.
     raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
     try:
@@ -340,13 +412,18 @@ def main() -> int:
             "decision": "force_ask",
             "reason": f"Financial Planner read-only guard could not parse hook payload: {exc}",
         }
-        sys.stdout.buffer.write((json.dumps(result) + "\n").encode("utf-8"))
-        sys.stdout.buffer.flush()
+    else:
+        if fmt == "claude":
+            payload = normalize_claude_payload(payload)
+        result = evaluate_pre_tool_use(payload)
+
+    if fmt == "claude":
+        claude_out = to_claude_output(result)
+        if claude_out is not None:
+            _write_json(claude_out)
         return 0
 
-    result = evaluate_pre_tool_use(payload)
-    sys.stdout.buffer.write((json.dumps(result) + "\n").encode("utf-8"))
-    sys.stdout.buffer.flush()
+    _write_json(result)
     return 0
 
 

@@ -2,7 +2,7 @@
 
 ## 1. High-Level Topology
 
-`financial-planner` is a native **Google Antigravity Plugin** combining:
+`financial-planner` is a native **Google Antigravity Plugin** that also installs as a **Claude Code plugin** from the same checkout (see §2.5), combining:
 1. **Local Python MCP Server (`financial-planner-mcp`)**: Exposes read-only portfolio/planning tools over `stdio` (MCP protocol via `fastmcp.FastMCP`), stores normalized state in a private local SQLite database (`${PLUGIN_DATA}/ledger.db`), runs deterministic analytics engines, and serves the interactive MCP App UI at `ui://financial-planner/dashboard.html`.
 2. **Single-File React MCP App (`ui/`)**: Bundled via Vite + `vite-plugin-singlefile` into a self-contained HTML file (`server/src/financial_planner/ui_dist/dashboard.html`) with zero external network script/CSS dependencies. Communicates with Antigravity using `@modelcontextprotocol/ext-apps` and renders in:
    - **Auxiliary Side Pane (`aux_pane`)** docked right next to the Antigravity Chat Canvas (with bidirectional `sendMessage` and `updateModelContext` integration).
@@ -100,7 +100,26 @@ Because Antigravity's `plugins.json` `entries[].path` scans **one level deep**, 
 ```
 Alternatively, open-source users may copy or clone the repo directly into `~/.gemini/config/plugins/financial-planner/`.
 
-### 2.5 Private Data Directory Layout (`${PLUGIN_DATA}`)
+### 2.5 Claude Code Packaging (Dual-Host)
+The same checkout is also a Claude Code plugin. Each host reads only its own files, so neither layout disturbs the other:
+
+| Component | Antigravity | Claude Code |
+| :--- | :--- | :--- |
+| Manifest | root `plugin.json` | `.claude-plugin/plugin.json` (identity fields mirror the root manifest) |
+| Marketplace | `~/.gemini/config/plugins.json` registration | `.claude-plugin/marketplace.json` (`source: "./"`) |
+| MCP server | `mcp_config.json` (`${PLUGIN_ROOT}`, `--data-dir ${PLUGIN_DATA}`) | inline `mcpServers.planner` (`${CLAUDE_PLUGIN_ROOT}`, `--host-mode claude-code`, no `--data-dir`) |
+| PreToolUse guard | root `hooks.json` → `python hooks/readonly_guard.py` | inline `hooks` → `python "${CLAUDE_PLUGIN_ROOT}/hooks/readonly_guard.py" --format claude` |
+| Runtime rules | `rules/AGENTS.md` (loaded by Antigravity) | `SessionStart` → `hooks/session_rules.py` emits `rules/AGENTS.md` |
+| Skills | `skills/<name>/SKILL.md` | same files |
+| Dashboard | MCP App (`aux_pane` / `global`) | not rendered; `app_*` tools are not registered (`design/05` host modes) |
+
+Rules:
+- Never add `hooks/hooks.json` (Antigravity warns about it) or `.antigravity-plugin/plugin.json` (it shadows the root manifest in Antigravity). `tests/test_plugin_manifests.py` enforces both and the manifest parity.
+- Claude Code omits `--data-dir`, so `resolve_data_dir_arg()` falls back to the platform user-data dir. `${CLAUDE_PLUGIN_DATA}` is deliberately not used because Claude Code deletes it when the plugin is uninstalled.
+- Skill and rule text stays host-neutral: refer to `imports_dir` (reported by `get_connections_status`) rather than `${PLUGIN_DATA}`, which Claude Code does not expand.
+- Install from a local checkout (reads files in place, so the built `ui_dist/` and `.venv` are used): `claude plugin marketplace add <checkout>` then `claude plugin install financial-planner@financial-planner`. Run `python rebuild.py` first.
+
+### 2.6 Private Data Directory Layout (`${PLUGIN_DATA}`)
 Created lazily on first server run (mode `0700` on Unix; standard user-profile ACL on Windows):
 ```text
 ${PLUGIN_DATA}/

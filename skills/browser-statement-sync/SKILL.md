@@ -15,7 +15,7 @@ Use this workflow when a financial institution has no read-only API or official 
 
 ## Procedure
 1. **Identify Target Portal & Imports Folder:**
-   - Call `get_connections_status()` to look up the institution's configured `portal_url`, `country_group`, and `${PLUGIN_DATA}/imports` path (`imports_dir`).
+   - Call `get_connections_status()` to look up the institution's configured `portal_url`, `country_group`, and `imports_dir` path.
    - Confirm VPN alignment if `require_vpn_match` is enabled.
 2. **Human Login & MFA Hand-Off:**
    - Open `portal_url` in the browser (or let the user open it via the **Portal** button in the Connections tab).
@@ -23,7 +23,7 @@ Use this workflow when a financial institution has no read-only API or official 
 3. **Export Read-Only Statements:**
    - Once the user confirms they are logged in, guide or navigate strictly to the **Statements / Positions / Export** page.
    - Prefer machine-readable formats in priority order: **OFX / QFX** → **CSV** (Holdings & Transactions) → **PDF** (Monthly Statement).
-   - Save downloaded files into `${PLUGIN_DATA}/imports/manual/<institution_id>/`.
+   - Save downloaded files into `<imports_dir>/manual/<institution_id>/`.
 4. **Deduplicated Local Ingestion:**
    - Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
    - Report how many holdings/transactions were parsed, skipped as duplicates, or queued in `needs_review`.
@@ -38,7 +38,7 @@ Use this workflow when a financial institution has no read-only API or official 
   2. Next to **Transaction History**, click **Download** (*Download Account Activity*; supports up to 18 months — older statements live under **Statements**).
   3. Set **Select File Format** → **Quicken** (downloads `.qfx`, which includes both `<LEDGERBAL>` account balance and `<STMTTRN>` transactions) and **Date Range** → **90 days** (or `30`/`60`/`120` days, `Custom`, or `All available dates`), then click **Download**.
   4. Return to **Snapshot** / **Accounts** and repeat for each additional account.
-- **Save & Ingest:** Ally names every export `transactions.qfx` (`transactions_1.qfx`, etc.), so move/rename each file with an account label and date (e.g., `ally_spending_YYYY-MM-DD.qfx`, `ally_savings_YYYY-MM-DD.qfx`) inside `${PLUGIN_DATA}/imports/manual/<institution_id>/` before calling `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
+- **Save & Ingest:** Ally names every export `transactions.qfx` (`transactions_1.qfx`, etc.), so move/rename each file with an account label and date (e.g., `ally_spending_YYYY-MM-DD.qfx`, `ally_savings_YYYY-MM-DD.qfx`) inside `<imports_dir>/manual/<institution_id>/` before calling `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<institution_id>")`.
 
 ### Charles Schwab (Positions CSV, Transaction History CSV & Statements)
 - **Portal & VPN:** Set `country_group: "US"` (`https://client.schwab.com/retail/accounts/statements/`). Confirm a US VPN is active before navigating, then pause for manual sign-in, passkey/MFA, and any security check.
@@ -47,7 +47,7 @@ Use this workflow when a financial institution has no read-only API or official 
   2. Navigate strictly read-only to **Accounts → Positions → Export** to download the Positions CSV **per account** (avoid `"All-Accounts"` when mixing taxable and IRA/Roth accounts so each account preserves its own `tax_bucket`; exports include `"Symbol"`, `"Qty (Quantity)"`, `"Mkt Val (Market Value)"`, `"Cost Basis"`, `"Cash & Cash Investments"`).
   3. Navigate to **Accounts → History → Export → CSV** for brokerage transaction history (`"Date"`, `"Action"`, `"Symbol"`, `"Amount"`).
   4. If an **Equity Award Center** account is present (vested shares/cash not included in standard Positions CSV), inspect **Equity Today / Equity Details** (read-only) and download the latest statement PDF under **Statements & Tax Forms** for `needs_review` confirmation via `record_parsed_statement(...)`.
-- **Save & Ingest:** Move downloaded files into `${PLUGIN_DATA}/imports/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.
+- **Save & Ingest:** Move downloaded files into `<imports_dir>/manual/schwab/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/schwab")`.
 
 ### ClickTrade / ClickTrader (Positions CSV, Audit Balance XLSX & Transactions XLSX)
 - **Portal & VPN:** Set `country_group: "ES"` (`https://www.clicktrade.es/`). Confirm a Spain (`ES`) connection/VPN if needed, then pause for manual sign-in and any 2FA/security check until ClickTrader loads.
@@ -58,4 +58,4 @@ Use this workflow when a financial institution has no read-only API or official 
      - **Account Cash Balance XLSX:** Click **Informes históricos (`Historical Reports`) → Informe: `Informe de auditoria` (`Audit Request`) → Excel** for the latest available date. Exports `AuditRequest_*.xlsx` containing the exact cash balance (`Dinero en efectivo`) omitted from the Positions CSV.
      - **YTD Transactions XLSX:** Open the **Transacciones (`Transactions`)** subtab (default `Año hasta la fecha` / YTD), wait for rows to load, click **Exportar (`Export`) → Excel** (`Transactions_*.xlsx`; the parser reads the primary `Transacciones`/`Transactions` summary sheet and strips IBAN/owner columns).
      - *(Optional)* Download **Informe de la cartera (`Portfolio Report`)** PDF as a read-only archive; omit overlapping secondary reports (`AggregatedAmounts`, `ShareDividends`, `ClosedPositions`) from the ingest folder to avoid extra `needs_review` items.
-- **Save & Ingest:** Move `Posiciones_*.csv`, `AuditRequest_*.xlsx`, and `Transactions_*.xlsx` into `${PLUGIN_DATA}/imports/manual/clicktrade/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/clicktrade")`.
+- **Save & Ingest:** Move `Posiciones_*.csv`, `AuditRequest_*.xlsx`, and `Transactions_*.xlsx` into `<imports_dir>/manual/clicktrade/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/clicktrade")`.
