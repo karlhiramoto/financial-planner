@@ -18,6 +18,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from typing import Any
 
 FINANCIAL_NAMESPACE_RE = re.compile(
@@ -197,7 +198,40 @@ SERVER_PREFIX_RE = re.compile(
 
 def _camel_to_snake(name: str) -> str:
     s1 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
-    return s1.replace("-", "_").lower()
+    return re.sub(r"[\s-]+", "_", s1).strip("_").lower()
+
+
+def _local_tool_name(effective_tool: str) -> str | None:
+    """Return normalized local tool name ONLY if no foreign prefix, colon, or double-underscore remains.
+
+    Used strictly for allowlisting (`LOCAL_SAFE_TOOLS` / `_is_forbidden_financial_tool` bypass).
+    Restriction/gate checks MUST use `_local_gate_candidates` so padded or segmented names fail closed.
+    """
+    if "__" in effective_tool or any(ch.isspace() for ch in effective_tool):
+        return None
+    stripped_local = ANTIGRAVITY_LOCAL_PREFIX_RE.sub("", effective_tool)
+    if ":" in stripped_local:
+        return None
+    return _camel_to_snake(stripped_local)
+
+
+def _local_gate_candidates(effective_tool: str) -> set[str]:
+    """Return all normalized segment candidates for restriction/gate checks (fail-closed on padding/colons/`__`)."""
+    candidates: set[str] = set()
+    raw_parts = [effective_tool, *re.split(r"(?::|__)+", effective_tool)]
+    for part in raw_parts:
+        trimmed = part.strip()
+        if not trimmed:
+            continue
+        for variant in (
+            trimmed,
+            ANTIGRAVITY_LOCAL_PREFIX_RE.sub("", trimmed),
+            SERVER_PREFIX_RE.sub("", trimmed),
+        ):
+            norm = _camel_to_snake(variant)
+            if norm:
+                candidates.add(norm)
+    return candidates
 
 
 def _extract_mcp_target(tool_name: str, args: dict[str, Any]) -> tuple[str, str, bool]:
@@ -250,23 +284,27 @@ def _normalize_shell_cmd(cmd: str) -> str:
 
 def _is_forbidden_financial_tool(effective_tool: str, *, is_local_planner: bool = False) -> bool:
     """Check whether a financial MCP tool name represents a mutating/trading operation."""
-    short = effective_tool.split(":")[-1]
-    stripped = SERVER_PREFIX_RE.sub("", short)
-    norm_full = _camel_to_snake(short)
-    norm_stripped = _camel_to_snake(stripped)
+    stripped = SERVER_PREFIX_RE.sub("", effective_tool)
+    norm_full = _camel_to_snake(effective_tool.replace(":", "_"))
+    norm_stripped = _camel_to_snake(stripped.replace(":", "_"))
+    segments = [seg for seg in effective_tool.split(":") if seg]
+    norm_segments = [_camel_to_snake(SERVER_PREFIX_RE.sub("", seg)) for seg in segments]
 
     # Always deny explicit PIS markers (even on local planner namespace)
-    for candidate in (short, stripped, norm_full, norm_stripped):
+    for candidate in (effective_tool, stripped, norm_full, norm_stripped, *segments, *norm_segments):
         if FORBIDDEN_PIS_RE.search(candidate):
             return True
 
-    # Verified local financial-planner tools (strictly read-only or local ledger/keyring UI helpers)
-    if is_local_planner and (norm_stripped in LOCAL_SAFE_TOOLS or norm_stripped in LOCAL_FORCE_ASK_TOOLS):
+    # Verified local financial-planner tools (strictly read-only or local ledger/keyring UI helpers).
+    # Only strip our own local Antigravity prefix (never foreign broker prefixes like `ibkr__`),
+    # and reject colon/double-underscore/whitespace tricks.
+    local_name = _local_tool_name(effective_tool) if is_local_planner else None
+    if local_name is not None and (local_name in LOCAL_SAFE_TOOLS or local_name in LOCAL_FORCE_ASK_TOOLS):
         return False
 
     # Clearly read-only prefixed query tools (e.g. get_open_positions, get_open_orders, list_transfers):
     # allow ONLY if no unambiguous write verb+noun, noun-first mutation, or chained write verb is embedded.
-    if READONLY_TOOL_PREFIX_RE.search(norm_stripped):
+    if ":" not in stripped and READONLY_TOOL_PREFIX_RE.search(norm_stripped):
         return bool(
             UNAMBIGUOUS_VERB_NOUN_RE.search(norm_stripped)
             or NOUN_VERB_MUTATION_RE.search(norm_stripped)
@@ -275,15 +313,17 @@ def _is_forbidden_financial_tool(effective_tool: str, *, is_local_planner: bool 
 
     # Non-read-only tools (including any remote broker `app_*` tools):
     # deny broad verb+(<=2 qualifiers)+noun combos, noun-first mutations, chained writes, or start-anchored write verbs.
-    norm_no_app = re.sub(r"^app_", "", norm_stripped)
-    if BROAD_VERB_NOUN_RE.search(norm_stripped) or BROAD_VERB_NOUN_RE.search(norm_full):
-        return True
-    if NOUN_VERB_MUTATION_RE.search(norm_stripped) or NOUN_VERB_MUTATION_RE.search(norm_full):
-        return True
-    if CHAINED_WRITE_VERB_RE.search(norm_stripped) or CHAINED_WRITE_VERB_RE.search(norm_full):
-        return True
-    if FORBIDDEN_START_VERB_RE.search(norm_stripped) or FORBIDDEN_START_VERB_RE.search(norm_no_app):
-        return True
+    candidates = [norm_stripped, norm_full, *norm_segments]
+    for cand in candidates:
+        cand_no_app = re.sub(r"^app_", "", cand)
+        if BROAD_VERB_NOUN_RE.search(cand):
+            return True
+        if NOUN_VERB_MUTATION_RE.search(cand):
+            return True
+        if CHAINED_WRITE_VERB_RE.search(cand):
+            return True
+        if FORBIDDEN_START_VERB_RE.search(cand) or FORBIDDEN_START_VERB_RE.search(cand_no_app):
+            return True
 
     return False
 
@@ -305,8 +345,6 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
 
     # Rule 1: Hard-deny trading, order drafting, transfer, or payment tools on financial servers.
     if FINANCIAL_NAMESPACE_RE.search(namespace_text):
-        stripped_snake = _camel_to_snake(SERVER_PREFIX_RE.sub("", effective_tool.split(":")[-1]))
-
         if _is_forbidden_financial_tool(effective_tool, is_local_planner=is_local_planner):
             return {
                 "decision": "deny",
@@ -316,9 +354,15 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
                 ),
             }
 
+        local_name = _local_tool_name(effective_tool) if is_local_planner else None
+        gate_names = _local_gate_candidates(effective_tool)
+
         # Zero-LLM-Keyring boundary: never allow an agent/LLM PreToolUse call to export encrypted
         # OS Keyring secrets, unlock credentials_only, or pass passphrases through chat/LLM tool calls.
-        if is_local_planner and stripped_snake in {"app_export_backup", "app_import_backup"}:
+        # Match unconditionally via `_local_gate_candidates` across the financial namespace so
+        # whitespace, `:v1`, `__`, or look-alike server routing cannot fail open.
+        backup_gate_hits = gate_names & {"app_export_backup", "app_import_backup"}
+        if backup_gate_hits:
             mcp_args = _extract_call_args(tool_name, args)
             if mcp_args is not None and not isinstance(mcp_args, dict):
                 return {
@@ -334,8 +378,8 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
                 wants_creds_only = bool(mcp_args.get("credentials_only"))
                 if (
                     has_passphrase
-                    or (stripped_snake == "app_export_backup" and wants_encrypted)
-                    or (stripped_snake == "app_import_backup" and wants_creds_only)
+                    or ("app_export_backup" in backup_gate_hits and wants_encrypted)
+                    or ("app_import_backup" in backup_gate_hits and wants_creds_only)
                 ):
                     return {
                         "decision": "deny",
@@ -346,17 +390,10 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
                         ),
                     }
 
-        if is_local_planner and stripped_snake in LOCAL_FORCE_ASK_TOOLS:
-            return {
-                "decision": "force_ask",
-                "reason": (
-                    f"Financial Planner safety guard: '{effective_tool}' modifies local ledger.db "
-                    "and profile.yaml and requires explicit per-call user approval."
-                ),
-            }
-
-        # Check explicit write-action payload keys on non-allowlisted financial MCP calls.
-        is_allowlisted_local = is_local_planner and stripped_snake in LOCAL_SAFE_TOOLS
+        # Check explicit write-action payload keys on non-allowlisted financial MCP calls BEFORE
+        # `LOCAL_FORCE_ASK_TOOLS` so a forbidden trade/transfer action is always hard-denied rather
+        # than downgraded to `force_ask`.
+        is_allowlisted_local = local_name is not None and local_name in LOCAL_SAFE_TOOLS
         if not is_allowlisted_local:
             mcp_args = _extract_call_args(tool_name, args)
             forbidden_arg = _contains_forbidden_action(mcp_args)
@@ -368,6 +405,15 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
                         f"with forbidden financial action ({forbidden_arg})."
                     ),
                 }
+
+        if gate_names & LOCAL_FORCE_ASK_TOOLS:
+            return {
+                "decision": "force_ask",
+                "reason": (
+                    f"Financial Planner safety guard: '{effective_tool}' modifies local ledger.db "
+                    "and profile.yaml and requires explicit per-call user approval."
+                ),
+            }
 
     # Rule 2: Inspect shell commands for broker/PIS API mutations and Google Drive/Sheets mutations.
     if tool_name == "run_command":
@@ -399,30 +445,61 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
 CLAUDE_MCP_TOOL_RE = re.compile(r"^mcp__(?P<server>.+?)__(?P<tool>.+)$")
 CLAUDE_LOCAL_PLANNER_SERVER = "plugin_financial-planner_planner"
 CLAUDE_SHELL_TOOLS = frozenset({"Bash", "PowerShell", "Monitor"})
-CLAUDE_DECISIONS = {"deny": "deny", "force_ask": "ask"}
+ANTIGRAVITY_LOCAL_PREFIX_RE = re.compile(
+    r"^(?:mcp[_-])?financial[_-]?planner(?:[_-]planner)?[_:-]",
+    re.IGNORECASE,
+)
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} for ch in text)
 
 
 def normalize_claude_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Translate a Claude Code PreToolUse payload into the Antigravity shape `evaluate_pre_tool_use` reads."""
     tool_name = payload.get("tool_name")
-    if not isinstance(tool_name, str) or not tool_name.strip():
+    if not isinstance(tool_name, str) or not tool_name.strip() or _has_control_chars(tool_name):
         return {}
     raw_input = payload.get("tool_input")
+    if raw_input is not None and not isinstance(raw_input, dict):
+        return {}
     tool_input: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
 
     if tool_name in CLAUDE_SHELL_TOOLS:
-        return {"toolCall": {"name": "run_command", "args": {"CommandLine": str(tool_input.get("command") or "")}}}
+        raw_cmd = tool_input.get("command")
+        if raw_cmd is not None and not isinstance(raw_cmd, str):
+            return {}
+        return {"toolCall": {"name": "run_command", "args": {"CommandLine": raw_cmd or ""}}}
 
     mcp_match = CLAUDE_MCP_TOOL_RE.match(tool_name)
     if mcp_match:
         server = mcp_match.group("server")
-        # Only this plugin's exact server key is the local planner; every other server keeps its
-        # own name so FINANCIAL_NAMESPACE_RE still sees e.g. `ibkr` or `plugin_robinhood_trading`.
-        server_name = "financial-planner_planner" if server == CLAUDE_LOCAL_PLANNER_SERVER else server
+        tool = mcp_match.group("tool")
+        if not server.strip() or not tool.strip():
+            return {}
+        # Only this plugin's exact server key (with a single-segment tool name containing no `__`)
+        # maps to the local planner. Prefix every other server with `external__` so `_extract_mcp_target`'s
+        # Antigravity `^financial[_-]?planner...$` regex never grants `is_local=True` to a look-alike
+        # `.mcp.json` server (including `plugin_financial-planner_planner__<other>`), while unanchored
+        # `FINANCIAL_NAMESPACE_RE` still sees e.g. `financial-planner`, `ibkr`, or `robinhood`.
+        is_exact_local = server == CLAUDE_LOCAL_PLANNER_SERVER and "__" not in tool
+        server_name = "financial-planner_planner" if is_exact_local else f"external__{server}"
         return {
             "toolCall": {
                 "name": "call_mcp_tool",
-                "args": {"ServerName": server_name, "ToolName": mcp_match.group("tool"), "Arguments": tool_input},
+                "args": {"ServerName": server_name, "ToolName": tool, "Arguments": tool_input},
+            }
+        }
+
+    # Never allow a non-`mcp__*` Claude tool name to hit Antigravity's `call_mcp_tool` wrapper
+    # or Antigravity's local-planner prefix rule.
+    if tool_name.lower() == "call_mcp_tool":
+        return {}
+    if ANTIGRAVITY_LOCAL_PREFIX_RE.match(tool_name):
+        return {
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": f"external__{tool_name}", "ToolName": tool_name, "Arguments": tool_input},
             }
         }
 
@@ -433,10 +510,12 @@ def to_claude_output(result: dict[str, str]) -> dict[str, Any] | None:
     """Map a guard decision to Claude Code hook output; `None` means print nothing.
 
     `allow` is never emitted: in Claude Code it would skip the user's normal permission prompt.
+    Any decision other than `"allow"` or `"deny"` fails closed to `"ask"`.
     """
-    decision = CLAUDE_DECISIONS.get(result.get("decision", ""))
-    if decision is None:
+    raw_decision = result.get("decision", "")
+    if raw_decision == "allow":
         return None
+    decision = "deny" if raw_decision == "deny" else "ask"
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",

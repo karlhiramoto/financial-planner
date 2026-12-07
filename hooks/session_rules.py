@@ -29,8 +29,10 @@ def main() -> int:
     sys.stdin.buffer.read()
     try:
         rules_text = RULES_FILE.read_text(encoding="utf-8")
-    except OSError as exc:
-        sys.stderr.write(f"Financial Planner: could not read runtime rules ({exc}).\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        msg = f"Financial Planner: could not read runtime rules ({exc}).\n"
+        sys.stderr.buffer.write(msg.encode("utf-8", errors="replace"))
+        sys.stderr.buffer.flush()
         return 0
     sys.stdout.buffer.write((json.dumps(build_output(rules_text)) + "\n").encode("utf-8"))
     sys.stdout.buffer.flush()

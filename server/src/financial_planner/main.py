@@ -1219,14 +1219,16 @@ def create_server(
 
     # ── UI Resource ───────────────────────────────────────────────────────
 
-    @mcp.resource(
-        APP_URI,
-        name="Financial Planner Dashboard",
-        mime_type="text/html;profile=mcp-app",
-        meta={"ui": {"prefersBorder": False}},
-    )
-    def dashboard_html() -> str:
-        return _load_dashboard_html()
+    if register_app_tools:
+
+        @mcp.resource(
+            APP_URI,
+            name="Financial Planner Dashboard",
+            mime_type="text/html;profile=mcp-app",
+            meta={"ui": {"prefersBorder": False}},
+        )
+        def dashboard_html() -> str:
+            return _load_dashboard_html()
 
     # ── Helpers ───────────────────────────────────────────────────────────
 
@@ -1328,16 +1330,29 @@ def create_server(
 
     # ── Model + App Tools (Phase 1) ───────────────────────────────────────
 
-    @mcp.tool(name="open_financial_dashboard", title="Financial Planner", meta=DASHBOARD_META)
+    dashboard_tool_description = (
+        "Open or update the interactive Financial Planner side-pane / sidebar dashboard. "
+        "All arguments are optional so Antigravity entrypoint launches work with `{}`. "
+        "Returns a concise text summary for the LLM (`content`) and structured data for the UI."
+        if register_app_tools
+        else (
+            "Return a Financial Planner dashboard summary (net worth, rebalancing drift, connections, "
+            "and optional tab snapshot). Interactive dashboard UI rendering is Antigravity-only; "
+            "in Claude Code this tool returns text and structured summary data only."
+        )
+    )
+
+    @mcp.tool(
+        name="open_financial_dashboard",
+        title="Financial Planner",
+        description=dashboard_tool_description,
+        meta=DASHBOARD_META if register_app_tools else None,
+    )
     def open_financial_dashboard(
         tab: str = "overview",
         currency: str | None = None,
     ) -> ToolResult:
-        """Open or update the interactive Financial Planner side-pane / sidebar dashboard.
-
-        All arguments are optional so Antigravity entrypoint launches work with `{}`.
-        Returns a concise text summary for the LLM (`content`) and structured data for the UI.
-        """
+        """Open or update the Financial Planner dashboard (or return a text/structured summary in chat-only hosts)."""
         runtime.reload_live_profile_if_changed()
         req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
@@ -1361,7 +1376,7 @@ def create_server(
                 currency=active_ccy,
                 include_holdings=True,
                 include_zero_balance=True,
-                holdings_limit_per_account=None,
+                holdings_limit_per_account=None if register_app_tools else 25,
             )
         elif tab == "analyst":
             structured["analyst"] = compute_portfolio_performance(
@@ -1418,8 +1433,16 @@ def create_server(
                 fx_stress_pct=0.0,
             )
         totals = nw["totals"]
+        headline = (
+            f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}."
+            if register_app_tools
+            else (
+                f"Financial Planner ({structured['data_mode']} mode) summary for '{tab}' in {active_ccy} "
+                "(interactive dashboard UI is Antigravity-only)."
+            )
+        )
         summary_text = (
-            f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}. "
+            f"{headline} "
             f"Net Worth: ${totals['total_usd']:,.0f} / €{totals['total_eur']:,.0f} "
             f"(FX EUR/USD {nw['fx_usd_per_eur']:.4f}); "
             f"Drift alerts: {len(rebal['drift_alerts'])}; "
@@ -2199,7 +2222,7 @@ def create_server(
         rebalancing_json_path: str | None = None,
         dedup_tickers: list[str] | None = None,
     ) -> dict[str, Any]:
-        """One-time strictly read-only migration from exported `gsheets readonly` JSON inside `${PLUGIN_DATA}/imports/`."""
+        """One-time strictly read-only migration from exported `gsheets readonly` JSON inside the planner's `imports_dir` (reported by `get_connections_status`)."""
         nw_path = (
             net_worth_json_path.strip()
             if isinstance(net_worth_json_path, str) and net_worth_json_path.strip()
@@ -2342,7 +2365,7 @@ def create_server(
         parser_hint: str | None = None,
         reprocess_needs_review: StrictBool = False,
     ) -> dict[str, Any]:
-        """Deduplicate and parse downloaded PDF/CSV/OFX/XLSX statements strictly within `${PLUGIN_DATA}/imports/`."""
+        """Deduplicate and parse downloaded PDF/CSV/OFX/XLSX statements strictly within the planner's `imports_dir` (reported by `get_connections_status`)."""
         if not isinstance(reprocess_needs_review, bool):
             raise ValueError("reprocess_needs_review must be a boolean.")
         if manifest is not None and len(manifest) > 200:
@@ -2435,7 +2458,7 @@ def create_server(
         scope: Literal["full", "connections_config"] = "full",
         label: str | None = None,
     ) -> dict[str, Any]:
-        """Export a strictly secret-free portable `.zip` backup to `${PLUGIN_DATA}/backups/`.
+        """Export a strictly secret-free portable `.zip` backup to the planner's `backups_dir` (reported by `inspect_database_backup`).
 
         Includes `ledger.db` (WAL-safe snapshot, when `scope='full'`), `profile.yaml` (country groups,
         Google Drive folders, targets, planning assumptions), and `manifest.json` with SHA-256 checksums
@@ -2464,7 +2487,7 @@ def create_server(
 
     @mcp.tool(name="inspect_database_backup", title="Inspect or List Financial Planner Backups")
     def inspect_database_backup(backup_path: str | None = None) -> dict[str, Any]:
-        """List backups in `${PLUGIN_DATA}/backups/` & `imports/`, or inspect a `.zip`/`.db` backup read-only.
+        """List backups in the planner's `backups_dir` & `imports_dir`, or inspect a `.zip`/`.db` backup read-only.
 
         Reports schema version, required migrations (`v0`/`v1`/`v2`/`v3`/`v4`/`v5` -> `v6`), row & connection counts,
         whether an encrypted `credentials.enc` bundle is present, and a live Required Keys Setup Checklist
@@ -2496,7 +2519,7 @@ def create_server(
         confirm_replace: StrictBool = False,
         allow_demo_into_live: StrictBool = False,
     ) -> dict[str, Any]:
-        """Import a `.zip` backup or raw legacy SQLite `.db` from `${PLUGIN_DATA}/backups/` or `imports/`.
+        """Import a `.zip` backup or raw legacy SQLite `.db` from the planner's `backups_dir` or `imports_dir` (reported by `inspect_database_backup`).
 
         Automatically upgrades older schema versions (`v0`..`v5` -> `v6`) and saves a `pre-import-*.zip`
         safety snapshot before modifying local data. Strictly secret-free (never accepts passphrases or

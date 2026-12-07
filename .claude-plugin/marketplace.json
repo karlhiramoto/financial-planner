@@ -4,6 +4,9 @@
     "name": "Karl Hiramoto",
     "url": "https://github.com/karlhiramoto"
   },
+  "metadata": {
+    "description": "Local marketplace for the strictly read-only Financial Planner personal wealth plugin."
+  },
   "plugins": [
     {
       "name": "financial-planner",

@@ -18,7 +18,7 @@ Use this workflow when a financial institution has no read-only API or official 
    - Call `get_connections_status()` to look up the institution's configured `portal_url`, `country_group`, and `imports_dir` path.
    - Confirm VPN alignment if `require_vpn_match` is enabled.
 2. **Human Login & MFA Hand-Off:**
-   - Open `portal_url` in the browser (or let the user open it via the **Portal** button in the Connections tab).
+   - Open `portal_url` in the browser (or, in Antigravity, let the user open it via the **Portal** button in the Connections tab).
    - Pause and let the user sign in, complete 2FA/MFA, and solve any bot verification manually.
 3. **Export Read-Only Statements:**
    - Once the user confirms they are logged in, guide or navigate strictly to the **Statements / Positions / Export** page.
@@ -77,7 +77,7 @@ Use this workflow when a financial institution has no read-only API or official 
 - **Save & Ingest:** Save into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Consolidated PDFs automatically split per property section; any unmatched section routes safely to `needs_review` for explicit confirmation via `record_parsed_statement(...)`.
 
 ### Mortgage Servicer Portals (Monthly Billing Statements, Payment History CSV & Year-End 1098)
-- **Portal & VPN:** Save a `mortgage_servicer` portal (`parser_hint: "mortgage_pdf"`) and link each mortgage row (`portal_id`, masked `loan_suffix` last-4 digits) in the Real Estate tab. Confirm VPN matches `country_group`, then pause for manual sign-in / MFA.
+- **Portal & VPN:** Save a `mortgage_servicer` portal (`parser_hint: "mortgage_pdf"`) and link each mortgage row (`portal_id`, masked `loan_suffix` last-4 digits) in the Real Estate tab (or via `manage_real_estate_asset(action="upsert_portal", ...)` / `action="upsert_mortgage"`). Confirm VPN matches `country_group`, then pause for manual sign-in / MFA.
 - **Read-Only Export:**
   1. Navigate strictly read-only to **Statements / Documents**, **Payment History / Activity**, and **Tax Documents** (NEVER click Make a Payment, AutoPay, or Escrow Settings).
   2. Prefer downloading the multi-year **Payment History CSV** (containing Date, Total Payment, Principal, Interest, Escrow, and Ending Principal Balance) alongside recent **Monthly Mortgage Statement PDFs** and annual **Form 1098 PDFs**.

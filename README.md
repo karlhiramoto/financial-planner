@@ -100,9 +100,12 @@ The same checkout is also a Claude Code plugin (`.claude-plugin/`). After `pytho
 ```bash
 claude plugin marketplace add /path/to/financial-planner
 claude plugin install financial-planner@financial-planner
+
+# Or test directly for a single session without installing:
+claude --plugin-dir /path/to/financial-planner
 ```
 
-In Claude Code you get the MCP tools, the skills, the runtime guardrails (injected at session start), and the same read-only `PreToolUse` guard. The interactive dashboard and its `app_*` tools are Antigravity-only for now, and Claude Code keeps its data in the platform user-data directory (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` elsewhere), separate from Antigravity's `${PLUGIN_DATA}`.
+In Claude Code you get the MCP tools, the namespaced skills (`/financial-planner:<skill>`), the runtime guardrails (injected at `SessionStart` across startup/resume/clear/compact), and the same read-only `PreToolUse` guard (both hooks run isolated via `uv` anchored to the plugin's `server/` directory, matching the MCP server launcher). The interactive dashboard and its `app_*` tools are Antigravity-only for now, and Claude Code keeps its data in the platform user-data directory (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` elsewhere), separate from Antigravity's `${PLUGIN_DATA}`. To populate data in Claude Code, use `load_demo_data`, ingest statements (`ingest_documents`, `import_sheets_bootstrap`, `manage_real_estate_asset`), or set `FINANCIAL_PLANNER_DATA_DIR` to point at an existing private data directory.
 
 ## Documentation & Clean-Room Rebuild Specs
 

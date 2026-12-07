@@ -7,6 +7,7 @@ normal permission prompt, so the guard must print nothing at all when it has no 
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -20,23 +21,37 @@ GUARD_SCRIPT = REPO_ROOT / "hooks" / "readonly_guard.py"
 LOCAL = "mcp__plugin_financial-planner_planner__"
 
 
-def run_claude_guard(payload: dict[str, Any] | str) -> str:
-    stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
+def _load_guard_module() -> Any:
+    spec = importlib.util.spec_from_file_location("readonly_guard_claude_under_test", GUARD_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_claude_guard(payload: dict[str, Any] | str | bytes) -> str:
+    if isinstance(payload, bytes):
+        stdin_bytes = payload
+    elif isinstance(payload, str):
+        stdin_bytes = payload.encode("utf-8")
+    else:
+        # Emit raw UTF-8 (ensure_ascii=False) so Windows cp1252 regression checks actually exercise non-ASCII bytes.
+        stdin_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     proc = subprocess.run(
         [sys.executable, str(GUARD_SCRIPT), "--format", "claude"],
-        input=stdin_text.encode("utf-8"),
+        input=stdin_bytes,
         capture_output=True,
         check=True,
     )
     return proc.stdout.decode("utf-8").strip()
 
 
-def claude_payload(tool_name: str, tool_input: dict[str, Any] | None = None) -> dict[str, Any]:
+def claude_payload(tool_name: str, tool_input: Any = None) -> dict[str, Any]:
     return {
         "session_id": "synthetic-session",
         "hook_event_name": "PreToolUse",
         "tool_name": tool_name,
-        "tool_input": tool_input or {},
+        "tool_input": {} if tool_input is None else tool_input,
         "tool_use_id": "toolu_synthetic",
     }
 
@@ -54,6 +69,11 @@ def decision_of(stdout: str) -> tuple[str, str]:
         "mcp__ibkr__place_order",
         "mcp__ibkr__placeOrder",
         "mcp__ibkr__submit_market_order",
+        "mcp__ibkr__place_order:v1",
+        "mcp__ibkr__get_positions:open_order",
+        "mcp__ibkr__get_account:buy",
+        "mcp__ibkr__ place_order",
+        "mcp__ibkr__place_order ",
         "mcp__schwab__cancel_pending_order",
         "mcp__robinhood__place_equity_order",
         "mcp__robinhood__get_and_exercise_option",
@@ -65,9 +85,17 @@ def decision_of(stdout: str) -> tuple[str, str]:
         "mcp__bank__transfer_funds",
         "mcp__plugin_ibkr_broker__place_order",
         "mcp__plugin_robinhood_trading__app_create_order",
+        "mcp__financial-planner__app_update_account",
+        "mcp__financial_planner__app_update_account",
+        "mcp__financial-planner_planner__app_update_account",
+        "mcp__ financial-planner __app_update_account",
+        "mcp_financial-planner_app_update_account",
+        f"{LOCAL}ibkr__app_update_account",
+        f"{LOCAL}financial-planner__app_update_account",
         f"{LOCAL}app_create_order",
         f"{LOCAL}initiate_pis",
         f"{LOCAL}delete_account",
+        f"{LOCAL}place_order:get_net_worth_summary",
     ],
 )
 def test_claude_denies_financial_write_tools(tool_name: str) -> None:
@@ -89,7 +117,7 @@ def test_claude_denies_forbidden_action_args_on_unlisted_financial_tools(tool_in
     assert decision == "deny"
 
 
-@pytest.mark.parametrize("shell_tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("shell_tool", ["Bash", "PowerShell", "Monitor"])
 @pytest.mark.parametrize(
     "cmd",
     [
@@ -104,7 +132,7 @@ def test_claude_denies_shell_mutations_to_broker_and_pis_endpoints(shell_tool: s
     assert decision == "deny"
 
 
-@pytest.mark.parametrize("shell_tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("shell_tool", ["Bash", "PowerShell", "Monitor"])
 @pytest.mark.parametrize(
     "cmd",
     [
@@ -129,6 +157,7 @@ def test_claude_asks_for_workspace_mutations(shell_tool: str, cmd: str) -> None:
         ("mcp__plaid__transactions_sync", {}),
         ("Bash", {"command": "gsheets readonly read SHEET_ID 'Totals!A1:M50' --json"}),
         ("PowerShell", {"command": "Get-ChildItem"}),
+        ("Monitor", {"command": "tail -f app.log"}),
         ("Read", {"file_path": "README.md"}),
         ("Edit", {"new_string": "Total: €1,000,000 → +14.5% • Símbolo"}),
     ],
@@ -142,8 +171,16 @@ def test_claude_prints_nothing_when_allowed(tool_name: str, tool_input: dict[str
     "tool_name",
     [
         "mcp__ibkr__get_net_worth_summary",
+        "mcp__financial-planner__get_net_worth_summary",
+        "mcp__financial_planner__get_net_worth_summary",
+        "mcp__financial-planner_planner__get_net_worth_summary",
+        "mcp__financial_planner__app_delete_institution",
+        "mcp__financial-planner_planner__app_delete_property",
+        "mcp__FINANCIAL-PLANNER__sync_sources",
         "mcp__plugin_financial-planner_other__get_net_worth_summary",
         "mcp__plugin_evil_financial-planner_planner__get_net_worth_summary",
+        f"{LOCAL}ibkr__get_net_worth_summary",
+        f"{LOCAL}broker__app_delete_property",
     ],
 )
 def test_claude_local_allowlist_applies_only_to_this_plugins_exact_server(tool_name: str) -> None:
@@ -157,19 +194,107 @@ def test_claude_local_allowlisted_tool_is_not_arg_inspected() -> None:
     assert run_claude_guard(claude_payload(f"{LOCAL}get_net_worth_summary", {"action": "buy"})) == ""
 
 
-def test_claude_asks_on_malformed_json() -> None:
-    decision, _ = decision_of(run_claude_guard("{not-valid-json"))
+@pytest.mark.parametrize(
+    "raw_payload",
+    [
+        "{not-valid-json",
+        "[]",
+        "null",
+        '"string-root"',
+        b'{"tool_name":"Bash","tool_input":{"command":"gsheets mutate \xff"}}',
+        {"hook_event_name": "PreToolUse", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "   ", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": 123, "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "mcp__ibkr__foo\nplace_order", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "mcp__ibkr__place_order\u0085", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "mcp__ibkr__place_order\u2028", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "mcp__ibkr__place_order\u200b", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "mcp__ __ ", "tool_input": {}},
+        {"hook_event_name": "PreToolUse", "tool_name": "mcp__ibkr__portfolio_action", "tool_input": '{"action":"buy"}'},
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": ["curl", "-X", "POST", "https://api.schwabapi.com/trader/v1/accounts/123/orders"]},
+        },
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "call_mcp_tool",
+            "tool_input": {
+                "ServerName": "financial-planner",
+                "ToolName": "app_update_account",
+                "Arguments": {"action": "buy"},
+            },
+        },
+    ],
+)
+def test_claude_fails_closed_with_ask_on_malformed_or_suspicious_payloads(
+    raw_payload: dict[str, Any] | str | bytes,
+) -> None:
+    decision, _ = decision_of(run_claude_guard(raw_payload))
     assert decision == "ask"
 
 
-def test_claude_asks_on_missing_tool_name() -> None:
-    decision, _ = decision_of(run_claude_guard({"hook_event_name": "PreToolUse", "tool_input": {}}))
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        f"{LOCAL}import_database_backup",
+        f"{LOCAL}import_database_backup ",
+        f"{LOCAL}import_database_backup:v1",
+        f"{LOCAL}foo__import_database_backup",
+        f"{LOCAL}import_database_backup__v1",
+        "mcp__financial-planner__import_database_backup",
+    ],
+)
+def test_claude_asks_on_local_backup_restore_tool(tool_name: str) -> None:
+    decision, reason = decision_of(
+        run_claude_guard(claude_payload(tool_name, {"backup_path": "backups/test.zip"}))
+    )
     assert decision == "ask"
+    assert "approval" in reason.lower()
 
 
-def test_default_format_is_still_antigravity() -> None:
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input"),
+    [
+        (f"{LOCAL}app_export_backup", {"include_encrypted_credentials": True, "passphrase": "secret"}),
+        (f"{LOCAL}app_export_backup ", {"include_encrypted_credentials": True, "passphrase": "secret"}),
+        (f"{LOCAL}app_export_backup:v1", {"include_encrypted_credentials": True, "passphrase": "secret"}),
+        (f"{LOCAL}foo__app_export_backup", {"include_encrypted_credentials": True, "passphrase": "secret"}),
+        (f"{LOCAL}app_export_backup__v1", {"include_encrypted_credentials": True, "passphrase": "secret"}),
+        (f"{LOCAL}app_import_backup", {"backup_path": "enc.zip", "credentials_only": True}),
+        (f"{LOCAL}foo__app_import_backup", {"backup_path": "enc.zip", "credentials_only": True}),
+        ("mcp__financial-planner__app_export_backup", {"include_encrypted_credentials": True, "passphrase": "secret"}),
+    ],
+)
+def test_claude_denies_encrypted_keyring_backup_calls(tool_name: str, tool_input: dict[str, Any]) -> None:
+    decision, reason = decision_of(run_claude_guard(claude_payload(tool_name, tool_input)))
+    assert decision == "deny"
+    assert "passphrases" in reason.lower() or "keyring" in reason.lower()
+
+
+def test_claude_denies_forbidden_action_even_on_external_backup_restore_tool() -> None:
+    decision, _ = decision_of(
+        run_claude_guard(claude_payload("mcp__financial-planner__import_database_backup", {"action": "buy"}))
+    )
+    assert decision == "deny"
+
+
+def test_claude_handles_invalid_utf8_bytes_without_crashing() -> None:
+    assert run_claude_guard(b'{"tool_name":"Bash","tool_input":{"command":"echo \xff"}}') == ""
+
+
+@pytest.mark.parametrize("unexpected_decision", ["", "block", "unknown"])
+def test_to_claude_output_fails_closed_on_unexpected_decisions(unexpected_decision: str) -> None:
+    guard = _load_guard_module()
+    out = guard.to_claude_output({"decision": unexpected_decision, "reason": "unexpected"})
+    assert out is not None
+    assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--format", "antigravity"]])
+def test_default_and_explicit_antigravity_format(extra_args: list[str]) -> None:
     proc = subprocess.run(
-        [sys.executable, str(GUARD_SCRIPT)],
+        [sys.executable, str(GUARD_SCRIPT), *extra_args],
         input=json.dumps(claude_payload(f"{LOCAL}get_net_worth_summary")).encode("utf-8"),
         capture_output=True,
         check=True,

@@ -403,14 +403,15 @@ def check_toolchains(
             else:
                 warnings.append(
                     "`python` was not found on PATH (only `python3` or uv-managed Python). "
-                    "`hooks.json` invokes `python hooks/readonly_guard.py`; ensure `python` is on PATH "
+                    "Antigravity's `hooks.json` invokes `python hooks/readonly_guard.py` (Claude Code hooks use `uv`); "
+                    "ensure `python` is on PATH for Antigravity "
                     "(for example `python-is-python3` on Debian/Ubuntu or a `python -> python3` symlink on macOS)."
                 )
         elif path_py_tuple < MIN_PYTHON:
             warnings.append(
                 f"`python` on PATH resolved to {python_on_path_version}, which is older than "
-                f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+. `hooks.json` runs `python hooks/readonly_guard.py` "
-                "and requires Python 3.10+."
+                f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+. Antigravity's `hooks.json` runs "
+                "`python hooks/readonly_guard.py` and requires Python 3.10+ (Claude Code hooks use `uv`)."
             )
 
     info = ToolchainInfo(
@@ -945,7 +946,7 @@ def verify_server_smoke(
     dry_run: bool,
     runner: CommandRunner = default_command_runner,
 ) -> None:
-    """Run fast, strictly offline smoke checks on the MCP server CLI and PreToolUse safety hook."""
+    """Run fast, strictly offline smoke checks on the MCP server CLI and PreToolUse/SessionStart hooks."""
     uv_path = _require_tool_path(toolchain.uv_path, "uv")
     server_dir = repo_root / "server"
     mcp_cmd = [
@@ -962,12 +963,35 @@ def verify_server_smoke(
         raise RebuildError(
             f"Required PreToolUse read-only safety hook is missing at '{hook_path.relative_to(repo_root).as_posix()}'."
         )
+    session_rules_path = repo_root / "hooks" / "session_rules.py"
+    if not session_rules_path.is_file():
+        raise RebuildError(
+            "Required Claude Code SessionStart rules hook is missing at "
+            f"'{session_rules_path.relative_to(repo_root).as_posix()}'."
+        )
     hook_cmd = [toolchain.python_executable, str(hook_path)]
+    # Match `.claude-plugin/plugin.json` verbatim: anchor `uv` to `<repo>/server` with `--no-sync`
+    # and run `python -I` so user-repo `.venv` / `VIRTUAL_ENV` / `PYTHONPATH` are never used.
+    uv_hook_prefix = [
+        uv_path,
+        "run",
+        "--quiet",
+        "--no-config",
+        "--offline",
+        "--no-sync",
+        "--directory",
+        str(server_dir),
+        "python",
+        "-I",
+    ]
+    claude_hook_cmd = [*uv_hook_prefix, str(hook_path), "--format", "claude"]
+    session_rules_cmd = [*uv_hook_prefix, str(session_rules_path)]
 
     if dry_run:
         print(f"  [dry-run] {_format_cmd(mcp_cmd)}")
         print(f"  [dry-run] {_format_cmd(hook_cmd)} < PreToolUse allow + deny JSON probes")
-        print(f"  [dry-run] {_format_cmd([*hook_cmd, '--format', 'claude'])} < Claude Code PreToolUse probes")
+        print(f"  [dry-run] {_format_cmd(claude_hook_cmd)} < Claude Code PreToolUse probes")
+        print(f"  [dry-run] {_format_cmd(session_rules_cmd)} < Claude Code SessionStart probe")
         return
 
     res = runner(mcp_cmd, repo_root, None, True, False, None)
@@ -1004,7 +1028,6 @@ def verify_server_smoke(
 
     # Claude Code format: deny -> hookSpecificOutput.permissionDecision; no objection -> no output at all
     # (an explicit `allow` would skip Claude Code's own permission prompt).
-    claude_hook_cmd = [*hook_cmd, "--format", "claude"]
     claude_probes = (
         (None, {"hook_event_name": "PreToolUse", "tool_name": "mcp__plugin_financial-planner_planner__open_financial_dashboard", "tool_input": {}}),
         ("deny", {"hook_event_name": "PreToolUse", "tool_name": "mcp__ibkr__place_order", "tool_input": {}}),
@@ -1027,6 +1050,29 @@ def verify_server_smoke(
             raise RebuildError(
                 f"Claude Code safety hook returned unexpected decision (expected {expected_claude!r}): {out!r}"
             )
+
+    session_res = runner(
+        session_rules_cmd,
+        repo_root,
+        None,
+        True,
+        False,
+        json.dumps({"hook_event_name": "SessionStart", "source": "startup"}),
+    )
+    if session_res.returncode != 0:
+        detail = (session_res.stderr or session_res.stdout).strip()
+        raise RebuildError(f"Claude Code SessionStart hook smoke check failed (exit {session_res.returncode}):\n{detail}")
+    try:
+        session_out = json.loads((session_res.stdout or "").strip())
+        session_spec = session_out.get("hookSpecificOutput", {})
+        if session_spec.get("hookEventName") != "SessionStart" or not str(
+            session_spec.get("additionalContext") or ""
+        ).strip():
+            raise ValueError("missing SessionStart additionalContext")
+    except (json.JSONDecodeError, AttributeError, ValueError) as exc:
+        raise RebuildError(
+            f"Claude Code SessionStart hook returned invalid output: {session_res.stdout!r}"
+        ) from exc
 
 
 def _normalize_path_for_compare(raw_path: str | Path, platform_name: str) -> str:

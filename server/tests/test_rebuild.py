@@ -47,6 +47,7 @@ def _make_fake_repo(base: Path, *, repo_name: str = "financial-planner") -> Path
     (repo / "ui" / "package.json").write_text(json.dumps({"name": "financial-planner-ui"}) + "\n", encoding="utf-8")
     (repo / "ui" / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3}) + "\n", encoding="utf-8")
     (repo / "hooks" / "readonly_guard.py").write_text("# stub hook\n", encoding="utf-8")
+    (repo / "hooks" / "session_rules.py").write_text("# stub session rules hook\n", encoding="utf-8")
     (repo / "rebuild.py").write_text("# v1\n", encoding="utf-8")
     return repo
 
@@ -820,6 +821,9 @@ def test_run_rebuild_workflows_check_only_dry_run_e2e_scope_and_pull_guards(
                 return rebuild.CommandResult(0, stdout=json.dumps(out))
             decision = "deny" if "place_order" in payload["toolCall"]["name"] else "allow"
             return rebuild.CommandResult(0, stdout=json.dumps({"decision": decision}))
+        if "session_rules.py" in " ".join(cmd_list):
+            out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "rules"}}
+            return rebuild.CommandResult(0, stdout=json.dumps(out))
         return rebuild.CommandResult(0)
 
     parser = rebuild.build_arg_parser()
@@ -1000,7 +1004,8 @@ def test_verify_server_smoke_exercises_real_readonly_guard_and_fails_if_hook_mis
     )
 
     def hybrid_runner(cmd, cwd, env, capture, tee, stdin_text):
-        if str(cmd[0]) == "uv":
+        cmd_strs = [str(c) for c in cmd]
+        if "financial-planner-mcp" in cmd_strs:
             return rebuild.CommandResult(0, stdout="usage: financial-planner-mcp\n")
         return rebuild.default_command_runner(cmd, cwd, env, capture, tee, stdin_text)
 
@@ -1016,9 +1021,35 @@ def test_verify_server_smoke_exercises_real_readonly_guard_and_fails_if_hook_mis
     with pytest.raises(rebuild.RebuildError, match="print nothing"):
         rebuild.verify_server_smoke(REPO_ROOT, toolchain, dry_run=False, runner=allow_emitting_runner)
 
+    # A Claude-format guard that fails to deny `mcp__ibkr__place_order` (silent allow or `ask`) MUST fail loudly.
+    def weak_deny_runner(cmd, cwd, env, capture, tee, stdin_text):
+        if "--format" in [str(c) for c in cmd] and stdin_text and "place_order" in stdin_text:
+            out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+            return rebuild.CommandResult(0, stdout=json.dumps(out))
+        return hybrid_runner(cmd, cwd, env, capture, tee, stdin_text)
+
+    with pytest.raises(rebuild.RebuildError, match="unexpected decision"):
+        rebuild.verify_server_smoke(REPO_ROOT, toolchain, dry_run=False, runner=weak_deny_runner)
+
     # Missing hooks/readonly_guard.py MUST fail loudly
-    repo_no_hook = _make_fake_repo(tmp_path)
+    repo_no_hook = _make_fake_repo(tmp_path / "no_guard")
     (repo_no_hook / "hooks" / "readonly_guard.py").unlink()
     with pytest.raises(rebuild.RebuildError) as exc_hook:
         rebuild.verify_server_smoke(repo_no_hook, toolchain, dry_run=False, runner=hybrid_runner)
     assert "readonly_guard.py" in str(exc_hook.value)
+
+    # Missing hooks/session_rules.py MUST fail loudly
+    repo_no_session = _make_fake_repo(tmp_path / "no_session")
+    (repo_no_session / "hooks" / "session_rules.py").unlink()
+    with pytest.raises(rebuild.RebuildError) as exc_session:
+        rebuild.verify_server_smoke(repo_no_session, toolchain, dry_run=False, runner=hybrid_runner)
+    assert "session_rules.py" in str(exc_session.value)
+
+    # A SessionStart hook emitting empty or invalid JSON MUST fail loudly
+    def bad_session_runner(cmd, cwd, env, capture, tee, stdin_text):
+        if any("session_rules.py" in str(c) for c in cmd):
+            return rebuild.CommandResult(0, stdout=json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart"}}))
+        return hybrid_runner(cmd, cwd, env, capture, tee, stdin_text)
+
+    with pytest.raises(rebuild.RebuildError, match="SessionStart"):
+        rebuild.verify_server_smoke(REPO_ROOT, toolchain, dry_run=False, runner=bad_session_runner)

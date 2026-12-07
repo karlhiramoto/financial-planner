@@ -22,8 +22,8 @@ description: >-
 ## Procedure
 1. **Run Deterministic Spending Analysis:**
    - Call `analyze_spending(start_date=<YYYY-MM-DD_or_none>, end_date=<YYYY-MM-DD_or_none>, currency=<USD|EUR>, include_pending=False)` matching the user's requested timeframe (`30D`, `90D`, `6M`, `12M`, or `ALL`).
-2. **Open Interactive Spending View:**
-   - Call `open_financial_dashboard(tab="spending", currency=<USD|EUR>)` so the user can explore category/monthly charts, inspect recurring subscriptions, search transactions, toggle internal transfers, and manage regex category rules side-by-side.
+2. **Open Interactive Spending View (Antigravity only):**
+   - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="spending", currency=<USD|EUR>)` so the user can explore category/monthly charts, inspect recurring subscriptions, search transactions, toggle internal transfers, and manage regex category rules side-by-side.
 
 ## Presenting Structured Findings
 - **Headline Cash-Flow Summary:**

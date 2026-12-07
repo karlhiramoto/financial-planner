@@ -13,7 +13,7 @@ description: Run deterministic portfolio performance analysis (TWR, XIRR, CAGR, 
 ## Procedure
 1. **Run Deterministic Performance Analysis:**
    - Call `analyze_portfolio_performance(timeframe="1Y", benchmarks=["^GSPC", "^NDX", "VT", "VGK", "60/40"], currency=user_base_currency)` (adjust `timeframe` to `1M`, `3M`, `YTD`, `1Y`, `3Y`, `5Y`, or `ALL` per the user's question).
-   - If the user wants visual charts side-by-side, also call `open_financial_dashboard(tab="analyst", currency=user_base_currency)`.
+   - When running with an interactive dashboard host (Antigravity) and the user wants visual charts side-by-side, also call `open_financial_dashboard(tab="analyst", currency=user_base_currency)`.
 2. **Present Clear Structured Findings:**
    - Always state the **timeframe**, **start/end dates**, **display currency (`USD`/`EUR`)**, **FX rate**, and **data frequency** (`daily`/`monthly`/`quarterly`).
    - Compare **Portfolio TWR & XIRR** against each requested benchmark (`S&P 500`, `Nasdaq-100`, `VT`, `VGK`, `60/40`):
