@@ -68,6 +68,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `main.py` and `backup.py` re-export the shared `connector_config` contract objects, plus `validate_portal_url` acceptance and rejection cases.
 - **`tests/test_demo_harness_contract.py`**
   - Parametrized 9-tabs × USD/EUR payload-budget & schema contract tests plus ASGI verification of `financial_planner.harness` (CSP, Host/CSRF guards, reset modes, offline VPN stub).
+- **`tests/conftest.py`, `tests/factories.py`, `tests/test_factories.py`**
+  - Shared fixtures (`ledger_repo`, `memory_secrets`, `live_app`, `demo_app`) and synthetic builders (`build_minimal_pdf`, `write_minimal_xlsx`, `generate_ephemeral_rsa_keypair`, `make_institution`, `make_account`, `FakeMcpSession`, `FakeSchemaMcpSession`, `make_mcp_factory`), with smoke tests. New tests import these instead of defining local copies.
 - **`tests/test_rebuild.py`**
   - Cross-platform `rebuild.py` toolchain probes, repo-confined `--clean`, lock/bundle checks, Antigravity & Claude Code hook smoke checks, safe `plugins.json` registration, `--check-only`, `--dry-run`, and `--pull` guards.
 - **`tests/test_property_invariants.py`**
