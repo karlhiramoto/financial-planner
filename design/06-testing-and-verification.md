@@ -44,6 +44,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `ReadOnlyMcpClient` double read-only gate, IBKR Flex XML & MCP, Schwab GET-only API & MCP, shared `asset_classification.py` taxonomy & provenance, and token redaction.
 - **`tests/test_robinhood_oauth_sync.py`**
   - Robinhood Official MCP OAuth 2.1 PKCE + DCR, host pinning, `{"data": ..., "guide": ...}` envelope unwrapping, `rhs_account_number` crypto scoping, read-only allowlist enforcement, and mode-switch isolation.
+- **`tests/test_sheets_number_parsing.py`**
+  - Google Sheets bootstrap `_clean_number` parity with `parse_number` for EU, US, accounting, and sentinel cell formats.
 - **`tests/test_statement_parsers.py`**
   - OFX/QFX, Schwab/ClickTrade/Vanguard/T. Rowe Price/generic broker CSVs, ClickTrade `.xlsx` OOXML security & parsing, mortgage/HOA/AppFolio/Propertyware CSVs, institution auto-attachment, and `needs_review` fallback.
 - **`tests/test_tax_planner.py`**

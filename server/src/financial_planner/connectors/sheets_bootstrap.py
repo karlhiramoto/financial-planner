@@ -29,6 +29,7 @@ from .asset_classification import (
 )
 from .gdrive_statements import resolve_confined_path
 from .market_data import normalize_ticker_for_yahoo
+from .statement_parsers.broker_csv_ofx import parse_number
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ROW_INDEX_RE = re.compile(r"^#?\d+\.?$")
@@ -98,16 +99,9 @@ def _clean_number(val: Any) -> float:
     if isinstance(val, (int, float)):
         num = float(val)
         return num if math.isfinite(num) else 0.0
-    s = str(val).strip().replace(",", "").replace("$", "").replace("€", "").replace("%", "")
-    if s in {"--", "-", "N/A", "#N/A", "#DIV/0!"}:
-        return 0.0
-    if s.startswith("(") and s.endswith(")"):
-        s = "-" + s[1:-1]
-    try:
-        num = float(s)
-        return num if math.isfinite(num) else 0.0
-    except ValueError:
-        return 0.0
+    # Sheets exports carry locale-formatted strings (`1.234,56` in EU sheets), so share the
+    # statement parsers' US/EU/accounting-aware parser instead of blindly stripping commas.
+    return parse_number(str(val))
 
 
 def _normalize_date(raw: str) -> str | None:
