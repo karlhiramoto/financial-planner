@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from factories import build_minimal_pdf
+
 from financial_planner.connectors.asset_classification import infer_asset_category
 from financial_planner.connectors.statement_parsers import mortgage_tax_pdf
 from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import (
@@ -27,53 +29,6 @@ from financial_planner.engines.tax_planner import (
     simulate_tax_plan,
 )
 from financial_planner.profile import UserProfile, _default_swap_pairs
-
-
-def _build_minimal_pdf(lines: list[str]) -> bytes:
-    """Create a valid single-page PDF 1.4 document with Helvetica text readable by pdfplumber."""
-    stream_lines = ["BT", "/F1 11 Tf", "50 760 Td", "15 TL"]
-    for idx, line in enumerate(lines):
-        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        if idx == 0:
-            stream_lines.append(f"({escaped}) Tj")
-        else:
-            stream_lines.append(f"T* ({escaped}) Tj")
-    stream_lines.append("ET")
-    stream_bytes = "\n".join(stream_lines).encode("latin-1")
-
-    objects = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        (
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
-        ),
-        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-        (
-            f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
-            + stream_bytes
-            + b"\nendstream\nendobj\n"
-        ),
-    ]
-
-    buf = bytearray(b"%PDF-1.4\n")
-    offsets: list[int] = [0]
-    for obj in objects:
-        offsets.append(len(buf))
-        buf.extend(obj)
-
-    xref_pos = len(buf)
-    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
-    buf.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    buf.extend(
-        (
-            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
-            f"startxref\n{xref_pos}\n%%EOF\n"
-        ).encode("ascii")
-    )
-    return bytes(buf)
 
 
 def _setup_basic_voo_ledger(tmp_path: Path, as_of: date) -> tuple[LedgerRepository, UserProfile]:
@@ -711,7 +666,7 @@ def test_simulate_tax_plan_end_to_end(tmp_path: Path) -> None:
     # Ingest a real generated 1099-DIV PDF via pdfplumber and store it in ingested_documents
     pdf_path = tmp_path / "2026_Synthetic_1099-DIV.pdf"
     pdf_path.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Form 1099-DIV Dividends and Distributions",
                 "Tax Year: 2026",
@@ -939,7 +894,7 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     # 2. Real PDF via pdfplumber: Official IRS 1099-B header with OMB No. + accounting negatives + uncomma'd amounts
     pdf_1099b = tmp_path / "2025_Broker_1099B.pdf"
     pdf_1099b.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Form 1099-B Proceeds From Broker and Barter Exchange Transactions (OMB No. 1545-0715)",
                 "Tax Year: 2025",
@@ -1000,7 +955,7 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     # 4. Real PDF via pdfplumber: Form 1098
     pdf_1098 = tmp_path / "2025_Form_1098.pdf"
     pdf_1098.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Form 1098 Mortgage Interest Statement",
                 "Tax Year: 2025",
@@ -1025,7 +980,7 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     # 5. Real PDF via pdfplumber: Mortgage Servicer Statement (US + EU formatting)
     pdf_mtg = tmp_path / "2026-05_Mortgage_Statement.pdf"
     pdf_mtg.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Monthly Mortgage Billing Statement",
                 "Servicer: Demo Loan Servicing LLC",
@@ -1073,7 +1028,7 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     corrupt_pdf = tmp_path / "corrupt.pdf"
     corrupt_pdf.write_bytes(b"%PDF-1.4\nnot valid pdf data\x00\xff")
     unrecognized_pdf = tmp_path / "random_memo.pdf"
-    unrecognized_pdf.write_bytes(_build_minimal_pdf(["Hello World", "This is an unrelated memo."]))
+    unrecognized_pdf.write_bytes(build_minimal_pdf(["Hello World", "This is an unrelated memo."]))
     with repo.connect() as conn:
         assert parse_mortgage_or_tax_pdf(corrupt_pdf, repo, document_id=13, conn=conn) is None
         assert parse_mortgage_or_tax_pdf(unrecognized_pdf, repo, document_id=14, conn=conn) is None

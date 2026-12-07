@@ -74,8 +74,12 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `main.py` and `backup.py` re-export the shared `connector_config` contract objects, plus `validate_portal_url` acceptance and rejection cases.
 - **`tests/test_demo_harness_contract.py`**
   - Parametrized 9-tabs × USD/EUR payload-budget & schema contract tests plus ASGI verification of `financial_planner.harness` (CSP, Host/CSRF guards, reset modes, offline VPN stub).
+- **`tests/test_util_numbers.py`, `tests/test_util_dates.py`, `tests/test_util_text.py`, `tests/test_util_currency.py`, `tests/test_util_package.py`**
+  - Shared `util/` helpers: AST-verified stdlib-only leaf-module invariant (with anti-tautology tests), input-validation and edge-case checks, Hypothesis property tests, and parity checks across every module-private copy they replace.
 - **`tests/test_rebuild.py`**
   - Cross-platform `rebuild.py` toolchain probes, repo-confined `--clean`, lock/bundle checks, Antigravity & Claude Code hook smoke checks, safe `plugins.json` registration, `--check-only`, `--dry-run`, and `--pull` guards.
+- **`tests/conftest.py`, `tests/factories.py`, `tests/test_factories.py`**
+  - Shared fixtures (`ledger_repo`, `memory_secrets`, `live_app`, `demo_app`) and synthetic builders (`build_minimal_pdf`, `write_minimal_xlsx`, `generate_ephemeral_rsa_keypair`, `make_institution`, `make_account`, `FakeMcpSession`, `FakeSchemaMcpSession`, `make_mcp_factory`), with smoke tests. New tests import these instead of defining local copies.
 - **`tests/test_property_invariants.py`**
   - Offline Hypothesis property-based, metamorphic, and stateful invariant tests for numeric/date parsers, `normalize_ticker_for_yahoo`, `infer_asset_category`, ClickTrade `.xlsx` invariance, and `AccountLifecycleStateMachine`.
 
@@ -104,6 +108,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `fixtures.ts` & `fixtures.test.ts`: shared synthetic test fixtures (`makeBridge`, `makeInstitution`, `makeConnections`, `currentServerFields`/`dashboardStateResult` reading `EXPECTED_SERVER_API_VERSION`/`REQUIRED_APP_TOOLS`, and `deferred`); new UI tests import these instead of local copies.
   - `InstitutionLinkingGuide.test.tsx`, `RobinhoodOAuth.test.tsx`, `PlaidLink.test.tsx`, & `SyncStatusDrawer.test.tsx`: per-connector setup guides, OAuth/Hosted Link handshakes, and sticky bottom sync drawer states.
   - `TaxTab.test.tsx`, `SpendingTab.test.tsx`, & `RealEstateAndPlanning.test.tsx`: TLH wash-sale badges, spending triage & rule editor, real estate CRUD/period pills, and Monte Carlo planning controls.
+  - `format.test.ts`: shared `ui/src/lib/format.ts` helpers (`resolveFx` single and multi-candidate fallback for zero/negative/non-finite rates, `formatPct` non-finite/rounded-zero/decimals guards, `formatLocalAmount` currency-trimming/non-finite/rounded-zero cases, `formatBytes` boundary and invalid-size guards, error-message, and stateless control-character cases).
 - **Single-File Bundle Check (`server/src/financial_planner/ui_dist/dashboard.html`):**
   - Exists and is `< 2 MiB`.
   - Contains zero external `http://` or `https://` `<script src=...>` or `<link rel="stylesheet" href=...>` tags (Antigravity CSP compliance).

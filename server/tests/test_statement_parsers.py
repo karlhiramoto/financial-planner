@@ -7,6 +7,8 @@ from typing import Any
 
 import pytest
 
+from factories import build_minimal_pdf
+
 from financial_planner.connectors.gdrive_statements import ingest_document_manifest
 from financial_planner.connectors.statement_parsers.broker_csv_ofx import (
     mask_account_identifier,
@@ -3586,34 +3588,6 @@ def test_clicktrade_pr22_review_comment_regressions(tmp_path: Path) -> None:
     assert repo.list_transactions(tx_types=["deposit", "withdrawal"]) == []
 
 
-def _build_minimal_pdf(lines: list[str]) -> bytes:
-    stream_lines = ["BT", "/F1 11 Tf", "50 760 Td", "15 TL"]
-    for idx, line in enumerate(lines):
-        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        stream_lines.append(f"({escaped}) Tj" if idx == 0 else f"T* ({escaped}) Tj")
-    stream_lines.append("ET")
-    stream_bytes = "\n".join(stream_lines).encode("latin-1")
-    objects = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
-        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-        f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream\nendobj\n",
-    ]
-    out = bytearray(b"%PDF-1.4\n")
-    offsets = [0]
-    for obj in objects:
-        offsets.append(len(out))
-        out.extend(obj)
-    xref_pos = len(out)
-    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
-    out.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    out.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
-    return bytes(out)
-
-
 def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation(tmp_path: Path) -> None:
     """Verifies monotonic mortgage PDFs, mortgage_csv, hoa_csv dedup, hoa_pdf, pm_owner_csv, and broker CSV isolation."""
     from financial_planner.connectors.gdrive_statements import (
@@ -3694,7 +3668,7 @@ def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation
     # 1. Newer 2026 mortgage PDF updates balance to $190,000 AND records payment entry
     pdf_2026 = mtg_dir / "2026-05_mortgage_statement.pdf"
     pdf_2026.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Monthly Mortgage Statement",
                 "Loan Number: XXXXX4821",
@@ -3718,7 +3692,7 @@ def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation
     # 2. Older 2023 mortgage PDF ingested AFTER 2026 MUST NOT overwrite 2026 balance, while STILL recording 2023 payment!
     pdf_2023 = mtg_dir / "2023-05_mortgage_statement.pdf"
     pdf_2023.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Monthly Mortgage Statement",
                 "Loan Number: XXXXX4821",
@@ -3771,7 +3745,7 @@ def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation
     # Also test HOA PDF
     hoa_pdf = hoa_dir / "2026-04_hoa_statement.pdf"
     hoa_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Homeowners Association Account Statement",
                 "Association: Oakridge HOA",
@@ -3822,7 +3796,7 @@ def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation
     # 6. Unmatched mortgage PDF queues cleanly into needs_review and commits via record_parsed_statement(property_ledger_entry)
     unmatched_mtg = mtg_dir / "2026-06_unknown_loan.pdf"
     unmatched_mtg.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Monthly Mortgage Statement",
                 "Loan Number: XXXXX9999",
@@ -3870,7 +3844,6 @@ def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation
     assert any(h["normalized_ticker"] == "VTI" for h in repo.list_latest_holdings(primary_only=False))
 
 
-@pytest.mark.asyncio
 async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit(tmp_path: Path) -> None:
     """Covers Loop 1 hardening: bank/savings CSV isolation, cross-format CSV+PDF dedup, placeholders,
     curtailment tie-break, cross-month special assessment matching, reprocess_needs_review, and commit validation."""
@@ -3888,7 +3861,7 @@ async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit
     # 1. Unmatched mortgage PDF with ZERO active mortgages MUST queue into needs_review & redact PII
     mtg_unmatched = imports / "2026-05_zero_mortgages.pdf"
     mtg_unmatched.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Monthly Mortgage Billing Statement",
                 "Borrower SSN: 123-45-6789",
@@ -4069,7 +4042,7 @@ async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit
     # Matching HOA PDF for same date/amount MUST deduplicate cleanly with hoa_csv!
     hoa_pdf = imports / "2026-04_pinecrest_hoa.pdf"
     hoa_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Homeowners Association Statement",
                 "Association Name: Pinecrest Association",
@@ -4179,7 +4152,6 @@ async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit
     assert "...7890" in raw_summary_str
 
 
-@pytest.mark.asyncio
 async def test_loop2_statement_parser_and_commit_hardening(tmp_path: Path) -> None:
     """Loop 2 regressions: holding_snapshot cost_basis, linear-time regexes, signed escrow/HOA credits, IBAN/prose redaction, primary rejection, bond CSV isolation, suffix years, non-USD currency, batch MCP commit."""
     import time
@@ -4337,7 +4309,7 @@ async def test_loop2_statement_parser_and_commit_hardening(tmp_path: Path) -> No
     # 6. Non-USD (GBP) mortgage PDF & HOA PDF preserve configured mortgage/property currency
     uk_mtg_pdf = imports / "thames_2026_05.pdf"
     uk_mtg_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Monthly Mortgage Statement",
                 "Mortgage Servicer: Thames Lending",
@@ -4354,7 +4326,7 @@ async def test_loop2_statement_parser_and_commit_hardening(tmp_path: Path) -> No
     )
     uk_hoa_pdf = imports / "baker_hoa_2026_05.pdf"
     uk_hoa_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Homeowners Association Statement",
                 "Association Name: Baker Mansions",
@@ -4620,7 +4592,7 @@ def test_loop3_parser_conflict_and_currency_hardening(tmp_path: Path) -> None:
     )
     mtg_pdf = imports / "sol_mortgage_2026_05.pdf"
     mtg_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Monthly Mortgage Statement",
                 "Mortgage Servicer: Sol Servicing",
@@ -4659,7 +4631,7 @@ def test_loop3_parser_conflict_and_currency_hardening(tmp_path: Path) -> None:
     )
     pm_eu_pdf = imports / "sol_owner_2026_05.pdf"
     pm_eu_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "AppFolio Owner Statement",
                 "Property: Calle Sol 12",
@@ -4705,7 +4677,7 @@ def test_loop3_parser_conflict_and_currency_hardening(tmp_path: Path) -> None:
     )
     hoa_cross_pdf = imports / "beta_under_portal_a.pdf"
     hoa_cross_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Homeowners Association Statement",
                 "Association Name: Beta Ridge HOA",
@@ -4879,7 +4851,6 @@ def test_spanish_csv_explicit_category_column_preserved_under_clicktrade_profile
     assert repo.delete_ticker_category("ANA.MC", reclassify=True)["new_category"] == "Core Spain"
     assert repo.delete_ticker_category("AGG", reclassify=True)["new_category"] == "Global Bonds"
     assert repo.delete_ticker_category("CHEM.DE", reclassify=True)["new_category"] == "Petchem"
-
 
 
 def test_troweprice_tx_and_holdings_csv_pii_free_and_filtered(tmp_path: Path) -> None:
