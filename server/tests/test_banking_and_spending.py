@@ -79,7 +79,6 @@ def _generate_ephemeral_self_signed_cert() -> tuple[str, str]:
 # ── Enable Banking (EU PSD2 AIS-only) Tests ────────────────────────────────
 
 
-@pytest.mark.asyncio
 async def test_enable_banking_rs256_jwt_pagination_consent_warning_and_zero_pis(tmp_path: Path) -> None:
     priv_pem, pub_pem = generate_ephemeral_rsa_keypair()
     repo = LedgerRepository(tmp_path / "eb.db")
@@ -297,7 +296,6 @@ async def test_enable_banking_rs256_jwt_pagination_consent_warning_and_zero_pis(
     assert res_bad_cfg.status == "error"
 
 
-@pytest.mark.asyncio
 async def test_enable_banking_shared_credentials_multicurrency_same_iban_and_ais_sca_flow(tmp_path: Path) -> None:
     priv_pem, pub_pem = generate_ephemeral_rsa_keypair()
     repo = LedgerRepository(tmp_path / "eb_multi.db")
@@ -539,7 +537,6 @@ async def test_enable_banking_shared_credentials_multicurrency_same_iban_and_ais
     assert any("(GBP)" in a["name"] for a in saved_accts)
 
 
-@pytest.mark.asyncio
 async def test_enable_banking_stable_primary_id_uid_rotation_and_stale_deactivation(tmp_path: Path) -> None:
     """Regression test for B1 (no primary rename / no duplicate txs / stale deactivation) & B2 (identification_hash across uid rotation)."""
     priv_pem, _ = generate_ephemeral_rsa_keypair()
@@ -727,7 +724,6 @@ async def test_enable_banking_stable_primary_id_uid_rotation_and_stale_deactivat
     assert sorted(a["balance_local"] for a in active4.values() if a["currency"] == "EUR") == [555.0, 1300.0]
 
 
-@pytest.mark.asyncio
 async def test_enable_banking_disappearing_eur_second_usd_and_dedup_reactivation(tmp_path: Path) -> None:
     """Regression test for S-A (EUR disappears -> USD keeps _usd; second USD keeps first _usd) & S-B (dedup primary promotion on deactivation + clean reactivation without IntegrityError)."""
     priv_pem, _ = generate_ephemeral_rsa_keypair()
@@ -873,7 +869,6 @@ async def test_enable_banking_disappearing_eur_second_usd_and_dedup_reactivation
     assert [r["account_id"] for r in usd_txs3] == ["revolut_es:revolut_es_2222_usd"]
 
 
-@pytest.mark.asyncio
 async def test_enable_banking_real_sessions_shape_uid_only_identical_names_txs_balances_and_partial_429(
     tmp_path: Path,
 ) -> None:
@@ -1168,7 +1163,6 @@ async def test_enable_banking_real_sessions_shape_uid_only_identical_names_txs_b
 # ── SimpleFIN Bridge Tests ─────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
 async def test_simplefin_setup_token_auto_claim_classification_and_ssrf_guards(tmp_path: Path) -> None:
     repo = LedgerRepository(tmp_path / "sf.db")
     repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.14, "test")
@@ -1314,7 +1308,6 @@ async def test_simplefin_setup_token_auto_claim_classification_and_ssrf_guards(t
 # ── Teller.io mTLS Connector Tests ─────────────────────────────────────────
 
 
-@pytest.mark.asyncio
 async def test_teller_sync_credit_card_ledger_only_and_mtls_cleanup(tmp_path: Path) -> None:
     cert_pem, key_pem = _generate_ephemeral_self_signed_cert()
     ctx = _create_mtls_context(cert_pem, key_pem)
@@ -2141,7 +2134,6 @@ def test_spending_pr16_review_regressions(tmp_path: Path) -> None:
     assert brk_leg["can_categorize"] is False
 
 
-@pytest.mark.asyncio
 async def test_enable_banking_pending_sweep_preserves_locked_pending_category(tmp_path: Path) -> None:
     """Manually locked pending Enable Banking rows retain their category on re-sync & settlement."""
     priv_pem, _ = generate_ephemeral_rsa_keypair()
@@ -2242,7 +2234,6 @@ async def test_enable_banking_pending_sweep_preserves_locked_pending_category(tm
     assert bool(txs3["Boutique Studio"]["category_locked"]) is True
 
 
-@pytest.mark.asyncio
 async def test_enable_banking_truncated_pagination_does_not_sweep_pending_rows(tmp_path: Path) -> None:
     """When Enable Banking pagination stops early (cycle_detected), un-fetched pending holds must NOT be deleted."""
     priv_pem, _ = generate_ephemeral_rsa_keypair()

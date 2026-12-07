@@ -1057,7 +1057,6 @@ async def test_mcp_manage_real_estate_asset_and_app_crud_tools(tmp_path: Path) -
     assert del_pt["real_estate"]["portals"] == []
 
 
-@pytest.mark.asyncio
 async def test_real_estate_loop1_validation_edge_math_and_parser_regressions(tmp_path: Path) -> None:
     """Covers Loop 1 validation, partial-update semantics, multi-page/separate-line PM PDFs,
     strict TTM 12-month anchor, multi-cycle quarterly HOA scaling, ledger-only annual_history,
@@ -1502,7 +1501,6 @@ async def test_real_estate_loop1_validation_edge_math_and_parser_regressions(tmp
     assert rs["bank_reconciliation"]["reconciled"] is False
 
 
-@pytest.mark.asyncio
 async def test_loop2_real_estate_engine_and_mcp_hardening(tmp_path: Path) -> None:
     """Loop 2 regressions: explicit-None partial updates, unified TTM anchor, HOA distinct-month cycles, mixed P/I apportionment, component-wise owner_direct, escrowed-only flags, primary HOA/escrow, YTD, mortgage dedup, role switch."""
     from financial_planner.main import create_server

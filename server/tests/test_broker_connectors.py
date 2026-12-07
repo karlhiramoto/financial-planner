@@ -1136,7 +1136,6 @@ async def test_ibkr_flex_and_mcp_acct_alias_types_and_multi_asset_classification
     assert saved_holdings["MSFT"]["source_category"] is None
 
 
-@pytest.mark.asyncio
 async def test_prague_xpra_idempotency_across_market_data_and_ticker_category_overrides(
     tmp_path: Path,
 ) -> None:

@@ -791,7 +791,6 @@ def test_demo_seed_immediate_transaction_rollback_and_concurrent_activation(
     assert seed_calls == 1
 
 
-@pytest.mark.asyncio
 async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     priv_pem = priv.private_bytes(
@@ -1202,7 +1201,6 @@ async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path
     assert secrets.has_secret("enable_banking", "app_id")
 
 
-@pytest.mark.asyncio
 async def test_legacy_config_session_id_migration_and_demo_mode_keyring_isolation(tmp_path: Path) -> None:
     """Regression test for B4 (legacy SQLite config.session_id preserved/migrated on startup & edit) and S1 (demo mode never touches live keyring)."""
 
@@ -1296,7 +1294,6 @@ async def test_legacy_config_session_id_migration_and_demo_mode_keyring_isolatio
     assert spy_live.get_secret("demo_ibkr", "token") == "real-live-token-never-touch"
 
 
-@pytest.mark.asyncio
 async def test_deep_review_api_base_pinning_config_allowlist_reserved_slugs_and_retryable_csrf(
     tmp_path: Path,
 ) -> None:

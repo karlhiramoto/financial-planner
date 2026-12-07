@@ -3844,7 +3844,6 @@ def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation
     assert any(h["normalized_ticker"] == "VTI" for h in repo.list_latest_holdings(primary_only=False))
 
 
-@pytest.mark.asyncio
 async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit(tmp_path: Path) -> None:
     """Covers Loop 1 hardening: bank/savings CSV isolation, cross-format CSV+PDF dedup, placeholders,
     curtailment tie-break, cross-month special assessment matching, reprocess_needs_review, and commit validation."""
@@ -4153,7 +4152,6 @@ async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit
     assert "...7890" in raw_summary_str
 
 
-@pytest.mark.asyncio
 async def test_loop2_statement_parser_and_commit_hardening(tmp_path: Path) -> None:
     """Loop 2 regressions: holding_snapshot cost_basis, linear-time regexes, signed escrow/HOA credits, IBAN/prose redaction, primary rejection, bond CSV isolation, suffix years, non-USD currency, batch MCP commit."""
     import time
