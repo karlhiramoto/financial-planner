@@ -63,7 +63,7 @@ jobs:
           if [ -n "$API_KEY" ]; then check ANTHROPIC_API_KEY "$API_KEY" sk-ant-api; fi
           echo "Claude credential secret looks well-formed."
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
