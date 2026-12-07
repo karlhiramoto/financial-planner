@@ -51,7 +51,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_banking_and_spending.py`**
   - Enable Banking AIS-only RS256 JWT & consent lifecycle, SimpleFIN setup-token claim & sync, legacy Teller compatibility, Spending categorization rules, property tagging, internal/FX transfer pairing, and recurring detection.
 - **`tests/test_simplefin_account_lifecycle.py`**
-  - SimpleFIN deactivation of accounts missing from clean responses, reactivation on return, and no deactivation on partial (`errors`) or empty responses.
+  - SimpleFIN deactivation of accounts missing from clean responses (preserving `institution_locked` and other institutions' accounts), `dedup_group` primary reactivation invariants, and no deactivation on partial (`errors`, incl. non-list/whitespace), malformed `accounts`, or empty responses.
 - **`tests/test_plaid_connector.py`**
   - Plaid read-only Hosted Link & Update Mode, host pinning, endpoint allowlist, `/accounts/get`, incremental `/transactions/sync` cursor & pending-to-posted lock preservation, and `/investments/holdings/get` zero-double-counting.
 - **`tests/test_real_estate_and_planning.py`**
