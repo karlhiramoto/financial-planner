@@ -22,6 +22,7 @@ import { AccountsTab } from './components/AccountsTab';
 import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
+import { buildBrowserSyncPrompt } from './components/institutionGuides';
 import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
@@ -466,6 +467,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [syncSession, setSyncSession] = useState<SyncSessionState | null>(null);
   const [syncDrawerExpanded, setSyncDrawerExpanded] = useState<boolean>(true);
   const [isSyncRequestPending, setIsSyncRequestPending] = useState<boolean>(false);
+  const [browserSyncPendingId, setBrowserSyncPendingId] = useState<string | null>(null);
+  const [drawerBrowserSyncNotice, setDrawerBrowserSyncNotice] = useState<string | null>(null);
+  const browserSyncPendingRef = useRef<string | null>(null);
+  const browserSyncSeqRef = useRef<number>(0);
 
   const refreshDescId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -536,8 +541,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     syncSeqRef.current += 1;
     syncSessionRunningRef.current = false;
     syncTriggerRef.current = null;
+    browserSyncSeqRef.current += 1;
+    browserSyncPendingRef.current = null;
     if (mountedRef.current) {
       setSyncSession(null);
+      setBrowserSyncPendingId(null);
+      setDrawerBrowserSyncNotice(null);
     }
   }, []);
 
@@ -1567,6 +1576,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       pendingSyncCountRef.current += 1;
       try {
         setIsSyncRequestPending(true);
+        setDrawerBrowserSyncNotice(null);
         syncSessionRunningRef.current = true;
         syncTriggerRef.current = triggerEl ?? null;
 
@@ -1655,6 +1665,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const handleDismissSyncDrawer = useCallback(() => {
     if (syncSessionRunningRef.current) return;
     setSyncSession(null);
+    setDrawerBrowserSyncNotice(null);
     const trigger = syncTriggerRef.current;
     syncTriggerRef.current = null;
     queueMicrotask(() => {
@@ -1665,6 +1676,81 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
     });
   }, []);
+
+  const handleStartBrowserSync = useCallback(
+    async (
+      institutionId: string,
+    ): Promise<{ ok: boolean; name?: string; error?: string; ignored?: boolean }> => {
+      if (!bridge.canMessage) return { ok: false, ignored: true };
+      if (browserSyncPendingRef.current !== null) return { ok: false, ignored: true };
+      const conn = connectionsRef.current;
+      const inst = conn?.institutions.find((item) => item.id === institutionId);
+      if (!inst || !inst.enabled || inst.connector_type !== 'browser_fallback') {
+        return {
+          ok: false,
+          name: inst?.name,
+          error: 'Institution is disabled or no longer configured for Browser Sync.',
+        };
+      }
+      const seq = ++browserSyncSeqRef.current;
+      const startMode = dataModeRef.current;
+      browserSyncPendingRef.current = inst.id;
+      setBrowserSyncPendingId(inst.id);
+      setDrawerBrowserSyncNotice(null);
+      try {
+        await bridge.sendMessage(buildBrowserSyncPrompt(inst, conn?.imports_dir));
+        if (!mountedRef.current || browserSyncSeqRef.current !== seq || dataModeRef.current !== startMode) {
+          return { ok: false, ignored: true };
+        }
+        return { ok: true, name: inst.name };
+      } catch (err) {
+        if (!mountedRef.current || browserSyncSeqRef.current !== seq || dataModeRef.current !== startMode) {
+          return { ok: false, ignored: true };
+        }
+        return {
+          ok: false,
+          name: inst.name,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        if (browserSyncSeqRef.current === seq) {
+          browserSyncPendingRef.current = null;
+          if (mountedRef.current) {
+            setBrowserSyncPendingId(null);
+          }
+        }
+      }
+    },
+    [bridge],
+  );
+
+  const handleDrawerBrowserSync = useCallback(
+    async (institutionId: string) => {
+      const res = await handleStartBrowserSync(institutionId);
+      if (res.ignored) return;
+      if (res.ok) {
+        setDrawerBrowserSyncNotice(`Requested guided browser sync for ${res.name} in chat.`);
+      } else {
+        setErrorBanner({
+          message: res.name
+            ? `Could not trigger browser sync for ${res.name}: ${res.error}`
+            : `Could not trigger browser sync: ${res.error}`,
+          source: 'action',
+        });
+      }
+    },
+    [handleStartBrowserSync],
+  );
+
+  const browserSyncEligibleIds = useMemo<ReadonlySet<string>>(() => {
+    const ids = new Set<string>();
+    for (const inst of connections?.institutions ?? []) {
+      if (inst.enabled && inst.connector_type === 'browser_fallback') {
+        ids.add(inst.id);
+      }
+    }
+    return ids;
+  }, [connections]);
 
   const institutionNames = useMemo<Record<string, string>>(() => {
     const map: Record<string, string> = {};
@@ -1954,6 +2040,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             canSync={connected && canCallServerTools}
             syncPending={isSyncRequestPending}
             syncingCountry={syncSession?.phase === 'running' ? syncSession.country : null}
+            browserSyncPendingId={browserSyncPendingId}
+            onStartBrowserSync={bridge.canMessage ? handleStartBrowserSync : undefined}
             onSyncCountry={handleRunCountrySync}
             onRefresh={() => fetchTabState('connections', currency)}
             onLoadDemo={handleLoadDemo}
@@ -2114,6 +2202,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           expanded={syncDrawerExpanded}
           institutionNames={institutionNames}
           institutionConnectors={institutionConnectors}
+          browserSyncEligibleIds={browserSyncEligibleIds}
+          browserSyncPendingId={browserSyncPendingId}
+          browserSyncNotice={drawerBrowserSyncNotice}
+          onStartBrowserSync={bridge.canMessage ? handleDrawerBrowserSync : undefined}
           onToggleExpanded={() => setSyncDrawerExpanded((v) => !v)}
           onDismiss={handleDismissSyncDrawer}
         />
