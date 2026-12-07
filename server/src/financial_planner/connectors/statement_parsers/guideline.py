@@ -23,6 +23,7 @@ from typing import Any
 from ...db.repository import LedgerRepository, utc_now_iso
 from ..asset_classification import infer_asset_category
 from ..market_data import normalize_ticker_for_yahoo
+from ._common import read_bounded_text
 from .broker_csv_ofx import (
     _ensure_import_account,
     _resolve_import_institution_id,
@@ -178,12 +179,7 @@ def _split_holding_by_bucket(
 
 def _read_bounded_csv_text(path: Path) -> str | None:
     """Read UTF-8-SIG text up to `MAX_GUIDELINE_CSV_BYTES`, returning None if oversized or unreadable."""
-    try:
-        if path.stat().st_size > MAX_GUIDELINE_CSV_BYTES:
-            return None
-        return path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return None
+    return read_bounded_text(path, max_bytes=MAX_GUIDELINE_CSV_BYTES)
 
 
 def _ensure_guideline_bucket_accounts(
