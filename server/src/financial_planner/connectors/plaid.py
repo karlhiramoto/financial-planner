@@ -800,7 +800,7 @@ def _classify_plaid_account(raw_acct: dict[str, Any]) -> tuple[str, str]:
     if acct_type == "investment":
         if "roth" in subtype:
             return "roth_ira", "tax_free"
-        if "401k" in subtype or "401(k)" in subtype:
+        if re.search(r"(?<!\d)401(?:[\s_-]*k|\s*\(\s*k\s*\))(?![a-z0-9])", subtype):
             return "401k", "tax_deferred"
         if any(
             tok in subtype

@@ -44,10 +44,13 @@ SCHWAB_READONLY_ALLOWLIST: frozenset[str] = frozenset(
 
 
 def _map_schwab_account_type(raw_type: str | None) -> tuple[str, str]:
-    normalized = re.sub(r"[^A-Z0-9]+", " ", (raw_type or "").upper()).strip()
+    spaced = re.sub(r"([A-Za-z])(401|403|457)", r"\1 \2", raw_type or "")
+    normalized = re.sub(r"[^A-Z0-9]+", " ", spaced.upper()).strip()
     if re.search(r"\bROTH\b", normalized):
         return "roth_ira", "tax_free"
-    if re.search(r"\b(?:IRA|401\s*K?|SEP|SIMPLE)\b", normalized):
+    if re.search(r"\b401\s*K\b", normalized):
+        return "401k", "tax_deferred"
+    if re.search(r"\b(?:IRA|SEP|SIMPLE)\b", normalized):
         return "traditional_ira", "tax_deferred"
     return "taxable", "taxable"
 
@@ -55,10 +58,13 @@ def _map_schwab_account_type(raw_type: str | None) -> tuple[str, str]:
 def _infer_schwab_account_type_from_label(raw_label: str | None) -> tuple[str, str]:
     """Classify free-text Schwab CSV account labels/filenames without matching 'Sep' or 'Simple'."""
     spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", raw_label or "")
+    spaced = re.sub(r"([A-Za-z])(401|403|457)", r"\1 \2", spaced)
     normalized = re.sub(r"[^A-Z0-9]+", " ", spaced.upper()).strip()
     if re.search(r"\bROTH(?:\s*IRA)?\b", normalized):
         return "roth_ira", "tax_free"
-    if re.search(r"\b(?:IRA|401\s*K|403\s*B|457\s*B|(?:SEP|SIMPLE)\s+IRA)\b", normalized):
+    if re.search(r"\b401\s*K\b", normalized):
+        return "401k", "tax_deferred"
+    if re.search(r"\b(?:IRA|403\s*B|457\s*B|(?:SEP|SIMPLE)\s+IRA)\b", normalized):
         return "traditional_ira", "tax_deferred"
     return "taxable", "taxable"
 
