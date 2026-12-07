@@ -64,6 +64,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Plaid read-only Hosted Link & Update Mode, host pinning, endpoint allowlist, `/accounts/get`, incremental `/transactions/sync` cursor & pending-to-posted lock preservation, and `/investments/holdings/get` zero-double-counting.
 - **`tests/test_real_estate_and_planning.py`**
   - Golden Vector #5 AppFolio/Propertyware PDFs & reserve checksums, non-double-counting OpEx/Escrow/HOA/Debt composition, primary residence exclusion, mortgage amortization, Accumulation waterfall, and seeded Monte Carlo Retirement Drawdown.
+- **`tests/test_connector_config.py`**
+  - `main.py` and `backup.py` re-export the shared `connector_config` contract objects, plus `validate_portal_url` acceptance and rejection cases.
 - **`tests/test_demo_harness_contract.py`**
   - Parametrized 9-tabs × USD/EUR payload-budget & schema contract tests plus ASGI verification of `financial_planner.harness` (CSP, Host/CSRF guards, reset modes, offline VPN stub).
 - **`tests/test_rebuild.py`**
