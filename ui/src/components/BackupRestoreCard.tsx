@@ -134,6 +134,7 @@ function summarizeRecordCounts(summary: Record<string, number>): string {
     ['holdings', 'holdings'],
     ['transactions', 'transactions'],
     ['properties', 'properties'],
+    ['property_portals', 'portals'],
     ['gdrive_folders', 'Drive folders'],
     ['institutions_added', 'added'],
     ['institutions_updated', 'updated'],
@@ -329,7 +330,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
         backup_path: String(res.backup_path || ''),
         size_bytes: Number(res.size_bytes || 0),
         scope: res.scope === 'connections_config' ? 'connections_config' : 'full',
-        schema_version: Number(res.schema_version || connections.current_schema_version || 5),
+        schema_version: Number(res.schema_version || connections.current_schema_version || 6),
         has_encrypted_credentials: Boolean(res.has_encrypted_credentials),
         encrypted_credentials_count: Number(res.encrypted_credentials_count || 0),
         summary: (res.summary as Record<string, number>) || {},
@@ -714,7 +715,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
           <span className={`fp-badge ${isDemoMode ? 'fp-badge--warn' : 'fp-badge--ok'}`}>
             {isDemoMode ? 'Demo Mode (Isolated demo_ledger.db)' : 'Live Ledger'}
           </span>
-          <span className="fp-badge">Schema v{connections.current_schema_version ?? 5}</span>
+          <span className="fp-badge">Schema v{connections.current_schema_version ?? 6}</span>
         </div>
         <button
           type="button"
@@ -730,7 +731,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
 
       <p className="fp-kpi-sub" style={{ margin: '0 0 8px' }}>
         Export portable <code>.zip</code> backups (full database + profile or connections config only) to move to another
-        computer or keep backup copies. Older database exports (v0–v4 or raw legacy <code>.db</code>) auto-upgrade on
+        computer or keep backup copies. Older database exports (v0–v5 or raw legacy <code>.db</code>) auto-upgrade on
         import and show every OS Keyring key or OAuth/SCA flow needed on the target computer.
       </p>
 

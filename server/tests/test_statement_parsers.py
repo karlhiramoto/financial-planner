@@ -3586,6 +3586,1180 @@ def test_clicktrade_pr22_review_comment_regressions(tmp_path: Path) -> None:
     assert repo.list_transactions(tx_types=["deposit", "withdrawal"]) == []
 
 
+def _build_minimal_pdf(lines: list[str]) -> bytes:
+    stream_lines = ["BT", "/F1 11 Tf", "50 760 Td", "15 TL"]
+    for idx, line in enumerate(lines):
+        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream_lines.append(f"({escaped}) Tj" if idx == 0 else f"T* ({escaped}) Tj")
+    stream_lines.append("ET")
+    stream_bytes = "\n".join(stream_lines).encode("latin-1")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
+
+
+def test_mortgage_pdf_monotonic_csv_hoa_csv_pdf_and_pm_csv_with_broker_isolation(tmp_path: Path) -> None:
+    """Verifies monotonic mortgage PDFs, mortgage_csv, hoa_csv dedup, hoa_pdf, pm_owner_csv, and broker CSV isolation."""
+    from financial_planner.connectors.gdrive_statements import (
+        commit_reviewed_statement,
+        ingest_document_manifest,
+    )
+
+    repo = LedgerRepository(tmp_path / "re_parsers.db")
+    imports = tmp_path / "imports"
+    mtg_dir = imports / "manual" / "mtg_portal_1"
+    hoa_dir = imports / "manual" / "hoa_portal_1"
+    pm_dir = imports / "manual" / "pm_portal_csv"
+    for d in (mtg_dir, hoa_dir, pm_dir):
+        d.mkdir(parents=True)
+
+    repo.upsert_property_portal(
+        {
+            "id": "mtg_portal_1",
+            "name": "Demo Mortgage Servicer",
+            "portal_kind": "mortgage_servicer",
+            "platform": "mortgage_servicer",
+            "portal_url": "https://servicer.example.com/login",
+            "country_group": "US",
+            "parser_hint": "mortgage_pdf",
+        }
+    )
+    repo.upsert_property_portal(
+        {
+            "id": "hoa_portal_1",
+            "name": "Demo Oakridge HOA",
+            "portal_kind": "hoa",
+            "platform": "hoa_web",
+            "portal_url": "https://hoa.example.com/login",
+            "country_group": "US",
+            "parser_hint": "hoa_statement",
+        }
+    )
+    repo.upsert_property_portal(
+        {
+            "id": "pm_portal_csv",
+            "name": "Demo PM CSV Portal",
+            "portal_kind": "property_manager",
+            "platform": "appfolio",
+            "portal_url": "https://demo.appfolio.com/oportal/users/log_in",
+            "country_group": "US",
+            "parser_hint": "appfolio_pdf",
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "prop_oak",
+            "name": "123 Oak St",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 300000.0,
+            "pm_portal_id": "pm_portal_csv",
+            "hoa_portal_id": "hoa_portal_1",
+            "statement_match_aliases": ["123 Oak St"],
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_oak",
+            "property_id": "prop_oak",
+            "servicer": "Demo Mortgage Servicer",
+            "portal_id": "mtg_portal_1",
+            "loan_suffix": "...4821",
+            "currency": "USD",
+            "principal_balance": 195000.0,
+            "interest_rate_pct": 4.5,
+            "monthly_pi": 1000.0,
+            "monthly_escrow": 350.0,
+            "balance_as_of": "2026-01-01",
+        }
+    )
+
+    # 1. Newer 2026 mortgage PDF updates balance to $190,000 AND records payment entry
+    pdf_2026 = mtg_dir / "2026-05_mortgage_statement.pdf"
+    pdf_2026.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Monthly Mortgage Statement",
+                "Loan Number: XXXXX4821",
+                "Statement Date: 2026-05-01",
+                "Unpaid Principal Balance: $190,000.00",
+                "Interest Rate: 4.50%",
+                "Principal & Interest: $1,000.00",
+                "Escrow: $375.00",
+                "Escrow Balance: $2,900.00",
+                "Maturity Date: 2050-05-01",
+            ]
+        )
+    )
+    res_m1 = ingest_document_manifest(repo, source="browser_download", manifest=[{"local_path": str(pdf_2026), "filename": pdf_2026.name}], allowed_root=imports)
+    assert res_m1["parsed"] == 1
+    m_after_2026 = repo.get_mortgage("mtg_oak")
+    assert m_after_2026 is not None
+    assert m_after_2026["principal_balance"] == pytest.approx(190000.0)
+    assert m_after_2026["balance_as_of"] == "2026-05-01"
+
+    # 2. Older 2023 mortgage PDF ingested AFTER 2026 MUST NOT overwrite 2026 balance, while STILL recording 2023 payment!
+    pdf_2023 = mtg_dir / "2023-05_mortgage_statement.pdf"
+    pdf_2023.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Monthly Mortgage Statement",
+                "Loan Number: XXXXX4821",
+                "Statement Date: 2023-05-01",
+                "Unpaid Principal Balance: $210,000.00",
+                "Interest Rate: 4.50%",
+                "Principal & Interest: $1,000.00",
+                "Escrow: $320.00",
+            ]
+        )
+    )
+    res_m2 = ingest_document_manifest(repo, source="browser_download", manifest=[{"local_path": str(pdf_2023), "filename": pdf_2023.name}], allowed_root=imports)
+    assert res_m2["parsed"] == 1
+    m_after_2023 = repo.get_mortgage("mtg_oak")
+    assert m_after_2023 is not None
+    assert m_after_2023["principal_balance"] == pytest.approx(190000.0)
+    assert m_after_2023["balance_as_of"] == "2026-05-01"
+
+    # 3. Multi-year mortgage payment history CSV skips escrow-disbursement-only rows and monotonically updates balance
+    mtg_csv = mtg_dir / "payment_history.csv"
+    mtg_csv.write_text(
+        "Payment Date,Description,Total Amount,Principal,Interest,Escrow,Principal Balance\n"
+        "2026-06-01,Monthly Payment,$1375.00,$290.00,$710.00,$375.00,$189710.00\n"
+        "2026-04-15,County Tax Disbursement,-$1800.00,$0.00,$0.00,-$1800.00,$190000.00\n"
+        "2024-06-01,Monthly Payment,$1320.00,$260.00,$740.00,$320.00,$203500.00\n",
+        encoding="utf-8",
+    )
+    res_mcsv = ingest_document_manifest(repo, source="browser_download", manifest=[{"local_path": str(mtg_csv), "filename": mtg_csv.name}], allowed_root=imports)
+    assert res_mcsv["parsed"] == 1
+    m_after_csv = repo.get_mortgage("mtg_oak")
+    assert m_after_csv is not None
+    assert m_after_csv["principal_balance"] == pytest.approx(189710.0)
+    assert m_after_csv["balance_as_of"] == "2026-06-01"
+    mtg_entries = [e for e in repo.list_property_ledger_entries(property_id="prop_oak") if e["entry_type"] == "mortgage_payment"]
+    # 2026-05 PDF + 2023-05 PDF + 2026-06 CSV + 2024-06 CSV = 4 (tax disbursement row skipped!)
+    assert len(mtg_entries) == 4
+
+    # 4. HOA ledger CSV deduplicates paired Charge + Payment rows and classifies Special Assessment as hoa_assessment
+    hoa_csv = hoa_dir / "hoa_ledger.csv"
+    hoa_csv.write_text(
+        "Date,Description,Charges,Payments,Balance\n"
+        "2026-01-01,Monthly HOA Assessment,$150.00,$0.00,$150.00\n"
+        "2026-01-05,Online Payment - Thank You,$0.00,$150.00,$0.00\n"
+        "2026-02-01,Monthly HOA Assessment,$150.00,$0.00,$150.00\n"
+        "2026-02-05,Online Payment - Thank You,$0.00,$150.00,$0.00\n"
+        "2026-03-10,Special Assessment Roof Reserve,$500.00,$0.00,$500.00\n"
+        "2026-03-15,Payment - Special Assessment,$0.00,$500.00,$0.00\n",
+        encoding="utf-8",
+    )
+    # Also test HOA PDF
+    hoa_pdf = hoa_dir / "2026-04_hoa_statement.pdf"
+    hoa_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Homeowners Association Account Statement",
+                "Association: Oakridge HOA",
+                "Statement Date: 2026-04-01",
+                "Property: 123 Oak St",
+                "Monthly Assessment Due: $150.00",
+            ]
+        )
+    )
+    res_hoa = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(hoa_csv), "filename": hoa_csv.name},
+            {"local_path": str(hoa_pdf), "filename": hoa_pdf.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res_hoa["parsed"] == 2
+    hoa_entries = [
+        e
+        for e in repo.list_property_ledger_entries(property_id="prop_oak")
+        if e["entry_type"] in {"hoa_dues", "hoa_assessment"}
+    ]
+    # 2 monthly dues from CSV (paired charges ignored!) + 1 special assessment from CSV + 1 from PDF = 4
+    dues = [e for e in hoa_entries if e["entry_type"] == "hoa_dues"]
+    assessments = [e for e in hoa_entries if e["entry_type"] == "hoa_assessment"]
+    assert len(dues) == 3
+    assert sum(e["amount_total"] for e in dues) == pytest.approx(450.0)
+    assert len(assessments) == 1
+    assert assessments[0]["amount_total"] == pytest.approx(500.0)
+
+    # 5. PM Owner CSV ingests into property_cashflows
+    pm_csv = pm_dir / "owner_income_2025.csv"
+    pm_csv.write_text(
+        "Month,Property,Gross Rent,Management Fee,Repairs,Owner Draw\n"
+        "2025-08,123 Oak St,$2400.00,$240.00,$110.00,$2050.00\n"
+        "2025-09,123 Oak St,$2400.00,$240.00,$0.00,$2160.00\n",
+        encoding="utf-8",
+    )
+    res_pm = ingest_document_manifest(repo, source="browser_download", manifest=[{"local_path": str(pm_csv), "filename": pm_csv.name}], allowed_root=imports)
+    assert res_pm["parsed"] == 1
+    with repo.connect() as conn:
+        cf_rows = conn.execute("SELECT month, gross_rent, management_fee FROM property_cashflows WHERE property_id='prop_oak' ORDER BY month").fetchall()
+    assert len(cf_rows) == 2
+    assert cf_rows[0]["month"] == "2025-08" and cf_rows[0]["gross_rent"] == pytest.approx(2400.0)
+
+    # 6. Unmatched mortgage PDF queues cleanly into needs_review and commits via record_parsed_statement(property_ledger_entry)
+    unmatched_mtg = mtg_dir / "2026-06_unknown_loan.pdf"
+    unmatched_mtg.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Monthly Mortgage Statement",
+                "Loan Number: XXXXX9999",
+                "Statement Date: 2026-06-01",
+                "Unpaid Principal Balance: $99,000.00",
+                "Interest Rate: 5.25%",
+                "Principal & Interest: $650.00",
+            ]
+        )
+    )
+    # Add a second mortgage so resolution cannot single-fallback!
+    repo.upsert_mortgage({"id": "mtg_other", "property_id": "prop_oak", "servicer": "Other Lender", "loan_suffix": "...7777", "currency": "USD", "principal_balance": 50000.0, "interest_rate_pct": 5.0, "monthly_pi": 400.0})
+    res_unm = ingest_document_manifest(repo, source="browser_download", manifest=[{"local_path": str(unmatched_mtg), "filename": unmatched_mtg.name}], allowed_root=imports)
+    assert res_unm["needs_review_count"] == 1
+    doc_id = int(res_unm["needs_review"][0]["document_id"])
+    committed = commit_reviewed_statement(
+        repo,
+        document_id=doc_id,
+        record_type="property_ledger_entry",
+        payload={
+            "property_id": "prop_oak",
+            "entry_date": "2026-06-01",
+            "entry_type": "property_tax",
+            "currency": "USD",
+            "amount_total": 1200.0,
+            "payee": "County Treasurer",
+        },
+    )
+    assert committed["status"] == "parsed"
+
+    # 7. Negative isolation: ordinary brokerage CSV MUST NEVER be hijacked by real-estate CSV parsers!
+    broker_csv = imports / "generic_broker_check.csv"
+    broker_csv.write_text(
+        "Account,Symbol,Description,Quantity,Price,Market Value,Cost Basis\n"
+        "Taxable 5544,VTI,Vanguard Total Stock,10,280.00,2800.00,2200.00\n",
+        encoding="utf-8",
+    )
+    res_brk = ingest_document_manifest(
+        repo,
+        source="local_import",
+        manifest=[{"local_path": str(broker_csv), "filename": broker_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_brk["parsed"] == 1
+    assert any(h["normalized_ticker"] == "VTI" for h in repo.list_latest_holdings(primary_only=False))
+
+
+@pytest.mark.asyncio
+async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit(tmp_path: Path) -> None:
+    """Covers Loop 1 hardening: bank/savings CSV isolation, cross-format CSV+PDF dedup, placeholders,
+    curtailment tie-break, cross-month special assessment matching, reprocess_needs_review, and commit validation."""
+    from financial_planner.connectors.gdrive_statements import (
+        commit_reviewed_statement,
+        ingest_document_manifest,
+    )
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    repo = runtime.repo
+    imports = runtime.imports_dir
+
+    # 1. Unmatched mortgage PDF with ZERO active mortgages MUST queue into needs_review & redact PII
+    mtg_unmatched = imports / "2026-05_zero_mortgages.pdf"
+    mtg_unmatched.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Monthly Mortgage Billing Statement",
+                "Borrower SSN: 123-45-6789",
+                "Servicer: Demo Loan Servicer",
+                "Loan Number: 12-3456-7890",
+                "Statement Date: 2026-05-01",
+                "Unpaid Principal Balance: $150,000.00",
+                "Interest Rate: 4.50%",
+                "Principal & Interest Payment: $900.00",
+                "Monthly Escrow Payment: $250.00",
+            ]
+        )
+    )
+    res_zero = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(mtg_unmatched), "filename": mtg_unmatched.name}],
+        allowed_root=imports,
+    )
+    assert res_zero["needs_review_count"] == 1
+    nr_item = res_zero["needs_review"][0]
+    assert "123-45-6789" not in (nr_item.get("raw_preview_text") or "")
+    assert "12-3456-7890" not in (nr_item.get("raw_preview_text") or "")
+    assert nr_item["extracted_summary"]["loan_suffix"] == "...7890"
+
+    # Now create the property & mortgage and re-run via MCP ingest_documents with reprocess_needs_review=True!
+    repo.upsert_property(
+        {
+            "id": "prop_pine",
+            "name": "404 Pine Street Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 240000.0,
+            "hoa_name": "Pinecrest Association",
+            "statement_match_aliases": ["404 Pine St"],
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_pine",
+            "property_id": "prop_pine",
+            "servicer": "Demo Loan Servicer",
+            "loan_suffix": "...7890",
+            "currency": "USD",
+            "principal_balance": 152000.0,
+            "interest_rate_pct": 4.5,
+            "monthly_pi": 900.0,
+            "monthly_escrow": 250.0,
+            "balance_as_of": "2026-04-01",
+        }
+    )
+    reproc = (
+        await mcp.call_tool(
+            "ingest_documents",
+            {
+                "source": "browser_download",
+                "manifest": [{"local_path": str(mtg_unmatched), "filename": mtg_unmatched.name}],
+                "property_id": "prop_pine",
+                "parser_hint": "mortgage_pdf",
+                "reprocess_needs_review": True,
+            },
+        )
+    ).structured_content
+    assert reproc["parsed"] == 1
+    assert repo.get_mortgage("mtg_pine")["principal_balance"] == pytest.approx(150000.0)
+
+    # 2. Cross-format Mortgage CSV + PDF dedup + placeholder "--" preservation + same-day curtailment tie-break
+    mtg_csv = imports / "pine_history.csv"
+    mtg_csv.write_text(
+        "Loan Number: 12-3456-7890\n"
+        "Payment Date,Description,Total Payment,Principal,Interest,Escrow,Unpaid Principal Balance\n"
+        "2026-05-01,Regular Payment 1234567890,$1150.00,$337.50,$562.50,$250.00,$150000.00\n"
+        "2026-06-01,Regular Payment,$1150.00,$340.00,$560.00,$250.00,$149660.00\n"
+        "2026-06-01,Principal Curtailment,$1000.00,$1000.00,$0.00,$0.00,$148660.00\n"
+        "2026-06-15,Late Fee Adjustment,$25.00,$0.00,$0.00,$0.00,--\n",
+        encoding="utf-8",
+    )
+    res_mcsv = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(mtg_csv), "filename": mtg_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_mcsv["parsed"] == 1
+    # Balance updated to post-curtailment $148,660 (NOT $149,660 and NOT wiped to $0 by '--'!)
+    assert repo.get_mortgage("mtg_pine")["principal_balance"] == pytest.approx(148660.0)
+    from financial_planner.engines.real_estate import _dedup_mortgage_ledger_entries
+
+    mtg_entries = repo.list_property_ledger_entries(property_id="prop_pine", entry_type="mortgage_payment")
+    # Distinct mtg_pdf: / mtg_csv: external_refs preserve CSV P/I split (5 raw rows), while engine dedup yields 4 rows (CSV wins May)!
+    assert len(mtg_entries) == 5
+    deduped_mtg = _dedup_mortgage_ledger_entries(mtg_entries)
+    assert len(deduped_mtg) == 4
+    may_entry = next(e for e in deduped_mtg if e["entry_date"] == "2026-05-01")
+    assert may_entry["source"] == "mortgage_csv"
+    assert may_entry["principal_amount"] == pytest.approx(337.50)
+    assert "1234567890" not in (may_entry["description"] or "")
+    fee_entry = next(e for e in mtg_entries if e["entry_date"] == "2026-06-15")
+    assert fee_entry["ending_balance"] is None
+
+    # Older-only mortgage CSV MUST NOT overwrite newer $148,660 balance (balance_updated == False)
+    older_csv = imports / "pine_2024.csv"
+    older_csv.write_text(
+        "Loan Number: ****7890\n"
+        "Payment Date,Principal,Interest,Escrow,Ending Balance\n"
+        "2024-06-01,$300.00,$600.00,$240.00,$165000.00\n",
+        encoding="utf-8",
+    )
+    res_old = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(older_csv), "filename": older_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_old["parsed"] == 1
+    assert repo.get_mortgage("mtg_pine")["principal_balance"] == pytest.approx(148660.0)
+
+    # 3. Checking CSV with "OAKRIDGE HOA DUES" in a data row MUST NOT be hijacked by hoa_csv!
+    checking_csv = imports / "ally_checking_export.csv"
+    checking_csv.write_text(
+        "Date,Description,Amount,Balance\n"
+        "2026-06-05,OAKRIDGE HOA DUES AUTOPAY,-150.00,4850.00\n"
+        "2026-06-06,COFFEE SHOP,-5.50,4844.50\n",
+        encoding="utf-8",
+    )
+    res_chk = ingest_document_manifest(
+        repo,
+        source="local_import",
+        manifest=[{"local_path": str(checking_csv), "filename": checking_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_chk["parsed"] == 1
+    assert len(repo.list_property_ledger_entries(property_id="prop_pine", entry_type="hoa_dues")) == 0
+    assert any("OAKRIDGE HOA DUES" in (t.get("merchant") or t.get("description") or "") for t in repo.list_transactions())
+
+    # 4. Savings CSV with Date, Interest, Ending Balance MUST NOT be hijacked by mortgage_csv!
+    savings_csv = imports / "high_yield_savings.csv"
+    savings_csv.write_text(
+        "Date,Description,Interest,Ending Balance\n"
+        "2026-06-30,Monthly Interest Credit,42.15,12500.00\n",
+        encoding="utf-8",
+    )
+    res_sav = ingest_document_manifest(
+        repo,
+        source="local_import",
+        manifest=[{"local_path": str(savings_csv), "filename": savings_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_sav["errors"] == []
+    # Not parsed as mortgage_csv!
+    docs_by_name = {d["filename"]: d for d in repo.list_ingested_documents(limit=50)}
+    assert docs_by_name["high_yield_savings.csv"]["parser_used"] != "mortgage_csv"
+
+    # 5. Single-Amount HOA CSV + cross-month special assessment matching + cross-format HOA PDF dedup
+    hoa_csv = imports / "pinecrest_hoa_ledger.csv"
+    hoa_csv.write_text(
+        "Association Name: Pinecrest Association\n"
+        "Date,Description,Amount,Running Balance\n"
+        "2026-03-25,Special Assessment Roof Repair,750.00,750.00\n"
+        "2026-04-01,Monthly Dues Assessment,150.00,900.00\n"
+        "2026-04-05,Online Payment Thank You,-150.00,750.00\n"
+        "2026-04-10,ACH Payment Received,-750.00,0.00\n",
+        encoding="utf-8",
+    )
+    res_hcsv = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(hoa_csv), "filename": hoa_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_hcsv["parsed"] == 1
+    hoa_dues = repo.list_property_ledger_entries(property_id="prop_pine", entry_type="hoa_dues")
+    hoa_assess = repo.list_property_ledger_entries(property_id="prop_pine", entry_type="hoa_assessment")
+    assert len(hoa_dues) == 1 and hoa_dues[0]["amount_total"] == pytest.approx(150.0)
+    assert len(hoa_assess) == 1 and hoa_assess[0]["amount_total"] == pytest.approx(750.0)
+
+    # Matching HOA PDF for same date/amount MUST deduplicate cleanly with hoa_csv!
+    hoa_pdf = imports / "2026-04_pinecrest_hoa.pdf"
+    hoa_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Homeowners Association Statement",
+                "Association Name: Pinecrest Association",
+                "Payment Date: 2026-04-05",
+                "Payment Received: $150.00",
+            ]
+        )
+    )
+    res_hpdf = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(hoa_pdf), "filename": hoa_pdf.name}],
+        allowed_root=imports,
+    )
+    assert res_hpdf["parsed"] == 1
+    assert len(repo.list_property_ledger_entries(property_id="prop_pine", entry_type="hoa_dues")) == 1
+
+    # 6. PM Owner CSV: Owner Contribution checksum + unrecognized property row NEVER falls back to single portal prop
+    repo.upsert_property_portal(
+        {
+            "id": "pm_pine_only",
+            "name": "Pine Only PM",
+            "portal_kind": "property_manager",
+            "platform": "appfolio",
+            "portal_url": "https://demo.appfolio.com/oportal/users/log_in",
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "prop_pine",
+            "name": "404 Pine Street Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "pm_portal_id": "pm_pine_only",
+        }
+    )
+    pm_csv2 = imports / "pm_owner_contrib.csv"
+    pm_csv2.write_text(
+        "Month,Property,Beginning Reserve,Owner Contribution,Gross Rent,Management Fee,Owner Draw,Ending Reserve\n"
+        "2026-04,404 Pine St,500.00,200.00,2000.00,200.00,2000.00,500.00\n"
+        "2026-04,999 Unknown Blvd,500.00,0.00,1500.00,150.00,1350.00,500.00\n",
+        encoding="utf-8",
+    )
+    res_pm2 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(pm_csv2), "filename": pm_csv2.name, "portal_id": "pm_pine_only"}],
+        allowed_root=imports,
+    )
+    assert res_pm2["needs_review_count"] == 1
+    with repo.connect() as conn:
+        pine_cf = conn.execute(
+            "SELECT checksum_verified, gross_rent FROM property_cashflows WHERE property_id='prop_pine' AND month='2026-04'"
+        ).fetchall()
+    assert len(pine_cf) == 1
+    assert pine_cf[0]["checksum_verified"] == 1 and pine_cf[0]["gross_rent"] == pytest.approx(2000.0)
+
+    # 7. commit_reviewed_statement validation & sanitized/masked extracted_summary_json
+    nr_doc_id = int(res_pm2["needs_review"][0]["document_id"])
+    with pytest.raises(ValueError, match="Active property"):
+        commit_reviewed_statement(
+            repo,
+            document_id=nr_doc_id,
+            record_type="property_ledger_entry",
+            payload={"property_id": "missing_prop", "entry_date": "2026-05-01", "entry_type": "hoa_dues", "amount_total": 100.0},
+        )
+    with pytest.raises(ValueError, match="finite"):
+        commit_reviewed_statement(
+            repo,
+            document_id=nr_doc_id,
+            record_type="property_ledger_entry",
+            payload={"property_id": "prop_pine", "entry_date": "2026-05-01", "entry_type": "hoa_dues", "amount_total": float("nan")},
+        )
+    with pytest.raises(ValueError, match="boolean"):
+        commit_reviewed_statement(
+            repo,
+            document_id=nr_doc_id,
+            record_type="mortgage_update",
+            payload={"id": "mtg_pine", "property_id": "prop_pine", "principal_balance": 148000.0, "monotonic_balance_date": "yes"},
+        )
+    committed_mtg = commit_reviewed_statement(
+        repo,
+        document_id=nr_doc_id,
+        record_type="mortgage_update",
+        payload={
+            "id": "mtg_pine",
+            "property_id": "prop_pine",
+            "principal_balance": 148000.0,
+            "loan_suffix": "99887766557890",
+            "balance_as_of": "2026-07-01",
+            "raw_secret_extra": "123-45-6789",
+            "payment_entry": {
+                "entry_date": "2026-07-01",
+                "amount_total": 1150.0,
+                "principal_amount": 350.0,
+                "interest_amount": 550.0,
+                "escrow_amount": 250.0,
+            },
+        },
+    )
+    assert committed_mtg["status"] == "parsed"
+    saved_doc = repo.get_ingested_document(nr_doc_id)
+    assert saved_doc is not None
+    raw_summary_str = str(saved_doc.get("extracted_summary_json") or "")
+    assert "99887766557890" not in raw_summary_str
+    assert "123-45-6789" not in raw_summary_str
+    assert "...7890" in raw_summary_str
+
+
+@pytest.mark.asyncio
+async def test_loop2_statement_parser_and_commit_hardening(tmp_path: Path) -> None:
+    """Loop 2 regressions: holding_snapshot cost_basis, linear-time regexes, signed escrow/HOA credits, IBAN/prose redaction, primary rejection, bond CSV isolation, suffix years, non-USD currency, batch MCP commit."""
+    import time
+
+    from financial_planner.connectors.gdrive_statements import _redact_sensitive_preview, commit_reviewed_statement
+    from financial_planner.connectors.statement_parsers.appfolio_pdf import (
+        PRIMARY_PROP_HEADER_RE,
+        _extract_statement_month,
+        resolve_matching_property_id,
+    )
+    from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import (
+        _extract_payer_or_servicer,
+        extract_loan_suffix_from_text,
+        parse_tax_or_mortgage_text,
+    )
+    from financial_planner.connectors.statement_parsers.property_statements import parse_hoa_statement_text
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    # 1. ReDoS linear-time guard (< 0.25s on 10,000 spaces)
+    pad = " " * 10_000
+    t0 = time.perf_counter()
+    _redact_sensitive_preview(f"Loan{pad}123456\nAccount{pad}999999")
+    PRIMARY_PROP_HEADER_RE.search(f"Property{pad}Name{pad}NoColon")
+    _extract_statement_month(f"Statement Period{pad}NotADate", "stmt.pdf")
+    _extract_payer_or_servicer(f"Mortgage Servicer{pad}NoColon")
+    extract_loan_suffix_from_text(f"Loan Number{pad}NoDigits")
+    parse_hoa_statement_text(f"Homeowners Association{pad}Name{pad}NoColon", filename="hoa.pdf")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25, f"Regex backtracking regression took {elapsed:.3f}s"
+
+    # 2. Spaced IBAN redaction + prose heading preservation
+    preview_in = (
+        "Mortgage Statement\n"
+        "Account Summary\n"
+        "Account: Checking\n"
+        "IBAN: ES91 2100 0418 4502 0005 1332\n"
+        "Loan Number: 1234 5678 9012\n"
+        "Account Number 9876 5432 1098\n"
+    )
+    redacted = _redact_sensitive_preview(preview_in)
+    assert "Mortgage Statement" in redacted
+    assert "Account Summary" in redacted
+    assert "Account: Checking" in redacted
+    assert "2100" not in redacted and "1332" not in redacted
+    assert "[REDACTED-IBAN]" in redacted
+    assert "5678" not in redacted and "****9012" in redacted
+    assert "5432" not in redacted and "****1098" in redacted
+
+    # 3. Loan suffix extraction: skip 30-Year / 2025 year, extract explicit Loan Number
+    assert extract_loan_suffix_from_text("mortgage_2025_history.csv") is None
+    assert extract_loan_suffix_from_text("mortgage_2025-04_statement.pdf") is None
+    assert extract_loan_suffix_from_text("30-Year Fixed Mortgage\nLoan Number: ****4821") == "...4821"
+    parsed_mtg_text = parse_tax_or_mortgage_text(
+        "Monthly Mortgage Statement\n"
+        "30-Year Fixed Mortgage\n"
+        "Loan Number: ****4821\n"
+        "Statement Date: 2026-05-01\n"
+        "Unpaid Principal Balance: $180,000.00\n"
+        "Interest Rate: 5.25%\n",
+        filename="mortgage_2025_stmt.pdf",
+    )
+    assert parsed_mtg_text is not None
+    assert parsed_mtg_text[1]["loan_suffix"] == "...4821"
+
+    # Setup isolated MCP server & repo for ingestion + commit tests
+    data_dir = tmp_path / "data"
+    mcp, runtime = create_server(data_dir=data_dir, secret_store=MemorySecretStore())
+    repo = runtime.repo
+    imports = runtime.imports_dir
+    repo.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_fx_rate("2026-06-01", "GBP", "USD", 1.25, "test")
+
+    repo.upsert_institution(
+        {"id": "broker_demo", "name": "Demo Broker", "connector_type": "manual", "country_group": "US"}
+    )
+    repo.upsert_account(
+        {
+            "id": "acct_broker_1",
+            "institution_id": "broker_demo",
+            "name": "Taxable",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 1000.0,
+        }
+    )
+    repo.upsert_property(
+        {"id": "prop_primary", "name": "100 Home Lane", "property_role": "primary_residence", "country": "US", "currency": "USD"}
+    )
+    repo.upsert_property(
+        {"id": "prop_uk", "name": "22 Baker Flat", "property_role": "managed_rental", "country": "GB", "currency": "GBP", "hoa_name": "Baker Mansions"}
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_uk",
+            "property_id": "prop_uk",
+            "servicer": "Thames Lending",
+            "loan_suffix": "...7744",
+            "currency": "GBP",
+            "principal_balance": 200000.0,
+            "interest_rate_pct": 4.5,
+            "monthly_pi": 1100.0,
+        }
+    )
+
+    # 4. resolve_matching_property_id rejects primary_residence when exclude_primary=True & rejects unknown default_property_id
+    with repo.connect() as conn:
+        assert (
+            resolve_matching_property_id(
+                conn,
+                default_property_id="prop_primary",
+                property_name="100 Home Lane",
+                exclude_primary=True,
+            )
+            is None
+        )
+        assert (
+            resolve_matching_property_id(
+                conn,
+                default_property_id="nonexistent_prop",
+                property_name="22 Baker Flat",
+                exclude_primary=True,
+            )
+            is None
+        )
+        assert (
+            resolve_matching_property_id(
+                conn,
+                default_property_id="prop_uk",
+                property_name="22 Baker Flat",
+                exclude_primary=True,
+            )
+            == "prop_uk"
+        )
+
+    # 5. Bond / brokerage CSV MUST NOT be hijacked by mortgage_csv
+    bond_csv = imports / "bond_trades_2025.csv"
+    bond_csv.write_text(
+        "Trade Date,Security Symbol,Principal Amount,Accrued Interest,Ending Balance\n"
+        "2025-04-01,UST10Y,10000.00,125.50,10125.50\n",
+        encoding="utf-8",
+    )
+    res_bond = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(bond_csv), "filename": bond_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_bond["parsed"] == 0
+    assert res_bond["needs_review_count"] == 1
+    assert res_bond["needs_review"][0].get("parser_used") is None
+    assert repo.list_property_ledger_entries(property_id="prop_uk") == []
+
+    # 6. Non-USD (GBP) mortgage PDF & HOA PDF preserve configured mortgage/property currency
+    uk_mtg_pdf = imports / "thames_2026_05.pdf"
+    uk_mtg_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Monthly Mortgage Statement",
+                "Mortgage Servicer: Thames Lending",
+                "Loan Number: ****7744",
+                "Statement Date: 2026-05-01",
+                "Unpaid Principal Balance: 199,200.00",
+                "Interest Rate: 4.50%",
+                "Applied to Principal: 350.00",
+                "Applied to Interest: 750.00",
+                "Applied to Escrow: 0.00",
+                "Total Payment: 1,100.00",
+            ]
+        )
+    )
+    uk_hoa_pdf = imports / "baker_hoa_2026_05.pdf"
+    uk_hoa_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Homeowners Association Statement",
+                "Association Name: Baker Mansions",
+                "Payment Date: 2026-05-03",
+                "Payment Received: 220.00",
+            ]
+        )
+    )
+    res_uk = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(uk_mtg_pdf), "filename": uk_mtg_pdf.name},
+            {"local_path": str(uk_hoa_pdf), "filename": uk_hoa_pdf.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res_uk["parsed"] == 2
+    saved_uk_mtg = repo.get_mortgage("mtg_uk")
+    assert saved_uk_mtg is not None and saved_uk_mtg["currency"] == "GBP"
+    uk_entries = repo.list_property_ledger_entries(property_id="prop_uk")
+    assert len(uk_entries) == 2
+    assert all(e["currency"] == "GBP" for e in uk_entries)
+
+    # 7. commit_reviewed_statement: holding_snapshot without cost_basis_local, negative escrow/HOA credits, primary_residence rejection
+    nr_doc_id = int(res_bond["needs_review"][0]["document_id"])
+    with pytest.raises(ValueError, match="primary_residence"):
+        commit_reviewed_statement(
+            repo,
+            document_id=nr_doc_id,
+            record_type="property_cashflow",
+            payload={"property_id": "prop_primary", "month": "2026-05", "gross_rent": 2000.0},
+        )
+    committed_hold = commit_reviewed_statement(
+        repo,
+        document_id=nr_doc_id,
+        record_type="holding_snapshot",
+        payload={
+            "account_id": "acct_broker_1",
+            "as_of_date": "2026-05-15",
+            "ticker": "VOO",
+            "quantity": 10.0,
+            "market_value_local": 5000.0,
+        },
+    )
+    assert committed_hold["status"] == "parsed"
+
+    # Negative escrow shortage & negative HOA credit balance commit cleanly
+    doc_neg_id = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "filename": "neg_bal.pdf",
+            "file_hash_sha256": "a" * 64,
+            "status": "needs_review",
+        }
+    )
+    commit_reviewed_statement(
+        repo,
+        document_id=doc_neg_id,
+        record_type="mortgage_update",
+        payload={
+            "id": "mtg_uk",
+            "property_id": "prop_uk",
+            "principal_balance": 198500.0,
+            "escrow_balance": -412.50,
+            "balance_as_of": "2026-06-01",
+            "payment_entry": {
+                "entry_date": "2026-06-01",
+                "amount_total": 1100.0,
+                "ending_balance": -25.00,
+            },
+        },
+    )
+    mtg_after_neg = repo.get_mortgage("mtg_uk")
+    assert mtg_after_neg is not None and mtg_after_neg["escrow_balance"] == pytest.approx(-412.50)
+
+    # 8. MCP record_parsed_statement batch cashflows + batch entries + StrictInt rejection (True / 0)
+    with pytest.raises(Exception):
+        await mcp.call_tool(
+            "record_parsed_statement",
+            {"document_id": True, "record_type": "property_ledger_entry", "payload": {}},
+        )
+    with pytest.raises(Exception):
+        await mcp.call_tool(
+            "record_parsed_statement",
+            {"document_id": 0, "record_type": "property_ledger_entry", "payload": {}},
+        )
+    doc_batch_id = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "filename": "batch_stmt.pdf",
+            "file_hash_sha256": "b" * 64,
+            "status": "needs_review",
+        }
+    )
+    batch_cf_res = await mcp.call_tool(
+        "record_parsed_statement",
+        {
+            "document_id": doc_batch_id,
+            "record_type": "property_cashflow",
+            "payload": {
+                "cashflows": [
+                    {"property_id": "prop_uk", "month": "2026-04", "gross_rent": 1800.0, "management_fee": 180.0},
+                    {"property_id": "prop_uk", "month": "2026-05", "gross_rent": 1800.0, "management_fee": 180.0},
+                ]
+            },
+        },
+    )
+    assert batch_cf_res.structured_content["committed_count"] == 2
+
+    batch_le_res = await mcp.call_tool(
+        "record_parsed_statement",
+        {
+            "document_id": doc_batch_id,
+            "record_type": "property_ledger_entry",
+            "payload": {
+                "entries": [
+                    {
+                        "property_id": "prop_uk",
+                        "entry_date": "2026-06-05",
+                        "entry_type": "hoa_dues",
+                        "amount_total": 220.0,
+                        "ending_balance": -220.0,
+                    },
+                    {
+                        "property_id": "prop_uk",
+                        "entry_date": "2026-06-10",
+                        "entry_type": "property_tax",
+                        "amount_total": 900.0,
+                    },
+                ]
+            },
+        },
+    )
+    assert batch_le_res.structured_content["committed_count"] == 2
+    hoa_credit_rows = [
+        e for e in repo.list_property_ledger_entries(property_id="prop_uk") if e["entry_date"] == "2026-06-05"
+    ]
+    assert len(hoa_credit_rows) == 1 and hoa_credit_rows[0]["ending_balance"] == pytest.approx(-220.0)
+
+
+def test_loop3_parser_conflict_and_currency_hardening(tmp_path: Path) -> None:
+    """Loop 3 regressions: primary_residence ledger commits, conflicting loan_suffix safety, CSV+PDF external_ref non-clobber, Escrow Balance/Interest Rate exclusion, Property-Insurance non-split, symbol-less EUR PM CSV/PDF, 3-group/masked loan suffix, HOA portal scoping."""
+    from financial_planner.connectors.gdrive_statements import commit_reviewed_statement
+    from financial_planner.connectors.statement_parsers.appfolio_pdf import parse_appfolio_owner_text
+    from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import (
+        extract_loan_suffix_from_text,
+        resolve_matching_mortgage,
+    )
+
+    # 1. 3-group and masked space-grouped loan suffixes
+    assert extract_loan_suffix_from_text("Loan Number: 0123 4567 8901") == "...8901"
+    assert extract_loan_suffix_from_text("Loan #: XXXX XXXX 4821") == "...4821"
+    assert extract_loan_suffix_from_text("Account #: **** **** 3399") == "...3399"
+
+    # 2. AppFolio single-property PDF with `Property - Insurance: $150.00` MUST NOT false-split
+    af_single = (
+        "AppFolio Owner Statement\n"
+        "Property: 700 Cedar Ave\n"
+        "Statement Period: 2026-05\n"
+        "Beginning Reserve Balance: $500.00\n"
+        "Gross Rent: $2,000.00\n"
+        "Management Fee: $200.00\n"
+        "Property - Insurance: $150.00\n"
+        "Owner Draw: $1,650.00\n"
+        "Ending Reserve Balance: $500.00\n"
+    )
+    parsed_af = parse_appfolio_owner_text(af_single, filename="cedar_2026_05.pdf")
+    assert parsed_af is not None
+    assert parsed_af[1].get("multi_property") is not True
+    assert parsed_af[1]["property_name"] == "700 Cedar Ave"
+    assert parsed_af[1]["gross_rent"] == pytest.approx(2000.0)
+
+    repo = LedgerRepository(tmp_path / "loop3_parsers.db")
+    repo.upsert_fx_rate("2026-06-01", "EUR", "USD", 1.10, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    repo.upsert_property(
+        {"id": "prop_home", "name": "10 Primary Way", "property_role": "primary_residence", "country": "US", "currency": "USD"}
+    )
+    repo.upsert_property(
+        {"id": "prop_eu", "name": "Calle Sol 12", "property_role": "managed_rental", "country": "ES", "currency": "EUR"}
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_eu_1",
+            "property_id": "prop_eu",
+            "servicer": "Sol Servicing",
+            "loan_suffix": "...1111",
+            "currency": "EUR",
+            "principal_balance": 150000.0,
+            "interest_rate_pct": 3.5,
+            "monthly_pi": 800.0,
+        }
+    )
+
+    # 3. commit_reviewed_statement allows HOA/mortgage ledger entries on primary_residence, rejects rent_credit
+    doc_home_id = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "filename": "home_hoa.pdf",
+            "file_hash_sha256": "c" * 64,
+            "status": "needs_review",
+        }
+    )
+    res_home_hoa = commit_reviewed_statement(
+        repo,
+        document_id=doc_home_id,
+        record_type="property_ledger_entry",
+        payload={
+            "property_id": "prop_home",
+            "entry_date": "2026-05-05",
+            "entry_type": "hoa_dues",
+            "amount_total": 185.0,
+            "source": "   ",  # whitespace-only source falls back cleanly
+        },
+    )
+    assert res_home_hoa["status"] == "parsed"
+    home_entries = repo.list_property_ledger_entries(property_id="prop_home")
+    assert len(home_entries) == 1 and home_entries[0]["source"] == "browser_download_verified"
+    with pytest.raises(ValueError, match="rent_credit"):
+        commit_reviewed_statement(
+            repo,
+            document_id=doc_home_id,
+            record_type="property_ledger_entry",
+            payload={
+                "property_id": "prop_home",
+                "entry_date": "2026-05-06",
+                "entry_type": "rent_credit",
+                "amount_total": 1000.0,
+            },
+        )
+
+    # 4. resolve_matching_mortgage NEVER matches/overwrites a mortgage with conflicting loan_suffix
+    with repo.connect() as conn:
+        assert (
+            resolve_matching_mortgage(
+                conn,
+                default_property_id="prop_eu",
+                loan_suffix="...9999",
+                servicer="Sol Servicing",
+                property_address="Calle Sol 12",
+            )
+            is None
+        )
+        assert (
+            resolve_matching_mortgage(
+                conn,
+                default_property_id="prop_eu",
+                loan_suffix="...1111",
+            )["id"]
+            == "mtg_eu_1"
+        )
+
+    # 5. Mortgage CSV with `Escrow Balance` & `Interest Rate` columns + subsequent unsplit mortgage PDF MUST NOT clobber CSV P/I split!
+    mtg_csv = imports / "sol_mortgage_history.csv"
+    mtg_csv.write_text(
+        "Loan Number: ****1111\n"
+        "Payment Date,Interest Rate,Principal Amount,Interest Amount,Escrow Balance,Escrow Payment,Total Payment,Unpaid Principal Balance\n"
+        "2026-05-01,3.50,320.00,480.00,4800.00,150.00,950.00,149680.00\n",
+        encoding="utf-8",
+    )
+    mtg_pdf = imports / "sol_mortgage_2026_05.pdf"
+    mtg_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Monthly Mortgage Statement",
+                "Mortgage Servicer: Sol Servicing",
+                "Loan Number: ****1111",
+                "Statement Date: 2026-05-01",
+                "Unpaid Principal Balance: 149,680.00",
+                "Interest Rate: 3.50%",
+                "Monthly Principal & Interest: 800.00",
+                "Monthly Escrow: 150.00",
+                "Total Monthly Payment: 950.00",
+            ]
+        )
+    )
+    res_mtg_both = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(mtg_csv), "filename": mtg_csv.name},
+            {"local_path": str(mtg_pdf), "filename": mtg_pdf.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res_mtg_both["parsed"] == 2
+    mtg_rows = repo.list_property_ledger_entries(property_id="prop_eu", entry_type="mortgage_payment")
+    csv_row = next(r for r in mtg_rows if r["source"] == "mortgage_csv")
+    assert csv_row["principal_amount"] == pytest.approx(320.0)
+    assert csv_row["interest_amount"] == pytest.approx(480.0)
+    assert csv_row["escrow_amount"] == pytest.approx(150.0)  # NOT 4800.0 Escrow Balance!
+
+    # 6. Symbol-less EUR PM CSV & PDF inherit properties.currency ('EUR')
+    pm_eu_csv = imports / "sol_owner_2026.csv"
+    pm_eu_csv.write_text(
+        "Month,Property,Gross Rent,Management Fee,Owner Draw,Beginning Reserve,Ending Reserve\n"
+        "2026-04,Calle Sol 12,1400.00,140.00,1260.00,500.00,500.00\n",
+        encoding="utf-8",
+    )
+    pm_eu_pdf = imports / "sol_owner_2026_05.pdf"
+    pm_eu_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "AppFolio Owner Statement",
+                "Property: Calle Sol 12",
+                "Statement Period: 2026-05",
+                "Beginning Reserve: 500.00",
+                "Gross Rent: 1,400.00",
+                "Management Fee: 140.00",
+                "Owner Draw: 1,260.00",
+                "Ending Reserve: 500.00",
+            ]
+        )
+    )
+    res_eu_pm = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(pm_eu_csv), "filename": pm_eu_csv.name},
+            {"local_path": str(pm_eu_pdf), "filename": pm_eu_pdf.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res_eu_pm["parsed"] == 2
+    with repo.connect() as conn:
+        eu_cfs = conn.execute("SELECT month, currency FROM property_cashflows WHERE property_id='prop_eu' ORDER BY month").fetchall()
+    assert len(eu_cfs) == 2
+    assert all(r["currency"] == "EUR" for r in eu_cfs)
+
+    # 7. _resolve_hoa_property_id scoped by portal_id does NOT leak across HOA portals
+    repo.upsert_property_portal(
+        {"id": "hoa_pt_a", "name": "HOA Portal A", "portal_kind": "hoa", "portal_url": "https://a.hoa.example"}
+    )
+    repo.upsert_property_portal(
+        {"id": "hoa_pt_b", "name": "HOA Portal B", "portal_kind": "hoa", "portal_url": "https://b.hoa.example"}
+    )
+    repo.upsert_property(
+        {"id": "prop_a1", "name": "Unit A1", "property_role": "managed_rental", "country": "US", "hoa_portal_id": "hoa_pt_a", "hoa_name": "Alpha Oaks HOA"}
+    )
+    repo.upsert_property(
+        {"id": "prop_a2", "name": "Unit A2", "property_role": "managed_rental", "country": "US", "hoa_portal_id": "hoa_pt_a", "hoa_name": "Alpha Pines HOA"}
+    )
+    repo.upsert_property(
+        {"id": "prop_b1", "name": "Unit B1", "property_role": "managed_rental", "country": "US", "hoa_portal_id": "hoa_pt_b", "hoa_name": "Beta Ridge HOA"}
+    )
+    hoa_cross_pdf = imports / "beta_under_portal_a.pdf"
+    hoa_cross_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Homeowners Association Statement",
+                "Association Name: Beta Ridge HOA",
+                "Payment Date: 2026-05-01",
+                "Semi-Annual Assessment Due: $600.00",
+            ]
+        )
+    )
+    res_cross = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(hoa_cross_pdf), "filename": hoa_cross_pdf.name, "portal_id": "hoa_pt_a"}],
+        allowed_root=imports,
+    )
+    assert res_cross["parsed"] == 0
+    assert res_cross["needs_review_count"] == 1
+    assert repo.list_property_ledger_entries(property_id="prop_b1") == []
+
+    # 8. Loop 4 regressions: invalid YYYY-MM in PM CSV skipped & rejected by repository; $0 Special Assessment does not misclassify HOA dues!
+    from financial_planner.connectors.statement_parsers.property_statements import parse_hoa_statement_text
+
+    hoa_zero_special = parse_hoa_statement_text(
+        "Homeowners Association Statement\n"
+        "Association Name: Alpha Oaks HOA\n"
+        "Statement Date: 2026-05-01\n"
+        "Special Assessment: $0.00\n"
+        "Monthly HOA Dues: $175.00\n",
+        filename="hoa_2026_05.pdf",
+    )
+    assert hoa_zero_special is not None
+    assert hoa_zero_special[1]["entry_type"] == "hoa_dues"
+    assert hoa_zero_special[1]["amount_total"] == pytest.approx(175.0)
+
+    bad_mo_csv = imports / "bad_month_pm.csv"
+    bad_mo_csv.write_text(
+        "Month,Property,Gross Rent,Management Fee,Owner Draw,Beginning Reserve,Ending Reserve\n"
+        "2026-13,Calle Sol 12,1400.00,140.00,1260.00,500.00,500.00\n"
+        "2026-06,Calle Sol 12,1400.00,140.00,1260.00,500.00,500.00\n",
+        encoding="utf-8",
+    )
+    res_bad_mo = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(bad_mo_csv), "filename": bad_mo_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_bad_mo["parsed"] == 1
+    with repo.connect() as conn:
+        eu_mos = [r["month"] for r in conn.execute("SELECT month FROM property_cashflows WHERE property_id='prop_eu'").fetchall()]
+    assert "2026-13" not in eu_mos and "2026-06" in eu_mos
+    with pytest.raises(ValueError, match="YYYY-MM"):
+        repo.upsert_property_cashflow({"property_id": "prop_eu", "month": "2026-13", "gross_rent": 100.0})
+
+
 def test_spanish_csv_explicit_category_column_preserved_under_clicktrade_profile(tmp_path: Path) -> None:
     """Spanish CSVs with Cantidad/Valor de Mercado + explicit Category column preserve custom/standard categories."""
     repo = LedgerRepository(tmp_path / "spanish_cat.db")

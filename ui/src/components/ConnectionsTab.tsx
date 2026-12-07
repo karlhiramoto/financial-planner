@@ -192,6 +192,10 @@ interface Props {
   canSync: boolean;
   syncPending: boolean;
   syncingCountry: string | null;
+  browserSyncPendingId?: string | null;
+  onStartBrowserSync?: (
+    institutionId: string,
+  ) => Promise<{ ok: boolean; name?: string; error?: string; ignored?: boolean }>;
   onSyncCountry: (
     country: string,
     force: boolean,
@@ -216,6 +220,8 @@ export const ConnectionsTab: React.FC<Props> = ({
   canSync,
   syncPending,
   syncingCountry,
+  browserSyncPendingId = null,
+  onStartBrowserSync,
   onSyncCountry,
   onRefresh,
   onBackupImported,
@@ -1809,6 +1815,24 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const handleTriggerBrowserSyncChat = async (inst: InstitutionItem) => {
+    if (!bridge.canMessage || !inst.enabled || !onStartBrowserSync) return;
+    if (browserSyncPendingId !== null) return;
+    const res = await onStartBrowserSync(inst.id);
+    if (!mountedRef.current || res.ignored) return;
+    if (res.ok) {
+      setFeedback({
+        kind: 'status',
+        text: `Requested guided browser sync for ${inst.name} in chat.`,
+      });
+    } else {
+      setFeedback({
+        kind: 'error',
+        text: `Could not trigger browser sync: ${res.error || 'Unknown error'}`,
+      });
+    }
+  };
+
   const linkingGuide = getInstitutionLinkingGuide(instConnector, {
     slug: instId,
     countryGroup: instCountry,
@@ -1931,7 +1955,8 @@ export const ConnectionsTab: React.FC<Props> = ({
             <option value="propertyware_pdf">Propertyware Owner PDF</option>
             <option value="broker_csv_ofx">Broker CSV / OFX</option>
             <option value="bank_csv_ofx">Bank / Card CSV / OFX</option>
-            <option value="mortgage_pdf">Mortgage Statement PDF</option>
+            <option value="mortgage_pdf">Mortgage Statement PDF / CSV</option>
+            <option value="hoa_statement">HOA Statement / Ledger (PDF / CSV)</option>
             <option value="tax_doc_pdf">Tax Forms (1099 / 1098)</option>
           </select>
           <button type="submit" className="fp-btn">
@@ -2128,6 +2153,31 @@ export const ConnectionsTab: React.FC<Props> = ({
                           <Link2 size={12} aria-hidden="true" /> {inst.has_credentials ? 'Repair / Re-Link' : 'Connect Plaid'}
                         </button>
                       )}
+                      {inst.connector_type === 'browser_fallback' && bridge.canMessage && onStartBrowserSync && (() => {
+                        const isSendingThis = browserSyncPendingId === inst.id;
+                        const isAnySending = browserSyncPendingId !== null;
+                        return (
+                          <button
+                            type="button"
+                            className="fp-btn fp-btn--primary"
+                            disabled={!inst.enabled}
+                            aria-label={`Browser Sync for ${inst.name}`}
+                            aria-busy={isSendingThis || undefined}
+                            aria-disabled={(inst.enabled && isAnySending) || undefined}
+                            title={
+                              !inst.enabled
+                                ? `Enable ${inst.name} to start Browser Sync.`
+                                : isAnySending
+                                  ? 'Waiting for browser sync prompt to finish.'
+                                  : undefined
+                            }
+                            onClick={() => handleTriggerBrowserSyncChat(inst)}
+                          >
+                            <Globe size={12} aria-hidden="true" />{' '}
+                            {isSendingThis ? 'Sending…' : 'Browser Sync'}
+                          </button>
+                        );
+                      })()}
                       {!isBuiltInMarketData && (
                         <button
                           type="button"

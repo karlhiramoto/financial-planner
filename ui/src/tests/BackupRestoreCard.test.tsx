@@ -8,7 +8,7 @@ function makeConnections(overrides: Partial<ConnectionsPayload> = {}): Connectio
     data_mode: 'live',
     imports_dir: '/tmp/fp/imports',
     backups_dir: '/tmp/fp/backups',
-    current_schema_version: 5,
+    current_schema_version: 6,
     ip_preflight_enabled: true,
     country_groups: {
       US: { label: 'United States', expected_ip_countries: ['US'] },
@@ -95,7 +95,7 @@ describe('BackupRestoreCard', () => {
           backup_path: '/tmp/fp/backups/financial-planner-backup-20261207-100000Z.zip',
           size_bytes: 2048,
           scope: 'full',
-          schema_version: 5,
+          schema_version: 6,
           has_encrypted_credentials: true,
           encrypted_credentials_count: 2,
           summary: { institutions: 1, accounts: 2 },
@@ -200,7 +200,7 @@ describe('BackupRestoreCard', () => {
           compatible: true,
           needs_app_upgrade: false,
           detected_schema_version: 1,
-          current_schema_version: 5,
+          current_schema_version: 6,
           migration_required: true,
           pending_migrations: ['v1 -> v2: Add transactions.category_locked column'],
           can_full_restore: true,
@@ -233,7 +233,7 @@ describe('BackupRestoreCard', () => {
           pre_import_backup_path: '/tmp/fp/backups/pre-import-20261207-100000Z.zip',
           migrations_applied: ['v1 -> v2: Added transactions.category_locked column'],
           from_schema_version: 1,
-          to_schema_version: 5,
+          to_schema_version: 6,
           legacy_sessions_scrubbed: 0,
           imported_summary: { institutions: 1, accounts: 2 },
           conflicts: [],
@@ -318,21 +318,21 @@ describe('BackupRestoreCard', () => {
     );
   });
 
-  it('blocks incompatible newer schema v6 imports and rejects >5MB file uploads cleanly', async () => {
+  it('blocks incompatible newer schema v7 imports and rejects >5MB file uploads cleanly', async () => {
     const callTool = vi.fn(async (name: string) => {
       if (name === 'app_list_backups') {
         return {
           backups_dir: '/tmp/fp/backups',
           backups: [
             {
-              filename: 'future_v6.db',
+              filename: 'future_v7.db',
               location: 'backups',
-              path: '/tmp/fp/backups/future_v6.db',
+              path: '/tmp/fp/backups/future_v7.db',
               size_bytes: 2048,
               modified_at: '2026-12-07T09:00:00Z',
               kind: 'raw_sqlite',
               export_scope: null,
-              schema_version: 6,
+              schema_version: 7,
               source_data_mode: null,
               has_encrypted_credentials: false,
               is_pre_import_backup: false,
@@ -344,7 +344,7 @@ describe('BackupRestoreCard', () => {
         return {
           status: 'ok',
           source_kind: 'raw_sqlite',
-          filename: 'future_v6.db',
+          filename: 'future_v7.db',
           size_bytes: 2048,
           export_scope: 'full',
           exported_at: null,
@@ -353,8 +353,8 @@ describe('BackupRestoreCard', () => {
           active_data_mode: 'live',
           compatible: false,
           needs_app_upgrade: true,
-          detected_schema_version: 6,
-          current_schema_version: 5,
+          detected_schema_version: 7,
+          current_schema_version: 6,
           migration_required: false,
           pending_migrations: [],
           can_full_restore: false,
@@ -387,14 +387,14 @@ describe('BackupRestoreCard', () => {
         connections={makeConnections({
           backups: [
             {
-              filename: 'future_v6.db',
+              filename: 'future_v7.db',
               location: 'backups',
-              path: '/tmp/fp/backups/future_v6.db',
+              path: '/tmp/fp/backups/future_v7.db',
               size_bytes: 2048,
               modified_at: '2026-12-07T09:00:00Z',
               kind: 'raw_sqlite',
               export_scope: null,
-              schema_version: 6,
+              schema_version: 7,
               source_data_mode: null,
               has_encrypted_credentials: false,
               is_pre_import_backup: false,
@@ -407,7 +407,7 @@ describe('BackupRestoreCard', () => {
       />,
     );
 
-    // Inspect v6 -> displays Update Required alert, keeps Close Preview available, and hides restore button
+    // Inspect v7 -> displays Update Required alert, keeps Close Preview available, and hides restore button
     fireEvent.click(await screen.findByRole('button', { name: 'Inspect' }));
     expect(await screen.findByText(/Update Financial Planner before importing/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Restore Full Backup/i })).not.toBeInTheDocument();
@@ -449,7 +449,7 @@ describe('BackupRestoreCard', () => {
       modified_at: '2026-12-07T09:00:00Z',
       kind: 'zip_backup' as const,
       export_scope: 'connections_config' as const,
-      schema_version: 5,
+      schema_version: 6,
       source_data_mode: 'demo' as const,
       has_encrypted_credentials: true,
       is_pre_import_backup: false,
@@ -463,7 +463,7 @@ describe('BackupRestoreCard', () => {
           filename: 'financial-planner-connections-20261207.zip',
           backup_path: '/tmp/fp/backups/financial-planner-connections-20261207.zip',
           size_bytes: 1024,
-          schema_version: 5,
+          schema_version: 6,
           has_encrypted_credentials: false,
           encrypted_credentials_count: 0,
           summary: { institutions: 1 },
@@ -483,8 +483,8 @@ describe('BackupRestoreCard', () => {
           active_data_mode: 'live',
           compatible: true,
           needs_app_upgrade: false,
-          detected_schema_version: 5,
-          current_schema_version: 5,
+          detected_schema_version: 6,
+          current_schema_version: 6,
           migration_required: false,
           pending_migrations: [],
           can_full_restore: false,
@@ -516,8 +516,8 @@ describe('BackupRestoreCard', () => {
           filename: 'demo-enc.zip',
           pre_import_backup_path: '/tmp/fp/backups/pre-import-1.zip',
           migrations_applied: [],
-          from_schema_version: 5,
-          to_schema_version: 5,
+          from_schema_version: 6,
+          to_schema_version: 6,
           legacy_sessions_scrubbed: 0,
           imported_summary: { institutions_added: 1 },
           conflicts: [],
@@ -555,7 +555,7 @@ describe('BackupRestoreCard', () => {
           modified_at: '2026-12-07T09:00:00Z',
           kind: 'zip_backup',
           export_scope: 'connections_config',
-          schema_version: 5,
+          schema_version: 6,
           source_data_mode: 'demo',
           has_encrypted_credentials: true,
           is_pre_import_backup: false,
@@ -702,8 +702,8 @@ describe('BackupRestoreCard', () => {
           active_data_mode: 'live',
           compatible: false,
           needs_app_upgrade: false,
-          detected_schema_version: 5,
-          current_schema_version: 5,
+          detected_schema_version: 6,
+          current_schema_version: 6,
           migration_required: false,
           pending_migrations: [],
           can_full_restore: false,
@@ -743,7 +743,7 @@ describe('BackupRestoreCard', () => {
               modified_at: '2026-12-07T09:00:00Z',
               kind: 'raw_sqlite',
               export_scope: null,
-              schema_version: 5,
+              schema_version: 6,
               source_data_mode: null,
               has_encrypted_credentials: false,
               is_pre_import_backup: false,

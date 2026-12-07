@@ -59,3 +59,33 @@ Use this workflow when a financial institution has no read-only API or official 
      - **YTD Transactions XLSX:** Open the **Transacciones (`Transactions`)** subtab (default `Año hasta la fecha` / YTD), wait for rows to load, click **Exportar (`Export`) → Excel** (`Transactions_*.xlsx`; the parser reads the primary `Transacciones`/`Transactions` summary sheet and strips IBAN/owner columns).
      - *(Optional)* Download **Informe de la cartera (`Portfolio Report`)** PDF as a read-only archive; omit overlapping secondary reports (`AggregatedAmounts`, `ShareDividends`, `ClosedPositions`) from the ingest folder to avoid extra `needs_review` items.
 - **Save & Ingest:** Move `Posiciones_*.csv`, `AuditRequest_*.xlsx`, and `Transactions_*.xlsx` into `${PLUGIN_DATA}/imports/manual/clicktrade/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/clicktrade")`.
+
+### AppFolio Owner Portal (`https://<manager>.appfolio.com/oportal/users/log_in`)
+- **Portal & VPN:** Configure a `property_manager` portal with `platform: "appfolio"`, `parser_hint: "appfolio_pdf"`, `country_group: "US"` in the Real Estate tab (or via `manage_real_estate_asset(action="upsert_portal", ...)`). Confirm US VPN before opening the portal, then pause for manual owner sign-in and 2FA/MFA.
+- **Read-Only Export:**
+  1. Navigate strictly read-only to **Statements** / **Owner Statements** and **Reports** (never click Contribute Funds, Pay, or Bank Account Settings).
+  2. Download monthly **Owner Statement** PDFs across the desired multi-year history (plus any annual **Income Statement / Cash Flow** CSV export if available).
+  3. Rename/save files cleanly with month prefixes (e.g. `YYYY-MM_owner_statement.pdf`) inside `${PLUGIN_DATA}/imports/manual/<portal_id>/`.
+- **Save & Ingest:** Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. The parser verifies the reserve balance equation (`beginning + owner_contribution + rent - expenses - draw == ending`), flags any checksum discrepancy as a warning (`checksum_verified=False`), and queues any unmatched property into `needs_review`.
+
+### Propertyware Owner Portal (`https://app.propertyware.com/pw/index.html#/login/owner/<manager>`)
+- **Portal & VPN (1-to-Many Properties):** One Propertyware login often manages **2 or more properties** under the same property manager. Save ONE `property_manager` portal (`platform: "propertyware"`, `parser_hint: "propertyware_pdf"`) and link ALL properties under that manager to it, adding each home's street address / unit name to `statement_match_aliases` so multi-property PDFs split accurately.
+- **Read-Only Export:**
+  1. Confirm US VPN, open the portal URL, and pause for manual sign-in / MFA until the Owner Portal loads.
+  2. Navigate strictly read-only to **Statements** / **Documents** / **My Account → Statements**.
+  3. Download monthly **Owner Statement Detail** PDFs (either consolidated multi-property PDFs or per-property PDFs) and/or **Owner Ledger / Income Statement CSV** exports for the target multi-year window.
+- **Save & Ingest:** Save into `${PLUGIN_DATA}/imports/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Consolidated PDFs automatically split per property section; any unmatched section routes safely to `needs_review` for explicit confirmation via `record_parsed_statement(...)`.
+
+### Mortgage Servicer Portals (Monthly Billing Statements, Payment History CSV & Year-End 1098)
+- **Portal & VPN:** Save a `mortgage_servicer` portal (`parser_hint: "mortgage_pdf"`) and link each mortgage row (`portal_id`, masked `loan_suffix` last-4 digits) in the Real Estate tab. Confirm VPN matches `country_group`, then pause for manual sign-in / MFA.
+- **Read-Only Export:**
+  1. Navigate strictly read-only to **Statements / Documents**, **Payment History / Activity**, and **Tax Documents** (NEVER click Make a Payment, AutoPay, or Escrow Settings).
+  2. Prefer downloading the multi-year **Payment History CSV** (containing Date, Total Payment, Principal, Interest, Escrow, and Ending Principal Balance) alongside recent **Monthly Mortgage Statement PDFs** and annual **Form 1098 PDFs**.
+- **Save & Ingest:** Save into `${PLUGIN_DATA}/imports/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Historical statements never overwrite newer mortgage balances (monotonic `balance_as_of` guard) while still recording full multi-year `mortgage_payment` P/I/Escrow ledger history.
+
+### HOA Owner Portals (Account Ledger CSV & Assessment Statements)
+- **Portal & VPN:** Save an `hoa` portal (`parser_hint: "hoa_statement"`) and link the property (`hoa_portal_id`, `hoa_paid_by: "owner_direct"`, `hoa_billing_frequency`). Pause for manual sign-in / MFA.
+- **Read-Only Export:**
+  1. Navigate strictly read-only to **Account History / Ledger**, **Statements**, or **Billing History** (NEVER click Make a Payment or Auto-Draft).
+  2. Export the multi-year **Account Ledger CSV** (preferred) or download **Assessment / Statement PDFs**.
+- **Save & Ingest:** Save into `${PLUGIN_DATA}/imports/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. The HOA CSV parser deduplicates paired Charge + Payment rows so dues are never double-counted and classifies special assessments separately as `hoa_assessment`.

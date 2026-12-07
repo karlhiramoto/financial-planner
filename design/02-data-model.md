@@ -3,11 +3,12 @@
 ## 1. SQLite Database (`${PLUGIN_DATA}/ledger.db`)
 
 - Engine: SQLite 3 (WAL journal mode, `PRAGMA foreign_keys = ON`).
-- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 5`):
+- Schema version tracked in `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)` (`CURRENT_SCHEMA_VERSION = 6`):
   - Opening an existing **v1** database idempotently runs `ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0` and creates `idx_transactions_category`.
   - Opening an existing **v2** (or pre-existing **v3** missing the column) database idempotently checks `PRAGMA table_info(accounts)` inside `BEGIN IMMEDIATE` and adds `display_name TEXT`, `account_type_locked INTEGER NOT NULL DEFAULT 0`, `institution_locked INTEGER NOT NULL DEFAULT 0`, and `origin_institution_id TEXT` (plain nullable column, no FK cascade) when missing.
   - Opening an existing **v3** database idempotently executes `CREATE TABLE IF NOT EXISTS ticker_categories (...)` inside `BEGIN IMMEDIATE` and records version `4` in `schema_migrations`.
   - Opening an existing **v4** database idempotently checks `PRAGMA table_info(holdings)` inside `BEGIN IMMEDIATE` and adds `raw_asset_class TEXT` and `source_category TEXT` when missing, recording version `5` in `schema_migrations`.
+  - Opening an existing **v5** (or older) database idempotently checks `PRAGMA table_info(properties)` and `PRAGMA table_info(mortgages)` inside `BEGIN IMMEDIATE`, creates `property_portals` and `property_ledger_entries` (+ indexes `idx_prop_ledger_prop_month`, `idx_prop_ledger_prop_date`), and adds v6 columns on `properties` (`pm_portal_id`, `hoa_portal_id`, `hoa_name`, `hoa_billing_frequency`, `hoa_paid_by`, `tax_insurance_paid_by`, `statement_match_aliases_json`) and `mortgages` (`portal_id`, `loan_suffix`, `escrow_balance`, `escrow_includes_tax`, `escrow_includes_insurance`, `active`) when missing, recording version `6` in `schema_migrations`.
 - Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
 
 ### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
@@ -132,6 +133,21 @@ CREATE TABLE IF NOT EXISTS category_rules (
     enabled INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS property_portals (
+    id TEXT PRIMARY KEY,                     -- slug e.g. 'pm_appfolio_a', 'pm_propertyware_b', 'mtg_servicer_1', 'hoa_oakridge'
+    name TEXT NOT NULL,
+    portal_kind TEXT NOT NULL,               -- property_manager|mortgage_servicer|hoa|tax_authority|insurance|other
+    platform TEXT,                           -- appfolio|propertyware|mortgage_servicer|hoa_portal|other
+    portal_url TEXT NOT NULL,
+    country_group TEXT NOT NULL DEFAULT 'US',
+    require_vpn_match INTEGER NOT NULL DEFAULT 1,
+    parser_hint TEXT NOT NULL DEFAULT 'auto',-- auto|appfolio_pdf|propertyware_pdf|mortgage_pdf|hoa_statement|tax_doc_pdf
+    last_synced_at TEXT,
+    last_sync_status TEXT,
+    notes TEXT,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS properties (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -141,6 +157,13 @@ CREATE TABLE IF NOT EXISTS properties (
     estimated_value REAL NOT NULL DEFAULT 0.0,
     valuation_as_of TEXT,
     property_manager TEXT,                   -- appfolio|propertyware|self|other
+    pm_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    hoa_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    hoa_name TEXT,
+    hoa_billing_frequency TEXT NOT NULL DEFAULT 'monthly', -- monthly|quarterly|semi_annual|annual|none
+    hoa_paid_by TEXT NOT NULL DEFAULT 'auto',              -- auto|owner_direct|property_manager|escrow|none
+    tax_insurance_paid_by TEXT NOT NULL DEFAULT 'auto',    -- auto|escrow|property_manager|owner_direct|mixed
+    statement_match_aliases_json TEXT NOT NULL DEFAULT '[]',
     monthly_rent_target REAL DEFAULT 0.0,
     annual_property_tax REAL DEFAULT 0.0,
     annual_insurance REAL DEFAULT 0.0,
@@ -152,14 +175,20 @@ CREATE TABLE IF NOT EXISTS mortgages (
     id TEXT PRIMARY KEY,
     property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
     servicer TEXT,
+    portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL,
+    loan_suffix TEXT,                        -- Masked last-4 only e.g. '...4821' (never full loan number)
     currency TEXT NOT NULL DEFAULT 'USD',
     principal_balance REAL NOT NULL DEFAULT 0.0,
     interest_rate_pct REAL NOT NULL DEFAULT 0.0,
     monthly_pi REAL NOT NULL DEFAULT 0.0,
     monthly_escrow REAL NOT NULL DEFAULT 0.0,
+    escrow_balance REAL,
+    escrow_includes_tax INTEGER NOT NULL DEFAULT 1,
+    escrow_includes_insurance INTEGER NOT NULL DEFAULT 1,
     maturity_date TEXT,                      -- YYYY-MM-DD
     balance_as_of TEXT,
-    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    active INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS property_cashflows (
@@ -182,6 +211,28 @@ CREATE TABLE IF NOT EXISTS property_cashflows (
     source TEXT NOT NULL,
     source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
     UNIQUE(property_id, month, source)
+);
+
+CREATE TABLE IF NOT EXISTS property_ledger_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    mortgage_id TEXT REFERENCES mortgages(id) ON DELETE SET NULL,
+    entry_date TEXT NOT NULL,                -- YYYY-MM-DD
+    period_month TEXT NOT NULL,              -- YYYY-MM
+    entry_type TEXT NOT NULL,                -- mortgage_payment|hoa_dues|hoa_assessment|property_tax|insurance|repair|capex|utility|other_expense|rent_credit
+    currency TEXT NOT NULL DEFAULT 'USD',
+    amount_total REAL NOT NULL,
+    principal_amount REAL NOT NULL DEFAULT 0.0,
+    interest_amount REAL NOT NULL DEFAULT 0.0,
+    escrow_amount REAL NOT NULL DEFAULT 0.0,
+    fee_amount REAL NOT NULL DEFAULT 0.0,
+    ending_balance REAL,
+    payee TEXT,
+    description TEXT,
+    external_ref TEXT NOT NULL,              -- Deterministic SHA-256 hash or statement reference for idempotent dedup
+    source TEXT NOT NULL,                    -- mortgage_pdf|mortgage_csv|hoa_csv|hoa_pdf|manual|bank_tx
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    UNIQUE(property_id, entry_date, entry_type, external_ref)
 );
 
 CREATE TABLE IF NOT EXISTS ingested_documents (
@@ -267,6 +318,8 @@ CREATE INDEX IF NOT EXISTS idx_transactions_account_date ON transactions(account
 CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);
 CREATE INDEX IF NOT EXISTS idx_ingested_docs_hash ON ingested_documents(file_hash_sha256);
 CREATE INDEX IF NOT EXISTS idx_benchmark_symbol_date ON benchmark_prices(symbol, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_month ON property_ledger_entries(property_id, period_month);
+CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_date ON property_ledger_entries(property_id, entry_date);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
     ON accounts(dedup_group)
     WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;
@@ -375,7 +428,7 @@ gdrive_folders:
   # - folder_id: "1AbC..."
   #   label: "Rental Owner Statements"
   #   recursive: true
-  #   parser_hint: "auto"   # auto|appfolio_pdf|propertyware_pdf|broker_csv_ofx|bank_csv_ofx|mortgage_pdf|tax_doc_pdf
+  #   parser_hint: "auto"   # auto|appfolio_pdf|propertyware_pdf|broker_csv_ofx|bank_csv_ofx|mortgage_pdf|hoa_statement|tax_doc_pdf
   #   institution_id: null
   #   property_id: null
 
@@ -411,16 +464,16 @@ Provides an immediately runnable, deterministic fictional household for open-sou
 - **6 fictional institutions** across `US`, `ES`, and `GLOBAL` (`demo_ibkr`, `demo_schwab`, `demo_robinhood`, `demo_us_bank`, `demo_eu_bank`, `demo_gdrive_docs`).
 - **11 accounts** covering `taxable`, `traditional_ira`, `roth_ira`, `eu_pension`, `checking` (USD & EUR), `credit_card`, plus a `dedup_group` primary/shadow fixed-yield note pair.
 - **14 holdings** (each seeded with `source_category` matching its explicit demo category so demo classifications remain stable across Auto-Categorize) + **6 explicit demo allocation targets** (`S&P 500` 30%, `US Fixed Income` 15%, `International Equity` 20%, `European Equity` 15%, `Growth` 10%, `REIT` 10%, assigned in `seed_demo_data()` and `ensure_demo_profile_defaults()` to match the 14 demo holdings) + **6 open tax lots** (including 2 deliberate unrealized loss lots, 1 short-term concentrated lot, and 1 recent IRA DRIP transaction to prove cross-account wash-sale detection).
-- **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, AppFolio-style cash flows), 1 `self_managed_rental` (EUR) + 3 mortgages with relative maturity dates.
+- **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, AppFolio-style cash flows), 1 `self_managed_rental` (EUR) + 3 mortgages with relative maturity dates + 3 fictional real estate portals (`demo_pm_appfolio`, `demo_mtg_servicer`, `demo_hoa_portal`) linked to `demo_us_rental_1` (`DEMO_SEED_VERSION = 4`).
 - **23 quarterly historical Net Worth snapshots** (+ live computed today point) + **72 monthly benchmark series** (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`) + **90 days of categorized USD/EUR transactions** including paired internal FX transfers.
 - **Seed Versioning & Auto-Refresh (`DEMO_SEED_VERSION`):** `seed_demo_data()` runs atomically inside a cross-process SQLite `BEGIN IMMEDIATE` transaction (`LedgerRepository.immediate_transaction()`) and stamps `PRAGMA user_version` on `demo_ledger.db` with `DEMO_SEED_VERSION` after populating all demo tables (while `clear_all_data()` resets `user_version = 0`). When `activate_demo_mode(reset=False)` / `switch_data_mode("demo")` opens an older (`user_version < DEMO_SEED_VERSION`) or incomplete (empty `accounts`) `demo_ledger.db` (e.g., an earlier Phase 1 seed with `user_version = 0` missing `AGG` / 72-month benchmarks), it automatically re-seeds the isolated demo DB under `BEGIN IMMEDIATE` without touching live `ledger.db` or `profile.yaml`; current or newer demo DBs (`user_version >= DEMO_SEED_VERSION`) preserve customizations across builds sharing `${PLUGIN_DATA}`.
 
 ## 5. Portable Backup Format & Unified Legacy Schema Migrations (`db/migrations.py`, `backup.py`)
 
-- **Unified Migration Registry (`server/src/financial_planner/db/migrations.py`):** Single source of truth for `CURRENT_SCHEMA_VERSION = 5`, splitting `schema.sql` cleanly into topological `CREATE TABLE IF NOT EXISTS` statements, ordered idempotent column migrations (`v0`/`v1` → `v2` → `v3` → `v4` → `v5`), and `CREATE [UNIQUE] INDEX IF NOT EXISTS` statements (preventing future index-on-new-column migration failures). Raises `UnsupportedSchemaVersionError` before mutating if `max(schema_migrations.version) > CURRENT_SCHEMA_VERSION`. `inspect_sqlite_database()` inspects candidate SQLite files strictly read-only (`?mode=ro`), rejecting triggers, views, virtual tables, unknown non-canonical tables, missing core tables (`institutions`, `accounts`), integrity errors, and FK violations while reporting exact `pending_migrations`.
+- **Unified Migration Registry (`server/src/financial_planner/db/migrations.py`):** Single source of truth for `CURRENT_SCHEMA_VERSION = 6`, splitting `schema.sql` cleanly into topological `CREATE TABLE IF NOT EXISTS` statements, ordered idempotent column migrations (`v0`/`v1` → `v2` → `v3` → `v4` → `v5` → `v6`), and `CREATE [UNIQUE] INDEX IF NOT EXISTS` statements (preventing future index-on-new-column migration failures). Raises `UnsupportedSchemaVersionError` before mutating if `max(schema_migrations.version) > CURRENT_SCHEMA_VERSION`. `inspect_sqlite_database()` inspects candidate SQLite files strictly read-only (`?mode=ro`), rejecting triggers, views, virtual tables, unknown non-canonical tables, missing core tables (`institutions`, `accounts`), integrity errors, and FK violations while reporting exact `pending_migrations` and surfacing `property_portals.portal_url` rows for `http://`/`https://` URL validation before restore.
 - **Portable `.zip` Backup Bundle (`format_version = 1`, stored in `${PLUGIN_DATA}/backups/` with `0600` POSIX permissions):**
   - `manifest.json`: `format="financial-planner-backup"`, `format_version=1`, `export_scope` (`"full"` | `"connections_config"`), `exported_at`, `app_version`, `schema_version`, `source_data_mode`, `contains_secrets: false`, `has_encrypted_credentials`, `files` (SHA-256 + byte lengths), table row `summary`, `connections_config` (sanitized institutions + `gdrive_folders`), and `required_credentials` (key identifiers + `was_configured_on_source` booleans — never secret values).
   - `ledger.db` (`scope="full"` only): WAL-consistent single-file SQLite snapshot generated via `LedgerRepository.snapshot_to_file()` (`sqlite3.Connection.backup()`, `DELETE` journal mode, `PRAGMA integrity_check == ok`, legacy `config_json.session_id` scrubbed + `VACUUM`). Preserves allowlisted user + system-managed config keys (`EXPORTABLE_SYSTEM_CONFIG_KEYS_BY_CONNECTOR`, e.g. Plaid `plaid_item_id`, `plaid_institution_name`, `transactions_cursor`); `connections_config` exports and `connections_only` imports strip ledger-coupled cursor keys (`transactions_cursor`, `plaid_item_id`) AND Google Drive incremental cursors (`gdrive_folders[].last_synced_at`, `property_id`) so fresh machines start clean initial syncs (while preserving existing local `last_synced_at`/`property_id` on existing folders during `connections_only` merges, and resetting Plaid cursors/item metadata when a Plaid institution's `environment` switches).
   - `profile.yaml`: Validated `UserProfile` YAML (`country_groups`, `gdrive_folders`, `allocation_targets`, `swap_pairs`, `planning_assumptions`, `ip_preflight_enabled`, `default_sync_cadence_hours`).
   - `credentials.enc` *(opt-in, UI-only)*: Passphrase-encrypted `Scrypt + AES-256-GCM` envelope containing referenced OS Keyring entries (fails loudly if 0 keys exist).
-- **Raw Legacy SQLite Import & Atomic Restore:** `inspect_backup_source()` and `import_backup_source()` also accept raw `.db`/`.sqlite`/`.sqlite3` files directly, upgrading older schemas (`v0`..`v4` → `v5`) in an isolated staging dir, saving an automatic secret-free `pre-import-*.zip` safety backup first, restoring via `LedgerRepository.restore_from_file()` (SQLite Online Backup API → `WAL` mode, avoiding Windows `WinError 32` locked-file replace issues, with automatic rollback if `profile.yaml` persistence fails), syncing raw `.db` `allocation_targets` into `profile.yaml`, and returning a live `credential_setup_checklist` evaluated against the target computer's OS Keyring.
+- **Raw Legacy SQLite Import & Atomic Restore:** `inspect_backup_source()` and `import_backup_source()` also accept raw `.db`/`.sqlite`/`.sqlite3` files directly, upgrading older schemas (`v0`..`v5` → `v6`) in an isolated staging dir, saving an automatic secret-free `pre-import-*.zip` safety backup first, restoring via `LedgerRepository.restore_from_file()` (SQLite Online Backup API → `WAL` mode, avoiding Windows `WinError 32` locked-file replace issues, with automatic rollback if `profile.yaml` persistence fails), syncing raw `.db` `allocation_targets` into `profile.yaml`, and returning a live `credential_setup_checklist` evaluated against the target computer's OS Keyring.

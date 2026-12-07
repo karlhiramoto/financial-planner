@@ -1131,3 +1131,56 @@ export function getInstitutionLinkingGuide(
       };
   }
 }
+
+const PROMPT_DISALLOWED_CHARS_RE =
+  /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]+/g;
+
+function sanitizePromptValue(raw: string | null | undefined, fallback = ''): string {
+  const cleaned = (raw ?? '').replace(PROMPT_DISALLOWED_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || fallback;
+}
+
+function sanitizeHttpPortalUrl(raw: string | null | undefined): string {
+  const cleaned = sanitizePromptValue(raw);
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+export interface BrowserSyncPromptInput {
+  id: string;
+  name?: string | null;
+  country_group?: string | null;
+  portal_url?: string | null;
+  require_vpn_match?: boolean;
+}
+
+/** Builds a strictly read-only chat prompt for `browser-statement-sync`. */
+export function buildBrowserSyncPrompt(
+  inst: BrowserSyncPromptInput,
+  importsDir?: string | null,
+): string {
+  const slug = sanitizePromptValue(inst.id, 'institution');
+  const name = sanitizePromptValue(inst.name, slug);
+  const country = sanitizePromptValue(inst.country_group, 'US').toUpperCase();
+  const portalUrl = sanitizeHttpPortalUrl(inst.portal_url);
+  const importPath = buildManualImportPath(sanitizePromptValue(importsDir) || undefined, slug);
+  const portalPart = portalUrl ? `, portal_url: ${portalUrl}` : '';
+  const vpnPart = inst.require_vpn_match
+    ? ` Verify my VPN matches ${country} before opening the portal.`
+    : '';
+  return (
+    `Run a strictly read-only guided browser statement sync for ${JSON.stringify(name)} ` +
+    `(institution_id: ${slug}, country_group: ${country}${portalPart}) ` +
+    `using the browser-statement-sync workflow.${vpnPart} ` +
+    `Pause for my manual login, MFA, or CAPTCHA, save exported statements to ${importPath}, ` +
+    `and ingest them with ingest_documents(source="browser_download").`
+  );
+}

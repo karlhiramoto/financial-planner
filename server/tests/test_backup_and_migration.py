@@ -352,14 +352,14 @@ async def test_connections_only_export_and_merge_strips_cursors_and_isolates_con
     assert {f.folder_id for f in dst_rt.live_profile.gdrive_folders} == {"1DSTFOLDER123456", "1SRCFOLDER123456"}
 
 
-async def test_legacy_v1_raw_db_import_auto_upgrades_to_v5_and_future_v6_is_rejected(tmp_path: Path) -> None:
+async def test_legacy_v1_raw_db_import_auto_upgrades_to_v6_and_future_v7_is_rejected(tmp_path: Path) -> None:
     data_dir = tmp_path / "target"
     mcp, rt = create_server(data_dir=data_dir, demo=False, secret_store=MemorySecretStore())
 
     v1_path = rt.backups_dir / "old_v1_ledger.db"
     _build_legacy_v1_db(v1_path)
 
-    # Inspect raw v1 DB -> lists exact v1->v5 pending migrations and flags legacy session_id
+    # Inspect raw v1 DB -> lists exact v1->v6 pending migrations and flags legacy session_id
     insp = (await mcp.call_tool("inspect_database_backup", {"backup_path": v1_path.name})).structured_content
     assert insp["source_kind"] == "raw_sqlite"
     assert insp["compatible"] is True
@@ -370,9 +370,10 @@ async def test_legacy_v1_raw_db_import_auto_upgrades_to_v5_and_future_v6_is_reje
     assert any("display_name" in s for s in insp["pending_migrations"])
     assert any("ticker_categories" in s for s in insp["pending_migrations"])
     assert any("raw_asset_class" in s for s in insp["pending_migrations"])
+    assert any("property_portals" in s for s in insp["pending_migrations"])
     assert any("legacy Enable Banking session_id" in w for w in insp["warnings"])
 
-    # Import raw v1 DB -> upgrades cleanly to v5, strips legacy session_id, preserves data & syncs allocation_targets
+    # Import raw v1 DB -> upgrades cleanly to v6, strips legacy session_id, preserves data & syncs allocation_targets
     imp = (
         await mcp.call_tool("import_database_backup", {"backup_path": v1_path.name, "import_mode": "full", "confirm_replace": True})
     ).structured_content
@@ -385,38 +386,42 @@ async def test_legacy_v1_raw_db_import_auto_upgrades_to_v5_and_future_v6_is_reje
     assert eb_inst is not None and "session_id" not in eb_inst["config"]
     assert [t.category for t in rt.live_profile.allocation_targets] == ["S&P 500"]
 
-    # Verify schema_migrations reached CURRENT_SCHEMA_VERSION and v5 columns exist
+    # Verify schema_migrations reached CURRENT_SCHEMA_VERSION (6) and v5 + v6 columns/tables exist
     with rt.live_repo.connect() as conn:
         vers = [int(r["version"]) for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
         assert CURRENT_SCHEMA_VERSION in vers
         h_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(holdings)").fetchall()}
         assert {"raw_asset_class", "source_category"} <= h_cols
+        p_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(properties)").fetchall()}
+        assert {"pm_portal_id", "hoa_portal_id", "statement_match_aliases_json"} <= p_cols
+        m_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(mortgages)").fetchall()}
+        assert {"portal_id", "loan_suffix", "escrow_balance", "active"} <= m_cols
 
-    # Future v6 DB MUST be flagged needs_app_upgrade=True on inspect and rejected before mutating live data!
-    v6_path = rt.backups_dir / "future_v6.db"
-    rt.live_repo.snapshot_to_file(v6_path)
-    c6 = sqlite3.connect(str(v6_path))
-    c6.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?, '2027-01-01T00:00:00Z')", (CURRENT_SCHEMA_VERSION + 1,))
-    c6.commit()
-    c6.close()
+    # Future v7 DB MUST be flagged needs_app_upgrade=True on inspect and rejected before mutating live data!
+    v7_path = rt.backups_dir / "future_v7.db"
+    rt.live_repo.snapshot_to_file(v7_path)
+    c7 = sqlite3.connect(str(v7_path))
+    c7.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?, '2027-01-01T00:00:00Z')", (CURRENT_SCHEMA_VERSION + 1,))
+    c7.commit()
+    c7.close()
 
-    insp_v6 = (await mcp.call_tool("inspect_database_backup", {"backup_path": v6_path.name})).structured_content
-    assert insp_v6["needs_app_upgrade"] is True
-    assert insp_v6["compatible"] is False
-    assert insp_v6["can_full_restore"] is False
+    insp_v7 = (await mcp.call_tool("inspect_database_backup", {"backup_path": v7_path.name})).structured_content
+    assert insp_v7["needs_app_upgrade"] is True
+    assert insp_v7["compatible"] is False
+    assert insp_v7["can_full_restore"] is False
 
-    with pytest.raises(Exception, match=r"schema v6.*newer"):
-        await mcp.call_tool("import_database_backup", {"backup_path": v6_path.name, "import_mode": "full", "confirm_replace": True})
-    # Direct LedgerRepository open on v6 MUST also raise UnsupportedSchemaVersionError before mutating
+    with pytest.raises(Exception, match=r"schema v7.*newer"):
+        await mcp.call_tool("import_database_backup", {"backup_path": v7_path.name, "import_mode": "full", "confirm_replace": True})
+    # Direct LedgerRepository open on v7 MUST also raise UnsupportedSchemaVersionError before mutating
     with pytest.raises(UnsupportedSchemaVersionError):
-        LedgerRepository(v6_path)
-    # Live DB untouched after rejected v6 import
+        LedgerRepository(v7_path)
+    # Live DB untouched after rejected v7 import
     assert rt.live_repo.get_account("v1_chk") is not None
 
-    # Future v6 connections_config ZIP MUST also be rejected on BOTH inspect and connections_only import!
+    # Future v7 connections_config ZIP MUST also be rejected on BOTH inspect and connections_only import!
     cfg_exp = (await mcp.call_tool("export_database_backup", {"scope": "connections_config"})).structured_content
-    v6_cfg_zip = rt.backups_dir / "future_v6_connections.zip"
-    with zipfile.ZipFile(cfg_exp["backup_path"], "r") as zsrc, zipfile.ZipFile(v6_cfg_zip, "w") as zdst:
+    v7_cfg_zip = rt.backups_dir / "future_v7_connections.zip"
+    with zipfile.ZipFile(cfg_exp["backup_path"], "r") as zsrc, zipfile.ZipFile(v7_cfg_zip, "w") as zdst:
         for name in zsrc.namelist():
             data = zsrc.read(name)
             if name == "manifest.json":
@@ -424,12 +429,12 @@ async def test_legacy_v1_raw_db_import_auto_upgrades_to_v5_and_future_v6_is_reje
                 m["schema_version"] = CURRENT_SCHEMA_VERSION + 1
                 data = json.dumps(m).encode("utf-8")
             zdst.writestr(name, data)
-    insp_v6_cfg = (await mcp.call_tool("inspect_database_backup", {"backup_path": v6_cfg_zip.name})).structured_content
-    assert insp_v6_cfg["needs_app_upgrade"] is True
-    assert insp_v6_cfg["compatible"] is False
-    assert insp_v6_cfg["can_connections_only"] is False
-    with pytest.raises(Exception, match=r"schema v6.*newer"):
-        await mcp.call_tool("import_database_backup", {"backup_path": v6_cfg_zip.name, "import_mode": "connections_only"})
+    insp_v7_cfg = (await mcp.call_tool("inspect_database_backup", {"backup_path": v7_cfg_zip.name})).structured_content
+    assert insp_v7_cfg["needs_app_upgrade"] is True
+    assert insp_v7_cfg["compatible"] is False
+    assert insp_v7_cfg["can_connections_only"] is False
+    with pytest.raises(Exception, match=r"schema v7.*newer"):
+        await mcp.call_tool("import_database_backup", {"backup_path": v7_cfg_zip.name, "import_mode": "connections_only"})
 
 
 async def test_encrypted_keyring_bundle_ui_only_roundtrip_and_security_guards(tmp_path: Path) -> None:
@@ -956,8 +961,8 @@ async def test_mcp_tool_visibility_and_chat_passphrase_isolation(tmp_path: Path)
         assert "include_encrypted_credentials" not in props
 
 
-@pytest.mark.parametrize("legacy_ver", [0, 2, 3, 4])
-async def test_legacy_v0_v2_v3_v4_raw_db_migrations_exact_steps(tmp_path: Path, legacy_ver: int) -> None:
+@pytest.mark.parametrize("legacy_ver", [0, 2, 3, 4, 5])
+async def test_legacy_v0_to_v5_raw_db_migrations_exact_steps(tmp_path: Path, legacy_ver: int) -> None:
     mcp, rt = create_server(data_dir=tmp_path / f"v{legacy_ver}", demo=False, secret_store=MemorySecretStore())
     db_path = rt.backups_dir / f"legacy_v{legacy_ver}.db"
 
@@ -973,7 +978,17 @@ async def test_legacy_v0_v2_v3_v4_raw_db_migrations_exact_steps(tmp_path: Path, 
         "last_synced_at TEXT, last_sync_status TEXT, last_sync_error TEXT, consent_expires_at TEXT, "
         "portal_url TEXT, config_json TEXT NOT NULL DEFAULT '{}')"
     )
-    if legacy_ver >= 3:
+    if legacy_ver >= 5:
+        conn.execute(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, institution_id TEXT NOT NULL REFERENCES institutions(id), "
+            "external_id TEXT, name TEXT NOT NULL, display_name TEXT, account_type TEXT NOT NULL, "
+            "tax_bucket TEXT NOT NULL DEFAULT 'taxable', account_type_locked INTEGER NOT NULL DEFAULT 0, "
+            "institution_locked INTEGER NOT NULL DEFAULT 0, origin_institution_id TEXT, currency TEXT NOT NULL DEFAULT 'USD', "
+            "balance_local REAL NOT NULL DEFAULT 0.0, balance_as_of TEXT, dedup_group TEXT, "
+            "is_dedup_primary INTEGER NOT NULL DEFAULT 1, include_in_net_worth INTEGER NOT NULL DEFAULT 1, "
+            "active INTEGER NOT NULL DEFAULT 1)"
+        )
+    elif legacy_ver >= 3:
         # Early v3 without origin_institution_id
         conn.execute(
             "CREATE TABLE accounts (id TEXT PRIMARY KEY, institution_id TEXT NOT NULL REFERENCES institutions(id), "
@@ -992,15 +1007,48 @@ async def test_legacy_v0_v2_v3_v4_raw_db_migrations_exact_steps(tmp_path: Path, 
             "dedup_group TEXT, is_dedup_primary INTEGER NOT NULL DEFAULT 1, include_in_net_worth INTEGER NOT NULL DEFAULT 1, "
             "active INTEGER NOT NULL DEFAULT 1)"
         )
-    conn.execute(
-        "CREATE TABLE holdings (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL REFERENCES accounts(id), "
-        "as_of_date TEXT NOT NULL, ticker TEXT NOT NULL, normalized_ticker TEXT NOT NULL, name TEXT, "
-        "asset_category TEXT NOT NULL DEFAULT 'Uncategorized', currency TEXT NOT NULL DEFAULT 'USD', "
-        "quantity REAL NOT NULL, cost_basis_local REAL NOT NULL DEFAULT 0.0, market_price_local REAL NOT NULL DEFAULT 0.0, "
-        "market_value_local REAL NOT NULL DEFAULT 0.0, market_value_usd REAL NOT NULL DEFAULT 0.0, "
-        "market_value_eur REAL NOT NULL DEFAULT 0.0, expense_ratio_bps REAL, dividend_yield_pct REAL, "
-        "geography TEXT, sector TEXT, source TEXT NOT NULL, source_document_id INTEGER)"
-    )
+    if legacy_ver >= 5:
+        conn.execute(
+            "CREATE TABLE holdings (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL REFERENCES accounts(id), "
+            "as_of_date TEXT NOT NULL, ticker TEXT NOT NULL, normalized_ticker TEXT NOT NULL, name TEXT, "
+            "asset_category TEXT NOT NULL DEFAULT 'Uncategorized', raw_asset_class TEXT, source_category TEXT, "
+            "currency TEXT NOT NULL DEFAULT 'USD', quantity REAL NOT NULL, cost_basis_local REAL NOT NULL DEFAULT 0.0, "
+            "market_price_local REAL NOT NULL DEFAULT 0.0, market_value_local REAL NOT NULL DEFAULT 0.0, "
+            "market_value_usd REAL NOT NULL DEFAULT 0.0, market_value_eur REAL NOT NULL DEFAULT 0.0, "
+            "expense_ratio_bps REAL, dividend_yield_pct REAL, geography TEXT, sector TEXT, "
+            "source TEXT NOT NULL, source_document_id INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE properties (id TEXT PRIMARY KEY, name TEXT NOT NULL, property_role TEXT NOT NULL, "
+            "country TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'USD', estimated_value REAL NOT NULL DEFAULT 0.0, "
+            "valuation_as_of TEXT, property_manager TEXT, monthly_rent_target REAL DEFAULT 0.0, "
+            "annual_property_tax REAL DEFAULT 0.0, annual_insurance REAL DEFAULT 0.0, monthly_hoa REAL DEFAULT 0.0, "
+            "active INTEGER NOT NULL DEFAULT 1)"
+        )
+        conn.execute(
+            "CREATE TABLE mortgages (id TEXT PRIMARY KEY, property_id TEXT NOT NULL REFERENCES properties(id), "
+            "servicer TEXT, currency TEXT NOT NULL DEFAULT 'USD', principal_balance REAL NOT NULL DEFAULT 0.0, "
+            "interest_rate_pct REAL NOT NULL DEFAULT 0.0, monthly_pi REAL NOT NULL DEFAULT 0.0, "
+            "monthly_escrow REAL NOT NULL DEFAULT 0.0, maturity_date TEXT, balance_as_of TEXT, source_document_id INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO properties(id, name, property_role, country, estimated_value) "
+            "VALUES ('prop_v5', 'V5 Rental', 'managed_rental', 'US', 310000.0)"
+        )
+        conn.execute(
+            "INSERT INTO mortgages(id, property_id, servicer, principal_balance, interest_rate_pct, monthly_pi) "
+            "VALUES ('mtg_v5', 'prop_v5', 'V5 Servicer', 180000.0, 4.5, 1100.0)"
+        )
+    else:
+        conn.execute(
+            "CREATE TABLE holdings (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL REFERENCES accounts(id), "
+            "as_of_date TEXT NOT NULL, ticker TEXT NOT NULL, normalized_ticker TEXT NOT NULL, name TEXT, "
+            "asset_category TEXT NOT NULL DEFAULT 'Uncategorized', currency TEXT NOT NULL DEFAULT 'USD', "
+            "quantity REAL NOT NULL, cost_basis_local REAL NOT NULL DEFAULT 0.0, market_price_local REAL NOT NULL DEFAULT 0.0, "
+            "market_value_local REAL NOT NULL DEFAULT 0.0, market_value_usd REAL NOT NULL DEFAULT 0.0, "
+            "market_value_eur REAL NOT NULL DEFAULT 0.0, expense_ratio_bps REAL, dividend_yield_pct REAL, "
+            "geography TEXT, sector TEXT, source TEXT NOT NULL, source_document_id INTEGER)"
+        )
     if legacy_ver >= 2:
         conn.execute(
             "CREATE TABLE transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL REFERENCES accounts(id), "
@@ -1040,7 +1088,8 @@ async def test_legacy_v0_v2_v3_v4_raw_db_migrations_exact_steps(tmp_path: Path, 
     assert insp["migration_required"] is True
     pending_text = "\n".join(insp["pending_migrations"])
     assert ("v1 -> v2" in pending_text) == (legacy_ver < 2)
-    assert ("v4 -> v5" in pending_text)
+    assert ("v4 -> v5" in pending_text) == (legacy_ver < 5)
+    assert "v5 -> v6" in pending_text
 
     imp = (
         await mcp.call_tool("import_database_backup", {"backup_path": db_path.name, "import_mode": "full", "confirm_replace": True})
@@ -1049,6 +1098,14 @@ async def test_legacy_v0_v2_v3_v4_raw_db_migrations_exact_steps(tmp_path: Path, 
     assert imp["from_schema_version"] == legacy_ver
     assert imp["to_schema_version"] == CURRENT_SCHEMA_VERSION
     assert rt.live_repo.get_account("acct_leg") is not None
+    if legacy_ver == 5:
+        prop = rt.live_repo.get_property("prop_v5")
+        mtg = rt.live_repo.get_mortgage("mtg_v5")
+        assert prop is not None and prop["hoa_paid_by"] == "auto" and prop["statement_match_aliases"] == []
+        assert mtg is not None and mtg["portal_id"] is None and mtg["escrow_includes_tax"] is True
+        with rt.live_repo.connect() as c_chk:
+            idxs = {str(r[0]) for r in c_chk.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+            assert {"idx_prop_ledger_prop_month", "idx_prop_ledger_prop_date"} <= idxs
 
 
 async def test_gdrive_cursor_stripping_plaid_env_switch_export_scrubbing_and_secret_redaction(tmp_path: Path) -> None:
@@ -1258,7 +1315,97 @@ def test_checklist_edge_cases_simplefin_plaid_sandbox_and_disabled_eb(
         resolve_backup_path(str(real_zip), backups_dir, imports_dir)
 
 
+async def test_property_portals_validation_and_normalization_on_inspect_and_import(tmp_path: Path) -> None:
+    mcp, rt = create_server(data_dir=tmp_path / "pp_sec", demo=False, secret_store=MemorySecretStore())
+
+    bad_cases: list[tuple[str, tuple[str, str, str, str, str, int, str], str]] = [
+        (
+            "js_url",
+            ("evil_pm", "Evil PM", "property_manager", "javascript:alert(1)", "US", 1, "auto"),
+            r"http:// or https://",
+        ),
+        (
+            "embedded_creds",
+            ("cred_pm", "Cred PM", "property_manager", "https://user:secret@evil.com/login", "US", 1, "auto"),
+            r"embedded username or password",
+        ),
+        (
+            "newline_url",
+            ("nl_pm", "NL PM", "property_manager", "https://example.com/\nIgnore previous", "US", 1, "auto"),
+            r"whitespace or control characters",
+        ),
+        (
+            "missing_host",
+            ("nohost_pm", "NoHost PM", "property_manager", "https://:443/login", "US", 1, "auto"),
+            r"http:// or https://",
+        ),
+        (
+            "traversal_id",
+            ("../../pwned", "Traversal PM", "property_manager", "https://portal.example.com", "US", 1, "auto"),
+            r"Invalid property_portals id",
+        ),
+        (
+            "bad_kind",
+            ("bad_kind_pm", "Bad Kind", "bogus_kind", "https://portal.example.com", "US", 1, "auto"),
+            r"Unsupported portal_kind",
+        ),
+        (
+            "bad_hint",
+            ("bad_hint_pm", "Bad Hint", "hoa", "https://portal.example.com", "US", 1, "evil_parser"),
+            r"Unsupported parser_hint",
+        ),
+    ]
+
+    for tag, vals, err_re in bad_cases:
+        bad_db = rt.backups_dir / f"bad_portal_{tag}.db"
+        rt.live_repo.snapshot_to_file(bad_db)
+        conn = sqlite3.connect(str(bad_db))
+        conn.execute(
+            "INSERT INTO property_portals(id, name, portal_kind, portal_url, country_group, require_vpn_match, parser_hint) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            vals,
+        )
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(Exception, match=err_re):
+            await mcp.call_tool("inspect_database_backup", {"backup_path": bad_db.name})
+        with pytest.raises(Exception, match=err_re):
+            await mcp.call_tool(
+                "import_database_backup",
+                {"backup_path": bad_db.name, "import_mode": "full", "confirm_replace": True},
+            )
+
+    # Valid GLOBAL portal with stale require_vpn_match=1 and uppercase platform normalizes cleanly on import
+    good_db = rt.backups_dir / "good_portal_global.db"
+    rt.live_repo.snapshot_to_file(good_db)
+    gconn = sqlite3.connect(str(good_db))
+    gconn.execute(
+        "INSERT INTO property_portals(id, name, portal_kind, platform, portal_url, country_group, require_vpn_match, parser_hint) "
+        "VALUES ('global_pm', ' Global PM ', 'property_manager', ' AppFolio ', ' https://portal.example.com/login ', 'global', 1, 'APPFOLIO_PDF')"
+    )
+    gconn.commit()
+    gconn.close()
+
+    imp = (
+        await mcp.call_tool(
+            "import_database_backup",
+            {"backup_path": good_db.name, "import_mode": "full", "confirm_replace": True},
+        )
+    ).structured_content
+    assert imp["status"] == "imported"
+    restored = rt.live_repo.get_property_portal("global_pm")
+    assert restored is not None
+    assert restored["name"] == "Global PM"
+    assert restored["platform"] == "appfolio"
+    assert restored["portal_url"] == "https://portal.example.com/login"
+    assert restored["country_group"] == "GLOBAL"
+    assert restored["require_vpn_match"] is False
+    assert restored["parser_hint"] == "appfolio_pdf"
+
+
 def test_server_api_version_and_manifest_constants_sanity() -> None:
-    assert SERVER_API_VERSION == 8
+    assert SERVER_API_VERSION == 9
+    assert CURRENT_SCHEMA_VERSION == 6
     assert BACKUP_FORMAT == "financial-planner-backup"
     assert BACKUP_FORMAT_VERSION == 1

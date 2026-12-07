@@ -1,6 +1,6 @@
 """Canonical SQLite schema inspection and idempotent migration engine.
 
-Single source of truth for schema versions (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5`),
+Single source of truth for schema versions (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5` -> `v6`),
 shared by both `LedgerRepository._init_schema()` at startup and the staged backup
 importer (`backup.py`) when inspecting or upgrading legacy database exports.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
 MAX_INSPECTABLE_DB_BYTES = 250 * 1024 * 1024  # 250 MiB defensive cap
 REQUIRED_CORE_TABLES = frozenset({"institutions", "accounts"})
@@ -136,11 +136,32 @@ def _compute_canonical_columns_by_table() -> dict[str, frozenset[str]]:
 
 CANONICAL_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = _compute_canonical_columns_by_table()
 
-# Known additive columns added by migrations v1->v5 (absent in older legacy exports before migration).
+# Known additive columns added by migrations v1->v6 (absent in older legacy exports before migration).
 MIGRATABLE_ADDITIVE_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
     "transactions": frozenset({"category_locked"}),
     "accounts": frozenset({"display_name", "account_type_locked", "institution_locked", "origin_institution_id"}),
     "holdings": frozenset({"raw_asset_class", "source_category"}),
+    "properties": frozenset(
+        {
+            "pm_portal_id",
+            "hoa_portal_id",
+            "hoa_name",
+            "hoa_billing_frequency",
+            "hoa_paid_by",
+            "tax_insurance_paid_by",
+            "statement_match_aliases_json",
+        }
+    ),
+    "mortgages": frozenset(
+        {
+            "portal_id",
+            "loan_suffix",
+            "escrow_balance",
+            "escrow_includes_tax",
+            "escrow_includes_insurance",
+            "active",
+        }
+    ),
 }
 
 SUMMARY_COUNT_TABLES: tuple[str, ...] = (
@@ -150,9 +171,11 @@ SUMMARY_COUNT_TABLES: tuple[str, ...] = (
     "tax_lots",
     "transactions",
     "category_rules",
+    "property_portals",
     "properties",
     "mortgages",
     "property_cashflows",
+    "property_ledger_entries",
     "ingested_documents",
     "net_worth_snapshots",
     "fx_rates",
@@ -187,12 +210,12 @@ def _existing_indexes(conn: sqlite3.Connection) -> set[str]:
 
 
 def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str, Any]:
-    """Run idempotent schema upgrades (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5`) inside an active transaction.
+    """Run idempotent schema upgrades (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5` -> `v6`) inside an active transaction.
 
     Ordering guarantees future schema safety:
     1. Reject unsupported future versions (`max(version) > CURRENT_SCHEMA_VERSION`) before mutating.
-    2. Create any missing canonical tables (`CREATE TABLE IF NOT EXISTS`).
-    3. Apply ordered additive column migrations (`v1->v2`, `v2->v3`, `v3->v4`, `v4->v5`).
+    2. Create any missing canonical tables (`CREATE TABLE IF NOT EXISTS`) in FK-safe topological order.
+    3. Apply ordered additive column migrations (`v1->v2`, `v2->v3`, `v3->v4`, `v4->v5`, `v5->v6`).
     4. Create any missing canonical indexes (`CREATE [UNIQUE] INDEX IF NOT EXISTS`).
     5. Stamp `CURRENT_SCHEMA_VERSION` in `schema_migrations`.
     """
@@ -209,14 +232,16 @@ def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str
     is_fresh_db = len(before_tables) == 0
     applied_steps: list[str] = []
 
-    # 1. Create any missing canonical tables in FK-safe topological order.
+    # 1. Create any missing canonical tables in FK-safe topological order
+    #    (property_portals is created before properties/mortgages so v5->v6 FK columns resolve).
     for stmt in TABLE_DDL_STATEMENTS:
         conn.execute(stmt)
 
     after_tables = _existing_user_tables(conn)
     newly_created_tables = sorted(after_tables - before_tables)
     if not is_fresh_db:
-        extra_created = [t for t in newly_created_tables if t != "ticker_categories"]
+        versioned_tables = {"ticker_categories", "property_portals", "property_ledger_entries"}
+        extra_created = [t for t in newly_created_tables if t not in versioned_tables]
         if extra_created:
             applied_steps.append(f"Created missing canonical table(s): {', '.join(extra_created)}")
 
@@ -273,10 +298,73 @@ def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str
     if "source_category" not in holding_cols:
         conn.execute("ALTER TABLE holdings ADD COLUMN source_category TEXT")
         added_v5_cols.append("source_category")
-    if added_v5_cols:
-        applied_steps.append(f"v4 -> v5: Added holdings column(s): {', '.join(added_v5_cols)}")
+    if added_v5_cols or (not is_fresh_db and from_version < 5):
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+            (5, now_iso),
+        )
+        if added_v5_cols:
+            applied_steps.append(f"v4 -> v5: Added holdings column(s): {', '.join(added_v5_cols)}")
+        elif from_version < 5:
+            applied_steps.append("v4 -> v5: Recorded holdings classification schema migration")
 
-    # 6. Create canonical indexes after column migrations succeed.
+    # 6. v5 -> v6: real-estate portals, ledger entries, and property/mortgage portal columns
+    created_v6_tables = [
+        t for t in ("property_portals", "property_ledger_entries") if (not is_fresh_db) and t in newly_created_tables
+    ]
+    if created_v6_tables:
+        applied_steps.append(f"v5 -> v6: Created real-estate table(s): {', '.join(created_v6_tables)}")
+
+    prop_cols = _table_columns(conn, "properties")
+    added_v6_prop_cols: list[str] = []
+    if "pm_portal_id" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN pm_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL")
+        added_v6_prop_cols.append("pm_portal_id")
+    if "hoa_portal_id" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN hoa_portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL")
+        added_v6_prop_cols.append("hoa_portal_id")
+    if "hoa_name" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN hoa_name TEXT")
+        added_v6_prop_cols.append("hoa_name")
+    if "hoa_billing_frequency" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN hoa_billing_frequency TEXT NOT NULL DEFAULT 'monthly'")
+        added_v6_prop_cols.append("hoa_billing_frequency")
+    if "hoa_paid_by" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN hoa_paid_by TEXT NOT NULL DEFAULT 'auto'")
+        added_v6_prop_cols.append("hoa_paid_by")
+    if "tax_insurance_paid_by" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN tax_insurance_paid_by TEXT NOT NULL DEFAULT 'auto'")
+        added_v6_prop_cols.append("tax_insurance_paid_by")
+    if "statement_match_aliases_json" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN statement_match_aliases_json TEXT NOT NULL DEFAULT '[]'")
+        added_v6_prop_cols.append("statement_match_aliases_json")
+    if added_v6_prop_cols:
+        applied_steps.append(f"v5 -> v6: Added properties column(s): {', '.join(added_v6_prop_cols)}")
+
+    mtg_cols = _table_columns(conn, "mortgages")
+    added_v6_mtg_cols: list[str] = []
+    if "portal_id" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN portal_id TEXT REFERENCES property_portals(id) ON DELETE SET NULL")
+        added_v6_mtg_cols.append("portal_id")
+    if "loan_suffix" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN loan_suffix TEXT")
+        added_v6_mtg_cols.append("loan_suffix")
+    if "escrow_balance" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN escrow_balance REAL")
+        added_v6_mtg_cols.append("escrow_balance")
+    if "escrow_includes_tax" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN escrow_includes_tax INTEGER NOT NULL DEFAULT 1")
+        added_v6_mtg_cols.append("escrow_includes_tax")
+    if "escrow_includes_insurance" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN escrow_includes_insurance INTEGER NOT NULL DEFAULT 1")
+        added_v6_mtg_cols.append("escrow_includes_insurance")
+    if "active" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        added_v6_mtg_cols.append("active")
+    if added_v6_mtg_cols:
+        applied_steps.append(f"v5 -> v6: Added mortgages column(s): {', '.join(added_v6_mtg_cols)}")
+
+    # 7. Create canonical indexes after column migrations succeed.
     before_indexes = _existing_indexes(conn)
     for stmt in INDEX_DDL_STATEMENTS:
         conn.execute(stmt)
@@ -285,7 +373,7 @@ def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str
     if not is_fresh_db and created_indexes:
         applied_steps.append(f"Created missing index(es): {', '.join(created_indexes)}")
 
-    # 7. Stamp current version.
+    # 8. Stamp current version.
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
         (CURRENT_SCHEMA_VERSION, now_iso),
@@ -440,12 +528,13 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
         # Compute exact pending migrations by inspecting live columns, tables, and indexes.
         pending_migrations: list[str] = []
         if not needs_app_upgrade:
-            missing_non_v4_tables = sorted(
-                t for t in (CANONICAL_TABLES - user_tables) if t != "ticker_categories"
+            versioned_tables = {"ticker_categories", "property_portals", "property_ledger_entries"}
+            missing_other_tables = sorted(
+                t for t in (CANONICAL_TABLES - user_tables) if t not in versioned_tables
             )
-            if missing_non_v4_tables:
+            if missing_other_tables:
                 pending_migrations.append(
-                    f"Create missing canonical table(s): {', '.join(missing_non_v4_tables)}"
+                    f"Create missing canonical table(s): {', '.join(missing_other_tables)}"
                 )
 
             if "transactions" in user_tables:
@@ -469,14 +558,62 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
             elif detected_schema_version < 4:
                 pending_migrations.append("v3 -> v4: Record ticker_categories schema migration")
 
+            missing_v5_cols: list[str] = []
             if "holdings" in user_tables:
                 holding_cols = _table_columns(conn, "holdings")
                 missing_v5_cols = [
                     c for c in ("raw_asset_class", "source_category") if c not in holding_cols
                 ]
-                if missing_v5_cols:
+            if missing_v5_cols:
+                pending_migrations.append(
+                    f"v4 -> v5: Add holdings classification columns ({', '.join(missing_v5_cols)})"
+                )
+            elif detected_schema_version < 5:
+                pending_migrations.append("v4 -> v5: Record holdings classification schema migration")
+
+            missing_v6_tables = [t for t in ("property_portals", "property_ledger_entries") if t not in user_tables]
+            if missing_v6_tables:
+                pending_migrations.append(
+                    f"v5 -> v6: Create real-estate table(s) ({', '.join(missing_v6_tables)})"
+                )
+
+            if "properties" in user_tables:
+                prop_cols = _table_columns(conn, "properties")
+                missing_v6_prop_cols = [
+                    c
+                    for c in (
+                        "pm_portal_id",
+                        "hoa_portal_id",
+                        "hoa_name",
+                        "hoa_billing_frequency",
+                        "hoa_paid_by",
+                        "tax_insurance_paid_by",
+                        "statement_match_aliases_json",
+                    )
+                    if c not in prop_cols
+                ]
+                if missing_v6_prop_cols:
                     pending_migrations.append(
-                        f"v4 -> v5: Add holdings classification columns ({', '.join(missing_v5_cols)})"
+                        f"v5 -> v6: Add properties portal/HOA columns ({', '.join(missing_v6_prop_cols)})"
+                    )
+
+            if "mortgages" in user_tables:
+                mtg_cols = _table_columns(conn, "mortgages")
+                missing_v6_mtg_cols = [
+                    c
+                    for c in (
+                        "portal_id",
+                        "loan_suffix",
+                        "escrow_balance",
+                        "escrow_includes_tax",
+                        "escrow_includes_insurance",
+                        "active",
+                    )
+                    if c not in mtg_cols
+                ]
+                if missing_v6_mtg_cols:
+                    pending_migrations.append(
+                        f"v5 -> v6: Add mortgages portal/escrow columns ({', '.join(missing_v6_mtg_cols)})"
                     )
 
             missing_indexes = sorted(CANONICAL_INDEXES - user_indexes)
@@ -540,6 +677,32 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
                 }
             )
 
+        # Read real-estate property_portals rows when present so backup inspection/import
+        # can validate slug IDs, portal kinds, parser hints, and clickable http/https URLs before restoring.
+        property_portals: list[dict[str, Any]] = []
+        if "property_portals" in user_tables:
+            for prow in conn.execute(
+                """
+                SELECT id, name, portal_kind, platform, portal_url,
+                       country_group, require_vpn_match, parser_hint, notes
+                FROM property_portals
+                ORDER BY id
+                """
+            ).fetchall():
+                property_portals.append(
+                    {
+                        "id": prow["id"],
+                        "name": prow["name"],
+                        "portal_kind": prow["portal_kind"],
+                        "platform": prow["platform"],
+                        "portal_url": prow["portal_url"],
+                        "country_group": prow["country_group"],
+                        "require_vpn_match": prow["require_vpn_match"],
+                        "parser_hint": prow["parser_hint"],
+                        "notes": prow["notes"],
+                    }
+                )
+
         return {
             "compatible": (not needs_app_upgrade) and (len(fk_rows) == 0),
             "needs_app_upgrade": needs_app_upgrade,
@@ -553,6 +716,7 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
             "legacy_session_ids_found": legacy_session_ids_found,
             "summary": summary_counts,
             "institutions": institutions,
+            "property_portals": property_portals,
             "size_bytes": size_bytes,
         }
     except sqlite3.Error as exc:

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,116 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MAX_BULK_TICKER_CATEGORIES = 1000
 MAX_TICKER_LEN = 64
 MAX_TICKER_SOURCE_LEN = 40
+
+ALLOWED_PROPERTY_ROLES = frozenset({"primary_residence", "managed_rental", "self_managed_rental"})
+ALLOWED_HOA_BILLING_FREQUENCIES = frozenset({"none", "monthly", "quarterly", "semi_annual", "annual"})
+ALLOWED_HOA_PAID_BY = frozenset({"auto", "none", "owner_direct", "property_manager", "escrow"})
+ALLOWED_TAX_INS_PAID_BY = frozenset({"auto", "escrow", "owner_direct", "property_manager", "mixed"})
+ALLOWED_PORTAL_KINDS = frozenset(
+    {"property_manager", "mortgage_servicer", "hoa", "tax_authority", "insurance", "other"}
+)
+ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES = frozenset(
+    {
+        "mortgage_payment",
+        "hoa_dues",
+        "hoa_assessment",
+        "property_tax",
+        "insurance",
+        "repair",
+        "capex",
+        "utility",
+        "other_expense",
+        "rent_credit",
+    }
+)
+
+
+def normalize_property_aliases(raw: Any) -> list[str]:
+    """Normalize statement match aliases into a deduplicated list of trimmed non-control strings."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return []
+        if cleaned.startswith("["):
+            try:
+                parsed = json.loads(cleaned)
+                items = parsed if isinstance(parsed, list) else [cleaned]
+            except json.JSONDecodeError:
+                items = [part for part in cleaned.split(",")]
+        else:
+            items = [part for part in cleaned.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        raise ValueError("statement_match_aliases must be a list of strings or comma-separated string.")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("Every statement_match_alias must be a string.")
+        if _CONTROL_CHAR_RE.search(item):
+            raise ValueError("statement_match_aliases cannot contain control characters.")
+        val = " ".join(item.strip().split())
+        if not val:
+            continue
+        if len(val) > 120:
+            raise ValueError("Each statement_match_alias must be <= 120 characters.")
+        key = val.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(val)
+        if len(out) >= 25:
+            break
+    return out
+
+
+def _ensure_finite_float(
+    raw: Any,
+    *,
+    field: str,
+    default: float = 0.0,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    if raw is None:
+        val = default
+    elif isinstance(raw, bool):
+        raise ValueError(f"{field} must be a finite number, not a boolean.")
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} must be a finite number (got {raw!r}).") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{field} must be finite (got {raw!r}).")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{field} must be >= {min_val} (got {val}).")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{field} must be <= {max_val} (got {val}).")
+    return val
+
+
+def normalize_loan_suffix(raw: Any) -> str | None:
+    """Extract a masked `...last4` (or 3-4 digit) suffix so raw loan numbers are never persisted."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        raise ValueError("loan_suffix must be a string or integer.")
+    text = str(raw).strip()
+    if not text:
+        return None
+    if len(text) > 64:
+        raise ValueError("loan_suffix must be <= 64 characters.")
+    if _CONTROL_CHAR_RE.search(text):
+        raise ValueError("loan_suffix cannot contain control characters.")
+    digits = "".join(re.findall(r"\d", text))
+    if len(digits) < 3:
+        raise ValueError("loan_suffix must contain at least 3 digits (e.g. '...4321' or '4321').")
+    tail = digits[-4:] if len(digits) >= 4 else digits[-3:]
+    return f"...{tail}"
 
 
 def utc_now_iso() -> str:
@@ -143,7 +255,7 @@ class LedgerRepository:
 
     def _init_schema(self) -> None:
         # Check for unsupported future schema versions BEFORE mutating journal_mode to WAL
-        # so an incompatible v6+ DB header is never modified on disk.
+        # so an incompatible v7+ DB header is never modified on disk.
         if self.db_path.is_file() and self.db_path.stat().st_size > 0:
             check_conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
             try:
@@ -162,7 +274,7 @@ class LedgerRepository:
 
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
-        # Idempotent v0/v1 -> v2 -> v3 -> v4 -> v5 migrations serialized via BEGIN IMMEDIATE
+        # Idempotent v0/v1 -> v2 -> v3 -> v4 -> v5 -> v6 migrations serialized via BEGIN IMMEDIATE
         # to prevent multi-process TOCTOU and reject future unsupported schema versions before DDL.
         with self.immediate_transaction() as tx_conn:
             run_schema_migrations(tx_conn, now_iso=utc_now_iso())
@@ -220,6 +332,7 @@ class LedgerRepository:
         """Delete all rows across tables (used strictly for isolated demo DB resets or tests)."""
         tables = [
             "sync_runs",
+            "property_ledger_entries",
             "property_cashflows",
             "mortgages",
             "transactions",
@@ -228,6 +341,7 @@ class LedgerRepository:
             "holdings",
             "accounts",
             "properties",
+            "property_portals",
             "ingested_documents",
             "net_worth_snapshots",
             "fx_rates",
@@ -926,11 +1040,11 @@ class LedgerRepository:
                 norm_source_category,
                 data.get("currency", "USD"),
                 float(data["quantity"]),
-                float(data.get("cost_basis_local", 0.0)),
-                float(data.get("market_price_local", 0.0)),
-                float(data.get("market_value_local", 0.0)),
-                float(data.get("market_value_usd", 0.0)),
-                float(data.get("market_value_eur", 0.0)),
+                0.0 if data.get("cost_basis_local") is None else float(data["cost_basis_local"]),
+                0.0 if data.get("market_price_local") is None else float(data["market_price_local"]),
+                0.0 if data.get("market_value_local") is None else float(data["market_value_local"]),
+                0.0 if data.get("market_value_usd") is None else float(data["market_value_usd"]),
+                0.0 if data.get("market_value_eur") is None else float(data["market_value_eur"]),
                 data.get("expense_ratio_bps"),
                 data.get("dividend_yield_pct"),
                 data.get("geography"),
@@ -1630,12 +1744,27 @@ class LedgerRepository:
         category: str,
         *,
         tx_type: str | None = None,
+        property_id: str | None = None,
+        property_id_supplied: bool = False,
         priority: int | None = None,
         rule_id: int | None = None,
         enabled: bool = True,
         conn: sqlite3.Connection | None = None,
     ) -> tuple[int, dict[str, Any] | None]:
         """Insert or update a category rule case-insensitively, returning `(rule_id, previous_rule_snapshot)`."""
+
+        def _resolve_rule_property(c: sqlite3.Connection, existing_prop: str | None) -> str | None:
+            if tx_type not in {"property_expense", "rent"}:
+                return None
+            if not property_id_supplied:
+                return existing_prop
+            clean_prop = str(property_id).strip() if isinstance(property_id, str) and property_id.strip() else None
+            if clean_prop is None:
+                return None
+            found = c.execute("SELECT 1 FROM properties WHERE id = ? AND active = 1", (clean_prop,)).fetchone()
+            if found is None:
+                raise ValueError(f"Property '{clean_prop}' not found.")
+            return clean_prop
 
         def _exec(c: sqlite3.Connection) -> tuple[int, dict[str, Any] | None]:
             all_rules = [
@@ -1659,11 +1788,7 @@ class LedgerRepository:
                 if conflicts and pat_cf != existing_cf:
                     raise ValueError(f"A category rule with pattern '{pattern}' already exists.")
                 eff_priority = int(existing["priority"]) if priority is None else int(priority)
-                eff_property_id = (
-                    existing.get("property_id")
-                    if tx_type in {"property_expense", "rent"}
-                    else None
-                )
+                eff_property_id = _resolve_rule_property(c, existing.get("property_id"))
                 c.execute(
                     """
                     UPDATE category_rules
@@ -1686,11 +1811,7 @@ class LedgerRepository:
                 )
                 primary_match = matches[0]
                 eff_priority = int(primary_match["priority"]) if priority is None else int(priority)
-                eff_property_id = (
-                    primary_match.get("property_id")
-                    if tx_type in {"property_expense", "rent"}
-                    else None
-                )
+                eff_property_id = _resolve_rule_property(c, primary_match.get("property_id"))
                 c.execute(
                     """
                     UPDATE category_rules
@@ -1709,12 +1830,13 @@ class LedgerRepository:
                 return int(primary_match["id"]), prev_snapshot
 
             eff_priority = 100 if priority is None else int(priority)
+            eff_property_id = _resolve_rule_property(c, None)
             cur = c.execute(
                 """
-                INSERT INTO category_rules(pattern, category, tx_type, priority, enabled)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO category_rules(pattern, category, tx_type, property_id, priority, enabled)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (pattern, category, tx_type, eff_priority, int(bool(enabled))),
+                (pattern, category, tx_type, eff_property_id, eff_priority, int(bool(enabled))),
             )
             if cur.lastrowid is None:
                 raise sqlite3.OperationalError("INSERT into category_rules did not return lastrowid.")
@@ -1767,12 +1889,14 @@ class LedgerRepository:
         category: str,
         *,
         tx_type: str | None = None,
+        property_id: str | None = None,
+        property_id_supplied: bool = False,
         lock: bool = True,
         banking_account_types: set[str] | frozenset[str],
         protected_tx_types: set[str] | frozenset[str],
         conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
-        """Atomically update category (and optional non-pending tx_type) on banking transactions."""
+        """Atomically update category (and optional non-pending tx_type / property_id) on banking transactions."""
         unique_ids: list[int] = []
         seen: set[int] = set()
         for tid in transaction_ids:
@@ -1789,6 +1913,15 @@ class LedgerRepository:
         placeholders = ",".join("?" for _ in unique_ids)
 
         def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            validated_prop: str | None = None
+            if property_id_supplied:
+                clean_p = str(property_id).strip() if isinstance(property_id, str) and property_id.strip() else None
+                if clean_p is not None:
+                    found = c.execute("SELECT 1 FROM properties WHERE id = ? AND active = 1", (clean_p,)).fetchone()
+                    if found is None:
+                        raise ValueError(f"Property '{clean_p}' not found.")
+                    validated_prop = clean_p
+
             rows = c.execute(
                 f"""
                 SELECT t.id, t.tx_type, t.is_internal_transfer, t.amount_local, t.property_id,
@@ -1838,7 +1971,7 @@ class LedgerRepository:
                     if cur_type not in {"spend", "income"}:
                         next_type = "income" if amt_local > 0.0 else "spend"
 
-                next_prop = cur_prop
+                next_prop = validated_prop if property_id_supplied else cur_prop
                 if is_unlock_uncat or next_type not in {"property_expense", "rent"}:
                     next_prop = None
 
@@ -1927,140 +2060,804 @@ class LedgerRepository:
         with self.connect() as c:
             return _exec(c)
 
-    # ── Properties, Mortgages & Cashflows ─────────────────────────────────
+    # ── Property Portals, Properties, Mortgages, Cashflows & Ledger ───────
 
-    def upsert_property(self, data: dict[str, Any]) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO properties (
-                    id, name, property_role, country, currency, estimated_value,
-                    valuation_as_of, property_manager, monthly_rent_target,
-                    annual_property_tax, annual_insurance, monthly_hoa, active
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    property_role = excluded.property_role,
-                    country = excluded.country,
-                    currency = excluded.currency,
-                    estimated_value = excluded.estimated_value,
-                    valuation_as_of = excluded.valuation_as_of,
-                    property_manager = excluded.property_manager,
-                    monthly_rent_target = excluded.monthly_rent_target,
-                    annual_property_tax = excluded.annual_property_tax,
-                    annual_insurance = excluded.annual_insurance,
-                    monthly_hoa = excluded.monthly_hoa,
-                    active = excluded.active
-                """,
-                (
-                    data["id"],
-                    data["name"],
-                    data["property_role"],
-                    data["country"],
-                    data.get("currency", "USD"),
-                    float(data.get("estimated_value", 0.0)),
-                    data.get("valuation_as_of"),
-                    data.get("property_manager"),
-                    float(data.get("monthly_rent_target", 0.0)),
-                    float(data.get("annual_property_tax", 0.0)),
-                    float(data.get("annual_insurance", 0.0)),
-                    float(data.get("monthly_hoa", 0.0)),
-                    int(bool(data.get("active", True))),
-                ),
+    @staticmethod
+    def _normalize_portal_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["require_vpn_match"] = bool(item.get("require_vpn_match", 1))
+        item["active"] = bool(item.get("active", 1))
+        return item
+
+    @staticmethod
+    def _normalize_property_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["active"] = bool(item.get("active", 1))
+        raw_aliases = item.get("statement_match_aliases_json") or "[]"
+        try:
+            parsed = json.loads(raw_aliases) if isinstance(raw_aliases, str) else raw_aliases
+            item["statement_match_aliases"] = [str(a) for a in parsed if str(a).strip()] if isinstance(parsed, list) else []
+        except (TypeError, json.JSONDecodeError):
+            item["statement_match_aliases"] = []
+        item["hoa_billing_frequency"] = str(item.get("hoa_billing_frequency") or "monthly")
+        item["hoa_paid_by"] = str(item.get("hoa_paid_by") or "auto")
+        item["tax_insurance_paid_by"] = str(item.get("tax_insurance_paid_by") or "auto")
+        return item
+
+    @staticmethod
+    def _normalize_mortgage_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["escrow_includes_tax"] = bool(item.get("escrow_includes_tax", 1))
+        item["escrow_includes_insurance"] = bool(item.get("escrow_includes_insurance", 1))
+        item["active"] = bool(item.get("active", 1))
+        return item
+
+    def upsert_property_portal(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        portal_kind = str(data.get("portal_kind") or "property_manager").strip().lower()
+        if portal_kind not in ALLOWED_PORTAL_KINDS:
+            raise ValueError(
+                f"Unsupported portal_kind '{portal_kind}'. Expected one of {sorted(ALLOWED_PORTAL_KINDS)}."
+            )
+        has_platform = "platform" in data
+        has_country_group = data.get("country_group") is not None
+        has_require_vpn = data.get("require_vpn_match") is not None
+        has_parser_hint = data.get("parser_hint") is not None
+        has_last_synced = "last_synced_at" in data
+        has_last_status = "last_sync_status" in data
+        has_notes = "notes" in data
+        has_active = data.get("active") is not None
+        params = (
+            str(data["id"]).strip(),
+            str(data["name"]).strip(),
+            portal_kind,
+            (str(data["platform"]).strip().lower() if data.get("platform") else None),
+            str(data["portal_url"]).strip(),
+            str(data.get("country_group") or "US").strip().upper(),
+            int(True if data.get("require_vpn_match") is None else bool(data["require_vpn_match"])),
+            str(data.get("parser_hint") or "auto").strip().lower(),
+            data.get("last_synced_at"),
+            data.get("last_sync_status"),
+            data.get("notes"),
+            int(True if data.get("active") is None else bool(data["active"])),
+            int(has_platform),
+            int(has_country_group),
+            int(has_require_vpn),
+            int(has_parser_hint),
+            int(has_last_synced),
+            int(has_last_status),
+            int(has_notes),
+            int(has_active),
+        )
+        sql = """
+            INSERT INTO property_portals (
+                id, name, portal_kind, platform, portal_url, country_group,
+                require_vpn_match, parser_hint, last_synced_at, last_sync_status,
+                notes, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                portal_kind = excluded.portal_kind,
+                platform = CASE WHEN ? = 1 THEN excluded.platform ELSE property_portals.platform END,
+                portal_url = excluded.portal_url,
+                country_group = CASE WHEN ? = 1 THEN excluded.country_group ELSE property_portals.country_group END,
+                require_vpn_match = CASE WHEN ? = 1 THEN excluded.require_vpn_match ELSE property_portals.require_vpn_match END,
+                parser_hint = CASE WHEN ? = 1 THEN excluded.parser_hint ELSE property_portals.parser_hint END,
+                last_synced_at = CASE WHEN ? = 1 THEN excluded.last_synced_at ELSE property_portals.last_synced_at END,
+                last_sync_status = CASE WHEN ? = 1 THEN excluded.last_sync_status ELSE property_portals.last_sync_status END,
+                notes = CASE WHEN ? = 1 THEN excluded.notes ELSE property_portals.notes END,
+                active = CASE WHEN ? = 1 THEN excluded.active ELSE property_portals.active END
+        """
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            c.execute(sql, params)
+            row = c.execute("SELECT * FROM property_portals WHERE id = ?", (params[0],)).fetchone()
+            if row is None:
+                raise RuntimeError(f"Property portal {params[0]!r} missing after upsert.")
+            return self._normalize_portal_row(row)
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
+
+    def get_property_portal(
+        self,
+        portal_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM property_portals WHERE id = ?"
+        if conn is not None:
+            row = conn.execute(sql, (portal_id,)).fetchone()
+        else:
+            with self.connect() as c:
+                row = c.execute(sql, (portal_id,)).fetchone()
+        return self._normalize_portal_row(row) if row else None
+
+    def list_property_portals(
+        self,
+        *,
+        active_only: bool = True,
+        portal_kind: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if active_only:
+            clauses.append("active = 1")
+        if portal_kind:
+            clauses.append("portal_kind = ?")
+            params.append(portal_kind.strip().lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM property_portals {where} ORDER BY portal_kind, name"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql, params).fetchall()
+        return [self._normalize_portal_row(r) for r in rows]
+
+    def update_property_portal_sync_state(
+        self,
+        portal_id: str,
+        *,
+        status: str,
+        synced_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        sql = """
+            UPDATE property_portals
+            SET last_sync_status = ?,
+                last_synced_at = COALESCE(?, last_synced_at)
+            WHERE id = ?
+        """
+        params = (status, synced_at, portal_id)
+        if conn is not None:
+            return conn.execute(sql, params).rowcount > 0
+        with self.connect() as c:
+            return c.execute(sql, params).rowcount > 0
+
+    def delete_property_portal(
+        self,
+        portal_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        def _exec(c: sqlite3.Connection) -> bool:
+            cur = c.execute("DELETE FROM property_portals WHERE id = ?", (portal_id,))
+            return cur.rowcount > 0
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as c:
+            return _exec(c)
+
+    def upsert_property(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        role = str(data["property_role"]).strip().lower()
+        if role not in ALLOWED_PROPERTY_ROLES:
+            raise ValueError(f"Unsupported property_role '{role}'. Expected one of {sorted(ALLOWED_PROPERTY_ROLES)}.")
+
+        has_currency = data.get("currency") is not None
+        has_estimated_value = data.get("estimated_value") is not None
+        has_valuation_as_of = "valuation_as_of" in data
+        has_property_manager = "property_manager" in data
+        has_pm_portal = "pm_portal_id" in data
+        has_hoa_portal = "hoa_portal_id" in data
+        has_hoa_name = "hoa_name" in data
+        has_hoa_freq = data.get("hoa_billing_frequency") is not None
+        has_hoa_paid_by = data.get("hoa_paid_by") is not None
+        has_tax_ins_paid_by = data.get("tax_insurance_paid_by") is not None
+        has_aliases = ("statement_match_aliases" in data) or ("statement_match_aliases_json" in data)
+        has_monthly_rent = data.get("monthly_rent_target") is not None
+        has_annual_tax = data.get("annual_property_tax") is not None
+        has_annual_ins = data.get("annual_insurance") is not None
+        has_monthly_hoa = data.get("monthly_hoa") is not None
+        has_active = data.get("active") is not None
+
+        hoa_freq = str(data.get("hoa_billing_frequency") or "monthly").strip().lower()
+        if hoa_freq not in ALLOWED_HOA_BILLING_FREQUENCIES:
+            raise ValueError(
+                f"Unsupported hoa_billing_frequency '{hoa_freq}'. Expected one of {sorted(ALLOWED_HOA_BILLING_FREQUENCIES)}."
+            )
+        hoa_paid_by = str(data.get("hoa_paid_by") or "auto").strip().lower()
+        if hoa_paid_by not in ALLOWED_HOA_PAID_BY:
+            raise ValueError(f"Unsupported hoa_paid_by '{hoa_paid_by}'. Expected one of {sorted(ALLOWED_HOA_PAID_BY)}.")
+        tax_ins_paid_by = str(data.get("tax_insurance_paid_by") or "auto").strip().lower()
+        if tax_ins_paid_by not in ALLOWED_TAX_INS_PAID_BY:
+            raise ValueError(
+                f"Unsupported tax_insurance_paid_by '{tax_ins_paid_by}'. Expected one of {sorted(ALLOWED_TAX_INS_PAID_BY)}."
             )
 
-    def upsert_mortgage(self, data: dict[str, Any]) -> None:
-        with self.connect() as conn:
-            conn.execute(
+        raw_aliases = (
+            data.get("statement_match_aliases")
+            if "statement_match_aliases" in data
+            else data.get("statement_match_aliases_json")
+        )
+        aliases_json = json.dumps(normalize_property_aliases(raw_aliases)) if has_aliases else "[]"
+
+        pm_portal_id = (str(data["pm_portal_id"]).strip() or None) if data.get("pm_portal_id") else None
+        hoa_portal_id = (str(data["hoa_portal_id"]).strip() or None) if data.get("hoa_portal_id") else None
+        hoa_name = (str(data["hoa_name"]).strip() or None) if data.get("hoa_name") else None
+
+        est_val = _ensure_finite_float(data.get("estimated_value"), field="estimated_value", default=0.0, min_val=0.0, max_val=1e12)
+        mo_rent = _ensure_finite_float(data.get("monthly_rent_target"), field="monthly_rent_target", default=0.0, min_val=0.0, max_val=1e12)
+        ann_tax = _ensure_finite_float(data.get("annual_property_tax"), field="annual_property_tax", default=0.0, min_val=0.0, max_val=1e12)
+        ann_ins = _ensure_finite_float(data.get("annual_insurance"), field="annual_insurance", default=0.0, min_val=0.0, max_val=1e12)
+        mo_hoa = _ensure_finite_float(data.get("monthly_hoa"), field="monthly_hoa", default=0.0, min_val=0.0, max_val=1e12)
+
+        params = (
+            str(data["id"]).strip(),
+            str(data["name"]).strip(),
+            role,
+            str(data["country"]).strip().upper(),
+            str(data.get("currency") or "USD").strip().upper(),
+            est_val,
+            data.get("valuation_as_of"),
+            data.get("property_manager"),
+            pm_portal_id,
+            hoa_portal_id,
+            hoa_name,
+            hoa_freq,
+            hoa_paid_by,
+            tax_ins_paid_by,
+            aliases_json,
+            mo_rent,
+            ann_tax,
+            ann_ins,
+            mo_hoa,
+            int(True if data.get("active") is None else bool(data["active"])),
+            int(has_currency),
+            int(has_estimated_value),
+            int(has_valuation_as_of),
+            int(has_property_manager),
+            int(has_pm_portal),
+            int(has_hoa_portal),
+            int(has_hoa_name),
+            int(has_hoa_freq),
+            int(has_hoa_paid_by),
+            int(has_tax_ins_paid_by),
+            int(has_aliases),
+            int(has_monthly_rent),
+            int(has_annual_tax),
+            int(has_annual_ins),
+            int(has_monthly_hoa),
+            int(has_active),
+        )
+        sql = """
+            INSERT INTO properties (
+                id, name, property_role, country, currency, estimated_value,
+                valuation_as_of, property_manager, pm_portal_id, hoa_portal_id,
+                hoa_name, hoa_billing_frequency, hoa_paid_by, tax_insurance_paid_by,
+                statement_match_aliases_json, monthly_rent_target,
+                annual_property_tax, annual_insurance, monthly_hoa, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                property_role = excluded.property_role,
+                country = excluded.country,
+                currency = CASE WHEN ? = 1 THEN excluded.currency ELSE properties.currency END,
+                estimated_value = CASE WHEN ? = 1 THEN excluded.estimated_value ELSE properties.estimated_value END,
+                valuation_as_of = CASE WHEN ? = 1 THEN excluded.valuation_as_of ELSE properties.valuation_as_of END,
+                property_manager = CASE WHEN ? = 1 THEN excluded.property_manager ELSE properties.property_manager END,
+                pm_portal_id = CASE WHEN ? = 1 THEN excluded.pm_portal_id ELSE properties.pm_portal_id END,
+                hoa_portal_id = CASE WHEN ? = 1 THEN excluded.hoa_portal_id ELSE properties.hoa_portal_id END,
+                hoa_name = CASE WHEN ? = 1 THEN excluded.hoa_name ELSE properties.hoa_name END,
+                hoa_billing_frequency = CASE WHEN ? = 1 THEN excluded.hoa_billing_frequency ELSE properties.hoa_billing_frequency END,
+                hoa_paid_by = CASE WHEN ? = 1 THEN excluded.hoa_paid_by ELSE properties.hoa_paid_by END,
+                tax_insurance_paid_by = CASE WHEN ? = 1 THEN excluded.tax_insurance_paid_by ELSE properties.tax_insurance_paid_by END,
+                statement_match_aliases_json = CASE WHEN ? = 1 THEN excluded.statement_match_aliases_json ELSE properties.statement_match_aliases_json END,
+                monthly_rent_target = CASE WHEN ? = 1 THEN excluded.monthly_rent_target ELSE properties.monthly_rent_target END,
+                annual_property_tax = CASE WHEN ? = 1 THEN excluded.annual_property_tax ELSE properties.annual_property_tax END,
+                annual_insurance = CASE WHEN ? = 1 THEN excluded.annual_insurance ELSE properties.annual_insurance END,
+                monthly_hoa = CASE WHEN ? = 1 THEN excluded.monthly_hoa ELSE properties.monthly_hoa END,
+                active = CASE WHEN ? = 1 THEN excluded.active ELSE properties.active END
+        """
+
+        def _exec(c: sqlite3.Connection) -> dict[str, Any]:
+            c.execute(sql, params)
+            row = c.execute("SELECT * FROM properties WHERE id = ?", (params[0],)).fetchone()
+            if row is None:
+                raise RuntimeError(f"Property {params[0]!r} missing after upsert.")
+            return self._normalize_property_row(row)
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
+
+    def get_property(
+        self,
+        property_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM properties WHERE id = ?"
+        if conn is not None:
+            row = conn.execute(sql, (property_id,)).fetchone()
+        else:
+            with self.connect() as c:
+                row = c.execute(sql, (property_id,)).fetchone()
+        return self._normalize_property_row(row) if row else None
+
+    def delete_property(
+        self,
+        property_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        def _exec(c: sqlite3.Connection) -> bool:
+            cur = c.execute("DELETE FROM properties WHERE id = ?", (property_id,))
+            return cur.rowcount > 0
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as c:
+            return _exec(c)
+
+    def upsert_mortgage(
+        self,
+        data: dict[str, Any],
+        *,
+        monotonic_balance_date: bool = False,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """Upsert a mortgage row. When `monotonic_balance_date=True`, older statements never overwrite newer balances."""
+        has_servicer = "servicer" in data
+        has_portal_id = "portal_id" in data
+        has_loan_suffix = "loan_suffix" in data
+        has_currency = data.get("currency") is not None
+        has_principal = data.get("principal_balance") is not None
+        has_rate = data.get("interest_rate_pct") is not None
+        has_pi = data.get("monthly_pi") is not None
+        has_escrow = data.get("monthly_escrow") is not None
+        has_escrow_bal = "escrow_balance" in data
+        has_escrow_tax = data.get("escrow_includes_tax") is not None
+        has_escrow_ins = data.get("escrow_includes_insurance") is not None
+        has_maturity = "maturity_date" in data
+        has_balance_as_of = "balance_as_of" in data
+        has_active = data.get("active") is not None
+
+        mid = str(data["id"]).strip()
+        portal_id = (str(data["portal_id"]).strip() or None) if data.get("portal_id") else None
+        loan_suffix = normalize_loan_suffix(data.get("loan_suffix")) if has_loan_suffix else None
+        raw_esc_bal = data.get("escrow_balance")
+        escrow_balance = (
+            _ensure_finite_float(raw_esc_bal, field="escrow_balance", min_val=-1e12, max_val=1e12)
+            if raw_esc_bal is not None
+            else None
+        )
+        principal_balance = _ensure_finite_float(data.get("principal_balance"), field="principal_balance", default=0.0, min_val=0.0, max_val=1e12)
+        interest_rate_pct = _ensure_finite_float(data.get("interest_rate_pct"), field="interest_rate_pct", default=0.0, min_val=0.0, max_val=50.0)
+        monthly_pi = _ensure_finite_float(data.get("monthly_pi"), field="monthly_pi", default=0.0, min_val=0.0, max_val=1e12)
+        monthly_escrow = _ensure_finite_float(data.get("monthly_escrow"), field="monthly_escrow", default=0.0, min_val=0.0, max_val=1e12)
+        incoming_as_of = str(data.get("balance_as_of") or "").strip()[:10] or None
+
+        def _exec(c: sqlite3.Connection) -> bool:
+            if monotonic_balance_date:
+                existing = c.execute(
+                    "SELECT balance_as_of FROM mortgages WHERE id = ?",
+                    (mid,),
+                ).fetchone()
+                if existing is not None:
+                    prev_as_of = str(existing["balance_as_of"] or "").strip()[:10]
+                    if prev_as_of and incoming_as_of and incoming_as_of < prev_as_of:
+                        return False
+                    if prev_as_of and not incoming_as_of:
+                        return False
+
+            c.execute(
                 """
                 INSERT INTO mortgages (
-                    id, property_id, servicer, currency, principal_balance,
-                    interest_rate_pct, monthly_pi, monthly_escrow,
-                    maturity_date, balance_as_of, source_document_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    id, property_id, servicer, portal_id, loan_suffix, currency,
+                    principal_balance, interest_rate_pct, monthly_pi, monthly_escrow,
+                    escrow_balance, escrow_includes_tax, escrow_includes_insurance,
+                    maturity_date, balance_as_of, source_document_id, active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     property_id = excluded.property_id,
-                    servicer = excluded.servicer,
-                    currency = excluded.currency,
-                    principal_balance = excluded.principal_balance,
-                    interest_rate_pct = excluded.interest_rate_pct,
-                    monthly_pi = excluded.monthly_pi,
-                    monthly_escrow = excluded.monthly_escrow,
-                    maturity_date = excluded.maturity_date,
-                    balance_as_of = excluded.balance_as_of,
-                    source_document_id = COALESCE(excluded.source_document_id, mortgages.source_document_id)
+                    servicer = CASE WHEN ? = 1 THEN excluded.servicer ELSE mortgages.servicer END,
+                    portal_id = CASE WHEN ? = 1 THEN excluded.portal_id ELSE mortgages.portal_id END,
+                    loan_suffix = CASE WHEN ? = 1 THEN excluded.loan_suffix ELSE mortgages.loan_suffix END,
+                    currency = CASE WHEN ? = 1 THEN excluded.currency ELSE mortgages.currency END,
+                    principal_balance = CASE WHEN ? = 1 THEN excluded.principal_balance ELSE mortgages.principal_balance END,
+                    interest_rate_pct = CASE WHEN ? = 1 THEN excluded.interest_rate_pct ELSE mortgages.interest_rate_pct END,
+                    monthly_pi = CASE WHEN ? = 1 THEN excluded.monthly_pi ELSE mortgages.monthly_pi END,
+                    monthly_escrow = CASE WHEN ? = 1 THEN excluded.monthly_escrow ELSE mortgages.monthly_escrow END,
+                    escrow_balance = CASE WHEN ? = 1 THEN excluded.escrow_balance ELSE mortgages.escrow_balance END,
+                    escrow_includes_tax = CASE WHEN ? = 1 THEN excluded.escrow_includes_tax ELSE mortgages.escrow_includes_tax END,
+                    escrow_includes_insurance = CASE WHEN ? = 1 THEN excluded.escrow_includes_insurance ELSE mortgages.escrow_includes_insurance END,
+                    maturity_date = CASE WHEN ? = 1 THEN excluded.maturity_date ELSE mortgages.maturity_date END,
+                    balance_as_of = CASE WHEN ? = 1 THEN excluded.balance_as_of ELSE mortgages.balance_as_of END,
+                    source_document_id = COALESCE(excluded.source_document_id, mortgages.source_document_id),
+                    active = CASE WHEN ? = 1 THEN excluded.active ELSE mortgages.active END
                 """,
                 (
-                    data["id"],
-                    data["property_id"],
+                    mid,
+                    str(data["property_id"]).strip(),
                     data.get("servicer"),
-                    data.get("currency", "USD"),
-                    float(data.get("principal_balance", 0.0)),
-                    float(data.get("interest_rate_pct", 0.0)),
-                    float(data.get("monthly_pi", 0.0)),
-                    float(data.get("monthly_escrow", 0.0)),
+                    portal_id,
+                    loan_suffix,
+                    str(data.get("currency") or "USD").strip().upper(),
+                    principal_balance,
+                    interest_rate_pct,
+                    monthly_pi,
+                    monthly_escrow,
+                    escrow_balance,
+                    int(True if data.get("escrow_includes_tax") is None else bool(data["escrow_includes_tax"])),
+                    int(True if data.get("escrow_includes_insurance") is None else bool(data["escrow_includes_insurance"])),
                     data.get("maturity_date"),
-                    data.get("balance_as_of"),
+                    incoming_as_of,
                     data.get("source_document_id"),
+                    int(True if data.get("active") is None else bool(data["active"])),
+                    int(has_servicer),
+                    int(has_portal_id),
+                    int(has_loan_suffix),
+                    int(has_currency),
+                    int(has_principal),
+                    int(has_rate),
+                    int(has_pi),
+                    int(has_escrow),
+                    int(has_escrow_bal),
+                    int(has_escrow_tax),
+                    int(has_escrow_ins),
+                    int(has_maturity),
+                    int(has_balance_as_of),
+                    int(has_active),
                 ),
             )
+            return True
 
-    def upsert_property_cashflow(self, data: dict[str, Any]) -> None:
-        with self.connect() as conn:
-            conn.execute(
+        if conn is not None:
+            return _exec(conn)
+        if monotonic_balance_date:
+            with self.immediate_transaction() as c:
+                return _exec(c)
+        with self.connect() as c:
+            return _exec(c)
+
+    def get_mortgage(
+        self,
+        mortgage_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM mortgages WHERE id = ?"
+        if conn is not None:
+            row = conn.execute(sql, (mortgage_id,)).fetchone()
+        else:
+            with self.connect() as c:
+                row = c.execute(sql, (mortgage_id,)).fetchone()
+        return self._normalize_mortgage_row(row) if row else None
+
+    def list_mortgages(
+        self,
+        *,
+        property_id: str | None = None,
+        active_only: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if active_only:
+            clauses.append("active = 1")
+        if property_id:
+            clauses.append("property_id = ?")
+            params.append(property_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM mortgages {where} ORDER BY property_id, id"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql, params).fetchall()
+        return [self._normalize_mortgage_row(r) for r in rows]
+
+    def delete_mortgage(
+        self,
+        mortgage_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        def _exec(c: sqlite3.Connection) -> bool:
+            cur = c.execute("DELETE FROM mortgages WHERE id = ?", (mortgage_id,))
+            return cur.rowcount > 0
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as c:
+            return _exec(c)
+
+    def upsert_property_cashflow(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        mo = str(data.get("month") or "").strip()
+        if not re.match(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$", mo):
+            raise ValueError(f"month must be YYYY-MM with month 01..12, got '{mo}'.")
+        params = (
+            data["property_id"],
+            mo,
+            str(data.get("currency") or "USD").strip().upper(),
+            _ensure_finite_float(data.get("gross_rent"), field="gross_rent", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("vacancy_loss"), field="vacancy_loss", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("management_fee"), field="management_fee", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("repairs_maintenance"), field="repairs_maintenance", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("capex"), field="capex", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("taxes_insurance_hoa"), field="taxes_insurance_hoa", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("utilities_other"), field="utilities_other", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("debt_service"), field="debt_service", default=0.0, min_val=0.0, max_val=1e12),
+            _ensure_finite_float(data.get("owner_draw"), field="owner_draw", default=0.0, min_val=0.0, max_val=1e12),
+            (
+                _ensure_finite_float(data.get("beginning_reserve"), field="beginning_reserve", max_val=1e12)
+                if data.get("beginning_reserve") is not None
+                else None
+            ),
+            (
+                _ensure_finite_float(data.get("ending_reserve"), field="ending_reserve", max_val=1e12)
+                if data.get("ending_reserve") is not None
+                else None
+            ),
+            int(bool(data.get("checksum_verified", False))),
+            data.get("source", "manual"),
+            data.get("source_document_id"),
+        )
+        sql = """
+            INSERT INTO property_cashflows (
+                property_id, month, currency, gross_rent, vacancy_loss,
+                management_fee, repairs_maintenance, capex, taxes_insurance_hoa,
+                utilities_other, debt_service, owner_draw, beginning_reserve,
+                ending_reserve, checksum_verified, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(property_id, month, source) DO UPDATE SET
+                currency = excluded.currency,
+                gross_rent = excluded.gross_rent,
+                vacancy_loss = excluded.vacancy_loss,
+                management_fee = excluded.management_fee,
+                repairs_maintenance = excluded.repairs_maintenance,
+                capex = excluded.capex,
+                taxes_insurance_hoa = excluded.taxes_insurance_hoa,
+                utilities_other = excluded.utilities_other,
+                debt_service = excluded.debt_service,
+                owner_draw = excluded.owner_draw,
+                beginning_reserve = excluded.beginning_reserve,
+                ending_reserve = excluded.ending_reserve,
+                checksum_verified = excluded.checksum_verified,
+                source_document_id = COALESCE(excluded.source_document_id, property_cashflows.source_document_id)
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def upsert_property_ledger_entry(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        """Atomically upsert a mortgage, HOA, or direct property ledger entry with deterministic deduplication."""
+        prop_id = str(data["property_id"]).strip()
+        raw_entry_date = str(data.get("entry_date") or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_entry_date):
+            raise ValueError(f"entry_date must be YYYY-MM-DD (got {data.get('entry_date')!r}).")
+        try:
+            date.fromisoformat(raw_entry_date)
+        except ValueError as exc:
+            raise ValueError(f"entry_date must be a valid YYYY-MM-DD calendar date (got {raw_entry_date!r}).") from exc
+        entry_date = raw_entry_date
+
+        raw_period_month = str(data.get("period_month") or entry_date[:7]).strip()
+        if not re.match(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$", raw_period_month):
+            raise ValueError(f"period_month must be YYYY-MM with month 01..12 (got {raw_period_month!r}).")
+        period_month = raw_period_month
+
+        entry_type = str(data["entry_type"]).strip().lower()
+        if entry_type not in ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES:
+            raise ValueError(
+                f"Unsupported entry_type '{entry_type}'. Expected one of {sorted(ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES)}."
+            )
+
+        mortgage_id = (str(data["mortgage_id"]).strip() or None) if data.get("mortgage_id") else None
+        currency = str(data.get("currency") or "USD").strip().upper()
+        if len(currency) != 3 or not currency.isalpha():
+            raise ValueError(f"currency must be a 3-letter ISO-4217 code (got {currency!r}).")
+        amount_total = round(
+            _ensure_finite_float(data.get("amount_total"), field="amount_total", min_val=0.01, max_val=1e12),
+            2,
+        )
+        principal_amount = round(
+            _ensure_finite_float(data.get("principal_amount"), field="principal_amount", default=0.0, min_val=0.0, max_val=1e12),
+            2,
+        )
+        interest_amount = round(
+            _ensure_finite_float(data.get("interest_amount"), field="interest_amount", default=0.0, min_val=0.0, max_val=1e12),
+            2,
+        )
+        escrow_amount = round(
+            _ensure_finite_float(data.get("escrow_amount"), field="escrow_amount", default=0.0, min_val=0.0, max_val=1e12),
+            2,
+        )
+        fee_amount = round(
+            _ensure_finite_float(data.get("fee_amount"), field="fee_amount", default=0.0, min_val=0.0, max_val=1e12),
+            2,
+        )
+        raw_end_bal = data.get("ending_balance")
+        ending_balance = (
+            round(_ensure_finite_float(raw_end_bal, field="ending_balance", min_val=-1e12, max_val=1e12), 2)
+            if raw_end_bal is not None
+            else None
+        )
+        payee = (str(data["payee"]).strip()[:120] or None) if data.get("payee") else None
+        description = (str(data["description"]).strip()[:240] or None) if data.get("description") else None
+        source = str(data.get("source") or "manual").strip()
+
+        raw_ref = str(data.get("external_ref") or "").strip()
+        if raw_ref:
+            external_ref = raw_ref[:120]
+        else:
+            fp = (
+                f"{prop_id}|{mortgage_id or ''}|{entry_date}|{entry_type}|"
+                f"{amount_total:.2f}|{principal_amount:.2f}|{interest_amount:.2f}|{escrow_amount:.2f}|"
+                f"{(payee or '').casefold()}|{(description or '').casefold()}"
+            )
+            external_ref = f"auto:{hashlib.sha256(fp.encode('utf-8')).hexdigest()[:24]}"
+
+        params = (
+            prop_id,
+            mortgage_id,
+            entry_date,
+            period_month,
+            entry_type,
+            currency,
+            amount_total,
+            principal_amount,
+            interest_amount,
+            escrow_amount,
+            fee_amount,
+            ending_balance,
+            payee,
+            description,
+            external_ref,
+            source,
+            data.get("source_document_id"),
+        )
+        sql = """
+            INSERT INTO property_ledger_entries (
+                property_id, mortgage_id, entry_date, period_month, entry_type,
+                currency, amount_total, principal_amount, interest_amount,
+                escrow_amount, fee_amount, ending_balance, payee, description,
+                external_ref, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(property_id, entry_date, entry_type, external_ref) DO UPDATE SET
+                mortgage_id = COALESCE(excluded.mortgage_id, property_ledger_entries.mortgage_id),
+                period_month = excluded.period_month,
+                currency = excluded.currency,
+                amount_total = excluded.amount_total,
+                principal_amount = excluded.principal_amount,
+                interest_amount = excluded.interest_amount,
+                escrow_amount = excluded.escrow_amount,
+                fee_amount = excluded.fee_amount,
+                ending_balance = COALESCE(excluded.ending_balance, property_ledger_entries.ending_balance),
+                payee = COALESCE(excluded.payee, property_ledger_entries.payee),
+                description = COALESCE(excluded.description, property_ledger_entries.description),
+                source = excluded.source,
+                source_document_id = COALESCE(excluded.source_document_id, property_ledger_entries.source_document_id)
+        """
+
+        def _exec(c: sqlite3.Connection) -> int:
+            c.execute(sql, params)
+            row = c.execute(
                 """
-                INSERT INTO property_cashflows (
-                    property_id, month, currency, gross_rent, vacancy_loss,
-                    management_fee, repairs_maintenance, capex, taxes_insurance_hoa,
-                    utilities_other, debt_service, owner_draw, beginning_reserve,
-                    ending_reserve, checksum_verified, source, source_document_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(property_id, month, source) DO UPDATE SET
-                    gross_rent = excluded.gross_rent,
-                    vacancy_loss = excluded.vacancy_loss,
-                    management_fee = excluded.management_fee,
-                    repairs_maintenance = excluded.repairs_maintenance,
-                    capex = excluded.capex,
-                    taxes_insurance_hoa = excluded.taxes_insurance_hoa,
-                    utilities_other = excluded.utilities_other,
-                    debt_service = excluded.debt_service,
-                    owner_draw = excluded.owner_draw,
-                    beginning_reserve = excluded.beginning_reserve,
-                    ending_reserve = excluded.ending_reserve,
-                    checksum_verified = excluded.checksum_verified,
-                    source_document_id = COALESCE(excluded.source_document_id, property_cashflows.source_document_id)
+                SELECT id FROM property_ledger_entries
+                WHERE property_id = ? AND entry_date = ? AND entry_type = ? AND external_ref = ?
                 """,
-                (
-                    data["property_id"],
-                    data["month"],
-                    data.get("currency", "USD"),
-                    float(data.get("gross_rent", 0.0)),
-                    float(data.get("vacancy_loss", 0.0)),
-                    float(data.get("management_fee", 0.0)),
-                    float(data.get("repairs_maintenance", 0.0)),
-                    float(data.get("capex", 0.0)),
-                    float(data.get("taxes_insurance_hoa", 0.0)),
-                    float(data.get("utilities_other", 0.0)),
-                    float(data.get("debt_service", 0.0)),
-                    float(data.get("owner_draw", 0.0)),
-                    data.get("beginning_reserve"),
-                    data.get("ending_reserve"),
-                    int(bool(data.get("checksum_verified", False))),
-                    data.get("source", "manual"),
-                    data.get("source_document_id"),
-                ),
-            )
+                (prop_id, entry_date, entry_type, external_ref),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Property ledger entry missing after upsert.")
+            return int(row["id"])
 
-    def list_properties_with_mortgages(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            props = [dict(r) for r in conn.execute("SELECT * FROM properties WHERE active = 1 ORDER BY property_role, name").fetchall()]
-            mortgages = [dict(r) for r in conn.execute("SELECT * FROM mortgages").fetchall()]
-        by_prop: dict[str, list[dict[str, Any]]] = {}
-        for m in mortgages:
-            by_prop.setdefault(m["property_id"], []).append(m)
-        for p in props:
-            p["mortgages"] = by_prop.get(p["id"], [])
-        return props
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
+
+    def list_property_ledger_entries(
+        self,
+        *,
+        property_id: str | None = None,
+        entry_type: str | None = None,
+        start_month: str | None = None,
+        end_month: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if property_id:
+            clauses.append("ple.property_id = ?")
+            params.append(property_id)
+        if entry_type:
+            clauses.append("ple.entry_type = ?")
+            params.append(entry_type.strip().lower())
+        if start_month:
+            clauses.append("ple.period_month >= ?")
+            params.append(start_month)
+        if end_month:
+            clauses.append("ple.period_month <= ?")
+            params.append(end_month)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT ple.*, d.filename AS doc_filename, d.source_url AS doc_source_url
+            FROM property_ledger_entries ple
+            LEFT JOIN ingested_documents d ON d.id = ple.source_document_id
+            {where}
+            ORDER BY ple.entry_date DESC, ple.id DESC
+        """  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_property_ledger_entry(
+        self,
+        entry_id: int,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        def _exec(c: sqlite3.Connection) -> bool:
+            cur = c.execute("DELETE FROM property_ledger_entries WHERE id = ?", (entry_id,))
+            return cur.rowcount > 0
+
+        if conn is not None:
+            return _exec(conn)
+        with self.immediate_transaction() as c:
+            return _exec(c)
+
+    def list_properties_with_mortgages(
+        self,
+        *,
+        active_only: bool = True,
+        include_inactive_mortgages: bool = False,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        prop_where = "WHERE active = 1" if active_only else ""
+        mtg_where = "" if include_inactive_mortgages else "WHERE active = 1"
+
+        def _query(c: sqlite3.Connection) -> list[dict[str, Any]]:
+            props = [
+                self._normalize_property_row(r)
+                for r in c.execute(f"SELECT * FROM properties {prop_where} ORDER BY property_role, name").fetchall()  # noqa: S608
+            ]
+            mortgages = [
+                self._normalize_mortgage_row(r)
+                for r in c.execute(f"SELECT * FROM mortgages {mtg_where} ORDER BY id").fetchall()  # noqa: S608
+            ]
+            by_prop: dict[str, list[dict[str, Any]]] = {}
+            for m in mortgages:
+                by_prop.setdefault(str(m["property_id"]), []).append(m)
+            for p in props:
+                p["mortgages"] = by_prop.get(str(p["id"]), [])
+            return props
+
+        if conn is not None:
+            return _query(conn)
+        with self.connect() as c:
+            return _query(c)
 
     # ── Ingested Documents (Google Drive / Local / Browser Provenance) ────
 

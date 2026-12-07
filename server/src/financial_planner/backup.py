@@ -8,7 +8,7 @@ Supports:
    and profile preferences without overwriting existing local accounts/holdings/transactions.
 3. Legacy Raw SQLite `.db` / `.sqlite` / `.sqlite3` Import: Safely inspects, rejects hostile
    triggers/views/unknown tables, validates SSRF/portal URLs, and auto-upgrades schemas
-   (`v0`/`v1`/`v2`/`v3`/`v4` -> `v5`).
+   (`v0`/`v1`/`v2`/`v3`/`v4`/`v5` -> `v6`).
 4. Live Required Keys Setup Checklist: Evaluates every configured/imported connection against
    the target machine's OS Keyring with exact `secret_id:field`, portability notes, and UI
    action hints (`Pre-fill Keyring`, `Authorize SCA`, `Authorize OAuth`, `Connect Plaid`).
@@ -81,7 +81,7 @@ from .db.migrations import (
     inspect_sqlite_database,
     run_schema_migrations,
 )
-from .db.repository import LedgerRepository, utc_now_iso
+from .db.repository import ALLOWED_PORTAL_KINDS, LedgerRepository, utc_now_iso
 from .profile import (
     AllocationTargetConfig,
     CountryGroupConfig,
@@ -261,16 +261,110 @@ def _set_private_file_mode(path: Path) -> None:
             pass
 
 
+ALLOWED_PORTAL_PARSER_HINTS: frozenset[str] = frozenset(
+    {"auto", "appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement", "tax_doc_pdf"}
+)
+PORTAL_COUNTRY_GROUP_RE = re.compile(r"^[A-Z0-9_-]{2,16}$")
+
+
 def _validate_portal_url(url: str | None) -> str | None:
-    if not url:
+    if url is None:
         return None
-    cleaned = str(url).strip()
+    if not isinstance(url, str):
+        raise ValueError("portal_url must be a string.")
+    cleaned = url.strip()
     if not cleaned:
         return None
+    if len(cleaned) > 2048:
+        raise ValueError("portal_url must be <= 2048 characters.")
+    if re.search(r"[\x00-\x20\x7f-\x9f]", cleaned):
+        raise ValueError("portal_url cannot contain whitespace or control characters.")
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("portal_url must be a valid http:// or https:// URL")
+    if parsed.username or parsed.password:
+        raise ValueError("portal_url must not contain embedded username or password credentials.")
     return cleaned
+
+
+def _validate_property_portal_rows(portals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate and normalize `property_portals` rows before inspecting or restoring a backup."""
+    validated: list[dict[str, Any]] = []
+    for row in portals:
+        raw_id = row.get("id")
+        if not isinstance(raw_id, str) or raw_id != raw_id.strip().lower() or not SLUG_RE.match(raw_id):
+            raise ValueError(f"Invalid property_portals id '{raw_id}' in backup.")
+        portal_id = raw_id
+
+        raw_name = row.get("name")
+        if not isinstance(raw_name, str):
+            raise ValueError(f"Invalid property_portals name for '{portal_id}' in backup.")
+        name = raw_name.strip()
+        if not name or len(name) > 120 or BACKUP_CONTROL_CHAR_RE.search(name):
+            raise ValueError(f"Invalid property_portals name for '{portal_id}' in backup.")
+
+        portal_kind = str(row.get("portal_kind") or "").strip().lower()
+        if portal_kind not in ALLOWED_PORTAL_KINDS:
+            raise ValueError(
+                f"Unsupported portal_kind '{portal_kind}' for property portal '{portal_id}' in backup."
+            )
+
+        raw_url = row.get("portal_url")
+        cleaned_url = _validate_portal_url(raw_url if isinstance(raw_url, str) else None)
+        if not cleaned_url:
+            raise ValueError(
+                f"Invalid property_portals row '{portal_id}': portal_url must be a non-empty http:// or https:// URL."
+            )
+
+        raw_platform = row.get("platform")
+        platform: str | None = None
+        if raw_platform is not None:
+            if not isinstance(raw_platform, str):
+                raise ValueError(f"Invalid platform for property portal '{portal_id}' in backup.")
+            plat_clean = raw_platform.strip()
+            if plat_clean:
+                if len(plat_clean) > 40 or BACKUP_CONTROL_CHAR_RE.search(plat_clean):
+                    raise ValueError(f"Invalid platform for property portal '{portal_id}' in backup.")
+                platform = plat_clean.lower()
+
+        country_group = str(row.get("country_group") or "US").strip().upper()
+        if not PORTAL_COUNTRY_GROUP_RE.match(country_group):
+            raise ValueError(
+                f"Invalid country_group '{country_group}' for property portal '{portal_id}' in backup."
+            )
+        require_vpn_match = False if country_group == "GLOBAL" else bool(row.get("require_vpn_match", 1))
+
+        parser_hint = str(row.get("parser_hint") or "auto").strip().lower()
+        if parser_hint not in ALLOWED_PORTAL_PARSER_HINTS:
+            raise ValueError(
+                f"Unsupported parser_hint '{parser_hint}' for property portal '{portal_id}' in backup."
+            )
+
+        raw_notes = row.get("notes")
+        notes: str | None = None
+        if raw_notes is not None:
+            if not isinstance(raw_notes, str):
+                raise ValueError(f"Invalid notes for property portal '{portal_id}' in backup.")
+            notes_clean = raw_notes.strip()
+            if notes_clean:
+                if len(notes_clean) > 300 or BACKUP_CONTROL_CHAR_RE.search(notes_clean):
+                    raise ValueError(f"Invalid notes for property portal '{portal_id}' in backup.")
+                notes = notes_clean
+
+        validated.append(
+            {
+                "id": portal_id,
+                "name": name,
+                "portal_kind": portal_kind,
+                "platform": platform,
+                "portal_url": cleaned_url,
+                "country_group": country_group,
+                "require_vpn_match": require_vpn_match,
+                "parser_hint": parser_hint,
+                "notes": notes,
+            }
+        )
+    return validated
 
 
 def sanitize_backup_label(label: str | None) -> str | None:
@@ -2082,6 +2176,7 @@ def inspect_backup_source(
 
             if export_scope == "full":
                 db_info = inspect_sqlite_database(extracted["ledger.db"])
+                _validate_property_portal_rows(db_info.get("property_portals") or [])
                 institutions_raw = db_info["institutions"]
                 detected_schema = int(db_info["detected_schema_version"])
                 needs_app_upgrade = bool(db_info["needs_app_upgrade"])
@@ -2202,6 +2297,7 @@ def inspect_backup_source(
             if source_file != staged_db:
                 shutil.copy2(source_file, staged_db)
             db_info = inspect_sqlite_database(staged_db)
+            _validate_property_portal_rows(db_info.get("property_portals") or [])
             validated_institutions = []
             for raw_inst in db_info["institutions"]:
                 sanitized, _ = validate_and_sanitize_institution(raw_inst, strip_ledger_coupled=False)
@@ -2343,7 +2439,7 @@ def _sync_raw_db_allocation_targets_to_profile(
 
 
 def _stage_and_migrate_db(staged_db_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
-    """Validate, migrate (`v0`/`v1`->`v5`), scrub legacy `session_id`, and verify integrity on a staged DB."""
+    """Validate, migrate (`v0`/`v1`->`v6`), scrub legacy `session_id`, and verify integrity on a staged DB."""
     pre_info = inspect_sqlite_database(staged_db_path)
     if pre_info["needs_app_upgrade"]:
         raise UnsupportedSchemaVersionError(int(pre_info["detected_schema_version"]), CURRENT_SCHEMA_VERSION)
@@ -2353,12 +2449,13 @@ def _stage_and_migrate_db(staged_db_path: Path) -> tuple[dict[str, Any], list[di
             f"in table(s): {', '.join(pre_info['foreign_key_violation_tables'])}."
         )
 
-    # Validate all institution rows (SSRF/portal URLs & config keys) BEFORE mutating staged DB.
+    # Validate all institution & property_portal rows (SSRF/portal URLs & config keys) BEFORE mutating staged DB.
     sanitized_institutions: list[dict[str, Any]] = []
     legacy_sessions_scrubbed = 0
     for raw_inst in pre_info["institutions"]:
         sanitized, _ = validate_and_sanitize_institution(raw_inst, strip_ledger_coupled=False)
         sanitized_institutions.append(sanitized)
+    sanitized_portals = _validate_property_portal_rows(pre_info.get("property_portals") or [])
 
     conn = sqlite3.connect(str(staged_db_path), timeout=15.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
@@ -2401,7 +2498,30 @@ def _stage_and_migrate_db(staged_db_path: Path) -> tuple[dict[str, Any], list[di
                 if cur.rowcount != 1:
                     raise ValueError(f"Failed to sanitize institution '{inst['id']}' during staged import.")
 
-            # Verify every canonical table now contains all required canonical v5 columns before committing.
+            for portal in sanitized_portals:
+                cur_p = conn.execute(
+                    """
+                    UPDATE property_portals
+                    SET name = ?, portal_kind = ?, platform = ?, portal_url = ?,
+                        country_group = ?, require_vpn_match = ?, parser_hint = ?, notes = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        portal["name"],
+                        portal["portal_kind"],
+                        portal["platform"],
+                        portal["portal_url"],
+                        portal["country_group"],
+                        int(portal["require_vpn_match"]),
+                        portal["parser_hint"],
+                        portal["notes"],
+                        portal["id"],
+                    ),
+                )
+                if cur_p.rowcount != 1:
+                    raise ValueError(f"Failed to sanitize property portal '{portal['id']}' during staged import.")
+
+            # Verify every canonical table now contains all required canonical columns before committing.
             for tbl in sorted(CANONICAL_TABLES):
                 actual_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}  # noqa: S608
                 missing_post = sorted(CANONICAL_COLUMNS_BY_TABLE.get(tbl, frozenset()) - actual_cols)

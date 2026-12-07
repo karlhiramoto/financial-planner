@@ -403,7 +403,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(backupSection).toContainText('e2e_snap.zip');
     await backupSection.getByRole('button', { name: 'Inspect' }).first().click();
     const preview = backupSection.getByLabel('Backup Inspection Preview');
-    await expect(preview).toContainText('Schema v5 (Current)');
+    await expect(preview).toContainText('Schema v6 (Current)');
     await expect(preview).toContainText('Keys Required on This Computer');
     // Execute connections_only import round-trip inside Demo Mode
     await preview.getByLabel('Import Mode').selectOption('connections_only');
@@ -753,6 +753,31 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const selfManagedCard = rentalsCard.locator('.fp-alert', { hasText: 'Demo City Apartment Rental' });
     await expect(selfManagedCard).toContainText('Self-Managed');
     await expect(selfManagedCard).toContainText('Estimated Targets');
+
+    // Portals panel, Period selector, and Expense Breakdown visible
+    await expect(panel).toContainText('Real Estate Portals (3)');
+    await expect(panel).toContainText('Demo Sunbelt Property Manager (AppFolio)');
+    await panel.getByRole('button', { name: 'ALL', exact: true }).click();
+    await expect(panel).toContainText('Period ALL');
+    await panel.getByRole('button', { name: 'TTM', exact: true }).click();
+    await expect(panel).toContainText('Period TTM');
+    await expect(managedCard).toContainText('Annual History (Schedule E Summary)');
+
+    // Live CRUD round-trip: Add Property -> verify persisted -> 2-step inline Delete -> restored to 2 rentals
+    await panel.getByRole('button', { name: /Add Property/i }).click();
+    const addPropForm = panel.getByRole('form', { name: /Add Property/i });
+    await addPropForm.getByLabel('Property Display Name').fill('E2E Test Duplex');
+    await addPropForm.getByLabel('Estimated Value').fill('310000');
+    await addPropForm.getByLabel('Monthly Rent Target').fill('2400');
+    await addPropForm.getByRole('button', { name: /Create Property/i }).click();
+    await expect(panel).toContainText('Rental Properties (3)');
+    await expect(panel).toContainText('E2E Test Duplex');
+
+    await panel.getByRole('button', { name: 'Delete property E2E Test Duplex' }).click();
+    await panel.getByRole('button', { name: 'Confirm Delete' }).click();
+    await expect(panel).toContainText('Rental Properties (2)');
+    await expect(panel.getByRole('status')).toContainText("Deleted property 'E2E Test Duplex'");
+    await expect(rentalsCard).not.toContainText('E2E Test Duplex');
 
     // Click Drive source PDF -> ui/open-link
     await clearEvents();

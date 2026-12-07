@@ -757,7 +757,16 @@ export type {
   SpendingTabFilters,
 } from './components/SpendingTab';
 
-export type { RealEstateSummaryReport } from './components/RealEstateTab';
+export type {
+  BankReconciliationSummary,
+  PortfolioAnnualHistoryRow,
+  PropertyAnnualHistoryRow,
+  PropertyCostSources,
+  PropertyExpenseBreakdown,
+  PropertyLedgerEntryItem,
+  PropertyPortalItem,
+  RealEstateSummaryReport,
+} from './components/RealEstateTab';
 
 export type {
   AccumulationPlanReport,
@@ -789,4 +798,21 @@ export function formatMoney(usdAmount: number, currency: CurrencyCode, fxUsdPerE
   const rate = fxUsdPerEur > 0 ? fxUsdPerEur : 1.1;
   const val = currency === 'EUR' ? usdAmount / rate : usdAmount;
   return formatSignedCurrency(val, currency, 0);
+}
+
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
 }
