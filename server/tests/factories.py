@@ -1,7 +1,7 @@
 """Shared synthetic test builders (PDF/XLSX files, ledger rows, keys, fake MCP sessions).
 
-Import directly in test modules (``from factories import build_minimal_pdf``); pytest puts this
-directory on ``sys.path``. Every builder produces anonymized, synthetic data only.
+Import directly in test modules (``from factories import build_minimal_pdf``); ``pyproject.toml``
+adds ``tests`` to pytest's ``pythonpath``. Every builder produces anonymized, synthetic data only.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ def write_minimal_xlsx(path: Path, sheet_name: str, rows: list[list[str]]) -> No
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        f'<sheets><sheet name="{saxutils.escape(sheet_name)}" sheetId="1" r:id="rId1"/></sheets>'
+        f'<sheets><sheet name={saxutils.quoteattr(sheet_name)} sheetId="1" r:id="rId1"/></sheets>'
         "</workbook>"
     )
     rels_xml = (
@@ -139,7 +139,7 @@ def make_institution(
     """Upsert a synthetic institution row and return the dict that was written."""
     data: dict[str, Any] = {
         "id": inst_id,
-        "name": name or inst_id.replace("_", " ").title(),
+        "name": inst_id.replace("_", " ").title() if name is None else name,
         "connector_type": connector_type,
         "country_group": country_group,
         **extra,
@@ -164,7 +164,7 @@ def make_account(
     data: dict[str, Any] = {
         "id": account_id,
         "institution_id": institution_id,
-        "name": name or account_id.replace("_", " ").title(),
+        "name": account_id.replace("_", " ").title() if name is None else name,
         "account_type": account_type,
         "tax_bucket": tax_bucket,
         "currency": currency,
@@ -191,6 +191,8 @@ class FakeMcpSession:
         *,
         handler: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
+        if responses is not None and handler is not None:
+            raise ValueError("Pass either 'responses' or 'handler', not both.")
         self._tools = list(tools)
         self._responses = dict(responses or {})
         self._handler = handler

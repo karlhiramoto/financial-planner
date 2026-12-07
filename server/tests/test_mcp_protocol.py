@@ -10,11 +10,9 @@ from pathlib import Path
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 
 import financial_planner.main as main_mod
-from factories import build_minimal_pdf
+from factories import build_minimal_pdf, generate_ephemeral_rsa_keypair
 
 from financial_planner.connectors.enable_banking import EnableBankingConnector
 from financial_planner.db.repository import LedgerRepository
@@ -792,12 +790,7 @@ def test_demo_seed_immediate_transaction_rollback_and_concurrent_activation(
 
 
 async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    priv_pem = priv.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode("ascii")
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
 
     captured_state: dict[str, str] = {}
     captured_auth_bodies: list[dict[str, object]] = []
@@ -1298,12 +1291,7 @@ async def test_deep_review_api_base_pinning_config_allowlist_reserved_slugs_and_
     tmp_path: Path,
 ) -> None:
     """Regression tests for H1 (api_base_url pinning + config allowlist), M6 (save-time validation), H6 (reserved slugs), M11 (retryable /sessions 503)."""
-    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    priv_pem = priv.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode("ascii")
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
 
     captured_state: dict[str, str] = {}
     session_attempts = {"n": 0}
