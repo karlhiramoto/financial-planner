@@ -193,7 +193,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 8;
+export const EXPECTED_SERVER_API_VERSION = 9;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -219,6 +219,10 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_delete_category_rule',
   'app_categorize_transactions',
   'app_preview_category_rule',
+  'app_list_backups',
+  'app_export_backup',
+  'app_inspect_backup',
+  'app_import_backup',
   'app_upsert_property',
   'app_delete_property',
   'app_upsert_mortgage',
@@ -236,7 +240,7 @@ const MISSING_TOOL_NAMED_RE =
   /(?:tool\s+["'`]?([a-z0-9_.-]+)["'`]?\s+not\s+found|unknown\s+tool(?:\s*:\s*|\s+)["'`]?([a-z0-9_.-]+)["'`]?|no\s+tool\s+named\s+["'`]?([a-z0-9_.-]+)["'`]?)/i;
 const METHOD_NOT_FOUND_RE = /\bmethod\s+not\s+found\b/i;
 const KNOWN_LOCAL_TOOL_RE =
-  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|manage_real_estate_asset|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode)$/;
+  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|manage_real_estate_asset|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode|export_database_backup|inspect_database_backup|import_database_backup)$/;
 
 function isLocalServerTool(name: string, attemptedTool?: string): boolean {
   return Boolean(name) && (KNOWN_LOCAL_TOOL_RE.test(name) || (Boolean(attemptedTool) && name === attemptedTool));
@@ -1517,6 +1521,46 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     }
   };
 
+  const handleBackupImported = async (mode: 'full' | 'connections_only' | 'credentials_only') => {
+    if (mode === 'full' || mode === 'connections_only') {
+      planningUserEditedRef.current = false;
+      setAccountsOverview(null);
+      setAccountsFocusInstitutionId(null);
+      setRebalancing(null);
+      setTlh(null);
+      setTaxPlan(null);
+      setAccumulation(null);
+      setDrawdown(null);
+      setAvailableCategories([]);
+      setTaxFilters((prev) => ({ ...prev, tax_residency_pack: '' }));
+    }
+    if (mode === 'full') {
+      const clearedSpending: SpendingTabFilters = {
+        window: spendingFiltersRef.current.window,
+        include_pending: spendingFiltersRef.current.include_pending,
+      };
+      spendingFilterSeqRef.current += 1;
+      spendingFiltersRef.current = clearedSpending;
+      setSpendingFilters(clearedSpending);
+      clearSyncSession();
+      setNetWorth(null);
+      setAnalyst(null);
+      setSpending(null);
+      realEstatePeriodSeqRef.current += 1;
+      realEstatePeriodRef.current = 'TTM';
+      setRealEstatePeriod('TTM');
+      setRealEstate(null);
+      setTickerCategories([]);
+      const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
+        contribution_usd: 0,
+        mode: 'cash_only',
+      };
+      allocationFiltersRef.current = clearedAllocation;
+      setAllocationFilters(clearedAllocation);
+    }
+    await fetchTabStateRef.current('connections', currencyRef.current);
+  };
+
   const handleRunCountrySync = useCallback(
     async (country: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
       if (pendingSyncCountRef.current > 0) {
@@ -2044,6 +2088,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             onStartBrowserSync={bridge.canMessage ? handleStartBrowserSync : undefined}
             onSyncCountry={handleRunCountrySync}
             onRefresh={() => fetchTabState('connections', currency)}
+            onBackupImported={handleBackupImported}
             onLoadDemo={handleLoadDemo}
             onSwitchToLive={handleSwitchToLive}
           />

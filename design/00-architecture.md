@@ -125,6 +125,7 @@ Created lazily on first server run (mode `0700` on Unix; standard user-profile A
 ${PLUGIN_DATA}/
 ├── profile.yaml                # User-private institutions, country groups, Drive folders, targets, properties
 ├── ledger.db                   # SQLite database (WAL mode)
+├── backups/                    # Portable .zip backups, connections exports, and automatic pre-import-*.zip snapshots (0700 dir / 0600 files)
 └── imports/
     ├── gdrive/                 # Incremental downloads from linked Google Drive folders
     └── manual/                 # User drop-folder or browser-assisted statement downloads

@@ -84,13 +84,18 @@ def test_readonly_guard_local_safe_tools_matches_server(tmp_path: Path) -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     local_safe = set(mod.LOCAL_SAFE_TOOLS)
+    local_force_ask = set(mod.LOCAL_FORCE_ASK_TOOLS)
+    assert local_safe.isdisjoint(local_force_ask), (
+        f"LOCAL_SAFE_TOOLS and LOCAL_FORCE_ASK_TOOLS overlap: {sorted(local_safe & local_force_ask)}"
+    )
+    local_known = local_safe | local_force_ask
 
     mcp, _ = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
     tools = asyncio.run(mcp.list_tools())
     registered = {t.name for t in tools}
 
-    missing = sorted(registered - local_safe)
-    extra = sorted(local_safe - registered)
-    assert not missing, f"Registered MCP tools missing from hooks/readonly_guard.py LOCAL_SAFE_TOOLS: {missing}"
-    assert not extra, f"Stale entries in hooks/readonly_guard.py LOCAL_SAFE_TOOLS not registered by server: {extra}"
-    assert local_safe == registered
+    missing = sorted(registered - local_known)
+    extra = sorted(local_known - registered)
+    assert not missing, f"Registered MCP tools missing from hooks/readonly_guard.py allow/gate sets: {missing}"
+    assert not extra, f"Stale entries in hooks/readonly_guard.py allow/gate sets not registered by server: {extra}"
+    assert local_known == registered
