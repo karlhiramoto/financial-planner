@@ -26,7 +26,7 @@ def resolve_display_currency(currency: Any) -> str:
     Sources (identical copies): the display-currency guard at the top of the ``accounts``,
     ``analyst``, ``net_worth``, ``real_estate`` and ``spending`` engines.
     """
-    display_ccy = str(currency or "").strip().upper() or "USD"
+    display_ccy = norm_currency(currency, default="USD")
     if display_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
         raise ValueError(
             f"Unsupported currency '{display_ccy}'. Expected one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}."

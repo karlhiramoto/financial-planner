@@ -21,7 +21,8 @@ PII_LONG_DIGITS_RE = re.compile(r"\b\d{7,}\b")
 def mask_digits(text: str) -> str:
     """Mask every 6+ digit run to ``****`` + its last 4 digits, then strip whitespace.
 
-    Source: ``connectors/plaid.py::_mask_digits``.
+    Sources (identical copies): ``connectors/plaid.py``, ``connectors/simplefin.py``, and
+    ``connectors/teller.py`` (``_mask_digits``).
     """
     return LONG_DIGITS_RE.sub(lambda m: f"****{m.group(0)[-4:]}", text).strip()
 
@@ -29,8 +30,11 @@ def mask_digits(text: str) -> str:
 def sha256_file(path: Path, *, chunk_size: int = 65536) -> str:
     """Stream ``path`` through SHA-256 and return the hex digest.
 
-    Source: ``connectors/gdrive_statements.py::sha256_file``.
+    Sources (identical copies): ``connectors/gdrive_statements.py::sha256_file`` and
+    ``backup.py::_sha256_file``.
     """
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer.")
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(chunk_size), b""):
@@ -44,7 +48,9 @@ def stable_id(*parts: object, sep: str = ":", length: int = 24) -> str:
     Reproduces the ``hashlib.sha256(f"{a}:{b}:...".encode()).hexdigest()[:24]`` pattern used for
     synthetic transaction/holding external IDs, so existing ledger IDs stay identical on migration.
     """
-    if length < 1 or length > 64:
-        raise ValueError("length must be between 1 and 64.")
+    if not parts:
+        raise ValueError("stable_id requires at least one part.")
+    if isinstance(length, bool) or not isinstance(length, int) or length < 1 or length > 64:
+        raise ValueError("length must be an integer between 1 and 64.")
     joined = sep.join(str(p) for p in parts)
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:length]

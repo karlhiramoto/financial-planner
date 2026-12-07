@@ -74,8 +74,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `main.py` and `backup.py` re-export the shared `connector_config` contract objects, plus `validate_portal_url` acceptance and rejection cases.
 - **`tests/test_demo_harness_contract.py`**
   - Parametrized 9-tabs × USD/EUR payload-budget & schema contract tests plus ASGI verification of `financial_planner.harness` (CSP, Host/CSRF guards, reset modes, offline VPN stub).
-- **`tests/test_util_numbers.py`, `tests/test_util_dates.py`, `tests/test_util_text.py`, `tests/test_util_currency.py`**
-  - Shared `util/` helpers: edge cases plus parity checks proving each helper returns or raises exactly what the module-private copy it replaces does.
+- **`tests/test_util_numbers.py`, `tests/test_util_dates.py`, `tests/test_util_text.py`, `tests/test_util_currency.py`, `tests/test_util_package.py`**
+  - Shared `util/` helpers: AST-verified stdlib-only leaf-module invariant (with anti-tautology tests), input-validation and edge-case checks, Hypothesis property tests, and parity checks across every module-private copy they replace.
 - **`tests/test_rebuild.py`**
   - Cross-platform `rebuild.py` toolchain probes, repo-confined `--clean`, lock/bundle checks, Antigravity & Claude Code hook smoke checks, safe `plugins.json` registration, `--check-only`, `--dry-run`, and `--pull` guards.
 - **`tests/test_property_invariants.py`**

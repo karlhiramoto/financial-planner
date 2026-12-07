@@ -13,17 +13,11 @@ def safe_float(raw: Any, default: float = 0.0) -> float:
     separators (``,``) are stripped first, so this is US-format only; use
     ``statement_parsers._common.parse_number`` for EU/US ambiguous text.
 
-    Source: ``connectors/plaid.py::_safe_float``.
+    Sources (identical copies): ``connectors/plaid.py::_safe_float`` (and
+    ``enable_banking``, ``ibkr``, ``robinhood``, ``schwab``, ``simplefin``, ``teller``).
     """
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        val = float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return default
-    if not math.isfinite(val):
-        return default
-    return val
+    val = safe_optional_float(raw)
+    return default if val is None else val
 
 
 def safe_optional_float(raw: Any) -> float | None:
@@ -45,7 +39,7 @@ def safe_optional_float(raw: Any) -> float | None:
 def round2(value: float) -> float:
     """Round to cents, normalising ``-0.0`` to ``0.0``.
 
-    Source: ``engines/net_worth.py::_round2``.
+    Sources (identical copies): ``engines/net_worth.py::_round2`` and ``engines/accounts.py::_round2``.
     """
     rounded = round(float(value), 2)
     return 0.0 if rounded == 0.0 else rounded

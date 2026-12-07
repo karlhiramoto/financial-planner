@@ -157,7 +157,7 @@ To rebuild the entire application from zero using only `AGENTS.md` and `design/0
    - `util/` holds stdlib-only leaf helpers shared across layers, so any module can import them without cycles:
      - `util/numbers.py`: `safe_float`/`safe_optional_float` (reject `bool`, `NaN`, `±inf`), `round2`, `validate_finite`, `validate_int_range`.
      - `util/dates.py`: `add_months`, `month_shift`, `parse_iso_date_lenient`, `parse_iso_date_strict`, `ISO_DATE_RE`.
-     - `util/text.py`: `CONTROL_CHAR_RE`, `mask_digits`, SSN/EIN/long-digit PII patterns, `sha256_file`, `stable_id` (reproduces existing `sha256(...)[:24]` ledger IDs).
+     - `util/text.py`: `CONTROL_CHAR_RE`, `LONG_DIGITS_RE`, `SSN_RE`, `EIN_RE`, `PII_LONG_DIGITS_RE`, `mask_digits`, `sha256_file` (positive `chunk_size`), `stable_id` (non-empty parts, integer `length` 1..64; reproduces existing `sha256(...)[:24]` ledger IDs).
      - `util/currency.py`: `SUPPORTED_DISPLAY_CURRENCIES`, `norm_currency`, `resolve_display_currency`, `DEFAULT_FX_USD_PER_EUR`.
      - New code uses these instead of private copies; existing modules move over one area per PR and keep their old private names as re-exports.
 4. Implement read-only connectors and statement parsers (`connectors/`) per `design/03-connectors-and-sync.md`.

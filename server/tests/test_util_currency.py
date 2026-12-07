@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -15,8 +16,16 @@ from financial_planner.util.currency import (
     resolve_display_currency,
 )
 
+ENGINE_CURRENCY_ENTRYPOINTS: dict[str, Callable[[Any], Any]] = {
+    "accounts": lambda ccy: accounts.compute_accounts_overview(None, currency=ccy),  # type: ignore[arg-type]
+    "analyst": lambda ccy: analyst.analyze_portfolio_performance(None, timeframe="1Y", currency=ccy),  # type: ignore[arg-type]
+    "net_worth": lambda ccy: net_worth.compute_net_worth_summary(None, currency=ccy),  # type: ignore[arg-type]
+    "real_estate": lambda ccy: real_estate.get_real_estate_summary(None, currency=ccy),  # type: ignore[arg-type]
+    "spending": lambda ccy: spending.analyze_spending(None, currency=ccy),  # type: ignore[arg-type]
+}
 
-@pytest.mark.parametrize("raw", [None, "", "  ", "usd", " eur ", "GBP", 0, "Usd"])
+
+@pytest.mark.parametrize("raw", [None, "", "  ", "usd", " eur ", "GBP", 0, False, "Usd"])
 def test_norm_currency_matches_market_data_copy(raw: Any) -> None:
     """`norm_currency` matches the market-data copy, including the default fallback."""
     assert norm_currency(raw) == market_norm_currency(raw)
@@ -29,17 +38,26 @@ def test_supported_display_currencies_match_every_engine() -> None:
         assert set(engine.VALID_CURRENCIES) == set(SUPPORTED_DISPLAY_CURRENCIES), engine.__name__
 
 
-@pytest.mark.parametrize(("raw", "expected"), [(None, "USD"), ("", "USD"), (" eur ", "EUR"), ("usd", "USD")])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, "USD"), ("", "USD"), ("   ", "USD"), (" eur ", "EUR"), ("usd", "USD")],
+)
 def test_resolve_display_currency_normalises(raw: Any, expected: str) -> None:
-    """Blank requests default to USD and codes are trimmed and upper-cased."""
+    """Blank/whitespace requests default to USD and codes are trimmed and upper-cased."""
     assert resolve_display_currency(raw) == expected
 
 
-def test_resolve_display_currency_error_matches_engines() -> None:
-    """Unsupported currencies raise the same message the engines raise today."""
-    with pytest.raises(ValueError) as exc_info:
-        resolve_display_currency(" gbp ")
-    assert str(exc_info.value) == "Unsupported currency 'GBP'. Expected one of ['EUR', 'USD']."
+@pytest.mark.parametrize("bad", [" gbp ", "CHF", "usdx"])
+def test_resolve_display_currency_error_matches_all_five_engines(bad: str) -> None:
+    """Unsupported currencies raise the exact same message as all five display-currency engines."""
+    with pytest.raises(ValueError) as util_exc:
+        resolve_display_currency(bad)
+    expected_msg = f"Unsupported currency '{bad.strip().upper()}'. Expected one of ['EUR', 'USD']."
+    assert str(util_exc.value) == expected_msg
+    for name, fn in ENGINE_CURRENCY_ENTRYPOINTS.items():
+        with pytest.raises(ValueError) as eng_exc:
+            fn(bad)
+        assert str(eng_exc.value) == str(util_exc.value), name
 
 
 def test_default_fx_fallback_constant() -> None:
