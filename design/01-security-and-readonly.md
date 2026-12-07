@@ -127,5 +127,5 @@ Configured inline in `.claude-plugin/plugin.json` (never `hooks/hooks.json`, whi
    - Private keys (`-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----`)
    - Live API tokens / OAuth bearer secrets / Plaid live production access tokens (`access-production-<uuid>`) / SimpleFIN access URLs (`https://.*:.*@bridge\.simplefin\.org`)
    - Google Drive / Sheets IDs that appear outside obvious placeholder examples (`YOUR_SPREADSHEET_ID`, `DEMO_FOLDER_ID`)
-   - Hardcoded real account numbers or personal email addresses outside MIT author metadata.
+   - Hardcoded real account numbers or personal email addresses outside Apache-2.0 / plugin author metadata.
 3. All `profile.yaml` and `ledger.db` files live strictly inside `${PLUGIN_DATA}`, never inside `${PLUGIN_ROOT}`.

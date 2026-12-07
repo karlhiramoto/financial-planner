@@ -126,4 +126,4 @@ This software provides personal financial analytics and modeling for educational
 
 ## License
 
-[MIT](./LICENSE)
+Copyright 2026 Karl Hiramoto. Licensed under the [Apache License, Version 2.0](./LICENSE).
