@@ -1561,20 +1561,30 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     await fetchTabStateRef.current('connections', currencyRef.current);
   };
 
-  const handleRunCountrySync = useCallback(
-    async (country: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
-      if (pendingSyncCountRef.current > 0) {
-        return;
-      }
-      const conn = connectionsRef.current;
-      const countryCode = country.trim();
-      const countryUpper = countryCode.toUpperCase();
-      const matchedGroupEntry = Object.entries(conn?.country_groups ?? {}).find(
-        ([code]) => code.trim().toUpperCase() === countryUpper,
-      );
-      const countryLabel = matchedGroupEntry?.[1]?.label ?? countryCode;
-      const ipPreflightEnabled = Boolean(conn?.ip_preflight_enabled);
-
+  const executeSyncRequest = useCallback(
+    async ({
+      scopeType,
+      country,
+      countryLabel,
+      institutionId,
+      institutionName,
+      force,
+      ipPreflightEnabled,
+      targets,
+      toolArgs,
+      triggerEl,
+    }: {
+      scopeType: 'country' | 'institution';
+      country: string;
+      countryLabel: string;
+      institutionId: string | null;
+      institutionName: string | null;
+      force: boolean;
+      ipPreflightEnabled: boolean;
+      targets: SyncTargetPreview[];
+      toolArgs: Record<string, unknown>;
+      triggerEl?: HTMLButtonElement | null;
+    }) => {
       if (!connectedRef.current || !serverToolsAvailableRef.current) {
         const now = Date.now();
         const seq = ++syncSeqRef.current;
@@ -1583,8 +1593,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         setSyncSession({
           id: seq,
           phase: 'error',
-          country: countryCode,
+          scopeType,
+          country,
           countryLabel,
+          institutionId,
+          institutionName,
           force,
           ipPreflightEnabled,
           startedAtMs: now,
@@ -1601,17 +1614,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         return;
       }
 
-      const targets: SyncTargetPreview[] = (conn?.institutions ?? [])
-        .filter((inst) => inst.enabled && inst.country_group.trim().toUpperCase() === countryUpper)
-        .map((inst) => ({
-          institution_id: inst.id,
-          name: inst.name,
-          connector_type: inst.connector_type,
-          is_fresh_24h: inst.is_fresh_24h,
-          require_vpn_match: inst.require_vpn_match,
-          has_credentials: inst.has_credentials,
-        }));
-
       const seq = ++syncSeqRef.current;
       const startMode = dataModeRef.current;
       const startedAtMs = Date.now();
@@ -1627,8 +1629,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         setSyncSession({
           id: seq,
           phase: 'running',
-          country: countryCode,
+          scopeType,
+          country,
           countryLabel,
+          institutionId,
+          institutionName,
           force,
           ipPreflightEnabled,
           startedAtMs,
@@ -1641,10 +1646,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         });
         setSyncDrawerExpanded(true);
 
-        const res = await bridge.callServerTool('sync_sources', {
-          country: countryCode,
-          force,
-        });
+        const res = await bridge.callServerTool('sync_sources', toolArgs);
         if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
           return;
         }
@@ -1704,6 +1706,90 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
     },
     [bridge],
+  );
+
+  const handleRunCountrySync = useCallback(
+    async (country: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
+      if (pendingSyncCountRef.current > 0) {
+        return;
+      }
+      const conn = connectionsRef.current;
+      const countryCode = country.trim();
+      const countryUpper = countryCode.toUpperCase();
+      const matchedGroupEntry = Object.entries(conn?.country_groups ?? {}).find(
+        ([code]) => code.trim().toUpperCase() === countryUpper,
+      );
+      const countryLabel = matchedGroupEntry?.[1]?.label ?? countryCode;
+      const ipPreflightEnabled = Boolean(conn?.ip_preflight_enabled);
+      const targets: SyncTargetPreview[] = (conn?.institutions ?? [])
+        .filter((inst) => inst.enabled && inst.country_group.trim().toUpperCase() === countryUpper)
+        .map((inst) => ({
+          institution_id: inst.id,
+          name: inst.name,
+          connector_type: inst.connector_type,
+          is_fresh_24h: inst.is_fresh_24h,
+          require_vpn_match: inst.require_vpn_match,
+          has_credentials: inst.has_credentials,
+        }));
+
+      await executeSyncRequest({
+        scopeType: 'country',
+        country: countryCode,
+        countryLabel,
+        institutionId: null,
+        institutionName: null,
+        force,
+        ipPreflightEnabled,
+        targets,
+        toolArgs: { country: countryCode, force },
+        triggerEl,
+      });
+    },
+    [executeSyncRequest],
+  );
+
+  const handleRunInstitutionSync = useCallback(
+    async (institutionId: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
+      if (pendingSyncCountRef.current > 0) {
+        return;
+      }
+      const conn = connectionsRef.current;
+      const inst = conn?.institutions.find((item) => item.id === institutionId);
+      if (!inst || !inst.enabled) {
+        return;
+      }
+      const countryCode = inst.country_group.trim();
+      const countryUpper = countryCode.toUpperCase();
+      const matchedGroupEntry = Object.entries(conn?.country_groups ?? {}).find(
+        ([code]) => code.trim().toUpperCase() === countryUpper,
+      );
+      const countryLabel = matchedGroupEntry?.[1]?.label ?? countryCode;
+      const ipPreflightEnabled = Boolean(conn?.ip_preflight_enabled);
+      const targets: SyncTargetPreview[] = [
+        {
+          institution_id: inst.id,
+          name: inst.name,
+          connector_type: inst.connector_type,
+          is_fresh_24h: inst.is_fresh_24h,
+          require_vpn_match: inst.require_vpn_match,
+          has_credentials: inst.has_credentials,
+        },
+      ];
+
+      await executeSyncRequest({
+        scopeType: 'institution',
+        country: countryCode,
+        countryLabel,
+        institutionId: inst.id,
+        institutionName: inst.name,
+        force,
+        ipPreflightEnabled,
+        targets,
+        toolArgs: { institution_ids: [inst.id], force },
+        triggerEl,
+      });
+    },
+    [executeSyncRequest],
   );
 
   const handleDismissSyncDrawer = useCallback(() => {
@@ -2083,10 +2169,20 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             bridge={bridge}
             canSync={connected && canCallServerTools}
             syncPending={isSyncRequestPending}
-            syncingCountry={syncSession?.phase === 'running' ? syncSession.country : null}
+            syncingCountry={
+              syncSession?.phase === 'running' && (syncSession.scopeType ?? 'country') === 'country'
+                ? syncSession.country
+                : null
+            }
+            syncingInstitutionId={
+              syncSession?.phase === 'running' && syncSession.scopeType === 'institution'
+                ? (syncSession.institutionId ?? null)
+                : null
+            }
             browserSyncPendingId={browserSyncPendingId}
             onStartBrowserSync={bridge.canMessage ? handleStartBrowserSync : undefined}
             onSyncCountry={handleRunCountrySync}
+            onSyncInstitution={handleRunInstitutionSync}
             onRefresh={() => fetchTabState('connections', currency)}
             onBackupImported={handleBackupImported}
             onLoadDemo={handleLoadDemo}

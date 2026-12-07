@@ -367,6 +367,32 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(syncDrawer.getByTestId('sync-drawer-body')).toContainText('Synced');
     await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText('ok');
 
+    // Per-row Sync on Demo Global Broker calls sync_sources(institution_ids=['demo_ibkr'])
+    await clearEvents();
+    const demoIbkrRow = instCard.locator('tbody tr', { hasText: 'Demo Global Broker' });
+    await demoIbkrRow.getByRole('button', { name: 'Sync Demo Global Broker (IBKR Flex/MCP)' }).click();
+    await expect(syncDrawer).toHaveAttribute('data-sync-phase', 'completed');
+    await expect(syncDrawer.locator('[role="status"]')).toContainText(
+      'Sync Demo Global Broker (IBKR Flex/MCP) complete',
+    );
+    await expect
+      .poll(async () =>
+        (await getState()).toolCalls.some(
+          (c) =>
+            c.name === 'sync_sources' &&
+            !c.arguments?.country &&
+            Array.isArray(c.arguments?.institution_ids) &&
+            (c.arguments.institution_ids as string[]).length === 1 &&
+            (c.arguments.institution_ids as string[]).includes('demo_ibkr'),
+        ),
+      )
+      .toBe(true);
+
+    // Re-run country sync so the multi-tab persistence test checks 'Sync US complete'
+    await frame.getByRole('button', { name: /Sync US/i }).click();
+    await expect(syncDrawer).toHaveAttribute('data-sync-phase', 'completed');
+    await expect(syncDrawer.locator('[role="status"]')).toContainText('Sync US complete');
+
     // Sync Status Drawer persists across tab switches, collapses/expands, and dismisses cleanly
     await frame.getByRole('tab', { name: 'Overview' }).click();
     await assertTabHealthy(frame, 'overview');
@@ -462,6 +488,27 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       "Credential saved securely to OS Keyring for 'e2e_test_ibkr'",
     );
     await expect(newInstRow).toContainText('Ready');
+
+    // Add browser_fallback portal -> Browser Sync sends /browser prompt in aux_pane
+    await addForm.getByLabel('Institution Slug', { exact: true }).fill('e2e_portal');
+    await addForm.getByLabel('Institution Display Name').fill('E2E Browser Portal');
+    await addForm.getByLabel('Connector Type').selectOption('browser_fallback');
+    await addForm.getByLabel('Country / VPN Group').selectOption('US');
+    await addForm.getByLabel('Optional Portal URL').fill('https://portal.example.com');
+    await addForm.getByRole('button', { name: /^Save$/i }).click();
+
+    const portalRow = instCard.locator('tbody tr', { hasText: 'E2E Browser Portal' });
+    await expect(portalRow).toBeVisible();
+    await clearEvents();
+    await portalRow.getByRole('button', { name: 'Browser Sync for E2E Browser Portal' }).click();
+    await expect
+      .poll(async () =>
+        (await getState()).messages.some(
+          (m) => m.text.startsWith('/browser ') && m.text.includes('institution_id: e2e_portal'),
+        ),
+      )
+      .toBe(true);
+
     await assertTabHealthy(frame, 'connections');
 
     // Database Backup, Export & Import round-trip inside Connections tab
@@ -1026,6 +1073,32 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       await expect(globalMount.frame.getByRole('button', { name: /Discuss .*in Chat/i })).toHaveCount(0);
       await expect(globalMount.frame.getByRole('button', { name: /Sync Drive Statements/i })).toHaveCount(0);
     }
+
+    // In global surface, gdrive_folder Sync and Browser Sync open the inline copyable command helpers
+    await globalMount.frame.locator('#fp-tab-connections').click();
+    const globalConnPanel = globalMount.frame.locator('#fp-panel-connections');
+    await globalConnPanel.getByRole('button', { name: 'Sync Demo Linked Google Drive Statements' }).click();
+    const globalHelper = globalConnPanel.getByTestId('sync-helper-panel');
+    await expect(globalHelper).toBeVisible();
+    await expect(globalHelper.getByLabel('Google Drive sync command')).toHaveValue(/gdrive readonly/);
+    await globalHelper.getByRole('button', { name: 'Copy Sync Command' }).click();
+    await expect(globalHelper.locator('[role="status"]')).toContainText(/Drive sync command/i);
+    await globalHelper.getByRole('button', { name: 'Close sync command helper' }).click();
+    await expect(globalHelper).toHaveCount(0);
+
+    const globalAddForm = globalConnPanel.getByRole('form', { name: 'Add Institution' });
+    await globalAddForm.getByLabel('Institution Slug', { exact: true }).fill('global_portal');
+    await globalAddForm.getByLabel('Institution Display Name').fill('Global Browser Portal');
+    await globalAddForm.getByLabel('Connector Type').selectOption('browser_fallback');
+    await globalAddForm.getByLabel('Country / VPN Group').selectOption('US');
+    await globalAddForm.getByLabel('Optional Portal URL').fill('https://portal.example.com');
+    await globalAddForm.getByRole('button', { name: /^Save$/i }).click();
+
+    await globalConnPanel.getByRole('button', { name: 'Browser Sync for Global Browser Portal' }).click();
+    await expect(globalHelper).toBeVisible();
+    await expect(globalHelper.getByLabel('/browser sync command')).toHaveValue(/^\/browser /);
+    await globalHelper.getByRole('button', { name: 'Close sync command helper' }).click();
+    await expect(globalHelper).toHaveCount(0);
   });
 
   test('11. Accounts tab verifies Overview institution jump, per-broker holdings, per-bank tables, hide-$0 toggle, and inline nickname edit persistence', async ({

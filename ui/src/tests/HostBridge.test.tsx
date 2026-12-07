@@ -689,6 +689,9 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
     const disabledSyncBtn = await screen.findByRole('button', { name: /Sync US \(United States\)/i });
     expect(disabledSyncBtn).toBeDisabled();
     expect(disabledSyncBtn).toHaveAttribute('title', expect.stringMatching(/server tools are not connected/i));
+    const disabledRowSyncBtn = screen.getByRole('button', { name: 'Sync IBKR US' });
+    expect(disabledRowSyncBtn).toBeDisabled();
+    expect(disabledRowSyncBtn).toHaveAttribute('title', expect.stringMatching(/server tools are not connected/i));
     unmount();
 
     // Case 2: Host-pushed ontoolresult changing data_mode mid-sync clears drawer and drops stale result

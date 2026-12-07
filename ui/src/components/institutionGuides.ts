@@ -1,3 +1,5 @@
+import { isSafeHttpUrl } from '../types';
+
 export type GuideSegment = string | { code: string } | { strong: string };
 
 export interface ConnectorTypeOption {
@@ -1142,13 +1144,9 @@ function sanitizePromptValue(raw: string | null | undefined, fallback = ''): str
 
 function sanitizeHttpPortalUrl(raw: string | null | undefined): string {
   const cleaned = sanitizePromptValue(raw);
-  if (!cleaned) return '';
+  if (!cleaned || !isSafeHttpUrl(cleaned)) return '';
   try {
-    const parsed = new URL(cleaned);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return '';
-    }
-    return parsed.href;
+    return new URL(cleaned).href;
   } catch {
     return '';
   }
@@ -1177,10 +1175,15 @@ export function buildBrowserSyncPrompt(
     ? ` Verify my VPN matches ${country} before opening the portal.`
     : '';
   return (
-    `Run a strictly read-only guided browser statement sync for ${JSON.stringify(name)} ` +
+    `/browser Run a strictly read-only guided browser statement sync for ${JSON.stringify(name)} ` +
     `(institution_id: ${slug}, country_group: ${country}${portalPart}) ` +
     `using the browser-statement-sync workflow.${vpnPart} ` +
     `Pause for my manual login, MFA, or CAPTCHA, save exported statements to ${importPath}, ` +
     `and ingest them with ingest_documents(source="browser_download").`
   );
+}
+
+/** Builds a strictly read-only chat prompt for syncing linked Google Drive folders. */
+export function buildDriveSyncPrompt(): string {
+  return 'Sync new financial statements from my linked Google Drive folders using `gdrive readonly` and ingest them into my local ledger.';
 }
