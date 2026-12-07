@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository
-from ._common import read_bounded_text
+from ._common import ISO_DATE_RE, normalize_date_str, parse_number, read_bounded_text
 from .appfolio_pdf import (
     APPFOLIO_MARKER_RE,
     OWNER_STATEMENT_RE,
@@ -27,7 +27,6 @@ from .appfolio_pdf import (
     resolve_matching_property_id,
     upsert_owner_statement_cashflow,
 )
-from .broker_csv_ofx import normalize_date_str, parse_number
 from .mortgage_tax_pdf import (
     FORM_1098_RE,
     FORM_1099_B_RE,
@@ -48,7 +47,6 @@ from .mortgage_tax_pdf import (
 MAX_CSV_BYTES = 10 * 1024 * 1024
 MAX_CSV_ROWS = 50_000
 MAX_PREAMBLE_CHARS = 16_384
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PII_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _PII_EIN_RE = re.compile(r"\b\d{2}-\d{7}\b")
 _PII_LONG_DIGITS_RE = re.compile(r"\b\d{7,}\b")
