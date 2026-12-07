@@ -422,6 +422,617 @@ describe('RealEstateTab', () => {
       expect(screen.getByRole('alert')).toHaveTextContent(/Chat offline/i);
     });
   });
+
+  it('supports Period switching, Portals 1-to-many CRUD + Sync Statements, Property/Mortgage/HOA CRUD, Expense Breakdown, Annual History, Bank Cross-Check, and canEdit=false gating', async () => {
+    const richRealEstate: RealEstateSummaryReport = {
+      ...SAMPLE_REAL_ESTATE,
+      period: 'TTM',
+      available_years: [2026, 2025],
+      portals: [
+        {
+          id: 'pm_pw_demo',
+          name: 'Demo Multi-Home PM',
+          portal_kind: 'property_manager',
+          platform: 'propertyware',
+          portal_url: 'https://app.propertyware.com/pw/index.html#/login/owner/demo_pm',
+          country_group: 'US',
+          require_vpn_match: true,
+          parser_hint: 'propertyware_pdf',
+          last_synced_at: '2026-11-20T12:00:00Z',
+          last_sync_status: 'ok',
+          notes: null,
+          linked_property_ids: ['prop_managed', 'prop_self'],
+          linked_property_names: ['Demo Austin Rental', 'Demo Valencia Flat'],
+          linked_mortgage_ids: [],
+        },
+      ],
+      rentals: [
+        {
+          ...SAMPLE_REAL_ESTATE.rentals[0],
+          pm_portal_id: 'pm_pw_demo',
+          pm_portal_name: 'Demo Multi-Home PM',
+          hoa_name: 'Oakridge HOA',
+          annual_mortgage_principal_usd: 4200,
+          total_return_roe_pct: 8.5,
+          expense_breakdown: {
+            vacancy_loss_usd: 0,
+            management_fee_usd: 2880,
+            repairs_usd: 1200,
+            taxes_insurance_usd: 4320,
+            hoa_usd: 1200,
+            utilities_other_usd: 0,
+            capex_usd: 1200,
+            debt_service_pi_usd: 12000,
+          },
+          cost_sources: {
+            tax_insurance_basis: 'observed_escrow',
+            hoa_basis: 'observed_ledger',
+            debt_service_basis: 'observed_ledger',
+          },
+          annual_history: [
+            {
+              year: 2025,
+              months_observed: 12,
+              gross_rent_usd: 28800,
+              management_fee_usd: 2880,
+              repairs_usd: 1200,
+              taxes_insurance_usd: 4320,
+              hoa_usd: 1200,
+              utilities_other_usd: 0,
+              operating_expenses_usd: 9600,
+              noi_usd: 19200,
+              capex_usd: 1200,
+              debt_service_usd: 12000,
+              mortgage_interest_usd: 7800,
+              mortgage_principal_usd: 4200,
+              owner_draw_usd: 18000,
+              net_cashflow_usd: 6000,
+              cap_rate_pct: 7.38,
+              roe_pct: 5.0,
+            },
+          ],
+          recent_ledger_entries: [
+            {
+              id: 501,
+              mortgage_id: null,
+              entry_date: '2026-10-05',
+              period_month: '2026-10',
+              entry_type: 'hoa_dues',
+              currency: 'USD',
+              amount_total: 100,
+              amount_usd: 100,
+              principal_amount: 0,
+              interest_amount: 0,
+              escrow_amount: 0,
+              fee_amount: 0,
+              ending_balance: null,
+              payee: 'Oakridge HOA',
+              description: 'Monthly Dues',
+              source: 'hoa_csv',
+              source_document_id: null,
+              filename: null,
+              source_url: null,
+            },
+          ],
+          bank_reconciliation: {
+            tagged_tx_count: 6,
+            bank_rent_inflows_usd: 9000,
+            pm_owner_draws_usd: 9000,
+            draw_variance_usd: 0,
+            bank_expense_outflows_usd: 600,
+            ledger_outflows_usd: 600,
+            outflow_variance_usd: 0,
+            reconciled: true,
+          },
+        },
+        SAMPLE_REAL_ESTATE.rentals[1],
+      ],
+    };
+
+    const onChangePeriod = vi.fn(async () => {});
+    const onDataUpdated = vi.fn();
+    const callServerTool = vi.fn(async (_name: string) => ({
+      status: 'saved',
+      real_estate: richRealEstate,
+    }));
+    const bridge = makeBridge({ callServerTool });
+
+    const { rerender } = render(
+      <RealEstateTab
+        realEstate={richRealEstate}
+        currency="USD"
+        bridge={bridge}
+        period="TTM"
+        canEdit={true}
+        onChangePeriod={onChangePeriod}
+        onDataUpdated={onDataUpdated}
+      />,
+    );
+
+    // 1. Multi-property portal badge, Expense Breakdown, Bank Cross-Check, Annual History, and Ledger rendered
+    expect(screen.getByText('2 properties')).toBeInTheDocument();
+    expect(screen.getByText(/Observed Escrow/i)).toBeInTheDocument();
+    expect(screen.getByText(/Bank Cross-Check OK/i)).toBeInTheDocument();
+    expect(screen.getByText(/Annual History \(Schedule E Summary\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Mortgage, HOA & Direct Payment Ledger/i)).toBeInTheDocument();
+
+    // 2. Period switcher invokes onChangePeriod('2025')
+    fireEvent.click(screen.getByRole('button', { name: '2025' }));
+    await waitFor(() => {
+      expect(onChangePeriod).toHaveBeenCalledWith('2025');
+    });
+
+    // 3. Portal Sync Statements triggers human-in-the-loop chat prompt
+    fireEvent.click(screen.getByRole('button', { name: /Sync Statements/i }));
+    await waitFor(() => {
+      expect(bridge.sendMessage).toHaveBeenCalledWith(expect.stringContaining('imports/manual/pm_pw_demo/'));
+    });
+
+    // 4. Add Property form calls app_upsert_property
+    fireEvent.click(screen.getByRole('button', { name: /Add Property/i }));
+    const propForm = screen.getByRole('form', { name: /Add Property/i });
+    fireEvent.change(within(propForm).getByLabelText(/Property Display Name/i), {
+      target: { value: '303 Birch Ln' },
+    });
+    fireEvent.change(within(propForm).getByLabelText(/Estimated Value/i), {
+      target: { value: '275000' },
+    });
+    fireEvent.change(within(propForm).getByLabelText(/Taxes & Insurance Paid By/i), {
+      target: { value: 'escrow' },
+    });
+    fireEvent.click(within(propForm).getByRole('button', { name: /Create Property/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_property',
+        expect.objectContaining({
+          currency: 'USD',
+          period: 'TTM',
+          payload: expect.objectContaining({
+            id: '303_birch_ln',
+            name: '303 Birch Ln',
+            estimated_value: 275000,
+            tax_insurance_paid_by: 'escrow',
+          }),
+        }),
+      );
+      expect(onDataUpdated).toHaveBeenCalled();
+    });
+
+    // 5. Add Portal form with linked properties calls app_upsert_property_portal
+    fireEvent.click(screen.getByRole('button', { name: /Add Portal/i }));
+    const portalForm = screen.getByRole('form', { name: /Add Real Estate Portal/i });
+    fireEvent.change(within(portalForm).getByLabelText(/Portal Name/i), {
+      target: { value: 'Demo AppFolio PM' },
+    });
+    fireEvent.change(within(portalForm).getByLabelText(/Portal Login URL/i), {
+      target: { value: 'https://demo.appfolio.com/oportal/users/log_in' },
+    });
+    fireEvent.click(within(portalForm).getByLabelText('Demo Austin Rental'));
+    fireEvent.click(within(portalForm).getByRole('button', { name: /Create Portal/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_property_portal',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            name: 'Demo AppFolio PM',
+            linked_property_ids: ['prop_managed'],
+          }),
+        }),
+      );
+    });
+
+    // 6. Add HOA / Expense entry form calls app_upsert_property_ledger_entry
+    fireEvent.click(screen.getByRole('button', { name: /Add HOA or expense for Demo Austin Rental/i }));
+    const ledgerForm = screen.getByRole('form', { name: /Add HOA or Property Expense Entry/i });
+    fireEvent.change(within(ledgerForm).getByLabelText(/Total Amount/i), { target: { value: '150' } });
+    fireEvent.change(within(ledgerForm).getByLabelText(/Payee/i), { target: { value: 'Oakridge HOA' } });
+    fireEvent.click(within(ledgerForm).getByRole('button', { name: /Record Entry/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_property_ledger_entry',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            property_id: 'prop_managed',
+            entry_type: 'hoa_dues',
+            amount_total: 150,
+            payee: 'Oakridge HOA',
+          }),
+        }),
+      );
+    });
+
+    // 7. Inline 2-step delete ledger entry calls app_delete_property_ledger_entry (never window.confirm)
+    fireEvent.click(screen.getByRole('button', { name: /Delete ledger entry 2026-10-05 hoa_dues/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Confirm$/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_delete_property_ledger_entry',
+        expect.objectContaining({ entry_id: 501 }),
+      );
+    });
+
+    // 8. canEdit=false hides all write buttons cleanly across properties, portals, mortgages, and ledger
+    rerender(
+      <RealEstateTab
+        realEstate={richRealEstate}
+        currency="USD"
+        bridge={bridge}
+        period="TTM"
+        canEdit={false}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /Add Property/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Add Portal/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Edit property/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete property/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Edit portal/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete portal/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Edit mortgage/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete mortgage/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete ledger entry/i })).not.toBeInTheDocument();
+  });
+
+  it('covers Edit/Delete Property, Portal, Mortgage, Mortgage-Payment ledger, Escape, client validation, Variance badge, Multi-Year chart, and Primary Escrow column', async () => {
+    const callServerTool = vi.fn(async (toolName: string) => {
+      if (toolName === 'app_upsert_mortgage') {
+        return { status: 'saved', real_estate: multiYearRe };
+      }
+      if (toolName === 'app_delete_property') {
+        throw new Error('Simulated delete failure');
+      }
+      return { status: 'ok', real_estate: multiYearRe };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    const multiYearRe: RealEstateSummaryReport = {
+      ...SAMPLE_REAL_ESTATE,
+      period: '2025',
+      available_years: [2026, 2025],
+      portals: [
+        {
+          id: 'pm_pw_demo',
+          name: 'Demo Regional PM',
+          portal_kind: 'property_manager',
+          platform: 'propertyware',
+          portal_url: 'https://app.propertyware.com/pw/index.html#/login/owner/demo_pm',
+          country_group: 'US',
+          require_vpn_match: true,
+          parser_hint: 'propertyware_pdf',
+          last_synced_at: '2026-10-15T10:00:00Z',
+          last_sync_status: 'ok',
+          notes: null,
+          linked_property_ids: ['prop_managed'],
+          linked_property_names: ['Demo Austin Rental'],
+          linked_mortgage_ids: [],
+        },
+      ],
+      portfolio_annual_history: [
+        {
+          year: 2025,
+          gross_rent_usd: 25000,
+          operating_expenses_usd: 7500,
+          noi_usd: 17500,
+          capex_usd: 500,
+          debt_service_usd: 12000,
+          mortgage_interest_usd: 8200,
+          mortgage_principal_usd: 3800,
+          net_cashflow_usd: 5000,
+        },
+        {
+          year: 2026,
+          gross_rent_usd: 26400,
+          operating_expenses_usd: 7800,
+          noi_usd: 18600,
+          capex_usd: 0,
+          debt_service_usd: 12000,
+          mortgage_interest_usd: 7900,
+          mortgage_principal_usd: 4100,
+          net_cashflow_usd: 6600,
+        },
+      ],
+      primary_residences: [
+        {
+          ...SAMPLE_REAL_ESTATE.primary_residences[0],
+          mortgages: [
+            {
+              ...SAMPLE_REAL_ESTATE.primary_residences[0].mortgages[0],
+              monthly_escrow_local: 350,
+              monthly_escrow_usd: 385,
+            },
+          ],
+        },
+      ],
+      rentals: [
+        {
+          ...SAMPLE_REAL_ESTATE.rentals[0],
+          bank_reconciliation: {
+            tagged_tx_count: 2,
+            bank_rent_inflows_usd: 1800,
+            pm_owner_draws_usd: 2000,
+            draw_variance_usd: -200,
+            bank_expense_outflows_usd: 0,
+            ledger_outflows_usd: 0,
+            outflow_variance_usd: null,
+            reconciled: false,
+          },
+        },
+      ],
+    };
+
+    render(
+      <RealEstateTab
+        realEstate={multiYearRe}
+        currency="USD"
+        bridge={bridge}
+        period="2025"
+        canEdit={true}
+      />,
+    );
+
+    // Multi-Year chart, Bank Variance badge, non-TTM annualized KPI label, and Primary Escrow column all render
+    expect(screen.getByText(/Multi-Year Rental Portfolio Performance \(USD\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Bank Cross-Check Variance/i)).toBeInTheDocument();
+    expect(screen.getByText(/Rental Annual NOI & Cap Rate \(2025 annualized\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$385\/mo/i)).toBeInTheDocument();
+
+    // 1. Edit Portal -> Primary Residence MUST NOT appear under PM portal Linked Properties, unsafe URL blocked client-side
+    fireEvent.click(screen.getByRole('button', { name: /Edit portal Demo Regional PM/i }));
+    const editPortalForm = screen.getByRole('form', { name: /Edit Real Estate Portal/i });
+    expect(within(editPortalForm).queryByLabelText('Demo Madrid Primary Home')).not.toBeInTheDocument();
+    fireEvent.change(within(editPortalForm).getByLabelText(/Portal Login URL/i), {
+      target: { value: 'javascript:alert(1)' },
+    });
+    fireEvent.click(within(editPortalForm).getByRole('button', { name: /Save Portal/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/valid http:\/\/ or https:\/\/ URL/i);
+    expect(callServerTool).not.toHaveBeenCalled();
+
+    // Escape closes the open portal form cleanly
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('form', { name: /Edit Real Estate Portal/i })).not.toBeInTheDocument();
+
+    // 2. Delete Portal (2-step inline)
+    fireEvent.click(screen.getByRole('button', { name: /Delete portal Demo Regional PM/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Delete/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_delete_property_portal',
+        expect.objectContaining({ portal_id: 'pm_pw_demo' }),
+      );
+    });
+
+    // 3. Edit Property -> switching role to primary_residence clears rental fields & submits
+    fireEvent.click(screen.getByRole('button', { name: /Edit property Demo Austin Rental/i }));
+    const editPropForm = screen.getByRole('form', { name: /Edit Property/i });
+    fireEvent.change(within(editPropForm).getByLabelText(/Property Display Name/i), {
+      target: { value: 'Demo Austin Primary' },
+    });
+    fireEvent.change(within(editPropForm).getByLabelText(/Property Role/i), {
+      target: { value: 'primary_residence' },
+    });
+    expect(within(editPropForm).queryByLabelText(/Property Manager Portal/i)).not.toBeInTheDocument();
+    expect(within(editPropForm).queryByLabelText(/Monthly Rent Target/i)).not.toBeInTheDocument();
+    fireEvent.click(within(editPropForm).getByRole('button', { name: /Save Property/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_property',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            id: 'prop_managed',
+            name: 'Demo Austin Primary',
+            property_role: 'primary_residence',
+            pm_portal_id: null,
+            property_manager: null,
+            monthly_rent_target: 0,
+          }),
+        }),
+      );
+    });
+
+    // 4. Add & Edit & Delete Mortgage
+    fireEvent.click(screen.getByRole('button', { name: /Add mortgage for Demo Austin Rental/i }));
+    const addMtgForm = screen.getByRole('form', { name: /Add Mortgage/i });
+    fireEvent.change(within(addMtgForm).getByLabelText(/Mortgage Servicer/i), { target: { value: 'New Servicer' } });
+    fireEvent.change(within(addMtgForm).getByLabelText(/Principal Balance/i), { target: { value: '120000' } });
+    fireEvent.change(within(addMtgForm).getByLabelText(/Interest Rate APR %/i), { target: { value: '5.5' } });
+    fireEvent.change(within(addMtgForm).getByLabelText(/Monthly P&I/i), { target: { value: '820' } });
+    fireEvent.click(within(addMtgForm).getByRole('button', { name: /Save Mortgage/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_mortgage',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            property_id: 'prop_managed',
+            servicer: 'New Servicer',
+            principal_balance: 120000,
+          }),
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit mortgage Demo US Loan Servicing/i }));
+    const editMtgForm = screen.getByRole('form', { name: /Edit Mortgage/i });
+    fireEvent.click(within(editMtgForm).getByRole('button', { name: /Save Mortgage/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_mortgage',
+        expect.objectContaining({
+          payload: expect.objectContaining({ id: 'mtg_austin' }),
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Delete mortgage Demo US Loan Servicing/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Confirm$/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_delete_mortgage',
+        expect.objectContaining({ mortgage_id: 'mtg_austin' }),
+      );
+    });
+
+    // 5. Mortgage payment ledger entry with P/I/Escrow split & visible Currency field
+    fireEvent.click(screen.getByRole('button', { name: /Add HOA or expense for Demo Austin Rental/i }));
+    const ledForm = screen.getByRole('form', { name: /Add HOA or Property Expense Entry/i });
+    fireEvent.change(within(ledForm).getByLabelText(/Entry Type/i), { target: { value: 'mortgage_payment' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Entry Currency/i), { target: { value: 'USD' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Total Amount/i), { target: { value: '1400' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Principal Amount/i), { target: { value: '400' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Interest Amount/i), { target: { value: '650' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Escrow Amount/i), { target: { value: '350' } });
+    fireEvent.click(within(ledForm).getByRole('button', { name: /Record Entry/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_property_ledger_entry',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            entry_type: 'mortgage_payment',
+            currency: 'USD',
+            amount_total: 1400,
+            principal_amount: 400,
+            interest_amount: 650,
+            escrow_amount: 350,
+          }),
+        }),
+      );
+    });
+
+    // 6. Delete Property error surfaces cleanly in role="alert"
+    fireEvent.click(screen.getByRole('button', { name: /Delete property Demo Austin Rental/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Delete/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Simulated delete failure/i);
+    });
+  });
+
+  it('keeps focus on custom slug inputs while typing and clears hidden mortgage split fields when switching ledger entry type', async () => {
+    const callServerTool = vi.fn(async () => ({ real_estate: SAMPLE_REAL_ESTATE }));
+    const bridge = makeBridge({ callServerTool });
+
+    render(<RealEstateTab realEstate={SAMPLE_REAL_ESTATE} currency="USD" bridge={bridge} />);
+
+    // 1. Property Slug input must retain focus across multiple edits (no focus-stealing useEffect)
+    fireEvent.click(screen.getByRole('button', { name: /^Add Property$/i }));
+    const propForm = screen.getByRole('form', { name: /Add Property/i });
+    const propSlug = within(propForm).getByLabelText(/Property Slug/i);
+    propSlug.focus();
+    expect(document.activeElement).toBe(propSlug);
+    fireEvent.change(propSlug, { target: { value: 'p' } });
+    expect(document.activeElement).toBe(propSlug);
+    fireEvent.change(propSlug, { target: { value: 'prop_custom_1' } });
+    expect(document.activeElement).toBe(propSlug);
+
+    // 2. Portal Slug input must retain focus across multiple edits too
+    fireEvent.click(screen.getByRole('button', { name: /^Add Portal$/i }));
+    const portalForm = screen.getByRole('form', { name: /Add Real Estate Portal/i });
+    const portalSlug = within(portalForm).getByLabelText(/Portal Slug/i);
+    portalSlug.focus();
+    expect(document.activeElement).toBe(portalSlug);
+    fireEvent.change(portalSlug, { target: { value: 'pm' } });
+    expect(document.activeElement).toBe(portalSlug);
+    fireEvent.change(portalSlug, { target: { value: 'pm_custom_2' } });
+    expect(document.activeElement).toBe(portalSlug);
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 3. Switching ledger entry_type from mortgage_payment -> hoa_dues clears hidden mortgage split fields
+    fireEvent.click(screen.getByRole('button', { name: /Add HOA or expense for Demo Austin Rental/i }));
+    const ledForm = screen.getByRole('form', { name: /Add HOA or Property Expense Entry/i });
+    fireEvent.change(within(ledForm).getByLabelText(/Entry Type/i), { target: { value: 'mortgage_payment' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Principal Amount/i), { target: { value: '350' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Interest Amount/i), { target: { value: '550' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Escrow Amount/i), { target: { value: '200' } });
+    // Now switch back to hoa_dues and record $180 -> split fields MUST be zeroed out and mortgage_id null
+    fireEvent.change(within(ledForm).getByLabelText(/Entry Type/i), { target: { value: 'hoa_dues' } });
+    fireEvent.change(within(ledForm).getByLabelText(/Total Amount/i), { target: { value: '180' } });
+    fireEvent.click(within(ledForm).getByRole('button', { name: /Record Entry/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_upsert_property_ledger_entry',
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            entry_type: 'hoa_dues',
+            mortgage_id: null,
+            amount_total: 180,
+            principal_amount: 0,
+            interest_amount: 0,
+            escrow_amount: 0,
+            fee_amount: 0,
+          }),
+        }),
+      );
+    });
+  });
+
+  it('auto-selects sole mortgage on mortgage_payment, ignores Escape inside SyncStatusDrawer, clears period error on refresh, and closes forms when canEdit flips false', async () => {
+    const callServerTool = vi.fn(async () => ({ real_estate: SAMPLE_REAL_ESTATE }));
+    const onChangePeriod = vi.fn(async () => {
+      throw new Error('Period timeout');
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    const { rerender } = render(
+      <div>
+        <div data-testid="sync-status-drawer">
+          <button type="button">Drawer Close</button>
+        </div>
+        <RealEstateTab
+          realEstate={SAMPLE_REAL_ESTATE}
+          currency="USD"
+          bridge={bridge}
+          canEdit={true}
+          onChangePeriod={onChangePeriod}
+        />
+      </div>,
+    );
+
+    // 1. Auto-selects sole mortgage when switching to mortgage_payment
+    fireEvent.click(screen.getByRole('button', { name: /Add HOA or expense for Demo Austin Rental/i }));
+    const ledForm = screen.getByRole('form', { name: /Add HOA or Property Expense Entry/i });
+    fireEvent.change(within(ledForm).getByLabelText(/Entry Type/i), { target: { value: 'mortgage_payment' } });
+    expect((within(ledForm).getByLabelText(/Linked Mortgage/i) as HTMLSelectElement).value).toBe('mtg_austin');
+
+    // 2. Escape pressed inside SyncStatusDrawer MUST NOT close RealEstateTab's open form
+    const drawerBtn = screen.getByRole('button', { name: /Drawer Close/i });
+    fireEvent.keyDown(drawerBtn, { key: 'Escape', bubbles: true });
+    expect(screen.getByRole('form', { name: /Add HOA or Property Expense Entry/i })).toBeInTheDocument();
+
+    // 3. Period error clears automatically when a fresh realEstate prop arrives
+    fireEvent.click(screen.getByRole('button', { name: /^ALL$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Period timeout/i);
+    });
+    rerender(
+      <div>
+        <div data-testid="sync-status-drawer">
+          <button type="button">Drawer Close</button>
+        </div>
+        <RealEstateTab
+          realEstate={{ ...SAMPLE_REAL_ESTATE }}
+          currency="USD"
+          bridge={bridge}
+          canEdit={true}
+          onChangePeriod={onChangePeriod}
+        />
+      </div>,
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // 4. Flipping canEdit -> false closes open forms immediately
+    rerender(
+      <div>
+        <div data-testid="sync-status-drawer">
+          <button type="button">Drawer Close</button>
+        </div>
+        <RealEstateTab
+          realEstate={SAMPLE_REAL_ESTATE}
+          currency="USD"
+          bridge={bridge}
+          canEdit={false}
+          onChangePeriod={onChangePeriod}
+        />
+      </div>,
+    );
+    expect(screen.queryByRole('form', { name: /Add HOA or Property Expense Entry/i })).not.toBeInTheDocument();
+  });
 });
 
 describe('PlanningTab', () => {

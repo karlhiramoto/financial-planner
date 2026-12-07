@@ -1039,7 +1039,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    assert CURRENT_SCHEMA_VERSION == 5
+    assert CURRENT_SCHEMA_VERSION == 6
     repo = LedgerRepository(db_path)
     acct = repo.get_account("v2_chk")
     assert acct is not None
@@ -1062,7 +1062,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [2, 3, 4, 5]
+        assert versions == [2, 3, 4, 5, 6]
 
     # Re-opening is idempotent
     repo2 = LedgerRepository(db_path)
@@ -1070,7 +1070,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
 
 async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Path) -> None:
-    assert SERVER_API_VERSION == 7
+    assert SERVER_API_VERSION == 8
     mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
 
     tools = await mcp.list_tools()
@@ -1094,7 +1094,7 @@ async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Pat
     # 3. Dashboard state + open_financial_dashboard for tab="accounts"
     state_res = await mcp.call_tool("app_get_dashboard_state", {"tab": "accounts", "currency": "EUR"})
     state = state_res.structured_content
-    assert state["server_api_version"] == 7
+    assert state["server_api_version"] == 8
     assert "app_update_account" in state["server_app_tools"]
     assert {"app_set_ticker_category", "app_import_ticker_categories", "app_reclassify_holdings"} <= set(
         state["server_app_tools"]

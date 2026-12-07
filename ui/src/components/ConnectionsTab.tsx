@@ -1890,7 +1890,8 @@ export const ConnectionsTab: React.FC<Props> = ({
             <option value="propertyware_pdf">Propertyware Owner PDF</option>
             <option value="broker_csv_ofx">Broker CSV / OFX</option>
             <option value="bank_csv_ofx">Bank / Card CSV / OFX</option>
-            <option value="mortgage_pdf">Mortgage Statement PDF</option>
+            <option value="mortgage_pdf">Mortgage Statement PDF / CSV</option>
+            <option value="hoa_statement">HOA Statement / Ledger (PDF / CSV)</option>
             <option value="tax_doc_pdf">Tax Forms (1099 / 1098)</option>
           </select>
           <button type="submit" className="fp-btn">
