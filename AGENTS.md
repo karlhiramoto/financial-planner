@@ -46,6 +46,7 @@ financial-planner/
 ├── AGENTS.md                   # This file (Master rebuild & contributor guide)
 ├── CLAUDE.md                   # Claude Code-only notes (imports this file)
 ├── REVIEW_CHECKLIST.md         # Living domain-specific code review checklist
+├── .github/dependabot.yml      # Weekly Dependabot updates (uv, npm, github-actions)
 ├── .github/workflows/          # GitHub Actions CI (`ci.yml`) & Claude Code Review (`claude-code-review.yml`)
 ├── rebuild.py                  # Cross-platform setup & post-pull rebuild script (Windows/macOS/Linux)
 ├── design/                     # Complete clean-room rebuild specs (00..06)
@@ -135,4 +136,4 @@ Run `GetAllPlugins` against the local Antigravity Language Server (see `design/0
   - Probe parsers, sniffers, regexes, and archive/file readers for negative-match isolation, keyword/surname collisions, EU/US numeric edge cases, OOM/XXE/traversal bounds, and idempotent re-import of blank or repeated rows.
   - Verify sign conventions, cent-level cross-engine reconciliation, primary-residence exclusion from rental NOI, and `NaN`/payload-budget guards.
   - Confirm tests genuinely fail if a new guard or condition is inverted.
-- Every non-draft PR is also reviewed automatically by Claude Code via [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) (`anthropics/claude-code-action@v1` + `code-review` plugin, anchored by [`CLAUDE.md`](./CLAUDE.md) & [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md)). It needs the Claude GitHub App installed and a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` repository secret; it is advisory and does not replace the local verification suite.
+- Every non-draft, non-Dependabot PR is also reviewed automatically by Claude Code via [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) (`anthropics/claude-code-action@v1` + `code-review` plugin, anchored by [`CLAUDE.md`](./CLAUDE.md) & [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md)). It needs the Claude GitHub App installed and a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` repository secret; it is advisory and does not replace the local verification suite.
