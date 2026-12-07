@@ -27,6 +27,7 @@ from ..asset_classification import (
 )
 from ..market_data import normalize_ticker_for_yahoo
 from ..schwab import _infer_schwab_account_type_from_label
+from ._common import read_bounded_text
 from .troweprice_csv import (
     is_troweprice_holdings_headers,
     is_troweprice_tx_headers,
@@ -635,7 +636,9 @@ def parse_ofx_qfx_statement(
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse OFX/QFX investment or bank/card statement atomically into SQLite."""
-    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    raw = read_bounded_text(path)
+    if raw is None:
+        return None
     if "<OFX>" not in raw.upper() and "OFXHEADER:" not in raw.upper():
         return None
 
@@ -1645,7 +1648,9 @@ def parse_broker_or_bank_csv(
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse brokerage holdings or bank/card transaction CSV/TSV exports inside an atomic transaction."""
-    raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+    raw_text = read_bounded_text(path)
+    if raw_text is None:
+        return None
     schwab_meta = _extract_schwab_meta(raw_text, path.name)
     has_ct_saxo_hint = _has_clicktrade_or_saxo_path_hint(path.name, path.parent.name)
     trimmed, delim = _detect_csv_header_and_dialect(raw_text, allow_saxo_amount_qty=has_ct_saxo_hint)
