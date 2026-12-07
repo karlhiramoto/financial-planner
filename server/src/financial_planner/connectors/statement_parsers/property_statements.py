@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository
+from ._common import read_bounded_text
 from .appfolio_pdf import (
     APPFOLIO_MARKER_RE,
     OWNER_STATEMENT_RE,
@@ -174,13 +175,8 @@ def _net_reversal_rows(records: list[dict[str, Any]], *, amount_key: str) -> lis
 
 def _read_bounded_csv_lines(path: Path) -> tuple[str, list[list[str]], str] | None:
     """Read a CSV/TSV file with bounded size and sniff delimiter, returning `(raw_text, rows, delimiter)`."""
-    try:
-        if path.stat().st_size > MAX_CSV_BYTES:
-            return None
-        raw = path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return None
-    if not raw.strip():
+    raw = read_bounded_text(path, max_bytes=MAX_CSV_BYTES)
+    if raw is None or not raw.strip():
         return None
 
     sample = raw[:4096]

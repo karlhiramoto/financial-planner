@@ -47,7 +47,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_statement_parsers.py`**
   - OFX/QFX, Schwab/ClickTrade/Vanguard/T. Rowe Price/generic broker CSVs, ClickTrade `.xlsx` OOXML security & parsing, mortgage/HOA/AppFolio/Propertyware CSVs, institution auto-attachment, and `needs_review` fallback.
 - **`tests/test_bounded_statement_reads.py`**
-  - OFX/QFX and broker/bank CSV parsers refuse oversized files before reading them, while in-cap files still parse.
+  - Shared `read_bounded_text` hardening (`S_ISREG`, `fstat`, `read(limit + 1)` TOCTOU/growing-file guard, exact byte/UTF-8 boundaries, universal newlines, directory/FIFO rejection, invalid caps), delegation across OFX/QFX/broker/Guideline/property CSV parsers, and zero-PII size-cap notices in `needs_review` previews.
 - **`tests/test_tax_planner.py`**
   - Golden Vector #4 (US IRS §1091 ±30d + IRA/Roth permanent wash-sale risk, Spain ±2-month rule), swap-pair category parity, `simulate_tax_plan` (Roth ladder, gain harvesting, FBAR/PFIC/Modelo 720), and `1099`/`1098`/mortgage PDF parsing.
 - **`tests/test_banking_and_spending.py`**

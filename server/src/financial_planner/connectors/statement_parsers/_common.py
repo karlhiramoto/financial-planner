@@ -6,6 +6,8 @@ header helpers move here incrementally), so parsers stop importing each other's 
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 # DoS cap for text statements (OFX/QFX, broker/bank CSV), matching the 25 MiB PDF/XLSX caps.
@@ -15,13 +17,26 @@ MAX_TEXT_STATEMENT_BYTES = 25 * 1024 * 1024
 def read_bounded_text(path: Path, *, max_bytes: int | None = None) -> str | None:
     """Read a UTF-8 (BOM-tolerant) text file, or return `None` if it is oversized or unreadable.
 
-    The size is checked with `stat()` before reading so oversized files never reach memory.
-    `max_bytes` defaults to the module-level `MAX_TEXT_STATEMENT_BYTES`, read at call time.
+    Validates `S_ISREG` and `st_size` before opening (so oversized regular files, directories,
+    and FIFOs are never opened), re-validates `os.fstat(fh.fileno())` on the open descriptor,
+    and reads strictly `limit + 1` bytes before rejecting oversized payloads and decoding with
+    universal-newline normalization. `max_bytes` defaults to `MAX_TEXT_STATEMENT_BYTES`, read at
+    call time.
     """
     limit = MAX_TEXT_STATEMENT_BYTES if max_bytes is None else max_bytes
+    if isinstance(limit, bool) or limit < 0:
+        return None
     try:
-        if path.stat().st_size > limit:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
             return None
-        return path.read_text(encoding="utf-8-sig", errors="replace")
+        with path.open("rb") as fh:
+            fd_st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_size > limit:
+                return None
+            raw = fh.read(limit + 1)
     except OSError:
         return None
+    if len(raw) > limit:
+        return None
+    return raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
