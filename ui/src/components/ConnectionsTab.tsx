@@ -1,5 +1,8 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
   ExternalLink,
   Eye,
@@ -29,6 +32,13 @@ import {
   normalizeInstitutionSlugPreview,
   resolveKeyringShortcutSlug,
 } from './institutionGuides';
+import {
+  DEFAULT_INSTITUTION_SORT,
+  INSTITUTION_SORT_COLUMNS,
+  InstitutionSortState,
+  getNextInstitutionSort,
+  sortInstitutions,
+} from './institutionTableSort';
 
 const MAX_SECRET_UTF8_BYTES = 256 * 1024;
 const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
@@ -223,6 +233,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const [forceSync, setForceSync] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [instSort, setInstSort] = useState<InstitutionSortState>(DEFAULT_INSTITUTION_SORT);
 
   // Add Google Drive Folder form state
   const [folderInput, setFolderInput] = useState('');
@@ -495,6 +506,11 @@ export const ConnectionsTab: React.FC<Props> = ({
       activeReaderRef.current = null;
     };
   }, []);
+
+  const sortedInstitutions = useMemo(
+    () => sortInstitutions(connections?.institutions ?? [], instSort),
+    [connections?.institutions, instSort],
+  );
 
   if (!connections) {
     return (
@@ -1984,20 +2000,44 @@ export const ConnectionsTab: React.FC<Props> = ({
           </div>
         </div>
         <div className="fp-table-wrap">
-          <table className="fp-table">
+          <table className="fp-table" aria-label="Linked Financial Institutions">
             <thead>
               <tr>
-                <th>Country</th>
-                <th>Institution</th>
-                <th>Connector</th>
-                <th>Status</th>
-                <th>Freshness / Consent</th>
-                <th>Auth</th>
-                <th>Actions</th>
+                {INSTITUTION_SORT_COLUMNS.map((col) => {
+                  const isActive = instSort.key === col.key;
+                  const ariaSort = isActive
+                    ? instSort.direction === 'asc'
+                      ? 'ascending'
+                      : 'descending'
+                    : 'none';
+                  const nextDir = isActive && instSort.direction === 'asc' ? 'descending' : 'ascending';
+                  return (
+                    <th key={col.key} scope="col" aria-sort={ariaSort} className="fp-th-sortable">
+                      <button
+                        type="button"
+                        className={`fp-sort-btn${isActive ? ' fp-sort-btn--active' : ''}`}
+                        title={`Sort by ${col.label} (${nextDir})`}
+                        onClick={() => setInstSort((prev) => getNextInstitutionSort(prev, col.key))}
+                      >
+                        <span>{col.label}</span>
+                        {isActive ? (
+                          instSort.direction === 'asc' ? (
+                            <ArrowUp size={12} aria-hidden="true" className="fp-sort-icon fp-sort-icon--active" />
+                          ) : (
+                            <ArrowDown size={12} aria-hidden="true" className="fp-sort-icon fp-sort-icon--active" />
+                          )
+                        ) : (
+                          <ArrowUpDown size={12} aria-hidden="true" className="fp-sort-icon" />
+                        )}
+                      </button>
+                    </th>
+                  );
+                })}
+                <th scope="col">Actions</th>
               </tr>
             </thead>
             <tbody>
-              {connections.institutions.map((inst) => {
+              {sortedInstitutions.map((inst) => {
                 const consentDays = daysUntil(inst.consent_expires_at);
                 const isBuiltInMarketData = inst.id === 'market_data_global';
                 return (
