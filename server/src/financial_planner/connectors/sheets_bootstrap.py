@@ -93,15 +93,266 @@ _SUMMARY_ROW_LABELS: frozenset[str] = frozenset(
 )
 
 
-def _clean_number(val: Any) -> float:
+_SHEET_EDGE_CURRENCY_SYMBOLS: frozenset[str] = frozenset({"$", "€", "£"})
+_SHEET_EDGE_CURRENCY_ISO_CODES: frozenset[str] = frozenset(
+    code for code in _ISO_CURRENCIES if len(code) == 3 and code.isalpha()
+)
+_SHEET_NUMBER_SENTINELS: frozenset[str] = frozenset({"-", "--", "–", "—", "N/A", "n/a"})
+_NUMERIC_BODY_RE = re.compile(r"^[0-9.,]+(?:[eE][+-]?\d+)?$")
+_MULTI_DOT_EU_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3}){2,}$")
+_EU_THOUSANDS_INT_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
+_EU_THOUSANDS_DECIMAL_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+,\d+$")
+_EU_UNAMBIGUOUS_COMMA_RE = re.compile(r"^(?:0,\d+|\d+,(?:\d{1,2}|\d{4,}))$")
+_US_THOUSANDS_DECIMAL_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3})+\.\d+$")
+_MULTI_COMMA_US_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3}){2,}$")
+_EU_TARGET_3DEC_COMMA_RE = re.compile(r"^(?:100|\d{1,2}),\d{3}$")
+
+
+def _strip_sheet_edge_currency(
+    text: str,
+    *,
+    allow_percent: bool = True,
+    allow_sym: bool = True,
+    allow_iso: bool = True,
+) -> tuple[str, bool, bool, bool, bool, bool]:
+    """Strip at most one currency symbol/`US$` token, one ISO code, and one `%` at string edges in O(1) time.
+
+    Returns `(stripped, stripped_sym, stripped_iso, stripped_pct, stripped_eur, stripped_non_eur)`.
+    """
+    s = text.strip()
+    if not s:
+        return s, False, False, False, False, False
+
+    used_sym = not allow_sym
+    used_iso = not allow_iso
+    used_pct = not allow_percent
+    stripped_sym = False
+    stripped_iso = False
+    stripped_pct = False
+    stripped_eur = False
+    stripped_non_eur = False
+
+    for _ in range(2):
+        if not s:
+            break
+        if not used_sym and not used_iso and len(s) >= 3 and s[:3].upper() == "US$":
+            s = s[3:].strip()
+            used_sym = True
+            used_iso = True
+            stripped_sym = True
+            stripped_iso = True
+            stripped_non_eur = True
+        elif not used_sym and s[0] in _SHEET_EDGE_CURRENCY_SYMBOLS:
+            ch = s[0]
+            s = s[1:].strip()
+            used_sym = True
+            stripped_sym = True
+            if ch == "€":
+                stripped_eur = True
+            else:
+                stripped_non_eur = True
+        elif not used_iso and len(s) >= 3 and s[:3].upper() in _SHEET_EDGE_CURRENCY_ISO_CODES:
+            code = s[:3].upper()
+            s = s[3:].strip()
+            used_iso = True
+            stripped_iso = True
+            if code == "EUR":
+                stripped_eur = True
+            else:
+                stripped_non_eur = True
+        else:
+            break
+
+    for _ in range(3 if allow_percent else 2):
+        if not s:
+            break
+        if not used_pct and s[-1] == "%":
+            s = s[:-1].strip()
+            used_pct = True
+            stripped_pct = True
+        elif not used_sym and not used_iso and len(s) >= 3 and s[-3:].upper() == "US$":
+            s = s[:-3].strip()
+            used_sym = True
+            used_iso = True
+            stripped_sym = True
+            stripped_iso = True
+            stripped_non_eur = True
+        elif not used_sym and s[-1] in _SHEET_EDGE_CURRENCY_SYMBOLS:
+            ch = s[-1]
+            s = s[:-1].strip()
+            used_sym = True
+            stripped_sym = True
+            if ch == "€":
+                stripped_eur = True
+            else:
+                stripped_non_eur = True
+        elif not used_iso and len(s) >= 3 and s[-3:].upper() in _SHEET_EDGE_CURRENCY_ISO_CODES:
+            code = s[-3:].upper()
+            s = s[:-3].strip()
+            used_iso = True
+            stripped_iso = True
+            if code == "EUR":
+                stripped_eur = True
+            else:
+                stripped_non_eur = True
+        else:
+            break
+
+    return s, stripped_sym, stripped_iso, stripped_pct, stripped_eur, stripped_non_eur
+
+
+def _unwrap_sheet_number(raw: str) -> tuple[str, bool, bool, bool] | None:
+    """Normalize NBSP/NNBSP, strip bounded edge currencies/percent and a single sign or parens.
+
+    Returns `(numeric_body, negative, is_pure_eur_ccy, had_pct)` or `None` on empty,
+    sentinel, Sheets error (`#...`), or conflicting-sign inputs.
+    """
+    s = raw.replace("\u202f", " ").replace("\u00a0", " ").strip()
+    if not s or s in _SHEET_NUMBER_SENTINELS or s.startswith("#"):
+        return None
+
+    s, had_sym, had_iso, had_pct, had_eur, had_non_eur = _strip_sheet_edge_currency(s)
+    if not s:
+        return None
+
+    negative = False
+    if s.startswith("(") and s.endswith(")"):
+        negative = True
+        s, _, _, p2, e2, ne2 = _strip_sheet_edge_currency(
+            s[1:-1],
+            allow_percent=not had_pct,
+            allow_sym=not had_sym,
+            allow_iso=not had_iso,
+        )
+        had_pct = had_pct or p2
+        had_eur = had_eur or e2
+        had_non_eur = had_non_eur or ne2
+        if not s or s[0] in "+-()":
+            return None
+    elif s.startswith("-"):
+        negative = True
+        s, _, _, p2, e2, ne2 = _strip_sheet_edge_currency(
+            s[1:],
+            allow_percent=not had_pct,
+            allow_sym=not had_sym,
+            allow_iso=not had_iso,
+        )
+        had_pct = had_pct or p2
+        had_eur = had_eur or e2
+        had_non_eur = had_non_eur or ne2
+        if not s or s[0] in "+-()":
+            return None
+    elif s.startswith("+"):
+        s, _, _, p2, e2, ne2 = _strip_sheet_edge_currency(
+            s[1:],
+            allow_percent=not had_pct,
+            allow_sym=not had_sym,
+            allow_iso=not had_iso,
+        )
+        had_pct = had_pct or p2
+        had_eur = had_eur or e2
+        had_non_eur = had_non_eur or ne2
+        if not s or s[0] in "+-()":
+            return None
+
+    if "(" in s or ")" in s:
+        return None
+
+    s = s.replace(" ", "")
+    if not s or "_" in s:
+        return None
+
+    is_pure_eur = had_eur and not had_non_eur
+    return s, negative, is_pure_eur, had_pct
+
+
+def _infer_sheet_eu_locale(rows: Iterable[Any]) -> bool | None:
+    """Infer sheet-level number locale from formatted string cells in a tab.
+
+    Returns `True` when unambiguous EU markers appear (`1.234,56`, `12,5`, `12,50`,
+    `1,0850`, `0,500`, `1.250.000`, or `€`/`EUR` dot-thousands) and no unambiguous US
+    markers (`1,234.56`, `1,250,000`) appear; `False` when only US markers appear;
+    and `None` when neither or both appear.
+    """
+    has_eu = False
+    has_us = False
+    for row in rows:
+        if not isinstance(row, (list, tuple)):
+            continue
+        for cell in row:
+            if not isinstance(cell, str):
+                continue
+            unwrapped = _unwrap_sheet_number(cell)
+            if unwrapped is None:
+                continue
+            body, _neg, is_pure_eur, _had_pct = unwrapped
+            if not _NUMERIC_BODY_RE.fullmatch(body):
+                continue
+            if (
+                _EU_THOUSANDS_DECIMAL_RE.fullmatch(body)
+                or _EU_UNAMBIGUOUS_COMMA_RE.fullmatch(body)
+                or _MULTI_DOT_EU_THOUSANDS_RE.fullmatch(body)
+                or (is_pure_eur and _EU_THOUSANDS_INT_RE.fullmatch(body))
+            ):
+                has_eu = True
+            elif _US_THOUSANDS_DECIMAL_RE.fullmatch(body) or _MULTI_COMMA_US_THOUSANDS_RE.fullmatch(body):
+                has_us = True
+            if has_eu and has_us:
+                return None
+    if has_eu and not has_us:
+        return True
+    if has_us and not has_eu:
+        return False
+    return None
+
+
+def _infer_target_pct_eu_locale(cells: Iterable[str]) -> bool:
+    """Detect EU 3-decimal percent targets (e.g. `'33,333%'`) in allocation columns with no dot-decimals."""
+    has_3dec_comma_pct = False
+    for cell in cells:
+        unwrapped = _unwrap_sheet_number(cell)
+        if unwrapped is None:
+            continue
+        body, _neg, _is_pure_eur, had_pct = unwrapped
+        if not _NUMERIC_BODY_RE.fullmatch(body):
+            continue
+        if "." in body:
+            return False
+        if had_pct and _EU_TARGET_3DEC_COMMA_RE.fullmatch(body):
+            has_3dec_comma_pct = True
+    return has_3dec_comma_pct
+
+
+def _clean_number(val: Any, *, eu_locale: bool | None = None) -> float:
     if val is None or val == "" or isinstance(val, bool):
         return 0.0
     if isinstance(val, (int, float)):
-        num = float(val)
-        return num if math.isfinite(num) else 0.0
-    # Sheets exports carry locale-formatted strings (`1.234,56` in EU sheets), so share the
-    # statement parsers' US/EU/accounting-aware parser instead of blindly stripping commas.
-    return parse_number(str(val))
+        try:
+            num = float(val)
+        except OverflowError:
+            return 0.0
+        if not math.isfinite(num):
+            return 0.0
+        return 0.0 if num == 0.0 else num
+    # Sheets exports carry locale-formatted strings (`1.234,56`, `US$1.234,56`, `1.250.000`,
+    # `€100.000`), so unwrap Sheets-specific formatting safely before delegating to the
+    # statement parsers' US/EU/accounting-aware `parse_number`.
+    unwrapped = _unwrap_sheet_number(str(val))
+    if unwrapped is None:
+        return 0.0
+    body, negative, is_pure_eur, _had_pct = unwrapped
+    if not _NUMERIC_BODY_RE.fullmatch(body):
+        return 0.0
+    if _MULTI_DOT_EU_THOUSANDS_RE.fullmatch(body) or (
+        _EU_THOUSANDS_INT_RE.fullmatch(body)
+        and (eu_locale is True or (eu_locale is None and is_pure_eur))
+    ):
+        body = body.replace(".", "")
+    parsed = parse_number(body, eu_locale=eu_locale)
+    if parsed == 0.0:
+        return 0.0
+    signed = -abs(parsed) if negative else parsed
+    return 0.0 if signed == 0.0 else signed
 
 
 def _normalize_date(raw: str) -> str | None:
@@ -469,18 +720,27 @@ def parse_rebalancing_targets_with_warnings(
     if r_header < 0:
         return {"targets": [], "warnings": []}
 
+    data_rows = r_rows[r_header + 1 :]
+    eu_locale = _infer_sheet_eu_locale(data_rows)
+    if eu_locale is None and _infer_target_pct_eu_locale(
+        row[tgt_col]
+        for row in data_rows
+        if isinstance(row, (list, tuple)) and len(row) > tgt_col and isinstance(row[tgt_col], str)
+    ):
+        eu_locale = True
+
     deduped_raw: dict[str, tuple[str, float]] = {}
     batch_known: list[str] = [str(c) for c in known_categories if isinstance(c, str) and c.strip()]
     batch_known_cf: set[str] = {c.casefold() for c in batch_known}
     warnings: list[str] = []
     skipped_w = 0.0
-    for row_num, row in enumerate(r_rows[r_header + 1 :], start=r_header + 2):
+    for row_num, row in enumerate(data_rows, start=r_header + 2):
         if not isinstance(row, (list, tuple)) or len(row) <= max(cat_col, tgt_col):
             continue
         cat_name = str(row[cat_col] if row[cat_col] is not None else "").strip()
         if not cat_name or cat_name.lower() in {"total", "totals", "grand total", "portfolio total", "sum"}:
             continue
-        pct = _clean_number(row[tgt_col])
+        pct = _clean_number(row[tgt_col], eu_locale=eu_locale)
         if pct > 0:
             try:
                 clean_cat = validate_investment_category_label(
@@ -617,25 +877,39 @@ def import_net_worth_totals_json(
             }
         )
 
+    data_rows = rows[header_idx + 1 :]
+    eu_locale = _infer_sheet_eu_locale(data_rows)
     imported = 0
-    for row in rows[header_idx + 1 :]:
+    for row in data_rows:
         if len(row) <= date_i:
             continue
         dt = _normalize_date(str(row[date_i]))
         if not dt:
             continue
-        total_usd = _clean_number(row[usd_i]) if usd_i is not None and len(row) > usd_i else 0.0
+        total_usd = (
+            _clean_number(row[usd_i], eu_locale=eu_locale) if usd_i is not None and len(row) > usd_i else 0.0
+        )
         if total_usd == 0.0:
             continue
-        fx = _clean_number(row[fx_i]) if fx_i is not None and len(row) > fx_i else 1.10
+        fx = _clean_number(row[fx_i], eu_locale=eu_locale) if fx_i is not None and len(row) > fx_i else 1.10
         if fx <= 0:
             fx = 1.10
         raw_eur = row[eur_i] if eur_i is not None and len(row) > eur_i else None
-        total_eur = _clean_number(raw_eur) if (raw_eur is not None and str(raw_eur).strip() != "") else 0.0
+        total_eur = (
+            _clean_number(raw_eur, eu_locale=eu_locale)
+            if (raw_eur is not None and str(raw_eur).strip() != "")
+            else 0.0
+        )
         if total_eur == 0.0:
             total_eur = round(total_usd / fx, 2)
-        brokers_usd = _clean_number(row[brokers_i]) if brokers_i is not None and len(row) > brokers_i else 0.0
-        cash_usd = _clean_number(row[cash_i]) if cash_i is not None and len(row) > cash_i else 0.0
+        brokers_usd = (
+            _clean_number(row[brokers_i], eu_locale=eu_locale)
+            if brokers_i is not None and len(row) > brokers_i
+            else 0.0
+        )
+        cash_usd = (
+            _clean_number(row[cash_i], eu_locale=eu_locale) if cash_i is not None and len(row) > cash_i else 0.0
+        )
         re_net = max(0.0, round(total_usd - brokers_usd - cash_usd, 2))
 
         repo.upsert_fx_rate(dt, "EUR", "USD", fx, "sheets_bootstrap")
@@ -712,13 +986,15 @@ def import_tmoap_holdings_json(
     fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
     as_of = utc_now_iso()[:10]
     skip_set = {t.upper() for t in (dedup_tickers or set())}
+    data_rows = rows[header_idx + 1 :]
+    eu_locale = _infer_sheet_eu_locale(data_rows)
     holdings_imported = 0
 
-    for row in rows[header_idx + 1 :]:
+    for row in data_rows:
         if len(row) <= max(ticker_i, qty_i):
             continue
         raw_ticker = str(row[ticker_i]).strip()
-        qty = _clean_number(row[qty_i])
+        qty = _clean_number(row[qty_i], eu_locale=eu_locale)
         if not raw_ticker or abs(qty) < 1e-6 or raw_ticker.upper() in skip_set:
             continue
         ccy = str(row[ccy_i]).strip().upper() if ccy_i is not None and len(row) > ccy_i and row[ccy_i] else "USD"
@@ -734,9 +1010,19 @@ def import_tmoap_holdings_json(
                 currency=ccy,
             )
         )
-        cost_unit = _clean_number(row[cost_i]) if cost_i is not None and len(row) > cost_i else 0.0
-        gf_px = _clean_number(row[gf_price_i]) if gf_price_i is not None and len(row) > gf_price_i else 0.0
-        man_px = _clean_number(row[man_price_i]) if man_price_i is not None and len(row) > man_price_i else 0.0
+        cost_unit = (
+            _clean_number(row[cost_i], eu_locale=eu_locale) if cost_i is not None and len(row) > cost_i else 0.0
+        )
+        gf_px = (
+            _clean_number(row[gf_price_i], eu_locale=eu_locale)
+            if gf_price_i is not None and len(row) > gf_price_i
+            else 0.0
+        )
+        man_px = (
+            _clean_number(row[man_price_i], eu_locale=eu_locale)
+            if man_price_i is not None and len(row) > man_price_i
+            else 0.0
+        )
         px = gf_px if gf_px > 0 else man_px
         mv_local = qty * px
         mv_usd, _ = repo.convert_to_usd(mv_local, ccy)
