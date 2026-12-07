@@ -8,6 +8,7 @@ CSV/XLSX metamorphic invariants, and sync-safe account metadata / dedup state tr
 from __future__ import annotations
 
 import math
+import re
 import tempfile
 import time
 import xml.sax.saxutils as saxutils
@@ -518,15 +519,21 @@ def test_infer_asset_category_unmapped_funds_never_classify_as_single_stock(
     assert cat == "Uncategorized"
 
 
+def _collapse_ws(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
 @BASE_SETTINGS
 @given(
     custom_cat=st.from_regex(r"[A-Za-z][A-Za-z0-9 \-]{2,20}", fullmatch=True).filter(
-        lambda s: s.strip().lower() not in GENERIC_ASSET_CATEGORIES
+        lambda s: _collapse_ws(s).casefold() not in GENERIC_ASSET_CATEGORIES
     ),
     ticker=st.sampled_from(["VOO", "BND", "AAPL", "OPT:TEST", "CASH:USD"]),
 )
+@example(custom_cat="A  0", ticker="VOO")
 def test_infer_asset_category_preserves_explicit_non_generic_existing(custom_cat: str, ticker: str) -> None:
-    assert infer_asset_category(ticker, existing_category=f"  {custom_cat}  ") == custom_cat.strip()
+    """Explicit labels are preserved with internal whitespace collapsed (matching `extract_explicit_source_category`)."""
+    assert infer_asset_category(ticker, existing_category=f"  {custom_cat}  ") == _collapse_ws(custom_cat)
 
 
 # ── 3. Metamorphic CSV & XLSX Parser Properties ───────────────────────────
