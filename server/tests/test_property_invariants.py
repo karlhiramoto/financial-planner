@@ -11,14 +11,14 @@ import math
 import re
 import tempfile
 import time
-import xml.sax.saxutils as saxutils
-import zipfile
 from datetime import date
 from pathlib import Path
 
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
+
+from factories import write_minimal_xlsx
 
 from financial_planner.connectors.asset_classification import (
     _FUND_ASSET_CLASSES,
@@ -67,52 +67,6 @@ _NEUTRAL_CSV_FILENAMES = (
     "broker_positions_export.csv",
     "holdings_2026-10-31.csv",
 )
-
-
-def _write_minimal_xlsx(path: Path, sheet_name: str, rows: list[list[str]]) -> None:
-    """Create a minimal valid OOXML `.xlsx` archive with inline strings for offline metamorphic tests."""
-
-    def _col_name(idx: int) -> str:
-        out = ""
-        n = idx + 1
-        while n > 0:
-            n, rem = divmod(n - 1, 26)
-            out = chr(ord("A") + rem) + out
-        return out
-
-    row_xml_parts: list[str] = []
-    for r_idx, row in enumerate(rows, start=1):
-        cells = []
-        for c_idx, raw_val in enumerate(row):
-            ref = f"{_col_name(c_idx)}{r_idx}"
-            cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{saxutils.escape(raw_val)}</t></is></c>')
-        row_xml_parts.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
-
-    ws_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f'<sheetData>{"".join(row_xml_parts)}</sheetData>'
-        "</worksheet>"
-    )
-    wb_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        f'<sheets><sheet name="{saxutils.escape(sheet_name)}" sheetId="1" r:id="rId1"/></sheets>'
-        "</workbook>"
-    )
-    rels_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
-        'Target="worksheets/sheet1.xml"/>'
-        "</Relationships>"
-    )
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("xl/workbook.xml", wb_xml)
-        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
-        zf.writestr("xl/worksheets/sheet1.xml", ws_xml)
 
 
 # ── 1. Numeric & Date Parser Properties ────────────────────────────────────
@@ -570,8 +524,8 @@ def test_clicktrade_audit_balance_summation_order_invariance_and_idempotency(
         tmp = Path(td)
         p_fwd = tmp / "AuditRequest_2026-11-15_fwd.xlsx"
         p_rev = tmp / "AuditRequest_2026-11-15_rev.xlsx"
-        _write_minimal_xlsx(p_fwd, "Resumen", rows_forward)
-        _write_minimal_xlsx(p_rev, "Resumen", rows_reversed)
+        write_minimal_xlsx(p_fwd, "Resumen", rows_forward)
+        write_minimal_xlsx(p_rev, "Resumen", rows_reversed)
 
         repo_a = LedgerRepository(tmp / "a.db")
         with repo_a.immediate_transaction() as conn:

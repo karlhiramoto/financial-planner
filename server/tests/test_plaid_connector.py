@@ -87,7 +87,6 @@ def test_plaid_validators_host_pinning_and_readonly_endpoint_allowlist() -> None
         validate_plaid_public_token("public-development-legacy-123456")
 
 
-@pytest.mark.asyncio
 async def test_plaid_endpoint_allowlist_blocks_transfer_and_payment_routes() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: _json_response({}))) as client:
         for forbidden_path in (
@@ -161,7 +160,6 @@ def test_shared_plaid_credential_resolution_and_overrides() -> None:
     assert resolve_plaid_credentials(secrets, "chase_us", {"environment": "production"})[1] == "override_secret_value_11"
 
 
-@pytest.mark.asyncio
 async def test_plaid_hosted_link_start_optional_products_fallback_and_update_mode() -> None:
     seen_bodies: list[dict[str, Any]] = []
 
@@ -217,7 +215,6 @@ async def test_plaid_hosted_link_start_optional_products_fallback_and_update_mod
     assert "optional_products" not in seen_bodies[0]
 
 
-@pytest.mark.asyncio
 async def test_plaid_hosted_link_poll_states_and_secret_scrubbing() -> None:
     # 1. Empty link_sessions -> retryable pending error
     with pytest.raises(PlaidLinkCompletionError) as exc_info:
@@ -314,7 +311,6 @@ async def test_plaid_hosted_link_poll_states_and_secret_scrubbing() -> None:
     assert SYNTH_PROD_SECRET not in str(exc_exch.value)
 
 
-@pytest.mark.asyncio
 async def test_plaid_sync_accounts_signs_cursor_mutation_retry_and_holdings_no_double_count(tmp_path: Path) -> None:
     repo = LedgerRepository(tmp_path / "plaid.db")
     repo.upsert_fx_rate("2026-12-03", "EUR", "USD", 1.10, "test")
@@ -582,7 +578,6 @@ async def test_plaid_sync_accounts_signs_cursor_mutation_retry_and_holdings_no_d
     assert "Update Mode" in (res3.error or "")
 
 
-@pytest.mark.asyncio
 async def test_mcp_plaid_hosted_link_update_mode_manual_token_and_shared_slug_guards(tmp_path: Path) -> None:
     secrets = MemorySecretStore()
     poll_attempts = 0
@@ -757,7 +752,6 @@ async def test_mcp_plaid_hosted_link_update_mode_manual_token_and_shared_slug_gu
         await mcp.call_tool("app_delete_institution", {"institution_id": "plaid", "delete_credentials": True})
 
 
-@pytest.mark.asyncio
 async def test_plaid_holdings_mixed_dates_liquidation_transient_failure_and_truncated_cursor(tmp_path: Path) -> None:
     repo = LedgerRepository(tmp_path / "plaid_edge.db")
     repo.upsert_fx_rate("2026-12-03", "EUR", "USD", 1.10, "test")
@@ -948,7 +942,6 @@ async def test_plaid_holdings_mixed_dates_liquidation_transient_failure_and_trun
     assert repo.list_accounts(active_only=True)[0]["balance_local"] == pytest.approx(2100.0, abs=0.05)
 
 
-@pytest.mark.asyncio
 async def test_plaid_start_link_does_not_mutate_config_prematurely_and_poll_guards(tmp_path: Path) -> None:
     secrets = MemorySecretStore()
     secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
@@ -1040,7 +1033,6 @@ async def test_plaid_start_link_does_not_mutate_config_prematurely_and_poll_guar
         assert exc_u.value.retryable is True
 
 
-@pytest.mark.asyncio
 async def test_plaid_preserves_manual_category_lock_when_pending_transaction_posts(tmp_path: Path) -> None:
     repo = LedgerRepository(tmp_path / "ledger.db")
     repo.upsert_fx_rate("2026-12-02", "EUR", "USD", 1.10, "test")
@@ -1174,7 +1166,6 @@ async def test_plaid_preserves_manual_category_lock_when_pending_transaction_pos
     assert int(after_rules["category_locked"]) == 1
 
 
-@pytest.mark.asyncio
 async def test_plaid_env_switch_clears_stale_state_and_blocks_mismatched_token_sync(tmp_path: Path) -> None:
     secrets = MemorySecretStore()
     secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
@@ -1299,7 +1290,6 @@ async def test_plaid_env_switch_clears_stale_state_and_blocks_mismatched_token_s
     assert fixed is not None and fixed["config"]["environment"] == "production"
 
 
-@pytest.mark.asyncio
 async def test_plaid_removed_tx_unpairs_transfer_covers_inactive_acct_and_concurrency_guard(tmp_path: Path) -> None:
     from financial_planner.engines.spending import apply_categorization_and_dedup
 
@@ -1515,7 +1505,6 @@ async def test_plaid_removed_tx_unpairs_transfer_covers_inactive_acct_and_concur
     assert inst_after is not None and "transactions_cursor" not in inst_after["config"]
 
 
-@pytest.mark.asyncio
 async def test_plaid_stalled_cursor_breaks_early_and_lease_releases_on_credential_error(tmp_path: Path) -> None:
     repo = LedgerRepository(tmp_path / "plaid_stalled.db")
     secrets = MemorySecretStore()
@@ -1631,7 +1620,6 @@ async def test_plaid_stalled_cursor_breaks_early_and_lease_releases_on_credentia
     assert ok_res.structured_content["status"] == "linked"
 
 
-@pytest.mark.asyncio
 async def test_plaid_foreign_stock_currency_and_raw_asset_class_reset_to_auto(tmp_path: Path) -> None:
     """PR #24 Comments #2 & #4: Plaid CAD equity -> International Equity & bond CUSIP Reset-to-Auto via raw_asset_class."""
     repo = LedgerRepository(tmp_path / "plaid_v5.db")
@@ -1698,7 +1686,6 @@ async def test_plaid_foreign_stock_currency_and_raw_asset_class_reset_to_auto(tm
     assert repo.delete_ticker_category("912828XY9", reclassify=True)["new_category"] == "US Fixed Income"
 
 
-@pytest.mark.asyncio
 async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale_cleanup(tmp_path: Path) -> None:
     """Unpriced Plaid holdings preserve inferred residual cash and reconcile by the exact priced delta (same-sync, cross-sync, & cross-currency) without double-counting, while same-day sales clean up 'market_data'-tagged rows."""
     from datetime import datetime, timezone

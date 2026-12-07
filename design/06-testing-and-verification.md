@@ -78,6 +78,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Shared `util/` helpers: AST-verified stdlib-only leaf-module invariant (with anti-tautology tests), input-validation and edge-case checks, Hypothesis property tests, and parity checks across every module-private copy they replace.
 - **`tests/test_rebuild.py`**
   - Cross-platform `rebuild.py` toolchain probes, repo-confined `--clean`, lock/bundle checks, Antigravity & Claude Code hook smoke checks, safe `plugins.json` registration, `--check-only`, `--dry-run`, and `--pull` guards.
+- **`tests/conftest.py`, `tests/factories.py`, `tests/test_factories.py`**
+  - Shared fixtures (`ledger_repo`, `memory_secrets`, `live_app`, `demo_app`) and synthetic builders (`build_minimal_pdf`, `write_minimal_xlsx`, `generate_ephemeral_rsa_keypair`, `make_institution`, `make_account`, `FakeMcpSession`, `FakeSchemaMcpSession`, `make_mcp_factory`), with smoke tests. New tests import these instead of defining local copies.
 - **`tests/test_property_invariants.py`**
   - Offline Hypothesis property-based, metamorphic, and stateful invariant tests for numeric/date parsers, `normalize_ticker_for_yahoo`, `infer_asset_category`, ClickTrade `.xlsx` invariance, and `AccountLifecycleStateMachine`.
 
@@ -105,6 +107,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `BackupRestoreCard.test.tsx` & `ConnectionsTableSort.test.tsx`: portable backup export/import/encryption UI, column-header sorting (`institutionTableSort.ts`), and Required Keys checklist.
   - `InstitutionLinkingGuide.test.tsx`, `RobinhoodOAuth.test.tsx`, `PlaidLink.test.tsx`, & `SyncStatusDrawer.test.tsx`: per-connector setup guides, OAuth/Hosted Link handshakes, and sticky bottom sync drawer states.
   - `TaxTab.test.tsx`, `SpendingTab.test.tsx`, & `RealEstateAndPlanning.test.tsx`: TLH wash-sale badges, spending triage & rule editor, real estate CRUD/period pills, and Monte Carlo planning controls.
+  - `format.test.ts`: shared `ui/src/lib/format.ts` helpers (`resolveFx` single and multi-candidate fallback for zero/negative/non-finite rates, `formatPct` non-finite/rounded-zero/decimals guards, `formatLocalAmount` currency-trimming/non-finite/rounded-zero cases, `formatBytes` boundary and invalid-size guards, error-message, and stateless control-character cases).
 - **Single-File Bundle Check (`server/src/financial_planner/ui_dist/dashboard.html`):**
   - Exists and is `< 2 MiB`.
   - Contains zero external `http://` or `https://` `<script src=...>` or `<link rel="stylesheet" href=...>` tags (Antigravity CSP compliance).
