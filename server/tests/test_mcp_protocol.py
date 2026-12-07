@@ -14,6 +14,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 import financial_planner.main as main_mod
+from factories import build_minimal_pdf
+
 from financial_planner.connectors.enable_banking import EnableBankingConnector
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.demo_seed import DEMO_SEED_VERSION
@@ -158,44 +160,6 @@ async def test_institution_config_url_validation_and_credentials_readiness(tmp_p
     assert inst["has_credentials"] is False
 
 
-def _make_minimal_pdf_bytes(lines: list[str]) -> bytes:
-    """Build a valid single-page PDF 1.4 document with Helvetica text for offline registry E2E testing."""
-    stream_lines = ["BT", "/F1 11 Tf", "50 760 Td", "15 TL"]
-    for idx, line in enumerate(lines):
-        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        stream_lines.append(f"({escaped}) Tj" if idx == 0 else f"T* ({escaped}) Tj")
-    stream_lines.append("ET")
-    stream_bytes = "\n".join(stream_lines).encode("latin-1")
-    objects = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        (
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
-        ),
-        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-        (
-            f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
-            + stream_bytes
-            + b"\nendstream\nendobj\n"
-        ),
-    ]
-    buf = bytearray(b"%PDF-1.4\n")
-    offsets: list[int] = [0]
-    for obj in objects:
-        offsets.append(len(buf))
-        buf.extend(obj)
-    xref_pos = len(buf)
-    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
-    buf.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    buf.extend(
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
-    )
-    return bytes(buf)
-
-
 async def test_phase3_tax_tools_dashboard_state_and_pdf_ingestion(tmp_path: Path) -> None:
     mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
 
@@ -217,7 +181,7 @@ async def test_phase3_tax_tools_dashboard_state_and_pdf_ingestion(tmp_path: Path
     # 2. Ingest a real 1099-DIV PDF + an unrecognized PDF via ingest_documents -> registry.py dispatch
     tax_pdf = runtime.imports_dir / "2026_Demo_1099-DIV.pdf"
     tax_pdf.write_bytes(
-        _make_minimal_pdf_bytes(
+        build_minimal_pdf(
             [
                 "Form 1099-DIV Dividends and Distributions",
                 "Tax Year: 2026",
@@ -228,7 +192,7 @@ async def test_phase3_tax_tools_dashboard_state_and_pdf_ingestion(tmp_path: Path
         )
     )
     novel_pdf = runtime.imports_dir / "unrecognized_notice.pdf"
-    novel_pdf.write_bytes(_make_minimal_pdf_bytes(["General Account Notice", "No tax or mortgage figures."]))
+    novel_pdf.write_bytes(build_minimal_pdf(["General Account Notice", "No tax or mortgage figures."]))
 
     ingest_res = await mcp.call_tool(
         "ingest_documents",
@@ -523,7 +487,7 @@ async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingesti
     # 5. AppFolio & Propertyware owner statement PDFs dispatch lazily through registry.py and persist to property_cashflows
     appfolio_pdf = runtime.imports_dir / "2025-08_AppFolio_Owner_Statement.pdf"
     appfolio_pdf.write_bytes(
-        _make_minimal_pdf_bytes(
+        build_minimal_pdf(
             [
                 "AppFolio Property Manager - Owner Statement",
                 "Statement Period: 2025-08",
@@ -541,7 +505,7 @@ async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingesti
     # before AppFolio runs on parser_hint="auto" (zero duplicate upserts!)
     propware_pdf = runtime.imports_dir / "2025-09_Portfolio_Owner_Statement.pdf"
     propware_pdf.write_bytes(
-        _make_minimal_pdf_bytes(
+        build_minimal_pdf(
             [
                 "Owner Statement - Portfolio Balance Summary",
                 "Statement Period: 2025-09",
@@ -3082,6 +3046,5 @@ async def test_post_write_price_unblock_lifecycle_demo_scoping_and_recommit_regr
     ).structured_content
     assert demo_rec["price_resolution"]["source"] == "last_known_price"
     assert any("demo mode offline fallback" in w for w in demo_rec["price_resolution"]["warnings"])
-
 
 

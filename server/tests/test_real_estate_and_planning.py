@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from factories import build_minimal_pdf
+
 from financial_planner.connectors.statement_parsers import appfolio_pdf, mortgage_tax_pdf
 from financial_planner.connectors.statement_parsers.appfolio_pdf import (
     parse_appfolio_owner_pdf,
@@ -32,53 +34,6 @@ from financial_planner.engines.real_estate import (
     get_real_estate_summary,
 )
 from financial_planner.profile import UserProfile
-
-
-def _build_minimal_pdf(lines: list[str]) -> bytes:
-    """Create a valid single-page PDF 1.4 document with Helvetica text readable by pdfplumber."""
-    stream_lines = ["BT", "/F1 11 Tf", "50 760 Td", "15 TL"]
-    for idx, line in enumerate(lines):
-        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        if idx == 0:
-            stream_lines.append(f"({escaped}) Tj")
-        else:
-            stream_lines.append(f"T* ({escaped}) Tj")
-    stream_lines.append("ET")
-    stream_bytes = "\n".join(stream_lines).encode("latin-1")
-
-    objects = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        (
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
-        ),
-        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-        (
-            f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
-            + stream_bytes
-            + b"\nendstream\nendobj\n"
-        ),
-    ]
-
-    buf = bytearray(b"%PDF-1.4\n")
-    offsets: list[int] = [0]
-    for obj in objects:
-        offsets.append(len(buf))
-        buf.extend(obj)
-
-    xref_pos = len(buf)
-    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
-    buf.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    buf.extend(
-        (
-            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
-            f"startxref\n{xref_pos}\n%%EOF\n"
-        ).encode("ascii")
-    )
-    return bytes(buf)
 
 
 # ── Golden Vector #5: AppFolio & Propertyware PDF Parsers ──────────────────
@@ -105,7 +60,7 @@ def test_golden_vector_5_appfolio_and_propertyware_checksum_and_pdf_upsert(
     # 1. Golden Vector #5 balanced AppFolio PDF (500 + 2000 - 200 - 150 - 1650 = 500 -> checksum_verified=True)
     appfolio_path = tmp_path / "2026-05_AppFolio_Owner_Statement.pdf"
     appfolio_path.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "AppFolio Property Manager - Owner Statement",
                 "Statement Period: 2026-05",
@@ -169,7 +124,7 @@ def test_golden_vector_5_appfolio_and_propertyware_checksum_and_pdf_upsert(
     # 3. Propertyware Owner Statement Detail real PDF via pdfplumber
     pw_path = tmp_path / "2026-04_Propertyware_Statement.pdf"
     pw_path.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Propertyware Owner Statement Detail",
                 "Statement Period: 04/01/2026 - 04/30/2026",
@@ -231,7 +186,7 @@ def test_golden_vector_5_appfolio_and_propertyware_checksum_and_pdf_upsert(
     )
     unmatched_pdf = tmp_path / "2026-05_Unmatched.pdf"
     unmatched_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "AppFolio Owner Statement",
                 "Statement Period: 2026-05",
@@ -572,7 +527,7 @@ def test_multi_property_propertyware_pdf_splitting_aliases_and_unmatched_needs_r
     # 1. Consolidated 2-property Propertyware PDF splits & persists BOTH properties with verified checksums
     consolidated_pdf = imports / "2025-11_consolidated_owner_statement.pdf"
     consolidated_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Propertyware Owner Statement Detail",
                 "Statement Period: November 2025",
@@ -615,7 +570,7 @@ def test_multi_property_propertyware_pdf_splitting_aliases_and_unmatched_needs_r
     # 2. PDF containing an unknown property on a 2-property portal MUST NOT guess -> routes to needs_review!
     unknown_pdf = imports / "2025-12_unmatched_owner_statement.pdf"
     unknown_pdf.write_bytes(
-        _build_minimal_pdf(
+        build_minimal_pdf(
             [
                 "Propertyware Owner Statement Detail",
                 "Statement Period: December 2025",
@@ -2148,7 +2103,5 @@ async def test_loop2_real_estate_engine_and_mcp_hardening(tmp_path: Path) -> Non
                 }
             },
         )
-
-
 
 
