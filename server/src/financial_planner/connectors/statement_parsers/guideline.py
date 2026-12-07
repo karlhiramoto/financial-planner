@@ -23,12 +23,10 @@ from typing import Any
 from ...db.repository import LedgerRepository, utc_now_iso
 from ..asset_classification import infer_asset_category
 from ..market_data import normalize_ticker_for_yahoo
-from ._common import read_bounded_text
+from ._common import normalize_date_str, parse_number, read_bounded_text
 from .broker_csv_ofx import (
     _ensure_import_account,
     _resolve_import_institution_id,
-    normalize_date_str,
-    parse_number,
 )
 
 MAX_GUIDELINE_CSV_BYTES = 25 * 1024 * 1024
