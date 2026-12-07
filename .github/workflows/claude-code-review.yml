@@ -7,6 +7,10 @@
 #        CLAUDE_CODE_OAUTH_TOKEN  - from `claude setup-token` (Pro/Max/Team/Enterprise subscription)
 #        ANTHROPIC_API_KEY        - Claude Console API key (pay-as-you-go)
 #      Whichever secret is unset is passed as an empty string and ignored by the action.
+#      `claude setup-token` prints the token wrapped across lines, so a terminal copy can
+#      pick up line breaks or lose characters. Copy it, then save it from the clipboard
+#      with whitespace stripped (PowerShell):
+#        gh secret set CLAUDE_CODE_OAUTH_TOKEN --body ((Get-Clipboard -Raw) -replace '\s','')
 #
 # Review criteria come from the repo's AGENTS.md / CLAUDE.md. Never commit keys here.
 name: Claude Code Review
@@ -33,52 +37,36 @@ jobs:
       issues: read
       id-token: write
     steps:
+      # A malformed secret otherwise surfaces only as a generic "is_error:true"
+      # from the action (its output is hidden). Check the secret's shape, never
+      # print its value, and fail with a clear message instead.
+      - name: Check Claude credential secret
+        env:
+          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          check() { # name value prefix
+            # Whole-string match (grep would test each line separately).
+            if ! [[ "$2" =~ ^$3[A-Za-z0-9_-]+$ ]]; then
+              echo "::error::$1 is malformed (length ${#2}): expected '$3...' with no spaces or line breaks. Re-save it with whitespace stripped; see the comment at the top of this workflow."
+              exit 1
+            fi
+          }
+          if [ -z "$OAUTH_TOKEN" ] && [ -z "$API_KEY" ]; then
+            echo "::error::Set the CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY repository secret."
+            exit 1
+          fi
+          if [ -n "$OAUTH_TOKEN" ]; then check CLAUDE_CODE_OAUTH_TOKEN "$OAUTH_TOKEN" sk-ant-oat; fi
+          if [ -n "$API_KEY" ]; then check ANTHROPIC_API_KEY "$API_KEY" sk-ant-api; fi
+          echo "Claude credential secret looks well-formed."
+
       - uses: actions/checkout@v6
         with:
           fetch-depth: 1
 
-      # TEMPORARY WORKAROUND for anthropics/claude-code-action#2047 (see also #1901):
-      # runs fail in ~2s with is_error:true, $0 and no model usage. The action
-      # exports CLAUDE_CODE_ENTRYPOINT / CLAUDE_CODE_ACTION, which reportedly make
-      # the API reject otherwise valid credentials. Install Claude Code ourselves
-      # and run it through a wrapper that unsets those two variables.
-      # Note: this uses the latest Claude Code, not the version the action pins.
-      # Remove this step and `path_to_claude_code_executable` once #2047 is fixed.
-      - name: Install Claude Code without the action markers
-        run: |
-          set -euo pipefail
-          curl -fsSL https://claude.ai/install.sh | bash
-          real="$HOME/.local/bin/claude"
-          "$real" --version
-          printf '#!/bin/sh\nunset CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_ACTION\nexec "%s" "$@"\n' "$real" > "$RUNNER_TEMP/claude"
-          chmod +x "$RUNNER_TEMP/claude"
-
-      # TEMPORARY DEBUG: check the credential on the runner outside the action,
-      # with a one-line prompt. Prints only the token's shape (never its value)
-      # and Claude's stream-json events, so a 401 / usage-limit error is visible.
-      - name: "Debug: probe Claude credential"
-        continue-on-error: true
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: |
-          set +e -uo pipefail
-          tok="$CLAUDE_CODE_OAUTH_TOKEN"
-          echo "oauth token: length=${#tok}"
-          case "$tok" in sk-ant-oat*) echo "oauth token: prefix ok (sk-ant-oat)";; "") echo "oauth token: EMPTY";; *) echo "oauth token: UNEXPECTED prefix";; esac
-          if printf '%s' "$tok" | grep -q '[[:space:]]'; then echo "oauth token: CONTAINS WHITESPACE"; else echo "oauth token: no whitespace"; fi
-          echo "anthropic api key: length=${#ANTHROPIC_API_KEY}"
-          cd "$RUNNER_TEMP"
-          timeout 120 "$HOME/.local/bin/claude" -p 'Reply with just: ok' --max-turns 1 \
-            --output-format stream-json --verbose 2>&1 \
-            | grep -v '"subtype":"init"'
-          echo "probe exit status: ${PIPESTATUS[0]}"
-
       - uses: anthropics/claude-code-action@v1
         with:
-          # TEMPORARY DEBUG: show Claude's hidden output in the job log. Remove once fixed.
-          show_full_output: true
-          path_to_claude_code_executable: ${{ runner.temp }}/claude
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
