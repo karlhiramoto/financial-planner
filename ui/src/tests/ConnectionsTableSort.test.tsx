@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
   DEFAULT_INSTITUTION_SORT,
@@ -7,7 +7,11 @@ import {
   InstitutionSortKey,
   InstitutionSortState,
   compareInstitutions,
+  daysUntilConsentExpiry,
+  formatInstitutionFreshnessLabel,
   getNextInstitutionSort,
+  normalizeInstitutionStatus,
+  parseInstitutionTimestampMs,
   sortInstitutions,
 } from '../components/institutionTableSort';
 import { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
@@ -271,8 +275,37 @@ describe('institutionTableSort pure logic', () => {
     ]);
   });
 
-  it('sorts by freshness tier (Never -> stale -> fresh), null-timestamp fresh rows, and consent-expiry tie-breakers', () => {
+  it('sorts by freshness/consent urgency tiers (expired -> <14d -> Never -> stale -> fresh) and supports space-separated timestamps', () => {
+    const refNowMs = Date.parse('2026-12-07T12:00:00Z');
     const items: InstitutionItem[] = [
+      makeInst({
+        id: 'fresh_expired_older',
+        name: 'Fresh Expired Older',
+        last_synced_at: '2026-12-07T11:30:00Z',
+        consent_expires_at: '2026-12-01T00:00:00Z',
+        is_fresh_24h: true,
+      }),
+      makeInst({
+        id: 'fresh_expired_recent',
+        name: 'Fresh Expired Recent',
+        last_synced_at: '2026-12-07T11:45:00Z',
+        consent_expires_at: '2026-12-06T00:00:00Z',
+        is_fresh_24h: true,
+      }),
+      makeInst({
+        id: 'fresh_warn_3d',
+        name: 'Fresh Warn 3d',
+        last_synced_at: '2026-12-07T11:00:00Z',
+        consent_expires_at: '2026-12-10T00:00:00Z',
+        is_fresh_24h: true,
+      }),
+      makeInst({
+        id: 'stale_warn_10d',
+        name: 'Stale Warn 10d',
+        last_synced_at: '2026-11-10T00:00:00Z',
+        consent_expires_at: '2026-12-17T00:00:00Z',
+        is_fresh_24h: false,
+      }),
       makeInst({
         id: 'never_null',
         name: 'Never Null',
@@ -286,9 +319,9 @@ describe('institutionTableSort pure logic', () => {
         is_fresh_24h: false,
       }),
       makeInst({
-        id: 'stale_old',
-        name: 'Stale Old',
-        last_synced_at: '2026-11-15T09:00:00Z',
+        id: 'stale_space_iso',
+        name: 'Stale Space ISO',
+        last_synced_at: '2026-11-15 09:00:00Z',
         is_fresh_24h: false,
       }),
       makeInst({
@@ -304,17 +337,17 @@ describe('institutionTableSort pure logic', () => {
         is_fresh_24h: true,
       }),
       makeInst({
-        id: 'fresh_consent_soon',
-        name: 'Zeta Consent Soon',
+        id: 'fresh_consent_14d_plus',
+        name: 'Zeta Consent 30d',
         last_synced_at: '2026-12-07T09:00:00Z',
-        consent_expires_at: '2026-12-10T00:00:00Z',
+        consent_expires_at: '2027-01-06T00:00:00Z',
         is_fresh_24h: true,
       }),
       makeInst({
         id: 'fresh_consent_later',
-        name: 'Alpha Consent Later',
+        name: 'Alpha Consent 120d',
         last_synced_at: '2026-12-07T09:00:00Z',
-        consent_expires_at: '2027-04-01T00:00:00Z',
+        consent_expires_at: '2027-04-06T00:00:00Z',
         is_fresh_24h: true,
       }),
       makeInst({
@@ -326,28 +359,119 @@ describe('institutionTableSort pure logic', () => {
       }),
     ];
 
-    const asc = sortInstitutions(items, { key: 'freshness', direction: 'asc' });
+    const asc = sortInstitutions(items, { key: 'freshness', direction: 'asc' }, refNowMs);
     expect(asc.map((i) => i.id)).toEqual([
-      'never_bad', // tier 0 (Bad Timestamp < Never Null)
+      'fresh_expired_older', // tier 0: expired longest
+      'fresh_expired_recent', // tier 0: expired more recently
+      'fresh_warn_3d', // tier 1: <14d expiring soonest (even though fresh!)
+      'stale_warn_10d', // tier 1: <14d expiring later
+      'never_bad', // tier 2: Never (Bad Timestamp < Never Null)
       'never_null',
-      'stale_old', // tier 1 older
-      'stale_newer_than_fresh', // tier 1 newer (still before tier 2!)
-      'fresh_null_ts', // tier 2 null timestamp first within tier 2
-      'fresh_consent_soon', // tier 2 09:00 + earlier consent (beats Alpha despite 'Zeta' name)
-      'fresh_consent_later', // tier 2 09:00 + later consent
-      'fresh_consent_bad', // tier 2 09:00 + invalid/null consent last
+      'stale_space_iso', // tier 3: stale 2026-11-15 (space-separated ISO parsed!)
+      'stale_newer_than_fresh', // tier 3: stale newer timestamp (still before tier 4)
+      'fresh_null_ts', // tier 4: fresh with null timestamp first within tier 4
+      'fresh_consent_14d_plus', // tier 4: 09:00 + 30d consent (beats Alpha despite 'Zeta')
+      'fresh_consent_later', // tier 4: 09:00 + 120d consent
+      'fresh_consent_bad', // tier 4: 09:00 + invalid/null consent last
     ]);
 
-    const desc = sortInstitutions(items, { key: 'freshness', direction: 'desc' });
+    const desc = sortInstitutions(items, { key: 'freshness', direction: 'desc' }, refNowMs);
     expect(desc.map((i) => i.id)).toEqual([
       'fresh_consent_bad',
       'fresh_consent_later',
-      'fresh_consent_soon',
+      'fresh_consent_14d_plus',
       'fresh_null_ts',
       'stale_newer_than_fresh',
-      'stale_old',
+      'stale_space_iso',
       'never_bad',
       'never_null',
+      'stale_warn_10d',
+      'fresh_warn_3d',
+      'fresh_expired_recent',
+      'fresh_expired_older',
+    ]);
+  });
+
+  it('provides consistent shared normalization, timestamp parsing, consent-day, and freshness-label helpers', () => {
+    const refNowMs = Date.parse('2026-12-07T12:00:00Z');
+    expect(normalizeInstitutionStatus('  OK ')).toBe('ok');
+    expect(normalizeInstitutionStatus('   ')).toBe('pending');
+    expect(normalizeInstitutionStatus(null)).toBe('pending');
+
+    expect(parseInstitutionTimestampMs('2026-12-07 10:00:00Z')).toBe(Date.parse('2026-12-07T10:00:00Z'));
+    expect(parseInstitutionTimestampMs('not-a-date')).toBeNull();
+    expect(parseInstitutionTimestampMs('   ')).toBeNull();
+
+    expect(daysUntilConsentExpiry('2026-12-06T12:00:00Z', refNowMs)).toBe(-1);
+    expect(daysUntilConsentExpiry('2026-12-07T11:59:59Z', refNowMs)).toBe(0); // -0 clamped to +0
+    expect(daysUntilConsentExpiry('2026-12-07T12:00:00Z', refNowMs)).toBe(0);
+    expect(daysUntilConsentExpiry('2026-12-07T12:00:01Z', refNowMs)).toBe(1);
+    expect(daysUntilConsentExpiry('2026-12-10T12:00:00Z', refNowMs)).toBe(3);
+    expect(daysUntilConsentExpiry('invalid', refNowMs)).toBeNull();
+
+    expect(formatInstitutionFreshnessLabel({ is_fresh_24h: true, last_synced_at: null })).toBe('Fresh (<24h)');
+    expect(formatInstitutionFreshnessLabel({ is_fresh_24h: false, last_synced_at: '2026-12-05 08:30:00Z' })).toBe(
+      '2026-12-05',
+    );
+    expect(formatInstitutionFreshnessLabel({ is_fresh_24h: false, last_synced_at: 'not-a-date' })).toBe('Never');
+    expect(formatInstitutionFreshnessLabel({ is_fresh_24h: false, last_synced_at: null })).toBe('Never');
+  });
+
+  it('enforces exact consent urgency tier boundaries at 0d, 1d, 13d, and 14d', () => {
+    const refNowMs = Date.parse('2026-12-07T12:00:00Z');
+    const boundaryItems: InstitutionItem[] = [
+      makeInst({
+        id: 'consent_14d_fresh',
+        name: 'Consent 14d Fresh',
+        is_fresh_24h: true,
+        last_synced_at: '2026-12-07T11:00:00Z',
+        consent_expires_at: '2026-12-21T12:00:00Z', // exactly 14d -> Tier 4 (not < 14d)
+      }),
+      makeInst({
+        id: 'never_row',
+        name: 'Never Synced',
+        is_fresh_24h: false,
+        last_synced_at: null,
+        consent_expires_at: null, // Tier 2
+      }),
+      makeInst({
+        id: 'consent_13d_fresh',
+        name: 'Consent 13d Fresh',
+        is_fresh_24h: true,
+        last_synced_at: '2026-12-07T11:00:00Z',
+        consent_expires_at: '2026-12-20T12:00:00Z', // 13d -> Tier 1 (< 14d)
+      }),
+      makeInst({
+        id: 'consent_1d_fresh',
+        name: 'Consent 1d Fresh',
+        is_fresh_24h: true,
+        last_synced_at: '2026-12-07T11:00:00Z',
+        consent_expires_at: '2026-12-07T12:00:01Z', // +1s -> 1d -> Tier 1
+      }),
+      makeInst({
+        id: 'consent_0d_exact',
+        name: 'Consent 0d Exact',
+        is_fresh_24h: true,
+        last_synced_at: '2026-12-07T11:00:00Z',
+        consent_expires_at: '2026-12-07T12:00:00Z', // exactly now -> 0d -> Tier 0 (Expired)
+      }),
+      makeInst({
+        id: 'consent_0d_just_past',
+        name: 'Consent 0d Just Past',
+        is_fresh_24h: true,
+        last_synced_at: '2026-12-07T11:00:00Z',
+        consent_expires_at: '2026-12-07T11:59:59Z', // -1s -> 0d -> Tier 0 (Expired, earlier than exact)
+      }),
+    ];
+
+    const asc = sortInstitutions(boundaryItems, { key: 'freshness', direction: 'asc' }, refNowMs);
+    expect(asc.map((i) => i.id)).toEqual([
+      'consent_0d_just_past', // Tier 0
+      'consent_0d_exact', // Tier 0
+      'consent_1d_fresh', // Tier 1
+      'consent_13d_fresh', // Tier 1
+      'never_row', // Tier 2 (sorts between 13d and 14d!)
+      'consent_14d_fresh', // Tier 4
     ]);
   });
 
@@ -374,6 +498,7 @@ describe('institutionTableSort pure logic', () => {
   });
 
   it('satisfies strict weak ordering (antisymmetry, transitivity, and input-order invariance) across clean and adversarial inputs', () => {
+    const refNowMs = Date.parse('2026-12-07T12:00:00Z');
     const adversarial: InstitutionItem[] = [
       ...SAMPLE_INSTITUTIONS,
       makeInst({ id: 'adv_case_u', name: 'Alpha', country_group: ' US ', last_sync_status: 'constructor' }),
@@ -388,6 +513,13 @@ describe('institutionTableSort pure logic', () => {
         consent_expires_at: 'bad-date',
         last_sync_status: 'auth_retry',
       }),
+      makeInst({
+        id: 'adv_warn_consent',
+        name: 'Warn Consent',
+        is_fresh_24h: true,
+        last_synced_at: '2026-12-07 11:00:00Z',
+        consent_expires_at: '2026-12-12T00:00:00Z',
+      }),
     ];
     const keys: InstitutionSortKey[] = INSTITUTION_SORT_COLUMNS.map((c) => c.key);
     const reversed = [...adversarial].reverse();
@@ -396,20 +528,20 @@ describe('institutionTableSort pure logic', () => {
     for (const key of keys) {
       for (const direction of ['asc', 'desc'] as const) {
         const sort: InstitutionSortState = { key, direction };
-        const expected = sortInstitutions(adversarial, sort).map((i) => i.id);
-        expect(sortInstitutions(reversed, sort).map((i) => i.id)).toEqual(expected);
-        expect(sortInstitutions(rotated, sort).map((i) => i.id)).toEqual(expected);
+        const expected = sortInstitutions(adversarial, sort, refNowMs).map((i) => i.id);
+        expect(sortInstitutions(reversed, sort, refNowMs).map((i) => i.id)).toEqual(expected);
+        expect(sortInstitutions(rotated, sort, refNowMs).map((i) => i.id)).toEqual(expected);
 
         for (const a of adversarial) {
-          expect(compareInstitutions(a, a, sort)).toBe(0);
+          expect(compareInstitutions(a, a, sort, refNowMs)).toBe(0);
           for (const b of adversarial) {
-            const ab = compareInstitutions(a, b, sort);
-            const ba = compareInstitutions(b, a, sort);
+            const ab = compareInstitutions(a, b, sort, refNowMs);
+            const ba = compareInstitutions(b, a, sort, refNowMs);
             expect(Number.isNaN(ab)).toBe(false);
             expect(Math.sign(ab)).toBe(ba === 0 ? 0 : -Math.sign(ba));
             for (const c of adversarial) {
-              const bc = compareInstitutions(b, c, sort);
-              const ac = compareInstitutions(a, c, sort);
+              const bc = compareInstitutions(b, c, sort, refNowMs);
+              const ac = compareInstitutions(a, c, sort, refNowMs);
               if (ab < 0 && bc < 0) expect(ac).toBeLessThan(0);
               if (ab === 0 && bc === 0) expect(ac).toBe(0);
             }
@@ -421,6 +553,17 @@ describe('institutionTableSort pure logic', () => {
 });
 
 describe('ConnectionsTab Linked Financial Institutions interactive column sorting', () => {
+  const FIXED_NOW_MS = Date.parse('2026-12-07T12:00:00Z');
+  let nowSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    nowSpy = vi.spyOn(Date, 'now').mockReturnValue(FIXED_NOW_MS);
+  });
+
+  afterEach(() => {
+    nowSpy.mockRestore();
+  });
+
   it('renders accessible sortable headers with Country ascending by default and Actions non-sortable', () => {
     render(
       <App
@@ -518,14 +661,15 @@ describe('ConnectionsTab Linked Financial Institutions interactive column sortin
       'us_schwab',
     ]);
 
-    // Click Freshness / Consent -> ascending (Never first, Fresh last)
+    // Click Freshness / Consent -> ascending (Expired consent first, Never next, Fresh last)
     fireEvent.click(within(table).getByRole('button', { name: 'Freshness / Consent' }));
     expect(within(table).getByRole('columnheader', { name: 'Freshness / Consent' })).toHaveAttribute(
       'aria-sort',
       'ascending',
     );
-    expect(getRowInstitutionIds(table)[0]).toBe('global_market');
-    expect(getRowInstitutionIds(table).at(-1)).toBe('us_schwab');
+    expect(getRowInstitutionIds(table)[0]).toBe('es_openbank'); // Consent: Expired (Tier 0)
+    expect(getRowInstitutionIds(table)[1]).toBe('global_market'); // Never (Tier 2)
+    expect(getRowInstitutionIds(table).at(-1)).toBe('us_schwab'); // Fresh without consent expiry (Tier 4)
 
     // Click Auth -> ascending (Needs Setup first), then descending (Ready first)
     fireEvent.click(within(table).getByRole('button', { name: 'Auth' }));
@@ -648,5 +792,69 @@ describe('ConnectionsTab Linked Financial Institutions interactive column sortin
       expect(getRowInstitutionIds(table)).toEqual(['live_z', 'live_a']);
     });
     expect(within(table).getByRole('columnheader', { name: 'Institution' })).toHaveAttribute('aria-sort', 'descending');
+  });
+
+  it('keeps rendered Status, Freshness, and Consent boundary badges aligned with sort normalization', () => {
+    const quirky = [
+      makeInst({
+        id: 'ws_status',
+        name: 'Whitespace Status Bank',
+        last_sync_status: '   ',
+        last_synced_at: 'not-a-date',
+        consent_expires_at: '2026-12-07T12:00:00Z', // 0d -> Expired + warn
+        is_fresh_24h: false,
+      }),
+      makeInst({
+        id: 'warn_13d',
+        name: 'Warn 13d Bank',
+        last_sync_status: 'ok',
+        last_synced_at: '2026-12-07T11:00:00Z',
+        consent_expires_at: '2026-12-20T12:00:00Z', // 13d -> warn
+        is_fresh_24h: true,
+      }),
+      makeInst({
+        id: 'upper_ok',
+        name: 'Uppercase OK Bank',
+        last_sync_status: '  OK ',
+        last_synced_at: '2026-12-05 08:30:00Z',
+        consent_expires_at: '2026-12-21T12:00:00Z', // 14d -> not warn
+        is_fresh_24h: false,
+      }),
+    ];
+
+    render(
+      <App
+        testBridge={makeBridge()}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          connections: makeConnections(quirky),
+        }}
+      />,
+    );
+
+    const table = screen.getByRole('table', { name: 'Linked Financial Institutions' });
+    fireEvent.click(within(table).getByRole('button', { name: 'Status' }));
+    const rows = within(table).getAllByRole('row').slice(1);
+    // Row 0: ws_status -> normalized 'pending' + 'Never' + 'Consent: Expired' (warn)
+    expect(rows[0].querySelector('td:nth-child(4)')?.textContent?.trim()).toBe('pending');
+    expect(rows[0].querySelector('td:nth-child(5) > div')?.textContent?.trim()).toBe('Never');
+    const expiredBadge = rows[0].querySelector('td:nth-child(5) .fp-badge');
+    expect(expiredBadge?.textContent?.trim()).toBe('Consent: Expired');
+    expect(expiredBadge?.className).toContain('fp-badge--warn');
+
+    // Row 1: upper_ok ('Uppercase OK Bank' < 'Warn 13d Bank') -> normalized 'ok' with ok badge + '2026-12-05' + 'Consent: 14d left' (no warn)
+    const okBadge = rows[1].querySelector('td:nth-child(4) .fp-badge');
+    expect(okBadge?.textContent?.trim()).toBe('ok');
+    expect(okBadge?.className).toContain('fp-badge--ok');
+    expect(rows[1].querySelector('td:nth-child(5) > div')?.textContent?.trim()).toBe('2026-12-05');
+    const okConsentBadge = rows[1].querySelector('td:nth-child(5) .fp-badge');
+    expect(okConsentBadge?.textContent?.trim()).toBe('Consent: 14d left');
+    expect(okConsentBadge?.className).not.toContain('fp-badge--warn');
+
+    // Row 2: warn_13d -> 'Consent: 13d left' (warn)
+    const warn13Badge = rows[2].querySelector('td:nth-child(5) .fp-badge');
+    expect(warn13Badge?.textContent?.trim()).toBe('Consent: 13d left');
+    expect(warn13Badge?.className).toContain('fp-badge--warn');
   });
 });

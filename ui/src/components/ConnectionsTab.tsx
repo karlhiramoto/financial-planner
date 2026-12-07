@@ -33,10 +33,14 @@ import {
   resolveKeyringShortcutSlug,
 } from './institutionGuides';
 import {
+  CONSENT_WARN_DAYS,
   DEFAULT_INSTITUTION_SORT,
   INSTITUTION_SORT_COLUMNS,
   InstitutionSortState,
+  daysUntilConsentExpiry,
+  formatInstitutionFreshnessLabel,
   getNextInstitutionSort,
+  normalizeInstitutionStatus,
   sortInstitutions,
 } from './institutionTableSort';
 
@@ -209,13 +213,6 @@ interface Props {
   onRefresh: () => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onSwitchToLive: () => Promise<void>;
-}
-
-function daysUntil(iso: string | null): number | null {
-  if (!iso) return null;
-  const ms = Date.parse(iso) - Date.now();
-  if (Number.isNaN(ms)) return null;
-  return Math.ceil(ms / (1000 * 60 * 60 * 24));
 }
 
 export const ConnectionsTab: React.FC<Props> = ({
@@ -507,10 +504,13 @@ export const ConnectionsTab: React.FC<Props> = ({
     };
   }, []);
 
-  const sortedInstitutions = useMemo(
-    () => sortInstitutions(connections?.institutions ?? [], instSort),
-    [connections?.institutions, instSort],
-  );
+  const { sortedInstitutions, sortReferenceNowMs } = useMemo(() => {
+    const nowMs = Date.now();
+    return {
+      sortedInstitutions: sortInstitutions(connections?.institutions ?? [], instSort, nowMs),
+      sortReferenceNowMs: nowMs,
+    };
+  }, [connections?.institutions, instSort]);
 
   if (!connections) {
     return (
@@ -2038,7 +2038,8 @@ export const ConnectionsTab: React.FC<Props> = ({
             </thead>
             <tbody>
               {sortedInstitutions.map((inst) => {
-                const consentDays = daysUntil(inst.consent_expires_at);
+                const consentDays = daysUntilConsentExpiry(inst.consent_expires_at, sortReferenceNowMs);
+                const statusLabel = normalizeInstitutionStatus(inst.last_sync_status);
                 const isBuiltInMarketData = inst.id === 'market_data_global';
                 return (
                   <tr key={inst.id}>
@@ -2069,24 +2070,22 @@ export const ConnectionsTab: React.FC<Props> = ({
                     <td>
                       <span
                         className={`fp-badge ${
-                          inst.last_sync_status === 'ok'
+                          statusLabel === 'ok'
                             ? 'fp-badge--ok'
-                            : inst.last_sync_status === 'needs_consent'
+                            : statusLabel === 'needs_consent'
                               ? 'fp-badge--warn'
-                              : inst.last_sync_status === 'error' || inst.last_sync_status === 'vpn_mismatch'
+                              : statusLabel === 'error' || statusLabel === 'vpn_mismatch'
                                 ? 'fp-badge--danger'
                                 : ''
                         }`}
                       >
-                        {inst.last_sync_status || 'pending'}
+                        {statusLabel}
                       </span>
                     </td>
                     <td className="fp-muted">
-                      <div>
-                        {inst.is_fresh_24h ? 'Fresh (<24h)' : inst.last_synced_at ? inst.last_synced_at.slice(0, 10) : 'Never'}
-                      </div>
+                      <div>{formatInstitutionFreshnessLabel(inst)}</div>
                       {consentDays !== null && (
-                        <span className={`fp-badge ${consentDays < 14 ? 'fp-badge--warn' : ''}`}>
+                        <span className={`fp-badge ${consentDays < CONSENT_WARN_DAYS ? 'fp-badge--warn' : ''}`}>
                           Consent: {consentDays > 0 ? `${consentDays}d left` : 'Expired'}
                         </span>
                       )}
