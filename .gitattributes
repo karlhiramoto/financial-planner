@@ -2,3 +2,6 @@
 rebuild.py text eol=lf
 hooks/readonly_guard.py text eol=lf
 hooks/session_rules.py text eol=lf
+
+# Append-only review checklist uses union merge to prevent spurious line-end conflicts across parallel PRs
+REVIEW_CHECKLIST.md merge=union
