@@ -4,6 +4,7 @@ import { App } from '../App';
 import {
   CONNECTOR_TYPE_OPTIONS,
   buildBrowserSyncPrompt,
+  buildDriveSyncPrompt,
   getInstitutionLinkingGuide,
   normalizeInstitutionSlugPreview,
 } from '../components/institutionGuides';
@@ -853,6 +854,7 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       portal_url: 'javascript:alert(1)',
       require_vpn_match: false,
     });
+    expect(basic.startsWith('/browser ')).toBe(true);
     expect(basic).not.toContain('\n');
     expect(basic).not.toContain('\r');
     expect(basic).not.toContain('\u2028');
@@ -873,6 +875,16 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     });
     expect(freeTextUrl).not.toContain('portal_url:');
 
+    const credUrl = buildBrowserSyncPrompt({
+      id: 'cred_url_inst',
+      name: 'Cred URL Bank',
+      country_group: 'US',
+      portal_url: 'https://user:secret@portal.example.com/',
+      require_vpn_match: false,
+    });
+    expect(credUrl).not.toContain('portal_url:');
+    expect(credUrl).not.toContain('user:secret');
+
     const full = buildBrowserSyncPrompt(
       {
         id: 'clicktrade',
@@ -883,8 +895,10 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       },
       '/tmp/fp-imports',
     );
+    expect(full.startsWith('/browser ')).toBe(true);
     expect(full).toContain('"ClickTrade" (institution_id: clicktrade, country_group: ES, portal_url: https://www.clicktrade.es/)');
     expect(full).toContain('Verify my VPN matches ES before opening the portal.');
     expect(full).toContain('/tmp/fp-imports/manual/clicktrade/');
+    expect(buildDriveSyncPrompt()).toContain('gdrive readonly');
   });
 });

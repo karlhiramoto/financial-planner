@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App, EXPECTED_SERVER_API_VERSION, REQUIRED_APP_TOOLS } from '../App';
+import { getRowSyncMode } from '../components/ConnectionsTab';
 import {
   SyncStatusDrawer,
   deriveSyncTone,
@@ -535,6 +536,13 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     expect(drawer).not.toHaveAttribute('aria-busy');
     expect(syncUsBtn).toBeDisabled();
     expect(syncUsBtn).toHaveAttribute('aria-busy', 'true');
+    // Country sync in flight must also gate automated row Sync buttons (without marking row aria-busy)
+    const tableDuringCountry = screen.getByRole('table', { name: 'Linked Financial Institutions' });
+    const ibkrRowDuringCountry = within(tableDuringCountry).getByRole('button', {
+      name: 'Sync Interactive Brokers US',
+    });
+    expect(ibkrRowDuringCountry).toBeDisabled();
+    expect(ibkrRowDuringCountry).not.toHaveAttribute('aria-busy');
     expect(within(drawer).getByText(/Syncing US \(United States\)/i)).toBeInTheDocument();
     expect(within(drawer).getByText('3 enabled sources')).toBeInTheDocument();
     expect(within(drawer).getByText('VPN pre-flight')).toBeInTheDocument();
@@ -795,6 +803,11 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     expect(syncUsWhilePending).toBeDisabled();
     expect(syncUsWhilePending).toHaveAttribute('title', expect.stringMatching(/previous sync request/i));
     expect(screen.getByText(/Waiting for the previous sync request to finish/i)).toBeInTheDocument();
+    const ibkrWhilePending = within(
+      screen.getByRole('table', { name: 'Linked Financial Institutions' }),
+    ).getByRole('button', { name: 'Sync Interactive Brokers US' });
+    expect(ibkrWhilePending).toBeDisabled();
+    expect(ibkrWhilePending).not.toHaveAttribute('aria-busy');
 
     // Late resolution from the old Live sync must be ignored, and settling re-enables Sync buttons
     await act(async () => {
@@ -1328,7 +1341,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
           last_sync_status: null,
           last_sync_error: null,
           consent_expires_at: null,
-          portal_url: 'https://secure.ally.com',
+          portal_url: ' https://secure.ally.com ',
           config_json: '{}',
           accounts_count: 0,
           is_fresh_24h: false,
@@ -1453,6 +1466,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       expect(sendMessage).toHaveBeenCalledTimes(1);
     });
     const prompt = sendMessage.mock.calls[0][0] as string;
+    expect(prompt.startsWith('/browser ')).toBe(true);
     expect(prompt).toContain('"Ally Bank"');
     expect(prompt).toContain('institution_id: ally_bank');
     expect(prompt).toContain('https://secure.ally.com/');
@@ -1483,7 +1497,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     );
   });
 
-  it('hides Browser Sync buttons when bridge.canMessage is false and surfaces drawer sendMessage errors', async () => {
+  it('opens inline copyable /browser helper in global view (canMessage=false), hides drawer Browser Sync, and surfaces drawer sendMessage errors', async () => {
     const connections = {
       ...makeConnections(),
       institutions: [
@@ -1492,14 +1506,14 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
           name: 'Ally Bank',
           connector_type: 'browser_fallback',
           country_group: 'US',
-          require_vpn_match: false,
+          require_vpn_match: true,
           enabled: true,
           sync_cadence_hours: 24,
           last_synced_at: null,
           last_sync_status: null,
           last_sync_error: null,
           consent_expires_at: null,
-          portal_url: 'https://secure.ally.com',
+          portal_url: ' https://secure.ally.com ',
           config_json: '{}',
           accounts_count: 0,
           is_fresh_24h: false,
@@ -1547,27 +1561,104 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       ...(sendMessageMock ? { sendMessage: sendMessageMock } : {}),
     });
 
-    const { unmount } = render(
-      <App
-        testBridge={makeTestBridge(false)}
-        initialState={{
-          active_tab: 'connections',
-          currency: 'USD',
-          connections,
-        }}
-      />,
-    );
-    expect(screen.queryByRole('button', { name: 'Browser Sync for Ally Bank' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Sync US/i }));
-    await waitFor(() => {
-      expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
     });
-    expect(
-      within(screen.getByTestId('sync-status-drawer')).queryByRole('button', {
+
+    try {
+      const globalBridge = makeTestBridge(false);
+      const { unmount } = render(
+        <App
+          testBridge={globalBridge}
+          initialState={{
+            active_tab: 'connections',
+            currency: 'USD',
+            connections,
+          }}
+        />,
+      );
+      // In global view (canMessage=false), the table row renders Browser Sync and opens the inline /browser helper
+      const tableBrowserBtn = within(screen.getByRole('table')).getByRole('button', {
         name: 'Browser Sync for Ally Bank',
-      }),
-    ).not.toBeInTheDocument();
-    unmount();
+      });
+      fireEvent.click(tableBrowserBtn);
+
+      const helper = screen.getByTestId('sync-helper-panel');
+      expect(helper).toHaveTextContent(/Verify US VPN first/i);
+      const cmdBox = within(helper).getByLabelText('/browser sync command') as HTMLTextAreaElement;
+      expect(cmdBox.value.startsWith('/browser ')).toBe(true);
+      expect(cmdBox.value).toContain('institution_id: ally_bank');
+
+      fireEvent.click(within(helper).getByRole('button', { name: /Copy \/browser Command/i }));
+      await waitFor(() => {
+        expect(within(helper).getByRole('status')).toHaveTextContent(/Copied \/browser sync command to clipboard/i);
+      });
+      expect(writeTextMock).toHaveBeenCalledWith(cmdBox.value);
+
+      // Sandbox clipboard rejection falls back cleanly to manual copy guidance
+      writeTextMock.mockRejectedValueOnce(new Error('Clipboard blocked'));
+      fireEvent.click(within(helper).getByRole('button', { name: /Copy \/browser Command/i }));
+      await waitFor(() => {
+        expect(within(helper).getByRole('status')).toHaveTextContent(/Clipboard restricted in sandbox/i);
+      });
+
+      fireEvent.click(within(helper).getByRole('button', { name: /Open Portal/i }));
+      expect(globalBridge.openLink).toHaveBeenCalledWith('https://secure.ally.com');
+
+      // Escape closes helper and restores focus to row button
+      fireEvent.keyDown(helper, { key: 'Escape' });
+      await waitFor(() => {
+        expect(screen.queryByTestId('sync-helper-panel')).not.toBeInTheDocument();
+      });
+      expect(document.activeElement).toBe(tableBrowserBtn);
+
+      // SyncStatusDrawer still hides Browser Sync when canMessage=false
+      fireEvent.click(screen.getByRole('button', { name: /Sync US/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+      });
+      expect(
+        within(screen.getByTestId('sync-status-drawer')).queryByRole('button', {
+          name: 'Browser Sync for Ally Bank',
+        }),
+      ).not.toBeInTheDocument();
+      unmount();
+
+      // canOpenLinks=false hides Open Portal in helper, and undefined navigator.clipboard falls back cleanly
+      delete (navigator as { clipboard?: unknown }).clipboard;
+      const noLinkBridge: HostBridge = { ...makeTestBridge(false), canOpenLinks: false };
+      const { unmount: unmountNoLink } = render(
+        <App
+          testBridge={noLinkBridge}
+          initialState={{
+            active_tab: 'connections',
+            currency: 'USD',
+            connections,
+          }}
+        />,
+      );
+      fireEvent.click(
+        within(screen.getByRole('table', { name: 'Linked Financial Institutions' })).getByRole('button', {
+          name: 'Browser Sync for Ally Bank',
+        }),
+      );
+      const noLinkHelper = screen.getByTestId('sync-helper-panel');
+      expect(within(noLinkHelper).queryByRole('button', { name: /Open Portal/i })).not.toBeInTheDocument();
+      fireEvent.click(within(noLinkHelper).getByRole('button', { name: /Copy \/browser Command/i }));
+      await waitFor(() => {
+        expect(within(noLinkHelper).getByRole('status')).toHaveTextContent(/Clipboard restricted in sandbox/i);
+      });
+      unmountNoLink();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
 
     const failingBridge = makeTestBridge(
       true,
@@ -1640,7 +1731,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
           last_sync_status: null,
           last_sync_error: null,
           consent_expires_at: null,
-          portal_url: 'https://secure.ally.com',
+          portal_url: ' https://secure.ally.com ',
           config_json: '{}',
           accounts_count: 0,
           is_fresh_24h: false,
@@ -1812,7 +1903,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     expect(sendMessage).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
     await waitFor(() => {
-      expect(screen.getByText(/DEMO MODE/i)).toBeInTheDocument();
+      expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
     });
     await act(async () => {
       resolveSend();
@@ -1891,5 +1982,742 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     expect(drawer).toHaveAttribute('data-sync-tone', 'ok');
     expect(within(drawer).getByText('Daily Market Prices, FX & Benchmarks')).toBeInTheDocument();
     expect(within(drawer).getByText(/fell back to last known price 111\.4400 USD/i)).toBeInTheDocument();
+  });
+
+  it('syncs an individual automated institution row via sync_sources(institution_ids), honors Force, gates concurrent syncs, and restores focus', async () => {
+    let resolveFirstSync!: (value: Record<string, unknown>) => void;
+    const syncCalls: Array<Record<string, unknown>> = [];
+
+    const bridge = makeBridge(async (name, args) => {
+      if (name === 'sync_sources') {
+        syncCalls.push(args);
+        if (syncCalls.length === 1) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            resolveFirstSync = resolve;
+          });
+        }
+        return {
+          scope_type: 'institution',
+          scope_value: 'schwab_us',
+          detected_ip_country: 'US',
+          overall_status: 'ok',
+          results: [
+            {
+              institution_id: 'schwab_us',
+              status: 'ok',
+              accounts_updated: 1,
+              holdings_updated: 4,
+              transactions_added: 0,
+              documents_ingested: 0,
+              warnings: [],
+              error: null,
+              synced_at: '2026-12-01T20:05:00Z',
+            },
+          ],
+        };
+      }
+      if (name === 'app_get_dashboard_state') {
+        return {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          net_worth: SAMPLE_NET_WORTH,
+          connections: makeConnections(),
+        };
+      }
+      return {};
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: makeConnections(),
+        }}
+      />,
+    );
+
+    const table = screen.getByRole('table', { name: 'Linked Financial Institutions' });
+    const ibkrBtn = within(table).getByRole('button', { name: 'Sync Interactive Brokers US' });
+    const schwabBtn = within(table).getByRole('button', { name: 'Sync Charles Schwab US' });
+    const disabledBtn = within(table).getByRole('button', { name: 'Sync Disabled Broker' });
+    const syncUsBtn = screen.getByRole('button', { name: /Sync US \(United States\)/i });
+
+    expect(ibkrBtn).toBeEnabled();
+    expect(schwabBtn).toBeEnabled();
+    expect(disabledBtn).toBeDisabled();
+
+    fireEvent.click(ibkrBtn);
+    // Rapid second click while in-flight is ignored by pendingSyncCountRef guard
+    fireEvent.click(ibkrBtn);
+    expect(syncCalls).toEqual([{ institution_ids: ['ibkr_us'], force: false }]);
+
+    const drawer = screen.getByTestId('sync-status-drawer');
+    expect(drawer).toHaveAttribute('data-sync-phase', 'running');
+    expect(within(drawer).getByText('Syncing Interactive Brokers US')).toBeInTheDocument();
+    expect(within(drawer).getByText('US · ibkr_flex')).toBeInTheDocument();
+    expect(ibkrBtn).toBeDisabled();
+    expect(ibkrBtn).toHaveAttribute('aria-busy', 'true');
+    expect(schwabBtn).toBeDisabled();
+    expect(syncUsBtn).toBeDisabled();
+    expect(syncUsBtn).not.toHaveAttribute('aria-busy');
+    expect(syncUsBtn).toHaveTextContent('Sync US (United States)');
+    expect(syncUsBtn).toHaveAttribute('title', 'Waiting for the current sync request to finish.');
+    expect(screen.queryByText(/Waiting for the previous sync request to finish/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirstSync({
+        scope_type: 'institution',
+        scope_value: 'ibkr_us',
+        detected_ip_country: 'US',
+        overall_status: 'ok',
+        results: [
+          {
+            institution_id: 'ibkr_us',
+            status: 'ok',
+            accounts_updated: 2,
+            holdings_updated: 10,
+            transactions_added: 1,
+            documents_ingested: 0,
+            warnings: [],
+            error: null,
+            synced_at: '2026-12-01T20:01:00Z',
+          },
+        ],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(drawer).toHaveAttribute('data-sync-phase', 'completed');
+    expect(drawer).toHaveAttribute('data-sync-tone', 'ok');
+    expect(within(drawer).getByText('Sync Interactive Brokers US complete')).toBeInTheDocument();
+    expect(ibkrBtn).toBeEnabled();
+    expect(schwabBtn).toBeEnabled();
+
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Dismiss sync status' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(ibkrBtn);
+
+    // Force refresh checkbox applies to per-row Sync as well
+    fireEvent.click(screen.getByLabelText(/Force refresh/i));
+    fireEvent.click(schwabBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+    });
+    expect(syncCalls[1]).toEqual({ institution_ids: ['schwab_us'], force: true });
+    expect(within(screen.getByTestId('sync-status-drawer')).getByText('Force')).toBeInTheDocument();
+  });
+
+  it('supports gdrive_folder row Sync (with double-click guard and global helper) and omits Sync on manual/sheets_bootstrap/teller rows', async () => {
+    let resolveDriveMsg!: () => void;
+    const sendMessage = vi.fn<(text: string) => Promise<void>>(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDriveMsg = resolve;
+        }),
+    );
+
+    const mixedConnections = makeConnections({
+      institutions: [
+        {
+          id: 'statement_imports',
+          name: 'Statement Imports (Drive / Local)',
+          connector_type: 'gdrive_folder',
+          country_group: 'GLOBAL',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'pending',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+        {
+          id: 'manual_acct',
+          name: 'Manual Account',
+          connector_type: 'manual',
+          country_group: 'GLOBAL',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'ok',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          is_fresh_24h: true,
+          has_credentials: true,
+        },
+        {
+          id: 'sheets_legacy',
+          name: 'Sheets Bootstrap',
+          connector_type: 'sheets_bootstrap',
+          country_group: 'GLOBAL',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'ok',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          is_fresh_24h: true,
+          has_credentials: true,
+        },
+        {
+          id: 'legacy_teller',
+          name: 'Legacy Teller Bank',
+          connector_type: 'teller',
+          country_group: 'US',
+          require_vpn_match: true,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: 'error',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: {},
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    });
+
+    const { unmount } = render(
+      <App
+        testBridge={{ ...makeBridge(), canMessage: true, sendMessage }}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          connections: mixedConnections,
+        }}
+      />,
+    );
+
+    const table = screen.getByRole('table', { name: 'Linked Financial Institutions' });
+    expect(within(table).queryByRole('button', { name: /Sync Manual Account/i })).not.toBeInTheDocument();
+    expect(within(table).queryByRole('button', { name: /Sync Sheets Bootstrap/i })).not.toBeInTheDocument();
+    expect(within(table).queryByRole('button', { name: /Sync Legacy Teller Bank/i })).not.toBeInTheDocument();
+
+    const driveRowBtn = within(table).getByRole('button', { name: 'Sync Statement Imports (Drive / Local)' });
+    fireEvent.click(driveRowBtn);
+    fireEvent.click(driveRowBtn);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage.mock.calls[0][0]).toContain('gdrive readonly');
+    expect(driveRowBtn).toHaveAttribute('aria-busy', 'true');
+    expect(driveRowBtn).toHaveAttribute('aria-disabled', 'true');
+
+    await act(async () => {
+      resolveDriveMsg();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/Requested Google Drive statement sync in chat/i)).toBeInTheDocument();
+    });
+    unmount();
+
+    // Global mode (canMessage=false): clicking gdrive_folder Sync opens inline copyable Drive command helper
+    render(
+      <App
+        testBridge={{ ...makeBridge(), canMessage: false }}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          connections: mixedConnections,
+        }}
+      />,
+    );
+    const globalDriveBtn = within(
+      screen.getByRole('table', { name: 'Linked Financial Institutions' }),
+    ).getByRole('button', { name: 'Sync Statement Imports (Drive / Local)' });
+    fireEvent.click(globalDriveBtn);
+    const helper = screen.getByTestId('sync-helper-panel');
+    expect((within(helper).getByLabelText('Google Drive sync command') as HTMLTextAreaElement).value).toContain(
+      'gdrive readonly',
+    );
+    fireEvent.click(within(helper).getByRole('button', { name: /Close sync command helper/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('sync-helper-panel')).not.toBeInTheDocument();
+    });
+  });
+
+  it('normalizes connector_type in getRowSyncMode, auto-closes sync helper on disable/delete/mode-switch, guards Drive chat errors/mode-switch, and renders institution drawer headlines', async () => {
+    // 1. getRowSyncMode handles case & whitespace normalization
+    expect(getRowSyncMode(' Browser_Fallback ')).toBe('browser');
+    expect(getRowSyncMode('GDRIVE_FOLDER')).toBe('gdrive');
+    expect(getRowSyncMode(' MANUAL ')).toBe('none');
+    expect(getRowSyncMode('Sheets_Bootstrap')).toBe('none');
+    expect(getRowSyncMode('TELLER')).toBe('none');
+    expect(getRowSyncMode(' IBKR_FLEX ')).toBe('automated');
+
+    // 2. SyncStatusDrawer institution-scope headlines & empty states
+    const { rerender, unmount: unmountDrawer } = render(
+      <SyncStatusDrawer
+        session={makeSession({
+          scopeType: 'institution',
+          institutionId: 'ibkr_us',
+          institutionName: 'IBKR US',
+          phase: 'running',
+          targets: [],
+          results: [],
+        })}
+        expanded={true}
+        institutionNames={{ ibkr_us: 'IBKR US' }}
+        onToggleExpanded={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Syncing IBKR US')).toBeInTheDocument();
+    expect(screen.getByText('Checking enabled source…')).toBeInTheDocument();
+    expect(screen.getByText('No enabled institution matched IBKR US.')).toBeInTheDocument();
+
+    rerender(
+      <SyncStatusDrawer
+        session={makeSession({
+          scopeType: 'institution',
+          institutionId: 'schwab_us',
+          institutionName: 'Charles Schwab US',
+          results: [
+            {
+              institution_id: 'schwab_us',
+              status: 'skipped_fresh',
+              accounts_updated: 0,
+              holdings_updated: 0,
+              transactions_added: 0,
+              documents_ingested: 0,
+              warnings: ['Fresh'],
+              error: null,
+              synced_at: '2026-12-01T20:00:00Z',
+            },
+          ],
+        })}
+        expanded={true}
+        institutionNames={{ schwab_us: 'Charles Schwab US' }}
+        onToggleExpanded={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Sync Charles Schwab US — fresh (<24h)')).toBeInTheDocument();
+
+    rerender(
+      <SyncStatusDrawer
+        session={makeSession({
+          scopeType: 'institution',
+          institutionId: 'ally_bank',
+          institutionName: 'Ally Bank',
+          results: [
+            {
+              institution_id: 'ally_bank',
+              status: 'needs_consent',
+              accounts_updated: 0,
+              holdings_updated: 0,
+              transactions_added: 0,
+              documents_ingested: 0,
+              warnings: ["Connector driver 'browser_fallback' is not yet active in this phase."],
+              error: null,
+              synced_at: '',
+            },
+          ],
+        })}
+        expanded={true}
+        institutionNames={{ ally_bank: 'Ally Bank' }}
+        institutionConnectors={{ ally_bank: 'browser_fallback' }}
+        onToggleExpanded={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Sync Ally Bank — manual / portal source')).toBeInTheDocument();
+
+    rerender(
+      <SyncStatusDrawer
+        session={makeSession({
+          scopeType: 'institution',
+          institutionId: 'ibkr_us',
+          institutionName: null,
+          overallStatus: 'blocked_vpn',
+          results: [
+            {
+              institution_id: 'ibkr_us',
+              status: 'vpn_mismatch',
+              accounts_updated: 0,
+              holdings_updated: 0,
+              transactions_added: 0,
+              documents_ingested: 0,
+              warnings: [],
+              error: 'VPN mismatch',
+              synced_at: '',
+            },
+          ],
+        })}
+        expanded={true}
+        institutionNames={{}}
+        onToggleExpanded={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Sync ibkr_us blocked by VPN')).toBeInTheDocument();
+
+    rerender(
+      <SyncStatusDrawer
+        session={makeSession({
+          scopeType: 'institution',
+          institutionId: 'ibkr_us',
+          institutionName: 'IBKR US',
+          phase: 'error',
+          errorMessage: 'Connection refused',
+          results: [],
+        })}
+        expanded={true}
+        institutionNames={{ ibkr_us: 'IBKR US' }}
+        onToggleExpanded={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Sync IBKR US failed')).toBeInTheDocument();
+    expect(screen.getByTestId('sync-error-detail')).toHaveTextContent('Connection refused');
+
+    rerender(
+      <SyncStatusDrawer
+        session={makeSession({
+          scopeType: 'institution',
+          institutionId: 'ibkr_us',
+          institutionName: 'IBKR US',
+          results: [],
+        })}
+        expanded={true}
+        institutionNames={{ ibkr_us: 'IBKR US' }}
+        onToggleExpanded={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('No enabled institution matched IBKR US.')).toBeInTheDocument();
+    unmountDrawer();
+
+    // 3. Auto-close sync-helper-panel on disable, delete, and Live<->Demo mode switch (canMessage=false)
+    let allyEnabled = true;
+    let portalDeleted = false;
+    let currentMode: 'live' | 'demo' = 'live';
+    const buildHelperConnections = (mode: 'live' | 'demo') =>
+      makeConnections({
+        data_mode: mode,
+        institutions: [
+          ...(portalDeleted
+            ? []
+            : [
+                {
+                  id: 'ally_bank',
+                  name: 'Ally Bank',
+                  connector_type: 'browser_fallback',
+                  country_group: 'US',
+                  require_vpn_match: false,
+                  enabled: allyEnabled,
+                  sync_cadence_hours: 24,
+                  last_synced_at: null,
+                  last_sync_status: null,
+                  last_sync_error: null,
+                  consent_expires_at: null,
+                  portal_url: 'https://user:secret@bad.example.com',
+                  config: {},
+                  is_fresh_24h: false,
+                  has_credentials: false,
+                },
+              ]),
+          {
+            id: 'drive_global',
+            name: 'Drive Statements',
+            connector_type: 'gdrive_folder',
+            country_group: 'GLOBAL',
+            require_vpn_match: false,
+            enabled: true,
+            sync_cadence_hours: 24,
+            last_synced_at: null,
+            last_sync_status: null,
+            last_sync_error: null,
+            consent_expires_at: null,
+            portal_url: null,
+            config: {},
+            is_fresh_24h: false,
+            has_credentials: false,
+          },
+        ],
+      });
+
+    const helperBridge: HostBridge = {
+      ...makeBridge(async (name, args) => {
+        if (name === 'app_toggle_institution' && args.institution_id === 'ally_bank') {
+          allyEnabled = Boolean(args.enabled);
+          return { status: 'updated' };
+        }
+        if (name === 'app_delete_institution' && args.institution_id === 'ally_bank') {
+          portalDeleted = true;
+          return { status: 'deleted', deleted_accounts: 0 };
+        }
+        if (name === 'load_demo_data') {
+          currentMode = 'demo';
+          return { status: 'ok', data_mode: 'demo' };
+        }
+        if (name === 'app_get_dashboard_state') {
+          return {
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            data_mode: currentMode,
+            net_worth: SAMPLE_NET_WORTH,
+            connections: buildHelperConnections(currentMode),
+          };
+        }
+        return {};
+      }),
+      canMessage: false,
+    };
+
+    const { unmount } = render(
+      <App
+        testBridge={helperBridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: buildHelperConnections('live'),
+        }}
+      />,
+    );
+
+    const helperTable = screen.getByRole('table', { name: 'Linked Financial Institutions' });
+    fireEvent.click(within(helperTable).getByRole('button', { name: 'Browser Sync for Ally Bank' }));
+    const openHelper = screen.getByTestId('sync-helper-panel');
+    // Embedded-credential portal_url is suppressed from both prompt and Open Portal button, and require_vpn_match=false hides VPN badge
+    expect(openHelper).not.toHaveTextContent(/Verify .* VPN first/i);
+    expect(within(openHelper).queryByRole('button', { name: /Open Portal/i })).not.toBeInTheDocument();
+    expect((within(openHelper).getByLabelText('/browser sync command') as HTMLTextAreaElement).value).not.toContain(
+      'user:secret',
+    );
+
+    // Disable institution -> helper auto-closes
+    const allyRow = within(helperTable).getByText('Ally Bank').closest('tr')!;
+    fireEvent.click(within(allyRow).getByRole('button', { name: 'Disable' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('sync-helper-panel')).not.toBeInTheDocument();
+    });
+
+    // Re-enable -> open helper -> click Delete -> helper closes cleanly
+    fireEvent.click(within(allyRow).getByRole('button', { name: 'Enable' }));
+    await waitFor(() => {
+      expect(within(helperTable).getByRole('button', { name: 'Browser Sync for Ally Bank' })).toBeEnabled();
+    });
+    fireEvent.click(within(helperTable).getByRole('button', { name: 'Browser Sync for Ally Bank' }));
+    expect(screen.getByTestId('sync-helper-panel')).toBeInTheDocument();
+    fireEvent.click(within(helperTable).getByRole('button', { name: 'Delete Ally Bank' }));
+    expect(screen.queryByTestId('sync-helper-panel')).not.toBeInTheDocument();
+
+    // Open gdrive helper -> Copy Sync Command with mocked clipboard -> switch Live -> Demo -> helper auto-closes
+    const origClip = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const gdriveWriteMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: gdriveWriteMock },
+    });
+    try {
+      fireEvent.click(within(helperTable).getByRole('button', { name: 'Sync Drive Statements' }));
+      expect(screen.getByTestId('sync-helper-panel')).toBeInTheDocument();
+      fireEvent.click(within(screen.getByTestId('sync-helper-panel')).getByRole('button', { name: 'Copy Sync Command' }));
+      await waitFor(() => {
+        expect(within(screen.getByTestId('sync-helper-panel')).getByRole('status')).toHaveTextContent(
+          /Copied Drive sync command to clipboard/i,
+        );
+      });
+    } finally {
+      if (origClip) {
+        Object.defineProperty(navigator, 'clipboard', origClip);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
+      expect(screen.queryByTestId('sync-helper-panel')).not.toBeInTheDocument();
+    });
+    unmount();
+
+    // 3b. Permissions Policy clipboardPolicyBlocked, execCommand('copy') fallback, and stale async clipboard cancellation
+    const origClip2 = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const origPermPolicy = Object.getOwnPropertyDescriptor(document, 'permissionsPolicy');
+    const origExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    let resolveDeferredCopy!: () => void;
+    let rejectDeferredCopy!: (err: Error) => void;
+    const policyWriteMock = vi.fn(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          resolveDeferredCopy = resolve;
+          rejectDeferredCopy = reject;
+        }),
+    );
+    const allowsFeatureMock = vi.fn((feature: string) => feature !== 'clipboard-write');
+    const execCommandMock = vi.fn(() => true);
+
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: policyWriteMock },
+    });
+    Object.defineProperty(document, 'permissionsPolicy', {
+      configurable: true,
+      value: { allowsFeature: allowsFeatureMock },
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommandMock,
+    });
+
+    try {
+      const { unmount: unmountPolicy } = render(
+        <App
+          testBridge={helperBridge}
+          initialState={{
+            active_tab: 'connections',
+            currency: 'USD',
+            data_mode: 'live',
+            connections: buildHelperConnections('live'),
+          }}
+        />,
+      );
+      const policyTable = screen.getByRole('table', { name: 'Linked Financial Institutions' });
+      fireEvent.click(within(policyTable).getByRole('button', { name: 'Sync Drive Statements' }));
+      const policyHelper = screen.getByTestId('sync-helper-panel');
+
+      // When permissionsPolicy blocks clipboard-write, navigator.clipboard.writeText is NOT called and execCommand('copy') succeeds
+      fireEvent.click(within(policyHelper).getByRole('button', { name: 'Copy Sync Command' }));
+      await waitFor(() => {
+        expect(within(policyHelper).getByRole('status')).toHaveTextContent(/Copied Drive sync command to clipboard/i);
+      });
+      expect(allowsFeatureMock).toHaveBeenCalledWith('clipboard-write');
+      expect(policyWriteMock).not.toHaveBeenCalled();
+      expect(execCommandMock).toHaveBeenCalledWith('copy');
+
+      // When execCommand returns false under blocked policy, falls back cleanly to sandbox notice
+      execCommandMock.mockReturnValueOnce(false);
+      fireEvent.click(within(policyHelper).getByRole('button', { name: 'Copy Sync Command' }));
+      await waitFor(() => {
+        expect(within(policyHelper).getByRole('status')).toHaveTextContent(/Clipboard restricted in sandbox/i);
+      });
+
+      // When policy allows clipboard-write, writeText rejects, and execCommand succeeds -> surfaces Copied!
+      allowsFeatureMock.mockReturnValue(true);
+      policyWriteMock.mockRejectedValueOnce(new Error('denied'));
+      execCommandMock.mockReturnValueOnce(true);
+      fireEvent.click(within(policyHelper).getByRole('button', { name: 'Copy Sync Command' }));
+      await waitFor(() => {
+        expect(within(policyHelper).getByRole('status')).toHaveTextContent(/Copied Drive sync command to clipboard/i);
+      });
+
+      // When writeText is pending and user closes helper, late resolution is ignored via syncHelperCopySeqRef
+      fireEvent.click(within(policyHelper).getByRole('button', { name: 'Copy Sync Command' }));
+      expect(policyWriteMock).toHaveBeenCalledTimes(2);
+      fireEvent.click(within(policyHelper).getByRole('button', { name: 'Close sync command helper' }));
+      expect(screen.queryByTestId('sync-helper-panel')).not.toBeInTheDocument();
+      await act(async () => {
+        resolveDeferredCopy();
+        await Promise.resolve();
+      });
+      fireEvent.click(within(policyTable).getByRole('button', { name: 'Sync Drive Statements' }));
+      expect(within(screen.getByTestId('sync-helper-panel')).getByRole('status')).toBeEmptyDOMElement();
+
+      // When writeText is pending, user closes & reopens helper, and stale writeText rejects -> must NOT run execCommand or mutate status
+      execCommandMock.mockClear();
+      fireEvent.click(within(screen.getByTestId('sync-helper-panel')).getByRole('button', { name: 'Copy Sync Command' }));
+      expect(policyWriteMock).toHaveBeenCalledTimes(3);
+      fireEvent.click(within(screen.getByTestId('sync-helper-panel')).getByRole('button', { name: 'Close sync command helper' }));
+      fireEvent.click(within(policyTable).getByRole('button', { name: 'Sync Drive Statements' }));
+      await act(async () => {
+        rejectDeferredCopy(new Error('late clipboard failure'));
+        await Promise.resolve();
+      });
+      expect(execCommandMock).not.toHaveBeenCalled();
+      expect(within(screen.getByTestId('sync-helper-panel')).getByRole('status')).toBeEmptyDOMElement();
+      unmountPolicy();
+    } finally {
+      if (origClip2) Object.defineProperty(navigator, 'clipboard', origClip2);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+      if (origPermPolicy) Object.defineProperty(document, 'permissionsPolicy', origPermPolicy);
+      else delete (document as { permissionsPolicy?: unknown }).permissionsPolicy;
+      if (origExecCommand) Object.defineProperty(document, 'execCommand', origExecCommand);
+      else delete (document as { execCommand?: unknown }).execCommand;
+    }
+
+    // 4. Drive chat error surfacing and late live->demo cancellation
+    let driveShouldReject = true;
+    let resolveLateDrive!: () => void;
+    let driveMode: 'live' | 'demo' = 'live';
+    const driveSendMock = vi.fn<(text: string) => Promise<void>>(() => {
+      if (driveShouldReject) {
+        return Promise.reject(new Error('chat offline'));
+      }
+      return new Promise<void>((resolve) => {
+        resolveLateDrive = resolve;
+      });
+    });
+
+    render(
+      <App
+        testBridge={{
+          ...makeBridge(async (name) => {
+            if (name === 'load_demo_data') {
+              driveMode = 'demo';
+              return { status: 'ok', data_mode: 'demo' };
+            }
+            if (name === 'app_get_dashboard_state') {
+              return {
+                server_api_version: EXPECTED_SERVER_API_VERSION,
+                server_app_tools: [...REQUIRED_APP_TOOLS],
+                data_mode: driveMode,
+                net_worth: SAMPLE_NET_WORTH,
+                connections: buildHelperConnections(driveMode),
+              };
+            }
+            return {};
+          }),
+          canMessage: true,
+          sendMessage: driveSendMock,
+        }}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: buildHelperConnections('live'),
+        }}
+      />,
+    );
+
+    const driveBtn = within(
+      screen.getByRole('table', { name: 'Linked Financial Institutions' }),
+    ).getByRole('button', { name: 'Sync Drive Statements' });
+    fireEvent.click(driveBtn);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not trigger chat sync: chat offline/i);
+    });
+
+    // Late resolution after live->demo mode switch drops feedback
+    driveShouldReject = false;
+    fireEvent.click(driveBtn);
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
+    });
+    await act(async () => {
+      resolveLateDrive();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Requested Google Drive statement sync in chat/i)).not.toBeInTheDocument();
   });
 });

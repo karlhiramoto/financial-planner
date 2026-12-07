@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   CheckCircle2,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -22,13 +23,21 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ConnectionsPayload, CredentialChecklistItem, HostBridge, InstitutionItem } from '../types';
+import {
+  ConnectionsPayload,
+  CredentialChecklistItem,
+  HostBridge,
+  InstitutionItem,
+  isSafeHttpUrl,
+} from '../types';
 import { BackupRestoreCard } from './BackupRestoreCard';
 import {
   CONNECTOR_TYPE_OPTIONS,
   GuideSegment,
   KeyringShortcut,
   RESERVED_SHARED_SLUGS,
+  buildBrowserSyncPrompt,
+  buildDriveSyncPrompt,
   getInstitutionLinkingGuide,
   normalizeInstitutionSlugPreview,
   resolveKeyringShortcutSlug,
@@ -52,6 +61,17 @@ const PEM_END_LINE_RE = /^-----END ([A-Z0-9][A-Z0-9 .-]*)-----$/;
 const PEM_PROC_TYPE_ENCRYPTED_RE = /^Proc-Type:\s*4,\s*ENCRYPTED\b/i;
 const CUSTOM_FIELD_OPTION = '__custom__';
 const NON_ASPSP_COUNTRY_GROUPS = new Set(['EU', 'US', 'GLOBAL']);
+const NON_SYNCABLE_CONNECTOR_TYPES = new Set(['manual', 'sheets_bootstrap', 'teller']);
+
+export type RowSyncMode = 'automated' | 'browser' | 'gdrive' | 'none';
+
+export function getRowSyncMode(connectorType: string): RowSyncMode {
+  const normalized = connectorType.trim().toLowerCase();
+  if (normalized === 'browser_fallback') return 'browser';
+  if (normalized === 'gdrive_folder') return 'gdrive';
+  if (NON_SYNCABLE_CONNECTOR_TYPES.has(normalized)) return 'none';
+  return 'automated';
+}
 
 const CREDENTIAL_FIELD_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'token', label: 'token (API / Flex Token)' },
@@ -206,12 +226,18 @@ interface Props {
   canSync: boolean;
   syncPending: boolean;
   syncingCountry: string | null;
+  syncingInstitutionId?: string | null;
   browserSyncPendingId?: string | null;
   onStartBrowserSync?: (
     institutionId: string,
   ) => Promise<{ ok: boolean; name?: string; error?: string; ignored?: boolean }>;
   onSyncCountry: (
     country: string,
+    force: boolean,
+    triggerEl?: HTMLButtonElement | null,
+  ) => Promise<void>;
+  onSyncInstitution?: (
+    institutionId: string,
     force: boolean,
     triggerEl?: HTMLButtonElement | null,
   ) => Promise<void>;
@@ -227,9 +253,11 @@ export const ConnectionsTab: React.FC<Props> = ({
   canSync,
   syncPending,
   syncingCountry,
+  syncingInstitutionId = null,
   browserSyncPendingId = null,
   onStartBrowserSync,
   onSyncCountry,
+  onSyncInstitution,
   onRefresh,
   onBackupImported,
   onLoadDemo,
@@ -373,6 +401,22 @@ export const ConnectionsTab: React.FC<Props> = ({
   const plaidPanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const plaidTriggerRef = useRef<HTMLButtonElement | null>(null);
 
+  // Inline /browser & Drive sync command helper state (used in global view when canMessage is false)
+  const [syncHelperTarget, setSyncHelperTarget] = useState<{
+    inst: InstitutionItem;
+    mode: 'browser' | 'gdrive';
+  } | null>(null);
+  const [syncHelperCopyNotice, setSyncHelperCopyNotice] = useState<string | null>(null);
+  const syncHelperHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const syncHelperTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const syncHelperTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const syncHelperCopySeqRef = useRef(0);
+  const [driveSyncPending, setDriveSyncPending] = useState(false);
+  const driveSyncPendingRef = useRef(false);
+  const driveSyncSeqRef = useRef(0);
+  const dataModeRef = useRef<'demo' | 'live'>(connections?.data_mode ?? 'live');
+  dataModeRef.current = connections?.data_mode ?? 'live';
+
   // OS Keyring secret form state (goes directly via app-only tool, never via LLM)
   const [credInst, setCredInst] = useState('');
   const [credFieldMode, setCredFieldMode] = useState('token');
@@ -400,6 +444,13 @@ export const ConnectionsTab: React.FC<Props> = ({
   const credValueInputId = useId();
   const credStatusId = useId();
   const credErrorId = useId();
+
+  const resetSyncHelperState = () => {
+    syncHelperCopySeqRef.current += 1;
+    setSyncHelperTarget(null);
+    setSyncHelperCopyNotice(null);
+    syncHelperTriggerRef.current = null;
+  };
 
   useEffect(() => {
     setShowCredSecret(false);
@@ -446,7 +497,25 @@ export const ConnectionsTab: React.FC<Props> = ({
     setPlaidManualToken('');
     setPlaidFeedback(null);
     plaidTriggerRef.current = null;
+    resetSyncHelperState();
+    driveSyncSeqRef.current += 1;
+    driveSyncPendingRef.current = false;
+    setDriveSyncPending(false);
   }, [connections?.data_mode]);
+
+  const activeSyncHelperInst = useMemo(() => {
+    if (!syncHelperTarget || !connections) return null;
+    const live = connections.institutions.find((i) => i.id === syncHelperTarget.inst.id);
+    if (!live || !live.enabled) return null;
+    if (getRowSyncMode(live.connector_type) !== syncHelperTarget.mode) return null;
+    return live;
+  }, [connections, syncHelperTarget]);
+
+  useEffect(() => {
+    if (syncHelperTarget && !activeSyncHelperInst) {
+      resetSyncHelperState();
+    }
+  }, [syncHelperTarget, activeSyncHelperInst]);
 
   const activePlaidTargetInst = useMemo(() => {
     if (!plaidTargetInst || !connections) return null;
@@ -534,6 +603,12 @@ export const ConnectionsTab: React.FC<Props> = ({
   const runCountrySync = async (country: string, triggerEl: HTMLButtonElement | null) => {
     setFeedback(null);
     await onSyncCountry(country, forceSync, triggerEl);
+  };
+
+  const runInstitutionSync = async (institutionId: string, triggerEl: HTMLButtonElement | null) => {
+    if (!onSyncInstitution) return;
+    setFeedback(null);
+    await onSyncInstitution(institutionId, forceSync, triggerEl);
   };
 
   const handleAddDriveFolder = async (e: React.FormEvent) => {
@@ -663,6 +738,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setAuthAvailableAspsps([]);
     resetRobinhoodAuthState();
     resetPlaidLinkState();
+    resetSyncHelperState();
     setFeedback(null);
     guideLinkSeqRef.current += 1;
     setGuideLinkError(null);
@@ -829,6 +905,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setAuthTargetInst(null);
     resetRobinhoodAuthState();
     resetPlaidLinkState();
+    resetSyncHelperState();
     queueMicrotask(() => deletePanelHeadingRef.current?.focus());
   };
 
@@ -948,6 +1025,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setConfirmDeleteInst(null);
     resetRobinhoodAuthState();
     resetPlaidLinkState();
+    resetSyncHelperState();
     queueMicrotask(() => authPanelHeadingRef.current?.focus());
   };
 
@@ -1125,6 +1203,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setCompletingAuth(false);
     setAuthTargetInst(null);
     resetPlaidLinkState();
+    resetSyncHelperState();
     queueMicrotask(() => rhAuthPanelHeadingRef.current?.focus());
   };
 
@@ -1258,6 +1337,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setCompletingAuth(false);
     setAuthTargetInst(null);
     resetRobinhoodAuthState();
+    resetSyncHelperState();
     queueMicrotask(() => plaidPanelHeadingRef.current?.focus());
   };
 
@@ -1840,14 +1920,116 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const handleTriggerDriveSyncChat = async () => {
-    if (!bridge.canMessage) return;
+    if (!bridge.canMessage || driveSyncPendingRef.current) return;
+    const seq = ++driveSyncSeqRef.current;
+    const startMode = dataModeRef.current;
+    driveSyncPendingRef.current = true;
+    setDriveSyncPending(true);
+    setFeedback(null);
     try {
-      await bridge.sendMessage(
-        'Sync new financial statements from my linked Google Drive folders using `gdrive readonly` and ingest them into my local ledger.',
-      );
+      await bridge.sendMessage(buildDriveSyncPrompt());
+      if (!mountedRef.current || driveSyncSeqRef.current !== seq || dataModeRef.current !== startMode) return;
+      setFeedback({
+        kind: 'status',
+        text: 'Requested Google Drive statement sync in chat.',
+      });
     } catch (err) {
+      if (!mountedRef.current || driveSyncSeqRef.current !== seq || dataModeRef.current !== startMode) return;
       setFeedback({ kind: 'error', text: `Could not trigger chat sync: ${errMsg(err)}` });
+    } finally {
+      if (driveSyncSeqRef.current === seq) {
+        driveSyncPendingRef.current = false;
+        if (mountedRef.current) setDriveSyncPending(false);
+      }
     }
+  };
+
+  const openSyncHelper = (
+    inst: InstitutionItem,
+    mode: 'browser' | 'gdrive',
+    triggerEl: HTMLButtonElement | null,
+  ) => {
+    syncHelperTriggerRef.current = triggerEl;
+    syncHelperCopySeqRef.current += 1;
+    setSyncHelperCopyNotice(null);
+    setSyncHelperTarget({ inst, mode });
+    setConfirmDeleteInst(null);
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    resetRobinhoodAuthState();
+    resetPlaidLinkState();
+    queueMicrotask(() => syncHelperHeadingRef.current?.focus());
+  };
+
+  const closeSyncHelper = () => {
+    const triggerToRestore = syncHelperTriggerRef.current;
+    resetSyncHelperState();
+    queueMicrotask(() => {
+      if (triggerToRestore && triggerToRestore.isConnected && !triggerToRestore.disabled) {
+        triggerToRestore.focus();
+      }
+    });
+  };
+
+  const handleCopySyncCommand = async (promptText: string, mode: 'browser' | 'gdrive') => {
+    const seq = ++syncHelperCopySeqRef.current;
+    const startMode = dataModeRef.current;
+    const label = mode === 'browser' ? '/browser sync command' : 'Drive sync command';
+    const clipboardPolicyBlocked = (() => {
+      if (typeof document === 'undefined') return false;
+      const doc = document as Document & {
+        featurePolicy?: { allowsFeature?: (feature: string) => boolean };
+        permissionsPolicy?: { allowsFeature?: (feature: string) => boolean };
+      };
+      const policy = doc.permissionsPolicy ?? doc.featurePolicy;
+      try {
+        return policy?.allowsFeature?.('clipboard-write') === false;
+      } catch {
+        return false;
+      }
+    })();
+
+    if (!clipboardPolicyBlocked) {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(promptText);
+          if (!mountedRef.current || syncHelperCopySeqRef.current !== seq || dataModeRef.current !== startMode) return;
+          setSyncHelperCopyNotice(`Copied ${label} to clipboard. Paste it into any Antigravity chat to run.`);
+          return;
+        }
+      } catch {
+        // Fall through to execCommand('copy') or manual copy guidance
+      }
+    }
+
+    if (!mountedRef.current || syncHelperCopySeqRef.current !== seq || dataModeRef.current !== startMode) return;
+
+    try {
+      const ta = syncHelperTextareaRef.current;
+      if (ta && typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+        ta.focus();
+        ta.select();
+        if (document.execCommand('copy')) {
+          if (!mountedRef.current || syncHelperCopySeqRef.current !== seq || dataModeRef.current !== startMode) return;
+          setSyncHelperCopyNotice(`Copied ${label} to clipboard. Paste it into any Antigravity chat to run.`);
+          return;
+        }
+      }
+    } catch {
+      // Fallback below when sandboxed iframe blocks all clipboard writes
+    }
+
+    if (!mountedRef.current || syncHelperCopySeqRef.current !== seq || dataModeRef.current !== startMode) return;
+    setSyncHelperCopyNotice(`Clipboard restricted in sandbox — copy the ${label} from the selectable box above.`);
   };
 
   const handleTriggerBrowserSyncChat = async (inst: InstitutionItem) => {
@@ -1901,14 +2083,16 @@ export const ConnectionsTab: React.FC<Props> = ({
                 key={code}
                 type="button"
                 className={`fp-btn ${code === 'GLOBAL' ? 'fp-btn--primary' : ''}`}
-                disabled={!canSync || syncPending || syncingCountry !== null}
+                disabled={!canSync || syncPending || syncingCountry !== null || syncingInstitutionId !== null}
                 aria-busy={isSyncingThis || undefined}
                 title={
                   !canSync
                     ? 'Sync unavailable: host server tools are not connected.'
-                    : syncPending && syncingCountry === null
-                      ? 'Waiting for the previous sync request to finish.'
-                      : undefined
+                    : syncingInstitutionId !== null || (syncingCountry !== null && !isSyncingThis)
+                      ? 'Waiting for the current sync request to finish.'
+                      : syncPending && syncingCountry === null
+                        ? 'Waiting for the previous sync request to finish.'
+                        : undefined
                 }
                 onClick={(e) => runCountrySync(code, e.currentTarget)}
               >
@@ -1926,7 +2110,7 @@ export const ConnectionsTab: React.FC<Props> = ({
             Force refresh (&lt;24h)
           </label>
         </div>
-        {syncPending && syncingCountry === null && (
+        {syncPending && syncingCountry === null && syncingInstitutionId === null && (
           <p className="fp-kpi-sub" role="status" style={{ margin: 0 }}>
             Waiting for the previous sync request to finish…
           </p>
@@ -1954,8 +2138,15 @@ export const ConnectionsTab: React.FC<Props> = ({
         <div className="fp-card-header">
           <h3 className="fp-card-title">Linked Google Drive Statement Folders (GLOBAL — No VPN)</h3>
           {bridge.canMessage && (
-            <button type="button" className="fp-btn fp-btn--primary" onClick={handleTriggerDriveSyncChat}>
-              <RefreshCw size={13} aria-hidden="true" /> Sync Drive Statements
+            <button
+              type="button"
+              className="fp-btn fp-btn--primary"
+              aria-busy={driveSyncPending || undefined}
+              aria-disabled={driveSyncPending || undefined}
+              onClick={handleTriggerDriveSyncChat}
+            >
+              <RefreshCw size={13} aria-hidden="true" className={driveSyncPending ? 'fp-spin' : undefined} />{' '}
+              {driveSyncPending ? 'Sending…' : 'Sync Drive Statements'}
             </button>
           )}
         </div>
@@ -2181,6 +2372,115 @@ export const ConnectionsTab: React.FC<Props> = ({
                       </span>
                     </td>
                     <td style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {(() => {
+                        const syncMode = getRowSyncMode(inst.connector_type);
+                        if (syncMode === 'automated' && onSyncInstitution) {
+                          const isSyncingThis = syncingInstitutionId === inst.id;
+                          const anySyncBusy =
+                            syncPending || syncingCountry !== null || syncingInstitutionId !== null;
+                          const syncDisabled = !inst.enabled || !canSync || anySyncBusy;
+                          return (
+                            <button
+                              type="button"
+                              className="fp-btn"
+                              disabled={syncDisabled}
+                              aria-label={`Sync ${inst.name}`}
+                              aria-busy={isSyncingThis || undefined}
+                              title={
+                                !inst.enabled
+                                  ? `Enable ${inst.name} to sync.`
+                                  : !canSync
+                                    ? 'Sync unavailable: host server tools are not connected.'
+                                    : anySyncBusy && !isSyncingThis
+                                      ? syncingCountry === null && syncingInstitutionId === null
+                                        ? 'Waiting for the previous sync request to finish.'
+                                        : 'Waiting for the current sync request to finish.'
+                                      : `Sync ${inst.name}${forceSync ? ' (force refresh)' : ''}`
+                              }
+                              onClick={(e) => runInstitutionSync(inst.id, e.currentTarget)}
+                            >
+                              <RefreshCw
+                                size={12}
+                                aria-hidden="true"
+                                className={isSyncingThis ? 'fp-spin' : undefined}
+                              />{' '}
+                              {isSyncingThis ? 'Syncing…' : 'Sync'}
+                            </button>
+                          );
+                        }
+                        if (syncMode === 'browser') {
+                          const isChatLaunch = Boolean(bridge.canMessage && onStartBrowserSync);
+                          const isSendingThis = isChatLaunch && browserSyncPendingId === inst.id;
+                          const isAnySending = isChatLaunch && browserSyncPendingId !== null;
+                          return (
+                            <button
+                              type="button"
+                              className="fp-btn fp-btn--primary"
+                              disabled={!inst.enabled}
+                              aria-label={`Browser Sync for ${inst.name}`}
+                              aria-busy={isSendingThis || undefined}
+                              aria-disabled={(inst.enabled && isAnySending) || undefined}
+                              title={
+                                !inst.enabled
+                                  ? `Enable ${inst.name} to start Browser Sync.`
+                                  : isAnySending
+                                    ? 'Waiting for browser sync prompt to finish.'
+                                    : isChatLaunch
+                                      ? `Send /browser sync workflow for ${inst.name} to chat`
+                                      : `Show /browser sync command and portal launcher for ${inst.name}`
+                              }
+                              onClick={(e) => {
+                                if (isChatLaunch) {
+                                  void handleTriggerBrowserSyncChat(inst);
+                                } else {
+                                  openSyncHelper(inst, 'browser', e.currentTarget);
+                                }
+                              }}
+                            >
+                              <Globe size={12} aria-hidden="true" />{' '}
+                              {isSendingThis ? 'Sending…' : 'Browser Sync'}
+                            </button>
+                          );
+                        }
+                        if (syncMode === 'gdrive') {
+                          const isChatLaunch = Boolean(bridge.canMessage);
+                          const isSendingDrive = isChatLaunch && driveSyncPending;
+                          return (
+                            <button
+                              type="button"
+                              className="fp-btn fp-btn--primary"
+                              disabled={!inst.enabled}
+                              aria-label={`Sync ${inst.name}`}
+                              aria-busy={isSendingDrive || undefined}
+                              aria-disabled={(inst.enabled && isSendingDrive) || undefined}
+                              title={
+                                !inst.enabled
+                                  ? `Enable ${inst.name} to sync.`
+                                  : isSendingDrive
+                                    ? 'Waiting for Drive sync prompt to finish.'
+                                    : isChatLaunch
+                                      ? 'Send Google Drive statement sync request to chat'
+                                      : 'Show Google Drive statement sync command for chat'
+                              }
+                              onClick={(e) => {
+                                if (isChatLaunch) {
+                                  void handleTriggerDriveSyncChat();
+                                } else {
+                                  openSyncHelper(inst, 'gdrive', e.currentTarget);
+                                }
+                              }}
+                            >
+                              <RefreshCw
+                                size={12}
+                                aria-hidden="true"
+                                className={isSendingDrive ? 'fp-spin' : undefined}
+                              />{' '}
+                              {isSendingDrive ? 'Sending…' : 'Sync'}
+                            </button>
+                          );
+                        }
+                        return null;
+                      })()}
                       {inst.connector_type === 'enable_banking' && (
                         <button
                           type="button"
@@ -2211,31 +2511,6 @@ export const ConnectionsTab: React.FC<Props> = ({
                           <Link2 size={12} aria-hidden="true" /> {inst.has_credentials ? 'Repair / Re-Link' : 'Connect Plaid'}
                         </button>
                       )}
-                      {inst.connector_type === 'browser_fallback' && bridge.canMessage && onStartBrowserSync && (() => {
-                        const isSendingThis = browserSyncPendingId === inst.id;
-                        const isAnySending = browserSyncPendingId !== null;
-                        return (
-                          <button
-                            type="button"
-                            className="fp-btn fp-btn--primary"
-                            disabled={!inst.enabled}
-                            aria-label={`Browser Sync for ${inst.name}`}
-                            aria-busy={isSendingThis || undefined}
-                            aria-disabled={(inst.enabled && isAnySending) || undefined}
-                            title={
-                              !inst.enabled
-                                ? `Enable ${inst.name} to start Browser Sync.`
-                                : isAnySending
-                                  ? 'Waiting for browser sync prompt to finish.'
-                                  : undefined
-                            }
-                            onClick={() => handleTriggerBrowserSyncChat(inst)}
-                          >
-                            <Globe size={12} aria-hidden="true" />{' '}
-                            {isSendingThis ? 'Sending…' : 'Browser Sync'}
-                          </button>
-                        );
-                      })()}
                       {!isBuiltInMarketData && (
                         <button
                           type="button"
@@ -2259,8 +2534,12 @@ export const ConnectionsTab: React.FC<Props> = ({
                           <Trash2 size={12} aria-hidden="true" /> Delete
                         </button>
                       )}
-                      {inst.portal_url && bridge.canOpenLinks && (
-                        <button type="button" className="fp-btn" onClick={() => handleOpenExternal(inst.portal_url!)}>
+                      {inst.portal_url && isSafeHttpUrl(inst.portal_url) && bridge.canOpenLinks && (
+                        <button
+                          type="button"
+                          className="fp-btn"
+                          onClick={() => handleOpenExternal(inst.portal_url!.trim())}
+                        >
                           <ExternalLink size={12} aria-hidden="true" /> Portal
                         </button>
                       )}
@@ -2799,6 +3078,113 @@ export const ConnectionsTab: React.FC<Props> = ({
             </div>
           );
         })()}
+
+        {activeSyncHelperInst && syncHelperTarget && (() => {
+          const helperMode = syncHelperTarget.mode;
+          const promptText =
+            helperMode === 'browser'
+              ? buildBrowserSyncPrompt(activeSyncHelperInst, connections.imports_dir)
+              : buildDriveSyncPrompt();
+          const portalUrl =
+            helperMode === 'browser' &&
+            activeSyncHelperInst.portal_url &&
+            isSafeHttpUrl(activeSyncHelperInst.portal_url) &&
+            bridge.canOpenLinks
+              ? activeSyncHelperInst.portal_url.trim()
+              : null;
+          return (
+            <div
+              role="region"
+              aria-label={
+                helperMode === 'browser'
+                  ? `Browser Sync Command for ${activeSyncHelperInst.name}`
+                  : `Drive Sync Command for ${activeSyncHelperInst.name}`
+              }
+              className="fp-subpanel"
+              data-testid="sync-helper-panel"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  closeSyncHelper();
+                }
+              }}
+            >
+              <div className="fp-card-header">
+                <h4
+                  ref={syncHelperHeadingRef}
+                  tabIndex={-1}
+                  className="fp-card-title"
+                  style={{ margin: 0 }}
+                >
+                  {helperMode === 'browser' ? (
+                    <>
+                      <Globe size={13} aria-hidden="true" /> Guided <code>/browser</code> Sync:{' '}
+                      {activeSyncHelperInst.name} (<code>{activeSyncHelperInst.id}</code>)
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw size={13} aria-hidden="true" /> Google Drive Statement Sync:{' '}
+                      {activeSyncHelperInst.name}
+                    </>
+                  )}
+                </h4>
+                <button
+                  type="button"
+                  className="fp-btn"
+                  aria-label="Close sync command helper"
+                  onClick={closeSyncHelper}
+                >
+                  <X size={12} aria-hidden="true" /> Close
+                </button>
+              </div>
+              <p className="fp-kpi-sub" style={{ margin: 0 }}>
+                Full-screen view has no attached chat conversation. Copy this command into any Antigravity chat (or
+                open Financial Planner in the chat side pane for 1-click launch).
+              </p>
+              {activeSyncHelperInst.require_vpn_match && (
+                <div>
+                  <span className="fp-badge fp-badge--warn">
+                    <Shield size={11} aria-hidden="true" /> Verify {activeSyncHelperInst.country_group} VPN first
+                  </span>
+                </div>
+              )}
+              <textarea
+                ref={syncHelperTextareaRef}
+                readOnly
+                rows={3}
+                aria-label={
+                  helperMode === 'browser' ? '/browser sync command' : 'Google Drive sync command'
+                }
+                className="fp-input"
+                style={{ width: '100%', fontFamily: 'monospace', fontSize: 11, resize: 'vertical' }}
+                value={promptText}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <div className="fp-form-row">
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--primary"
+                  onClick={() => void handleCopySyncCommand(promptText, helperMode)}
+                >
+                  <Copy size={12} aria-hidden="true" />{' '}
+                  {helperMode === 'browser' ? 'Copy /browser Command' : 'Copy Sync Command'}
+                </button>
+                {portalUrl && (
+                  <button
+                    type="button"
+                    className="fp-btn"
+                    onClick={() => void handleOpenExternal(portalUrl)}
+                  >
+                    <ExternalLink size={12} aria-hidden="true" /> Open Portal
+                  </button>
+                )}
+              </div>
+              <div role="status" aria-atomic="true">
+                {syncHelperCopyNotice && <div className="fp-alert">{syncHelperCopyNotice}</div>}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       <div className="fp-grid-2">
@@ -3317,6 +3703,7 @@ export const ConnectionsTab: React.FC<Props> = ({
             setEditingInstId(null);
             editingInstIdRef.current = null;
             setConfirmDeleteInst(null);
+            resetSyncHelperState();
           }
           if (onBackupImported) {
             await onBackupImported(mode);

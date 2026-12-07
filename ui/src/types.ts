@@ -636,8 +636,11 @@ export interface SyncTargetPreview {
 export interface SyncSessionState {
   id: number;
   phase: 'running' | 'completed' | 'error';
+  scopeType?: 'country' | 'institution';
   country: string;
   countryLabel: string;
+  institutionId?: string | null;
+  institutionName?: string | null;
   force: boolean;
   ipPreflightEnabled: boolean;
   startedAtMs: number;

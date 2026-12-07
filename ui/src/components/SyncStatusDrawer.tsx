@@ -358,41 +358,58 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
   const allManualOnly =
     session.phase === 'completed' && session.results.length > 0 && manualOnlyCount === session.results.length;
 
+  const isInstitutionScope = session.scopeType === 'institution';
+  const scopeDisplay = isInstitutionScope
+    ? session.institutionName || session.institutionId || session.country
+    : session.country;
+
   let headline = '';
   let subSummary = '';
   if (isRunning) {
-    const trimmedLabel = session.countryLabel.trim();
-    const hasDistinctLabel =
-      Boolean(trimmedLabel) && trimmedLabel.toUpperCase() !== session.country.trim().toUpperCase();
-    headline = hasDistinctLabel
-      ? `Syncing ${session.country} (${trimmedLabel})`
-      : `Syncing ${session.country}`;
-    subSummary =
-      session.targets.length === 0
-        ? 'Checking enabled sources…'
-        : `${session.targets.length} enabled source${session.targets.length === 1 ? '' : 's'}`;
+    if (isInstitutionScope) {
+      headline = `Syncing ${scopeDisplay}`;
+      subSummary =
+        session.targets.length === 1
+          ? `${session.country} · ${session.targets[0].connector_type}`
+          : 'Checking enabled source…';
+    } else {
+      const trimmedLabel = session.countryLabel.trim();
+      const hasDistinctLabel =
+        Boolean(trimmedLabel) && trimmedLabel.toUpperCase() !== session.country.trim().toUpperCase();
+      headline = hasDistinctLabel
+        ? `Syncing ${session.country} (${trimmedLabel})`
+        : `Syncing ${session.country}`;
+      subSummary =
+        session.targets.length === 0
+          ? 'Checking enabled sources…'
+          : `${session.targets.length} enabled source${session.targets.length === 1 ? '' : 's'}`;
+    }
   } else if (session.phase === 'error') {
-    headline = `Sync ${session.country} failed`;
+    headline = `Sync ${scopeDisplay} failed`;
     subSummary = '';
   } else {
     if (session.overallStatus === 'blocked_vpn' || (vpnCount > 0 && okCount === 0)) {
-      headline = `Sync ${session.country} blocked by VPN`;
+      headline = `Sync ${scopeDisplay} blocked by VPN`;
     } else if (errorCount > 0 && okCount === 0) {
-      headline = `Sync ${session.country} failed`;
+      headline = `Sync ${scopeDisplay} failed`;
     } else if (session.overallStatus === 'partial' || errorCount > 0 || vpnCount > 0) {
-      headline = `Sync ${session.country} completed with issues`;
+      headline = `Sync ${scopeDisplay} completed with issues`;
     } else if (session.results.length === 0) {
-      headline = `Sync ${session.country} — no enabled sources`;
+      headline = `Sync ${scopeDisplay} — no enabled sources`;
     } else if (authNeededCount > 0) {
-      headline = `Sync ${session.country} — action needed`;
+      headline = `Sync ${scopeDisplay} — action needed`;
     } else if (allSkippedFresh) {
-      headline = `Sync ${session.country} — all sources fresh (<24h)`;
+      headline = isInstitutionScope
+        ? `Sync ${scopeDisplay} — fresh (<24h)`
+        : `Sync ${scopeDisplay} — all sources fresh (<24h)`;
     } else if (allManualOnly) {
-      headline = `Sync ${session.country} — manual / portal sources only`;
+      headline = isInstitutionScope
+        ? `Sync ${scopeDisplay} — manual / portal source`
+        : `Sync ${scopeDisplay} — manual / portal sources only`;
     } else if (okCount === 0 && skippedCount + manualOnlyCount === session.results.length) {
-      headline = `Sync ${session.country} — up to date`;
+      headline = `Sync ${scopeDisplay} — up to date`;
     } else {
-      headline = `Sync ${session.country} complete`;
+      headline = `Sync ${scopeDisplay} complete`;
     }
 
     const breakdown: string[] = [];
@@ -564,7 +581,9 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                 </p>
                 {session.targets.length === 0 ? (
                   <p className="fp-muted fp-sync-empty">
-                    No enabled institutions are currently assigned to {session.country}.
+                    {isInstitutionScope
+                      ? `No enabled institution matched ${scopeDisplay}.`
+                      : `No enabled institutions are currently assigned to ${session.country}.`}
                   </p>
                 ) : (
                   <ul className="fp-sync-list">
@@ -634,7 +653,9 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                 )}
                 {session.results.length === 0 ? (
                   <p className="fp-muted fp-sync-empty">
-                    No enabled institutions matched country group {session.country}.
+                    {isInstitutionScope
+                      ? `No enabled institution matched ${scopeDisplay}.`
+                      : `No enabled institutions matched country group ${session.country}.`}
                   </p>
                 ) : (
                   <ul className="fp-sync-list">
