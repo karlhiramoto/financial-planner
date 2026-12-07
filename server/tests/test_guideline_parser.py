@@ -378,6 +378,146 @@ def test_tax_planner_excludes_roth_401k_from_tax_deferred_conversion_pool(tmp_pa
     plan = simulate_tax_plan(repo, profile)
     assert plan["roth_conversion_plan"]["tax_deferred_balance_usd"] == 25000.0
 
+    # Default 'taxable' tax_bucket on a 401k must still count toward tax_deferred_balance_usd
+    repo.upsert_account(
+        {
+            "id": "legacy_default_401k",
+            "institution_id": "guideline",
+            "name": "Legacy 401(k)",
+            "account_type": "401k",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 10000.0,
+        }
+    )
+    plan2 = simulate_tax_plan(repo, profile)
+    assert plan2["roth_conversion_plan"]["tax_deferred_balance_usd"] == 35000.0
+
+
+def test_guideline_pr42_review_regressions(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+
+    # 1. Rollover distribution, negative contribution correction, fee refund, and content-based fallback ID
+    tx_csv = tmp_path / "tx_edge.csv"
+    tx_csv.write_text(
+        "Requested date,Fulfilled date,Transaction type,Pre-tax,Roth,Employer,Total,Transaction Id\n"
+        '"Dec 1, 2026","Dec 1, 2026",Rollover distribution,-25000.00,0.00,0.00,-25000.00,TXN-ROLL-1\n'
+        '"Dec 2, 2026","Dec 2, 2026",Payroll contribution,-500.00,0.00,0.00,-500.00,TXN-CORR-1\n'
+        '"Dec 3, 2026","Dec 3, 2026",Fee refund,15.00,0.00,0.00,15.00,TXN-FREF-1\n'
+        '"Dec 4, 2026","Dec 4, 2026",Dividend,12.34,0.00,0.00,12.34,\n',
+        encoding="utf-8",
+    )
+    res_tx = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(tx_csv), "filename": tx_csv.name, "mime_type": ".csv"}],
+    )
+    assert res_tx["parsed"] == 1
+    by_ext = {t["external_tx_id"]: t for t in repo.list_transactions()}
+    assert by_ext["guideline:TXN-ROLL-1:pretax"]["tx_type"] == "withdrawal"
+    assert by_ext["guideline:TXN-ROLL-1:pretax"]["amount_local"] == -25000.00
+    assert by_ext["guideline:TXN-CORR-1:pretax"]["tx_type"] == "deposit"
+    assert by_ext["guideline:TXN-CORR-1:pretax"]["amount_local"] == -500.00
+    assert by_ext["guideline:TXN-FREF-1:pretax"]["tx_type"] == "fee"
+    assert by_ext["guideline:TXN-FREF-1:pretax"]["amount_local"] == 15.00
+
+    # Re-ingest same blank-ID row at a different row index -> must not duplicate
+    tx_csv_reordered = tmp_path / "tx_edge_reordered.csv"
+    tx_csv_reordered.write_text(
+        "Requested date,Fulfilled date,Transaction type,Pre-tax,Roth,Employer,Total,Transaction Id\n"
+        '"Dec 4, 2026","Dec 4, 2026",Dividend,12.34,0.00,0.00,12.34,\n',
+        encoding="utf-8",
+    )
+    ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(tx_csv_reordered), "filename": tx_csv_reordered.name, "mime_type": ".csv"}],
+    )
+    div_rows = [t for t in repo.list_transactions() if t["tx_type"] == "dividend"]
+    assert len(div_rows) == 1
+
+    # 2. After-tax CSV row and divergent-total PDF route to needs_review (return None)
+    after_tax_csv = tmp_path / "after_tax.csv"
+    after_tax_csv.write_text(
+        "Requested date,Fulfilled date,Transaction type,Pre-tax,Roth,After-tax,Employer,Total,Transaction Id\n"
+        '"Dec 1, 2026","Dec 1, 2026",Payroll contribution,0.00,0.00,1000.00,0.00,1000.00,TXN-AT-1\n',
+        encoding="utf-8",
+    )
+    with repo.connect() as conn:
+        assert parse_guideline_csv(after_tax_csv, repo, document_id=10, fx_usd_per_eur=1.10, conn=conn) is None
+
+    divergent_pdf_text = SAMPLE_GUIDELINE_PDF_TEXT.replace("Total Balance $100,000.00", "Total Balance $125,000.00")
+    assert parse_guideline_statement_text(divergent_pdf_text) is None
+
+    # 3. Fully sold fund (`-` in END column) is skipped instead of recorded at START value
+    sold_text = SAMPLE_GUIDELINE_PDF_TEXT.replace(
+        "VFIAX\n$38,000.00 $40,000.00\nVanguard 500 Index Fund Admiral - -$10.00 $100.00 $1,910.00\n58.000 shares 60.000 shares",
+        "VFIAX\n$38,000.00 -\nVanguard 500 Index Fund Admiral - -$38,000.00 - -\n58.000 shares -",
+    )
+    parsed_sold = parse_guideline_statement_text(sold_text)
+    assert parsed_sold is not None
+    assert [h["ticker"] for h in parsed_sold["holdings"]] == ["VBTLX"]
+
+    # 4. Zeroed-out bucket clears stale prior-quarter holdings, and CSV reactivation preserves balance_as_of
+    class _FakePdf:
+        def __init__(self, txt: str) -> None:
+            self.pages = [SimpleNamespace(extract_text=lambda: txt)]
+
+        def __enter__(self) -> _FakePdf:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    q1_pdf = tmp_path / "q1_both.pdf"
+    q1_pdf.write_bytes(b"%PDF-1.4\n%q1\n")
+    with patch("pdfplumber.open", return_value=_FakePdf(SAMPLE_GUIDELINE_PDF_TEXT)):
+        ingest_document_manifest(
+            repo,
+            source="browser_download",
+            manifest=[{"local_path": str(q1_pdf), "filename": q1_pdf.name, "mime_type": ".pdf"}],
+        )
+
+    # Deactivate and reactivate via CSV -> balance_as_of '2026-09-30' must be preserved
+    with repo.connect() as conn:
+        conn.execute("UPDATE accounts SET active = 0 WHERE institution_id = 'guideline'")
+    csv_react = tmp_path / "tx_react.csv"
+    csv_react.write_text(
+        "Requested date,Fulfilled date,Transaction type,Pre-tax,Roth,Employer,Total,Transaction Id\n"
+        '"Dec 5, 2026","Dec 5, 2026",Dividend,1.00,2.00,0.00,3.00,TXN-REACT-1\n',
+        encoding="utf-8",
+    )
+    ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(csv_react), "filename": csv_react.name, "mime_type": ".csv"}],
+    )
+    accts_after_csv = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    assert accts_after_csv["guideline_401k_pretax"]["balance_as_of"] == "2026-09-30"
+    assert accts_after_csv["guideline_401k_roth"]["balance_as_of"] == "2026-09-30"
+
+    # Now Q4 statement where Pre-tax rolled out to $0.00 and Roth is $100,000.00
+    q4_zero_pretax_text = (
+        SAMPLE_GUIDELINE_PDF_TEXT.replace("July 1, 2026", "October 1, 2026")
+        .replace("September 30, 2026", "December 31, 2026")
+        .replace("Pre-tax $10,000.00 $10,000.00 $10,000.00", "Pre-tax $0.00 $0.00 $0.00")
+        .replace("Employer Pre-tax $15,000.00 $15,000.00 $15,000.00", "Employer Pre-tax $0.00 $0.00 $0.00")
+        .replace("Roth $75,000.00 $75,000.00 $75,000.00", "Roth $100,000.00 $100,000.00 $100,000.00")
+    )
+    q4_pdf = tmp_path / "q4_zero_pretax.pdf"
+    q4_pdf.write_bytes(b"%PDF-1.4\n%q4\n")
+    with patch("pdfplumber.open", return_value=_FakePdf(q4_zero_pretax_text)):
+        ingest_document_manifest(
+            repo,
+            source="browser_download",
+            manifest=[{"local_path": str(q4_pdf), "filename": q4_pdf.name, "mime_type": ".pdf"}],
+        )
+    latest = repo.list_latest_holdings(primary_only=False)
+    pretax_mv = sum(h["market_value_local"] for h in latest if h["account_id"] == "guideline_401k_pretax")
+    roth_mv = sum(h["market_value_local"] for h in latest if h["account_id"] == "guideline_401k_roth")
+    assert pretax_mv == 0.0
+    assert roth_mv == 100000.00
+
 
 @given(
     pretax=st.floats(min_value=0.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
@@ -430,6 +570,7 @@ def test_hypothesis_guideline_tx_mapping_never_produces_negative_zero(raw_type: 
     if tx_type in {"fee", "withdrawal"}:
         assert signed_amt <= 0.0
     elif tx_type == "deposit":
-        assert signed_amt >= 0.0
+        # Contribution/rollover-in rows preserve the CSV's own sign (allowing negative corrections)
+        assert signed_amt == (0.0 if abs(amt) < 1e-9 else amt)
     assert _clean_guideline_number("'-0.00") == 0.0
     assert str(_clean_guideline_number("'-0.00")) != "-0.0"

@@ -1056,10 +1056,10 @@ def simulate_tax_plan(
     # 4. Multi-year Traditional -> Roth Conversion Plan
     tax_deferred_ids = {
         a["id"] for a in primary_accounts
-        if str(a.get("tax_bucket") or "").lower() == "tax_deferred"
+        if (bucket := str(a.get("tax_bucket") or "").lower()) == "tax_deferred"
         or (
-            not str(a.get("tax_bucket") or "").strip()
-            and str(a.get("account_type") or "").lower() in {"traditional_ira", "401k"}
+            str(a.get("account_type") or "").lower() in {"traditional_ira", "401k"}
+            and bucket != "tax_free"
         )
     }
     tax_deferred_balance_usd = 0.0

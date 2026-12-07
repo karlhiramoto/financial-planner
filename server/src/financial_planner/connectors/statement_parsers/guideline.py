@@ -12,6 +12,7 @@ Roth (`tax_free`) 401(k) ledger accounts under the `guideline` institution.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import re
 import sqlite3
@@ -83,7 +84,9 @@ _PLAN_HEADER_RE = re.compile(
 _FUND_HEADER_RE = re.compile(r"FUND\s+START\s+BOUGHT\s+SOLD\s+INCOME\s+ACTIVITY\s+END", re.IGNORECASE)
 _FUND_TICKER_START_RE = re.compile(r"^([A-Z]{2,6})(?:\s+(-?\$[\d,]+\.\d{2}.*))?$")
 _DOLLAR_TOKEN_RE = re.compile(r"-?\$[\d,]+\.\d{2}")
+_START_END_DOLLAR_OR_DASH_RE = re.compile(r"-?\$[\d,]+\.\d{2}|(?<!\S)-(?!\S)")
 _SHARES_TOKEN_RE = re.compile(r"([\d,]+\.\d+)\s+shares\b", re.IGNORECASE)
+_SHARES_OR_DASH_RE = re.compile(r"(?:[\d,]+\.\d+\s+shares\b|(?<!\S)-(?:\s+shares)?(?!\S))", re.IGNORECASE)
 
 
 def _clamp_zero(val: float) -> float:
@@ -130,15 +133,20 @@ def _map_guideline_tx_type(raw_type: str, amount: float) -> tuple[str, str, floa
         return "dividend", "Dividend", _clamp_zero(amount), 0
     if "interest" in t:
         return "interest", "Interest", _clamp_zero(amount), 0
+    # Check outflows before contribution/rollover inflows so "Rollover distribution" / "Rollover out"
+    # is never misclassified as a positive deposit.
+    if "distribution" in t or "withdrawal" in t or "rollover out" in t:
+        signed = amount if amount < 0 else -amount
+        return "withdrawal", "Withdrawal", _clamp_zero(signed), 0
     if "contribution" in t or "deferral" in t or "safe harbor" in t or "rollover" in t:
-        return "deposit", "Contribution", _clamp_zero(abs(amount)), 0
+        return "deposit", "Contribution", _clamp_zero(amount), 0
     if "fee" in t:
-        # Guideline transaction exports report fees as positive numbers; negate to outflow.
+        if "refund" in t or "rebate" in t or "credit" in t:
+            return "fee", "Fee", _clamp_zero(abs(amount)), 0
+        # Guideline transaction exports report fees as positive numbers; negate positive fees to outflow.
         return "fee", "Fee", _clamp_zero(-abs(amount)), 0
     if "rebalance" in t or "transfer" in t or "exchange" in t:
         return "transfer", "Rebalance", _clamp_zero(amount), 1
-    if "distribution" in t or "withdrawal" in t:
-        return "withdrawal", "Withdrawal", _clamp_zero(-abs(amount)), 0
     return "other", raw_type.strip() or "Uncategorized", _clamp_zero(amount), 0
 
 
@@ -201,11 +209,22 @@ def _ensure_guideline_bucket_accounts(
         if not needed:
             continue
         prev = existing.get(acc_id)
-        # Pass balance_local=0.0 when advancing balance_as_of or reactivating an inactive account
-        # so `_ensure_import_account` does not short-circuit on `balance_local is None`.
-        bal_arg: float | None = (
-            0.0 if (ensure_reactivate or bal_as_of is not None or (prev is not None and not prev.get("active"))) else None
-        )
+        is_inactive = prev is not None and not prev.get("active")
+        # Preserve existing balance_local & balance_as_of when reactivating from CSV (bal_as_of is None);
+        # pass balance_local=0.0 when advancing balance_as_of from PDF so `_ensure_import_account`
+        # does not short-circuit on `balance_local is None`.
+        if bal_as_of is not None:
+            bal_arg: float | None = 0.0
+            resolved_as_of: str | None = bal_as_of
+        elif is_inactive and prev is not None:
+            bal_arg = float(prev.get("balance_local") or 0.0)
+            resolved_as_of = str(prev.get("balance_as_of") or "") or None
+        elif ensure_reactivate:
+            bal_arg = 0.0
+            resolved_as_of = None
+        else:
+            bal_arg = None
+            resolved_as_of = None
         w = _ensure_import_account(
             repo,
             acc_id,
@@ -214,7 +233,7 @@ def _ensure_guideline_bucket_accounts(
             tax_bucket=tax_bucket,
             currency="USD",
             balance_local=bal_arg,
-            balance_as_of=bal_as_of,
+            balance_as_of=resolved_as_of,
             preserve_existing_currency=True,
             target_institution_id=target_inst_id,
             conn=conn,
@@ -265,10 +284,12 @@ def parse_guideline_csv(
         total_col = headers["total"]
         txid_col = headers["transaction id"]
 
+        after_tax_col = headers.get("after-tax") or headers.get("after_tax")
         parsed_rows: list[tuple[str, str, float, float, str]] = []
+        seen_fallback_counts: dict[tuple[str, str, str, str], int] = {}
         need_pretax = False
         need_roth = False
-        for idx, row in enumerate(rows):
+        for row in rows:
             booking_date = _parse_guideline_date(row.get(ful_col)) or _parse_guideline_date(row.get(req_col))
             if booking_date is None:
                 continue
@@ -276,12 +297,25 @@ def parse_guideline_csv(
             pretax_val = _clean_guideline_number(row.get(pretax_col))
             emp_val = _clean_guideline_number(row.get(emp_col))
             roth_val = _clean_guideline_number(row.get(roth_col))
+            after_tax_val = _clean_guideline_number(row.get(after_tax_col)) if after_tax_col else 0.0
+            total_val = _clean_guideline_number(row.get(total_col))
             pretax_leg = round(pretax_val + emp_val, 2)
             roth_leg = round(roth_val, 2)
-            # If Pre-tax/Employer/Roth columns are all zero, do not fabricate a bucket split.
+            # Route rows with non-zero After-tax or unattributed Total to needs_review instead of dropping/mis-bucketing.
+            if abs(after_tax_val) >= 1e-9 or (
+                abs(pretax_leg) < 1e-9 and abs(roth_leg) < 1e-9 and abs(total_val) >= 1e-9
+            ):
+                return None
+            # If Pre-tax/Employer/Roth/Total columns are all zero, do not fabricate a bucket split.
             if abs(pretax_leg) < 1e-9 and abs(roth_leg) < 1e-9:
                 continue
-            txn_id = (row.get(txid_col) or "").strip() or f"row_{idx}_{booking_date}"
+            txn_id = (row.get(txid_col) or "").strip()
+            if not txn_id:
+                content_key = (booking_date, raw_type.lower(), f"{pretax_leg:.2f}", f"{roth_leg:.2f}")
+                occ = seen_fallback_counts.get(content_key, 0)
+                seen_fallback_counts[content_key] = occ + 1
+                digest = hashlib.sha256("|".join(content_key).encode("utf-8")).hexdigest()[:12]
+                txn_id = f"row_{digest}_{occ}"
             if abs(pretax_leg) >= 1e-9:
                 need_pretax = True
             if abs(roth_leg) >= 1e-9:
@@ -410,6 +444,10 @@ def parse_guideline_statement_text(text: str) -> dict[str, Any] | None:
     roth_total = round(roth_bal, 2)
     if total_balance <= 0.0 and (pretax_total > 0.0 or roth_total > 0.0):
         total_balance = round(pretax_total + roth_total, 2)
+    # If After-tax or other unparsed sub-balances cause pretax + roth to diverge from total_balance,
+    # return None so the statement routes to needs_review rather than mis-prorating buckets.
+    if total_balance > 0.0 and abs((pretax_total + roth_total) - total_balance) > 0.01:
+        return None
 
     holdings = _extract_portfolio_holdings(text)
     if not holdings:
@@ -460,16 +498,24 @@ def _extract_portfolio_holdings(text: str) -> list[dict[str, Any]]:
             j += 1
 
         block_text = " ".join(block_lines)
-        start_end_dollars: list[str] = []
+        start_end_tokens: list[str] = []
         for bl in block_lines:
-            line_dollars = _DOLLAR_TOKEN_RE.findall(bl)
-            if line_dollars:
-                start_end_dollars = line_dollars
+            if _DOLLAR_TOKEN_RE.search(bl):
+                start_end_tokens = _START_END_DOLLAR_OR_DASH_RE.findall(bl)
                 break
-        shares_list = _SHARES_TOKEN_RE.findall(block_text)
-        if start_end_dollars and shares_list:
-            end_mv = _clean_guideline_number(start_end_dollars[-1])
-            end_qty = _clean_guideline_number(shares_list[-1])
+        shares_tokens = _SHARES_OR_DASH_RE.findall(block_text)
+        if start_end_tokens and shares_tokens:
+            end_mv_tok = start_end_tokens[-1].strip()
+            end_qty_tok = shares_tokens[-1].strip()
+            # Fully sold funds print `-` or `$0.00` in the END column; skip them instead of recording START.
+            if end_mv_tok == "-" or end_qty_tok.startswith("-"):
+                i = j
+                continue
+            end_mv = _clean_guideline_number(end_mv_tok)
+            end_qty = _clean_guideline_number(re.sub(r"\s+shares\b", "", end_qty_tok, flags=re.IGNORECASE))
+            if end_mv <= 0.0 or end_qty <= 0.0:
+                i = j
+                continue
             # Extract clean fund name by stripping ticker, dollar tokens, and shares tokens
             name_part = block_text[len(ticker) :].strip()
             name_part = _DOLLAR_TOKEN_RE.sub("", name_part)
@@ -528,11 +574,14 @@ def parse_guideline_statement_pdf(
     roth_total: float = parsed["roth_total"]
     holdings: list[dict[str, Any]] = parsed["holdings"]
 
+    existing = {a["id"]: a for a in repo.list_accounts(active_only=False, conn=conn)}
+    pretax_exists = _PRETAX_ACCOUNT_ID in existing
+    roth_exists = _ROTH_ACCOUNT_ID in existing
+
     need_pretax = pretax_total > 0.0 or roth_total <= 0.0
     need_roth = roth_total > 0.0
-
-    # Monotonic balance_as_of check: only advance account balance_as_of if newer
-    existing = {a["id"]: a for a in repo.list_accounts(active_only=False, conn=conn)}
+    ensure_pretax_row = need_pretax or pretax_exists
+    ensure_roth_row = need_roth or roth_exists
 
     def _effective_as_of(acc_id: str) -> str:
         prev = existing.get(acc_id)
@@ -541,11 +590,11 @@ def parse_guideline_statement_pdf(
 
     pretax_acc_id, roth_acc_id, warnings = _ensure_guideline_bucket_accounts(
         repo,
-        need_pretax=need_pretax,
-        need_roth=need_roth,
+        need_pretax=ensure_pretax_row,
+        need_roth=ensure_roth_row,
         plan_name=plan_name,
-        pretax_balance_as_of=_effective_as_of(_PRETAX_ACCOUNT_ID) if need_pretax else None,
-        roth_balance_as_of=_effective_as_of(_ROTH_ACCOUNT_ID) if need_roth else None,
+        pretax_balance_as_of=_effective_as_of(_PRETAX_ACCOUNT_ID) if ensure_pretax_row else None,
+        roth_balance_as_of=_effective_as_of(_ROTH_ACCOUNT_ID) if ensure_roth_row else None,
         ensure_reactivate=True,
         conn=conn,
     )
@@ -604,6 +653,36 @@ def parse_guideline_statement_pdf(
                 conn=conn,
             )
             holdings_ingested += 1
+            if acc_id not in accounts_updated:
+                accounts_updated.append(acc_id)
+
+    # If an existing bucket account dropped to $0 on this statement, record a $0.00 CASH snapshot
+    # for `as_of_date` so `list_latest_holdings` does not keep returning stale prior-quarter holdings.
+    for zeroed_needed, active_bucket, acc_id in (
+        (pretax_exists, need_pretax, pretax_acc_id),
+        (roth_exists, need_roth, roth_acc_id),
+    ):
+        if zeroed_needed and not active_bucket:
+            repo.upsert_holding(
+                {
+                    "account_id": acc_id,
+                    "as_of_date": as_of_date,
+                    "ticker": "CASH",
+                    "normalized_ticker": "CASH",
+                    "name": "Zero Balance Cash Placeholder",
+                    "asset_category": "Cash",
+                    "currency": "USD",
+                    "quantity": 0.0,
+                    "market_price_local": 0.0,
+                    "market_value_local": 0.0,
+                    "market_value_usd": 0.0,
+                    "market_value_eur": 0.0,
+                    "cost_basis_local": 0.0,
+                    "source": "guideline_pdf",
+                    "source_document_id": document_id,
+                },
+                conn=conn,
+            )
             if acc_id not in accounts_updated:
                 accounts_updated.append(acc_id)
 
