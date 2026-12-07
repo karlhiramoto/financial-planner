@@ -10,6 +10,7 @@ from ...db.repository import LedgerRepository
 from .appfolio_pdf import parse_appfolio_owner_pdf
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
 from .clicktrade_xlsx import parse_clicktrade_xlsx
+from .guideline import parse_guideline_csv, parse_guideline_statement_pdf
 from .mortgage_tax_pdf import parse_mortgage_or_tax_pdf
 from .property_statements import (
     parse_hoa_statement_csv,
@@ -121,6 +122,15 @@ def dispatch_statement_parser(
                 portal_id=portal_id,
                 conn=conn,
             )
+        if hint in {"guideline", "guideline_pdf"}:
+            return parse_guideline_statement_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
         pdf_parsers = (
             lambda: parse_propertyware_owner_pdf(
                 path,
@@ -160,6 +170,14 @@ def dispatch_statement_parser(
                 parser_hint=hint,
                 default_property_id=default_property_id,
                 portal_id=portal_id,
+                conn=conn,
+            ),
+            lambda: parse_guideline_statement_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             ),
         )
@@ -236,6 +254,14 @@ def dispatch_statement_parser(
                 portal_id=portal_id,
                 conn=conn,
             )
+        if hint in {"guideline", "guideline_csv"}:
+            return parse_guideline_csv(
+                path,
+                repo,
+                document_id=document_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
         if hint == "auto":
             for re_csv_fn in (
                 lambda: parse_mortgage_payment_csv(
@@ -263,6 +289,13 @@ def dispatch_statement_parser(
                     parser_hint=hint,
                     default_property_id=default_property_id,
                     portal_id=portal_id,
+                    conn=conn,
+                ),
+                lambda: parse_guideline_csv(
+                    path,
+                    repo,
+                    document_id=document_id,
+                    fx_usd_per_eur=fx_usd_per_eur,
                     conn=conn,
                 ),
             ):

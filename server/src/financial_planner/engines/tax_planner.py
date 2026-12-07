@@ -1057,7 +1057,10 @@ def simulate_tax_plan(
     tax_deferred_ids = {
         a["id"] for a in primary_accounts
         if str(a.get("tax_bucket") or "").lower() == "tax_deferred"
-        or str(a.get("account_type") or "").lower() in {"traditional_ira", "401k"}
+        or (
+            not str(a.get("tax_bucket") or "").strip()
+            and str(a.get("account_type") or "").lower() in {"traditional_ira", "401k"}
+        )
     }
     tax_deferred_balance_usd = 0.0
     for acc in primary_accounts:

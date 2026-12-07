@@ -31,6 +31,14 @@ Use this workflow when a financial institution has no read-only API or official 
 
 ## Institution Quick Recipes
 
+### Guideline 401(k) / Gusto Retirement (`dc_participant_transaction_list.csv`, `dc_participant_annual_summary.csv`, Quarterly Statement PDFs)
+- **Portal & VPN:** Set `country_group: "US"` (`https://my.guideline.com/login`). Confirm a US VPN is active before opening the portal, then pause for manual sign-in, MFA, and any CAPTCHA until the 401(k) dashboard loads.
+- **Read-Only Export:**
+  1. Guideline does **not** expose OFX/QFX or Portfolio Holdings CSV exports; navigate strictly read-only to **Documents → Statements** (never click Rebalance, Change Contributions, Rollover, Loan, Withdrawal, or Account Settings).
+  2. Download the **Transaction Report** CSV (`dc_participant_transaction_list.csv`, selecting `All time` or the target date range) and **Annual Statement** CSV (`dc_participant_annual_summary.csv`).
+  3. Download the latest **Quarterly Statement** PDF(s) (`Gusto-statement-YYYY-MM-DD-to-YYYY-MM-DD.pdf`), which contain the exact **Pre-tax + Employer Pre-tax** vs. **Roth** balances and the **Portfolio** (`FUND ... END`) holdings breakdown.
+- **Save & Ingest:** Save downloaded files into `<imports_dir>/manual/guideline/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/guideline")`. The Guideline parser automatically splits holdings and transactions into separate `tax_deferred` (`guideline_401k_pretax`) and `tax_free` (`guideline_401k_roth`) accounts.
+
 ### Ally Bank (`Quicken` `.qfx`)
 - **Portal & VPN:** Set `country_group: "US"` (`https://secure.ally.com`). Confirm a US VPN is active before opening the portal, then pause for manual sign-in, MFA, and any CAPTCHA until the **Snapshot** dashboard loads.
 - **Read-Only Export (per account):**
