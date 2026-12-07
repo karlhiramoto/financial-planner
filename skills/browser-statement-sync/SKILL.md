@@ -101,6 +101,13 @@ Use this workflow when a financial institution has no read-only API or official 
   2. Prefer downloading the multi-year **Payment History CSV** (containing Date, Total Payment, Principal, Interest, Escrow, and Ending Principal Balance) alongside recent **Monthly Mortgage Statement PDFs** and annual **Form 1098 PDFs**.
 - **Save & Ingest:** Save into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Historical statements never overwrite newer mortgage balances (monotonic `balance_as_of` guard) while still recording full multi-year `mortgage_payment` P/I/Escrow ledger history.
 
+#### Rosegate / ServiceMac Mortgage Servicer Portals (Monthly Billing Statement PDFs & Form 1098)
+- **Portal & Login:** Open the configured ServiceMac-powered portal (`https://www.rosegateservicing.com/`, `portal_kind: "mortgage_servicer"`, `platform: "servicemac"`, `parser_hint: "mortgage_pdf"`) and pause immediately for any bot verification (e.g., Vercel Security Checkpoint), manual sign-in, MFA, or CAPTCHA until `/dashboard` loads.
+- **Read-Only Export:**
+  1. Rosegate / ServiceMac portals do **not** expose CSV/OFX/QFX payment history exports; navigate strictly read-only to **`/mortgage`** (to inspect live principal/escrow balances and payment history), **`/escrow`** (disbursement status), and **`/documents`** (never click Make a Payment, AutoPay, Escrow Settings, or Account Settings).
+  2. On **`/documents`**, download all available **Form 1098** PDFs (`*_707_*.pdf`) and recent **Monthly Billing Statement** PDFs (`*_96_*.pdf`).
+- **Save & Ingest:** Save downloaded PDFs into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", property_id="<property_id>")`. Form 1098 PDFs parse automatically; any Monthly Billing Statement PDFs queued in `needs_review` should be previewed for the user and committed only after explicit confirmation via `record_parsed_statement(record_type="mortgage_update", ...)` with `monotonic_balance_date: true` and `payment_entry` P/I/Escrow breakdown.
+
 ### HOA Owner Portals (Account Ledger CSV & Assessment Statements)
 - **Portal & VPN:** Save an `hoa` portal (`parser_hint: "hoa_statement"`) and link the property (`hoa_portal_id`, `hoa_paid_by: "owner_direct"`, `hoa_billing_frequency`). Pause for manual sign-in / MFA.
 - **Read-Only Export:**
