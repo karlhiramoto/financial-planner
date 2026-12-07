@@ -4,7 +4,7 @@
  */
 import { vi } from 'vitest';
 import { EXPECTED_SERVER_API_VERSION, REQUIRED_APP_TOOLS } from '../App';
-import type { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
+import type { ConnectionsPayload, CurrencyCode, HostBridge, InstitutionItem, TabId } from '../types';
 
 /** Host bridge with every capability enabled and no-op async mocks; override any member. */
 export function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
@@ -43,8 +43,21 @@ export function makeInstitution(overrides: Partial<InstitutionItem> = {}): Insti
   };
 }
 
-/** Live-mode Connections payload with GLOBAL/US/ES country groups and no institutions by default. */
+/**
+ * Live-mode Connections payload with GLOBAL/US/ES country groups and no institutions by default.
+ * Derives `institutions_by_country` from `institutions` unless explicitly overridden.
+ */
 export function makeConnections(overrides: Partial<ConnectionsPayload> = {}): ConnectionsPayload {
+  const institutions = overrides.institutions ?? [];
+  const institutionsByCountry: Record<string, InstitutionItem[]> = {};
+  if (overrides.institutions_by_country === undefined) {
+    for (const inst of institutions) {
+      if (!Object.prototype.hasOwnProperty.call(institutionsByCountry, inst.country_group)) {
+        institutionsByCountry[inst.country_group] = [];
+      }
+      institutionsByCountry[inst.country_group].push(inst);
+    }
+  }
   return {
     data_mode: 'live',
     imports_dir: '/tmp/imports',
@@ -54,8 +67,8 @@ export function makeConnections(overrides: Partial<ConnectionsPayload> = {}): Co
       US: { label: 'United States', expected_ip_countries: ['US'] },
       ES: { label: 'Spain', expected_ip_countries: ['ES'] },
     },
-    institutions: [],
-    institutions_by_country: {},
+    institutions,
+    institutions_by_country: institutionsByCountry,
     gdrive_folders: [],
     gdrive_standalone_oauth_configured: false,
     recent_documents: [],
@@ -68,12 +81,16 @@ export function currentServerFields(): { server_api_version: number; server_app_
   return { server_api_version: EXPECTED_SERVER_API_VERSION, server_app_tools: [...REQUIRED_APP_TOOLS] };
 }
 
-/** `app_get_dashboard_state`-shaped result from an up-to-date server, merged with tab payload keys. */
+/**
+ * `app_get_dashboard_state`-shaped result from an up-to-date server, merged with tab payload keys.
+ * Uses `tab` (matching `app_get_dashboard_state`) rather than `active_tab` (used only by
+ * `open_financial_dashboard` to force tab navigation).
+ */
 export function dashboardStateResult(
   payload: Record<string, unknown> = {},
-  { tab = 'overview', currency = 'USD' }: { tab?: string; currency?: 'USD' | 'EUR' } = {},
+  { tab = 'overview', currency = 'USD' }: { tab?: TabId; currency?: CurrencyCode } = {},
 ): Record<string, unknown> {
-  return { active_tab: tab, currency, ...currentServerFields(), ...payload };
+  return { tab, currency, ...currentServerFields(), ...payload };
 }
 
 /** Promise whose resolve/reject are exposed, for holding a mocked server call in flight. */
