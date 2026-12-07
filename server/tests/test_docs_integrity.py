@@ -170,7 +170,7 @@ def test_dependabot_config_covers_all_repo_ecosystems_on_weekend_schedule() -> N
 
         groups = entry.get("groups")
         assert isinstance(groups, dict) and groups
-        seen_dep_types: set[str] = set()
+        seen_wildcard_dep_types: set[str] = set()
         for group_name, group_cfg in groups.items():
             assert isinstance(group_name, str) and group_name.strip()
             assert isinstance(group_cfg, dict)
@@ -178,15 +178,45 @@ def test_dependabot_config_covers_all_repo_ecosystems_on_weekend_schedule() -> N
             patterns = group_cfg.get("patterns")
             assert isinstance(patterns, list) and patterns
             update_types = group_cfg.get("update-types")
-            assert isinstance(update_types, list) and set(update_types) == {"minor", "patch"}
+            assert isinstance(update_types, list) and update_types
+            is_wildcard = "*" in patterns
+            if is_wildcard:
+                assert set(update_types) == {"minor", "patch"}, (
+                    f"{eco}.{group_name} wildcard group must only cover minor/patch"
+                )
+            else:
+                assert set(update_types) <= {"major", "minor", "patch"}
+                assert {"minor", "patch"} <= set(update_types)
             dep_type = group_cfg.get("dependency-type")
             if eco == "github-actions":
                 assert dep_type is None, "github-actions does not support dependency-type grouping"
             elif dep_type is not None:
                 assert dep_type in {"production", "development"}
-                seen_dep_types.add(dep_type)
+                if is_wildcard:
+                    seen_wildcard_dep_types.add(dep_type)
         if eco == "npm":
-            assert seen_dep_types == {"production", "development"}
+            assert seen_wildcard_dep_types == {"production", "development"}
+
+            react_group = groups.get("react")
+            assert isinstance(react_group, dict)
+            assert react_group.get("dependency-type") is None, (
+                "react group must span both production (react/react-dom) and dev (@types/react*)"
+            )
+            assert {"react", "react-dom", "@types/react", "@types/react-dom"} <= set(react_group["patterns"])
+            assert set(react_group["update-types"]) == {"major", "minor", "patch"}
+
+            vitest_group = groups.get("vitest-and-jest-dom")
+            assert isinstance(vitest_group, dict)
+            assert vitest_group.get("dependency-type") == "development"
+            assert {"vitest", "@testing-library/jest-dom"} <= set(vitest_group["patterns"])
+            assert set(vitest_group["update-types"]) == {"major", "minor", "patch"}
+
+            prod_wildcard = groups["ui-production-minor-and-patch"]
+            dev_wildcard = groups["ui-development-minor-and-patch"]
+            assert {"react", "react-dom"} <= set(prod_wildcard.get("exclude-patterns") or [])
+            assert {"@types/react", "@types/react-dom", "vitest", "@testing-library/jest-dom"} <= set(
+                dev_wildcard.get("exclude-patterns") or []
+            )
 
 
 def test_claude_code_review_workflow_skips_dependabot_prs() -> None:
