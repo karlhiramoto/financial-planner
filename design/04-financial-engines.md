@@ -2,10 +2,10 @@
 
 All financial calculations MUST run deterministically in Python (`server/src/financial_planner/engines/`), with pure functions testable against golden vectors (`design/06-testing-and-verification.md`).
 
-### Display-Currency Contract (all engines)
+## Display-Currency Contract
 
-- Engines accepting a display `currency` (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`) normalize it with `strip().upper()` (empty → `USD`) and raise `ValueError("Unsupported currency '<CCY>'. Expected one of ['EUR', 'USD'].")` for anything other than `USD` / `EUR`.
-- Dashboard surfaces (`open_financial_dashboard`, `app_get_dashboard_state`) intentionally clamp unsupported values to `USD` in `main.py` before calling engines.
+- Display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`) normalize `currency` with `strip().upper()` (`None`, empty, or whitespace-only → `USD`) and raise `ValueError("Unsupported currency '<CCY>'. Expected one of ['EUR', 'USD'].")` for anything other than `USD` / `EUR`.
+- Dashboard and real-estate refresh clamping surfaces in `main.py` (`open_financial_dashboard`, `app_get_dashboard_state`, and `_real_estate_refresh_bundle` backing real-estate `app_*` mutations) strip `currency` before falling back to `profile.base_currency` (default `USD`), then intentionally clamp unsupported values to `USD` before calling engines.
 
 ## 1. Net Worth & Multi-Currency FX Attribution (`engines/net_worth.py`)
 

@@ -205,7 +205,7 @@ def compute_accounts_overview(
     holdings_limit_per_account: int | None = None,
 ) -> dict[str, Any]:
     """Compute per-broker (with holdings) and per-bank (cash & debt) overview reconciling with Net Worth."""
-    display_ccy = str(currency or "USD").strip().upper()
+    display_ccy = str(currency or "").strip().upper() or "USD"
     if display_ccy not in VALID_CURRENCIES:
         raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
 

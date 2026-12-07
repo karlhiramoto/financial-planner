@@ -109,7 +109,7 @@ def compute_net_worth_summary(
     persist_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Compute current deduplicated Net Worth + historical snapshots + FX attribution."""
-    display_ccy = str(currency or "USD").strip().upper()
+    display_ccy = str(currency or "").strip().upper() or "USD"
     if display_ccy not in VALID_CURRENCIES:
         raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
@@ -332,7 +332,7 @@ def compute_net_worth_summary(
         key=lambda row: (0 if row["accounts_count"] > 0 else 1, -float(row["total_usd"]), str(row["name"]).lower())
     )
 
-    scale =1.0 if display_ccy == "USD" else (1.0 / fx_rate if fx_rate > 0 else 1.0)
+    scale = 1.0 if display_ccy == "USD" else (1.0 / fx_rate if fx_rate > 0 else 1.0)
 
     return {
         "as_of_date": today_str,

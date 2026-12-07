@@ -1522,7 +1522,7 @@ def create_server(
     ) -> ToolResult:
         """Open or update the Financial Planner dashboard (or return a text/structured summary in chat-only hosts)."""
         runtime.reload_live_profile_if_changed()
-        req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
+        req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
         rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
@@ -2958,7 +2958,7 @@ def create_server(
         """Return full interactive payload for the requested MCP App tab."""
         runtime.reload_live_profile_if_changed()
         f = filters or {}
-        req_ccy = (currency or runtime.profile.base_currency or "USD").upper()
+        req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         base_info: dict[str, Any] = {
             "tab": tab,
@@ -5102,7 +5102,7 @@ def create_server(
         *,
         persist_snapshot: bool = False,
     ) -> dict[str, Any]:
-        req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
+        req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         return {
             "real_estate": compute_real_estate_summary(runtime.repo, currency=active_ccy, period=period),

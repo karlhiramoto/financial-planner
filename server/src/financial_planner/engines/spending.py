@@ -1609,7 +1609,7 @@ def analyze_spending(
     uncategorized_group_limit: int = 50,
 ) -> dict[str, Any]:
     """Analyze multi-currency banking & credit card spending, burn rate, savings rate, and recurring charges."""
-    display_currency = str(currency or "USD").strip().upper()
+    display_currency = str(currency or "").strip().upper() or "USD"
     if display_currency not in VALID_CURRENCIES:
         raise ValueError(f"Unsupported currency '{display_currency}'. Expected one of {sorted(VALID_CURRENCIES)}.")
 

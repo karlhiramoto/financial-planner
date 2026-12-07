@@ -662,7 +662,7 @@ def analyze_portfolio_performance(
     if tf not in VALID_TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Expected one of {sorted(VALID_TIMEFRAMES)}.")
 
-    display_ccy = str(currency or "USD").strip().upper()
+    display_ccy = str(currency or "").strip().upper() or "USD"
     if display_ccy not in VALID_CURRENCIES:
         raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
