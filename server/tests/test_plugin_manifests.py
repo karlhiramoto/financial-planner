@@ -55,6 +55,31 @@ def test_claude_manifest_mirrors_antigravity_identity_and_pyproject_version() ->
     assert claude["version"] == pyproject["project"]["version"]
 
 
+def test_license_metadata_is_consistent_across_repo() -> None:
+    """LICENSE, Claude plugin manifest, pyproject.toml, README, and design spec must all declare Apache-2.0."""
+    license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in license_text
+    assert "Version 2.0, January 2004" in license_text
+    assert "http://www.apache.org/licenses/" in license_text
+    assert "END OF TERMS AND CONDITIONS" in license_text
+    assert "MIT License" not in license_text
+
+    claude = _load(CLAUDE_DIR / "plugin.json")
+    assert claude["license"] == "Apache-2.0"
+
+    pyproject = tomllib.loads((REPO_ROOT / "server" / "pyproject.toml").read_text(encoding="utf-8"))
+    py_license = pyproject["project"]["license"]
+    py_spdx = py_license["text"] if isinstance(py_license, dict) else py_license
+    assert py_spdx == "Apache-2.0"
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "[Apache License, Version 2.0](./LICENSE)" in readme
+    assert "[MIT](./LICENSE)" not in readme
+
+    arch_doc = (REPO_ROOT / "design" / "00-architecture.md").read_text(encoding="utf-8")
+    assert "`LICENSE` (Apache-2.0)" in arch_doc
+
+
 def test_claude_marketplace_lists_this_plugin_at_repo_root() -> None:
     claude = _load(CLAUDE_DIR / "plugin.json")
     marketplace = _load(CLAUDE_DIR / "marketplace.json")

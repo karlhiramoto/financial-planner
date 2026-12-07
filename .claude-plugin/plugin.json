@@ -9,7 +9,7 @@
   },
   "homepage": "https://github.com/karlhiramoto/financial-planner",
   "repository": "https://github.com/karlhiramoto/financial-planner",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": ["finance", "portfolio", "net-worth", "tax", "retirement", "read-only"],
   "mcpServers": {
     "planner": {

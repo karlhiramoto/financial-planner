@@ -21,7 +21,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_host_mode.py`**
   - `create_server(host_mode="claude-code")` vs. `"antigravity"` tool/resource filtering (`app_*` and `ui://` omitted in Claude Code, `holdings_limit_per_account=25`, CLI `--host-mode` validation).
 - **`tests/test_plugin_manifests.py`**
-  - Parity between `plugin.json`, `.claude-plugin/plugin.json`, `marketplace.json`, `mcp_config.json`, `server/pyproject.toml`, and Claude Code hook launcher isolation.
+  - Parity between `plugin.json`, `.claude-plugin/plugin.json`, `marketplace.json`, `mcp_config.json`, `server/pyproject.toml`, `LICENSE`, `README.md`, and Claude Code hook launcher isolation.
 - **`tests/test_backup_and_migration.py`**
   - Portable `.zip`/`.db` backup export, inspection, and import round-trips, `v0`..`v5` → `v6` auto-upgrades, `Scrypt + AES-256-GCM` credential encryption, chat-vs-app secret isolation, hostile archive/SQLite fuzzing, and SSRF URL validation.
 - **`tests/test_zero_leak.py`**

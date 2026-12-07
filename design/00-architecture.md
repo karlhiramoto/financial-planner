@@ -151,7 +151,7 @@ The repository root provides a stdlib-only Python 3.10+ script ([`rebuild.py`](.
 
 ### 4.2 Clean-Room Rebuild From Zero
 To rebuild the entire application from zero using only `AGENTS.md` and `design/00`–`06`:
-1. Initialize repo with `LICENSE` (MIT), `.gitignore` (blocking all private data/artifacts), `plugin.json`, `mcp_config.json`, `hooks.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `assets/logo.svg`, and `rules/AGENTS.md`.
+1. Initialize repo with `LICENSE` (Apache-2.0), `.gitignore` (blocking all private data/artifacts), `plugin.json`, `mcp_config.json`, `hooks.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `assets/logo.svg`, and `rules/AGENTS.md`.
 2. Implement `hooks/readonly_guard.py` (Antigravity + `--format claude`) and `hooks/session_rules.py` per `design/01-security-and-readonly.md` and verify with the full hook security test matrix.
 3. Implement `server/` (`pyproject.toml`, `db/schema.sql`, `db/repository.py`, `profile.py`, `secrets.py`, `demo_seed.py`) per `design/02-data-model.md`.
    - `util/` holds stdlib-only leaf helpers shared across layers, so any module can import them without cycles:
