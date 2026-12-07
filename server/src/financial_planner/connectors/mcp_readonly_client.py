@@ -322,6 +322,15 @@ class ReadOnlyMcpClient:
             return {str(p) for p in req if isinstance(p, str)}
         return set()
 
+    def tool_property_params(self, tool_name: str) -> set[str]:
+        """Return all parameter names declared in the remote tool's inputSchema `properties` (if known)."""
+        norm = _to_snake(tool_name.split(":")[-1])
+        schema = self._discovered_schemas.get(norm) or {}
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            return {str(p) for p in props if isinstance(p, str)}
+        return set()
+
     async def call_readonly_tool(
         self,
         tool_name: str,

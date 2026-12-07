@@ -104,6 +104,8 @@ LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MAX_TAX_LOT_SYMBOL_QUERIES = 50
 MAX_PER_ACCOUNT_QUERIES = 20
+# inputSchema parameter names that scope a Robinhood MCP tool to one account, in preference order
+_RH_ACCOUNT_PARAMS = ("account_number", "rhs_account_number", "account_id", "accountId", "card_id")
 
 # Strictly read-only Robinhood Official MCP tool allowlist.
 # Every entry MUST start with `get_` and carry zero mutating semantics.
@@ -803,6 +805,23 @@ def _extract_rh_list(payload: Any, *keys: str) -> list[dict[str, Any]]:
     return _extract_list(_unwrap_rh_payload(payload), *keys)
 
 
+_RH_CC_ROW_KEYS = ("account_id", "id", "current_balance", "balance", "statement_balance", "card_id")
+
+
+def _extract_rh_credit_rows(payload: Any) -> list[dict[str, Any]]:
+    """Extract credit-card account rows, including the live singular `{"data": {"credit_account": {...}}}` shape."""
+    payload = _unwrap_rh_payload(payload)
+    if isinstance(payload, dict):
+        for key in ("credit_account", "credit_card_account", "credit_card"):
+            single = payload.get(key)
+            if isinstance(single, dict):
+                return [single]
+    rows = _extract_list(payload, "accounts", "credit_card_accounts", "credit_accounts", "cards", "data", "items")
+    if not rows and isinstance(payload, dict) and any(k in payload for k in _RH_CC_ROW_KEYS):
+        rows = [payload]
+    return rows
+
+
 def _normalize_robinhood_payloads(
     *,
     raw_accounts: Any,
@@ -930,15 +949,7 @@ def _normalize_robinhood_payloads(
         }
 
     # Optional Robinhood Credit Card account (`get_credit_card_account`)
-    raw_credit_accounts = _unwrap_rh_payload(raw_credit_accounts)
-    cc_rows = _extract_rh_list(
-        raw_credit_accounts, "accounts", "credit_card_accounts", "credit_accounts", "cards", "data", "items"
-    )
-    if isinstance(raw_credit_accounts, dict) and not cc_rows and any(
-        k in raw_credit_accounts
-        for k in ("account_id", "id", "current_balance", "balance", "statement_balance", "card_id")
-    ):
-        cc_rows = [raw_credit_accounts]
+    cc_rows = _extract_rh_credit_rows(raw_credit_accounts)
     default_cc_ext: str | None = None
     for idx, crow in enumerate(cc_rows):
         cext = str(crow.get("account_id") or crow.get("id") or crow.get("card_id") or f"rh_cc_{idx + 1}").strip()
@@ -1526,12 +1537,10 @@ class RobinhoodMcpConnector:
         optional: bool = True,
         rhs_to_acct: dict[str, str] | None = None,
         prefer_rhs: bool = False,
+        default_param: str = "account_number",
     ) -> list[tuple[str | None, Any]]:
         req = client.tool_required_params(tool_name)
-        acct_param = next(
-            (p for p in ("account_number", "rhs_account_number", "account_id", "accountId", "card_id") if p in req),
-            None,
-        )
+        acct_param = next((p for p in _RH_ACCOUNT_PARAMS if p in req), None)
         unmet_req = req - ({acct_param} if acct_param else set()) - {"limit", "cursor", "page", "offset"}
         if unmet_req:
             if optional:
@@ -1553,26 +1562,29 @@ class RobinhoodMcpConnector:
                 f"Skipped optional Robinhood tool '{tool_name}' (no account numbers discovered for required '{acct_param}')."
             )
             return []
-        # Robinhood live MCP tools may omit `required`/`properties` in inputSchema even when they scope by account_number/rhs_account_number
+        # Robinhood live MCP tools may omit `required` (and sometimes `properties`) from inputSchema even when they
+        # scope by account. Use a declared optional account property when there is one; if the schema declares
+        # properties but none scope by account, call globally; with no properties at all, fall back to `default_param`.
         if not acct_param and not req and account_numbers:
-            if prefer_rhs and rhs_to_acct:
-                out = []
-                for rhs_num, canonical_acct in list(rhs_to_acct.items())[:MAX_PER_ACCOUNT_QUERIES]:
-                    res = await self._call_tool_safely(
-                        client, tool_name, {"rhs_account_number": rhs_num}, warnings, optional=optional
-                    )
-                    if res is not None:
-                        out.append((canonical_acct, res))
-                return out
-            if len(account_numbers) > 1 or not prefer_rhs:
-                out = []
-                for acct_num in account_numbers[:MAX_PER_ACCOUNT_QUERIES]:
-                    res = await self._call_tool_safely(
-                        client, tool_name, {"account_number": acct_num}, warnings, optional=optional
-                    )
-                    if res is not None:
-                        out.append((acct_num, res))
-                return out
+            props = client.tool_property_params(tool_name)
+            prop_param = next((p for p in _RH_ACCOUNT_PARAMS if p in props), None)
+            if not props or prop_param:
+                loop_targets: list[tuple[str, str]] = []
+                param = prop_param or default_param
+                if rhs_to_acct and (prop_param == "rhs_account_number" or (prop_param is None and prefer_rhs)):
+                    param = "rhs_account_number"
+                    loop_targets = list(rhs_to_acct.items())[:MAX_PER_ACCOUNT_QUERIES]
+                elif prop_param != "rhs_account_number" and (prop_param or len(account_numbers) > 1 or not prefer_rhs):
+                    loop_targets = [(a, a) for a in account_numbers[:MAX_PER_ACCOUNT_QUERIES]]
+                if loop_targets:
+                    out = []
+                    for query_num, canonical_acct in loop_targets:
+                        res = await self._call_tool_safely(
+                            client, tool_name, {param: query_num}, warnings, optional=optional
+                        )
+                        if res is not None:
+                            out.append((canonical_acct, res))
+                    return out
         res = await self._call_tool_safely(client, tool_name, {}, warnings, optional=optional)
         return [(None, res)] if res is not None else []
 
@@ -1592,13 +1604,14 @@ class RobinhoodMcpConnector:
                 enriched.get("account_number")
                 or enriched.get("account_id")
                 or enriched.get("accountId")
+                or enriched.get("rhs_account_number")
                 or enriched.get("card_id")
                 or ""
             ).strip()
             canonical_explicit = (aliases or {}).get(explicit_acct, explicit_acct)
             if fallback_acct and explicit_acct:
                 if canonical_explicit == fallback_acct:
-                    # e.g. a crypto row carrying `rhs_account_number`: re-key it to the canonical brokerage account
+                    # A known alias (`rhs_account_number`, internal `id`/UUID): re-key it to the canonical account
                     if explicit_acct != fallback_acct:
                         enriched["account_number"] = fallback_acct
                         enriched["account_id"] = fallback_acct
@@ -1622,6 +1635,9 @@ class RobinhoodMcpConnector:
         account_symbol_pairs: list[tuple[str | None, str]],
         account_numbers: list[str],
         warnings: list[str],
+        *,
+        rhs_to_acct: dict[str, str] | None = None,
+        aliases: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         req = client.tool_required_params(tool_name)
         sym_param = next((p for p in ("symbol", "ticker", "currency_pair", "asset_code") if p in req), None)
@@ -1633,6 +1649,18 @@ class RobinhoodMcpConnector:
         if unmet_req:
             warnings.append(f"Skipped optional Robinhood tool '{tool_name}' (requires parameters: {sorted(req)}).")
             return []
+
+        # Pairs/account lists carry canonical account numbers; translate them when the tool scopes by rhs_account_number.
+        acct_to_rhs = {acct: rhs for rhs, acct in (rhs_to_acct or {}).items()}
+        missing_rhs: set[str] = set()
+
+        def query_value(canonical_acct: str) -> str | None:
+            if acct_param != "rhs_account_number":
+                return canonical_acct
+            rhs = acct_to_rhs.get(canonical_acct)
+            if rhs is None:
+                missing_rhs.add(canonical_acct)
+            return rhs
 
         raw_batches: list[tuple[str | None, str | None, Any]] = []
         if sym_param and acct_param:
@@ -1649,8 +1677,11 @@ class RobinhoodMcpConnector:
                             seen_pairs.add((fallback_a, sym))
                             queried_pairs.append((fallback_a, sym))
             for acct_num, sym in queried_pairs[:MAX_TAX_LOT_SYMBOL_QUERIES]:
+                q_acct = query_value(acct_num)
+                if q_acct is None:
+                    continue
                 res = await self._call_tool_safely(
-                    client, tool_name, {sym_param: sym, acct_param: acct_num}, warnings, optional=True
+                    client, tool_name, {sym_param: sym, acct_param: q_acct}, warnings, optional=True
                 )
                 if res is not None:
                     raw_batches.append((sym, acct_num, res))
@@ -1662,13 +1693,21 @@ class RobinhoodMcpConnector:
                     raw_batches.append((sym, None, res))
         elif acct_param and account_numbers:
             for acct_num in account_numbers[:MAX_PER_ACCOUNT_QUERIES]:
-                res = await self._call_tool_safely(client, tool_name, {acct_param: acct_num}, warnings, optional=True)
+                q_acct = query_value(acct_num)
+                if q_acct is None:
+                    continue
+                res = await self._call_tool_safely(client, tool_name, {acct_param: q_acct}, warnings, optional=True)
                 if res is not None:
                     raw_batches.append((None, acct_num, res))
         elif not acct_param:
             res = await self._call_tool_safely(client, tool_name, {}, warnings, optional=True)
             if res is not None:
                 raw_batches.append((None, None, res))
+        if missing_rhs:
+            warnings.append(
+                f"Skipped {len(missing_rhs)} account(s) for Robinhood tool '{tool_name}' "
+                "(no rhs_account_number discovered for the account)."
+            )
 
         lots: list[dict[str, Any]] = []
         for fallback_sym, fallback_acct, payload in raw_batches:
@@ -1678,7 +1717,14 @@ class RobinhoodMcpConnector:
                     enriched.get("symbol") or enriched.get("ticker") or enriched.get("asset_code") or enriched.get("currency_code")
                 ):
                     enriched["symbol"] = fallback_sym
-                if fallback_acct and not (enriched.get("account_number") or enriched.get("account_id")):
+                explicit_acct = str(
+                    enriched.get("account_number") or enriched.get("account_id") or enriched.get("rhs_account_number") or ""
+                ).strip()
+                if explicit_acct and aliases and explicit_acct in aliases:
+                    # Re-key lots tagged with an rhs_account_number / internal id alias to the canonical account
+                    enriched["account_number"] = aliases[explicit_acct]
+                    enriched["account_id"] = aliases[explicit_acct]
+                elif fallback_acct and not (enriched.get("account_number") or enriched.get("account_id")):
                     enriched["account_number"] = fallback_acct
                 lots.append(enriched)
         return lots
@@ -1730,12 +1776,23 @@ class RobinhoodMcpConnector:
                     rhs_to_acct[rhs_num] = acct_num
 
             broker_known = set(account_numbers)
+            # Secondary identifiers from `get_accounts` (rhs number, internal id/UUID) map back to the canonical
+            # account number, so rows tagged with them are re-keyed (or filtered in per-account loops) correctly.
+            acct_aliases: dict[str, str] = {}
+            for r in discovered_acct_rows:
+                acct_num = str(r.get("account_number") or r.get("account_id") or r.get("accountId") or r.get("id") or "").strip()
+                if not acct_num:
+                    continue
+                for alias_key in ("rhs_account_number", "account_id", "accountId", "id", "uuid"):
+                    alias = str(r.get(alias_key) or "").strip()
+                    if alias and alias != acct_num and alias not in broker_known:
+                        acct_aliases[alias] = acct_num
 
             def tag_broker(
                 items: list[dict[str, Any]], acct: str | None, source_tool: str | None = None
             ) -> list[dict[str, Any]]:
                 return self._tag_account_on_items(
-                    items, acct, source_tool=source_tool, known_accts=broker_known, aliases=rhs_to_acct
+                    items, acct, source_tool=source_tool, known_accts=broker_known, aliases=acct_aliases
                 )
 
             # 2. Portfolio & Balances (cash only; inject queried account_number if omitted in payload)
@@ -1821,12 +1878,22 @@ class RobinhoodMcpConnector:
                 if p.get("symbol") or p.get("currency_code") or p.get("asset_code") or p.get("currency_pair") or p.get("ticker")
             ]
             raw_equity_lots = (
-                await self._call_tax_lots_tool(client, "get_equity_tax_lots", eq_pairs, account_numbers, warnings)
+                await self._call_tax_lots_tool(
+                    client, "get_equity_tax_lots", eq_pairs, account_numbers, warnings, aliases=acct_aliases
+                )
                 if "get_equity_tax_lots" in available
                 else []
             )
             raw_crypto_lots = (
-                await self._call_tax_lots_tool(client, "get_crypto_tax_lots", crypto_pairs, account_numbers, warnings)
+                await self._call_tax_lots_tool(
+                    client,
+                    "get_crypto_tax_lots",
+                    crypto_pairs,
+                    account_numbers,
+                    warnings,
+                    rhs_to_acct=rhs_to_acct,
+                    aliases=acct_aliases,
+                )
                 if "get_crypto_tax_lots" in available
                 else []
             )
@@ -1880,7 +1947,7 @@ class RobinhoodMcpConnector:
                     if isinstance(b, dict) and (b.get("account_id") or b.get("id") or b.get("account_number"))
                 ]
                 for fallback_acct, batch in await self._call_per_account_or_global(
-                    client, "get_banking_transactions", bank_ids, warnings, optional=True
+                    client, "get_banking_transactions", bank_ids, warnings, optional=True, default_param="account_id"
                 ):
                     extracted = _extract_rh_list(batch, "transactions", "data", "items", "results")
                     raw_bank_txs.extend(self._tag_account_on_items(extracted, fallback_acct, known_accts=set(bank_ids)))
@@ -1892,24 +1959,14 @@ class RobinhoodMcpConnector:
                     await self._call_tool_safely(client, "get_credit_card_account", {}, warnings, optional=True)
                 )
             if "get_credit_transactions" in available and raw_cc_accounts:
-                cc_list = _extract_rh_list(
-                    raw_cc_accounts, "accounts", "credit_card_accounts", "credit_accounts", "cards", "data", "items"
-                ) or (
-                    [raw_cc_accounts]
-                    if isinstance(raw_cc_accounts, dict)
-                    and any(
-                        k in raw_cc_accounts
-                        for k in ("account_id", "id", "current_balance", "balance", "statement_balance", "card_id")
-                    )
-                    else []
-                )
+                cc_list = _extract_rh_credit_rows(raw_cc_accounts)
                 cc_ids = [
                     str(c.get("account_id") or c.get("id") or c.get("card_id")).strip()
                     for c in cc_list
                     if isinstance(c, dict) and (c.get("account_id") or c.get("id") or c.get("card_id"))
                 ]
                 for fallback_acct, batch in await self._call_per_account_or_global(
-                    client, "get_credit_transactions", cc_ids, warnings, optional=True
+                    client, "get_credit_transactions", cc_ids, warnings, optional=True, default_param="account_id"
                 ):
                     extracted = _extract_rh_list(batch, "transactions", "data", "items", "results")
                     raw_cc_txs.extend(self._tag_account_on_items(extracted, fallback_acct, known_accts=set(cc_ids)))
