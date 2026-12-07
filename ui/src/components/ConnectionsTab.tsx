@@ -751,6 +751,25 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
+  const resetEnableBankingAuthState = () => {
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    setAuthLinkData(null);
+    setAuthCallbackInput('');
+    setAuthFeedback(null);
+    setAuthAvailableAspsps([]);
+    authTriggerRef.current = null;
+  };
+
   const resetRobinhoodAuthState = () => {
     rhAuthTargetIdRef.current = null;
     rhAuthStartSeqRef.current += 1;
@@ -3250,16 +3269,15 @@ export const ConnectionsTab: React.FC<Props> = ({
         bridge={bridge}
         onRefresh={onRefresh}
         onBackupImported={async (mode) => {
+          // Server clears pending OAuth/SCA/Plaid auth leases on all backup/credential imports,
+          // so fully reset all interactive auth dialogs, seq refs, in-flight locks, and pasted inputs.
+          resetEnableBankingAuthState();
+          resetRobinhoodAuthState();
+          resetPlaidLinkState();
           if (mode === 'full' || mode === 'connections_only') {
             setEditingInstId(null);
             editingInstIdRef.current = null;
             setConfirmDeleteInst(null);
-            setAuthTargetInst(null);
-            setAuthLinkData(null);
-            setRhAuthTargetInst(null);
-            setRhAuthLinkData(null);
-            setPlaidTargetInst(null);
-            setPlaidLinkData(null);
           }
           if (onBackupImported) {
             await onBackupImported(mode);

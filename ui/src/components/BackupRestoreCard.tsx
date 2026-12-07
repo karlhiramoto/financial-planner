@@ -704,6 +704,10 @@ export const BackupRestoreCard: React.FC<Props> = ({
     inspection!.source_data_mode === 'demo' &&
     !isDemoMode &&
     !allowDemoIntoLive;
+  const liveIntoDemoBlocked =
+    Boolean(inspection) &&
+    isDemoMode &&
+    inspection!.source_data_mode !== 'demo';
 
   return (
     <section className="fp-card" aria-labelledby={headingId}>
@@ -1123,8 +1127,15 @@ export const BackupRestoreCard: React.FC<Props> = ({
             </label>
           )}
 
+          {inspection.compatible && liveIntoDemoBlocked && (
+            <div role="alert" className="fp-alert fp-alert--danger" style={{ marginBottom: 8 }}>
+              <AlertTriangle size={13} aria-hidden="true" /> Demo Mode only accepts Demo Mode backups to keep{' '}
+              <code>demo_ledger.db</code> strictly synthetic. Switch to Live Ledger before importing this backup.
+            </div>
+          )}
+
           {/* Import mode & optional passphrase unlock */}
-          {inspection.compatible && (
+          {inspection.compatible && !liveIntoDemoBlocked && (
             <>
               <div className="fp-form-row" style={{ marginBottom: 8 }}>
                 <label className="fp-kpi-sub" htmlFor={importModeSelectId}>

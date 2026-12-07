@@ -21,6 +21,8 @@ from financial_planner.backup import (
     ENCRYPTED_CREDS_FORMAT,
     ENCRYPTED_CREDS_VERSION,
     ENTRY_MAX_BYTES,
+    MAX_LISTED_BACKUPS,
+    MAX_PRE_IMPORT_BACKUPS,
     MAX_UPLOAD_ARCHIVE_BYTES,
     build_credential_setup_checklist,
     decrypt_credentials_envelope,
@@ -1402,6 +1404,240 @@ async def test_property_portals_validation_and_normalization_on_inspect_and_impo
     assert restored["country_group"] == "GLOBAL"
     assert restored["require_vpn_match"] is False
     assert restored["parser_hint"] == "appfolio_pdf"
+
+
+async def test_live_and_raw_db_blocked_in_demo_mode_plaid_token_reset_and_pre_import_pruning(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    # 1. Live backup (.zip) & raw SQLite (.db) MUST be refused in Demo Mode (keeping demo_ledger.db strictly synthetic)
+    live_secrets = MemorySecretStore()
+    live_secrets.set_secret("chase_us", "access_token", "access-production-live-token-A")
+    live_mcp, live_rt = create_server(data_dir=tmp_path / "machine_a", demo=False, secret_store=live_secrets)
+    live_rt.live_repo.upsert_institution(
+        {
+            "id": "chase_us",
+            "name": "Chase Live",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "config_json": json.dumps(
+                {
+                    "environment": "production",
+                    "plaid_item_id": "item_A",
+                    "plaid_institution_name": "Chase A",
+                    "transactions_cursor": "cursor_A",
+                }
+            ),
+        }
+    )
+    live_rt.live_repo.upsert_account(
+        {
+            "id": "live_real_acct",
+            "institution_id": "chase_us",
+            "name": "Real Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "USD",
+            "balance_local": 42000.0,
+        }
+    )
+
+    live_enc_exp = (
+        await live_mcp.call_tool(
+            "app_export_backup",
+            {
+                "scope": "full",
+                "label": "live_enc",
+                "include_encrypted_credentials": True,
+                "passphrase": "strong-passphrase-pr31",
+            },
+        )
+    ).structured_content
+    live_zip = Path(live_enc_exp["backup_path"])
+
+    raw_db = live_rt.backups_dir / "raw_live.db"
+    live_rt.live_repo.snapshot_to_file(raw_db)
+
+    # Switch to Demo Mode on same runtime -> inspect flags live-into-demo block; import refuses all modes!
+    await live_mcp.call_tool("switch_data_mode", {"mode": "demo"})
+    insp_live_in_demo = (
+        await live_mcp.call_tool("inspect_database_backup", {"backup_path": live_zip.name})
+    ).structured_content
+    assert insp_live_in_demo["can_full_restore"] is False
+    assert insp_live_in_demo["can_connections_only"] is False
+    assert any("Demo Mode only accepts Demo Mode backups" in w for w in insp_live_in_demo["warnings"])
+
+    insp_raw_in_demo = (
+        await live_mcp.call_tool("inspect_database_backup", {"backup_path": raw_db.name})
+    ).structured_content
+    assert insp_raw_in_demo["can_full_restore"] is False
+    assert insp_raw_in_demo["can_connections_only"] is False
+    assert any("Demo Mode only accepts Demo Mode backups" in w for w in insp_raw_in_demo["warnings"])
+
+    for bad_args in (
+        {"backup_path": live_zip.name, "import_mode": "full", "confirm_replace": True},
+        {"backup_path": live_zip.name, "import_mode": "connections_only"},
+        {"backup_path": raw_db.name, "import_mode": "full", "confirm_replace": True},
+    ):
+        with pytest.raises(Exception, match=r"Demo Mode"):
+            await live_mcp.call_tool("import_database_backup", bad_args)
+    with pytest.raises(Exception, match=r"Demo Mode"):
+        await live_mcp.call_tool(
+            "app_import_backup",
+            {
+                "backup_path": live_zip.name,
+                "credentials_only": True,
+                "passphrase": "strong-passphrase-pr31",
+            },
+        )
+    # Demo ledger remains strictly synthetic (zero real live accounts leaked into demo_ledger.db)
+    assert live_rt.repo.get_account("live_real_acct") is None
+
+    # 2. Plaid connections_only & credentials_only with overwrite_existing_credentials=True MUST reset
+    #    mismatched plaid_item_id/transactions_cursor/plaid_institution_name/last_synced_at when token changes,
+    #    while preserving them when overwrite_existing_credentials=False or when token is unchanged.
+    dst_secrets = MemorySecretStore()
+    dst_secrets.set_secret("chase_us", "access_token", "access-production-machine-B")
+    dst_mcp, dst_rt = create_server(data_dir=tmp_path / "machine_b", demo=False, secret_store=dst_secrets)
+    dst_rt.live_repo.upsert_institution(
+        {
+            "id": "chase_us",
+            "name": "Chase Machine B",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "last_synced_at": "2026-12-06T12:00:00Z",
+            "last_sync_status": "ok",
+            "config_json": json.dumps(
+                {
+                    "environment": "production",
+                    "plaid_item_id": "item_B",
+                    "plaid_institution_name": "Chase B",
+                    "transactions_cursor": "cursor_B",
+                }
+            ),
+        }
+    )
+    dst_zip = dst_rt.backups_dir / live_zip.name
+    dst_zip.write_bytes(live_zip.read_bytes())
+
+    # 2a. overwrite_existing_credentials=False -> keeps machine B token AND cursor/item intact
+    await dst_mcp.call_tool(
+        "app_import_backup",
+        {
+            "backup_path": dst_zip.name,
+            "import_mode": "connections_only",
+            "passphrase": "strong-passphrase-pr31",
+            "overwrite_existing_credentials": False,
+        },
+    )
+    assert dst_secrets.get_secret("chase_us", "access_token") == "access-production-machine-B"
+    chase_kept = dst_rt.live_repo.get_institution("chase_us")
+    assert chase_kept is not None
+    assert chase_kept["config"]["plaid_item_id"] == "item_B"
+    assert chase_kept["config"]["transactions_cursor"] == "cursor_B"
+    assert chase_kept["last_synced_at"] == "2026-12-06T12:00:00Z"
+
+    # 2b. overwrite_existing_credentials=True with DIFFERENT token -> resets item/cursor/sync timestamps
+    await dst_mcp.call_tool(
+        "app_import_backup",
+        {
+            "backup_path": dst_zip.name,
+            "import_mode": "connections_only",
+            "passphrase": "strong-passphrase-pr31",
+            "overwrite_existing_credentials": True,
+        },
+    )
+    assert dst_secrets.get_secret("chase_us", "access_token") == "access-production-live-token-A"
+    chase_reset = dst_rt.live_repo.get_institution("chase_us")
+    assert chase_reset is not None
+    assert "plaid_item_id" not in chase_reset["config"]
+    assert "transactions_cursor" not in chase_reset["config"]
+    assert "plaid_institution_name" not in chase_reset["config"]
+    assert chase_reset["last_synced_at"] is None
+    assert chase_reset["last_sync_status"] is None
+
+    # 2c. Same token re-imported with overwrite_existing_credentials=True -> preserves fresh cursor!
+    dst_rt.live_repo.upsert_institution(
+        {
+            "id": "chase_us",
+            "name": "Chase Live",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "last_synced_at": "2026-12-07T08:00:00Z",
+            "last_sync_status": "ok",
+            "config_json": json.dumps(
+                {
+                    "environment": "production",
+                    "plaid_item_id": "item_A_synced",
+                    "plaid_institution_name": "Chase A",
+                    "transactions_cursor": "cursor_A_synced",
+                }
+            ),
+        }
+    )
+    await dst_mcp.call_tool(
+        "app_import_backup",
+        {
+            "backup_path": dst_zip.name,
+            "credentials_only": True,
+            "passphrase": "strong-passphrase-pr31",
+            "overwrite_existing_credentials": True,
+        },
+    )
+    chase_same = dst_rt.live_repo.get_institution("chase_us")
+    assert chase_same is not None
+    assert chase_same["config"]["transactions_cursor"] == "cursor_A_synced"
+
+    # 2d. credentials_only=True with DIFFERENT token -> also resets item/cursor/sync timestamps
+    dst_secrets.set_secret("chase_us", "access_token", "access-production-machine-C")
+    await dst_mcp.call_tool(
+        "app_import_backup",
+        {
+            "backup_path": dst_zip.name,
+            "credentials_only": True,
+            "passphrase": "strong-passphrase-pr31",
+            "overwrite_existing_credentials": True,
+        },
+    )
+    chase_cred_reset = dst_rt.live_repo.get_institution("chase_us")
+    assert chase_cred_reset is not None
+    assert "plaid_item_id" not in chase_cred_reset["config"]
+    assert "transactions_cursor" not in chase_cred_reset["config"]
+    assert chase_cred_reset["last_synced_at"] is None
+
+    # 3. pre-import-*.zip pruning caps safety snapshots at MAX_PRE_IMPORT_BACKUPS (5)
+    #    AND list_available_backups() never lets pre-import-*.zip crowd out user backups!
+    for _idx in range(MAX_PRE_IMPORT_BACKUPS + 3):
+        await dst_mcp.call_tool(
+            "import_database_backup",
+            {"backup_path": dst_zip.name, "import_mode": "connections_only"},
+        )
+    pre_import_files = sorted(p.name for p in dst_rt.backups_dir.glob("pre-import-*.zip"))
+    assert len(pre_import_files) == MAX_PRE_IMPORT_BACKUPS
+
+    # Even with MAX_LISTED_BACKUPS older user backups + 10 newer pre-import-*.zip files on disk,
+    # ALL MAX_LISTED_BACKUPS user backups remain visible in list_available_backups()!
+    list_dir = tmp_path / "list_budget"
+    bdir = list_dir / "backups"
+    idir = list_dir / "imports"
+    bdir.mkdir(parents=True)
+    idir.mkdir(parents=True)
+    base_ts = 1_700_000_000
+    for i in range(MAX_LISTED_BACKUPS):
+        uf = bdir / f"user-backup-{i:03d}.zip"
+        uf.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        os.utime(uf, (base_ts + i, base_ts + i))
+    for j in range(MAX_PRE_IMPORT_BACKUPS + 5):
+        sf = bdir / f"pre-import-20261207-0000{j:02d}Z.zip"
+        sf.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        os.utime(sf, (base_ts + 1000 + j, base_ts + 1000 + j))
+
+    listed = list_available_backups(bdir, idir)
+    listed_user = [x for x in listed if not x["is_pre_import_backup"]]
+    listed_safety = [x for x in listed if x["is_pre_import_backup"]]
+    assert len(listed_user) == MAX_LISTED_BACKUPS
+    assert len(listed_safety) == MAX_PRE_IMPORT_BACKUPS
 
 
 def test_server_api_version_and_manifest_constants_sanity() -> None:

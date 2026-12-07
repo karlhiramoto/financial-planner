@@ -102,6 +102,7 @@ MAX_UPLOAD_ARCHIVE_BYTES = 5 * 1024 * 1024  # 5 MiB raw (~6.7 MiB base64) for MC
 MAX_ZIP_ENTRIES = 16
 MAX_TOTAL_UNCOMPRESSED_BYTES = 260 * 1024 * 1024  # 260 MiB cap
 MAX_LISTED_BACKUPS = 50
+MAX_PRE_IMPORT_BACKUPS = 5
 MAX_ZIP_DECOMPRESSION_RATIO = 256
 ZIP_RATIO_CHECK_THRESHOLD_BYTES = 20 * 1024 * 1024
 MAX_TRANSACTIONS_CURSOR_LEN = 4096
@@ -1803,6 +1804,74 @@ def _safe_extract_zip(zip_path: Path, staging_dir: Path) -> tuple[dict[str, Any]
 # ── High-Level Export, List, Inspect, and Import Operations ───────────────────
 
 
+def _prune_pre_import_backups(
+    backups_dir: Path,
+    *,
+    keep: int = MAX_PRE_IMPORT_BACKUPS,
+    protected_path: Path | None = None,
+) -> int:
+    """Keep at most `keep` newest `pre-import-*.zip` safety snapshots in `backups_dir`."""
+    if not backups_dir.is_dir() or keep < 1:
+        return 0
+    protected_resolved = protected_path.resolve() if protected_path is not None else None
+    candidates: list[tuple[int, str, Path]] = []
+    for child in backups_dir.iterdir():
+        if not child.is_file() or child.is_symlink():
+            continue
+        if not (child.name.startswith("pre-import-") and child.suffix.lower() == ".zip"):
+            continue
+        try:
+            st = child.stat()
+        except OSError:
+            continue
+        candidates.append((int(st.st_mtime_ns), child.name, child))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    has_protected = protected_resolved is not None and any(
+        cand.resolve() == protected_resolved for _, _, cand in candidates
+    )
+    other_budget = max(0, keep - 1) if has_protected else keep
+    kept_others = 0
+    deleted = 0
+    for _, _, candidate in candidates:
+        cand_resolved = candidate.resolve()
+        if protected_resolved is not None and cand_resolved == protected_resolved:
+            continue
+        if kept_others < other_budget:
+            kept_others += 1
+            continue
+        try:
+            candidate.unlink()
+            deleted += 1
+        except OSError:
+            pass
+    return deleted
+
+
+def _reset_plaid_item_sync_state(repo: LedgerRepository, institution_id: str) -> bool:
+    """Clear item-coupled Plaid metadata & sync timestamps when a Plaid access_token changes."""
+    with repo.immediate_transaction() as conn:
+        inst = repo.get_institution(institution_id, conn=conn)
+        if inst is None or inst.get("connector_type") != "plaid":
+            return False
+        cfg = dict(inst.get("config") or {})
+        cfg.pop("transactions_cursor", None)
+        cfg.pop("plaid_item_id", None)
+        cfg.pop("plaid_institution_name", None)
+        conn.execute(
+            """
+            UPDATE institutions
+            SET config_json = ?,
+                last_synced_at = NULL,
+                last_sync_status = NULL,
+                last_sync_error = NULL
+            WHERE id = ?
+            """,
+            (json.dumps(cfg), institution_id),
+        )
+        return True
+
+
 def list_available_backups(backups_dir: Path, imports_dir: Path) -> list[dict[str, Any]]:
     """List `.zip` and raw SQLite backup files in `${PLUGIN_DATA}/backups/` and top-level `imports/`."""
     items: list[dict[str, Any]] = []
@@ -1864,8 +1933,15 @@ def list_available_backups(backups_dir: Path, imports_dir: Path) -> list[dict[st
                     pass
             items.append(entry)
 
-    items.sort(key=lambda x: (x["modified_at"], x["filename"]), reverse=True)
-    return items[:MAX_LISTED_BACKUPS]
+    # Keep user backups and pre-import safety snapshots budgeted separately so safety
+    # snapshots can never crowd user-created backups out of the UI list.
+    user_items = [item for item in items if not item["is_pre_import_backup"]]
+    safety_items = [item for item in items if item["is_pre_import_backup"]]
+    user_items.sort(key=lambda x: (x["modified_at"], x["filename"]), reverse=True)
+    safety_items.sort(key=lambda x: (x["modified_at"], x["filename"]), reverse=True)
+    combined = user_items[:MAX_LISTED_BACKUPS] + safety_items[:MAX_PRE_IMPORT_BACKUPS]
+    combined.sort(key=lambda x: (x["modified_at"], x["filename"]), reverse=True)
+    return combined
 
 
 def create_backup_archive(
@@ -2233,9 +2309,15 @@ def inspect_backup_source(
                 )
                 validated_institutions.append(sanitized)
 
+            live_into_demo_blocked = active_data_mode == "demo" and source_data_mode != "demo"
             if source_data_mode == "demo" and active_data_mode == "live":
                 warnings.append(
                     "This backup was exported from Demo Mode. Importing it into Live Mode requires explicit opt-in."
+                )
+            elif live_into_demo_blocked:
+                warnings.append(
+                    "Demo Mode only accepts Demo Mode backups to keep demo_ledger.db strictly synthetic. "
+                    "Switch to Live Ledger before importing this backup."
                 )
 
             checklist = build_credential_setup_checklist(
@@ -2262,8 +2344,8 @@ def inspect_backup_source(
                 "current_schema_version": CURRENT_SCHEMA_VERSION,
                 "migration_required": migration_required,
                 "pending_migrations": pending_migrations,
-                "can_full_restore": compatible and export_scope == "full",
-                "can_connections_only": compatible,
+                "can_full_restore": compatible and export_scope == "full" and not live_into_demo_blocked,
+                "can_connections_only": compatible and not live_into_demo_blocked,
                 "has_encrypted_credentials": has_enc,
                 "encrypted_credentials_count": enc_count,
                 "encrypted_credential_keys": enc_keys,
@@ -2318,6 +2400,13 @@ def inspect_backup_source(
                 "and planning assumptions on this computer will be preserved."
             )
 
+            live_into_demo_blocked = active_data_mode == "demo"
+            if live_into_demo_blocked:
+                warnings.append(
+                    "Demo Mode only accepts Demo Mode backups to keep demo_ledger.db strictly synthetic. "
+                    "Switch to Live Ledger before importing a raw SQLite .db file."
+                )
+
             checklist = build_credential_setup_checklist(
                 validated_institutions,
                 [],
@@ -2339,8 +2428,8 @@ def inspect_backup_source(
                 "current_schema_version": CURRENT_SCHEMA_VERSION,
                 "migration_required": bool(db_info["migration_required"]),
                 "pending_migrations": list(db_info["pending_migrations"]),
-                "can_full_restore": bool(db_info["compatible"]),
-                "can_connections_only": bool(db_info["compatible"]),
+                "can_full_restore": bool(db_info["compatible"]) and not live_into_demo_blocked,
+                "can_connections_only": bool(db_info["compatible"]) and not live_into_demo_blocked,
                 "has_encrypted_credentials": False,
                 "encrypted_credentials_count": 0,
                 "encrypted_credential_keys": [],
@@ -2631,6 +2720,11 @@ def import_backup_source(
                     "Refusing to import a Demo Mode export into your Live ledger without explicit confirmation "
                     "(pass allow_demo_into_live=True if you intentionally want to do this)."
                 )
+            if active_data_mode == "demo" and source_data_mode != "demo":
+                raise ValueError(
+                    "Refusing to import a Live backup into Demo Mode. Demo Mode uses strictly synthetic data; "
+                    "switch to Live Ledger first before importing this backup."
+                )
             if credentials_only and not has_enc:
                 raise ValueError("This backup archive does not contain an encrypted credentials.enc bundle.")
             if (not credentials_only) and import_mode == "full" and export_scope != "full":
@@ -2639,6 +2733,11 @@ def import_backup_source(
                     "Use import_mode='connections_only' instead."
                 )
         else:
+            if active_data_mode == "demo":
+                raise ValueError(
+                    "Refusing to import a raw SQLite .db file into Demo Mode. Demo Mode uses strictly synthetic "
+                    "data; switch to Live Ledger first before importing this database."
+                )
             if credentials_only:
                 raise ValueError("Raw SQLite .db files do not contain encrypted credentials.")
 
@@ -2728,7 +2827,8 @@ def import_backup_source(
                     raise ValueError("Passphrase is required to unlock credentials.enc.")
                 encrypted_credentials_skipped = True
 
-        # Handle credentials-only unlock path cleanly without touching DB or profile.
+        # Handle credentials-only unlock path cleanly without touching DB or profile
+        # (except resetting item-coupled Plaid cursors if an existing Plaid access_token changes).
         if credentials_only:
             creds_imported = 0
             creds_skipped_existing = 0
@@ -2738,11 +2838,15 @@ def import_backup_source(
                 if not overwrite_existing_credentials and target_secrets.has_secret(sid, fld):
                     creds_skipped_existing += 1
                     continue
+                prev_token = target_secrets.get_secret(sid, fld) if fld == "access_token" else None
                 try:
                     target_secrets.set_secret(sid, fld, val)
                     creds_imported += 1
                 except Exception:  # noqa: BLE001
                     failed_unlock_keys.append(f"{sid}:{fld}")
+                    continue
+                if fld == "access_token" and prev_token != val:
+                    _reset_plaid_item_sync_state(target_repo, sid)
             if failed_unlock_keys:
                 raise RuntimeError(
                     f"Failed to store {len(failed_unlock_keys)} OS Keyring key(s) "
@@ -2826,7 +2930,7 @@ def import_backup_source(
                         profile_replaced = True
 
                 ensure_default_global_fn(target_repo)
-                if active_data_mode == "demo" and demo_seed_version is not None:
+                if active_data_mode == "demo" and source_data_mode == "demo" and demo_seed_version is not None:
                     target_repo.set_user_version(demo_seed_version)
             except Exception as post_exc:
                 # Best-effort atomic rollback of BOTH SQLite DB and profile.yaml.
@@ -3001,6 +3105,10 @@ def import_backup_source(
                 "country_groups": len(active_profile.country_groups),
             }
 
+        # Prune older pre-import-*.zip snapshots only AFTER DB + profile restore/merge commits
+        # so a failed/rolled-back import never deletes an older safety backup the user was trying to restore.
+        _prune_pre_import_backups(backups_dir, protected_path=Path(pre_import_backup_path))
+
         # Restore decrypted keyring entries (if passphrase was provided).
         # Never abort post-commit DB/profile completion if OS Keyring write fails for a key; record a redacted warning.
         creds_imported = 0
@@ -3011,11 +3119,21 @@ def import_backup_source(
             if not overwrite_existing_credentials and target_secrets.has_secret(sid, fld):
                 creds_skipped_existing += 1
                 continue
+            prev_token = (
+                target_secrets.get_secret(sid, fld)
+                if (import_mode == "connections_only" and fld == "access_token")
+                else None
+            )
             try:
                 target_secrets.set_secret(sid, fld, val)
                 creds_imported += 1
             except Exception:  # noqa: BLE001
                 failed_keyring_keys.append(f"{sid}:{fld}")
+                continue
+            # When connections_only replaces a Plaid access_token with a different token, drop the local
+            # machine's item-coupled Plaid metadata/cursor so the next sync never pairs mismatched items.
+            if import_mode == "connections_only" and fld == "access_token" and prev_token != val:
+                _reset_plaid_item_sync_state(target_repo, sid)
 
         if failed_keyring_keys:
             warnings.append(

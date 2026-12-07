@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { BackupRestoreCard } from '../components/BackupRestoreCard';
+import { ConnectionsTab } from '../components/ConnectionsTab';
 import { ConnectionsPayload, CredentialChecklistItem, HostBridge } from '../types';
 
 function makeConnections(overrides: Partial<ConnectionsPayload> = {}): ConnectionsPayload {
@@ -762,5 +763,243 @@ describe('BackupRestoreCard', () => {
     expect(screen.queryByRole('button', { name: /Restore Full Backup/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Close Preview' }));
     expect(screen.queryByRole('region', { name: 'Backup Inspection Preview' })).not.toBeInTheDocument();
+  });
+
+  it('blocks Live/raw-DB imports while in Demo Mode and closes open auth dialogs on credentials_only unlock in ConnectionsTab', async () => {
+    const liveInDemoInspection = {
+      status: 'ok',
+      source_kind: 'zip_backup',
+      filename: 'live_export.zip',
+      size_bytes: 4096,
+      export_scope: 'full',
+      exported_at: '2026-12-07T09:00:00Z',
+      app_version: '0.1.0',
+      source_data_mode: 'live',
+      active_data_mode: 'demo',
+      compatible: true,
+      needs_app_upgrade: false,
+      detected_schema_version: 6,
+      current_schema_version: 6,
+      migration_required: false,
+      pending_migrations: [],
+      can_full_restore: false,
+      can_connections_only: false,
+      has_encrypted_credentials: true,
+      encrypted_credentials_count: 1,
+      encrypted_credential_keys: ['ibkr_us:token'],
+      summary: { institutions: 1, accounts: 2 },
+      connections_preview: { institutions: [], gdrive_folders: [], country_groups: [] },
+      credential_setup_checklist: [],
+      credential_setup_summary: {
+        total: 0,
+        ready: 0,
+        missing: 0,
+        invalid: 0,
+        config_missing: 0,
+        info: 0,
+        optional: 0,
+        deprecated: 0,
+        action_required: 0,
+      },
+      warnings: [
+        'Demo Mode only accepts Demo Mode backups to keep demo_ledger.db strictly synthetic. Switch to Live Ledger before importing this backup.',
+      ],
+    };
+
+    const demoCallTool = vi.fn(async (name: string) => {
+      if (name === 'app_inspect_backup') return liveInDemoInspection;
+      return {};
+    });
+
+    const { unmount } = render(
+      <BackupRestoreCard
+        connections={makeConnections({
+          data_mode: 'demo',
+          backups: [
+            {
+              filename: 'live_export.zip',
+              location: 'backups',
+              path: '/tmp/fp/backups/live_export.zip',
+              size_bytes: 4096,
+              modified_at: '2026-12-07T09:00:00Z',
+              kind: 'zip_backup',
+              export_scope: 'full',
+              schema_version: 6,
+              source_data_mode: 'live',
+              has_encrypted_credentials: true,
+              is_pre_import_backup: false,
+            },
+          ],
+        })}
+        bridge={makeBridge(demoCallTool)}
+        onRefresh={vi.fn(async () => undefined)}
+        onChecklistAction={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Demo Mode only accepts Demo Mode backups/i);
+    expect(screen.queryByRole('button', { name: /Restore Full Backup/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Import Mode')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close Preview' })).toBeInTheDocument();
+    unmount();
+
+    // Verify ConnectionsTab closes an open Enable Banking SCA dialog when credentials_only unlock completes
+    const ebConnections = makeConnections({
+      data_mode: 'live',
+      institutions: [
+        {
+          id: 'openbank_es',
+          name: 'Openbank ES',
+          connector_type: 'enable_banking',
+          country_group: 'ES',
+          require_vpn_match: true,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          is_fresh_24h: false,
+          has_credentials: false,
+          config: { aspsp_name: 'Openbank', aspsp_country: 'ES' },
+        },
+      ],
+      shared_enable_banking: {
+        has_app_id: true,
+        has_private_key: true,
+        ready: true,
+      },
+      backups: [
+        {
+          filename: 'enc_keys.zip',
+          location: 'backups',
+          path: '/tmp/fp/backups/enc_keys.zip',
+          size_bytes: 2048,
+          modified_at: '2026-12-07T09:00:00Z',
+          kind: 'zip_backup',
+          export_scope: 'connections_config',
+          schema_version: 6,
+          source_data_mode: 'live',
+          has_encrypted_credentials: true,
+          is_pre_import_backup: false,
+        },
+      ],
+    });
+
+    const connCallTool = vi.fn(async (name: string) => {
+      if (name === 'app_enable_banking_list_aspsps') {
+        return { aspsps: [{ name: 'Openbank', country: 'ES' }] };
+      }
+      if (name === 'app_inspect_backup') {
+        return {
+          status: 'ok',
+          source_kind: 'zip_backup',
+          filename: 'enc_keys.zip',
+          size_bytes: 2048,
+          export_scope: 'connections_config',
+          exported_at: '2026-12-07T09:00:00Z',
+          app_version: '0.1.0',
+          source_data_mode: 'live',
+          active_data_mode: 'live',
+          compatible: true,
+          needs_app_upgrade: false,
+          detected_schema_version: 6,
+          current_schema_version: 6,
+          migration_required: false,
+          pending_migrations: [],
+          can_full_restore: false,
+          can_connections_only: true,
+          has_encrypted_credentials: true,
+          encrypted_credentials_count: 1,
+          encrypted_credential_keys: ['ibkr_us:token'],
+          summary: { institutions: 1 },
+          connections_preview: { institutions: [], gdrive_folders: [], country_groups: [] },
+          credential_setup_checklist: [],
+          credential_setup_summary: {
+            total: 0,
+            ready: 0,
+            missing: 0,
+            invalid: 0,
+            config_missing: 0,
+            info: 0,
+            optional: 0,
+            deprecated: 0,
+            action_required: 0,
+          },
+          warnings: [],
+        };
+      }
+      if (name === 'app_import_backup') {
+        return {
+          status: 'imported',
+          import_mode: 'credentials_only',
+          filename: 'enc_keys.zip',
+          pre_import_backup_path: null,
+          migrations_applied: [],
+          from_schema_version: 6,
+          to_schema_version: 6,
+          legacy_sessions_scrubbed: 0,
+          imported_summary: { credentials_imported: 1 },
+          conflicts: [],
+          credentials_imported: 1,
+          credentials_skipped_existing: 0,
+          encrypted_credentials_skipped: false,
+          credential_setup_checklist: [],
+          credential_setup_summary: {
+            total: 0,
+            ready: 0,
+            missing: 0,
+            invalid: 0,
+            config_missing: 0,
+            info: 0,
+            optional: 0,
+            deprecated: 0,
+            action_required: 0,
+          },
+          warnings: [],
+          backups: [],
+        };
+      }
+      return {};
+    });
+
+    render(
+      <ConnectionsTab
+        connections={ebConnections}
+        bridge={makeBridge(connCallTool)}
+        canSync={true}
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => undefined)}
+        onRefresh={vi.fn(async () => undefined)}
+        onLoadDemo={vi.fn(async () => undefined)}
+        onSwitchToLive={vi.fn(async () => undefined)}
+      />,
+    );
+
+    // Open Enable Banking SCA panel
+    fireEvent.click(screen.getByRole('button', { name: /Authorize SCA/i }));
+    expect(await screen.findByRole('region', { name: 'Enable Banking AIS Authorization' })).toBeInTheDocument();
+
+    // Inspect encrypted backup and run credentials_only unlock -> open SCA panel MUST close!
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    const modeSelect = await screen.findByLabelText('Import Mode');
+    fireEvent.change(modeSelect, { target: { value: 'credentials_only' } });
+    fireEvent.change(screen.getByLabelText('Backup Decryption Passphrase'), {
+      target: { value: 'strong-passphrase-123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock Encrypted Keys/i }));
+
+    await waitFor(() => {
+      expect(connCallTool).toHaveBeenCalledWith(
+        'app_import_backup',
+        expect.objectContaining({ credentials_only: true }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'Enable Banking AIS Authorization' })).not.toBeInTheDocument();
+    });
   });
 });
