@@ -12,47 +12,80 @@ export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 /** EUR→USD fallback used until a GLOBAL market-data sync caches a real rate (matches the server). */
 export const DEFAULT_FX_USD_PER_EUR = 1.1;
 
+function clampDecimals(decimals: number, fallback: number): number {
+  if (typeof decimals !== 'number' || !Number.isFinite(decimals)) return fallback;
+  return Math.min(20, Math.max(0, Math.trunc(decimals)));
+}
+
 /**
- * Return a usable USD-per-EUR rate: the given rate when it is a finite number above zero, else the
- * fallback. Replaces both `fx || 1.1` (which lets negative rates through) and `fx > 0 ? fx : 1.1`
- * (which lets `Infinity` through).
+ * Return the first finite, positive USD-per-EUR rate from `rate` and any `fallbacks`, else the
+ * default fallback. Replaces `fx || 1.1` (which lets negative rates through), `fx > 0 ? fx : 1.1`
+ * (which lets `Infinity` through), and multi-candidate chains in `TaxTab`/`PlanningTab`.
  */
-export function resolveFx(rate: number | null | undefined): number {
-  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_FX_USD_PER_EUR;
+export function resolveFx(
+  rate: number | null | undefined,
+  ...fallbacks: Array<number | null | undefined>
+): number {
+  if (typeof rate === 'number' && Number.isFinite(rate) && rate > 0) return rate;
+  for (const candidate of fallbacks) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
+  }
+  return DEFAULT_FX_USD_PER_EUR;
 }
 
 /**
  * Format a percentage value (already ×100) with fixed decimals, or `—` when missing or non-finite.
- * `signed` prefixes positive values with `+`. Source: AccountsTab `formatPct`.
+ * `signed` prefixes positive non-zero rounded values with `+`; tiny values rounding to zero never
+ * render `-0.0%` or `+0.0%`. Source: AccountsTab `formatPct` (and AnalystTab/RealEstateTab `fmtPct`).
  */
 export function formatPct(val: number | null | undefined, decimals = 1, signed = false): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
-  return `${signed && val > 0 ? '+' : ''}${val.toFixed(decimals)}%`;
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+  const safeDecimals = clampDecimals(decimals, 1);
+  const formatted = val.toFixed(safeDecimals);
+  if (Number(formatted) === 0) return `${(0).toFixed(safeDecimals)}%`;
+  return `${signed && val > 0 ? '+' : ''}${formatted}%`;
 }
 
 /**
  * Format an amount in its own (local) currency: `$`/`€` for USD/EUR, `£` for GBP, otherwise a
- * trailing ISO code. Blank codes fall back to USD. Source: RealEstateTab / SpendingTab
+ * trailing ISO code. Blank/whitespace codes fall back to USD; non-finite amounts render `—`;
+ * tiny negative values rounding to zero suppress `-`. Source: RealEstateTab / SpendingTab
  * `formatLocalAmount` (identical apart from the default `decimals`, so callers pass it explicitly).
  */
-export function formatLocalAmount(amount: number, currencyCode: string, decimals = 0): string {
-  const code = (currencyCode || 'USD').toUpperCase();
-  if (code === 'USD' || code === 'EUR') {
-    return formatSignedCurrency(amount, code as CurrencyCode, decimals);
-  }
+export function formatLocalAmount(
+  amount: number | null | undefined,
+  currencyCode: string | null | undefined,
+  decimals = 0,
+): string {
+  if (typeof amount !== 'number' || !Number.isFinite(amount)) return '—';
+  const safeDecimals = clampDecimals(decimals, 0);
+  const code = (typeof currencyCode === 'string' ? currencyCode : '').trim().toUpperCase() || 'USD';
   const absFormatted = Math.abs(amount).toLocaleString('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
+    minimumFractionDigits: safeDecimals,
+    maximumFractionDigits: safeDecimals,
   });
-  const sign = amount < 0 ? '-' : '';
+  const isZero = !/[1-9]/.test(absFormatted);
+  if (code === 'USD' || code === 'EUR') {
+    return formatSignedCurrency(isZero ? 0 : amount, code as CurrencyCode, safeDecimals);
+  }
+  const sign = amount < 0 && !isZero ? '-' : '';
   if (code === 'GBP') return `${sign}£${absFormatted}`;
   return `${sign}${absFormatted} ${code}`;
 }
 
-/** Human-readable byte size (B / KB / MB, 1024-based). Source: BackupRestoreCard `formatByteSize`. */
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+/**
+ * Human-readable byte size (B / KB / MB, 1024-based), or `—` for negative or non-finite values.
+ * Promotes values that round to `1024.0 KB` into `1.00 MB`. Source: BackupRestoreCard `formatByteSize`.
+ */
+export function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
+  const whole = Math.round(bytes);
+  if (whole < 1024) return `${whole} B`;
+  const kb = bytes / 1024;
+  const kbFormatted = kb.toFixed(1);
+  if (Number(kbFormatted) < 1024) return `${kbFormatted} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 

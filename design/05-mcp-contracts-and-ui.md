@@ -388,8 +388,9 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
 
 ### 3.3 Shared UI Helpers (`ui/src/lib/`)
 - `ui/src/lib/format.ts` holds display and input-guard helpers that tabs used to copy privately:
-  - `resolveFx(rate)`: returns the rate when it is finite and `> 0`, else `DEFAULT_FX_USD_PER_EUR` (`1.1`, matching the server). Replaces `fx || 1.1` and `fx > 0 ? fx : 1.1`.
-  - `formatPct(val, decimals = 1, signed = false)`: renders `—` for `null`, `undefined`, `NaN` and `±Infinity`.
-  - `formatLocalAmount(amount, code, decimals)`: `$`/`€` for USD/EUR, `£` for GBP, otherwise a trailing ISO code.
-  - `formatBytes`, `errMsg` and `CONTROL_CHAR_RE`.
+  - `resolveFx(rate, ...fallbacks)`: returns the first finite `> 0` rate across `rate` and any fallback candidates, else `DEFAULT_FX_USD_PER_EUR` (`1.1`, matching the server). Replaces `fx || 1.1`, `fx > 0 ? fx : 1.1`, and multi-candidate chains in `TaxTab`/`PlanningTab`.
+  - `formatPct(val, decimals = 1, signed = false)`: renders `—` for `null`, `undefined`, `NaN`, and `±Infinity`, clamps `decimals` (`0..20`), and suppresses `-0.0%` / `+0.0%` rounded-zero sign artifacts.
+  - `formatLocalAmount(amount, code, decimals = 0)`: trims/normalizes blank or whitespace codes to `USD`, renders `$`/`€` for USD/EUR, `£` for GBP, otherwise a trailing ISO code, renders `—` for non-finite/nullish amounts, clamps `decimals` (`0..20`), and suppresses `-` on rounded-zero values.
+  - `formatBytes(bytes)`: 1024-based `B` / `KB` / `MB` formatting returning `—` for negative or non-finite values and promoting values that round to `1024.0 KB` into `1.00 MB`.
+  - `errMsg` and `CONTROL_CHAR_RE`.
 - New UI code imports these instead of adding private copies. Existing tabs move over one at a time.
