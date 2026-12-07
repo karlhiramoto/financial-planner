@@ -46,6 +46,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Cross-connector parity for `_safe_float` and `plaid._safe_optional_float` (non-finite/overflow/`Decimal`, boolean, `NaN`-sentinel default, and thousands-separator inputs).
 - **`tests/test_robinhood_oauth_sync.py`**
   - Robinhood Official MCP OAuth 2.1 PKCE + DCR, host pinning, `{"data": ..., "guide": ...}` envelope unwrapping, `rhs_account_number` crypto scoping, read-only allowlist enforcement, and mode-switch isolation.
+- **`tests/test_sheets_number_parsing.py`**
+  - Google Sheets bootstrap `_clean_number` & `_infer_sheet_eu_locale` unit tests (EU/US/accounting/percentage/scientific/`US$`/NBSP/NNBSP formats, multi-dot & Euro-tagged EU thousands, `-0.0`/overflow/conflicting-sign/sentinel guards) plus end-to-end EU and US sheet import regressions for Net Worth totals, TMOAP holdings, and rebalancing targets.
 - **`tests/test_statement_parsers.py`**
   - OFX/QFX, Schwab/ClickTrade/Vanguard/T. Rowe Price/generic broker CSVs, ClickTrade `.xlsx` OOXML security & parsing, mortgage/HOA/AppFolio/Propertyware CSVs, institution auto-attachment, and `needs_review` fallback.
 - **`tests/test_tax_planner.py`**
