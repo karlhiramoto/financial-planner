@@ -6,7 +6,7 @@
 
 ## Automated PR Review
 
-- [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) runs `/code-review:code-review --comment` on every non-draft, same-repo PR. Its only allowed tool is `mcp__github_inline_comment__create_inline_comment`, so report findings as inline PR comments.
+- [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) runs `/code-review:code-review --comment` on every non-draft, same-repo, non-Dependabot PR. Its only allowed tool is `mcp__github_inline_comment__create_inline_comment`, so report findings as inline PR comments.
 - Review against the criteria in `AGENTS.md` §5 and every section of [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md).
 
 ## Developing the Claude Code Plugin Packaging

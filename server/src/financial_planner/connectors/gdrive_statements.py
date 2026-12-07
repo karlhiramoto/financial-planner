@@ -16,7 +16,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ from ..db.repository import (
 from ..profile import GDriveFolderConfig
 from ..secrets import SecretStore
 from .market_data import normalize_ticker_for_yahoo
+from .statement_parsers import _common as _statement_parsers_common
 from .statement_parsers.registry import dispatch_statement_parser
 
 MAX_PREVIEW_CHARS = 3000
@@ -115,12 +118,50 @@ def _redact_sensitive_preview(text: str) -> str:
     return out
 
 
+def _format_byte_limit(limit_bytes: int) -> str:
+    """Format a byte cap concisely without producing 7+ digit runs that PII redaction would mask."""
+    mib = 1024 * 1024
+    kib = 1024
+    if limit_bytes >= mib:
+        if limit_bytes % mib == 0:
+            return f"{limit_bytes // mib} MiB"
+        return f"{limit_bytes / mib:.1f} MiB"
+    if limit_bytes >= kib:
+        if limit_bytes % kib == 0:
+            return f"{limit_bytes // kib} KiB"
+        return f"{limit_bytes / kib:.1f} KiB"
+    return f"{limit_bytes} bytes"
+
+
+def _oversized_text_preview_notice(limit_bytes: int) -> str:
+    return (
+        f"[Text statement skipped: file exceeds {_format_byte_limit(limit_bytes)} limit; "
+        "split export into smaller date ranges]"
+    )
+
+
 def _read_bounded_text_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
     """Read a bounded prefix of a text/CSV statement without loading huge files into RAM, redacting PII."""
+    limit = _statement_parsers_common.MAX_TEXT_STATEMENT_BYTES
+    if isinstance(limit, bool) or limit < 0:
+        return "[Text statement skipped: invalid size limit]"
     try:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return "[Text statement skipped: not a regular file]"
+        if st.st_size > limit:
+            return _oversized_text_preview_notice(limit)
         with path.open("rb") as fh:
-            raw_bytes = fh.read(max_chars * 4)
-        decoded = raw_bytes.decode("utf-8", errors="replace")[:max_chars]
+            fd_st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fd_st.st_mode):
+                return "[Text statement skipped: not a regular file]"
+            if fd_st.st_size > limit:
+                return _oversized_text_preview_notice(limit)
+            max_preview_bytes = max(0, max_chars) * 4
+            raw_bytes = fh.read(min(max_preview_bytes, limit + 1))
+        if len(raw_bytes) > limit:
+            return _oversized_text_preview_notice(limit)
+        decoded = raw_bytes.decode("utf-8", errors="replace")[: max(0, max_chars)]
         return _redact_sensitive_preview(decoded)
     except OSError as exc:
         return f"[Text preview unavailable: {exc}]"
@@ -150,7 +191,10 @@ def sha256_file(path: Path) -> str:
 def extract_pdf_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
     """Extract text preview from a PDF safely via pdfplumber with strict file-size and PII redaction guards."""
     try:
-        if path.stat().st_size > MAX_PDF_BYTES:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return "[PDF preview skipped: not a regular file]"
+        if st.st_size > MAX_PDF_BYTES:
             return "[PDF preview skipped: file exceeds 25 MiB limit]"
     except OSError as exc:
         return f"[PDF text extraction unavailable: {exc}]"

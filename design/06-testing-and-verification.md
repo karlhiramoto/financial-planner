@@ -27,7 +27,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_zero_leak.py`**
   - Working-tree & `git ls-files` scanner rejecting private keys, tokens, credential URLs, `.db`/`.env` leaks, and tracked build/cache directories.
 - **`tests/test_docs_integrity.py`**
-  - Rebuildability invariants: `AGENTS.md` (< 24 KB) and `rules/AGENTS.md` (< 6 KB) size caps, link resolution, SQLite table coverage in `design/02`, MCP tool coverage in `design/05`, `SERVER_API_VERSION` / `REQUIRED_APP_TOOLS` / `KNOWN_LOCAL_TOOL_RE` parity with `ui/src/App.tsx`, and `readonly_guard.py` allowlist/force-ask parity.
+  - Rebuildability invariants: `AGENTS.md` (< 24 KB) and `rules/AGENTS.md` (< 6 KB) size caps, link resolution, SQLite table coverage in `design/02`, MCP tool coverage in `design/05`, `SERVER_API_VERSION` / `REQUIRED_APP_TOOLS` / `KNOWN_LOCAL_TOOL_RE` parity with `ui/src/App.tsx`, `readonly_guard.py` allowlist/force-ask parity, and `.github/dependabot.yml` / `claude-code-review.yml` CI invariants.
 - **`tests/test_db_and_profile.py`**
   - SQLite schema creation and idempotent `v1`..`v6` migrations, `ticker_categories` & `raw_asset_class`/`source_category` overrides, Hybrid enum validation, `dedup_group` invariants, `profile.yaml` Pydantic validation, and `MemorySecretStore` / `KeyringSecretStore` chunked persistence.
 - **`tests/test_net_worth_and_rebalancer.py`**
@@ -38,6 +38,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Yahoo ticker normalization, Drive ingestion & path-traversal confinement, Sheets bootstrap, `MarketDataConnector` carry-forward, automatic `market_data_global` price unblocking & offline last-known-price fallback, VPN pre-flight (`vpn_mismatch`), and 24h freshness cache.
 - **`tests/test_mcp_protocol.py`**
   - In-process FastMCP protocol verification across all model-facing and `visibility: ["app"]` tools, live `profile.yaml` reload, `demo` vs. `live` isolation, automatic price unblocking on ingestion/bootstrap, and single-file CSP bundle compliance.
+- **`tests/test_live_profile_reload_tools.py`**
+  - Reload-before-read ordering, `_lifecycle_lock` → `_profile_lock` lock ordering in `sync_sources`, end-to-end external `profile.yaml` edits across tax/planning/connections/sync and `app_*` profile-reading tools (including the H6 `gdrive_oauth` guard), `demo`-mode isolation, and corrupt-YAML graceful fallback.
 - **`tests/test_analyst.py`**
   - Golden vector tests for TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta/Correlation, blended `60/40` & custom benchmarks, and Portfolio X-Ray.
 - **`tests/test_account_type_mapping.py`**
@@ -52,6 +54,10 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Google Sheets bootstrap `_clean_number` & `_infer_sheet_eu_locale` unit tests (EU/US/accounting/percentage/scientific/`US$`/NBSP/NNBSP formats, multi-dot & Euro-tagged EU thousands, `-0.0`/overflow/conflicting-sign/sentinel guards) plus end-to-end EU and US sheet import regressions for Net Worth totals, TMOAP holdings, and rebalancing targets.
 - **`tests/test_statement_parsers.py`**
   - OFX/QFX, Schwab/ClickTrade/Vanguard/T. Rowe Price/generic broker CSVs, ClickTrade `.xlsx` OOXML security & parsing, mortgage/HOA/AppFolio/Propertyware CSVs, institution auto-attachment, and `needs_review` fallback.
+- **`tests/test_bounded_statement_reads.py`**
+  - Shared `read_bounded_text` hardening (`S_ISREG`, `fstat`, `read(limit + 1)` TOCTOU/growing-file guard, exact byte/UTF-8 boundaries, universal newlines, directory/FIFO rejection, invalid caps), delegation across OFX/QFX/broker/Guideline/property CSV parsers, and zero-PII size-cap notices in `needs_review` previews.
+- **`tests/test_parser_common.py`**
+  - AST-verified leaf-module invariant for `statement_parsers/_common.py` (zero sibling-parser or connector imports), explicit compatibility re-export identity in `broker_csv_ofx.py`, and direct `_common` import provenance across `guideline.py`, `mortgage_tax_pdf.py`, `property_statements.py`, and `clicktrade_xlsx.py`.
 - **`tests/test_display_currency_validation.py`**
   - Display-currency validation parity across all 5 display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`: exact `ValueError` message on unsupported values, padded/lowercase normalization, `""`/`"   "`/`None` → `USD`, pre-snapshot rejection on `persist_snapshot=True`) and MCP-level strict vs. dashboard/real-estate clamping & `profile.base_currency` preservation.
 - **`tests/test_tax_planner.py`**
@@ -128,7 +134,8 @@ Bridges the real Python FastMCP server to the real built single-file React MCP A
 - **GitHub Actions CI (`.github/workflows/ci.yml`):** Runs automatically on pushes to `main` and all pull requests using SHA-pinned Node 24 actions and `persist-credentials: false`:
   - `python-checks` matrix (`ubuntu-latest` × Python `3.12`; `windows-latest` disabled): `uv sync --locked --extra dev`, `uv run --no-sync ruff check src tests ../hooks ../rebuild.py`, `uv run --no-sync mypy`, and `uv run --no-sync pytest -v`.
   - `ui-and-e2e` (`ubuntu-latest`): `uv sync --locked --extra dev`, `npm ci`, `npm run test -- --run`, `npm run build`, `npx tsc -p e2e/tsconfig.json --noEmit`, non-vacuous built-bundle CSP/size verification (`test -f src/financial_planner/ui_dist/dashboard.html && uv run --no-sync pytest tests/test_mcp_protocol.py -k test_singlefile_ui_bundle_is_csp_compliant_when_built -v`), and Playwright Chromium `UV_NO_SYNC=1 npx playwright test` (uploading `playwright-report` on failure with `if-no-files-found: ignore`).
-- **Code Review Checklist & Claude Review (`REVIEW_CHECKLIST.md`, `CLAUDE.md`, `.github/workflows/claude-code-review.yml`):** Living domain-specific checklist anchored to past escaped bugs and cross-module invariants, shared by both local pre-commit specialist reviewers and automated GitHub PR reviews.
+- **Dependabot (`.github/dependabot.yml`):** Runs weekly at Saturday `03:00` UTC (Friday night US / Saturday early morning Europe) across `uv` (`/server`), `npm` (`/ui`), and `github-actions` (`/`) with supply-chain cooldowns (`default-days: 7`; SemVer `14`/`7`/`3`-day windows on `uv`/`npm`), minor+patch grouping (`applies-to: version-updates`), `open-pull-requests-limit: 5`, and conventional commit prefixes (`chore`/`ci` with `include: scope`). Security updates remain unthrottled by schedule or cooldown.
+- **Code Review Checklist & Claude Review (`REVIEW_CHECKLIST.md`, `CLAUDE.md`, `.github/workflows/claude-code-review.yml`):** Living domain-specific checklist anchored to past escaped bugs and cross-module invariants, shared by both local pre-commit specialist reviewers and automated GitHub PR reviews (skipping drafts, forks, and `dependabot[bot]` PRs because GitHub withholds standard Actions secrets from them).
 
 ## 2. Live Antigravity Smoke Verification Checklist
 
