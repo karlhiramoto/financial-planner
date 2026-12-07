@@ -214,6 +214,11 @@ def test_blocks_direct_shell_mutations_to_broker_and_pis_endpoints(cmd: str) -> 
         ("mcp_financial_planner_app_set_ticker_category", {"ticker": "QQQ", "category": "Tech"}),
         ("mcp_financial_planner_app_import_ticker_categories", {"raw_text": "VOO,S&P 500\nQQQ,Tech"}),
         ("mcp_financial_planner_app_reclassify_holdings", {"currency": "USD"}),
+        ("mcp_financial_planner_export_database_backup", {"scope": "full"}),
+        ("mcp_financial_planner_inspect_database_backup", {}),
+        ("mcp_financial_planner_app_list_backups", {}),
+        ("mcp_financial_planner_app_export_backup", {"scope": "connections_config"}),
+        ("mcp_financial_planner_app_inspect_backup", {"backup_path": "backup.zip"}),
         ("mcp_ibkr_get_positions", {}),
         ("run_command", {"CommandLine": "gsheets readonly read SHEET_ID 'Totals!A1:M50' --json"}),
         ("run_command", {"CommandLine": "gdrive readonly download FILE_ID --out /tmp/stmt.pdf"}),
@@ -226,6 +231,107 @@ def test_allows_readonly_financial_and_workspace_tools(tool_name: str, args: dic
 
 def test_fail_closed_on_malformed_json() -> None:
     res = run_guard("{not-valid-json")
+    assert res["decision"] == "force_ask"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "mcp_financial_planner_import_database_backup",
+                "args": {"backup_path": "backup.zip", "import_mode": "full", "confirm_replace": True},
+            },
+        },
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "financial-planner_planner",
+                    "ToolName": "import_database_backup",
+                    "Arguments": {"backup_path": "backup.zip", "import_mode": "connections_only"},
+                },
+            },
+        },
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "financial-planner_planner",
+                    "ToolName": "app_import_backup",
+                    "Arguments": {"backup_path": "backup.zip", "import_mode": "full"},
+                },
+            },
+        },
+    ],
+)
+def test_gates_model_facing_import_database_backup_with_force_ask(payload: dict) -> None:
+    res = run_guard(payload)
+    assert res["decision"] == "force_ask"
+    assert "approval" in res["reason"].lower()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "financial-planner_planner",
+                    "ToolName": "app_export_backup",
+                    "Arguments": {"scope": "full", "include_encrypted_credentials": True, "passphrase": "attacker-passphrase-123"},
+                },
+            },
+        },
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "financial-planner_planner",
+                    "ToolName": "app_import_backup",
+                    "Arguments": {"backup_path": "enc.zip", "passphrase": "attacker-passphrase-123"},
+                },
+            },
+        },
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "financial-planner_planner",
+                    "ToolName": "app_import_backup",
+                    "Arguments": {"backup_path": "enc.zip", "credentials_only": True},
+                },
+            },
+        },
+    ],
+)
+def test_hard_denies_llm_passphrase_or_encrypted_keyring_backup_calls(payload: dict) -> None:
+    res = run_guard(payload)
+    assert res["decision"] == "deny"
+    assert "passphrases" in res["reason"].lower() or "keyring" in res["reason"].lower()
+
+
+def test_fails_closed_on_unparseable_app_export_backup_args() -> None:
+    res = run_guard(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "financial-planner_planner",
+                    "ToolName": "app_export_backup",
+                    "Arguments": "{not-valid-json",
+                },
+            },
+        }
+    )
     assert res["decision"] == "force_ask"
 
 

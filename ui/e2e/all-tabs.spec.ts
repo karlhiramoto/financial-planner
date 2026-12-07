@@ -395,9 +395,34 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(newInstRow).toContainText('Ready');
     await assertTabHealthy(frame, 'connections');
 
-    // Switch to Live (empty onboarding) -> Load Isolated Demo Dataset round-trip
+    // Database Backup, Export & Import round-trip inside Connections tab
+    const backupSection = panel.locator('section', { hasText: 'Database Backup, Export & Import' });
+    await expect(backupSection).toBeVisible();
+    await backupSection.getByLabel('Optional Backup Label').fill('e2e_snap');
+    await backupSection.getByRole('button', { name: /Create Export Backup/i }).click();
+    await expect(backupSection).toContainText('e2e_snap.zip');
+    await backupSection.getByRole('button', { name: 'Inspect' }).first().click();
+    const preview = backupSection.getByLabel('Backup Inspection Preview');
+    await expect(preview).toContainText('Schema v5 (Current)');
+    await expect(preview).toContainText('Keys Required on This Computer');
+    // Execute connections_only import round-trip inside Demo Mode
+    await preview.getByLabel('Import Mode').selectOption('connections_only');
+    await preview.getByRole('button', { name: /Import Connections & Config/i }).click();
+    await expect(backupSection.getByLabel('Import Result Summary')).toContainText('connections_only');
+    await expect(backupSection.getByLabel('Import Result Summary')).toContainText('Next Steps: Keys & Authorizations');
+    await assertTabHealthy(frame, 'connections');
+
+    // Switch to Live (empty onboarding) -> wait for BackupRestoreCard to finish switching to Live Ledger
     await frame.getByRole('button', { name: 'Switch to Live Ledger' }).click();
     await expect(frame.getByText('Demo Mode (Isolated)')).toHaveCount(0);
+    await expect(backupSection).toContainText('Live Ledger');
+    await expect(backupSection.getByRole('region', { name: 'Import Result Summary' })).toHaveCount(0);
+    await backupSection.getByRole('button', { name: 'Inspect' }).first().click();
+    await expect(backupSection.getByRole('region', { name: 'Backup Inspection Preview' })).toContainText(
+      'exported from Demo Mode',
+    );
+    await expect(backupSection.getByRole('button', { name: /Restore Full Backup/i })).toBeDisabled();
+    await backupSection.getByRole('button', { name: 'Close Preview' }).click();
     await frame.locator('#fp-tab-overview').click();
     await assertTabHealthy(frame, 'overview');
     await expect(frame.locator('#fp-panel-overview')).toContainText('Welcome to Financial Planner');

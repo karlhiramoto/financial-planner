@@ -13,6 +13,7 @@ Demo Mode Isolation:
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import json
 import math
@@ -37,6 +38,15 @@ from pydantic import StrictBool, StrictInt
 from .connectors.asset_classification import (
     canonicalize_investment_category,
     validate_investment_category_label,
+)
+from .backup import (
+    MAX_UPLOAD_ARCHIVE_BYTES,
+    build_credential_setup_checklist,
+    create_backup_archive,
+    import_backup_source,
+    inspect_backup_source,
+    list_available_backups,
+    summarize_credential_checklist,
 )
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
 from .connectors.enable_banking import (
@@ -102,8 +112,9 @@ from .connectors.sheets_bootstrap import (
 from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
 from .db.enums import AccountType, TaxBucket
+from .db.migrations import CURRENT_SCHEMA_VERSION
 from .db.repository import LedgerRepository, normalize_iso_utc
-from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
+from .demo_seed import DEMO_SEED_VERSION, ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
 from .engines.accounts import _mask_external_id, compute_accounts_overview
 from .engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from .engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
@@ -141,7 +152,8 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 7
+SERVER_API_VERSION = 8
+MAX_UPLOAD_ARCHIVE_B64_CHARS = ((MAX_UPLOAD_ARCHIVE_BYTES + 2) // 3) * 4 + 64
 MAX_TICKER_CATEGORY_IMPORT_ROWS = 1000
 MAX_TICKER_CATEGORY_TEXT_BYTES = 256 * 1024
 
@@ -398,6 +410,7 @@ class AppRuntime:
     ) -> None:
         self.data_dir = ensure_private_dir(Path(data_dir))
         self.imports_dir = ensure_private_dir(self.data_dir / "imports")
+        self.backups_dir = ensure_private_dir(self.data_dir / "backups")
         self.live_secrets: SecretStore = secret_store or KeyringSecretStore()
         # Demo mode uses an isolated in-memory SecretStore so demo actions NEVER mutate live OS Keyring.
         # When tests explicitly instantiate demo=True with a MemorySecretStore, reuse that injected store.
@@ -409,7 +422,13 @@ class AppRuntime:
         self._pending_eb_auth_lock = threading.Lock()
         self._pending_rh_auth_lock = threading.Lock()
         self._pending_plaid_auth_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._profile_lock = threading.Lock()
+        # Mode-scoped DB restore/reset epoch (False=live, True=demo): incremented on DB restore or Demo reset
+        # so in-flight async auth/sync tasks abort stale writes if their target DB was replaced underneath them,
+        # without breaking Demo <-> Live mode-switch isolation.
+        self._restore_epoch: dict[bool, int] = {False: 0, True: 0}
+        self._active_sync_count = 0
         # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
         self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
         # Maps (demo_mode, institution_id) -> pending Robinhood OAuth PKCE/DCR state dict
@@ -507,6 +526,8 @@ class AppRuntime:
         self._demo_repo = demo_repo
         self._demo_profile = demo_profile
         self.demo = True
+        if reset:
+            self._restore_epoch[True] += 1
         return counts
 
     def activate_live_mode(self) -> None:
@@ -515,6 +536,15 @@ class AppRuntime:
         if not self._live_sessions_migrated:
             self._migrate_legacy_eb_sessions(self.live_repo, self.live_secrets)
             self._live_sessions_migrated = True
+
+    def assert_no_active_sync(self, operation: str) -> None:
+        """Reject mode switches or database restores while an institution sync is running."""
+        with self._lifecycle_lock:
+            if self._active_sync_count > 0:
+                raise RuntimeError(
+                    f"Cannot run {operation} while an institution sync is in progress. "
+                    "Wait for sync_sources to finish and try again."
+                )
 
     @property
     def last_profile_reload_warning(self) -> str | None:
@@ -551,6 +581,32 @@ class AppRuntime:
         if new_targets != prev_targets and new_targets:
             self.live_repo.replace_allocation_targets(new_targets)
         return True
+
+    def replace_active_profile(self, new_profile: UserProfile) -> UserProfile:
+        """Atomically replace the active profile (live disk + memory, or demo in-memory)."""
+        validated = UserProfile.model_validate(new_profile.model_dump(mode="json"))
+        with self._profile_lock:
+            if self.demo:
+                self._demo_profile = validated
+                return validated
+            _, written_bytes = save_profile_with_bytes(self.data_dir, validated)
+            self.live_profile = validated
+            self._live_profile_bytes = written_bytes
+            self._last_profile_reload_warning = None
+            return validated
+
+    def clear_all_pending_auth(self, *, demo: bool | None = None) -> None:
+        """Clear all pending OAuth/SCA/Plaid auth leases for the specified mode."""
+        mode_demo = self.demo if demo is None else demo
+        with self._pending_eb_auth_lock:
+            for k in [k for k in self._pending_eb_auth if k[0] == mode_demo]:
+                self._pending_eb_auth.pop(k, None)
+        with self._pending_rh_auth_lock:
+            for k in [k for k in self._pending_rh_auth if k[0] == mode_demo]:
+                self._pending_rh_auth.pop(k, None)
+        with self._pending_plaid_auth_lock:
+            for k in [k for k in self._pending_plaid_auth if k[0] == mode_demo]:
+                self._pending_plaid_auth.pop(k, None)
 
     def save_active_profile(self) -> None:
         """Persist live profile.yaml (demo profile remains strictly in-memory)."""
@@ -1195,9 +1251,11 @@ def create_server(
         for inst in enriched:
             grouped.setdefault(inst["country_group"], []).append(inst)
 
-        return {
+        payload: dict[str, Any] = {
             "data_mode": "demo" if runtime.demo else "live",
             "imports_dir": str(runtime.imports_dir),
+            "backups_dir": str(runtime.backups_dir),
+            "current_schema_version": CURRENT_SCHEMA_VERSION,
             "ip_preflight_enabled": runtime.profile.ip_preflight_enabled,
             "country_groups": {k: v.model_dump() for k, v in runtime.profile.country_groups.items()},
             "institutions": enriched,
@@ -1209,6 +1267,13 @@ def create_server(
             "recent_documents": runtime.repo.list_ingested_documents(limit=25, include_preview=False),
             "recent_sync_runs": runtime.repo.list_recent_sync_runs(limit=10),
         }
+        if include_ui_config:
+            gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
+            checklist = build_credential_setup_checklist(institutions, gdrive_dump, runtime.secrets)
+            payload["credential_setup_checklist"] = checklist
+            payload["credential_setup_summary"] = summarize_credential_checklist(checklist)
+            payload["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+        return payload
 
     # ── Model + App Tools (Phase 1) ───────────────────────────────────────
 
@@ -1519,15 +1584,27 @@ def create_server(
         skip_vpn_check: bool = False,
     ) -> dict[str, Any]:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
-        result = await runtime.orchestrator.run_sync(
-            country=country,
-            institution_ids=institution_ids,
-            force=force,
-            skip_vpn_check=skip_vpn_check,
-        )
-        if any(r["status"] == "ok" for r in result.get("results", [])):
-            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
-        return result
+        with runtime._lifecycle_lock:
+            runtime._active_sync_count += 1
+            mode_demo = runtime.demo
+            start_epoch = runtime._restore_epoch[mode_demo]
+            target_repo = runtime.repo
+            orch = runtime.orchestrator
+        try:
+            result = await orch.run_sync(
+                country=country,
+                institution_ids=institution_ids,
+                force=force,
+                skip_vpn_check=skip_vpn_check,
+            )
+            if any(r["status"] == "ok" for r in result.get("results", [])):
+                with runtime._lifecycle_lock:
+                    if runtime._restore_epoch[mode_demo] == start_epoch:
+                        compute_net_worth_summary(target_repo, persist_snapshot=True)
+            return result
+        finally:
+            with runtime._lifecycle_lock:
+                runtime._active_sync_count = max(0, runtime._active_sync_count - 1)
 
     @mcp.tool(name="import_sheets_bootstrap", title="Import Google Sheets Bootstrap (Read-Only)")
     def import_sheets_bootstrap(
@@ -1713,8 +1790,10 @@ def create_server(
     @mcp.tool(name="load_demo_data", title="Load Isolated Demo Dataset")
     def load_demo_data(reset: bool = True) -> dict[str, Any]:
         """Switch to an isolated anonymized demo ledger (`demo_ledger.db`) without touching live data."""
-        counts = runtime.activate_demo_mode(reset=reset)
-        nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        with runtime._lifecycle_lock:
+            runtime.assert_no_active_sync("load_demo_data")
+            counts = runtime.activate_demo_mode(reset=reset)
+            nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return {
             "status": "seeded",
             "data_mode": "demo",
@@ -1726,11 +1805,136 @@ def create_server(
     @mcp.tool(name="switch_data_mode", title="Switch Between Live and Demo Ledger")
     def switch_data_mode(mode: Literal["live", "demo"]) -> dict[str, Any]:
         """Switch active ledger between private live `ledger.db` and isolated `demo_ledger.db`."""
-        if mode == "demo":
-            runtime.activate_demo_mode(reset=False)
-        else:
-            runtime.activate_live_mode()
+        with runtime._lifecycle_lock:
+            runtime.assert_no_active_sync("switch_data_mode")
+            if mode == "demo":
+                runtime.activate_demo_mode(reset=False)
+            else:
+                runtime.activate_live_mode()
         return {"status": "switched", "data_mode": "demo" if runtime.demo else "live"}
+
+    @mcp.tool(name="export_database_backup", title="Export Database & Connections Backup (Secret-Free)")
+    def export_database_backup(
+        scope: Literal["full", "connections_config"] = "full",
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Export a strictly secret-free portable `.zip` backup to `${PLUGIN_DATA}/backups/`.
+
+        Includes `ledger.db` (WAL-safe snapshot, when `scope='full'`), `profile.yaml` (country groups,
+        Google Drive folders, targets, planning assumptions), and `manifest.json` with SHA-256 checksums
+        plus a Required Keys inventory for importing on another computer. For an optional passphrase-encrypted
+        OS Keyring bundle (`credentials.enc`), use the Connections tab UI directly (bypasses chat).
+        """
+        with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            res = create_backup_archive(
+                repo=runtime.repo,
+                profile=runtime.profile,
+                source_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                data_mode=mode,
+                scope=scope,
+                label=label,
+                include_encrypted_credentials=False,
+                passphrase=None,
+            )
+        res["encrypted_keyring_note"] = (
+            "This chat export is strictly secret-free. To create a backup that also includes "
+            "passphrase-encrypted OS Keyring credentials, use the Connections tab in Financial Planner."
+        )
+        return res
+
+    @mcp.tool(name="inspect_database_backup", title="Inspect or List Financial Planner Backups")
+    def inspect_database_backup(backup_path: str | None = None) -> dict[str, Any]:
+        """List backups in `${PLUGIN_DATA}/backups/` & `imports/`, or inspect a `.zip`/`.db` backup read-only.
+
+        Reports schema version, required migrations (`v0`/`v1`/`v2`/`v3`/`v4` -> `v5`), row & connection counts,
+        whether an encrypted `credentials.enc` bundle is present, and a live Required Keys Setup Checklist
+        compared against this computer's OS Keyring.
+        """
+        with runtime._lifecycle_lock:
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            if not backup_path or not backup_path.strip():
+                return {
+                    "status": "listed",
+                    "data_mode": mode,
+                    "backups_dir": str(runtime.backups_dir),
+                    "imports_dir": str(runtime.imports_dir),
+                    "current_schema_version": CURRENT_SCHEMA_VERSION,
+                    "backups": list_available_backups(runtime.backups_dir, runtime.imports_dir),
+                }
+            return inspect_backup_source(
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                backup_path=backup_path,
+            )
+
+    @mcp.tool(name="import_database_backup", title="Import Database or Connections Backup (Secret-Free)")
+    def import_database_backup(
+        backup_path: str,
+        import_mode: Literal["full", "connections_only"] = "full",
+        confirm_replace: StrictBool = False,
+        allow_demo_into_live: StrictBool = False,
+    ) -> dict[str, Any]:
+        """Import a `.zip` backup or raw legacy SQLite `.db` from `${PLUGIN_DATA}/backups/` or `imports/`.
+
+        Automatically upgrades older schema versions (`v0`..`v4` -> `v5`) and saves a `pre-import-*.zip`
+        safety snapshot before modifying local data. Strictly secret-free (never accepts passphrases or
+        decrypts `credentials.enc` via chat; unlock encrypted credentials in the Connections tab UI).
+        For `import_mode='full'`, requires `confirm_replace=True` (otherwise returns a dry-run preview).
+        """
+        if not isinstance(confirm_replace, bool):
+            raise ValueError("confirm_replace must be a boolean.")
+        if not isinstance(allow_demo_into_live, bool):
+            raise ValueError("allow_demo_into_live must be a boolean.")
+        with runtime._lifecycle_lock:
+            runtime.assert_no_active_sync("import_database_backup")
+            runtime.reload_live_profile_if_changed()
+            if import_mode == "connections_only" and not runtime.demo:
+                runtime.validate_live_profile_on_disk()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            if import_mode == "full" and not confirm_replace:
+                preview = inspect_backup_source(
+                    target_secrets=runtime.secrets,
+                    backups_dir=runtime.backups_dir,
+                    imports_dir=runtime.imports_dir,
+                    active_data_mode=mode,
+                    backup_path=backup_path,
+                )
+                return {
+                    "status": "confirmation_required",
+                    "message": (
+                        "Full restore replaces the active local ledger.db and profile.yaml "
+                        "(after saving an automatic pre-import safety backup). Review the preview below "
+                        "and re-run with confirm_replace=True to proceed, or use import_mode='connections_only'."
+                    ),
+                    "preview": preview,
+                }
+            res = import_backup_source(
+                target_repo=runtime.repo,
+                current_profile=runtime.profile,
+                replace_profile_fn=runtime.replace_active_profile,
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                ensure_default_global_fn=runtime.ensure_default_global_sources,
+                backup_path=backup_path,
+                import_mode=import_mode,
+                passphrase=None,
+                overwrite_existing_credentials=False,
+                allow_demo_into_live=allow_demo_into_live,
+                credentials_only=False,
+                demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
+            )
+            runtime._restore_epoch[runtime.demo] += 1
+            runtime.clear_all_pending_auth(demo=runtime.demo)
+            if import_mode == "full":
+                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            return res
 
     # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
@@ -2931,6 +3135,10 @@ def create_server(
             raise ValueError("Enable Banking 'private_key_pem' and 'app_id' are missing.")
 
         code, received_state = parse_enable_banking_callback(callback_url_or_code)
+        mode_demo = runtime.demo
+        start_epoch = runtime._restore_epoch[mode_demo]
+        target_repo = runtime.repo
+        target_secrets = runtime.secrets
         fallback_valid_until, lease_token = runtime.acquire_pending_eb_auth(clean_id, received_state)
 
         api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
@@ -2955,29 +3163,35 @@ def create_server(
         runtime.commit_pending_eb_auth(clean_id, lease_token)
 
         effective_valid_until = normalize_iso_utc(session_res["valid_until"]) or normalize_iso_utc(fallback_valid_until)
-        with runtime.repo.immediate_transaction() as conn:
-            # Verify institution still exists before writing session_id to keyring (prevents orphan secrets)
-            row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Institution '{clean_id}' was deleted while completing authorization.")
-            runtime.secrets.set_secret(clean_id, "session_id", session_res["session_id"])
-            latest_cfg = json.loads(row["config_json"] or "{}")
-            if "session_id" in latest_cfg:
-                latest_cfg.pop("session_id", None)
-                conn.execute(
-                    "UPDATE institutions SET config_json = ? WHERE id = ?",
-                    (json.dumps(latest_cfg), clean_id),
+        with runtime._lifecycle_lock:
+            if runtime._restore_epoch[mode_demo] != start_epoch:
+                raise RuntimeError(
+                    "Active database or data mode changed while completing Enable Banking authorization; "
+                    "aborted saving stale session. Please re-authorize."
                 )
-            conn.execute(
-                """
-                UPDATE institutions
-                SET consent_expires_at = COALESCE(?, consent_expires_at),
-                    last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                    last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                WHERE id = ?
-                """,
-                (effective_valid_until, clean_id),
-            )
+            with target_repo.immediate_transaction() as conn:
+                # Verify institution still exists before writing session_id to keyring (prevents orphan secrets)
+                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while completing authorization.")
+                target_secrets.set_secret(clean_id, "session_id", session_res["session_id"])
+                latest_cfg = json.loads(row["config_json"] or "{}")
+                if "session_id" in latest_cfg:
+                    latest_cfg.pop("session_id", None)
+                    conn.execute(
+                        "UPDATE institutions SET config_json = ? WHERE id = ?",
+                        (json.dumps(latest_cfg), clean_id),
+                    )
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET consent_expires_at = COALESCE(?, consent_expires_at),
+                        last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                        last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                    WHERE id = ?
+                    """,
+                    (effective_valid_until, clean_id),
+                )
 
         return {
             "status": "authorized",
@@ -3089,6 +3303,7 @@ def create_server(
             )
 
         code, received_state, received_iss = parse_robinhood_callback(callback_url)
+        start_epoch = runtime._restore_epoch[mode_demo]
         pending, lease_token = runtime.acquire_pending_rh_auth(
             clean_id, received_state, received_iss, demo=mode_demo
         )
@@ -3129,22 +3344,28 @@ def create_server(
         # Only track consent_expires_at in DB when no refresh_token is available
         consent_exp_for_db = None if has_refresh else exp_iso
 
-        with target_repo.immediate_transaction() as conn:
-            row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Institution '{clean_id}' was deleted while completing Robinhood authorization.")
-            target_secrets.set_secret(clean_id, "oauth_token_json", json.dumps(token_bundle))
-            target_secrets.set_secret(clean_id, "client_id", str(pending["client_id"]))
-            conn.execute(
-                """
-                UPDATE institutions
-                SET consent_expires_at = ?,
-                    last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                    last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                WHERE id = ?
-                """,
-                (consent_exp_for_db, clean_id),
-            )
+        with runtime._lifecycle_lock:
+            if runtime._restore_epoch[mode_demo] != start_epoch:
+                raise RuntimeError(
+                    "Active database or data mode changed while completing Robinhood authorization; "
+                    "aborted saving stale OAuth tokens. Please re-authorize."
+                )
+            with target_repo.immediate_transaction() as conn:
+                row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while completing Robinhood authorization.")
+                target_secrets.set_secret(clean_id, "oauth_token_json", json.dumps(token_bundle))
+                target_secrets.set_secret(clean_id, "client_id", str(pending["client_id"]))
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET consent_expires_at = ?,
+                        last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                        last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                    WHERE id = ?
+                    """,
+                    (consent_exp_for_db, clean_id),
+                )
 
         return {
             "status": "authorized",
@@ -3255,9 +3476,11 @@ def create_server(
     ) -> dict[str, Any]:
         """Complete a Plaid Hosted Link session (via /link/token/get) or exchange a manual public_token into OS Keyring."""
         clean_id = str(institution_id or "").strip()
-        mode_demo = runtime.demo
-        target_repo = runtime.repo
-        target_secrets = runtime.secrets
+        with runtime._lifecycle_lock:
+            mode_demo = runtime.demo
+            target_repo = runtime.repo
+            target_secrets = runtime.secrets
+            start_epoch = runtime._restore_epoch[mode_demo]
 
         inst = target_repo.get_institution(clean_id)
         if not inst:
@@ -3298,40 +3521,46 @@ def create_server(
                 raise ValueError(str(exc)) from exc
 
             runtime.clear_pending_plaid_auth(clean_id, demo=mode_demo)
-            with target_repo.immediate_transaction() as conn:
-                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-                if row is None:
-                    raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
-                target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
-                latest_cfg = json.loads(row["config_json"] or "{}")
-                prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-                prev_env = (
-                    str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
-                    or DEFAULT_PLAID_ENVIRONMENT
-                )
-                new_item_id = str(exchanged.get("item_id") or "").strip()
-                item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (inferred_env != prev_env)
-                latest_cfg["environment"] = inferred_env
-                if new_item_id:
-                    latest_cfg["plaid_item_id"] = new_item_id
-                elif item_changed:
-                    latest_cfg.pop("plaid_item_id", None)
-                if item_changed:
-                    latest_cfg.pop("transactions_cursor", None)
-                    latest_cfg.pop("plaid_institution_name", None)
-                if inferred_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
-                    latest_cfg.pop("api_base_url", None)
-                conn.execute(
-                    """
-                    UPDATE institutions
-                    SET config_json = ?,
-                        last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
-                        last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                        last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                    WHERE id = ?
-                    """,
-                    (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
-                )
+            with runtime._lifecycle_lock:
+                if runtime._restore_epoch[mode_demo] != start_epoch:
+                    raise RuntimeError(
+                        "Active database or data mode changed while completing Plaid Link; "
+                        "aborted saving stale access_token. Please re-link."
+                    )
+                with target_repo.immediate_transaction() as conn:
+                    row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                    if row is None:
+                        raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
+                    target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
+                    latest_cfg = json.loads(row["config_json"] or "{}")
+                    prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
+                    prev_env = (
+                        str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                        or DEFAULT_PLAID_ENVIRONMENT
+                    )
+                    new_item_id = str(exchanged.get("item_id") or "").strip()
+                    item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (inferred_env != prev_env)
+                    latest_cfg["environment"] = inferred_env
+                    if new_item_id:
+                        latest_cfg["plaid_item_id"] = new_item_id
+                    elif item_changed:
+                        latest_cfg.pop("plaid_item_id", None)
+                    if item_changed:
+                        latest_cfg.pop("transactions_cursor", None)
+                        latest_cfg.pop("plaid_institution_name", None)
+                    if inferred_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
+                        latest_cfg.pop("api_base_url", None)
+                    conn.execute(
+                        """
+                        UPDATE institutions
+                        SET config_json = ?,
+                            last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
+                            last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                            last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                        WHERE id = ?
+                        """,
+                        (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
+                    )
             return {
                 "status": "linked",
                 "institution_id": clean_id,
@@ -3363,19 +3592,24 @@ def create_server(
             )
             if pending_update_mode:
                 runtime.commit_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
-                with target_repo.immediate_transaction() as conn:
-                    row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-                    if row is None:
-                        raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid repair.")
-                    conn.execute(
-                        """
-                        UPDATE institutions
-                        SET last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                            last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                        WHERE id = ?
-                        """,
-                        (clean_id,),
-                    )
+                with runtime._lifecycle_lock:
+                    if runtime._restore_epoch[mode_demo] != start_epoch:
+                        raise RuntimeError(
+                            "Active database or data mode changed while completing Plaid repair; please retry."
+                        )
+                    with target_repo.immediate_transaction() as conn:
+                        row = conn.execute("SELECT id FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                        if row is None:
+                            raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid repair.")
+                        conn.execute(
+                            """
+                            UPDATE institutions
+                            SET last_sync_error = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                                last_sync_status = CASE WHEN last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                            WHERE id = ?
+                            """,
+                            (clean_id,),
+                        )
                 return {
                     "status": "updated",
                     "institution_id": clean_id,
@@ -3406,45 +3640,51 @@ def create_server(
         runtime.commit_pending_plaid_auth(clean_id, lease_token, demo=mode_demo)
         linked_bank_name = poll_res.get("plaid_institution_name")
 
-        with target_repo.immediate_transaction() as conn:
-            row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
-            target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
-            latest_cfg = json.loads(row["config_json"] or "{}")
-            prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-            prev_env = (
-                str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
-                or DEFAULT_PLAID_ENVIRONMENT
-            )
-            new_item_id = str(exchanged.get("item_id") or "").strip()
-            item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (pending_env != prev_env)
-            latest_cfg["environment"] = pending_env
-            if pending.get("country_codes"):
-                latest_cfg["country_codes"] = list(pending["country_codes"])
-            if new_item_id:
-                latest_cfg["plaid_item_id"] = new_item_id
-            elif item_changed:
-                latest_cfg.pop("plaid_item_id", None)
-            if linked_bank_name:
-                latest_cfg["plaid_institution_name"] = linked_bank_name
-            elif item_changed:
-                latest_cfg.pop("plaid_institution_name", None)
-            if item_changed:
-                latest_cfg.pop("transactions_cursor", None)
-            if pending_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
-                latest_cfg.pop("api_base_url", None)
-            conn.execute(
-                """
-                UPDATE institutions
-                SET config_json = ?,
-                    last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
-                    last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                    last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                WHERE id = ?
-                """,
-                (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
-            )
+        with runtime._lifecycle_lock:
+            if runtime._restore_epoch[mode_demo] != start_epoch:
+                raise RuntimeError(
+                    "Active database or data mode changed while completing Plaid Link; "
+                    "aborted saving stale access_token. Please re-link."
+                )
+            with target_repo.immediate_transaction() as conn:
+                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
+                target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
+                latest_cfg = json.loads(row["config_json"] or "{}")
+                prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
+                prev_env = (
+                    str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+                    or DEFAULT_PLAID_ENVIRONMENT
+                )
+                new_item_id = str(exchanged.get("item_id") or "").strip()
+                item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (pending_env != prev_env)
+                latest_cfg["environment"] = pending_env
+                if pending.get("country_codes"):
+                    latest_cfg["country_codes"] = list(pending["country_codes"])
+                if new_item_id:
+                    latest_cfg["plaid_item_id"] = new_item_id
+                elif item_changed:
+                    latest_cfg.pop("plaid_item_id", None)
+                if linked_bank_name:
+                    latest_cfg["plaid_institution_name"] = linked_bank_name
+                elif item_changed:
+                    latest_cfg.pop("plaid_institution_name", None)
+                if item_changed:
+                    latest_cfg.pop("transactions_cursor", None)
+                if pending_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
+                    latest_cfg.pop("api_base_url", None)
+                conn.execute(
+                    """
+                    UPDATE institutions
+                    SET config_json = ?,
+                        last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
+                        last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+                        last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+                    WHERE id = ?
+                    """,
+                    (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
+                )
 
         return {
             "status": "linked",
@@ -3708,6 +3948,156 @@ def create_server(
             end_date=s_end,
             include_pending=include_pending,
         )
+
+    def _decode_archive_base64(raw_b64: str | None) -> bytes | None:
+        if raw_b64 is None:
+            return None
+        if not isinstance(raw_b64, str):
+            raise ValueError("archive_base64 must be a base64 string.")
+        if len(raw_b64) > MAX_UPLOAD_ARCHIVE_B64_CHARS * 2:
+            raise ValueError(
+                f"Uploaded archive exceeds direct upload limit ({MAX_UPLOAD_ARCHIVE_BYTES // (1024 * 1024)} MiB). "
+                f"Copy it into '{runtime.backups_dir}' and open it in Saved Local Backups instead."
+            )
+        compact = "".join(raw_b64.split())
+        if not compact:
+            raise ValueError("archive_base64 cannot be empty.")
+        if len(compact) > MAX_UPLOAD_ARCHIVE_B64_CHARS:
+            raise ValueError(
+                f"Uploaded archive exceeds direct upload limit ({MAX_UPLOAD_ARCHIVE_BYTES // (1024 * 1024)} MiB). "
+                f"Copy it into '{runtime.backups_dir}' and open it in Saved Local Backups instead."
+            )
+        try:
+            decoded = base64.b64decode(compact.encode("ascii"), validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("Invalid base64 encoding for uploaded archive.") from exc
+        if len(decoded) > MAX_UPLOAD_ARCHIVE_BYTES:
+            raise ValueError(
+                f"Uploaded archive exceeds direct upload limit ({MAX_UPLOAD_ARCHIVE_BYTES // (1024 * 1024)} MiB)."
+            )
+        return decoded
+
+    @_app_tool("app_list_backups")
+    def app_list_backups() -> dict[str, Any]:
+        """List saved `.zip`/`.db` backups and live credential readiness for the Connections tab UI."""
+        with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            insts = runtime.repo.list_institutions(enabled_only=False)
+            gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
+            checklist = build_credential_setup_checklist(insts, gdrive_dump, runtime.secrets)
+            return {
+                "data_mode": mode,
+                "backups_dir": str(runtime.backups_dir),
+                "imports_dir": str(runtime.imports_dir),
+                "current_schema_version": CURRENT_SCHEMA_VERSION,
+                "max_upload_bytes": MAX_UPLOAD_ARCHIVE_BYTES,
+                "backups": list_available_backups(runtime.backups_dir, runtime.imports_dir),
+                "credential_setup_checklist": checklist,
+                "credential_setup_summary": summarize_credential_checklist(checklist),
+            }
+
+    @_app_tool("app_export_backup")
+    def app_export_backup(
+        scope: Literal["full", "connections_config"] = "full",
+        label: str | None = None,
+        include_encrypted_credentials: StrictBool = False,
+        passphrase: str | None = None,
+    ) -> dict[str, Any]:
+        """Export a portable `.zip` backup (with optional passphrase-encrypted keyring bundle; bypasses LLM)."""
+        if not isinstance(include_encrypted_credentials, bool):
+            raise ValueError("include_encrypted_credentials must be a boolean.")
+        with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            res = create_backup_archive(
+                repo=runtime.repo,
+                profile=runtime.profile,
+                source_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                data_mode=mode,
+                scope=scope,
+                label=label,
+                include_encrypted_credentials=include_encrypted_credentials,
+                passphrase=passphrase if include_encrypted_credentials else None,
+            )
+            res["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+            return res
+
+    @_app_tool("app_inspect_backup")
+    def app_inspect_backup(
+        backup_path: str | None = None,
+        archive_base64: str | None = None,
+        filename: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect a local backup file or UI-uploaded `.zip`/`.db` read-only with live Required Keys Checklist."""
+        decoded = _decode_archive_base64(archive_base64)
+        with runtime._lifecycle_lock:
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            return inspect_backup_source(
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                backup_path=backup_path,
+                archive_bytes=decoded,
+                filename=filename,
+            )
+
+    @_app_tool("app_import_backup")
+    def app_import_backup(
+        backup_path: str | None = None,
+        archive_base64: str | None = None,
+        filename: str | None = None,
+        import_mode: Literal["full", "connections_only"] = "full",
+        passphrase: str | None = None,
+        overwrite_existing_credentials: StrictBool = False,
+        allow_demo_into_live: StrictBool = False,
+        credentials_only: StrictBool = False,
+    ) -> dict[str, Any]:
+        """Import a `.zip` backup or raw legacy `.db` (and optionally unlock `credentials.enc`; bypasses LLM)."""
+        if not isinstance(overwrite_existing_credentials, bool):
+            raise ValueError("overwrite_existing_credentials must be a boolean.")
+        if not isinstance(allow_demo_into_live, bool):
+            raise ValueError("allow_demo_into_live must be a boolean.")
+        if not isinstance(credentials_only, bool):
+            raise ValueError("credentials_only must be a boolean.")
+        decoded = _decode_archive_base64(archive_base64)
+        clean_pass = passphrase if (isinstance(passphrase, str) and passphrase != "") else None
+        with runtime._lifecycle_lock:
+            if not credentials_only:
+                runtime.assert_no_active_sync("app_import_backup")
+            runtime.reload_live_profile_if_changed()
+            if (not credentials_only) and import_mode == "connections_only" and not runtime.demo:
+                runtime.validate_live_profile_on_disk()
+            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
+            res = import_backup_source(
+                target_repo=runtime.repo,
+                current_profile=runtime.profile,
+                replace_profile_fn=runtime.replace_active_profile,
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=mode,
+                ensure_default_global_fn=runtime.ensure_default_global_sources,
+                backup_path=backup_path,
+                archive_bytes=decoded,
+                filename=filename,
+                import_mode=import_mode,
+                passphrase=clean_pass,
+                overwrite_existing_credentials=overwrite_existing_credentials,
+                allow_demo_into_live=allow_demo_into_live,
+                credentials_only=credentials_only,
+                demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
+            )
+            if not credentials_only:
+                runtime._restore_epoch[runtime.demo] += 1
+            runtime.clear_all_pending_auth(demo=runtime.demo)
+            if (not credentials_only) and import_mode == "full":
+                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            res["connections"] = _build_connections_payload(include_ui_config=True)
+            res["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+            return res
 
     return mcp, runtime
 

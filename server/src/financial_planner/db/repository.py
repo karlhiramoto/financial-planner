@@ -31,9 +31,19 @@ from .enums import (
 from .enums import (
     STANDALONE_DEBT_TYPES as STANDALONE_DEBT_TYPES,
 )
+from .migrations import (
+    CURRENT_SCHEMA_VERSION as CURRENT_SCHEMA_VERSION,
+)
+from .migrations import (
+    SCHEMA_PATH as SCHEMA_PATH,
+)
+from .migrations import (
+    UnsupportedSchemaVersionError as UnsupportedSchemaVersionError,
+)
+from .migrations import (
+    run_schema_migrations,
+)
 
-SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 5
 _LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MAX_BULK_TICKER_CATEGORIES = 1000
@@ -132,81 +142,79 @@ class LedgerRepository:
             conn.close()
 
     def _init_schema(self) -> None:
-        ddl = SCHEMA_PATH.read_text(encoding="utf-8")
+        # Check for unsupported future schema versions BEFORE mutating journal_mode to WAL
+        # so an incompatible v6+ DB header is never modified on disk.
+        if self.db_path.is_file() and self.db_path.stat().st_size > 0:
+            check_conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=15.0)
+            try:
+                check_conn.execute("PRAGMA trusted_schema = OFF;")
+                has_mig = check_conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+                ).fetchone()
+                if has_mig:
+                    versions = [
+                        int(r[0]) for r in check_conn.execute("SELECT version FROM schema_migrations").fetchall()
+                    ]
+                    if versions and max(versions) > CURRENT_SCHEMA_VERSION:
+                        raise UnsupportedSchemaVersionError(max(versions), CURRENT_SCHEMA_VERSION)
+            finally:
+                check_conn.close()
+
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
-            conn.executescript(ddl)
-        # Idempotent v1 -> v2 -> v3 -> v4 -> v5 migrations serialized via BEGIN IMMEDIATE to prevent multi-process TOCTOU
+        # Idempotent v0/v1 -> v2 -> v3 -> v4 -> v5 migrations serialized via BEGIN IMMEDIATE
+        # to prevent multi-process TOCTOU and reject future unsupported schema versions before DDL.
         with self.immediate_transaction() as tx_conn:
-            existing_versions = {
-                int(row["version"])
-                for row in tx_conn.execute("SELECT version FROM schema_migrations").fetchall()
-            }
-            tx_cols = {
-                str(row["name"])
-                for row in tx_conn.execute("PRAGMA table_info(transactions)").fetchall()
-            }
-            if "category_locked" not in tx_cols:
-                tx_conn.execute(
-                    "ALTER TABLE transactions ADD COLUMN category_locked INTEGER NOT NULL DEFAULT 0"
-                )
-                tx_conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                    (2, utc_now_iso()),
-                )
-            acc_cols = {
-                str(row["name"])
-                for row in tx_conn.execute("PRAGMA table_info(accounts)").fetchall()
-            }
-            migrated_v3 = False
-            if "display_name" not in acc_cols:
-                tx_conn.execute("ALTER TABLE accounts ADD COLUMN display_name TEXT")
-                migrated_v3 = True
-            if "account_type_locked" not in acc_cols:
-                tx_conn.execute(
-                    "ALTER TABLE accounts ADD COLUMN account_type_locked INTEGER NOT NULL DEFAULT 0"
-                )
-                migrated_v3 = True
-            if "institution_locked" not in acc_cols:
-                tx_conn.execute(
-                    "ALTER TABLE accounts ADD COLUMN institution_locked INTEGER NOT NULL DEFAULT 0"
-                )
-                migrated_v3 = True
-            if "origin_institution_id" not in acc_cols:
-                tx_conn.execute("ALTER TABLE accounts ADD COLUMN origin_institution_id TEXT")
-                migrated_v3 = True
-            if migrated_v3:
-                tx_conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                    (3, utc_now_iso()),
-                )
-            tx_conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ticker_categories (
-                    normalized_ticker TEXT PRIMARY KEY,
-                    category TEXT NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'user',
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            if existing_versions and max(existing_versions) < 4:
-                tx_conn.execute(
-                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                    (4, utc_now_iso()),
-                )
-            holding_cols = {
-                str(row["name"])
-                for row in tx_conn.execute("PRAGMA table_info(holdings)").fetchall()
-            }
-            if "raw_asset_class" not in holding_cols:
-                tx_conn.execute("ALTER TABLE holdings ADD COLUMN raw_asset_class TEXT")
-            if "source_category" not in holding_cols:
-                tx_conn.execute("ALTER TABLE holdings ADD COLUMN source_category TEXT")
-            tx_conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                (CURRENT_SCHEMA_VERSION, utc_now_iso()),
-            )
+            run_schema_migrations(tx_conn, now_iso=utc_now_iso())
+
+    def snapshot_to_file(self, dest_path: Path) -> None:
+        """Create a consistent, self-contained single-file SQLite snapshot (WAL-safe, DELETE mode)."""
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        src_conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        dst_conn = sqlite3.connect(str(target), timeout=15.0)
+        succeeded = False
+        try:
+            src_conn.execute("PRAGMA busy_timeout = 15000;")
+            dst_conn.execute("PRAGMA busy_timeout = 15000;")
+            src_conn.backup(dst_conn)
+            dst_conn.execute("PRAGMA journal_mode = DELETE;")
+            dst_conn.commit()
+            chk = dst_conn.execute("PRAGMA integrity_check(1);").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise RuntimeError(f"Snapshot SQLite integrity check failed: {chk[0] if chk else 'unknown'}")
+            succeeded = True
+        finally:
+            dst_conn.close()
+            src_conn.close()
+            if not succeeded:
+                target.unlink(missing_ok=True)
+
+    def restore_from_file(self, staged_db_path: Path) -> None:
+        """Atomically replace this SQLite ledger from a validated, migrated single-file snapshot.
+
+        Uses SQLite's online Backup API (`src.backup(dst)`) so live WAL-mode databases on
+        Windows/macOS/Linux swap safely without file-lock replace errors, then restores WAL mode.
+        """
+        if getattr(self._tx_local, "conn", None) is not None:
+            raise RuntimeError("restore_from_file() cannot be called inside an open immediate_transaction().")
+        src_path = Path(staged_db_path).resolve()
+        src_conn = sqlite3.connect(f"{src_path.as_uri()}?mode=ro", uri=True, timeout=15.0)
+        dst_conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        try:
+            src_conn.execute("PRAGMA trusted_schema = OFF;")
+            dst_conn.execute("PRAGMA trusted_schema = OFF;")
+            src_conn.execute("PRAGMA busy_timeout = 15000;")
+            dst_conn.execute("PRAGMA busy_timeout = 15000;")
+            src_conn.backup(dst_conn)
+            dst_conn.execute("PRAGMA journal_mode = WAL;")
+            dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            chk = dst_conn.execute("PRAGMA integrity_check(1);").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise RuntimeError(f"Restored SQLite integrity check failed: {chk[0] if chk else 'unknown'}")
+        finally:
+            dst_conn.close()
+            src_conn.close()
 
     def clear_all_data(self) -> None:
         """Delete all rows across tables (used strictly for isolated demo DB resets or tests)."""

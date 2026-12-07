@@ -19,7 +19,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
+import { ConnectionsPayload, CredentialChecklistItem, HostBridge, InstitutionItem } from '../types';
+import { BackupRestoreCard } from './BackupRestoreCard';
 import {
   CONNECTOR_TYPE_OPTIONS,
   GuideSegment,
@@ -197,6 +198,7 @@ interface Props {
     triggerEl?: HTMLButtonElement | null,
   ) => Promise<void>;
   onRefresh: () => Promise<void>;
+  onBackupImported?: (mode: 'full' | 'connections_only' | 'credentials_only') => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onSwitchToLive: () => Promise<void>;
 }
@@ -216,6 +218,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   syncingCountry,
   onSyncCountry,
   onRefresh,
+  onBackupImported,
   onLoadDemo,
   onSwitchToLive,
 }) => {
@@ -1451,6 +1454,44 @@ export const ConnectionsTab: React.FC<Props> = ({
         ? 'pem'
         : 'secret';
     setCredFocusRequest((prev) => ({ target: focusTarget, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  const handleChecklistAction = (item: CredentialChecklistItem) => {
+    if (!connections) return;
+    if (item.action_type === 'prefill_keyring') {
+      if (savingCredential) return;
+      const isKnownOption = CREDENTIAL_FIELD_OPTIONS.some((opt) => opt.value === item.field);
+      setCredInst(item.secret_id);
+      if (isKnownOption) {
+        setCredFieldMode(item.field);
+        setCustomFieldDraft('');
+        setCommittedCustomField('');
+      } else {
+        setCredFieldMode(CUSTOM_FIELD_OPTION);
+        setCustomFieldDraft(item.field);
+        setCommittedCustomField(item.field);
+      }
+      applyFieldTransition(true);
+      setCredFeedback({
+        kind: 'status',
+        text: `Pre-filled OS Keyring for '${item.secret_id}' (${item.field}). Enter or select the value and click Save to Keyring.`,
+      });
+      const focusTarget: 'secret' | 'pem' = isPemCredentialField(item.field) ? 'pem' : 'secret';
+      setCredFocusRequest((prev) => ({ target: focusTarget, seq: (prev?.seq ?? 0) + 1 }));
+      return;
+    }
+
+    const targetInst = connections.institutions.find((i) => i.id === item.secret_id);
+    if (!targetInst) return;
+    if (item.action_type === 'enable_banking_sca') {
+      openEnableBankingAuth(targetInst, null);
+    } else if (item.action_type === 'robinhood_oauth') {
+      openRobinhoodAuth(targetInst, null);
+    } else if (item.action_type === 'plaid_link') {
+      openPlaidLink(targetInst, null);
+    } else if (item.action_type === 'edit_institution') {
+      startEditInstitution(targetInst);
+    }
   };
 
   const handlePemFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -3153,6 +3194,31 @@ export const ConnectionsTab: React.FC<Props> = ({
           )}
         </form>
       </div>
+
+      <BackupRestoreCard
+        connections={connections}
+        bridge={bridge}
+        onRefresh={onRefresh}
+        onBackupImported={async (mode) => {
+          if (mode === 'full' || mode === 'connections_only') {
+            setEditingInstId(null);
+            editingInstIdRef.current = null;
+            setConfirmDeleteInst(null);
+            setAuthTargetInst(null);
+            setAuthLinkData(null);
+            setRhAuthTargetInst(null);
+            setRhAuthLinkData(null);
+            setPlaidTargetInst(null);
+            setPlaidLinkData(null);
+          }
+          if (onBackupImported) {
+            await onBackupImported(mode);
+          } else {
+            await onRefresh();
+          }
+        }}
+        onChecklistAction={handleChecklistAction}
+      />
 
       {connections.recent_documents.length > 0 && (
         <div className="fp-card">

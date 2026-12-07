@@ -101,6 +101,8 @@ LOCAL_SAFE_TOOLS = {
     "record_parsed_statement",
     "load_demo_data",
     "switch_data_mode",
+    "export_database_backup",
+    "inspect_database_backup",
     "analyze_portfolio_performance",
     "analyze_tax_loss_harvesting",
     "simulate_tax_plan",
@@ -131,6 +133,16 @@ LOCAL_SAFE_TOOLS = {
     "app_set_ticker_category",
     "app_import_ticker_categories",
     "app_reclassify_holdings",
+    "app_list_backups",
+    "app_export_backup",
+    "app_inspect_backup",
+}
+
+# Verified local financial-planner tools that overwrite/merge local ledger.db / profile.yaml
+# and therefore require explicit host-level user confirmation when invoked via LLM PreToolUse.
+LOCAL_FORCE_ASK_TOOLS = {
+    "import_database_backup",
+    "app_import_backup",
 }
 
 WORKSPACE_MUTATE_CMD_RE = re.compile(
@@ -235,7 +247,7 @@ def _is_forbidden_financial_tool(effective_tool: str, *, is_local_planner: bool 
             return True
 
     # Verified local financial-planner tools (strictly read-only or local ledger/keyring UI helpers)
-    if is_local_planner and norm_stripped in LOCAL_SAFE_TOOLS:
+    if is_local_planner and (norm_stripped in LOCAL_SAFE_TOOLS or norm_stripped in LOCAL_FORCE_ASK_TOOLS):
         return False
 
     # Clearly read-only prefixed query tools (e.g. get_open_positions, get_open_orders, list_transfers):
@@ -287,6 +299,45 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
                 "reason": (
                     f"Financial Planner read-only guard blocked '{effective_tool}': "
                     "order execution, order drafting, transfers, and payment initiation are forbidden."
+                ),
+            }
+
+        # Zero-LLM-Keyring boundary: never allow an agent/LLM PreToolUse call to export encrypted
+        # OS Keyring secrets, unlock credentials_only, or pass passphrases through chat/LLM tool calls.
+        if is_local_planner and stripped_snake in {"app_export_backup", "app_import_backup"}:
+            mcp_args = _extract_call_args(tool_name, args)
+            if mcp_args is not None and not isinstance(mcp_args, dict):
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        f"Financial Planner security guard: could not inspect arguments for '{effective_tool}'; "
+                        "explicit user approval is required."
+                    ),
+                }
+            if isinstance(mcp_args, dict):
+                has_passphrase = bool(mcp_args.get("passphrase"))
+                wants_encrypted = bool(mcp_args.get("include_encrypted_credentials"))
+                wants_creds_only = bool(mcp_args.get("credentials_only"))
+                if (
+                    has_passphrase
+                    or (stripped_snake == "app_export_backup" and wants_encrypted)
+                    or (stripped_snake == "app_import_backup" and wants_creds_only)
+                ):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Financial Planner security guard blocked '{effective_tool}': "
+                            "passphrases and encrypted OS Keyring exports/unlocks are restricted to direct UI "
+                            "interaction and cannot pass through LLM tool calls."
+                        ),
+                    }
+
+        if is_local_planner and stripped_snake in LOCAL_FORCE_ASK_TOOLS:
+            return {
+                "decision": "force_ask",
+                "reason": (
+                    f"Financial Planner safety guard: '{effective_tool}' modifies local ledger.db "
+                    "and profile.yaml and requires explicit per-call user approval."
                 ),
             }
 

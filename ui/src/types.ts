@@ -447,9 +447,134 @@ export interface IngestedDocItem {
   ingested_at: string;
 }
 
+export type CredentialChecklistStatus =
+  | 'ready'
+  | 'missing'
+  | 'invalid'
+  | 'config_missing'
+  | 'info'
+  | 'optional'
+  | 'deprecated';
+
+export type CredentialChecklistActionType =
+  | 'prefill_keyring'
+  | 'enable_banking_sca'
+  | 'robinhood_oauth'
+  | 'plaid_link'
+  | 'edit_institution'
+  | 'none';
+
+export interface CredentialChecklistItem {
+  key_id: string;
+  scope: 'shared' | 'institution';
+  connector_type: string;
+  secret_id: string;
+  field: string;
+  required: boolean;
+  status: CredentialChecklistStatus;
+  kind: 'keyring_key' | 'oauth_or_sca_flow' | 'institution_config' | 'antigravity_plugin';
+  action_type: CredentialChecklistActionType;
+  portability: 'reusable' | 'session_or_rotating' | 'plugin_signin' | 'deprecated';
+  used_by_institutions: string[];
+  institution_enabled: boolean;
+  was_configured_on_source: boolean | null;
+  included_in_encrypted_bundle: boolean;
+  hint: string;
+}
+
+export interface CredentialChecklistSummary {
+  total: number;
+  ready: number;
+  missing: number;
+  invalid: number;
+  config_missing: number;
+  info: number;
+  optional: number;
+  deprecated: number;
+  action_required: number;
+}
+
+export interface BackupFileSummary {
+  filename: string;
+  location: 'backups' | 'imports';
+  path: string;
+  size_bytes: number;
+  modified_at: string;
+  kind: 'zip_backup' | 'raw_sqlite';
+  export_scope: 'full' | 'connections_config' | null;
+  schema_version: number | null;
+  source_data_mode: 'live' | 'demo' | null;
+  has_encrypted_credentials: boolean;
+  is_pre_import_backup: boolean;
+}
+
+export interface BackupInspectionReport {
+  status: 'ok';
+  source_kind: 'zip_backup' | 'raw_sqlite';
+  filename: string;
+  size_bytes: number;
+  export_scope: 'full' | 'connections_config';
+  exported_at: string | null;
+  app_version: string | null;
+  source_data_mode: 'live' | 'demo' | 'unknown';
+  active_data_mode: 'live' | 'demo';
+  compatible: boolean;
+  needs_app_upgrade: boolean;
+  detected_schema_version: number;
+  current_schema_version: number;
+  migration_required: boolean;
+  pending_migrations: string[];
+  can_full_restore: boolean;
+  can_connections_only: boolean;
+  has_encrypted_credentials: boolean;
+  encrypted_credentials_count: number;
+  encrypted_credential_keys: string[];
+  summary: Record<string, number>;
+  connections_preview: {
+    institutions: Array<{
+      id: string;
+      name: string;
+      connector_type: string;
+      country_group: string;
+      enabled: boolean;
+      require_vpn_match: boolean;
+    }>;
+    gdrive_folders: Array<{
+      folder_id: string;
+      label: string;
+      parser_hint: string;
+    }>;
+    country_groups: string[];
+  };
+  credential_setup_checklist: CredentialChecklistItem[];
+  credential_setup_summary: CredentialChecklistSummary;
+  warnings: string[];
+}
+
+export interface BackupImportResult {
+  status: 'imported';
+  import_mode: 'full' | 'connections_only' | 'credentials_only';
+  filename: string;
+  pre_import_backup_path: string | null;
+  migrations_applied: string[];
+  from_schema_version: number;
+  to_schema_version: number;
+  legacy_sessions_scrubbed: number;
+  imported_summary: Record<string, number>;
+  conflicts: string[];
+  credentials_imported: number;
+  credentials_skipped_existing: number;
+  encrypted_credentials_skipped: boolean;
+  credential_setup_checklist: CredentialChecklistItem[];
+  credential_setup_summary: CredentialChecklistSummary;
+  warnings: string[];
+}
+
 export interface ConnectionsPayload {
   data_mode: 'demo' | 'live';
   imports_dir: string;
+  backups_dir?: string;
+  current_schema_version?: number;
   ip_preflight_enabled: boolean;
   country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
   institutions: InstitutionItem[];
@@ -473,6 +598,9 @@ export interface ConnectionsPayload {
   gdrive_folders: GDriveFolderItem[];
   gdrive_standalone_oauth_configured: boolean;
   recent_documents: IngestedDocItem[];
+  backups?: BackupFileSummary[];
+  credential_setup_checklist?: CredentialChecklistItem[];
+  credential_setup_summary?: CredentialChecklistSummary;
 }
 
 export type SyncItemStatus =
