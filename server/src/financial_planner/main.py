@@ -27,7 +27,6 @@ from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
@@ -44,6 +43,15 @@ from .backup import (
     list_available_backups,
     summarize_credential_checklist,
 )
+from .connector_config import (
+    ALLOWED_CONFIG_KEYS_BY_CONNECTOR,
+    ALLOWED_CONNECTOR_TYPES,
+    ALLOWED_PORTAL_PARSER_HINTS,
+    PORTAL_COUNTRY_GROUP_RE,
+    RESERVED_SHARED_CREDENTIAL_SLUGS,
+    SLUG_RE,
+)
+from .connector_config import validate_portal_url as _validate_portal_url
 from .connectors.asset_classification import (
     canonicalize_investment_category,
     validate_investment_category_label,
@@ -176,25 +184,6 @@ MAX_UPLOAD_ARCHIVE_B64_CHARS = ((MAX_UPLOAD_ARCHIVE_BYTES + 2) // 3) * 4 + 64
 MAX_TICKER_CATEGORY_IMPORT_ROWS = 1000
 MAX_TICKER_CATEGORY_TEXT_BYTES = 256 * 1024
 
-ALLOWED_CONNECTOR_TYPES = {
-    "ibkr_flex",
-    "ibkr_mcp",
-    "schwab_api",
-    "schwab_mcp",
-    "robinhood_mcp",
-    "enable_banking",
-    "simplefin",
-    "plaid",
-    "teller",
-    "gdrive_folder",
-    "browser_fallback",
-    "sheets_bootstrap",
-    "market_data",
-    "manual",
-}
-
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
-
 DASHBOARD_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
@@ -214,33 +203,12 @@ MAX_PENDING_RH_AUTH_ENTRIES = 64
 PENDING_PLAID_AUTH_TTL_SECONDS = 1800.0
 MAX_PENDING_PLAID_AUTH_ENTRIES = 64
 NON_ASPSP_COUNTRY_GROUPS = frozenset({"EU", "US", "GLOBAL"})
-RESERVED_SHARED_CREDENTIAL_SLUGS = frozenset(
-    {SHARED_ENABLE_BANKING_SECRET_ID, SHARED_PLAID_SECRET_ID, "gdrive_oauth"}
-)
 MODEL_PUBLIC_CONFIG_KEYS = frozenset(
     {"aspsp_name", "aspsp_country", "query_id", "tx_lookback_days", "environment", "plaid_institution_name"}
 )
 UI_EDITABLE_CONFIG_KEYS = MODEL_PUBLIC_CONFIG_KEYS | frozenset(
     {"application_id", "app_id", "redirect_url", "mcp_url", "country_codes"}
 )
-ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
-    "enable_banking": frozenset(
-        {"application_id", "app_id", "aspsp_name", "aspsp_country", "redirect_url", "tx_lookback_days", "api_base_url"}
-    ),
-    "ibkr_flex": frozenset({"query_id", "base_url", "api_base_url"}),
-    "ibkr_mcp": frozenset({"mcp_url", "oauth_token_url"}),
-    "robinhood_mcp": frozenset({"mcp_url", "oauth_token_url", "redirect_url"}),
-    "schwab_api": frozenset({"base_url", "api_base_url", "oauth_token_url"}),
-    "schwab_mcp": frozenset({"mcp_url", "oauth_token_url"}),
-    "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
-    "plaid": frozenset({"environment", "api_base_url", "country_codes"}),
-    "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
-    "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
-    "browser_fallback": frozenset({"parser_hint", "include_account_types", "exclude_account_types"}),
-    "sheets_bootstrap": frozenset({"spreadsheet_label"}),
-    "market_data": frozenset(),
-    "manual": frozenset(),
-}
 KNOWN_INSTITUTION_SECRET_FIELDS: tuple[str, ...] = (
     "token",
     "private_key_pem",
@@ -296,26 +264,6 @@ def resolve_data_dir_arg(raw: str | Path | None) -> Path:
     if candidate == plugin_root or candidate.is_relative_to(plugin_root):
         return default_data_dir()
     return candidate
-
-
-def _validate_portal_url(url: Any) -> str | None:
-    if url is None:
-        return None
-    if not isinstance(url, str):
-        raise ValueError("portal_url must be a string.")
-    cleaned = url.strip()
-    if not cleaned:
-        return None
-    if len(cleaned) > 2048:
-        raise ValueError("portal_url must be <= 2048 characters.")
-    if re.search(r"[\x00-\x20\x7f-\x9f]", cleaned):
-        raise ValueError("portal_url cannot contain whitespace or control characters.")
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("portal_url must be a valid http:// or https:// URL.")
-    if parsed.username or parsed.password:
-        raise ValueError("portal_url must not contain embedded username or password credentials.")
-    return cleaned
 
 
 def _parse_non_negative_float(
@@ -1522,7 +1470,7 @@ def create_server(
     ) -> ToolResult:
         """Open or update the Financial Planner dashboard (or return a text/structured summary in chat-only hosts)."""
         runtime.reload_live_profile_if_changed()
-        req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
+        req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
         rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
@@ -1814,7 +1762,7 @@ def create_server(
         if not isinstance(payload, dict):
             raise ValueError("Portal payload must be an object.")
         portal_id = _validate_clean_slug(payload.get("id"), "Portal id")
-        allowed_hints = {"auto", "appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement", "tax_doc_pdf"}
+        allowed_hints = ALLOWED_PORTAL_PARSER_HINTS
 
         linked_prop_ids: list[str] | None = None
         if "linked_property_ids" in payload and payload["linked_property_ids"] is not None:
@@ -1872,7 +1820,7 @@ def create_server(
             if existing is None or payload.get("country_group") is not None:
                 raw_cg = payload.get("country_group")
                 country_group = "US" if (existing is None and raw_cg is None) else str(raw_cg).strip().upper()
-                if not re.match(r"^[A-Z0-9_-]{2,16}$", country_group):
+                if not PORTAL_COUNTRY_GROUP_RE.match(country_group):
                     raise ValueError("country_group must be a 2-16 char uppercase code (e.g. 'US', 'ES', 'GLOBAL').")
                 eff_country = country_group
                 data["country_group"] = country_group
@@ -2964,7 +2912,7 @@ def create_server(
         """Return full interactive payload for the requested MCP App tab."""
         runtime.reload_live_profile_if_changed()
         f = filters or {}
-        req_ccy = (currency or runtime.profile.base_currency or "USD").upper()
+        req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         base_info: dict[str, Any] = {
             "tab": tab,
@@ -5112,7 +5060,7 @@ def create_server(
         persist_snapshot: bool = False,
     ) -> dict[str, Any]:
         runtime.reload_live_profile_if_changed()
-        req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
+        req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         return {
             "real_estate": compute_real_estate_summary(runtime.repo, currency=active_ccy, period=period),

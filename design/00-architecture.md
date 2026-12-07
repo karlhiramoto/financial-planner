@@ -155,6 +155,7 @@ To rebuild the entire application from zero using only `AGENTS.md` and `design/0
 2. Implement `hooks/readonly_guard.py` (Antigravity + `--format claude`) and `hooks/session_rules.py` per `design/01-security-and-readonly.md` and verify with the full hook security test matrix.
 3. Implement `server/` (`pyproject.toml`, `db/schema.sql`, `db/repository.py`, `profile.py`, `secrets.py`, `demo_seed.py`) per `design/02-data-model.md`.
 4. Implement read-only connectors and statement parsers (`connectors/`) per `design/03-connectors-and-sync.md`.
+   - `connector_config.py` is the single source of truth for `ALLOWED_CONNECTOR_TYPES`, `ALLOWED_CONFIG_KEYS_BY_CONNECTOR`, `SLUG_RE`, `RESERVED_SHARED_CREDENTIAL_SLUGS`, the property-portal parser hints and country-group pattern, and `validate_portal_url`. `main.py` (MCP tools) and `backup.py` (import/export) import and re-export these instead of keeping their own copies.
 5. Implement all 9 deterministic engines (`engines/`) per `design/04-financial-engines.md` and verify against the golden vectors in `design/06-testing-and-verification.md`.
 6. Implement `main.py` FastMCP tool & resource registrations per `design/05-mcp-contracts-and-ui.md`.
 7. Implement the 9-tab single-file React MCP App in `ui/` per `design/05-mcp-contracts-and-ui.md`, run `npm run build`, and verify zero external CDN URLs in the generated `dashboard.html`.

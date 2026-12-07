@@ -38,13 +38,22 @@ from datetime import date, datetime, timezone
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import yaml
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from .connector_config import (
+    ALLOWED_CONFIG_KEYS_BY_CONNECTOR,
+    ALLOWED_CONNECTOR_TYPES,
+    ALLOWED_PORTAL_PARSER_HINTS,
+    PORTAL_COUNTRY_GROUP_RE,
+    RESERVED_SHARED_CREDENTIAL_SLUGS,
+    SHARED_GDRIVE_OAUTH_SLUG,
+    SLUG_RE,
+)
+from .connector_config import validate_portal_url as _validate_portal_url
 from .connectors.base import validate_secure_endpoint_url
 from .connectors.enable_banking import (
     SHARED_ENABLE_BANKING_SECRET_ID,
@@ -128,7 +137,6 @@ MAX_ENCRYPTED_CREDENTIAL_ENTRIES = 500
 
 BACKUP_LABEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$")
 BACKUP_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 CREDENTIAL_FIELD_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
 ENVELOPE_ALLOWED_TOP_KEYS = frozenset(
     {
@@ -144,44 +152,6 @@ ENVELOPE_ALLOWED_TOP_KEYS = frozenset(
         "ciphertext_b64",
     }
 )
-
-ALLOWED_CONNECTOR_TYPES: frozenset[str] = frozenset(
-    {
-        "ibkr_flex",
-        "ibkr_mcp",
-        "schwab_api",
-        "schwab_mcp",
-        "robinhood_mcp",
-        "enable_banking",
-        "simplefin",
-        "plaid",
-        "teller",
-        "gdrive_folder",
-        "browser_fallback",
-        "sheets_bootstrap",
-        "market_data",
-        "manual",
-    }
-)
-
-ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
-    "enable_banking": frozenset(
-        {"application_id", "app_id", "aspsp_name", "aspsp_country", "redirect_url", "tx_lookback_days", "api_base_url"}
-    ),
-    "ibkr_flex": frozenset({"query_id", "base_url", "api_base_url"}),
-    "ibkr_mcp": frozenset({"mcp_url", "oauth_token_url"}),
-    "robinhood_mcp": frozenset({"mcp_url", "oauth_token_url", "redirect_url"}),
-    "schwab_api": frozenset({"base_url", "api_base_url", "oauth_token_url"}),
-    "schwab_mcp": frozenset({"mcp_url", "oauth_token_url"}),
-    "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
-    "plaid": frozenset({"environment", "api_base_url", "country_codes"}),
-    "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
-    "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
-    "browser_fallback": frozenset({"parser_hint", "include_account_types", "exclude_account_types"}),
-    "sheets_bootstrap": frozenset({"spreadsheet_label"}),
-    "market_data": frozenset(),
-    "manual": frozenset(),
-}
 
 # System-managed non-secret config keys persisted by connectors in `institutions.config_json`
 # during normal operation (allowed in full database backups, never secrets).
@@ -201,10 +171,6 @@ LEDGER_COUPLED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
 
 BUILT_IN_INSTITUTION_IDS = frozenset({"market_data_global"})
 ANTIGRAVITY_GDRIVE_PLUGIN_ID = "antigravity_gdrive_plugin"
-SHARED_GDRIVE_OAUTH_SLUG = "gdrive_oauth"
-RESERVED_SHARED_CREDENTIAL_SLUGS = frozenset(
-    {SHARED_ENABLE_BANKING_SECRET_ID, SHARED_PLAID_SECRET_ID, SHARED_GDRIVE_OAUTH_SLUG}
-)
 
 
 def _sha256_file(path: Path) -> str:
@@ -262,32 +228,6 @@ def _set_private_file_mode(path: Path) -> None:
             os.chmod(path, 0o600)
         except OSError:
             pass
-
-
-ALLOWED_PORTAL_PARSER_HINTS: frozenset[str] = frozenset(
-    {"auto", "appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement", "tax_doc_pdf"}
-)
-PORTAL_COUNTRY_GROUP_RE = re.compile(r"^[A-Z0-9_-]{2,16}$")
-
-
-def _validate_portal_url(url: str | None) -> str | None:
-    if url is None:
-        return None
-    if not isinstance(url, str):
-        raise ValueError("portal_url must be a string.")
-    cleaned = url.strip()
-    if not cleaned:
-        return None
-    if len(cleaned) > 2048:
-        raise ValueError("portal_url must be <= 2048 characters.")
-    if re.search(r"[\x00-\x20\x7f-\x9f]", cleaned):
-        raise ValueError("portal_url cannot contain whitespace or control characters.")
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("portal_url must be a valid http:// or https:// URL")
-    if parsed.username or parsed.password:
-        raise ValueError("portal_url must not contain embedded username or password credentials.")
-    return cleaned
 
 
 def _validate_property_portal_rows(portals: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1377,8 +1317,8 @@ def build_credential_setup_checklist(
                 encrypted_keys_set=enc_set,
             )
         )
-        has_standalone_gd = target_secrets.has_secret("gdrive_oauth", "token_json")
-        gd_was_on_source = (source_map or {}).get("gdrive_oauth:token_json") is True
+        has_standalone_gd = target_secrets.has_secret(SHARED_GDRIVE_OAUTH_SLUG, "token_json")
+        gd_was_on_source = (source_map or {}).get(f"{SHARED_GDRIVE_OAUTH_SLUG}:token_json") is True
         items.append(
             _make_checklist_item(
                 scope="shared",
@@ -1427,7 +1367,7 @@ def collect_exportable_credentials(
         for f in ("client_id", "secret", "sandbox_secret"):
             _add(SHARED_PLAID_SECRET_ID, f)
     if has_gdrive:
-        _add("gdrive_oauth", "token_json")
+        _add(SHARED_GDRIVE_OAUTH_SLUG, "token_json")
 
     for inst in institutions:
         iid = str(inst["id"])

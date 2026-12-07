@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import ssl
@@ -41,9 +42,12 @@ def _safe_float(raw: Any, default: float = 0.0) -> float:
     if raw is None or isinstance(raw, bool):
         return default
     try:
-        return float(str(raw).replace(",", "").strip())
+        val = float(str(raw).replace(",", "").strip())
     except ValueError:
         return default
+    if not math.isfinite(val):
+        return default
+    return val
 
 
 def _mask_digits(text: str) -> str:
