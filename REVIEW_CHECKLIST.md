@@ -41,6 +41,7 @@ Living, domain-specific review checklist used by both local pre-commit specialis
 - [ ] **API & UI parity:** `SERVER_API_VERSION == EXPECTED_SERVER_API_VERSION`, `REQUIRED_APP_TOOLS`, and `KNOWN_LOCAL_TOOL_RE` stay synchronized (`test_docs_integrity.py`), alongside `ui/src/types.ts` (`test_demo_harness_contract.py`) and `app_*` `visibility: ["app"]` metadata (`test_mcp_protocol.py`).
 - [ ] **Single-file CSP & host surfaces:** Built `dashboard.html` stays `< 2 MiB` with zero external `http(s)` scripts/stylesheets, runs inside a `null`-origin sandboxed iframe, and gates chat/link buttons cleanly on `hostCapabilities` (`aux_pane` vs. `global`).
 - [ ] **Async chat handoff hygiene:** `bridge.sendMessage` triggers sanitize Unicode control/bidi/line-separator characters and validate `http:`/`https:` URLs, guard against re-entrant double-clicks (`aria-busy`/`aria-disabled`), stay synchronized with live enabled/disabled state, and drop late-settling status/error updates across `live` ↔ `demo` mode switches.
+- [ ] **Sort-key & cell-label parity:** Client-side table comparators share normalization/timestamp/label helpers with the rendered table cells (avoiding raw-vs-normalized drift) and capture a single reference `nowMs` per sort pass when evaluating time-relative tiers.
 - [ ] **Spec & rule-size hygiene:** Matching `design/00`–`06` docs are updated in the same branch; root `AGENTS.md < 24 KB` and `rules/AGENTS.md < 6 KB`.
 
 ## 6. Test Quality & Mutation Mindset

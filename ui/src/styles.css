@@ -354,6 +354,51 @@ textarea:focus-visible {
   font-weight: 600;
 }
 
+.fp-table th.fp-th-sortable {
+  padding: 0;
+}
+
+.fp-sort-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 4px;
+}
+
+.fp-sort-btn:hover {
+  color: var(--fp-text);
+  background: var(--fp-bg-elevated);
+}
+
+.fp-sort-btn:focus-visible {
+  outline: 2px solid var(--fp-ring);
+  outline-offset: -2px;
+}
+
+.fp-sort-btn--active {
+  color: var(--fp-accent-text);
+}
+
+.fp-sort-icon {
+  flex: 0 0 auto;
+  opacity: 0.45;
+}
+
+.fp-sort-btn:hover .fp-sort-icon,
+.fp-sort-icon--active {
+  opacity: 1;
+}
+
 .fp-table td.num,
 .fp-table th.num {
   text-align: right;

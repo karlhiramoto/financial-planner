@@ -261,7 +261,65 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const panel = frame.locator('#fp-panel-connections');
     await expect(panel).toContainText('Linked Financial Institutions (7)');
     const instCard = panel.locator('.fp-card', { hasText: 'Linked Financial Institutions' });
-    await expect(instCard.locator('tbody tr')).toHaveCount(7);
+    const instTable = instCard.getByRole('table', { name: 'Linked Financial Institutions' });
+    await expect(instTable.locator('tbody tr')).toHaveCount(7);
+
+    // Clickable column-header sorting on Linked Financial Institutions
+    await expect(instTable.getByRole('columnheader', { name: 'Country' })).toHaveAttribute('aria-sort', 'ascending');
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(0)).toHaveText('ES');
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(0)).toHaveText('US');
+
+    await instTable.getByRole('button', { name: 'Country', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Country' })).toHaveAttribute('aria-sort', 'descending');
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(0)).toHaveText('US');
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(0)).toHaveText('ES');
+
+    await instTable.getByRole('button', { name: 'Institution', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Country' })).toHaveAttribute('aria-sort', 'none');
+    await expect(instTable.getByRole('columnheader', { name: 'Institution' })).toHaveAttribute(
+      'aria-sort',
+      'ascending',
+    );
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(1)).toContainText(
+      'Daily Market Prices, FX & Benchmarks',
+    );
+    await instTable.getByRole('button', { name: 'Institution', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Institution' })).toHaveAttribute(
+      'aria-sort',
+      'descending',
+    );
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(1)).toContainText(
+      'Daily Market Prices, FX & Benchmarks',
+    );
+
+    await instTable.getByRole('button', { name: 'Connector', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Connector' })).toHaveAttribute('aria-sort', 'ascending');
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(2)).toHaveText('enable_banking');
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(2)).toHaveText('simplefin');
+
+    await instTable.getByRole('button', { name: 'Status', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Status' })).toHaveAttribute('aria-sort', 'ascending');
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(3)).toHaveText('pending');
+    await instTable.getByRole('button', { name: 'Status', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Status' })).toHaveAttribute('aria-sort', 'descending');
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(3)).toHaveText('pending');
+
+    await instTable.getByRole('button', { name: 'Freshness / Consent', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Freshness / Consent' })).toHaveAttribute(
+      'aria-sort',
+      'ascending',
+    );
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(4)).toHaveText('Never');
+    await instTable.getByRole('button', { name: 'Freshness / Consent', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Freshness / Consent' })).toHaveAttribute(
+      'aria-sort',
+      'descending',
+    );
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(4)).toHaveText('Never');
+
+    // Return to default Country ascending before continuing
+    await instTable.getByRole('button', { name: 'Country', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Country' })).toHaveAttribute('aria-sort', 'ascending');
 
     // Linked demo Drive folder + recent AppFolio doc Open -> ui/open-link
     await expect(panel).toContainText('DEMO_FOLDER_RENTALS');
@@ -378,6 +436,17 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const newInstRow = instCard.locator('tbody tr', { hasText: 'E2E Test Broker' });
     await expect(newInstRow).toBeVisible();
     await expect(newInstRow).toContainText('Needs Setup');
+
+    // Verify Auth column sorting surfaces Needs Setup first in asc and Ready first in desc
+    await instTable.getByRole('button', { name: 'Auth', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Auth' })).toHaveAttribute('aria-sort', 'ascending');
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(5)).toHaveText('Needs Setup');
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(5)).toHaveText('Ready');
+    await instTable.getByRole('button', { name: 'Auth', exact: true }).click();
+    await expect(instTable.getByRole('columnheader', { name: 'Auth' })).toHaveAttribute('aria-sort', 'descending');
+    await expect(instTable.locator('tbody tr').first().locator('td').nth(5)).toHaveText('Ready');
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(5)).toHaveText('Needs Setup');
+    await expect(instTable.locator('tbody tr').last().locator('td').nth(1)).toContainText('E2E Test Broker');
 
     await newInstRow.getByRole('button', { name: 'Disable' }).click();
     await expect(newInstRow.getByRole('button', { name: 'Enable' })).toBeVisible();
