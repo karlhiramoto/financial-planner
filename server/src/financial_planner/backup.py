@@ -176,11 +176,11 @@ ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
     "plaid": frozenset({"environment", "api_base_url", "country_codes"}),
     "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
-    "gdrive_folder": frozenset({"folder_id", "parser_hint", "include_account_types", "exclude_account_types"}),
+    "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
     "browser_fallback": frozenset({"parser_hint", "include_account_types", "exclude_account_types"}),
     "sheets_bootstrap": frozenset({"spreadsheet_label"}),
     "market_data": frozenset(),
-    "manual": frozenset({"include_account_types", "exclude_account_types"}),
+    "manual": frozenset(),
 }
 
 # System-managed non-secret config keys persisted by connectors in `institutions.config_json`
