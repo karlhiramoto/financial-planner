@@ -70,6 +70,7 @@ class GDriveFolderConfig(BaseModel):
         "broker_csv_ofx",
         "bank_csv_ofx",
         "mortgage_pdf",
+        "hoa_statement",
         "tax_doc_pdf",
     ] = "auto"
     institution_id: str | None = None

@@ -538,6 +538,7 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
                 "uncategorized_summary",
                 "uncategorized_groups",
                 "available_categories",
+                "available_properties",
                 "active_category_filter",
                 "transactions",
                 "transactions_total_count",
@@ -581,17 +582,23 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
             re_data,
             {
                 "display_currency",
+                "period",
+                "available_years",
                 "fx_usd_per_eur",
                 "fx_as_of",
                 "summary",
+                "portals",
                 "primary_residences",
                 "rentals",
+                "portfolio_annual_history",
                 "warnings",
                 "advisory_disclaimer",
             },
             "real_estate",
         )
         assert re_data["display_currency"] == currency
+        assert re_data["period"] == "TTM"
+        assert len(re_data["portals"]) >= 3
         _assert_keys(
             re_data["summary"],
             {
@@ -602,10 +609,13 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
                 "rental_annual_noi_usd",
                 "rental_annual_debt_service_usd",
                 "rental_annual_net_cashflow_usd",
+                "rental_annual_principal_paydown_usd",
                 "portfolio_cap_rate_pct",
                 "portfolio_roe_pct",
+                "portfolio_total_return_roe_pct",
                 "rental_count",
                 "primary_residence_count",
+                "portals_count",
             },
             "real_estate.summary",
         )
@@ -614,6 +624,18 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
         assert re_data["primary_residences"][0]["excluded_from_rental_noi"] is True
         assert len(re_data["primary_residences"][0]["mortgages"]) == 1
         managed = next(r for r in re_data["rentals"] if r["property_role"] == "managed_rental")
+        _assert_keys(
+            managed,
+            {
+                "expense_breakdown",
+                "cost_sources",
+                "annual_history",
+                "recent_ledger_entries",
+                "pm_portal_id",
+                "hoa_portal_id",
+            },
+            "real_estate.rentals[managed]",
+        )
         assert len(managed["recent_statements"]) >= 1
         assert managed["recent_statements"][0]["checksum_verified"] is True
         assert managed["recent_statements"][0]["source_url"] is not None
@@ -828,7 +850,27 @@ async def test_interactive_filter_matrix_across_all_filterable_tabs(demo_server)
             assert sp["include_pending"] is include_pending
             json.dumps(sp, allow_nan=False)
 
-    # 5. Planning: accumulation + all 3 drawdown strategies + FX stress
+    # 5. Real Estate: period filter matrix (TTM, YTD, ALL, and specific available year)
+    re_init = await mcp.call_tool(
+        "app_get_dashboard_state",
+        {"tab": "real_estate", "currency": "USD", "filters": {"period": "TTM"}},
+    )
+    avail_years = re_init.structured_content["real_estate"]["available_years"]
+    re_periods = ["TTM", "YTD", "ALL"] + ([str(avail_years[0])] if avail_years else [])
+    for re_period in re_periods:
+        res = await mcp.call_tool(
+            "app_get_dashboard_state",
+            {"tab": "real_estate", "currency": "EUR", "filters": {"period": re_period}},
+        )
+        re_data = res.structured_content["real_estate"]
+        assert re_data["period"] == re_period
+        assert re_data["display_currency"] == "EUR"
+        assert len(re_data["rentals"]) >= 2
+        assert len(re_data["primary_residences"]) >= 1
+        assert all(p["excluded_from_rental_noi"] is True for p in re_data["primary_residences"])
+        json.dumps(re_data, allow_nan=False)
+
+    # 6. Planning: accumulation + all 3 drawdown strategies + FX stress
     for strategy in ("fixed_real", "guardrails", "vpw"):
         res = await mcp.call_tool(
             "app_get_dashboard_state",

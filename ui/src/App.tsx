@@ -58,7 +58,9 @@ import {
   TaxTabFilters,
   TickerCategoryMapping,
   TimeframeId,
+  isSafeHttpUrl,
 } from './types';
+export { isSafeHttpUrl } from './types';
 
 interface AppProps {
   /** Optional injected bridge for unit testing without an iframe host. */
@@ -191,7 +193,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 7;
+export const EXPECTED_SERVER_API_VERSION = 8;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -217,6 +219,14 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_delete_category_rule',
   'app_categorize_transactions',
   'app_preview_category_rule',
+  'app_upsert_property',
+  'app_delete_property',
+  'app_upsert_mortgage',
+  'app_delete_mortgage',
+  'app_upsert_property_portal',
+  'app_delete_property_portal',
+  'app_upsert_property_ledger_entry',
+  'app_delete_property_ledger_entry',
 ];
 
 export const RESTART_SERVER_GUIDANCE =
@@ -226,7 +236,7 @@ const MISSING_TOOL_NAMED_RE =
   /(?:tool\s+["'`]?([a-z0-9_.-]+)["'`]?\s+not\s+found|unknown\s+tool(?:\s*:\s*|\s+)["'`]?([a-z0-9_.-]+)["'`]?|no\s+tool\s+named\s+["'`]?([a-z0-9_.-]+)["'`]?)/i;
 const METHOD_NOT_FOUND_RE = /\bmethod\s+not\s+found\b/i;
 const KNOWN_LOCAL_TOOL_RE =
-  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode)$/;
+  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|manage_real_estate_asset|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode)$/;
 
 function isLocalServerTool(name: string, attemptedTool?: string): boolean {
   return Boolean(name) && (KNOWN_LOCAL_TOOL_RE.test(name) || (Boolean(attemptedTool) && name === attemptedTool));
@@ -353,6 +363,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [spending, setSpending] = useState<SpendingAnalysisReport | null>(initialState?.spending || null);
   const [realEstate, setRealEstate] = useState<RealEstateSummaryReport | null>(
     initialState?.real_estate || null,
+  );
+  const [realEstatePeriod, setRealEstatePeriod] = useState<string>(
+    initialState?.real_estate?.period || 'TTM',
   );
   const [accumulation, setAccumulation] = useState<AccumulationPlanReport | null>(
     initialState?.accumulation || null,
@@ -505,11 +518,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   >(async () => {});
   const spendingFiltersRef = useRef<SpendingTabFilters>(spendingFilters);
   const spendingFilterSeqRef = useRef<number>(0);
+  const realEstatePeriodRef = useRef<string>(realEstatePeriod);
+  const realEstatePeriodSeqRef = useRef<number>(0);
   const allocationFiltersRef = useRef(allocationFilters);
 
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
   spendingFiltersRef.current = spendingFilters;
+  realEstatePeriodRef.current = realEstatePeriod;
   allocationFiltersRef.current = allocationFilters;
   dataModeRef.current = dataMode;
   connectionsRef.current = connections;
@@ -637,6 +653,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           spendingFilterSeqRef.current += 1;
           spendingFiltersRef.current = clearedSpending;
           setSpendingFilters(clearedSpending);
+          realEstatePeriodSeqRef.current += 1;
+          realEstatePeriodRef.current = 'TTM';
+          setRealEstatePeriod('TTM');
+          setRealEstate(null);
         }
         setDataMode(data.data_mode);
       }
@@ -713,7 +733,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         setSpendingFilters(next);
       }
       if (isPlainObject(data.real_estate)) {
-        setRealEstate(data.real_estate as unknown as RealEstateSummaryReport);
+        const re = data.real_estate as unknown as RealEstateSummaryReport;
+        setRealEstate(re);
+        if (typeof re.period === 'string' && re.period.trim()) {
+          realEstatePeriodRef.current = re.period.trim().toUpperCase();
+          setRealEstatePeriod(re.period.trim().toUpperCase());
+        }
       }
       if (isPlainObject(data.accumulation)) {
         const acc = data.accumulation as unknown as AccumulationPlanReport;
@@ -775,6 +800,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             throw reportMissingToolIfDetected(err, name);
           }
         },
+        openLink: async (url) => {
+          if (!isSafeHttpUrl(url)) {
+            throw new Error(
+              'Blocked unsafe external URL: only http:// and https:// URLs without credentials are allowed.',
+            );
+          }
+          await testBridge.openLink(url);
+        },
       };
     }
     return {
@@ -803,6 +836,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       },
       openLink: async (url) => {
         if (!appRef.current || !canOpenLinks) return;
+        if (!isSafeHttpUrl(url)) {
+          throw new Error('Blocked unsafe external URL: only http:// and https:// URLs without credentials are allowed.');
+        }
         const res = await appRef.current.openLink({ url });
         if (res && typeof res === 'object' && (res as { isError?: boolean }).isError) {
           throw new Error(`Could not open external URL: ${url}`);
@@ -840,11 +876,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                 ? buildTaxFiltersArg(taxFilters)
                 : tab === 'spending'
                   ? buildSpendingFiltersArg(spendingFiltersRef.current)
-                  : tab === 'planning'
-                    ? planningUserEditedRef.current
-                      ? { ...planningFilters }
-                      : {}
-                    : {});
+                  : tab === 'real_estate'
+                    ? { period: realEstatePeriodRef.current }
+                    : tab === 'planning'
+                      ? planningUserEditedRef.current
+                        ? { ...planningFilters }
+                        : {}
+                      : {});
         const args: Record<string, unknown> = { tab, filters: effectiveFilters };
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
@@ -1150,6 +1188,55 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     [bridge, clearManualRefresh],
   );
 
+  const handleRealEstateMutation = useCallback(
+    async (toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        throw new Error('Real estate editing is unavailable because host server tools are disabled.');
+      }
+      const startMode = dataModeRef.current;
+      const reqCurrency = currencyRef.current;
+      const reqPeriod = realEstatePeriodRef.current;
+      const seq = ++requestSeqRef.current;
+      clearManualRefresh();
+
+      const res = await bridge.callServerTool(toolName, {
+        ...args,
+        currency: reqCurrency,
+        period: reqPeriod,
+      });
+      if (!mountedRef.current || dataModeRef.current !== startMode) return res;
+      if (
+        seq !== requestSeqRef.current ||
+        currencyRef.current !== reqCurrency ||
+        realEstatePeriodRef.current !== reqPeriod
+      ) {
+        if (activeTabRef.current === 'real_estate' || activeTabRef.current === 'overview') {
+          void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+        }
+        return res;
+      }
+
+      let updatedRealEstate = false;
+      if (isPlainObject(res.real_estate)) {
+        const nextRe = res.real_estate as unknown as RealEstateSummaryReport;
+        setRealEstate(nextRe);
+        if (typeof nextRe.period === 'string' && nextRe.period.trim()) {
+          realEstatePeriodRef.current = nextRe.period.trim().toUpperCase();
+          setRealEstatePeriod(nextRe.period.trim().toUpperCase());
+        }
+        updatedRealEstate = true;
+      }
+      if (isPlainObject(res.net_worth)) {
+        setNetWorth(res.net_worth as unknown as NetWorthSummary);
+      }
+      if (!updatedRealEstate && activeTabRef.current === 'real_estate') {
+        await fetchTabStateRef.current('real_estate', currencyRef.current, { period: realEstatePeriodRef.current });
+      }
+      return res;
+    },
+    [bridge, clearManualRefresh],
+  );
+
   const applyCategoryMutationResponse = useCallback(
     async (
       res: Record<string, unknown>,
@@ -1352,6 +1439,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       spendingFilterSeqRef.current += 1;
       spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
+      realEstatePeriodSeqRef.current += 1;
+      realEstatePeriodRef.current = 'TTM';
+      setRealEstatePeriod('TTM');
+      setRealEstate(null);
       dataModeRef.current = 'demo';
       clearSyncSession();
       setAccountsOverview(null);
@@ -1393,6 +1484,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       spendingFilterSeqRef.current += 1;
       spendingFiltersRef.current = clearedSpending;
       setSpendingFilters(clearedSpending);
+      realEstatePeriodSeqRef.current += 1;
+      realEstatePeriodRef.current = 'TTM';
+      setRealEstatePeriod('TTM');
+      setRealEstate(null);
       dataModeRef.current = 'live';
       clearSyncSession();
       setAccountsOverview(null);
@@ -2034,7 +2129,55 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         )}
 
         {!suppressEmptyLoading && activeTab === 'real_estate' && (
-          <RealEstateTab realEstate={realEstate} currency={currency} bridge={bridge} />
+          <RealEstateTab
+            key={dataMode}
+            realEstate={realEstate}
+            currency={currency}
+            bridge={bridge}
+            period={realEstatePeriod}
+            canEdit={connected && canCallServerTools}
+            onChangePeriod={async (nextPeriod) => {
+              const applyPeriod = async (targetPeriod: string): Promise<void> => {
+                const prev = realEstatePeriodRef.current;
+                const seq = ++realEstatePeriodSeqRef.current;
+                realEstatePeriodRef.current = targetPeriod;
+                setRealEstatePeriod(targetPeriod);
+                try {
+                  await fetchTabStateRef.current(
+                    'real_estate',
+                    currencyRef.current,
+                    { period: targetPeriod },
+                    {
+                      rethrowOnError: true,
+                      onRetry: async () => {
+                        try {
+                          await applyPeriod(targetPeriod);
+                        } catch {
+                          // Error banner already updated by fetchTabStateRef.current
+                        }
+                      },
+                    },
+                  );
+                } catch (err) {
+                  if (mountedRef.current && realEstatePeriodSeqRef.current === seq) {
+                    realEstatePeriodRef.current = prev;
+                    setRealEstatePeriod(prev);
+                  }
+                  throw err;
+                }
+              };
+              await applyPeriod(nextPeriod);
+            }}
+            onMutateRealEstate={handleRealEstateMutation}
+            onDataUpdated={(nextRe, nextNw) => {
+              setRealEstate(nextRe);
+              if (typeof nextRe.period === 'string' && nextRe.period.trim()) {
+                realEstatePeriodRef.current = nextRe.period.trim().toUpperCase();
+                setRealEstatePeriod(nextRe.period.trim().toUpperCase());
+              }
+              if (nextNw) setNetWorth(nextNw);
+            }}
+          />
         )}
 
         {!suppressEmptyLoading && activeTab === 'planning' && (
