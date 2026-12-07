@@ -1084,3 +1084,262 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
     assert reclass["updated_count"] == 0
 
 
+async def test_robinhood_data_envelope_rhs_account_number_and_zero_accounts_warning(tmp_path: Path) -> None:
+    """Verify `{"data": ..., "guide": ...}` envelopes, empty inputSchema multi-account queries, rhs_account_number, and 0-account warning."""
+    repo = LedgerRepository(tmp_path / "ledger.db")
+    secrets = MemorySecretStore()
+    secrets.set_secret(
+        "robinhood",
+        "oauth_token_json",
+        json.dumps({"access_token": "rh_tok_env", "expires_at": time.time() + 3600}),
+    )
+    inst = {
+        "id": "robinhood",
+        "name": "Robinhood US",
+        "connector_type": "robinhood_mcp",
+        "country_group": "US",
+        "config": {},
+    }
+    repo.upsert_institution(inst)
+
+    tool_defs = [
+        ("get_accounts", {}),
+        ("get_portfolio", {}),
+        ("get_equity_positions", {}),
+        ("get_crypto_positions", {"type": "object", "required": ["rhs_account_number"], "properties": {"rhs_account_number": {"type": "string"}}}),
+        ("get_bank_accounts", {}),
+        ("get_credit_card_account", {}),
+    ]
+
+    def mcp_handler(name: str, args: dict[str, Any]) -> Any:
+        if name == "get_accounts":
+            return {
+                "data": {
+                    "accounts": [
+                        {
+                            "account_number": "5RH11111",
+                            "rhs_account_number": "900111111",
+                            "brokerage_account_type": "individual",
+                            "is_default": True,
+                        },
+                        {
+                            "account_number": "5RH22222",
+                            "rhs_account_number": "900222222",
+                            "brokerage_account_type": "trust_revocable",
+                            "is_default": False,
+                        },
+                    ]
+                },
+                "guide": "Account list",
+            }
+        if name == "get_portfolio":
+            acct = args.get("account_number")
+            if acct == "5RH11111":
+                return {"data": {"cash": "125.50", "total_value": "125.50"}, "guide": "Portfolio"}
+            if acct == "5RH22222":
+                return {"data": {"cash": "350.00", "total_value": "3350.00"}, "guide": "Portfolio"}
+            return {"data": {"cash": "0.00"}, "guide": "Portfolio"}
+        if name == "get_equity_positions":
+            if args.get("account_number") == "5RH22222":
+                return {
+                    "data": {
+                        "positions": [
+                            {"symbol": "VOO", "quantity": "5", "market_price": "600.00", "market_value": "3000.00"}
+                        ]
+                    },
+                    "guide": "Positions",
+                }
+            return {"data": {"positions": []}, "guide": "Positions"}
+        if name == "get_crypto_positions":
+            if args.get("rhs_account_number") == "900111111":
+                return {
+                    "data": {
+                        "results": [
+                            {"currency_code": "ETH", "quantity": "1.5", "market_price": "2000.0", "market_value": "3000.0"}
+                        ]
+                    },
+                    "guide": "Crypto",
+                }
+            return {"data": {"results": []}, "guide": "Crypto"}
+        if name == "get_bank_accounts":
+            return {"data": {"bank_accounts": []}, "guide": "No bank accounts"}
+        if name == "get_credit_card_account":
+            return {"data": {"credit_account": None}, "guide": "No credit card"}
+        return {}
+
+    session = FakeSchemaMcpSession(tool_defs, mcp_handler)
+    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    assert res.status == "ok"
+    assert res.accounts_updated == 2
+    assert res.holdings_updated == 2
+
+    accts = {a["external_id"]: a for a in repo.list_accounts() if a["institution_id"] == "robinhood"}
+    assert set(accts.keys()) == {"5RH11111", "5RH22222"}
+    assert accts["5RH11111"]["balance_local"] == pytest.approx(125.50)
+    assert accts["5RH22222"]["balance_local"] == pytest.approx(350.00)
+
+    holdings = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings()}
+    assert ("robinhood_5rh22222", "VOO") in holdings
+    assert ("robinhood_5rh11111", "ETH-USD") in holdings
+
+    # Verify 0-account response emits a clear warning instead of silent ok
+    empty_session = FakeSchemaMcpSession(
+        [("get_accounts", {}), ("get_portfolio", {})],
+        lambda name, args: {"data": {"accounts": []}} if name == "get_accounts" else {"data": {}},
+    )
+    empty_res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(empty_session)).sync(inst, repo)
+    assert empty_res.status == "ok"
+    assert empty_res.accounts_updated == 0
+    assert any("0 accounts" in w for w in empty_res.warnings)
+
+
+def test_robinhood_tag_account_on_items_filters_only_other_known_accounts() -> None:
+    """Per-account loops drop rows for *other known* accounts, re-key rhs aliases, and keep unrecognised IDs."""
+    tag = RobinhoodMcpConnector._tag_account_on_items
+    items = [
+        {"symbol": "OWN", "account_number": "5RH11111"},
+        {"symbol": "OTHER", "account_number": "5RH22222"},
+        {"symbol": "OTHER_ALIAS", "account_number": "900222222"},
+        {"symbol": "ALIAS", "account_number": "900111111"},
+        {"symbol": "UUID", "account_id": "00000000-aaaa-bbbb-cccc-000000000001"},
+        {"symbol": "UNTAGGED"},
+        {"symbol": "OTHER_RHS_KEY", "rhs_account_number": "900222222"},
+        {"symbol": "OWN_RHS_KEY", "rhs_account_number": "900111111"},
+    ]
+    out = tag(
+        items,
+        "5RH11111",
+        known_accts={"5RH11111", "5RH22222"},
+        aliases={"900111111": "5RH11111", "900222222": "5RH22222"},
+    )
+    by_sym = {o["symbol"]: o for o in out}
+    assert set(by_sym) == {"OWN", "ALIAS", "UUID", "UNTAGGED", "OWN_RHS_KEY"}
+    assert by_sym["ALIAS"]["account_number"] == "5RH11111"
+    assert by_sym["OWN_RHS_KEY"]["account_number"] == "5RH11111"
+    assert by_sym["UUID"]["account_id"] == "00000000-aaaa-bbbb-cccc-000000000001"
+    assert "account_number" not in by_sym["UUID"]
+    assert by_sym["UNTAGGED"]["account_number"] == "5RH11111"
+
+    # Without a known-account set nothing is dropped (pre-existing behaviour for callers that cannot tell).
+    assert len(tag(items, "5RH11111")) == len(items)
+
+
+async def test_robinhood_review_followups_rhs_lots_uuid_aliases_credit_account_and_default_params(tmp_path: Path) -> None:
+    """rhs_account_number tax lots, empty-schema crypto via rhs, UUID aliases, singular credit_account, bank/cc params."""
+    repo = LedgerRepository(tmp_path / "ledger.db")
+    secrets = MemorySecretStore()
+    secrets.set_secret(
+        "robinhood",
+        "oauth_token_json",
+        json.dumps({"access_token": "rh_tok_followup", "expires_at": time.time() + 3600}),
+    )
+    inst = {
+        "id": "robinhood",
+        "name": "Robinhood US",
+        "connector_type": "robinhood_mcp",
+        "country_group": "US",
+        "config": {},
+    }
+    repo.upsert_institution(inst)
+
+    uuid_1 = "00000000-0000-4000-8000-000000000001"
+    uuid_2 = "00000000-0000-4000-8000-000000000002"
+    tool_defs = [
+        ("get_accounts", {}),
+        ("get_portfolio", {}),
+        ("get_crypto_positions", {}),  # empty inputSchema: must still be queried per rhs_account_number
+        (
+            "get_crypto_tax_lots",
+            {
+                "type": "object",
+                "required": ["rhs_account_number", "symbol"],
+                "properties": {"rhs_account_number": {"type": "string"}, "symbol": {"type": "string"}},
+            },
+        ),
+        ("get_bank_accounts", {}),
+        ("get_banking_transactions", {}),  # no properties at all: default_param -> account_id
+        ("get_credit_card_account", {}),
+        ("get_credit_transactions", {"type": "object", "properties": {"card_id": {"type": "string"}}}),
+    ]
+
+    def mcp_handler(name: str, args: dict[str, Any]) -> Any:
+        if name == "get_accounts":
+            return {
+                "data": {
+                    "accounts": [
+                        {"account_number": "5RH11111", "rhs_account_number": "900111111", "id": uuid_1},
+                        {"account_number": "5RH22222", "rhs_account_number": "900222222", "id": uuid_2},
+                    ]
+                },
+                "guide": "Account list",
+            }
+        if name == "get_portfolio":
+            # Portfolio rows identify the account only by its internal UUID
+            if args.get("account_number") == "5RH11111":
+                return {"data": {"account_id": uuid_1, "cash": "10.00"}}
+            return {"data": {"account_id": uuid_2, "cash": "20.00"}}
+        if name == "get_crypto_positions":
+            # Server ignores the per-account parameter and returns a global list keyed by rhs_account_number
+            return {
+                "data": {
+                    "results": [
+                        {"rhs_account_number": "900111111", "currency_code": "ETH", "quantity": "1.5", "market_price": "2000", "market_value": "3000"},
+                        {"rhs_account_number": "900222222", "currency_code": "BTC", "quantity": "0.1", "market_price": "50000", "market_value": "5000"},
+                    ]
+                }
+            }
+        if name == "get_crypto_tax_lots":
+            sym = args["symbol"]
+            return {
+                "data": {
+                    "tax_lots": [
+                        {"rhs_account_number": args["rhs_account_number"], "currency_code": sym, "quantity": "0.1" if sym == "BTC" else "1.5", "cost_basis": "100", "acquired_date": "2025-01-01"}
+                    ]
+                }
+            }
+        if name == "get_bank_accounts":
+            return {"data": {"bank_accounts": [{"account_id": "chk_1", "account_type": "checking", "current_balance": "500.00"}]}}
+        if name == "get_banking_transactions":
+            return {"data": {"transactions": [{"id": "btx-9", "account_id": "chk_1", "date": "2026-11-10", "amount": 5.0, "direction": "debit"}]}}
+        if name == "get_credit_card_account":
+            return {"data": {"credit_account": {"id": "gold_9", "current_balance": "250.00", "available_credit": "9750.00"}}, "guide": "Gold Card"}
+        if name == "get_credit_transactions":
+            return {"data": {"transactions": []}}
+        raise AssertionError(f"Unexpected tool called: {name}")
+
+    session = FakeSchemaMcpSession(tool_defs, mcp_handler)
+    res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
+    assert res.status == "ok"
+
+    calls: dict[str, list[dict[str, Any]]] = {}
+    for tool, args in session.called:
+        calls.setdefault(tool, []).append(args)
+    # Empty-schema crypto positions are queried per rhs_account_number (prefer_rhs path)
+    assert sorted(a["rhs_account_number"] for a in calls["get_crypto_positions"]) == ["900111111", "900222222"]
+    # Crypto tax lots are queried with the rhs number, never the canonical brokerage number
+    assert sorted((a["rhs_account_number"], a["symbol"]) for a in calls["get_crypto_tax_lots"]) == [
+        ("900111111", "ETH"),
+        ("900222222", "BTC"),
+    ]
+    # Banking/credit tools without account params in `required` use account_id / the declared card_id property
+    assert calls["get_banking_transactions"] == [{"account_id": "chk_1"}]
+    assert calls["get_credit_transactions"] == [{"card_id": "gold_9"}]
+
+    accts = {a["external_id"]: a for a in repo.list_accounts() if a["institution_id"] == "robinhood"}
+    # UUID-tagged portfolio rows map to the canonical account (no phantom UUID account, cash not dropped)
+    assert set(accts) == {"5RH11111", "5RH22222", "bank_chk_1", "cc_gold_9"}
+    assert accts["5RH11111"]["balance_local"] == pytest.approx(10.00)
+    assert accts["5RH22222"]["balance_local"] == pytest.approx(20.00)
+    # Singular `credit_account` dict is recorded as negative owed balance
+    assert accts["cc_gold_9"]["balance_local"] == pytest.approx(-250.00)
+
+    # Global crypto list is not double-counted across the per-account loop
+    holdings = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings()}
+    crypto = {k: v for k, v in holdings.items() if k[1] in {"ETH-USD", "BTC-USD"}}
+    assert set(crypto) == {("robinhood_5rh11111", "ETH-USD"), ("robinhood_5rh22222", "BTC-USD")}
+    assert crypto[("robinhood_5rh11111", "ETH-USD")]["quantity"] == pytest.approx(1.5)
+    assert crypto[("robinhood_5rh22222", "BTC-USD")]["quantity"] == pytest.approx(0.1)
+
+    # Lots returned with rhs_account_number are re-keyed to the canonical accounts
+    lots = {(lot["account_id"], lot["normalized_ticker"]) for lot in repo.list_open_tax_lots()}
+    assert lots == {("robinhood_5rh11111", "ETH-USD"), ("robinhood_5rh22222", "BTC-USD")}
