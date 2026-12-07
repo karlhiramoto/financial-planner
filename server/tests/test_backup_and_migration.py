@@ -1645,3 +1645,89 @@ def test_server_api_version_and_manifest_constants_sanity() -> None:
     assert CURRENT_SCHEMA_VERSION == 6
     assert BACKUP_FORMAT == "financial-planner-backup"
     assert BACKUP_FORMAT_VERSION == 1
+
+
+def test_plaid_pending_residual_cash_reconcile_backup_validation_and_strip(tmp_path: Path) -> None:
+    """Full backup preserves valid Plaid `pending_residual_cash_reconcile`, connections_config strips it, and malformed payloads are rejected."""
+    from financial_planner.backup import (
+        create_backup_archive,
+        inspect_backup_source,
+        validate_and_sanitize_institution,
+    )
+    from financial_planner.profile import load_profile
+
+    src_dir = tmp_path / "src_pr"
+    src_repo = LedgerRepository(src_dir / "ledger.db")
+    src_profile = load_profile(src_dir)
+    src_secrets = MemorySecretStore()
+    src_repo.upsert_institution(
+        {
+            "id": "plaid_inv",
+            "name": "Plaid Broker",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "config_json": json.dumps(
+                {
+                    "environment": "production",
+                    "plaid_item_id": "item_demo_1",
+                    "pending_residual_cash_reconcile": {
+                        "plaid_acct_1": {"as_of_date": "2026-12-07", "tickers": ["VTI", "VXUS"]}
+                    },
+                }
+            ),
+        }
+    )
+
+    # Full backup succeeds, inspects cleanly, and preserves pending_residual_cash_reconcile in ledger.db
+    full_exp = create_backup_archive(
+        repo=src_repo,
+        profile=src_profile,
+        source_secrets=src_secrets,
+        backups_dir=src_dir / "backups",
+        scope="full",
+        data_mode="live",
+    )
+    full_path = Path(full_exp["backup_path"])
+    assert full_path.is_file()
+    insp = inspect_backup_source(
+        backup_path=str(full_path),
+        target_secrets=src_secrets,
+        backups_dir=src_dir / "backups",
+        imports_dir=src_dir / "imports",
+        active_data_mode="live",
+    )
+    assert insp["compatible"] is True
+    assert not insp.get("incompatibility_reasons")
+
+    # connections_config strips ledger-coupled pending_residual_cash_reconcile
+    cfg_exp = create_backup_archive(
+        repo=src_repo,
+        profile=src_profile,
+        source_secrets=src_secrets,
+        backups_dir=src_dir / "backups",
+        scope="connections_config",
+        data_mode="live",
+    )
+    with zipfile.ZipFile(cfg_exp["backup_path"]) as zf:
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    plaid_entry = next(i for i in manifest["connections_config"]["institutions"] if i["id"] == "plaid_inv")
+    assert "pending_residual_cash_reconcile" not in (plaid_entry.get("config") or {})
+
+    # Malformed payloads (bad date, non-string ticker, extra key, empty tickers) are strictly rejected
+    base_inst = {
+        "id": "plaid_inv",
+        "name": "Plaid Broker",
+        "connector_type": "plaid",
+        "country_group": "US",
+        "config": {"environment": "production"},
+    }
+    for bad_pr in (
+        {"plaid_acct_1": {"as_of_date": "9999-99-99", "tickers": ["VTI"]}},
+        {"plaid_acct_1": {"as_of_date": 1234567890, "tickers": ["VTI"]}},
+        {"plaid_acct_1": {"as_of_date": "2026-12-07", "tickers": [123]}},
+        {"plaid_acct_1": {"as_of_date": "2026-12-07", "tickers": []}},
+        {"plaid_acct_1": {"as_of_date": "2026-12-07", "tickers": ["VTI"], "extra": "x"}},
+    ):
+        bad_inst = {**base_inst, "config": {"environment": "production", "pending_residual_cash_reconcile": bad_pr}}
+        with pytest.raises(ValueError, match="pending_residual_cash_reconcile"):
+            validate_and_sanitize_institution(bad_inst)

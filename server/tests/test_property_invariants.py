@@ -1033,6 +1033,7 @@ TestAccountLifecycleStateMachine.settings = settings(
                 "BRK.B",
                 "VOO",
                 "BATS:xlon",
+                "M&M.NS",
             ]
         ),
     ),
@@ -1090,5 +1091,5 @@ def test_unpriced_and_quoteable_guards_reject_hostile_symbols_and_never_crash(
         yahoo_sym = normalize_ticker_for_yahoo(norm)
         assert ".." not in yahoo_sym
         assert _SAFE_YAHOO_SYMBOL_RE.match(yahoo_sym)
-        assert not any(ch in yahoo_sym for ch in "/?#&% \t\r\n")
+        assert not any(ch in yahoo_sym for ch in "/?#% \t\r\n")
 

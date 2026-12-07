@@ -1020,6 +1020,8 @@ class PlaidConnector:
         investment_plaid_ids: set[str] = set()
         holdings_to_persist: list[dict[str, Any]] = []
         synced_tickers_by_acct: dict[str, set[str]] = {}
+        residual_cash_unpriced_accts: list[str] = []
+        pending_reconcile_by_acct: dict[str, dict[str, Any]] = {}
         investments_holdings_succeeded = False
         txs_to_persist: list[dict[str, Any]] = []
         tx_ids_to_remove: set[str] = set()
@@ -1440,13 +1442,17 @@ class PlaidConnector:
                                         "source": "plaid",
                                     }
                         holdings_to_persist.extend(holdings_by_key.values())
-                        # Determine unpriced non-cash accounts strictly AFTER aggregation using `is_unpriced_holding`
-                        # so worthless $0.00 options/derivatives and mixed-lot priced tickers never wipe residual cash.
-                        unpriced_non_cash_accts = {
-                            str(h["account_id"])
-                            for h in holdings_by_key.values()
-                            if is_unpriced_holding(h)
-                        }
+                        # Track investment accounts with post-aggregation unpriced non-cash holdings and no
+                        # cash-equivalent security so `SyncOrchestrator` can lower inferred residual cash by
+                        # the exact delta priced by `market_data_global` / offline fallback (preserving real
+                        # uninvested cash and unquoted `PLAID_*` balances while preventing double-counting).
+                        unpriced_tickers_by_acct: dict[str, set[str]] = {}
+                        for h in holdings_by_key.values():
+                            if is_unpriced_holding(h):
+                                unpriced_tickers_by_acct.setdefault(str(h["account_id"]), set()).add(
+                                    str(h["normalized_ticker"])
+                                )
+                        unpriced_non_cash_accts = set(unpriced_tickers_by_acct.keys())
 
                         # Prevent Net Worth double-counting: for investment accounts where holdings were synced,
                         # set `balance_local` strictly to cash-equivalent holdings (or non-negative residual cash).
@@ -1459,19 +1465,17 @@ class PlaidConnector:
                                 continue
                             if local_acct_id in seen_cash_equiv_accts:
                                 acct_rec["balance_local"] = round(cash_equiv_sum_acct_ccy.get(local_acct_id, 0.0), 2)
-                            elif local_acct_id in unpriced_non_cash_accts:
-                                # Avoid dumping unpriced holdings' equity value into residual cash `balance_local`,
-                                # which would double-count once `market_data_global` prices them right after sync.
-                                acct_rec["balance_local"] = 0.0
-                                warnings.append(
-                                    f"Plaid account '{acct_rec['name']}' reported unpriced holdings without a cash-equivalent security; "
-                                    "skipped residual cash inference to avoid double-counting after market-data pricing."
-                                )
                             else:
                                 raw_total = raw_balance_by_local_id.get(local_acct_id)
                                 pos_sum = non_cash_sum_acct_ccy.get(local_acct_id, 0.0)
                                 residual = max(0.0, (raw_total or 0.0) - pos_sum) if raw_total is not None else 0.0
                                 acct_rec["balance_local"] = round(residual, 2)
+                                if local_acct_id in unpriced_non_cash_accts and residual > 1e-9:
+                                    residual_cash_unpriced_accts.append(local_acct_id)
+                                    pending_reconcile_by_acct[local_acct_id] = {
+                                        "as_of_date": as_of_today,
+                                        "tickers": sorted(unpriced_tickers_by_acct[local_acct_id]),
+                                    }
 
             if tx_ids_to_remove:
                 txs_to_persist = [
@@ -1679,14 +1683,24 @@ class PlaidConnector:
                 for tx in txs_to_persist:
                     repo.upsert_transaction(tx, conn=conn)
 
+                cfg_dirty = False
                 if cursor_updated and final_cursor:
                     latest_cfg["transactions_cursor"] = final_cursor
+                    cfg_dirty = True
+                if investments_holdings_succeeded:
+                    if pending_reconcile_by_acct:
+                        latest_cfg["pending_residual_cash_reconcile"] = pending_reconcile_by_acct
+                        cfg_dirty = True
+                    elif "pending_residual_cash_reconcile" in latest_cfg:
+                        latest_cfg.pop("pending_residual_cash_reconcile", None)
+                        cfg_dirty = True
+                if cfg_dirty:
                     conn.execute(
                         "UPDATE institutions SET config_json = ? WHERE id = ?",
                         (json.dumps(latest_cfg), inst_id),
                     )
 
-            return SyncResult(
+            sync_res = SyncResult(
                 institution_id=inst_id,
                 status="ok",
                 accounts_updated=len(accounts_to_persist),
@@ -1695,6 +1709,9 @@ class PlaidConnector:
                 warnings=warnings,
                 synced_at=utc_now_iso(),
             )
+            if residual_cash_unpriced_accts:
+                sync_res._residual_cash_unpriced_accounts = sorted(set(residual_cash_unpriced_accts))
+            return sync_res
         except Exception as exc:  # noqa: BLE001
             err = _scrub_plaid_error(
                 f"Plaid sync failed: {type(exc).__name__}: {exc}",

@@ -1676,6 +1676,7 @@ class LedgerRepository:
         pre_snapshot: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None,
         live_snapshot: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None,
         max_as_of_date: str | None = None,
+        bounded_snapshots: dict[str, dict[tuple[str | None, str, str], tuple[float, str, str]]] | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> tuple[float, str, str] | None:
         """Return the newest positive `(price_local, as_of_date, source)` for a ticker in matching currency.
@@ -1685,7 +1686,8 @@ class LedgerRepository:
         `PLAID_`) are restricted to same-account history only; market-traded tickers prefer the newest
         `as_of_date` across active accounts (breaking ties in favor of same-account history). When
         `max_as_of_date` is set, prices newer than `max_as_of_date` are excluded so future prices are
-        never stamped onto backdated historical snapshots.
+        never stamped onto backdated historical snapshots; callers running a batch loop may pass
+        `bounded_snapshots` to cache per-date bounded snapshots across rows.
         """
         from ..connectors.market_data import (  # noqa: PLC0415
             PRESERVE_PREFIXES,
@@ -1701,7 +1703,9 @@ class LedgerRepository:
             return None
         ccy = _norm_currency(currency)
         live_snap = live_snapshot if live_snapshot is not None else self.snapshot_known_holding_prices(conn=conn)
-        bounded_live_snap: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None
+        local_bounded_cache: dict[str, dict[tuple[str | None, str, str], tuple[float, str, str]]] = (
+            bounded_snapshots if bounded_snapshots is not None else {}
+        )
 
         def _within_bound(entry: tuple[float, str, str] | None) -> tuple[float, str, str] | None:
             if entry is None:
@@ -1711,15 +1715,16 @@ class LedgerRepository:
             return entry
 
         def _pick(key: tuple[str | None, str, str]) -> tuple[float, str, str] | None:
-            nonlocal bounded_live_snap
             raw_live = live_snap.get(key)
             if max_as_of_date is not None and raw_live is not None and raw_live[1] > max_as_of_date:
-                if bounded_live_snap is None:
-                    bounded_live_snap = self.snapshot_known_holding_prices(
+                bounded_snap = local_bounded_cache.get(max_as_of_date)
+                if bounded_snap is None:
+                    bounded_snap = self.snapshot_known_holding_prices(
                         max_as_of_date=max_as_of_date,
                         conn=conn,
                     )
-                live_entry = _within_bound(bounded_live_snap.get(key))
+                    local_bounded_cache[max_as_of_date] = bounded_snap
+                live_entry = _within_bound(bounded_snap.get(key))
             else:
                 live_entry = _within_bound(raw_live)
             pre_entry = _within_bound(pre_snapshot.get(key) if pre_snapshot else None)

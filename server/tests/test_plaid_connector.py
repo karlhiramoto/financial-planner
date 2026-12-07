@@ -1700,7 +1700,7 @@ async def test_plaid_foreign_stock_currency_and_raw_asset_class_reset_to_auto(tm
 
 @pytest.mark.asyncio
 async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale_cleanup(tmp_path: Path) -> None:
-    """Unpriced Plaid holdings skip residual-cash inference (no double-count after market_data), and same-day partial/full sales clean up 'market_data'-tagged rows."""
+    """Unpriced Plaid holdings preserve inferred residual cash and reconcile by the exact priced delta (same-sync, cross-sync, & cross-currency) without double-counting, while same-day sales clean up 'market_data'-tagged rows."""
     from datetime import datetime, timezone
 
     from financial_planner.connectors.base import SyncOrchestrator
@@ -1758,7 +1758,7 @@ async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale
             return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": f"c{stage['step']}", "has_more": False})
         if req.url.path == "/investments/holdings/get":
             if stage["step"] == 1:
-                # Two unpriced holdings, NO cash-equivalent security -> must NOT dump $2500 into balance_local!
+                # Two unpriced holdings, NO cash-equivalent security -> residual cash inferred then reconciled to $0 after market_data prices VTI+VXUS
                 return _json_response(
                     {
                         "securities": [
@@ -1862,4 +1862,332 @@ async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale
     )
     assert res4.status == "ok"
     assert repo.list_accounts()[0]["balance_local"] == pytest.approx(500.0)
+
+    # Step 5 (PR #36 review regression): Plaid account with $10,000 total ($2,000 real cash + $8,000 unpriced VTI/VXUS)
+    # preserves the $2,000 uninvested cash after market_data prices VTI+VXUS (zero double-count AND zero lost cash!)
+    def cash_plus_unpriced_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "p_inv_1",
+                            "name": "Brokerage",
+                            "type": "investment",
+                            "subtype": "brokerage",
+                            "balances": {"current": 10000.0, "iso_currency_code": "USD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": "c5", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            return _json_response(
+                {
+                    "securities": [
+                        {"security_id": "s_vti", "ticker_symbol": "VTI", "name": "Vanguard Total", "type": "etf", "iso_currency_code": "USD"},
+                        {"security_id": "s_vxus", "ticker_symbol": "VXUS", "name": "Vanguard Intl", "type": "etf", "iso_currency_code": "USD"},
+                    ],
+                    "holdings": [
+                        {"account_id": "p_inv_1", "security_id": "s_vti", "quantity": 20, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"},
+                        {"account_id": "p_inv_1", "security_id": "s_vxus", "quantity": 20, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"},
+                    ],
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    orch5 = SyncOrchestrator(
+        repo,
+        profile,
+        connectors={
+            "plaid": PlaidConnector(secrets, http_transport=httpx.MockTransport(cash_plus_unpriced_handler)),
+            "market_data": md_conn,
+        },
+    )
+    res5 = await orch5.run_sync(institution_ids=[inst_id], force=True)
+    assert res5["overall_status"] == "ok"
+    # VTI (20*300 = 6000) + VXUS (20*100 = 2000) = 8000 -> residual cash reconciled from 10000 down to 2000!
+    assert repo.list_accounts()[0]["balance_local"] == pytest.approx(2000.0)
+    assert compute_net_worth_summary(repo)["totals"]["brokers_usd"] == pytest.approx(10000.0, abs=0.05)
+
+    # Step 6 (PR #36 review regression): Tickerless PLAID_<hash> unpriced holding with NO prior price keeps full $10,000
+    # in residual cash (never wiped to $0!), and once a prior price exists ($8,000), offline fallback lowers cash to $2,000!
+    def tickerless_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "p_inv_1",
+                            "name": "Brokerage",
+                            "type": "investment",
+                            "subtype": "brokerage",
+                            "balances": {"current": 10000.0, "iso_currency_code": "USD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": "c6", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            return _json_response(
+                {
+                    "securities": [
+                        {"security_id": "sec_private_fund", "name": "Private Target Date Fund", "type": "mutual fund", "iso_currency_code": "USD"},
+                    ],
+                    "holdings": [
+                        {"account_id": "p_inv_1", "security_id": "sec_private_fund", "quantity": 100, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"},
+                    ],
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    orch6 = SyncOrchestrator(
+        repo,
+        profile,
+        connectors={
+            "plaid": PlaidConnector(secrets, http_transport=httpx.MockTransport(tickerless_handler)),
+            "market_data": md_conn,
+        },
+    )
+    res6 = await orch6.run_sync(institution_ids=[inst_id], force=True)
+    assert res6["overall_status"] == "ok"
+    assert repo.list_accounts()[0]["balance_local"] == pytest.approx(10000.0)
+    assert compute_net_worth_summary(repo)["totals"]["brokers_usd"] == pytest.approx(10000.0, abs=0.05)
+
+    # Seed prior price ($80/share -> $8,000) for that PLAID_<hash> holding on yesterday -> offline fallback prices it at $8,000 and lowers cash to $2,000!
+    plaid_holding = repo.list_latest_holdings()[0]
+    assert plaid_holding["normalized_ticker"].startswith("PLAID_")
+    repo.upsert_holding(
+        {
+            **plaid_holding,
+            "as_of_date": "2026-01-01",
+            "market_price_local": 80.0,
+            "market_value_local": 8000.0,
+            "market_value_usd": 8000.0,
+            "market_value_eur": 7272.73,
+        }
+    )
+    res7 = await orch6.run_sync(institution_ids=[inst_id], force=True)
+    assert res7["overall_status"] == "ok"
+    assert repo.list_accounts()[0]["balance_local"] == pytest.approx(2000.0)
+    assert compute_net_worth_summary(repo)["totals"]["brokers_usd"] == pytest.approx(10000.0, abs=0.05)
+
+    # Step 7 (Cross-sync regression): Plaid sync while market_data_global is disabled -> later separate
+    # sync_sources(institution_ids=["market_data_global"], force=True) MUST reconcile residual cash ($10k -> $2k)
+    # via persisted `pending_residual_cash_reconcile`, and a third market_data_global sync MUST NOT subtract again!
+    cross_repo = LedgerRepository(tmp_path / "plaid_cross_sync.db")
+    cross_repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    cross_repo.upsert_institution(
+        {
+            "id": "market_data_global",
+            "name": "Market Data",
+            "connector_type": "market_data",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+            "enabled": False,
+        }
+    )
+    cross_repo.upsert_institution(
+        {
+            "id": inst_id,
+            "name": "Plaid Broker",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "config_json": json.dumps({"environment": "production"}),
+        }
+    )
+    cross_orch = SyncOrchestrator(
+        cross_repo,
+        profile,
+        connectors={
+            "plaid": PlaidConnector(secrets, http_transport=httpx.MockTransport(cash_plus_unpriced_handler)),
+            "market_data": md_conn,
+        },
+    )
+    r_off = await cross_orch.run_sync(institution_ids=[inst_id], force=True)
+    assert r_off["overall_status"] == "ok"
+    assert cross_repo.list_accounts()[0]["balance_local"] == pytest.approx(10000.0)
+    assert compute_net_worth_summary(cross_repo)["totals"]["brokers_usd"] == pytest.approx(10000.0, abs=0.05)
+
+    # Now enable market_data_global and run ONLY market_data_global in a separate sync_sources call!
+    with cross_repo.connect() as conn:
+        conn.execute("UPDATE institutions SET enabled = 1 WHERE id = 'market_data_global'")
+    r_md1 = await cross_orch.run_sync(institution_ids=["market_data_global"], force=True)
+    assert r_md1["overall_status"] == "ok"
+    assert cross_repo.list_accounts()[0]["balance_local"] == pytest.approx(2000.0)
+    assert compute_net_worth_summary(cross_repo)["totals"]["brokers_usd"] == pytest.approx(10000.0, abs=0.05)
+
+    # Third sync of market_data_global must be 100% idempotent (must NOT subtract $8,000 a second time!)
+    r_md2 = await cross_orch.run_sync(institution_ids=["market_data_global"], force=True)
+    assert r_md2["overall_status"] == "ok"
+    assert cross_repo.list_accounts()[0]["balance_local"] == pytest.approx(2000.0)
+    assert compute_net_worth_summary(cross_repo)["totals"]["brokers_usd"] == pytest.approx(10000.0, abs=0.05)
+
+    # Step 8 (Cross-currency CAD account holding unpriced USD VTI): resolve_unpriced_holdings fetches CADUSD=X
+    # and reconciles residual cash in CAD accurately!
+    cad_repo = LedgerRepository(tmp_path / "plaid_cad_cross.db")
+    cad_repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    cad_repo.upsert_institution(
+        {
+            "id": "market_data_global",
+            "name": "Market Data",
+            "connector_type": "market_data",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+        }
+    )
+    # Mark market_data_global fresh so targeted resolve_unpriced_holdings path runs!
+    cad_repo.update_institution_sync_state(
+        "market_data_global",
+        status="ok",
+        synced_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    cad_repo.upsert_institution(
+        {
+            "id": inst_id,
+            "name": "Plaid CA Broker",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "config_json": json.dumps({"environment": "production"}),
+        }
+    )
+
+    def cad_usd_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            return _json_response(
+                {
+                    "accounts": [
+                        {
+                            "account_id": "p_ca_1",
+                            "name": "CAD Brokerage",
+                            "type": "investment",
+                            "subtype": "brokerage",
+                            "balances": {"current": 5000.0, "iso_currency_code": "CAD"},
+                        }
+                    ]
+                }
+            )
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": "c_ca", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            return _json_response(
+                {
+                    "securities": [
+                        {"security_id": "s_vti", "ticker_symbol": "VTI", "name": "Vanguard Total", "type": "etf", "iso_currency_code": "USD"},
+                    ],
+                    "holdings": [
+                        {"account_id": "p_ca_1", "security_id": "s_vti", "quantity": 10, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"},
+                    ],
+                }
+            )
+        raise AssertionError(req.url.path)
+
+    # 1 CAD = 0.75 USD -> 10 VTI @ 300 USD = 3,000 USD = 4,000 CAD -> residual cash = 5,000 - 4,000 = 1,000 CAD!
+    cad_fx_calls: list[str] = []
+    md_cad = MarketDataConnector(
+        benchmarks=[],
+        price_fetcher=lambda s: cad_fx_calls.append(s) or {"VTI": 300.0, "CADUSD=X": 0.75, "EURUSD=X": 1.10}.get(s),
+    )
+    cad_orch = SyncOrchestrator(
+        cad_repo,
+        profile,
+        connectors={
+            "plaid": PlaidConnector(secrets, http_transport=httpx.MockTransport(cad_usd_handler)),
+            "market_data": md_cad,
+        },
+    )
+    r_cad = await cad_orch.run_sync(institution_ids=[inst_id], force=True)
+    assert r_cad["overall_status"] == "ok"
+    assert "CADUSD=X" in cad_fx_calls
+    assert cad_repo.list_accounts()[0]["balance_local"] == pytest.approx(1000.0)
+    # 1,000 CAD (750 USD) + 3,000 USD VTI = 3,750 USD (exact 5,000 CAD * 0.75!)
+    assert compute_net_worth_summary(cad_repo)["totals"]["brokers_usd"] == pytest.approx(3750.0, abs=0.05)
+
+    # Step 9 (Follow-Up Loop 2 regression A): Plaid sync while offline (balance=$10k, VTI unpriced) ->
+    # subsequent Plaid re-sync where Plaid itself prices VTI ($9k) + fresh cash ($7k) MUST NOT clobber
+    # fresh $7k balance with stale pre-seeded ($10k - $9k = $1k)!
+    clobber_repo = LedgerRepository(tmp_path / "plaid_no_clobber.db")
+    clobber_repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    clobber_repo.upsert_institution(
+        {"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL", "enabled": False}
+    )
+    clobber_repo.upsert_institution(
+        {"id": inst_id, "name": "Plaid Broker", "connector_type": "plaid", "country_group": "US", "require_vpn_match": False, "config_json": json.dumps({"environment": "production"})}
+    )
+    clobber_step = {"n": 1}
+
+    def clobber_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/accounts/get":
+            bal = 10000.0 if clobber_step["n"] == 1 else 16000.0
+            return _json_response({"accounts": [{"account_id": "p_cl_1", "name": "Brokerage", "type": "investment", "subtype": "brokerage", "balances": {"current": bal, "iso_currency_code": "USD"}}]})
+        if req.url.path == "/transactions/sync":
+            return _json_response({"added": [], "modified": [], "removed": [], "next_cursor": f"cl{clobber_step['n']}", "has_more": False})
+        if req.url.path == "/investments/holdings/get":
+            if clobber_step["n"] == 1:
+                return _json_response({
+                    "securities": [{"security_id": "s_vti", "ticker_symbol": "VTI", "name": "Vanguard Total", "type": "etf", "iso_currency_code": "USD"}],
+                    "holdings": [{"account_id": "p_cl_1", "security_id": "s_vti", "quantity": 20, "institution_price": 0.0, "institution_value": 0.0, "iso_currency_code": "USD"}],
+                })
+            return _json_response({
+                "securities": [{"security_id": "s_vti", "ticker_symbol": "VTI", "name": "Vanguard Total", "type": "etf", "iso_currency_code": "USD"}],
+                "holdings": [{"account_id": "p_cl_1", "security_id": "s_vti", "quantity": 20, "institution_price": 450.0, "institution_value": 9000.0, "iso_currency_code": "USD"}],
+            })
+        raise AssertionError(req.url.path)
+
+    clobber_orch = SyncOrchestrator(
+        clobber_repo,
+        profile,
+        connectors={"plaid": PlaidConnector(secrets, http_transport=httpx.MockTransport(clobber_handler)), "market_data": md_conn},
+    )
+    assert (await clobber_orch.run_sync(institution_ids=[inst_id], force=True))["overall_status"] == "ok"
+    assert clobber_repo.list_accounts()[0]["balance_local"] == pytest.approx(10000.0)
+    clobber_step["n"] = 2
+    assert (await clobber_orch.run_sync(institution_ids=[inst_id], force=True))["overall_status"] == "ok"
+    # Fresh Plaid cash balance ($16,000 - $9,000 = $7,000) MUST remain $7,000 (NOT clobbered to $1,000)!
+    assert clobber_repo.list_accounts()[0]["balance_local"] == pytest.approx(7000.0)
+    assert compute_net_worth_summary(clobber_repo)["totals"]["brokers_usd"] == pytest.approx(16000.0, abs=0.05)
+
+    # Step 10 (Follow-Up Loop 2 regression B): Cross-day partial pricing carry-forward!
+    # Day 1 (yesterday): Plaid offline writes VTI + VXUS unpriced ($10k residual).
+    # Day 2 (today): market_data prices VTI ($6k) only (VXUS fails & carries forward to today).
+    # Day 2b: market_data now prices VXUS ($2k) -> MUST still reconcile residual $4k -> $2k (zero double-count)!
+    from datetime import timedelta
+
+    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    xday_repo = LedgerRepository(tmp_path / "plaid_xday.db")
+    xday_repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    xday_repo.upsert_institution({"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL"})
+    xday_repo.upsert_institution(
+        {"id": inst_id, "name": "Plaid Broker", "connector_type": "plaid", "country_group": "US", "require_vpn_match": False, "config_json": json.dumps({"environment": "production"})}
+    )
+    # Seed Day 1 Plaid state (as if Plaid ran yesterday while market_data was offline)
+    xday_repo.upsert_account({"id": "plaid_xday_1", "institution_id": inst_id, "name": "Brokerage", "account_type": "taxable", "currency": "USD", "balance_local": 10000.0})
+    for tk, qty in (("VTI", 20.0), ("VXUS", 20.0)):
+        xday_repo.upsert_holding(
+            {
+                "account_id": "plaid_xday_1", "as_of_date": yesterday_str, "ticker": tk, "normalized_ticker": tk,
+                "asset_category": "US Equity", "currency": "USD", "quantity": qty,
+                "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "plaid",
+            }
+        )
+    with xday_repo.connect() as conn:
+        conn.execute(
+            "UPDATE institutions SET config_json = ? WHERE id = ?",
+            (json.dumps({"environment": "production", "pending_residual_cash_reconcile": {"plaid_xday_1": {"as_of_date": yesterday_str, "tickers": ["VTI", "VXUS"]}}}), inst_id),
+        )
+    # Run 1 (today): Yahoo prices ONLY VTI ($300 -> $6,000), VXUS returns None (carries forward to today_str!)
+    md_vti_only = MarketDataConnector(benchmarks=[], price_fetcher=lambda s: {"VTI": 300.0, "EURUSD=X": 1.10}.get(s))
+    xday_orch1 = SyncOrchestrator(xday_repo, profile, connectors={"market_data": md_vti_only})
+    assert (await xday_orch1.run_sync(institution_ids=["market_data_global"], force=True))["overall_status"] == "ok"
+    assert xday_repo.list_accounts()[0]["balance_local"] == pytest.approx(4000.0)
+    # Run 2 (today): Yahoo now returns VXUS ($100 -> $2,000) -> residual cash MUST drop $4,000 -> $2,000!
+    md_both = MarketDataConnector(benchmarks=[], price_fetcher=lambda s: {"VTI": 300.0, "VXUS": 100.0, "EURUSD=X": 1.10}.get(s))
+    xday_orch2 = SyncOrchestrator(xday_repo, profile, connectors={"market_data": md_both})
+    assert (await xday_orch2.run_sync(institution_ids=["market_data_global"], force=True))["overall_status"] == "ok"
+    assert xday_repo.list_accounts()[0]["balance_local"] == pytest.approx(2000.0)
+    assert compute_net_worth_summary(xday_repo)["totals"]["brokers_usd"] == pytest.approx(10000.0, abs=0.05)
 

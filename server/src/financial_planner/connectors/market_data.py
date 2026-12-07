@@ -125,7 +125,7 @@ _OPTION_RAW_CLASSES = frozenset({"OPT", "FOP", "OPTION", "OPTIONS", "DERIVATIVE"
 _BOND_RAW_CLASSES = frozenset({"BOND", "BONDS", "BILL", "DEBT", "TREASURY", "FIXED_INCOME", "FIXED INCOME"})
 _CASH_RAW_CLASSES = frozenset({"CASH", "FX", "CURRENCY"})
 _OCC_OPTION_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}\Z")
-_SAFE_YAHOO_SYMBOL_RE = re.compile(r"^[A-Z0-9^][A-Z0-9._\-=^]{0,23}\Z")
+_SAFE_YAHOO_SYMBOL_RE = re.compile(r"^[A-Z0-9^][A-Z0-9._\-=^&]{0,23}\Z")
 _ISO_CCY_RE = re.compile(r"^[A-Z]{3}\Z")
 _SUBUNIT_CURRENCY_DIVISORS: dict[str, tuple[str, float]] = {
     "GBp": ("GBP", 100.0),
@@ -254,6 +254,7 @@ def apply_last_known_price_fallback(
 
     with repo.connect() as conn:
         live_snap = repo.snapshot_known_holding_prices(conn=conn)
+        bounded_snaps: dict[str, KnownPriceSnapshot] = {}
         for h in unpriced_holdings:
             if not is_unpriced_holding(h):
                 continue
@@ -283,6 +284,7 @@ def apply_last_known_price_fallback(
                 pre_snapshot=pre_snapshot,
                 live_snapshot=live_snap,
                 max_as_of_date=max_as_of_date,
+                bounded_snapshots=bounded_snaps,
                 conn=conn,
             )
             if prior is None:
@@ -742,8 +744,26 @@ class MarketDataConnector:
                 if fx_warn:
                     _append_capped_warning(warnings, fx_warn)
                 mv_eur = mv_usd / fx_rate if (math.isfinite(fx_rate) and fx_rate > 1e-9) else mv_usd
-                if not (math.isfinite(mv_local) and math.isfinite(mv_usd) and math.isfinite(mv_eur)):
-                    continue
+                if not (
+                    math.isfinite(price_local)
+                    and math.isfinite(mv_local)
+                    and math.isfinite(mv_usd)
+                    and math.isfinite(mv_eur)
+                ):
+                    _append_capped_warning(
+                        warnings,
+                        f"Holding {norm} ({ccy}) valuation overflowed finite bounds during carry-forward; retained prior finite values.",
+                    )
+                    did_update_holding = False
+                    src = h["source"]
+                    raw_px = float(h.get("market_price_local") or 0.0)
+                    raw_mv = float(h.get("market_value_local") or 0.0)
+                    raw_usd = float(h.get("market_value_usd") or 0.0)
+                    raw_eur = float(h.get("market_value_eur") or 0.0)
+                    price_local = raw_px if math.isfinite(raw_px) else 0.0
+                    mv_local = raw_mv if math.isfinite(raw_mv) else 0.0
+                    mv_usd = raw_usd if math.isfinite(raw_usd) else 0.0
+                    mv_eur = raw_eur if math.isfinite(raw_eur) else 0.0
 
                 repo.upsert_holding(
                     {
@@ -807,104 +827,118 @@ class MarketDataConnector:
                 synced_at=utc_now_iso(),
             )
 
-        # Partition recent holdings vs backdated historical snapshots (> 7d old)
+        # Partition recent holdings vs out-of-window snapshots (> 7d old or > 2d future).
+        # Out-of-window rows skip live spot quoting and flow separately to bounded offline fallback (`max_as_of_date`).
         spot_targets: list[dict[str, Any]] = []
+        out_of_window_targets: list[dict[str, Any]] = []
         for h in targets:
             orig_date = str(h.get("as_of_date") or "")
             if _is_within_spot_window(orig_date, today_str):
                 spot_targets.append(h)
             else:
+                out_of_window_targets.append(h)
                 norm = str(h.get("normalized_ticker") or h.get("ticker") or "").strip()
                 _append_capped_warning(
                     warnings,
-                    f"{norm} ({orig_date}) is older than {HISTORICAL_SPOT_MAX_AGE_DAYS} days; "
-                    "skipped live spot quote to avoid stamping today's price onto a historical snapshot.",
+                    f"{norm} ({orig_date}) is outside the live spot quote window "
+                    f"(> {HISTORICAL_SPOT_MAX_AGE_DAYS}d old or > 2d future); "
+                    "skipped live spot quote and checked bounded offline fallback.",
                 )
 
-        if not spot_targets:
-            return SyncResult(
-                institution_id=institution["id"],
-                status="ok",
-                holdings_updated=0,
+        spot_still_unpriced: list[dict[str, Any]] = []
+
+        if spot_targets:
+            # 1. Fetch FX only for currencies missing a real (non-fallback) cached rate (holding + parent account currency)
+            fx_rate, eur_src = repo.get_latest_fx_rate("EUR", "USD")
+            missing_ccys: set[str] = set()
+            if eur_src in {"missing", "fallback"}:
+                missing_ccys.add("EUR")
+            target_acct_ids = {str(h["account_id"]) for h in spot_targets}
+            acct_ccy_by_id = {
+                str(a["id"]): _norm_currency(a.get("currency"))
+                for a in repo.list_accounts(active_only=True)
+                if str(a["id"]) in target_acct_ids
+            }
+            for h in spot_targets:
+                for ccy in (_norm_currency(h.get("currency")), acct_ccy_by_id.get(str(h["account_id"]), "USD")):
+                    if ccy != "USD" and _ISO_CCY_RE.match(ccy):
+                        _, ccy_src = repo.get_latest_fx_rate(ccy, "USD")
+                        if ccy_src in {"missing", "fallback"}:
+                            missing_ccys.add(ccy)
+            for ccy in sorted(missing_ccys):
+                try:
+                    rate = await asyncio.to_thread(self._price_fetcher, f"{ccy}USD=X")
+                    if rate and math.isfinite(rate) and rate > 1e-9:
+                        repo.upsert_fx_rate(today_str, ccy, "USD", rate, "yfinance")
+                        if ccy == "EUR":
+                            fx_rate = rate
+                except Exception as exc:  # noqa: BLE001
+                    _append_capped_warning(warnings, f"FX {ccy}/USD degraded to cached rate: {redact_secrets(str(exc))}")
+
+            # 2. Fetch Yahoo quotes strictly for distinct quoteable unpriced tickers (bounded)
+            fetched_quotes = await self._fetch_quotes_deduped(
+                spot_targets,
+                max_tickers=MAX_AUTO_QUOTE_TICKERS,
                 warnings=warnings,
-                synced_at=utc_now_iso(),
             )
 
-        # 1. Fetch FX only for currencies missing a real (non-fallback) cached rate
-        fx_rate, eur_src = repo.get_latest_fx_rate("EUR", "USD")
-        missing_ccys: set[str] = set()
-        if eur_src in {"missing", "fallback"}:
-            missing_ccys.add("EUR")
-        for h in spot_targets:
-            ccy = _norm_currency(h.get("currency"))
-            if ccy != "USD" and _ISO_CCY_RE.match(ccy):
-                _, ccy_src = repo.get_latest_fx_rate(ccy, "USD")
-                if ccy_src in {"missing", "fallback"}:
-                    missing_ccys.add(ccy)
-        for ccy in sorted(missing_ccys):
-            try:
-                rate = await asyncio.to_thread(self._price_fetcher, f"{ccy}USD=X")
-                if rate and math.isfinite(rate) and rate > 1e-9:
-                    repo.upsert_fx_rate(today_str, ccy, "USD", rate, "yfinance")
-                    if ccy == "EUR":
-                        fx_rate = rate
-            except Exception as exc:  # noqa: BLE001
-                _append_capped_warning(warnings, f"FX {ccy}/USD degraded to cached rate: {redact_secrets(str(exc))}")
+            # 3. Apply fresh Yahoo prices IN PLACE on each holding's existing `as_of_date`
+            with repo.connect() as conn:
+                for row in spot_targets:
+                    norm = str(row["normalized_ticker"])
+                    ccy = _norm_currency(row.get("currency"))
+                    price_local: float | None = None
+                    if is_market_quoteable_holding(row):
+                        yahoo_sym = normalize_ticker_for_yahoo(norm)
+                        price_local = self._match_quote_for_holding(yahoo_sym, ccy, fetched_quotes, warnings)
+                    if price_local is None:
+                        spot_still_unpriced.append(row)
+                        continue
 
-        # 2. Fetch Yahoo quotes strictly for distinct quoteable unpriced tickers (bounded)
-        fetched_quotes = await self._fetch_quotes_deduped(
-            spot_targets,
-            max_tickers=MAX_AUTO_QUOTE_TICKERS,
-            warnings=warnings,
-        )
+                    mv_local = float(row["quantity"]) * price_local
+                    mv_usd, fx_warn = repo.convert_to_usd(mv_local, ccy)
+                    if fx_warn:
+                        _append_capped_warning(warnings, fx_warn)
+                    mv_eur = mv_usd / fx_rate if (math.isfinite(fx_rate) and fx_rate > 1e-9) else mv_usd
+                    if not (math.isfinite(mv_local) and math.isfinite(mv_usd) and math.isfinite(mv_eur)):
+                        _append_capped_warning(
+                            warnings,
+                            f"Quote {norm} ({ccy}) valuation overflowed finite bounds; fell back offline.",
+                        )
+                        spot_still_unpriced.append(row)
+                        continue
 
-        # 3. Apply fresh Yahoo prices IN PLACE on each holding's existing `as_of_date`
-        still_unpriced: list[dict[str, Any]] = []
-        with repo.connect() as conn:
-            for row in spot_targets:
-                norm = str(row["normalized_ticker"])
-                ccy = _norm_currency(row.get("currency"))
-                price_local: float | None = None
-                if is_market_quoteable_holding(row):
-                    yahoo_sym = normalize_ticker_for_yahoo(norm)
-                    price_local = self._match_quote_for_holding(yahoo_sym, ccy, fetched_quotes, warnings)
-                if price_local is None:
-                    still_unpriced.append(row)
-                    continue
-
-                mv_local = float(row["quantity"]) * price_local
-                mv_usd, fx_warn = repo.convert_to_usd(mv_local, ccy)
-                if fx_warn:
-                    _append_capped_warning(warnings, fx_warn)
-                mv_eur = mv_usd / fx_rate if (math.isfinite(fx_rate) and fx_rate > 1e-9) else mv_usd
-                if not (math.isfinite(mv_local) and math.isfinite(mv_usd) and math.isfinite(mv_eur)):
-                    _append_capped_warning(
-                        warnings,
-                        f"Quote {norm} ({ccy}) valuation overflowed finite bounds; fell back offline.",
+                    repo.upsert_holding(
+                        {
+                            **row,
+                            "market_price_local": round(price_local, 6),
+                            "market_value_local": round(mv_local, 2),
+                            "market_value_usd": round(mv_usd, 2),
+                            "market_value_eur": round(mv_eur, 2),
+                            "source": "market_data",
+                        },
+                        conn=conn,
                     )
-                    still_unpriced.append(row)
-                    continue
+                    updated_holdings += 1
 
-                repo.upsert_holding(
-                    {
-                        **row,
-                        "market_price_local": round(price_local, 6),
-                        "market_value_local": round(mv_local, 2),
-                        "market_value_usd": round(mv_usd, 2),
-                        "market_value_eur": round(mv_eur, 2),
-                        "source": "market_data",
-                    },
-                    conn=conn,
-                )
-                updated_holdings += 1
-
-        # 4. Offline last-known-price fallback for any holdings not quoted by Yahoo
-        if still_unpriced:
+        # 4. Offline last-known-price fallback with distinct reasons for spot failures vs out-of-window rows
+        if spot_still_unpriced:
             fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
                 repo,
-                still_unpriced,
+                spot_still_unpriced,
                 pre_snapshot=fallback_prices,
                 reason="Yahoo quote unavailable",
+            )
+            updated_holdings += fb_updated
+            for w in fb_warnings:
+                _append_capped_warning(warnings, w)
+
+        if out_of_window_targets:
+            fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+                repo,
+                out_of_window_targets,
+                pre_snapshot=fallback_prices,
+                reason=f"outside live spot window (> {HISTORICAL_SPOT_MAX_AGE_DAYS}d old or > 2d future)",
             )
             updated_holdings += fb_updated
             for w in fb_warnings:
