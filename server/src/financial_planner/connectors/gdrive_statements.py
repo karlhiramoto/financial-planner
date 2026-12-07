@@ -873,11 +873,11 @@ def commit_reviewed_statement(
             mv_opt = _validate_finite_float(payload.get("market_value_local"), "market_value_local", allow_none=True)
             if mv_opt is None:
                 if price_opt is None:
-                    raise ValueError("holding_snapshot requires market_value_local or market_price_local.")
+                    price_opt = 0.0
                 mv_local = round(qty * price_opt, 2)
             else:
                 mv_local = round(mv_opt, 2)
-            price_local = price_opt if price_opt is not None else (round(mv_local / qty, 4) if qty > 0 else 0.0)
+            price_local = price_opt if price_opt is not None else (round(mv_local / qty, 4) if abs(qty) > 1e-9 else 0.0)
             mv_usd, _ = repo.convert_to_usd(mv_local, ccy)
             cost_basis_local = _validate_finite_float(payload.get("cost_basis_local"), "cost_basis_local", default=0.0)
             repo.upsert_holding(

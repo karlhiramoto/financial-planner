@@ -836,11 +836,12 @@ def _persist_broker_snapshot(
             accounts_with_holdings.add(acc_id)
             holdings_count += 1
 
-        # Remove stale/sold holdings from the same (account_id, as_of_date, source) snapshot
+        # Remove stale/sold holdings from the same (account_id, as_of_date) snapshot (including rows
+        # re-tagged with 'market_data' by daily or auto-unblock price refreshes)
         for (acc_id, as_of_d), active_tickers in synced_tickers_by_acct_date.items():
             placeholders = ",".join("?" for _ in active_tickers)
             conn.execute(
-                f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source = ? "  # noqa: S608
+                f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data') "  # noqa: S608
                 f"AND normalized_ticker NOT IN ({placeholders})",
                 [acc_id, as_of_d, source_tag, *sorted(active_tickers)],
             )
@@ -856,7 +857,7 @@ def _persist_broker_snapshot(
             ).fetchone()
             if prior_row:
                 conn.execute(
-                    "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source = ?",
+                    "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data')",
                     (acc_id, as_of_d, source_tag),
                 )
                 repo.upsert_holding(

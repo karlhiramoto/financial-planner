@@ -1,5 +1,8 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
   ExternalLink,
   Eye,
@@ -30,6 +33,17 @@ import {
   normalizeInstitutionSlugPreview,
   resolveKeyringShortcutSlug,
 } from './institutionGuides';
+import {
+  CONSENT_WARN_DAYS,
+  DEFAULT_INSTITUTION_SORT,
+  INSTITUTION_SORT_COLUMNS,
+  InstitutionSortState,
+  daysUntilConsentExpiry,
+  formatInstitutionFreshnessLabel,
+  getNextInstitutionSort,
+  normalizeInstitutionStatus,
+  sortInstitutions,
+} from './institutionTableSort';
 
 const MAX_SECRET_UTF8_BYTES = 256 * 1024;
 const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
@@ -207,13 +221,6 @@ interface Props {
   onSwitchToLive: () => Promise<void>;
 }
 
-function daysUntil(iso: string | null): number | null {
-  if (!iso) return null;
-  const ms = Date.parse(iso) - Date.now();
-  if (Number.isNaN(ms)) return null;
-  return Math.ceil(ms / (1000 * 60 * 60 * 24));
-}
-
 export const ConnectionsTab: React.FC<Props> = ({
   connections,
   bridge,
@@ -232,6 +239,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const [forceSync, setForceSync] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [instSort, setInstSort] = useState<InstitutionSortState>(DEFAULT_INSTITUTION_SORT);
 
   // Add Google Drive Folder form state
   const [folderInput, setFolderInput] = useState('');
@@ -504,6 +512,14 @@ export const ConnectionsTab: React.FC<Props> = ({
       activeReaderRef.current = null;
     };
   }, []);
+
+  const { sortedInstitutions, sortReferenceNowMs } = useMemo(() => {
+    const nowMs = Date.now();
+    return {
+      sortedInstitutions: sortInstitutions(connections?.institutions ?? [], instSort, nowMs),
+      sortReferenceNowMs: nowMs,
+    };
+  }, [connections?.institutions, instSort]);
 
   if (!connections) {
     return (
@@ -2069,21 +2085,46 @@ export const ConnectionsTab: React.FC<Props> = ({
           </div>
         </div>
         <div className="fp-table-wrap">
-          <table className="fp-table">
+          <table className="fp-table" aria-label="Linked Financial Institutions">
             <thead>
               <tr>
-                <th>Country</th>
-                <th>Institution</th>
-                <th>Connector</th>
-                <th>Status</th>
-                <th>Freshness / Consent</th>
-                <th>Auth</th>
-                <th>Actions</th>
+                {INSTITUTION_SORT_COLUMNS.map((col) => {
+                  const isActive = instSort.key === col.key;
+                  const ariaSort = isActive
+                    ? instSort.direction === 'asc'
+                      ? 'ascending'
+                      : 'descending'
+                    : 'none';
+                  const nextDir = isActive && instSort.direction === 'asc' ? 'descending' : 'ascending';
+                  return (
+                    <th key={col.key} scope="col" aria-sort={ariaSort} className="fp-th-sortable">
+                      <button
+                        type="button"
+                        className={`fp-sort-btn${isActive ? ' fp-sort-btn--active' : ''}`}
+                        title={`Sort by ${col.label} (${nextDir})`}
+                        onClick={() => setInstSort((prev) => getNextInstitutionSort(prev, col.key))}
+                      >
+                        <span>{col.label}</span>
+                        {isActive ? (
+                          instSort.direction === 'asc' ? (
+                            <ArrowUp size={12} aria-hidden="true" className="fp-sort-icon fp-sort-icon--active" />
+                          ) : (
+                            <ArrowDown size={12} aria-hidden="true" className="fp-sort-icon fp-sort-icon--active" />
+                          )
+                        ) : (
+                          <ArrowUpDown size={12} aria-hidden="true" className="fp-sort-icon" />
+                        )}
+                      </button>
+                    </th>
+                  );
+                })}
+                <th scope="col">Actions</th>
               </tr>
             </thead>
             <tbody>
-              {connections.institutions.map((inst) => {
-                const consentDays = daysUntil(inst.consent_expires_at);
+              {sortedInstitutions.map((inst) => {
+                const consentDays = daysUntilConsentExpiry(inst.consent_expires_at, sortReferenceNowMs);
+                const statusLabel = normalizeInstitutionStatus(inst.last_sync_status);
                 const isBuiltInMarketData = inst.id === 'market_data_global';
                 return (
                   <tr key={inst.id}>
@@ -2114,24 +2155,22 @@ export const ConnectionsTab: React.FC<Props> = ({
                     <td>
                       <span
                         className={`fp-badge ${
-                          inst.last_sync_status === 'ok'
+                          statusLabel === 'ok'
                             ? 'fp-badge--ok'
-                            : inst.last_sync_status === 'needs_consent'
+                            : statusLabel === 'needs_consent'
                               ? 'fp-badge--warn'
-                              : inst.last_sync_status === 'error' || inst.last_sync_status === 'vpn_mismatch'
+                              : statusLabel === 'error' || statusLabel === 'vpn_mismatch'
                                 ? 'fp-badge--danger'
                                 : ''
                         }`}
                       >
-                        {inst.last_sync_status || 'pending'}
+                        {statusLabel}
                       </span>
                     </td>
                     <td className="fp-muted">
-                      <div>
-                        {inst.is_fresh_24h ? 'Fresh (<24h)' : inst.last_synced_at ? inst.last_synced_at.slice(0, 10) : 'Never'}
-                      </div>
+                      <div>{formatInstitutionFreshnessLabel(inst)}</div>
                       {consentDays !== null && (
-                        <span className={`fp-badge ${consentDays < 14 ? 'fp-badge--warn' : ''}`}>
+                        <span className={`fp-badge ${consentDays < CONSENT_WARN_DAYS ? 'fp-badge--warn' : ''}`}>
                           Consent: {consentDays > 0 ? `${consentDays}d left` : 'Expired'}
                         </span>
                       )}
