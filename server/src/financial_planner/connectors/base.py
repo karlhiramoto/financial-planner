@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, overload
 from urllib.parse import urlparse
 
 import httpx
@@ -23,6 +23,14 @@ JSON_SECRET_RE = re.compile(
     r'("(?:access_token|refresh_token|client_secret|token|api_key|password|private_key(?:_pem)?)"\s*:\s*")[^"]+(")',
     re.IGNORECASE,
 )
+
+
+@overload
+def redact_secrets(text: str) -> str: ...
+
+
+@overload
+def redact_secrets(text: None) -> None: ...
 
 
 def redact_secrets(text: str | None) -> str | None:

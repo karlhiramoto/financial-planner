@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -13,6 +17,9 @@ EXCLUDED_DIRS = {
     "node_modules",
     "__pycache__",
     ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".hypothesis",
     "ui_dist",
     "dist",
     "playwright-report",
@@ -37,7 +44,8 @@ FORBIDDEN_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".
 def _iter_repo_files() -> list[Path]:
     files: list[Path] = []
     for path in REPO_ROOT.rglob("*"):
-        if any(part in EXCLUDED_DIRS for part in path.parts):
+        rel_parts = path.relative_to(REPO_ROOT).parts
+        if any(part in EXCLUDED_DIRS for part in rel_parts):
             continue
         if path.is_file():
             files.append(path)
@@ -68,3 +76,26 @@ def test_no_private_data_files_or_extensions_in_repo() -> None:
         elif p.suffix.lower() in FORBIDDEN_EXTENSIONS and "fixtures" not in rel.parts:
             found.append(str(rel))
     assert not found, f"Private data files must never live in repo: {found}"
+
+
+def test_no_excluded_cache_or_build_dirs_tracked_in_git() -> None:
+    """Ensure force-committed cache/build directories cannot bypass the `EXCLUDED_DIRS` scan."""
+    if not (REPO_ROOT / ".git").exists():
+        return
+    git_bin = shutil.which("git")
+    if not git_bin:
+        pytest.skip("git executable not available on PATH")
+    res = subprocess.run(
+        [git_bin, "-C", str(REPO_ROOT), "ls-files", "-z"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert res.returncode == 0, f"git ls-files failed: {res.stderr}"
+    tracked_excluded = [
+        entry
+        for entry in res.stdout.split("\0")
+        if entry and any(part in EXCLUDED_DIRS for part in Path(entry).parts)
+    ]
+    assert not tracked_excluded, f"Excluded cache/build directories must never be tracked in git: {tracked_excluded}"

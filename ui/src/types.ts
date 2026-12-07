@@ -74,6 +74,85 @@ export const TAX_BUCKET_OPTIONS: readonly TaxBucketOption[] = [
   { value: 'debt', label: 'Debt' },
 ];
 
+export const STANDARD_INVESTMENT_CATEGORIES: readonly string[] = [
+  'S&P 500',
+  'US Equity',
+  'Growth',
+  'Value',
+  'Small Cap',
+  'Tech',
+  'Energy',
+  'European Equity',
+  'International Equity',
+  'US Fixed Income',
+  'REIT',
+  'Multi-Asset',
+  'Cash',
+  'Single Stock',
+  'Options',
+  'Crypto',
+];
+
+export interface TickerCategoryMapping {
+  normalized_ticker: string;
+  category: string;
+  source: string;
+  updated_at: string;
+}
+
+export interface CategoryHoldingSummary {
+  ticker: string;
+  normalized_ticker: string;
+  name: string;
+  value_usd: number;
+  weight_pct: number;
+  account_count: number;
+  category_locked: boolean;
+}
+
+export interface AllocationTargetInput {
+  category: string;
+  target_pct: number;
+  drift_band_abs_pct: number;
+  drift_band_rel_pct: number;
+  preferred_ticker: string | null;
+}
+
+export interface SetTickerCategoryRequest {
+  ticker: string;
+  category?: string;
+  reset_to_auto?: boolean;
+}
+
+export interface SetTickerCategoryResult {
+  normalized_ticker: string;
+  category?: string | null;
+  new_category?: string | null;
+  deleted?: boolean;
+  holdings_updated: number;
+}
+
+export interface ImportTickerCategoriesRequest {
+  mappings?: Array<{ ticker: string; category: string }>;
+  raw_text?: string;
+  apply_auto_reclassify?: boolean;
+}
+
+export interface ImportTickerCategoriesResult {
+  imported_count: number;
+  holdings_updated: number;
+  skipped_rows: number;
+  warnings: string[];
+  reclassified_count: number;
+}
+
+export interface ReclassifyHoldingsResult {
+  updated_count: number;
+  unchanged_count: number;
+  locked_count: number;
+  changes: Array<Record<string, unknown>>;
+}
+
 export interface InstitutionSummaryItem {
   institution_id: string;
   name: string;
@@ -110,6 +189,7 @@ export interface AccountHoldingItem {
   source: string | null;
   expense_ratio_bps: number | null;
   dividend_yield_pct: number | null;
+  category_locked?: boolean;
 }
 
 export interface AccountDetailItem {
@@ -221,6 +301,7 @@ export interface AccountsOverviewReport {
   broker_institutions: BrokerInstitutionGroup[];
   bank_institutions: BankInstitutionGroup[];
   available_institutions: AvailableInstitutionItem[];
+  available_categories?: string[];
   needs_review_documents_count: number;
 }
 
@@ -286,6 +367,9 @@ export interface RebalanceCategory {
   target_pct: number;
   drift_abs_pct: number;
   drift_rel_pct: number;
+  drift_band_abs_pct?: number;
+  drift_band_rel_pct?: number;
+  has_target?: boolean;
   drift_breached: boolean;
   action: 'Buy' | 'Sell' | 'Hold';
   trade_amount_usd: number;
@@ -294,6 +378,8 @@ export interface RebalanceCategory {
   post_trade_value_usd: number;
   post_trade_pct: number;
   tax_note: string;
+  holdings_count?: number;
+  holdings?: CategoryHoldingSummary[];
 }
 
 export interface RebalancingPlan {
@@ -317,6 +403,8 @@ export interface RebalancingPlan {
   residual_drift_notes: string[];
   currency_exposure_pct: Record<string, number>;
   categories: RebalanceCategory[];
+  available_categories?: string[];
+  uncategorized_count?: number;
 }
 
 export interface InstitutionItem {

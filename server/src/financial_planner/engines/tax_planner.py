@@ -506,7 +506,8 @@ def _collect_ingested_tax_forms(repo: LedgerRepository) -> list[dict[str, Any]]:
             summary = {}
 
         # Support both direct `mortgage_tax_pdf` summaries and `record_parsed_statement` verified payloads
-        payload = summary.get("payload") if isinstance(summary.get("payload"), dict) else summary
+        raw_payload = summary.get("payload")
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else summary
         record_type = str(summary.get("record_type") or payload.get("record_type") or "")
         is_tax_doc = (
             parser_used.startswith("tax_")
@@ -523,7 +524,8 @@ def _collect_ingested_tax_forms(repo: LedgerRepository) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             form_year = None
 
-        totals = payload.get("totals") if isinstance(payload.get("totals"), dict) else summary.get("totals")
+        raw_totals = payload.get("totals")
+        totals = raw_totals if isinstance(raw_totals, dict) else summary.get("totals")
         if not isinstance(totals, dict):
             # Fall back to numeric fields inside payload (excluding booleans and tax_year)
             totals = {

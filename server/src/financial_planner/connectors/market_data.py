@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from .base import HealthStatus, SyncResult
@@ -60,6 +61,45 @@ MIC_SUFFIX_MAP = {
 
 EXCHANGE_SUFFIX_MAP = {**GOOGLE_EXCHANGE_SUFFIX_MAP, **MIC_SUFFIX_MAP}
 
+PRESERVED_YAHOO_EXCHANGE_SUFFIXES: tuple[str, ...] = (
+    ".MC",
+    ".DE",
+    ".F",
+    ".SG",
+    ".AS",
+    ".PA",
+    ".L",
+    ".MI",
+    ".SW",
+    ".ST",
+    ".OL",
+    ".CO",
+    ".HE",
+    ".BR",
+    ".LS",
+    ".VI",
+    ".WA",
+    ".IR",
+    ".AT",
+    ".PR",
+    ".TO",
+    ".V",
+    ".T",
+    ".HK",
+    ".AX",
+    ".NZ",
+    ".SI",
+    ".KS",
+    ".KQ",
+    ".TW",
+    ".SA",
+    ".MX",
+    ".NS",
+    ".BO",
+    ".SS",
+    ".SZ",
+)
+
 GOOGLE_STRIP_PREFIXES = {"MUTF", "NYSE", "NASDAQ", "NYSEARCA", "BATS", "ARCA", "AMEX"}
 MIC_STRIP_SUFFIXES = {
     "XNAS",
@@ -80,15 +120,43 @@ MIC_STRIP_SUFFIXES = {
 }
 STRIP_PREFIXES = GOOGLE_STRIP_PREFIXES | MIC_STRIP_SUFFIXES
 PRESERVE_PREFIXES = ("CASH:", "MANUAL:", "TR-", "OPT:")
+_OPTION_RAW_CLASSES = frozenset({"OPT", "FOP", "OPTION", "OPTIONS", "DERIVATIVE"})
+
+
+def _is_option_holding(holding: dict[str, Any]) -> bool:
+    """Return True when a holding is an options contract by ticker prefix, category, or persisted raw asset class."""
+    return (
+        str(holding.get("normalized_ticker") or "").strip().upper().startswith("OPT:")
+        or str(holding.get("asset_category") or "").strip().lower() == "options"
+        or str(holding.get("raw_asset_class") or "").strip().upper() in _OPTION_RAW_CLASSES
+    )
 
 
 _SHARE_CLASS_SPACE_RE = re.compile(r"^([A-Z0-9]+)[\s_]+([A-Z])$")
 _UNKNOWN_MIC_RE = re.compile(r"^X[A-Z]{3}$")
+_US_PREFERRED_RE = re.compile(r"\.PR\.[A-Z]{1,2}$")
+_TOKYO_TICKER_RE = re.compile(r"^\d[A-Z0-9]*\.T$")
 
 
 def _clean_exchange_base(symbol: str) -> str:
-    """Normalize share-class separators before appending a Yahoo exchange suffix."""
-    return _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", symbol).rstrip(".").replace(".", "-")
+    """Normalize share-class separators and strip trailing dots/whitespace before appending an exchange suffix."""
+    cleaned = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", symbol.strip())
+    return re.sub(r"[\s.]+$", "", cleaned).replace(".", "-")
+
+
+def _join_exchange_suffix(symbol: str, suffix: str) -> str:
+    base = _clean_exchange_base(symbol)
+    return f"{base}{suffix}" if base else ""
+
+
+def _match_preserved_exchange_suffix(symbol: str) -> str | None:
+    """Return the preserved foreign Yahoo Finance suffix if `symbol` ends with one."""
+    for sfx in PRESERVED_YAHOO_EXCHANGE_SUFFIXES:
+        if symbol.endswith(sfx) and len(symbol) > len(sfx):
+            if sfx == ".T" and not _TOKYO_TICKER_RE.match(symbol):
+                return None
+            return sfx
+    return None
 
 
 def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
@@ -97,7 +165,12 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
     Preserves synthetic non-market prefixes (`CASH:`, `MANUAL:`, `TR-`, `OPT:`) verbatim.
     Resolves 4-character ISO 10383 MIC suffixes and explicit US/MUTF exchange prefixes
     before 3-character Google Finance exchange codes so US tickers like `ETR:xnys`,
-    `NYSE:ETR`, `ETR:NYSE`, `SWX:xnys`, and `BATS:xlon` are never misclassified.
+    `NYSE:ETR`, `ETR:NYSE`, `SWX:xnys`, and `BATS:xlon` are never misclassified, and
+    retains known foreign Yahoo Finance exchange suffixes (e.g. `.MC`, `.DE`, `.F`, `.SG`,
+    `.L`, `.SW`, `.ST`, `.AT`, `.PR`, `.TO`, `.HK`, digit-prefixed `.T`) while converting
+    US share-class and 3-segment/US-qualified preferred dots (`BRK.B` -> `BRK-B`,
+    `BAC.PR.L` -> `BAC-PR-L`, `NYSE:BAC.PR` -> `BAC-PR`, `NYSE:MKC.V` -> `MKC-V`,
+    `XNYS:BAC.PR.L` -> `BAC-PR-L`).
 
     Examples:
         `BME:ANA`, `ANA:BME`, or `ANA:xmce` -> `ANA.MC`
@@ -124,7 +197,7 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
             ticker = left or right
         # 1. Explicit 4-char ISO 10383 MIC suffix on right (Saxo / ClickTrade `SYMBOL:mic`)
         elif right in MIC_SUFFIX_MAP:
-            return f"{_clean_exchange_base(left)}{MIC_SUFFIX_MAP[right]}"
+            return _join_exchange_suffix(left, MIC_SUFFIX_MAP[right])
         elif right in MIC_STRIP_SUFFIXES:
             return _clean_exchange_base(left)
         # 2. Explicit US/MUTF Google Finance prefix on left (`NYSE:ETR`, `MUTF:VFIAX`), preserving `BATS:LON -> BATS.L`
@@ -132,7 +205,7 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
             return _clean_exchange_base(right)
         # 3. Explicit 4-char ISO 10383 MIC prefix on left (`XMCE:ANA`, `XNAS:AAPL`)
         elif left in MIC_SUFFIX_MAP:
-            return f"{_clean_exchange_base(right)}{MIC_SUFFIX_MAP[left]}"
+            return _join_exchange_suffix(right, MIC_SUFFIX_MAP[left])
         elif left in MIC_STRIP_SUFFIXES:
             return _clean_exchange_base(right)
         # 4. Short US strip code on right (`ETR:NYSE`, `ETR:bats`), preserving `LON:BATS -> BATS.L`
@@ -140,9 +213,9 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
             return _clean_exchange_base(left)
         # 5. Short Google Finance 3-char exchange prefix/suffix (`BME:ANA`, `ANA:BME`, `LON:BATS`)
         elif left in GOOGLE_EXCHANGE_SUFFIX_MAP:
-            return f"{_clean_exchange_base(right)}{GOOGLE_EXCHANGE_SUFFIX_MAP[left]}"
+            return _join_exchange_suffix(right, GOOGLE_EXCHANGE_SUFFIX_MAP[left])
         elif right in GOOGLE_EXCHANGE_SUFFIX_MAP:
-            return f"{_clean_exchange_base(left)}{GOOGLE_EXCHANGE_SUFFIX_MAP[right]}"
+            return _join_exchange_suffix(left, GOOGLE_EXCHANGE_SUFFIX_MAP[right])
         # 6. Unknown `left:right`: preserve left symbol if right looks like a lowercase Saxo MIC
         #    or unmapped 4-char `X[A-Z]{3}` MIC so distinct equities never collide on the exchange code.
         elif (raw_right.islower() and not raw_left.islower()) or _UNKNOWN_MIC_RE.match(right):
@@ -150,8 +223,16 @@ def normalize_ticker_for_yahoo(raw_ticker: str) -> str:
         else:
             ticker = right
     ticker = _SHARE_CLASS_SPACE_RE.sub(r"\1-\2", ticker)
-    if "." in ticker and not any(ticker.endswith(sfx) for sfx in EXCHANGE_SUFFIX_MAP.values()):
-        ticker = ticker.replace(".", "-")
+    if "." in ticker:
+        if _US_PREFERRED_RE.search(ticker):
+            ticker = ticker.replace(".", "-")
+        else:
+            matched_suffix = _match_preserved_exchange_suffix(ticker)
+            if matched_suffix is not None:
+                stem = _clean_exchange_base(ticker[: -len(matched_suffix)])
+                ticker = f"{stem}{matched_suffix}"
+            else:
+                ticker = ticker.replace(".", "-")
     return ticker
 
 
@@ -252,7 +333,7 @@ class MarketDataConnector:
             h["normalized_ticker"]: normalize_ticker_for_yahoo(h["normalized_ticker"])
             for h in holdings
             if not h["normalized_ticker"].startswith(PRESERVE_PREFIXES)
-            and str(h.get("asset_category") or "").strip().lower() != "options"
+            and not _is_option_holding(h)
         }
         fetched_prices: dict[str, float] = {}
         for norm_ticker, yahoo_sym in unique_symbols.items():
@@ -266,7 +347,9 @@ class MarketDataConnector:
         # Track which accounts got at least one fresh quote so we carry forward ALL positions
         # in those accounts to `today_str` — preventing unquoted/CASH/MANUAL rows from vanishing!
         accounts_to_advance = {
-            h["account_id"] for h in holdings if h["normalized_ticker"] in fetched_prices
+            h["account_id"]
+            for h in holdings
+            if h["normalized_ticker"] in fetched_prices and not _is_option_holding(h)
         }
 
         with repo.connect() as conn:
@@ -274,8 +357,8 @@ class MarketDataConnector:
                 if h["account_id"] not in accounts_to_advance:
                     continue
                 norm = h["normalized_ticker"]
-                is_option = str(h.get("asset_category") or "").strip().lower() == "options"
-                if norm in fetched_prices:
+                is_option = _is_option_holding(h)
+                if norm in fetched_prices and not is_option:
                     price_local = fetched_prices[norm]
                     src = "market_data"
                     updated_holdings += 1

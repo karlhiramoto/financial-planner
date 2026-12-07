@@ -2713,28 +2713,34 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v7 expectations, flags API v6 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(7);
+  it('validates API v8 expectations, flags API v7 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(8);
     expect(REQUIRED_APP_TOOLS).toContain('app_update_account');
     expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property');
     expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property_portal');
+    expect(REQUIRED_APP_TOOLS).toContain('app_set_ticker_category');
+    expect(REQUIRED_APP_TOOLS).toContain('app_import_ticker_categories');
+    expect(REQUIRED_APP_TOOLS).toContain('app_reclassify_holdings');
     expect(extractMissingServerTool(new Error('Unknown tool: get_accounts_overview'))).toBe('get_accounts_overview');
     expect(extractMissingServerTool(new Error('Unknown tool: manage_real_estate_asset'))).toBe('manage_real_estate_asset');
+    expect(extractMissingServerTool(new Error('Unknown tool: app_set_ticker_category'))).toBe(
+      'app_set_ticker_category',
+    );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 6, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 7, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v7/i);
+    ).toMatch(/older than this dashboard UI.*requires v8/i);
     expect(
       detectStaleServerPayload(
         {
-          server_api_version: 7,
-          server_app_tools: REQUIRED_APP_TOOLS.filter((t) => t !== 'app_update_account'),
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: REQUIRED_APP_TOOLS.filter((t) => t !== 'app_set_ticker_category'),
         },
         'dashboard_state',
       ),
-    ).toMatch(/missing required dashboard tool\(s\): app_update_account/i);
+    ).toMatch(/missing required dashboard tool\(s\): app_set_ticker_category/i);
 
     const nwWithInstSummary: NetWorthSummary = {
       ...SAMPLE_NW,
@@ -2799,7 +2805,7 @@ describe('Financial Planner MCP App', () => {
         return {
           tab: 'accounts',
           currency: 'USD',
-          server_api_version: 7,
+          server_api_version: EXPECTED_SERVER_API_VERSION,
           server_app_tools: [...REQUIRED_APP_TOOLS],
           accounts_overview: SAMPLE_ACCOUNTS,
         };
@@ -2807,7 +2813,7 @@ describe('Financial Planner MCP App', () => {
       return {
         tab: String(args.tab ?? 'overview'),
         currency: 'USD',
-        server_api_version: 7,
+        server_api_version: EXPECTED_SERVER_API_VERSION,
         server_app_tools: [...REQUIRED_APP_TOOLS],
         net_worth: nwWithInstSummary,
       };
@@ -3200,5 +3206,406 @@ describe('Financial Planner MCP App', () => {
       expect(screen.getByRole('alert')).toHaveTextContent(/Demo RE error/i);
     });
     expect(screen.queryByText('Private Live Rental')).not.toBeInTheDocument();
+  });
+
+  it('syncs ticker category edits, auto-categorize, and allocation targets across Accounts and Allocation tabs and clears overrides on live<->demo switch', async () => {
+    const accountsWithVoo: AccountsOverviewReport = {
+      ...SAMPLE_ACCOUNTS,
+      available_categories: ['S&P 500', 'US Equity', 'International Equity', 'Tech'],
+    };
+    const accountsAfterEdit: AccountsOverviewReport = {
+      ...accountsWithVoo,
+      broker_institutions: accountsWithVoo.broker_institutions.map((inst) => ({
+        ...inst,
+        accounts: inst.accounts.map((acct) => ({
+          ...acct,
+          holdings: acct.holdings.map((h) =>
+            h.ticker === 'VOO' ? { ...h, asset_category: 'US Equity', category_locked: true } : h,
+          ),
+        })),
+      })),
+    };
+    const rebalAfterEdit: RebalancingPlan = {
+      ...SAMPLE_REBAL,
+      available_categories: ['S&P 500', 'US Equity', 'International Equity', 'Tech'],
+      categories: [
+        {
+          ...SAMPLE_REBAL.categories[0],
+          category: 'US Equity',
+          holdings_count: 1,
+          holdings: [
+            {
+              ticker: 'VOO',
+              normalized_ticker: 'VOO',
+              name: 'Vanguard S&P 500 ETF',
+              value_usd: 60000,
+              weight_pct: 60,
+              account_count: 1,
+              category_locked: true,
+            },
+          ],
+        },
+        SAMPLE_REBAL.categories[1],
+      ],
+    };
+    const rebalAfterTargetSave: RebalancingPlan = {
+      ...rebalAfterEdit,
+      categories: rebalAfterEdit.categories.map((c) =>
+        c.category === 'US Equity' ? { ...c, target_pct: 60 } : { ...c, target_pct: 40 },
+      ),
+    };
+
+    let currentAccounts = accountsWithVoo;
+    let currentRebal = SAMPLE_REBAL;
+    let currentMappings = [
+      { normalized_ticker: 'LIVE_ONLY', category: 'Private Bucket', source: 'user', updated_at: '2026-12-06T09:00:00Z' },
+    ];
+    let currentMode: 'live' | 'demo' = 'live';
+
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_set_ticker_category') {
+        const flt = (args.allocation_filters ?? {}) as Record<string, unknown>;
+        currentAccounts = accountsAfterEdit;
+        currentRebal = {
+          ...rebalAfterEdit,
+          contribution_usd:
+            typeof flt.contribution_usd === 'number' ? flt.contribution_usd : rebalAfterEdit.contribution_usd,
+          mode:
+            flt.mode === 'cash_only' || flt.mode === 'tax_advantaged_first' || flt.mode === 'full_tax_aware'
+              ? flt.mode
+              : rebalAfterEdit.mode,
+        };
+        currentMappings = [
+          ...currentMappings,
+          { normalized_ticker: 'VOO', category: 'US Equity', source: 'user', updated_at: '2026-12-06T10:00:00Z' },
+        ];
+        return {
+          status: 'ok',
+          mapping: { normalized_ticker: 'VOO', category: 'US Equity', source: 'user', holdings_updated: 1 },
+          accounts_overview: currentAccounts,
+          rebalancing: currentRebal,
+          ticker_categories: currentMappings,
+          available_categories: ['S&P 500', 'US Equity', 'International Equity', 'Tech'],
+        };
+      }
+      if (name === 'app_save_profile_settings') {
+        currentRebal = rebalAfterTargetSave;
+        return {
+          status: 'saved',
+          section: 'allocation_targets',
+          rebalancing: currentRebal,
+          ticker_categories: currentMappings,
+          available_categories: ['S&P 500', 'US Equity', 'International Equity', 'Tech'],
+        };
+      }
+      if (name === 'load_demo_data') {
+        currentMode = 'demo';
+        currentMappings = [];
+        currentAccounts = SAMPLE_ACCOUNTS;
+        currentRebal = { ...SAMPLE_REBAL, contribution_usd: 0, mode: 'cash_only' };
+        return { status: 'seeded', data_mode: 'demo' };
+      }
+      if (name === 'app_get_dashboard_state') {
+        const tab = String(args.tab ?? 'accounts');
+        const base: Record<string, unknown> = {
+          tab,
+          currency: 'USD',
+          data_mode: currentMode,
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          ticker_categories: currentMappings,
+          available_categories: ['S&P 500', 'US Equity', 'International Equity', 'Tech'],
+        };
+        if (tab === 'accounts') base.accounts_overview = currentAccounts;
+        if (tab === 'allocation') {
+          const flt = (args.filters ?? {}) as Record<string, unknown>;
+          base.rebalancing = {
+            ...currentRebal,
+            contribution_usd:
+              typeof flt.contribution_usd === 'number' ? flt.contribution_usd : currentRebal.contribution_usd,
+            mode:
+              flt.mode === 'cash_only' || flt.mode === 'tax_advantaged_first' || flt.mode === 'full_tax_aware'
+                ? flt.mode
+                : currentRebal.mode,
+          };
+        }
+        if (tab === 'connections') base.connections = { ...SAMPLE_CONNECTIONS, data_mode: currentMode };
+        return base;
+      }
+      return {};
+    });
+
+    const bridge = makeBridge({ callServerTool });
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'accounts',
+          currency: 'USD',
+          data_mode: 'live',
+          accounts_overview: accountsWithVoo,
+          rebalancing: SAMPLE_REBAL,
+          ticker_categories: currentMappings,
+          available_categories: ['S&P 500', 'US Equity', 'International Equity', 'Tech'],
+        }}
+      />,
+    );
+
+    // 1. Change VOO category inline on Accounts tab -> calls app_set_ticker_category & updates both Accounts + Allocation
+    fireEvent.change(screen.getByLabelText('Category for VOO'), { target: { value: 'US Equity' } });
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_set_ticker_category', {
+        ticker: 'VOO',
+        category: 'US Equity',
+        currency: 'USD',
+        allocation_filters: { contribution_usd: 10000, mode: 'cash_only' },
+      });
+      expect(screen.getByLabelText('Category sync-locked for VOO')).toBeInTheDocument();
+    });
+
+    // 2. Switch to Allocation -> sees US Equity category with expandable VOO holding, then saves updated targets
+    fireEvent.click(screen.getByRole('tab', { name: 'Allocation' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /US Equity.*\(1\)/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit Targets/i }));
+    const editor = screen.getByRole('region', { name: 'Edit Target Allocations' });
+    fireEvent.change(within(editor).getByLabelText('Target percent row 1'), { target: { value: '60' } });
+    fireEvent.change(within(editor).getByLabelText('Target percent row 2'), { target: { value: '40' } });
+    fireEvent.click(within(editor).getByRole('button', { name: /Save Targets/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_save_profile_settings', {
+        section: 'allocation_targets',
+        payload: {
+          targets: [
+            {
+              category: 'US Equity',
+              target_pct: 60,
+              drift_band_abs_pct: 2,
+              drift_band_rel_pct: 20,
+              preferred_ticker: 'VOO',
+            },
+            {
+              category: 'International Equity',
+              target_pct: 40,
+              drift_band_abs_pct: 2,
+              drift_band_rel_pct: 20,
+              preferred_ticker: 'VEA',
+            },
+          ],
+          allocation_filters: { contribution_usd: 10000, mode: 'cash_only' },
+        },
+      });
+      expect(screen.queryByRole('region', { name: 'Edit Target Allocations' })).not.toBeInTheDocument();
+    });
+
+    // 3. Switching Live -> Demo clears live ticker_categories AND resets allocationFilters so live filters/overrides never leak in Demo Mode
+    fireEvent.change(screen.getByLabelText(/Cash Contribution/i), { target: { value: '15000' } });
+    fireEvent.change(screen.getByLabelText(/Mode:/i), { target: { value: 'full_tax_aware' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Recalculate Plan' }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_get_dashboard_state', {
+        tab: 'allocation',
+        currency: 'USD',
+        filters: { contribution_usd: 15000, mode: 'full_tax_aware' },
+      });
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Load Isolated Demo Data/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('tab', { name: 'Accounts' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Manage Categories/i })).toBeInTheDocument();
+    });
+
+    // Category mutation in Demo mode must use reset allocation_filters { contribution_usd: 0, mode: 'cash_only' } (NOT leaked 15000/full_tax_aware)
+    callServerTool.mockClear();
+    fireEvent.change(screen.getByLabelText('Category for VOO'), { target: { value: 'Tech' } });
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_set_ticker_category', {
+        ticker: 'VOO',
+        category: 'Tech',
+        currency: 'USD',
+        allocation_filters: { contribution_usd: 0, mode: 'cash_only' },
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Manage Categories/i }));
+    expect(screen.queryByText('LIVE_ONLY')).not.toBeInTheDocument();
+
+    // Switching to Allocation in Demo mode also requests { contribution_usd: 0, mode: 'cash_only' }
+    fireEvent.click(screen.getByRole('tab', { name: 'Allocation' }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_get_dashboard_state', {
+        tab: 'allocation',
+        currency: 'USD',
+        filters: { contribution_usd: 0, mode: 'cash_only' },
+      });
+    });
+  });
+
+  it('wires app_import_ticker_categories and app_reclassify_holdings and guards mid-flight currency toggles against stale category mutation responses', async () => {
+    const deferredSet: { resolve?: (v: Record<string, unknown>) => void } = {};
+    let holdSet = false;
+    const eurAccounts: AccountsOverviewReport = {
+      ...SAMPLE_ACCOUNTS,
+      display_currency: 'EUR',
+      available_categories: ['S&P 500', 'US Equity', 'Tech'],
+    };
+    const usdStaleAccounts: AccountsOverviewReport = {
+      ...SAMPLE_ACCOUNTS,
+      display_currency: 'USD',
+      broker_institutions: SAMPLE_ACCOUNTS.broker_institutions.map((inst) => ({
+        ...inst,
+        accounts: inst.accounts.map((a) => ({ ...a, effective_name: 'Stale USD Account Name' })),
+      })),
+    };
+
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_import_ticker_categories') {
+        return {
+          status: 'ok',
+          imported_count: 2,
+          holdings_updated: 1,
+          skipped_rows: 0,
+          warnings: [],
+          reclassified_count: 1,
+          accounts_overview: SAMPLE_ACCOUNTS,
+          rebalancing: SAMPLE_REBAL,
+          ticker_categories: [
+            { normalized_ticker: 'QQQ', category: 'Tech', source: 'csv_import', updated_at: '2026-12-06T12:00:00Z' },
+          ],
+          available_categories: ['S&P 500', 'Tech', 'International Equity'],
+        };
+      }
+      if (name === 'app_reclassify_holdings') {
+        return {
+          status: 'ok',
+          updated_count: 3,
+          unchanged_count: 1,
+          locked_count: 1,
+          changes: [],
+          accounts_overview: SAMPLE_ACCOUNTS,
+          rebalancing: SAMPLE_REBAL,
+          ticker_categories: [
+            { normalized_ticker: 'QQQ', category: 'Tech', source: 'csv_import', updated_at: '2026-12-06T12:00:00Z' },
+          ],
+          available_categories: ['S&P 500', 'Tech', 'International Equity'],
+        };
+      }
+      if (name === 'app_set_ticker_category') {
+        if (holdSet) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            deferredSet.resolve = resolve;
+          });
+        }
+        return {
+          status: 'ok',
+          mapping: { normalized_ticker: 'VOO', category: 'Tech', holdings_updated: 1 },
+          accounts_overview: usdStaleAccounts,
+          rebalancing: SAMPLE_REBAL,
+          ticker_categories: [],
+          available_categories: ['S&P 500', 'Tech'],
+        };
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'accounts') {
+        return {
+          tab: 'accounts',
+          currency: String(args.currency ?? 'USD'),
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          accounts_overview: args.currency === 'EUR' ? eurAccounts : SAMPLE_ACCOUNTS,
+          ticker_categories: [],
+          available_categories: ['S&P 500', 'Tech'],
+        };
+      }
+      return {};
+    });
+
+    const bridge = makeBridge({ callServerTool });
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'accounts',
+          currency: 'USD',
+          data_mode: 'demo',
+          accounts_overview: SAMPLE_ACCOUNTS,
+          rebalancing: SAMPLE_REBAL,
+        }}
+      />,
+    );
+
+    // 1. app_import_ticker_categories via Manage Categories paste flow
+    fireEvent.click(screen.getByRole('button', { name: /Manage Categories/i }));
+    const mgr = screen.getByRole('region', { name: 'Ticker Category Overrides' });
+    fireEvent.click(within(mgr).getByRole('button', { name: /Paste from Spreadsheet/i }));
+    fireEvent.change(within(mgr).getByLabelText('Paste ticker category mappings'), {
+      target: { value: 'QQQ\tUSD\tTech' },
+    });
+    fireEvent.click(within(mgr).getByLabelText(/Also auto-categorize remaining unlocked holdings/i));
+    fireEvent.click(within(mgr).getByRole('button', { name: /Import Mappings/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_import_ticker_categories', {
+        raw_text: 'QQQ\tUSD\tTech',
+        apply_auto_reclassify: true,
+        currency: 'USD',
+        allocation_filters: { contribution_usd: 10000, mode: 'cash_only' },
+      });
+      expect(within(mgr).getByRole('table', { name: 'Saved ticker category overrides' })).toHaveTextContent('QQQ');
+    });
+
+    // 2. app_reclassify_holdings via toolbar Auto-Categorize
+    fireEvent.click(within(mgr).getByRole('button', { name: 'Close ticker category manager' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto-Categorize$/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_reclassify_holdings', {
+        currency: 'USD',
+        allocation_filters: { contribution_usd: 10000, mode: 'cash_only' },
+      });
+    });
+
+    // 3. Mid-flight currency toggle (USD -> EUR) while app_set_ticker_category is pending:
+    //    resolving the stale USD mutation MUST NOT overwrite EUR accounts with Stale USD Account Name,
+    //    and triggers a fresh EUR accounts refetch!
+    holdSet = true;
+    fireEvent.change(screen.getByLabelText('Category for VOO'), { target: { value: 'Tech' } });
+    fireEvent.click(screen.getByRole('button', { name: 'EUR (€)' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'EUR (€)' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    const eurFetchesBeforeResolve = callServerTool.mock.calls.filter(
+      ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'accounts' && a?.currency === 'EUR',
+    ).length;
+
+    await act(async () => {
+      deferredSet.resolve?.({
+        status: 'ok',
+        mapping: { normalized_ticker: 'VOO', category: 'Tech', holdings_updated: 1 },
+        accounts_overview: usdStaleAccounts,
+        rebalancing: SAMPLE_REBAL,
+        ticker_categories: [],
+        available_categories: ['S&P 500', 'Tech'],
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      const eurFetchesAfter = callServerTool.mock.calls.filter(
+        ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'accounts' && a?.currency === 'EUR',
+      ).length;
+      expect(eurFetchesAfter).toBeGreaterThan(eurFetchesBeforeResolve);
+    });
+    expect(screen.queryByText('Stale USD Account Name')).not.toBeInTheDocument();
   });
 });

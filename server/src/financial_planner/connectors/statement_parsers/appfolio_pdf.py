@@ -25,7 +25,6 @@ from .mortgage_tax_pdf import (
     MAX_TEXT_CHARS,
     MONEY_TOKEN,
     _OPT_PAREN_LABEL,
-    _STREET_SUFFIX_MAP,
     _VAL_SEP,
     _extract_first_amount,
     _extract_street_signature,
@@ -138,7 +137,7 @@ def _property_keys(row: sqlite3.Row) -> list[str]:
     name_k = _normalize_match_key(str(row["name"] or ""))
     if name_k:
         keys.append(name_k)
-    raw_aliases = row["statement_match_aliases_json"] if "statement_match_aliases_json" in row.keys() else "[]"
+    raw_aliases = row["statement_match_aliases_json"] if "statement_match_aliases_json" in row.keys() else "[]"  # noqa: SIM118 (sqlite3.Row `in` tests values)
     try:
         parsed = json.loads(raw_aliases) if isinstance(raw_aliases, str) else raw_aliases
         if isinstance(parsed, list):

@@ -32,6 +32,7 @@ Use this **only** when the user wants to migrate existing Net Worth or TMOAP-sty
 2. Export spreadsheet tabs strictly via `gsheets readonly` to temporary local files inside `${PLUGIN_DATA}/imports/bootstrap/` (never `gsheets mutate`; `import_sheets_bootstrap` confines reads strictly to `${PLUGIN_DATA}/imports/`):
    - `gsheets readonly read <NET_WORTH_ID> "'Totals'!A1:M100" --json` → `totals.json`
    - `gsheets readonly read <TMOAP_ID> "'Your Portfolio Holdings'!A1:T120" --json` → `holdings.json`
-   - `gsheets readonly read <TMOAP_ID> "'Re-Balancing'!A1:P45" --json` → `rebalancing.json`
-3. Call `import_sheets_bootstrap(net_worth_json_path=..., tmoap_json_path=..., rebalancing_json_path=..., dedup_tickers=[...])` to import historical net worth snapshots, holdings, and target allocation weights into `${PLUGIN_DATA}/ledger.db`.
-4. Verify with `get_net_worth_summary` and confirm zero double-counting across `dedup_group` accounts. Once migrated, remind the user that the spreadsheets are no longer required for day-to-day planning.
+   - `gsheets readonly read <TMOAP_ID> "'Setup'!A1:E200" --json` → `setup.json` *(optional; imports sync-safe ticker → investment category overrides into `ticker_categories`)*
+   - `gsheets readonly read <TMOAP_ID> "'Re-Balancing'!A1:P45" --json` → `rebalancing.json` *(optional; also works standalone and syncs imported target weights back into `profile.yaml`)*
+3. Call `import_sheets_bootstrap(net_worth_json_path=..., tmoap_json_path=..., setup_json_path=..., rebalancing_json_path=..., dedup_tickers=[...])` with any non-empty subset of those files to import historical net worth snapshots, holdings, sync-safe ticker category overrides, and/or target allocation weights into `${PLUGIN_DATA}/ledger.db`.
+4. Verify with `get_net_worth_summary` (and `analyze_rebalancing` when holdings/categories/targets were imported) and confirm zero double-counting across `dedup_group` accounts. Once migrated, remind the user that the spreadsheets are no longer required for day-to-day planning.

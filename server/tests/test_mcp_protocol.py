@@ -1528,14 +1528,14 @@ async def test_server_api_version_app_tools_and_live_profile_reload(tmp_path: Pa
 
     # 7. B3: External edit to allocation_targets syncs SQLite targets used by rebalancer
     updated_targets_text = (
-        profile_path.read_text(encoding="utf-8").replace("target_pct: 30.0", "target_pct: 40.0", 1).replace(
-            "target_pct: 20.0", "target_pct: 10.0", 1
+        profile_path.read_text(encoding="utf-8").replace("target_pct: 25.0", "target_pct: 30.0", 1).replace(
+            "target_pct: 15.0", "target_pct: 10.0", 1
         )
     )
     profile_path.write_text(updated_targets_text, encoding="utf-8")
     alloc_state = await mcp.call_tool("app_get_dashboard_state", {"tab": "allocation"})
     cats = {c["category"]: c["target_pct"] for c in alloc_state.structured_content["rebalancing"]["categories"]}
-    assert cats["S&P 500"] == 40.0
+    assert cats["S&P 500"] == 30.0
     assert cats["International Equity"] == 10.0
 
     # 8. Restoring original valid profile.yaml reloads via open_financial_dashboard too
@@ -1934,3 +1934,803 @@ async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_ca
     ):
         with pytest.raises(Exception):
             await mcp.call_tool("get_accounts_overview", bad_args)
+
+
+async def test_investment_category_app_tools_and_allocation_targets_hardening(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    assert main_mod.SERVER_API_VERSION == 8
+
+    tools = await mcp.list_tools()
+    by_name = {t.name: t for t in tools}
+    for name in ("app_set_ticker_category", "app_import_ticker_categories", "app_reclassify_holdings"):
+        assert name in by_name
+        assert by_name[name].meta == {"ui": {"visibility": ["app"]}}
+
+    # Seed synthetic broker accounts with stale legacy "S&P 500" labels across multiple asset classes
+    runtime.live_repo.upsert_fx_rate("2026-11-27", "EUR", "USD", 1.10, "test")
+    runtime.live_repo.upsert_institution(
+        {"id": "demo_broker", "name": "Demo Broker", "connector_type": "schwab_api", "country_group": "US"}
+    )
+    runtime.live_repo.upsert_account(
+        {
+            "id": "broker_tax",
+            "institution_id": "demo_broker",
+            "name": "Demo Taxable",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 0.0,
+        }
+    )
+    runtime.live_repo.upsert_account(
+        {
+            "id": "broker_ira",
+            "institution_id": "demo_broker",
+            "name": "Demo IRA",
+            "account_type": "traditional_ira",
+            "tax_bucket": "tax_deferred",
+            "currency": "USD",
+            "balance_local": 0.0,
+        }
+    )
+    seed_holdings = [
+        ("broker_tax", "VOO", "Vanguard S&P 500 ETF", "S&P 500", 20_000.0),
+        ("broker_tax", "QQQ", "Invesco QQQ Trust", "S&P 500", 15_000.0),
+        ("broker_tax", "VBR", "Vanguard Small-Cap Value ETF", "S&P 500", 10_000.0),
+        ("broker_tax", "ACME", "Acme Synthetic Corp", "S&P 500", 5_000.0),
+        ("broker_ira", "BND", "Vanguard Total Bond Market ETF", "S&P 500", 10_000.0),
+        ("broker_ira", "VTWO", "Vanguard Russell 2000 ETF", "S&P 500", 5_000.0),
+    ]
+    for aid, sym, nm, cat, mv in seed_holdings:
+        runtime.live_repo.upsert_holding(
+            {
+                "account_id": aid,
+                "as_of_date": "2026-11-27",
+                "ticker": sym,
+                "normalized_ticker": sym,
+                "name": nm,
+                "asset_category": cat,
+                "currency": "USD",
+                "quantity": mv / 100.0,
+                "cost_basis_local": mv * 0.9,
+                "market_price_local": 100.0,
+                "market_value_local": mv,
+                "market_value_usd": mv,
+                "market_value_eur": round(mv / 1.10, 2),
+                "source": "test",
+            }
+        )
+
+    # 1. app_get_dashboard_state on accounts & allocation includes ticker_categories and available_categories
+    for tab_name in ("accounts", "allocation"):
+        st = (await mcp.call_tool("app_get_dashboard_state", {"tab": tab_name})).structured_content
+        assert st["server_api_version"] == 8
+        assert st["ticker_categories"] == []
+        assert "Tech" in st["available_categories"]
+        dash = (await mcp.call_tool("open_financial_dashboard", {"tab": tab_name})).structured_content
+        assert "ticker_categories" in dash and "available_categories" in dash
+
+    # 2. app_set_ticker_category sets custom override + locks holding + refreshes accounts & rebalancing
+    set_res = (
+        await mcp.call_tool(
+            "app_set_ticker_category",
+            {
+                "ticker": "ACME",
+                "category": "Core Innovators",
+                "currency": "EUR",
+                "allocation_filters": {"contribution_usd": 5000.0, "mode": "cash_only"},
+            },
+        )
+    ).structured_content
+    assert set_res["status"] == "ok"
+    assert set_res["mapping"]["normalized_ticker"] == "ACME"
+    assert set_res["mapping"]["category"] == "Core Innovators"
+    assert set_res["mapping"]["holdings_updated"] == 1
+    assert set_res["accounts_overview"]["display_currency"] == "EUR"
+    assert set_res["rebalancing"]["contribution_usd"] == pytest.approx(5000.0)
+    assert "Core Innovators" in set_res["available_categories"]
+    assert any(m["normalized_ticker"] == "ACME" and m["category"] == "Core Innovators" for m in set_res["ticker_categories"])
+
+    tax_h = {
+        h["ticker"]: h
+        for a in set_res["accounts_overview"]["broker_institutions"][0]["accounts"]
+        if a["id"] == "broker_tax"
+        for h in a["holdings"]
+    }
+    assert tax_h["ACME"]["asset_category"] == "Core Innovators"
+    assert tax_h["ACME"]["category_locked"] is True
+    assert tax_h["QQQ"]["category_locked"] is False
+
+    # 3. app_reclassify_holdings fixes legacy unlocked holdings while preserving locked ACME override
+    reclass = (
+        await mcp.call_tool(
+            "app_reclassify_holdings",
+            {"currency": "USD", "allocation_filters": {"contribution_usd": 1000.0, "mode": "cash_only"}},
+        )
+    ).structured_content
+    assert reclass["status"] == "ok"
+    assert reclass["locked_count"] == 1
+    assert reclass["updated_count"] == 4  # QQQ->Tech, VBR->Value, BND->US Fixed Income, VTWO->Small Cap
+    assert reclass["unchanged_count"] == 2  # VOO stays S&P 500, locked ACME stays Core Innovators
+    rebal_by_cat = {c["category"]: c for c in reclass["rebalancing"]["categories"]}
+    assert [h["normalized_ticker"] for h in rebal_by_cat["Tech"]["holdings"]] == ["QQQ"]
+    assert [h["normalized_ticker"] for h in rebal_by_cat["Value"]["holdings"]] == ["VBR"]
+    assert [h["normalized_ticker"] for h in rebal_by_cat["Small Cap"]["holdings"]] == ["VTWO"]
+    assert [h["normalized_ticker"] for h in rebal_by_cat["US Fixed Income"]["holdings"]] == ["BND"]
+    assert [h["normalized_ticker"] for h in rebal_by_cat["Core Innovators"]["holdings"]] == ["ACME"]
+    assert rebal_by_cat["Core Innovators"]["holdings"][0]["category_locked"] is True
+
+    # 4. app_set_ticker_category(reset_to_auto=True) unlocks ACME and re-infers US Equity
+    reset_res = (
+        await mcp.call_tool("app_set_ticker_category", {"ticker": "ACME", "reset_to_auto": True})
+    ).structured_content
+    assert reset_res["status"] == "ok"
+    assert reset_res["mapping"]["deleted"] is True
+    assert reset_res["mapping"]["new_category"] == "US Equity"
+    assert reset_res["ticker_categories"] == []
+    reset_cats = {c["category"]: c for c in reset_res["rebalancing"]["categories"]}
+    assert [h["normalized_ticker"] for h in reset_cats["US Equity"]["holdings"]] == ["ACME"]
+    assert reset_cats["US Equity"]["holdings"][0]["category_locked"] is False
+
+    # 5. app_import_ticker_categories supports pasted TSV + structured mappings + apply_auto_reclassify
+    # Corrupt BND back to S&P 500 first to verify apply_auto_reclassify fixes unlocked rows in the same call
+    with runtime.live_repo.connect() as conn:
+        conn.execute("UPDATE holdings SET asset_category = 'S&P 500' WHERE normalized_ticker = 'BND'")
+
+    imp_res = (
+        await mcp.call_tool(
+            "app_import_ticker_categories",
+            {
+                "raw_text": "Ticker\tCurrency\tCategory\nNASDAQ:QQQ\tUSD\tGrowth\nNYSEARCA:VBR\tUSD\tValue\n",
+                "mappings": [{"ticker": "QQQ", "category": "Tech"}, {"ticker": "ACME", "category": "Focus Equity"}],
+                "apply_auto_reclassify": True,
+                "currency": "USD",
+            },
+        )
+    ).structured_content
+    assert imp_res["status"] == "ok"
+    assert imp_res["imported_count"] == 3  # QQQ, VBR, ACME
+    assert imp_res["reclassified_count"] >= 1  # BND reclassified back to US Fixed Income
+    assert any("QQQ" in w for w in imp_res["warnings"])  # Conflict between raw_text Growth vs mappings Tech
+    imp_map = {m["normalized_ticker"]: m["category"] for m in imp_res["ticker_categories"]}
+    assert imp_map == {"ACME": "Focus Equity", "QQQ": "Tech", "VBR": "Value"}
+
+    # 6. Validation errors for ticker category tools
+    for bad_set in (
+        {"ticker": "   ", "category": "Tech"},
+        {"ticker": ":", "category": "Tech"},
+        {"ticker": "A" * 65, "category": "Tech"},
+        {"ticker": "QQQ", "category": None, "reset_to_auto": False},
+        {"ticker": "QQQ", "category": "Uncategorized"},
+        {"ticker": "QQQ", "category": "__custom__"},
+        {"ticker": "QQQ", "category": "X" * 81},
+        {"ticker": "QQQ", "category": "Tech", "reset_to_auto": "true"},
+        {"ticker": "QQQ", "category": "Tech", "currency": "GBP"},
+        {"ticker": "QQQ", "category": "Tech", "allocation_filters": {"mode": "invalid_mode"}},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("app_set_ticker_category", bad_set)
+
+    for bad_imp in (
+        {},
+        {"raw_text": "   "},
+        {"raw_text": "Ticker\tCategory\n"},  # Header only -> no valid mappings
+        {"raw_text": "VOO,S&P 500\n" * 30_000},  # > 256 KB
+        {"mappings": [{"ticker": f"T{i}", "category": "Tech"} for i in range(1001)]},  # > 1000
+        {"mappings": [{"ticker": "QQQ", "category": "Uncategorized"}]},
+        {"mappings": [{"ticker": "QQQ", "category": "Tech"}], "apply_auto_reclassify": "true"},
+        {"mappings": [{"ticker": "QQQ", "category": "Tech"}], "currency": "JPY"},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("app_import_ticker_categories", bad_imp)
+
+    # 7. Hardened app_save_profile_settings(section="allocation_targets")
+    # Force SQLite divergence from profile.yaml first (clear SQLite directly) and save exact same targets -> must still sync!
+    runtime.live_repo.replace_allocation_targets([])
+    assert runtime.live_repo.list_allocation_targets() == []
+
+    save_targets_res = (
+        await mcp.call_tool(
+            "app_save_profile_settings",
+            {
+                "section": "allocation_targets",
+                "payload": {
+                    "targets": [
+                        {
+                            "category": "s&p 500",
+                            "target_pct": 40.0,
+                            "drift_band_abs_pct": 2.5,
+                            "drift_band_rel_pct": 20.0,
+                            "preferred_ticker": "  VOO  ",
+                        },
+                        {
+                            "category": "Tech",
+                            "target_pct": 25.0,
+                            "drift_band_abs_pct": 2.0,
+                            "drift_band_rel_pct": 20.0,
+                            "preferred_ticker": "   ",
+                        },
+                        {
+                            "category": "US Fixed Income",
+                            "target_pct": 35.0,
+                            "drift_band_abs_pct": 2.0,
+                            "drift_band_rel_pct": 20.0,
+                            "preferred_ticker": "BND",
+                        },
+                    ],
+                    "allocation_filters": {"contribution_usd": 2000.0, "mode": "cash_only"},
+                },
+            },
+        )
+    ).structured_content
+    assert save_targets_res["status"] == "saved"
+    assert save_targets_res["section"] == "allocation_targets"
+    assert save_targets_res["rebalancing"]["contribution_usd"] == pytest.approx(2000.0)
+    assert save_targets_res["rebalancing"]["target_sum_pct"] == pytest.approx(100.0)
+    assert "available_categories" in save_targets_res
+    assert "ticker_categories" in save_targets_res
+
+    db_targets = {t["category"]: t for t in runtime.live_repo.list_allocation_targets()}
+    assert set(db_targets.keys()) == {"S&P 500", "Tech", "US Fixed Income"}
+    assert db_targets["S&P 500"]["preferred_ticker"] == "VOO"
+    assert db_targets["Tech"]["preferred_ticker"] is None
+    assert [t.category for t in runtime.live_profile.allocation_targets] == ["S&P 500", "Tech", "US Fixed Income"]
+
+    # Reject invalid allocation_targets payloads
+    for bad_payload in (
+        {"targets": "not-a-list"},
+        {"targets": [{"category": "   ", "target_pct": 50.0}]},
+        {"targets": [{"category": "Uncategorized", "target_pct": 50.0}]},
+        {"targets": [{"category": "__custom__", "target_pct": 50.0}]},
+        {"targets": [{"category": "Bad\nCat", "target_pct": 50.0}]},
+        {"targets": [{"category": "A" * 81, "target_pct": 50.0}]},
+        {"targets": [{"category": "Tech", "target_pct": 50.0}, {"category": "tech", "target_pct": 50.0}]},
+        {"targets": [{"category": "Tech", "target_pct": 120.0}]},
+        {"targets": [{"category": "Tech", "target_pct": True}]},
+        {"targets": [{"category": "Tech", "target_pct": float("nan")}]},
+        {"targets": [{"category": "Tech", "target_pct": 50.0, "drift_band_abs_pct": 60.0}]},
+        {"targets": [{"category": "Tech", "target_pct": 50.0, "drift_band_rel_pct": 250.0}]},
+        {"targets": [{"category": "Tech", "target_pct": 50.0, "preferred_ticker": "X" * 33}]},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "app_save_profile_settings",
+                {"section": "allocation_targets", "payload": bad_payload},
+            )
+
+
+async def test_import_sheets_bootstrap_setup_and_standalone_rebalancing_profile_sync(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+
+    # Requiring at least one of the 4 JSON paths
+    with pytest.raises(Exception):
+        await mcp.call_tool("import_sheets_bootstrap", {})
+
+    # 1. Standalone rebalancing_json_path syncs targets into BOTH SQLite AND live profile.yaml
+    rebal_path = runtime.imports_dir / "rebal_targets.json"
+    rebal_path.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["S&P 500", "50%"],
+                    ["International Equity", "30%"],
+                    ["US Fixed Income", "20%"],
+                    ["Total", "100%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rebal_res = (
+        await mcp.call_tool("import_sheets_bootstrap", {"rebalancing_json_path": str(rebal_path)})
+    ).structured_content
+    assert rebal_res["status"] == "ok"
+    assert rebal_res["rebalancing_targets"]["targets_imported"] == 3
+    assert [t["category"] for t in runtime.live_repo.list_allocation_targets()] == [
+        "S&P 500",
+        "International Equity",
+        "US Fixed Income",
+    ]
+    assert [t.category for t in runtime.live_profile.allocation_targets] == [
+        "S&P 500",
+        "International Equity",
+        "US Fixed Income",
+    ]
+    # Persisted to profile.yaml on disk as well
+    profile_text = (tmp_path / "profile.yaml").read_text(encoding="utf-8")
+    assert "International Equity" in profile_text
+    assert "target_pct: 50.0" in profile_text
+
+    # 2. Standalone setup_json_path + combined tmoap_json_path applies Setup overrides during import
+    setup_path = runtime.imports_dir / "setup_tab.json"
+    setup_path.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Ticker", "Currency", "Category"],
+                    ["VOO", "USD", "S&P 500"],
+                    ["QQQ", "USD", "Tech"],
+                    ["BND", "USD", "US Fixed Income"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    tmoap_path = runtime.imports_dir / "tmoap_holdings.json"
+    tmoap_path.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Ticker", "Currency", "Category", "Quantity", "Cost Base", "Google Finance", "Manual"],
+                    ["VOO", "USD", "S&P 500", "10", "450", "500", ""],
+                    ["QQQ", "USD", "S&P 500", "20", "400", "450", ""],
+                    ["BND", "USD", "S&P 500", "100", "72", "75", ""],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    combo_res = (
+        await mcp.call_tool(
+            "import_sheets_bootstrap",
+            {
+                "setup_json_path": str(setup_path),
+                "tmoap_json_path": str(tmoap_path),
+                "rebalancing_json_path": str(rebal_path),
+            },
+        )
+    ).structured_content
+    assert combo_res["status"] == "ok"
+    assert combo_res["setup"]["mappings_imported"] == 3
+    assert combo_res["portfolio"]["holdings_imported"] == 3
+    assert combo_res["portfolio"]["targets_imported"] == 3
+
+    holdings_by_sym = {h["normalized_ticker"]: h["asset_category"] for h in runtime.live_repo.list_latest_holdings()}
+    # Setup tab overrides MUST have won over stale S&P 500 column values in TMOAP sheet!
+    assert holdings_by_sym == {"VOO": "S&P 500", "QQQ": "Tech", "BND": "US Fixed Income"}
+
+    # 3. Path traversal outside imports_dir is rejected
+    outside = tmp_path / "outside_setup.json"
+    outside.write_text('{"values": [["Ticker", "Category"], ["VOO", "S&P 500"]]}', encoding="utf-8")
+    with pytest.raises(Exception):
+        await mcp.call_tool("import_sheets_bootstrap", {"setup_json_path": str(outside)})
+
+    # 4. Corrupt profile.yaml prevents partial SQLite mutation during import_sheets_bootstrap(rebalancing_json_path=...)
+    before_targets = runtime.live_repo.list_allocation_targets()
+    profile_path = tmp_path / "profile.yaml"
+    original_profile = profile_path.read_text(encoding="utf-8")
+    profile_path.write_text(":::invalid yaml:: [", encoding="utf-8")
+    rebal_alt = runtime.imports_dir / "rebal_alt.json"
+    rebal_alt.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["Tech", "100%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(Exception, match="invalid or empty"):
+        await mcp.call_tool("import_sheets_bootstrap", {"rebalancing_json_path": str(rebal_alt)})
+    assert runtime.live_repo.list_allocation_targets() == before_targets
+    profile_path.write_text(original_profile, encoding="utf-8")
+
+
+async def test_loop1_review_regressions_control_chars_custom_case_rebal_reload_and_drift_bands(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+
+    runtime.live_repo.upsert_fx_rate("2026-11-27", "EUR", "USD", 1.10, "test")
+    runtime.live_repo.upsert_institution(
+        {"id": "b1", "name": "Demo Broker", "connector_type": "ibkr_flex", "country_group": "US"}
+    )
+    runtime.live_repo.upsert_account(
+        {
+            "id": "b1_tax",
+            "institution_id": "b1",
+            "name": "Taxable",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 0.0,
+        }
+    )
+    runtime.live_repo.upsert_holding(
+        {
+            "account_id": "b1_tax",
+            "as_of_date": "2026-11-27",
+            "ticker": "ACME",
+            "normalized_ticker": "ACME",
+            "name": "Acme Corp",
+            "asset_category": "US Equity",
+            "currency": "USD",
+            "quantity": 100.0,
+            "cost_basis_local": 9_000.0,
+            "market_price_local": 100.0,
+            "market_value_local": 10_000.0,
+            "market_value_usd": 10_000.0,
+            "market_value_eur": 9_090.91,
+            "source": "test",
+        }
+    )
+
+    # 1. Control chars rejected BEFORE .strip() on ticker and preferred_ticker (e.g. trailing newline or tab)
+    for bad_ticker in ("VOO\n", "\tVOO", "VOO\r\n", "VO\x00O"):
+        with pytest.raises(Exception, match="control"):
+            await mcp.call_tool("app_set_ticker_category", {"ticker": bad_ticker, "category": "S&P 500"})
+        with pytest.raises(Exception, match="control"):
+            await mcp.call_tool(
+                "app_import_ticker_categories",
+                {"mappings": [{"ticker": bad_ticker, "category": "S&P 500"}]},
+            )
+        with pytest.raises(Exception, match="control"):
+            await mcp.call_tool(
+                "app_save_profile_settings",
+                {
+                    "section": "allocation_targets",
+                    "payload": {
+                        "targets": [
+                            {"category": "S&P 500", "target_pct": 100.0, "preferred_ticker": bad_ticker}
+                        ]
+                    },
+                },
+            )
+
+    # 2. Custom category case-consistency across app_set_ticker_category -> app_import_ticker_categories
+    await mcp.call_tool("app_set_ticker_category", {"ticker": "ACME", "category": "Core Innovators"})
+    imp = (
+        await mcp.call_tool(
+            "app_import_ticker_categories",
+            {"raw_text": "SYNTH1,core innovators\n"},
+        )
+    ).structured_content
+    by_sym = {m["normalized_ticker"]: m["category"] for m in imp["ticker_categories"]}
+    assert by_sym["ACME"] == "Core Innovators"
+    assert by_sym["SYNTH1"] == "Core Innovators"
+
+    # 3. open_financial_dashboard(tab="overview") includes ticker_categories and available_categories
+    dash_ov = (await mcp.call_tool("open_financial_dashboard", {"tab": "overview"})).structured_content
+    assert any(m["normalized_ticker"] == "ACME" for m in dash_ov["ticker_categories"])
+    assert "Core Innovators" in dash_ov["available_categories"]
+
+    # 4. app_save_profile_settings preserves custom drift bands and 0% targets (has_target=True) and clears cleanly
+    saved = (
+        await mcp.call_tool(
+            "app_save_profile_settings",
+            {
+                "section": "allocation_targets",
+                "payload": {
+                    "targets": [
+                        {
+                            "category": "S&P 500",
+                            "target_pct": 100.0,
+                            "drift_band_abs_pct": 1.25,
+                            "drift_band_rel_pct": 12.5,
+                            "preferred_ticker": "VOO",
+                        },
+                        {
+                            "category": "Tech",
+                            "target_pct": 0.0,
+                            "drift_band_abs_pct": 3.5,
+                            "drift_band_rel_pct": 30.0,
+                            "preferred_ticker": "QQQ",
+                        },
+                    ]
+                },
+            },
+        )
+    ).structured_content
+    cats = {c["category"]: c for c in saved["rebalancing"]["categories"]}
+    assert cats["S&P 500"]["has_target"] is True
+    assert cats["S&P 500"]["drift_band_abs_pct"] == pytest.approx(1.25)
+    assert cats["S&P 500"]["drift_band_rel_pct"] == pytest.approx(12.5)
+    assert cats["Tech"]["has_target"] is True
+    assert cats["Tech"]["target_pct"] == 0.0
+    assert cats["Tech"]["drift_band_abs_pct"] == pytest.approx(3.5)
+    assert cats["Core Innovators"]["has_target"] is False
+
+    # 5. analyze_rebalancing reloads externally edited profile.yaml before computing plan
+    profile_path = tmp_path / "profile.yaml"
+    raw_yaml = profile_path.read_text(encoding="utf-8")
+    profile_path.write_text(raw_yaml.replace("target_pct: 100.0", "target_pct: 85.0", 1), encoding="utf-8")
+    rebal = (await mcp.call_tool("analyze_rebalancing", {})).structured_content
+    rebal_cats = {c["category"]: c for c in rebal["categories"]}
+    assert rebal_cats["S&P 500"]["target_pct"] == pytest.approx(85.0)
+
+    # 6. Clearing targets with targets=[] empties BOTH profile.yaml and SQLite (live and demo modes)
+    cleared = (
+        await mcp.call_tool(
+            "app_save_profile_settings",
+            {"section": "allocation_targets", "payload": {"targets": []}},
+        )
+    ).structured_content
+    assert cleared["status"] == "saved"
+    assert runtime.live_repo.list_allocation_targets() == []
+    assert runtime.live_profile.allocation_targets == []
+
+    await mcp.call_tool("load_demo_data", {"reset": True})
+    assert len(runtime.repo.list_allocation_targets()) > 0
+    await mcp.call_tool(
+        "app_save_profile_settings",
+        {"section": "allocation_targets", "payload": {"targets": []}},
+    )
+    assert runtime.repo.list_allocation_targets() == []
+    assert runtime.profile.allocation_targets == []
+
+
+async def test_loop2_review_regressions_intra_batch_custom_case_and_bootstrap_precheck(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+
+    # 1. Intra-batch custom category case consistency across raw_text, mappings, and combined batches
+    res_raw = (
+        await mcp.call_tool(
+            "app_import_ticker_categories",
+            {"raw_text": "SYNTH1,Alpha Compounders\nSYNTH2,alpha compounders\n"},
+        )
+    ).structured_content
+    map_raw = {m["normalized_ticker"]: m["category"] for m in res_raw["ticker_categories"]}
+    assert map_raw["SYNTH1"] == "Alpha Compounders"
+    assert map_raw["SYNTH2"] == "Alpha Compounders"
+
+    res_map = (
+        await mcp.call_tool(
+            "app_import_ticker_categories",
+            {
+                "mappings": [
+                    {"ticker": "SYNTH3", "category": "Beta Leaders"},
+                    {"ticker": "SYNTH4", "category": "beta leaders"},
+                ]
+            },
+        )
+    ).structured_content
+    map_struct = {m["normalized_ticker"]: m["category"] for m in res_map["ticker_categories"]}
+    assert map_struct["SYNTH3"] == "Beta Leaders"
+    assert map_struct["SYNTH4"] == "Beta Leaders"
+
+    res_mix = (
+        await mcp.call_tool(
+            "app_import_ticker_categories",
+            {
+                "raw_text": "SYNTH5,Gamma Theme\n",
+                "mappings": [{"ticker": "SYNTH6", "category": "gamma theme"}],
+            },
+        )
+    ).structured_content
+    map_mix = {m["normalized_ticker"]: m["category"] for m in res_mix["ticker_categories"]}
+    assert map_mix["SYNTH5"] == "Gamma Theme"
+    assert map_mix["SYNTH6"] == "Gamma Theme"
+
+    # 2. import_sheets_bootstrap pre-validates confinement/readability of ALL paths before mutating profile.yaml or SQLite
+    rebal_valid = runtime.imports_dir / "rebal_precheck.json"
+    rebal_valid.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["Tech", "100%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    outside_setup = tmp_path / "outside_precheck_setup.json"
+    outside_setup.write_text('{"values": [["Ticker", "Category"], ["VOO", "S&P 500"]]}', encoding="utf-8")
+    corrupt_nw = runtime.imports_dir / "corrupt_nw.json"
+    corrupt_nw.write_text("{not valid json", encoding="utf-8")
+    missing_tmoap = runtime.imports_dir / "does_not_exist.json"
+    null_values_setup = runtime.imports_dir / "null_values_setup.json"
+    null_values_setup.write_text('{"values": null}', encoding="utf-8")
+    int_values_setup = runtime.imports_dir / "int_values_setup.json"
+    int_values_setup.write_text('{"values": 123}', encoding="utf-8")
+    str_values_setup = runtime.imports_dir / "str_values_setup.json"
+    str_values_setup.write_text('{"values": "abc"}', encoding="utf-8")
+
+    profile_path = tmp_path / "profile.yaml"
+    orig_profile_text = profile_path.read_text(encoding="utf-8")
+    orig_db_targets = runtime.live_repo.list_allocation_targets()
+    orig_profile_targets = [t.model_dump() for t in runtime.live_profile.allocation_targets]
+
+    for bad_call in (
+        {"rebalancing_json_path": str(rebal_valid), "setup_json_path": str(outside_setup)},
+        {"rebalancing_json_path": str(rebal_valid), "net_worth_json_path": str(corrupt_nw)},
+        {"rebalancing_json_path": str(rebal_valid), "tmoap_json_path": str(missing_tmoap)},
+        {"rebalancing_json_path": str(rebal_valid), "setup_json_path": str(null_values_setup)},
+        {"rebalancing_json_path": str(rebal_valid), "setup_json_path": str(int_values_setup)},
+        {"rebalancing_json_path": str(rebal_valid), "setup_json_path": str(str_values_setup)},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("import_sheets_bootstrap", bad_call)
+        assert runtime.live_repo.list_allocation_targets() == orig_db_targets
+        assert [t.model_dump() for t in runtime.live_profile.allocation_targets] == orig_profile_targets
+        assert profile_path.read_text(encoding="utf-8") == orig_profile_text
+
+
+async def test_import_sheets_bootstrap_row_warnings_targets_last_and_demo_source_categories(tmp_path: Path) -> None:
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    profile_path = tmp_path / "profile.yaml"
+
+    # 1. Invalid `Uncategorized: 2%` row in rebalancing.json is skipped with a warning without aborting bootstrap
+    rebal_with_bad_row = runtime.imports_dir / "rebal_with_uncat.json"
+    rebal_with_bad_row.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["S&P 500", "60%"],
+                    ["Uncategorized", "2%"],
+                    ["US Fixed Income", "40%"],
+                    ["Total", "102%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    warn_res = (
+        await mcp.call_tool("import_sheets_bootstrap", {"rebalancing_json_path": str(rebal_with_bad_row)})
+    ).structured_content
+    assert warn_res["status"] == "ok"
+    assert warn_res["targets_imported"] == 2
+    assert warn_res["rebalancing_targets"]["targets_imported"] == 2
+    assert any("Uncategorized" in w for w in warn_res["warnings"])
+    assert any("Uncategorized" in w for w in warn_res["rebalancing_warnings"])
+    assert [t["category"] for t in runtime.live_repo.list_allocation_targets()] == ["S&P 500", "US Fixed Income"]
+    assert [t.category for t in runtime.live_profile.allocation_targets] == ["S&P 500", "US Fixed Income"]
+
+    # 2. Targets commit LAST: valid rebalancing.json paired with valid-JSON-but-malformed holdings/net_worth
+    #    leaves existing allocation_targets untouched in BOTH profile.yaml and SQLite!
+    orig_profile_text = profile_path.read_text(encoding="utf-8")
+    orig_db_targets = runtime.live_repo.list_allocation_targets()
+    orig_profile_targets = [t.model_dump() for t in runtime.live_profile.allocation_targets]
+
+    rebal_new = runtime.imports_dir / "rebal_new.json"
+    rebal_new.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["Tech", "100%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    malformed_tmoap = runtime.imports_dir / "malformed_tmoap.json"
+    malformed_tmoap.write_text(
+        json.dumps({"values": [["WrongHeader1", "WrongHeader2"], ["VOO", "10"]]}),
+        encoding="utf-8",
+    )
+    malformed_nw = runtime.imports_dir / "malformed_nw.json"
+    malformed_nw.write_text(
+        json.dumps({"values": [["NotDate", "NotTotal"], ["2026-01-01", "100"]]}),
+        encoding="utf-8",
+    )
+
+    for bad_combo in (
+        {"rebalancing_json_path": str(rebal_new), "tmoap_json_path": str(malformed_tmoap)},
+        {"rebalancing_json_path": str(rebal_new), "net_worth_json_path": str(malformed_nw)},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("import_sheets_bootstrap", bad_combo)
+        assert runtime.live_repo.list_allocation_targets() == orig_db_targets
+        assert [t.model_dump() for t in runtime.live_profile.allocation_targets] == orig_profile_targets
+        assert profile_path.read_text(encoding="utf-8") == orig_profile_text
+
+    # 3. Corrupt profile.yaml fails fast BEFORE net_worth_json_path mutates SQLite
+    valid_nw = runtime.imports_dir / "valid_nw.json"
+    valid_nw.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Date", "Total USD", "Total EUR", "USD/EUR", "Stock Brokers", "Cash"],
+                    ["2026-01-31", "100000", "90909", "1.10", "80000", "20000"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    before_snaps = runtime.live_repo.list_net_worth_snapshots()
+    profile_path.write_text(":::corrupt yaml:: [", encoding="utf-8")
+    with pytest.raises(Exception, match="invalid or empty"):
+        await mcp.call_tool(
+            "import_sheets_bootstrap",
+            {"rebalancing_json_path": str(rebal_new), "net_worth_json_path": str(valid_nw)},
+        )
+    assert runtime.live_repo.list_net_worth_snapshots() == before_snaps
+    assert runtime.live_repo.list_allocation_targets() == orig_db_targets
+    profile_path.write_text(orig_profile_text, encoding="utf-8")
+
+    # 4. Demo mode keeps its explicit 6 targets (in both demo_ledger.db and fresh-attach demo_profile)
+    #    and preserves demo holdings' explicit source_category across Auto-Categorize!
+    await mcp.call_tool("load_demo_data", {"reset": True})
+    expected_demo_targets = {
+        "S&P 500": 30.0,
+        "US Fixed Income": 15.0,
+        "International Equity": 20.0,
+        "European Equity": 15.0,
+        "Growth": 10.0,
+        "REIT": 10.0,
+    }
+    assert {t["category"]: t["target_pct"] for t in runtime.repo.list_allocation_targets()} == expected_demo_targets
+    assert {t.category: t.target_pct for t in runtime.profile.allocation_targets} == expected_demo_targets
+
+    demo_reclass = (await mcp.call_tool("app_reclassify_holdings", {})).structured_content
+    assert demo_reclass["updated_count"] == 0
+    demo_holdings = {h["normalized_ticker"]: h["asset_category"] for h in runtime.repo.list_latest_holdings()}
+    assert demo_holdings["ACME"] == "Growth"
+    assert demo_holdings["QQQ"] == "Growth"
+    assert demo_holdings["AGGH"] == "US Fixed Income"
+
+    # Fresh server attaching to already-seeded demo_ledger.db keeps the 6 demo profile targets too
+    mcp2, runtime2 = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+    assert {t.category: t.target_pct for t in runtime2.profile.allocation_targets} == expected_demo_targets
+
+    # 5. All-invalid rebalancing_json_path (0 valid targets + warnings) preserves existing live targets untouched
+    await mcp.call_tool("switch_data_mode", {"mode": "live"})
+    before_all_bad_db = runtime.live_repo.list_allocation_targets()
+    before_all_bad_profile = [t.model_dump() for t in runtime.live_profile.allocation_targets]
+    before_all_bad_yaml = profile_path.read_text(encoding="utf-8")
+
+    rebal_all_invalid = runtime.imports_dir / "rebal_all_invalid.json"
+    rebal_all_invalid.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["Uncategorized", "100%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    all_bad_res = (
+        await mcp.call_tool("import_sheets_bootstrap", {"rebalancing_json_path": str(rebal_all_invalid)})
+    ).structured_content
+    assert all_bad_res["status"] == "ok"
+    assert all_bad_res["targets_imported"] == 0
+    assert all_bad_res["rebalancing_targets"]["targets_imported"] == 0
+    assert any("Uncategorized" in w for w in all_bad_res["warnings"])
+    assert any("Uncategorized" in w for w in all_bad_res["rebalancing_warnings"])
+    assert runtime.live_repo.list_allocation_targets() == before_all_bad_db
+    assert [t.model_dump() for t in runtime.live_profile.allocation_targets] == before_all_bad_profile
+    assert profile_path.read_text(encoding="utf-8") == before_all_bad_yaml
+
+    # 6. Post-setup/tmoap custom-category target re-canonicalization matches setup's custom label casing
+    setup_custom = runtime.imports_dir / "setup_custom_case.json"
+    setup_custom.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Ticker", "Currency", "Category"],
+                    ["SYNTH1", "USD", "Core Compounders"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rebal_custom = runtime.imports_dir / "rebal_custom_case.json"
+    rebal_custom.write_text(
+        json.dumps(
+            {
+                "values": [
+                    ["Investment Category", "Target Asset Allocation"],
+                    ["S&P 500", "80%"],
+                    ["core compounders", "20%"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    custom_res = (
+        await mcp.call_tool(
+            "import_sheets_bootstrap",
+            {"setup_json_path": str(setup_custom), "rebalancing_json_path": str(rebal_custom)},
+        )
+    ).structured_content
+    assert custom_res["status"] == "ok"
+    assert custom_res["targets_imported"] == 2
+    assert {t["category"] for t in runtime.live_repo.list_allocation_targets()} == {"S&P 500", "Core Compounders"}
+    assert [t.category for t in runtime.live_profile.allocation_targets] == ["S&P 500", "Core Compounders"]
+    assert "Core Compounders" in profile_path.read_text(encoding="utf-8")

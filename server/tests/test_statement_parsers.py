@@ -140,6 +140,7 @@ def test_ofx_investment_and_credit_card_statements_parse_atomically(tmp_path: Pa
     holdings = repo.list_latest_holdings()
     assert len(holdings) == 1
     assert holdings[0]["normalized_ticker"] == "VTI"
+    assert holdings[0]["asset_category"] == "US Equity"
     assert holdings[0]["quantity"] == 50.0
     assert holdings[0]["market_value_usd"] == 14500.0
 
@@ -206,6 +207,9 @@ def test_broker_csv_profiles_trowe_vanguard_and_clicktrade_eu(tmp_path: Path) ->
 
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
     assert set(by_ticker.keys()) == {"TRBCX", "VFIAX", "ANA.MC"}
+    assert by_ticker["TRBCX"]["asset_category"] == "Growth"
+    assert by_ticker["VFIAX"]["asset_category"] == "S&P 500"
+    assert by_ticker["ANA.MC"]["asset_category"] == "European Equity"
     assert by_ticker["TRBCX"]["market_value_usd"] == 22292.50
     assert by_ticker["VFIAX"]["account_id"] == "vanguard_6655"  # Masked!
     assert by_ticker["ANA.MC"]["currency"] == "EUR"
@@ -322,8 +326,7 @@ def test_schwab_positions_and_transactions_csv_parse_with_cash_and_zero_spend_po
     assert set(by_ticker.keys()) == {"VOO", "BND"}
     assert by_ticker["VOO"]["account_id"] == "schwab_demo_trust_912"
     assert by_ticker["VOO"]["as_of_date"] == "2026-12-05"
-    # Generic "ETFs & Closed End Funds" must stay Uncategorized (never mislabeled S&P 500 for bond/intl ETFs)
-    assert by_ticker["VOO"]["asset_category"] == "Uncategorized"
+    assert by_ticker["VOO"]["asset_category"] == "S&P 500"
     assert by_ticker["VOO"]["cost_basis_local"] == 40000.0
     assert by_ticker["BND"]["asset_category"] == "US Fixed Income"
 
@@ -755,9 +758,9 @@ def test_pr19_review_regressions_cash_nonzero_qty_legacy_zero_bal_and_same_tail_
     assert accounts["schwab_roth_ira_912"]["tax_bucket"] == "tax_free"
     assert accounts["schwab_roth_ira_912"]["balance_local"] == 125.0
 
-    # 4. VXUS stays Uncategorized (not S&P 500), SWVXX stays Cash
+    # 4. VXUS infers International Equity via asset_classification; SWVXX stays Cash
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
-    assert by_ticker["VXUS"]["asset_category"] == "Uncategorized"
+    assert by_ticker["VXUS"]["asset_category"] == "International Equity"
     assert by_ticker["SWVXX"]["asset_category"] == "Cash"
 
     # 5. Forcing a Roth IRA export onto an existing non-placeholder taxable account_id emits a conflict warning
@@ -1411,9 +1414,9 @@ def test_schwab_csv_institution_auto_attachment_locks_and_ambiguity_fallback(tmp
     assert "Roth IRA" in acct["name"]
     assert acct["balance_local"] == 350.0
 
-    # PR #19 conservative category mapping preserved
+    # Schwab CSV positions classify accurately via asset_classification
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
-    assert by_ticker["VOO"]["asset_category"] == "Uncategorized"
+    assert by_ticker["VOO"]["asset_category"] == "S&P 500"
     assert by_ticker["BND"]["asset_category"] == "US Fixed Income"
 
     # 3. User locks account_type + institution on a placeholder-named account -> re-import MUST NOT overwrite locks!
@@ -1707,6 +1710,175 @@ def test_auto_attached_ofx_and_csv_accounts_survive_sync_deactivation_and_reset_
     assert reset_eb["origin_institution_id"] == "statement_imports"
 
 
+def test_schwab_csv_generic_csv_and_ofx_classification_with_override_protection(tmp_path: Path) -> None:
+    """Schwab CSV, generic broker CSV, and OFX POS* containers classify via infer_asset_category and honor overrides."""
+    repo = LedgerRepository(tmp_path / "stmt_cats.db")
+    repo.upsert_fx_rate("2026-12-05", "EUR", "USD", 1.08, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    # 1. Schwab Positions CSV across diverse Asset Types & tickers
+    schwab_csv = imports / "Schwab_Multi_Positions_2026-12-05.csv"
+    schwab_csv.write_text(
+        '"Positions for account Demo Trust ...555 as of 04:00 PM ET, 2026/12/05"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"VOO","VANGUARD S&P 500 ETF","10","500.00","$5,000.00","$4,000.00","ETFs & Closed End Funds"\n'
+        '"SCYB","SCHWAB HIGH YIELD BOND ETF","40","25.00","$1,000.00","$980.00","Fixed Income"\n'
+        '"SCHG","SCHWAB U.S. LARGE-CAP GROWTH ETF","30","30.00","$900.00","$800.00","ETFs & Closed End Funds"\n'
+        '"SLYG","SPDR S&P 600 SMALL CAP GROWTH ETF","10","90.00","$900.00","$850.00","ETFs & Closed End Funds"\n'
+        '"VXUS","VANGUARD TOTAL INTL STOCK ETF","20","60.00","$1,200.00","$1,100.00","ETFs & Closed End Funds"\n'
+        '"SWVXX","SCHWAB VALUE ADVANTAGE MONEY FUND","1000","1.00","$1,000.00","$1,000.00","Cash and Money Market"\n'
+        '"VBR","VANGUARD SMALL-CAP VALUE ETF","5","200.00","$1,000.00","$900.00","ETFs & Closed End Funds"\n'
+        '"VTWO","VANGUARD RUSSELL 2000 ETF","10","85.00","$850.00","$800.00","ETFs & Closed End Funds"\n'
+        '"QQQ","INVESCO QQQ TRUST","2","500.00","$1,000.00","$900.00","ETFs & Closed End Funds"\n'
+        '"XLE","ENERGY SELECT SECTOR SPDR","10","90.00","$900.00","$850.00","ETFs & Closed End Funds"\n'
+        '"PG","PROCTER & GAMBLE CO","5","170.00","$850.00","$750.00","Equity"\n'
+        '"ARKK","ARK INNOVATION ETF","10","60.00","$600.00","$550.00","ETFs & Closed End Funds"\n',
+        encoding="utf-8",
+    )
+
+    # 2. Generic Broker CSV: explicit user category is preserved; blank/generic categories infer cleanly
+    generic_csv = imports / "generic_positions.csv"
+    generic_csv.write_text(
+        "Ticker,Description,Quantity,Price,Market Value,Category\n"
+        "MSFT,MICROSOFT CORP,5,400.00,2000.00,Core Custom\n"
+        "VNQ,VANGUARD REAL ESTATE ETF,10,90.00,900.00,\n"
+        "VGK,VANGUARD FTSE EUROPE ETF,10,70.00,700.00,ETF\n"
+        "FDLXX,FIDELITY TREASURY ONLY,200,1.00,200.00,Cash  and  Money  Market\n"
+        "912828ZZ0,DEMO BOND NOTE,5,100.00,500.00,Fixed  Income\n"
+        "SPY270115C600,SPY CALL,1,300.00,300.00,OPTIONS\n",
+        encoding="utf-8",
+    )
+
+    # 3. OFX XML with POSSTOCK, POSMF, POSDEBT, POSOPT containers
+    ofx_multi = imports / "multi_pos.ofx"
+    ofx_multi.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<OFX>\n"
+        "  <INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS>\n"
+        "    <DTASOF>20261205</DTASOF><CURDEF>USD</CURDEF>\n"
+        "    <INVACCTFROM><ACCTID>99994444</ACCTID></INVACCTFROM>\n"
+        "    <INVPOSLIST>\n"
+        "      <POSSTOCK><INVPOS><SECID><UNIQUEID>STK_AAPL</UNIQUEID></SECID><UNITS>5</UNITS><UNITPRICE>230</UNITPRICE><MKTVAL>1150</MKTVAL></INVPOS></POSSTOCK>\n"
+        "      <POSMF><INVPOS><SECID><UNIQUEID>MF_UNMAPPED</UNIQUEID></SECID><UNITS>20</UNITS><UNITPRICE>50</UNITPRICE><MKTVAL>1000</MKTVAL></INVPOS></POSMF>\n"
+        "      <POSDEBT><INVPOS><SECID><UNIQUEID>DEBT_UST</UNIQUEID></SECID><UNITS>10</UNITS><UNITPRICE>100</UNITPRICE><MKTVAL>1000</MKTVAL></INVPOS></POSDEBT>\n"
+        "      <POSOPT><INVPOS><SECID><UNIQUEID>OPT_CALL</UNIQUEID></SECID><UNITS>1</UNITS><UNITPRICE>500</UNITPRICE><MKTVAL>500</MKTVAL></INVPOS></POSOPT>\n"
+        "    </INVPOSLIST>\n"
+        "  </INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1>\n"
+        "  <SECLISTMSGSRSV1><SECLIST>\n"
+        "    <STOCKINFO><SECINFO><SECID><UNIQUEID>STK_AAPL</UNIQUEID></SECID><SECNAME>APPLE INC</SECNAME><TICKER>AAPL</TICKER></SECINFO></STOCKINFO>\n"
+        "    <MFINFO><SECINFO><SECID><UNIQUEID>MF_UNMAPPED</UNIQUEID></SECID><SECNAME>DEMO SPECIALTY FUND</SECNAME><TICKER>XUNMF</TICKER></SECINFO></MFINFO>\n"
+        "    <DEBTINFO><SECINFO><SECID><UNIQUEID>DEBT_UST</UNIQUEID></SECID><SECNAME>DEMO NOTE 2029</SECNAME><TICKER>912828XY9</TICKER></SECINFO></DEBTINFO>\n"
+        "    <OPTINFO><SECINFO><SECID><UNIQUEID>OPT_CALL</UNIQUEID></SECID><SECNAME>AAPL CALL</SECNAME><TICKER>AAPL270115C250</TICKER></SECINFO></OPTINFO>\n"
+        "  </SECLIST></SECLISTMSGSRSV1>\n"
+        "</OFX>\n",
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(schwab_csv), "filename": schwab_csv.name},
+            {"local_path": str(generic_csv), "filename": generic_csv.name, "account_id": "gen_broker"},
+            {"local_path": str(ofx_multi), "filename": ofx_multi.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 3
+    assert res["errors"] == []
+
+    by_t = {h["normalized_ticker"]: h["asset_category"] for h in repo.list_latest_holdings()}
+    assert by_t["VOO"] == "S&P 500"
+    assert by_t["SCYB"] == "US Fixed Income"
+    assert by_t["SCHG"] == "Growth"
+    assert by_t["SLYG"] == "Growth"
+    assert by_t["VXUS"] == "International Equity"
+    assert by_t["SWVXX"] == "Cash"
+    assert by_t["VBR"] == "Value"
+    assert by_t["VTWO"] == "Small Cap"
+    assert by_t["QQQ"] == "Tech"
+    assert by_t["XLE"] == "Energy"
+    assert by_t["PG"] == "US Equity"
+    assert by_t["ARKK"] == "Uncategorized"
+    assert by_t["MSFT"] == "Core Custom"
+    assert by_t["VNQ"] == "REIT"
+    assert by_t["VGK"] == "European Equity"
+    assert by_t["AAPL"] == "US Equity"
+    assert by_t["XUNMF"] == "Uncategorized"
+    assert by_t["912828XY9"] == "US Fixed Income"
+    assert by_t["AAPL270115C250"] == "Options"
+
+    # Override PG -> "Dividend Core" and re-import newer Schwab CSV -> override MUST survive re-import!
+    repo.set_ticker_category("PG", "Dividend Core")
+    schwab_csv_next = imports / "Schwab_Multi_Positions_2026-12-06.csv"
+    schwab_csv_next.write_text(
+        '"Positions for account Demo Trust ...555 as of 04:00 PM ET, 2026/12/06"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"PG","PROCTER & GAMBLE CO","5","172.00","$860.00","$750.00","Equity"\n',
+        encoding="utf-8",
+    )
+    res2 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(schwab_csv_next), "filename": schwab_csv_next.name}],
+        allowed_root=imports,
+    )
+    assert res2["parsed"] == 1
+    pg_after = next(h for h in repo.list_latest_holdings() if h["normalized_ticker"] == "PG")
+    assert pg_after["asset_category"] == "Dividend Core"
+    assert pg_after["as_of_date"] == "2026-12-06"
+    assert pg_after["raw_asset_class"] == "EQUITY"
+
+    # PR #24 Comments #3 & #4: Schwab CSV, generic CSV, and OFX persist raw_asset_class/source_category
+    # so Auto-Categorize & Reset-to-Auto preserve custom CSV categories, bond CUSIPs, options, and unlisted MMFs!
+    schwab_mmf_csv = imports / "Schwab_MMF_Positions_2026-12-07.csv"
+    schwab_mmf_csv.write_text(
+        '"Positions for account Demo Trust ...555 as of 04:00 PM ET, 2026/12/07"\n\n'
+        '"Symbol","Description","Qty (Quantity)","Price","Mkt Val (Market Value)","Cost Basis","Asset Type"\n'
+        '"SNVXX","SCHWAB VALUE ADVANTAGE","500","1.00","$500.00","$500.00","Cash and Money Market"\n',
+        encoding="utf-8",
+    )
+    res3 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(schwab_mmf_csv), "filename": schwab_mmf_csv.name}],
+        allowed_root=imports,
+    )
+    assert res3["parsed"] == 1
+
+    latest_rows = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert latest_rows["SNVXX"]["raw_asset_class"] == "CASH"
+    assert latest_rows["MSFT"]["source_category"] == "Core Custom"
+    assert latest_rows["VGK"]["raw_asset_class"] == "ETF"
+    assert latest_rows["FDLXX"]["asset_category"] == "Cash"
+    assert latest_rows["FDLXX"]["raw_asset_class"] == "CASH AND MONEY MARKET"
+    assert latest_rows["FDLXX"]["source_category"] is None
+    assert latest_rows["912828ZZ0"]["asset_category"] == "US Fixed Income"
+    assert latest_rows["912828ZZ0"]["raw_asset_class"] == "FIXED INCOME"
+    assert latest_rows["912828ZZ0"]["source_category"] is None
+    assert latest_rows["SPY270115C600"]["asset_category"] == "Options"
+    assert latest_rows["SPY270115C600"]["raw_asset_class"] == "OPTIONS"
+    assert latest_rows["SPY270115C600"]["source_category"] is None
+    assert latest_rows["912828XY9"]["raw_asset_class"] == "BOND"
+    assert latest_rows["AAPL270115C250"]["raw_asset_class"] == "OPT"
+    assert latest_rows["XUNMF"]["raw_asset_class"] == "MUTUAL_FUND"
+
+    # Auto-Categorize preserves generic CSV custom category, unlisted MMF, OFX bond CUSIP, OFX option, and unmapped MF
+    reclass = repo.reclassify_unlocked_holdings()
+    assert reclass["updated_count"] == 0
+
+    # Override -> Reset-to-Auto restores exact source category / raw asset class for each!
+    repo.set_ticker_category("MSFT", "Tech")
+    repo.set_ticker_category("SNVXX", "US Fixed Income")
+    repo.set_ticker_category("912828XY9", "Cash")
+    repo.set_ticker_category("AAPL270115C250", "Tech")
+    assert repo.delete_ticker_category("MSFT", reclassify=True)["new_category"] == "Core Custom"
+    assert repo.delete_ticker_category("SNVXX", reclassify=True)["new_category"] == "Cash"
+    assert repo.delete_ticker_category("912828XY9", reclassify=True)["new_category"] == "US Fixed Income"
+    assert repo.delete_ticker_category("AAPL270115C250", reclassify=True)["new_category"] == "Options"
+
+
 def _build_synthetic_xlsx(
     path: Path,
     sheets: list[tuple[str, list[list[tuple[str, str, str] | str]]]],
@@ -1740,7 +1912,7 @@ def _build_synthetic_xlsx(
         return out
 
     sheet_xmls: list[tuple[str, str]] = []
-    for sheet_idx, (sheet_name, rows) in enumerate(sheets, start=1):
+    for _sheet_idx, (sheet_name, rows) in enumerate(sheets, start=1):
         row_xml_parts: list[str] = []
         for r_idx, row in enumerate(rows, start=1):
             cell_parts: list[str] = []
@@ -2023,7 +2195,9 @@ def test_clicktrade_positions_csv_audit_xlsx_and_transactions_xlsx_end_to_end(tm
     assert holdings["AAPL"]["market_price_local"] == 220.00
     assert holdings["AAPL"]["market_value_local"] == 2200.00
     assert holdings["AAPL"]["cost_basis_local"] == 1510.00
-    assert holdings["AAPL"]["asset_category"] == "Single Stock"
+    assert holdings["AAPL"]["asset_category"] == "US Equity"
+    assert holdings["AAPL"]["raw_asset_class"] == "STK"
+    assert holdings["ANA.MC"]["raw_asset_class"] == "STK"
 
     # Transactions parsed accurately with PII stripped and reversal preserved
     txs = [t for t in repo.list_transactions() if t["account_id"] == "clicktrade_9888"]
@@ -2201,8 +2375,6 @@ def test_clicktrade_xlsx_security_guards_and_unrecognized_fallback(tmp_path: Pat
 
 
 def test_clicktrade_loop1_regressions_english_csv_generic_usd_and_multiacct_xlsx(tmp_path: Path) -> None:
-    import zipfile
-
     repo = LedgerRepository(tmp_path / "ct_loop1.db")
     repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
     repo.upsert_institution(
@@ -2353,6 +2525,11 @@ def test_clicktrade_loop1_regressions_english_csv_generic_usd_and_multiacct_xlsx
     assert all_holdings[("clicktrade_9888", "ZPX")]["currency"] == "EUR"
     assert all_holdings[("clicktrade_9888", "ZPX")]["market_value_local"] == 900.00
     assert all_holdings[("clicktrade_9888", "ZPX")]["cost_basis_local"] == 850.00
+    assert all_holdings[("clicktrade_9888", "ZPX")]["asset_category"] == "US Equity"
+    # Explicit US MIC (`ZPX:xnas`) valued in EUR fallback must stay "US Equity" across Auto-Categorize & Reset-to-Auto
+    assert repo.reclassify_unlocked_holdings()["updated_count"] == 0
+    repo.set_ticker_category("ZPX", "Tech")
+    assert repo.delete_ticker_category("ZPX", reclassify=True)["new_category"] == "US Equity"
     # Rounded "25.000 EUR" comma CSV used qty * price = 25000.00 (NOT 25.00!)
     assert all_holdings[("clicktrade_9888", "SAN.MC")]["market_value_local"] == 25000.00
 
@@ -2815,19 +2992,24 @@ def test_clicktrade_loop3_regressions_options_bonds_cash_placeholder_and_xlsx_nu
     assert eopt["market_value_local"] == 1000.00
     assert eopt["cost_basis_local"] == 700.00
     assert abs(eopt["market_price_local"] - 500.0) < 1e-6
+    assert eopt["raw_asset_class"] == "OPT"
+    assert eopt["source_category"] is None
 
     ebond = by_key[("clicktrade_9888", "EBOND.DE")]
     assert ebond["market_value_local"] == 9850.00
     assert ebond["cost_basis_local"] == 9700.00
     assert abs(ebond["market_price_local"] - 0.985) < 1e-6
+    assert ebond["raw_asset_class"] == "BOND"
 
     ubond = by_key[("clicktrade_9888", "UBOND")]
     assert ubond["currency"] == "EUR"
     assert ubond["market_value_local"] == 8954.55
     assert ubond["cost_basis_local"] == 8800.00
     assert abs(ubond["market_price_local"] - 0.895455) < 1e-6
+    assert ubond["raw_asset_class"] == "BOND"
 
     # Carrying forward unquoted bonds during MarketDataConnector.sync() MUST preserve ~9,850 and ~8,954.55 (NOT 985,000!)
+    # AND preserve raw_asset_class so Reset-to-Auto restores Options / US Fixed Income cleanly.
     md = MarketDataConnector(
         benchmarks=[],
         price_fetcher=lambda sym: 1.10 if sym == "EURUSD=X" else (21.0 if sym == "ANA.MC" else None),
@@ -2836,6 +3018,12 @@ def test_clicktrade_loop3_regressions_options_bonds_cash_placeholder_and_xlsx_nu
     after_md = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
     assert abs(after_md[("clicktrade_9888", "EBOND.DE")]["market_value_local"] - 9850.00) < 0.05
     assert abs(after_md[("clicktrade_9888", "UBOND")]["market_value_local"] - 8954.55) < 0.05
+    assert after_md[("clicktrade_9888", "EOPT.MC")]["raw_asset_class"] == "OPT"
+    assert after_md[("clicktrade_9888", "EBOND.DE")]["raw_asset_class"] == "BOND"
+    repo.set_ticker_category("EOPT.MC", "Tech")
+    repo.set_ticker_category("EBOND.DE", "Cash")
+    assert repo.delete_ticker_category("EOPT.MC", reclassify=True)["new_category"] == "Options"
+    assert repo.delete_ticker_category("EBOND.DE", reclassify=True)["new_category"] == "US Fixed Income"
 
     # Standalone space-separated USD sub-account got USD account currency
     sub_usd = repo.get_account("clicktrade_9888_usd")
@@ -3850,6 +4038,7 @@ async def test_property_statement_edge_cases_isolation_dedup_and_reviewed_commit
         manifest=[{"local_path": str(savings_csv), "filename": savings_csv.name}],
         allowed_root=imports,
     )
+    assert res_sav["errors"] == []
     # Not parsed as mortgage_csv!
     docs_by_name = {d["filename"]: d for d in repo.list_ingested_documents(limit=50)}
     assert docs_by_name["high_yield_savings.csv"]["parser_used"] != "mortgage_csv"
@@ -4571,6 +4760,123 @@ def test_loop3_parser_conflict_and_currency_hardening(tmp_path: Path) -> None:
         repo.upsert_property_cashflow({"property_id": "prop_eu", "month": "2026-13", "gross_rent": 100.0})
 
 
+def test_spanish_csv_explicit_category_column_preserved_under_clicktrade_profile(tmp_path: Path) -> None:
+    """Spanish CSVs with Cantidad/Valor de Mercado + explicit Category column preserve custom/standard categories."""
+    repo = LedgerRepository(tmp_path / "spanish_cat.db")
+    repo.upsert_fx_rate("2026-12-06", "EUR", "USD", 1.10, "test")
+    imports = tmp_path / "imports"
+    imports.mkdir()
 
+    spanish_csv = imports / "cartera_es_2026-12-06.csv"
+    spanish_csv.write_text(
+        "Ticker;Nombre;Cantidad;Precio actual;Precio de coste;Valor de mercado (EUR);Divisa;Category\n"
+        "ANA:xmce;DEMO SPAIN ENERGY SA;10;100,00;80,00;1000,00;EUR;Core Spain\n"
+        "DBK:xetr;DEMO GERMANY BANK;20;50,00;40,00;1000,00;EUR;European Equity\n"
+        "BND;VANGUARD TOTAL BOND ETF;15;70,00;68,00;954,55;USD;US Fixed Income\n"
+        "AGG;ISHARES CORE US AGGREGATE BOND ETF;10;100,00;95,00;909,09;USD;Global Bonds\n"
+        "VWCE:xetr;DEMO WORLD EQUITY CORP;5;120,00;100,00;600,00;EUR;Global Equity\n"
+        "CHEM:xetr;DEMO PETCHEM AG;8;50,00;45,00;400,00;EUR;Petchem\n"
+        "DIVCO:xnys;DEMO DIVIDEND CORP;12;30,00;25,00;327,27;USD;Dividend Stocks\n"
+        "SAN:xmce;DEMO IBERIA BANK;30;10,00;8,00;300,00;EUR;Acción\n"
+        "VAL1:xmce;DEMO VALORES SA;10;20,00;18,00;200,00;EUR;Valores\n"
+        "TIT1:xmce;DEMO TITULOS SA;10;25,00;22,00;250,00;EUR;Títulos\n"
+        "RF1:xmce;DEMO RENTA FIJA BONO;1000;98,00;95,00;980,00;EUR;Renta  Fija\n"
+        "FI1:xetr;DEMO FIXED INCOME NOTE;1000;99,00;96,00;990,00;EUR;Fixed  Income\n"
+        "TRF1:xmce;DEMO TITULOS RENTA FIJA;1000;97,00;94,00;970,00;EUR;Títulos de renta fija\n"
+        "XEUETF.DE;DEMO SPECIALTY UCITS ETF;5;40,00;35,00;200,00;EUR;ETF\n"
+        "UNCEU:xmce;DEMO UNCAT EU CORP;10;15,00;12,00;150,00;EUR;Uncategorized\n"
+        "AUTOUS:xnas;DEMO AUTO US CORP;4;50,00;45,00;181,82;USD;__auto__\n",
+        encoding="utf-8",
+    )
 
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(spanish_csv), "filename": spanish_csv.name, "account_id": "es_custom_acct"}],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 1
+    assert res["errors"] == []
+
+    by_t = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False)}
+    for sym, expected_cat in (
+        ("ANA.MC", "Core Spain"),
+        ("DBK.DE", "European Equity"),
+        ("BND", "US Fixed Income"),
+        ("AGG", "Global Bonds"),
+        ("VWCE.DE", "Global Equity"),
+        ("CHEM.DE", "Petchem"),
+        ("DIVCO", "Dividend Stocks"),
+    ):
+        assert by_t[sym]["asset_category"] == expected_cat
+        assert by_t[sym]["source_category"] == expected_cat
+        assert by_t[sym]["raw_asset_class"] is None
+
+    # USD Bond ETF with custom Category="Global Bonds" MUST NOT trigger contract/par-scaled EUR fallback or wipe cost basis!
+    assert by_t["AGG"]["currency"] == "USD"
+    assert by_t["AGG"]["market_value_local"] == 1000.00
+    assert by_t["AGG"]["cost_basis_local"] == 950.00
+
+    # Generic Spanish equity & multi-space fixed-income labels map cleanly into raw_asset_class
+    for eq_sym in ("SAN.MC", "VAL1.MC", "TIT1.MC"):
+        assert by_t[eq_sym]["asset_category"] == "European Equity"
+        assert by_t[eq_sym]["raw_asset_class"] == "STK"
+        assert by_t[eq_sym]["source_category"] is None
+    for bond_sym in ("RF1.MC", "FI1.DE"):
+        assert by_t[bond_sym]["asset_category"] == "US Fixed Income"
+        assert by_t[bond_sym]["raw_asset_class"] == "BOND"
+        assert by_t[bond_sym]["source_category"] is None
+    # Explicit Category="Uncategorized" or rejected sentinel "__auto__" must leave raw_asset_class=None
+    # so equities infer European Equity / US Equity cleanly instead of sticking on Uncategorized!
+    assert by_t["UNCEU.MC"]["asset_category"] == "European Equity"
+    assert by_t["UNCEU.MC"]["raw_asset_class"] is None
+    assert by_t["UNCEU.MC"]["source_category"] is None
+    assert by_t["AUTOUS"]["asset_category"] == "US Equity"
+    assert by_t["AUTOUS"]["raw_asset_class"] is None
+    assert by_t["AUTOUS"]["source_category"] is None
+    # Note: in an explicit Category column, custom phrase "Títulos de renta fija" is preserved verbatim as source_category;
+    # in a ClickTrade "Tipo de activo" column it classifies as BOND (never STK via "título").
+    assert by_t["TRF1.MC"]["asset_category"] == "Títulos de renta fija"
+    assert by_t["TRF1.MC"]["source_category"] == "Títulos de renta fija"
+    assert by_t["TRF1.MC"]["raw_asset_class"] is None
+
+    # Also verify "Tipo de activo" column maps "Títulos de renta fija" and "Renta  Fija" -> BOND (not STK/Uncategorized)
+    tipo_csv = imports / "Posiciones_tipo_2026-12-06.csv"
+    tipo_csv.write_text(
+        "Símbolo;Instrumento;Cantidad;Precio actual;Valor de mercado (EUR);Divisa;Tipo de activo\n"
+        "TRF2:xmce;DEMO BONO ESTADO;1000;97,00;970,00;EUR;Títulos de renta fija\n"
+        "RF2:xmce;DEMO BONO CORP;1000;98,00;980,00;EUR;Renta  Fija\n"
+        "VAL2:xmce;DEMO VALORES ESP;10;20,00;200,00;EUR;Valores\n"
+        "UNC2:xmce;DEMO UNCAT TIPO;10;15,00;150,00;EUR;Uncategorized\n",
+        encoding="utf-8",
+    )
+    res_tipo = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(tipo_csv), "filename": tipo_csv.name, "account_id": "es_tipo_acct"}],
+        allowed_root=imports,
+    )
+    assert res_tipo["parsed"] == 1
+    by_t2 = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False)}
+    assert by_t2["TRF2.MC"]["asset_category"] == "US Fixed Income"
+    assert by_t2["TRF2.MC"]["raw_asset_class"] == "BOND"
+    assert by_t2["RF2.MC"]["asset_category"] == "US Fixed Income"
+    assert by_t2["RF2.MC"]["raw_asset_class"] == "BOND"
+    assert by_t2["VAL2.MC"]["asset_category"] == "European Equity"
+    assert by_t2["VAL2.MC"]["raw_asset_class"] == "STK"
+    assert by_t2["UNC2.MC"]["asset_category"] == "European Equity"
+    assert by_t2["UNC2.MC"]["raw_asset_class"] is None
+
+    assert by_t["XEUETF.DE"]["asset_category"] == "Uncategorized"
+    assert by_t["XEUETF.DE"]["raw_asset_class"] == "ETF"
+    assert by_t["XEUETF.DE"]["source_category"] is None
+
+    # Auto-Categorize & override -> Reset-to-Auto preserve explicit custom Category cleanly
+    assert repo.reclassify_unlocked_holdings()["updated_count"] == 0
+    repo.set_ticker_category("ANA.MC", "Energy")
+    repo.set_ticker_category("AGG", "Cash")
+    repo.set_ticker_category("CHEM.DE", "Tech")
+    assert repo.delete_ticker_category("ANA.MC", reclassify=True)["new_category"] == "Core Spain"
+    assert repo.delete_ticker_category("AGG", reclassify=True)["new_category"] == "Global Bonds"
+    assert repo.delete_ticker_category("CHEM.DE", reclassify=True)["new_category"] == "Petchem"
 

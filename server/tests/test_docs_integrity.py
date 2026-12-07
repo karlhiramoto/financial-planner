@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import re
 from pathlib import Path
 
@@ -74,3 +75,22 @@ def test_ui_server_api_version_and_required_app_tools_match_server(tmp_path: Pat
     local_re = re.compile(local_re_match.group(1))
     unmatched = sorted(t.name for t in tools if not local_re.match(t.name))
     assert not unmatched, f"MCP tools missing from KNOWN_LOCAL_TOOL_RE in ui/src/App.tsx: {unmatched}"
+
+
+def test_readonly_guard_local_safe_tools_matches_server(tmp_path: Path) -> None:
+    guard_path = REPO_ROOT / "hooks" / "readonly_guard.py"
+    spec = importlib.util.spec_from_file_location("readonly_guard_integrity_check", guard_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    local_safe = set(mod.LOCAL_SAFE_TOOLS)
+
+    mcp, _ = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    tools = asyncio.run(mcp.list_tools())
+    registered = {t.name for t in tools}
+
+    missing = sorted(registered - local_safe)
+    extra = sorted(local_safe - registered)
+    assert not missing, f"Registered MCP tools missing from hooks/readonly_guard.py LOCAL_SAFE_TOOLS: {missing}"
+    assert not extra, f"Stale entries in hooks/readonly_guard.py LOCAL_SAFE_TOOLS not registered by server: {extra}"
+    assert local_safe == registered

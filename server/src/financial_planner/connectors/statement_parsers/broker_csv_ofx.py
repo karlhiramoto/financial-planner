@@ -20,55 +20,144 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
-from ..asset_classification import infer_asset_category
+from ..asset_classification import (
+    extract_explicit_source_category,
+    extract_generic_raw_asset_class,
+    infer_asset_category,
+)
 from ..market_data import normalize_ticker_for_yahoo
 from ..schwab import _infer_schwab_account_type_from_label
 
 # ── Number, Account Masking & Date Parsing Helpers ────────────────────────
 
-EU_THOUSANDS_DECIMAL_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})+,\d+$")
-US_THOUSANDS_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
-SHORT_EU_COMMA_RE = re.compile(r"^-?\d+,\d{1,2}$")
+EU_THOUSANDS_DECIMAL_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+,\d+$")
+US_THOUSANDS_RE = re.compile(r"^[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$")
+SHORT_EU_COMMA_RE = re.compile(r"^[+-]?\d+,\d{1,2}$")
+_EU_SIMPLE_COMMA_RE = re.compile(r"^[+-]?\d+,\d+$")
+_EDGE_CURRENCY_SYMBOLS: frozenset[str] = frozenset({"$", "€", "£"})
+_EDGE_CURRENCY_ISO_CODES: frozenset[str] = frozenset(
+    {"USD", "EUR", "GBP", "CHF", "CAD", "AUD", "NZD", "JPY", "SEK", "NOK", "DKK", "PLN", "HKD", "SGD", "MXN"}
+)
+
+
+def _strip_bounded_edge_currency(
+    text: str,
+    *,
+    allow_percent: bool = False,
+    allow_sym: bool = True,
+    allow_iso: bool = True,
+) -> tuple[str, bool, bool]:
+    """Strip at most one currency symbol and one 3-letter ISO code from string edges in O(1) time.
+
+    Avoids unanchored trailing whitespace regexes (no ReDoS) and rejects conflicting multi-currency
+    prefixes/suffixes like `'USD EUR 100'`, `'USD 100 EUR'`, or `'EUR -USD 100'` while accepting
+    `'$100 USD'`, `'USD $100'`, `'100 EUR%'`, and `'-12.5%'`.
+    Returns `(stripped_text, stripped_sym, stripped_iso)`.
+    """
+    orig = text.strip()
+    s = orig
+    if not s:
+        return s, False, False
+
+    used_sym = not allow_sym
+    used_iso = not allow_iso
+    stripped_sym = False
+    stripped_iso = False
+    used_pct = False
+
+    # Leading side: optional symbol + optional ISO code (in either order, at most one of each)
+    for _ in range(2):
+        if not s:
+            break
+        if not used_sym and s[0] in _EDGE_CURRENCY_SYMBOLS:
+            s = s[1:].strip()
+            used_sym = True
+            stripped_sym = True
+        elif not used_iso and len(s) >= 3 and s[:3].upper() in _EDGE_CURRENCY_ISO_CODES:
+            s = s[3:].strip()
+            used_iso = True
+            stripped_iso = True
+        else:
+            break
+
+    # Trailing side: optional `%` (if enabled), optional symbol, optional ISO code (at most one of each total)
+    for _ in range(3 if allow_percent else 2):
+        if not s:
+            break
+        if allow_percent and not used_pct and s[-1] == "%":
+            s = s[:-1].strip()
+            used_pct = True
+        elif not used_sym and s[-1] in _EDGE_CURRENCY_SYMBOLS:
+            s = s[:-1].strip()
+            used_sym = True
+            stripped_sym = True
+        elif not used_iso and len(s) >= 3 and s[-3:].upper() in _EDGE_CURRENCY_ISO_CODES:
+            s = s[:-3].strip()
+            used_iso = True
+            stripped_iso = True
+        else:
+            break
+
+    return s, stripped_sym, stripped_iso
 
 
 def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
-    """Parse US (`10,000`, `1,234.56`), EU (`1.234,56`, `120,50`), or accounting `(123.45)` numbers safely.
+    """Parse US (`10,000`, `1,234.56`), EU (`1.234,56`, `+12,50`), or accounting `(123.45)` numbers safely.
 
-    Never mistakes US whole-dollar thousands (`$10,000`, `1,234`) for European decimals!
+    Never mistakes US whole-dollar thousands (`$10,000`, `1,234`) for European decimals, and rejects
+    non-finite values (`INF`/`NaN`), underscores, embedded currency noise, conflicting signs, and
+    malformed commas cleanly as `0.0`.
     """
     if raw is None:
         return 0.0
     s = str(raw).strip()
-    if not s or s in {"-", "--", "N/A", "n/a"}:
+    if not s or s in {"-", "--", "–", "—", "N/A", "n/a"}:
         return 0.0
-    for sym in ("$", "€", "£", "%", "USD", "EUR", "GBP", "\u00a0", " "):
-        s = s.replace(sym, "")
+    s, had_sym, had_iso = _strip_bounded_edge_currency(s, allow_percent=True)
     negative = False
     if s.startswith("(") and s.endswith(")"):
         negative = True
-        s = s[1:-1].strip()
-    elif s.startswith("-(") and s.endswith(")"):
+        s, _, _ = _strip_bounded_edge_currency(
+            s[1:-1], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
+        )
+        if not s or s[0] in "+-()":
+            return 0.0
+    elif s.startswith("-"):
         negative = True
-        s = s[2:-1].strip()
+        s, _, _ = _strip_bounded_edge_currency(
+            s[1:], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
+        )
+        if not s or s[0] in "+-()":
+            return 0.0
+    elif s.startswith("+"):
+        s, _, _ = _strip_bounded_edge_currency(
+            s[1:], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
+        )
+        if not s or s[0] in "+-()":
+            return 0.0
+    s = s.replace("\u00a0", "").replace(" ", "")
+    if not s or "_" in s:
+        return 0.0
 
     if EU_THOUSANDS_DECIMAL_RE.match(s):
         s = s.replace(".", "").replace(",", ".")
-    elif eu_locale is True and "," in s and "." not in s:
+    elif eu_locale is True and _EU_SIMPLE_COMMA_RE.match(s):
         s = s.replace(",", ".")
     elif US_THOUSANDS_RE.match(s):
         s = s.replace(",", "")
-    elif SHORT_EU_COMMA_RE.match(s) and "." not in s:
+    elif SHORT_EU_COMMA_RE.match(s):
         s = s.replace(",", ".")
-    else:
-        s = s.replace(",", "")
+    elif "," in s:
+        return 0.0
 
     try:
         val = float(s)
-        if not math.isfinite(val):
-            return 0.0
-        return -abs(val) if negative else val
     except ValueError:
         return 0.0
+    if not math.isfinite(val):
+        return 0.0
+    signed = -abs(val) if negative else val
+    return 0.0 if signed == 0.0 else signed
 
 
 def mask_account_identifier(raw_acct: str, prefix: str = "acct") -> str:
@@ -439,6 +528,46 @@ def _ofx_blocks(text: str, tag: str) -> list[str]:
     return re.findall(rf"<{tag}>(.*?)</{tag}>", text, re.IGNORECASE | re.DOTALL)
 
 
+_OFX_POS_CONTAINER_MAP: dict[str, str | None] = {
+    "POSSTOCK": "STK",
+    "POSMF": "MUTUAL_FUND",
+    "POSDEBT": "BOND",
+    "POSOPT": "OPT",
+    "POSOTHER": None,
+}
+_OFX_POS_CONTAINER_RE = re.compile(
+    r"<(POSSTOCK|POSMF|POSDEBT|POSOPT|POSOTHER)>(.*?)</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _extract_ofx_positions(inv_block: str) -> list[tuple[str | None, str]]:
+    """Extract `(raw_asset_class, invpos_block)` pairs preserving OFX container semantics."""
+    results: list[tuple[str | None, str]] = []
+    consumed_spans: list[tuple[int, int]] = []
+    for match in _OFX_POS_CONTAINER_RE.finditer(inv_block):
+        tag = match.group(1).upper()
+        raw_cls = _OFX_POS_CONTAINER_MAP.get(tag)
+        invpos_list = _ofx_blocks(match.group(2), "INVPOS")
+        if invpos_list:
+            consumed_spans.append(match.span())
+            for pos in invpos_list:
+                results.append((raw_cls, pos))
+    if consumed_spans:
+        parts: list[str] = []
+        last = 0
+        for start, end in consumed_spans:
+            parts.append(inv_block[last:start])
+            last = end
+        parts.append(inv_block[last:])
+        remainder = "".join(parts)
+    else:
+        remainder = inv_block
+    for pos in _ofx_blocks(remainder, "INVPOS"):
+        results.append((None, pos))
+    return results
+
+
 def _ofx_secinfo_map(text: str) -> dict[str, dict[str, str]]:
     """Build security map keyed by `<UNIQUEID>` from `<SECLIST>`."""
     sec_map: dict[str, dict[str, str]] = {}
@@ -551,9 +680,9 @@ def parse_ofx_qfx_statement(
             warnings.append(warn)
         accounts_seen.append(acc_id)
 
-        # Positions across POSSTOCK / POSMF / POSDEBT / POSOTHER / INVPOS
-        pos_blocks = _ofx_blocks(inv, "INVPOS")
-        for pos in pos_blocks:
+        # Positions across POSSTOCK / POSMF / POSDEBT / POSOPT / POSOTHER / bare INVPOS
+        pos_entries = _extract_ofx_positions(inv)
+        for raw_asset_class, pos in pos_entries:
             uid = _ofx_tag_value(pos, "UNIQUEID") or ""
             sec = sec_map.get(uid, {})
             raw_ticker = sec.get("ticker") or uid
@@ -567,6 +696,13 @@ def parse_ofx_qfx_statement(
             px_date = normalize_date_str(_ofx_tag_value(pos, "DTPRICEASOF") or dt_asof)
             mv_usd, _ = repo.convert_to_usd(mkt_val, ccy)
             mv_eur = mv_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else mv_usd
+            sec_name = sec.get("name") or raw_ticker
+            inferred_cat = infer_asset_category(
+                raw_ticker,
+                raw_asset_class=raw_asset_class,
+                description=sec_name,
+                currency=ccy,
+            )
 
             repo.upsert_holding(
                 {
@@ -574,8 +710,10 @@ def parse_ofx_qfx_statement(
                     "as_of_date": px_date,
                     "ticker": raw_ticker,
                     "normalized_ticker": normalize_ticker_for_yahoo(raw_ticker),
-                    "name": sec.get("name") or raw_ticker,
-                    "asset_category": "Uncategorized",
+                    "name": sec_name,
+                    "asset_category": inferred_cat,
+                    "raw_asset_class": raw_asset_class,
+                    "source_category": None,
                     "currency": ccy,
                     "quantity": qty,
                     "cost_basis_local": 0.0,
@@ -741,10 +879,10 @@ def parse_ofx_qfx_statement(
                 memo = _ofx_tag_value(trn, "MEMO") or name
                 fitid = _ofx_tag_value(trn, "FITID")
                 if not fitid:
-                    sig = (dt_posted, f"{amt:.2f}", (memo or name).lower())
-                    occ = bank_fallback_seen.get(sig, 0) + 1
-                    bank_fallback_seen[sig] = occ
-                    fitid = hashlib.sha256(f"ofx_bank:{acc_id}:{sig}:{occ}".encode()).hexdigest()[:24]
+                    bank_sig = (dt_posted, f"{amt:.2f}", (memo or name).lower())
+                    occ = bank_fallback_seen.get(bank_sig, 0) + 1
+                    bank_fallback_seen[bank_sig] = occ
+                    fitid = hashlib.sha256(f"ofx_bank:{acc_id}:{bank_sig}:{occ}".encode()).hexdigest()[:24]
                 amt_usd, _ = repo.convert_to_usd(amt, ccy)
                 amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
                 repo.upsert_transaction(
@@ -1037,9 +1175,10 @@ def _parse_rounded_eu_ccy_value(raw: str) -> float | None:
     if not m:
         return None
     try:
-        return float(m.group(1).replace(".", ""))
+        val = float(m.group(1).replace(".", ""))
     except ValueError:
         return None
+    return val if math.isfinite(val) else None
 
 
 def _extract_clicktrade_currency_tag(raw_acct: str) -> str | None:
@@ -1095,10 +1234,56 @@ def format_clicktrade_account_name(raw_acct: str, acc_id: str) -> str:
     return f"ClickTrade{ccy_part} Brokerage" if ccy_part else "ClickTrade Brokerage"
 
 
+_EXPLICIT_CATEGORY_HEADERS: frozenset[str] = frozenset(
+    {"category", "asset_category", "investment category"}
+)
+_EXPLICIT_CATEGORY_SPANISH_GENERIC: frozenset[str] = frozenset(
+    {
+        "acción",
+        "acciones",
+        "accion",
+        "bono",
+        "bonos",
+        "renta fija",
+        "fondo",
+        "fondos",
+        "productos cotizados",
+        "productos cotizados (etf, etc, etn)",
+        "exchange traded products (etf, etc, etn)",
+        "opción",
+        "opciones",
+        "opcion",
+        "opción sobre acciones",
+        "opcion sobre acciones",
+        "efectivo",
+        "divisa",
+        "divisas",
+        "valores",
+        "título",
+        "títulos",
+        "titulo",
+        "titulos",
+        "share",
+        "shares",
+        "etc",
+    }
+)
+
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
 def _classify_clicktrade_raw_asset_class(raw_cat: str | None) -> str:
     """Classify ClickTrade / Saxo instrument type before allocation-bucket inference."""
-    cleaned = (raw_cat or "").strip()
+    raw_str = raw_cat or ""
+    if _CONTROL_CHAR_RE.search(raw_str):
+        return ""
+    cleaned = re.sub(r"\s+", " ", raw_str).strip()
+    if len(cleaned) > 80:
+        return ""
     cleaned_l = cleaned.lower()
+    if cleaned_l in {"uncategorized", "__auto__", "__custom__"}:
+        return ""
     if cleaned_l in _PLACEHOLDER_CELL_VALUES:
         return "STK"
     if any(k in cleaned_l for k in ("opción", "opcion", "option")):
@@ -1109,7 +1294,7 @@ def _classify_clicktrade_raw_asset_class(raw_cat: str | None) -> str:
         return "BOND"
     if any(k in cleaned_l for k in ("efectivo", "cash", "divisa")):
         return "CASH"
-    if any(k in cleaned_l for k in ("acción", "accion", "stock", "share", "equit")):
+    if any(k in cleaned_l for k in ("acción", "accion", "stock", "share", "equit", "valores", "título", "titulo")):
         return "STK"
     return cleaned
 
@@ -1201,14 +1386,33 @@ def _build_schwab_account_id(label_prefix: str, tail: str) -> str:
     return f"schwab_{slug}_{tail}"
 
 
-def _map_schwab_csv_asset_category(asset_type: str | None) -> str:
-    """Map Schwab CSV Asset Type conservatively without labeling bond/international ETFs as S&P 500."""
-    t = (asset_type or "").upper()
-    if "FIXED INCOME" in t or "FIXED_INCOME" in t or "BOND" in t:
-        return "US Fixed Income"
-    if "CASH" in t or "MONEY MARKET" in t:
-        return "Cash"
-    return "Uncategorized"
+def _normalize_schwab_csv_asset_class(asset_type: str | None) -> str | None:
+    """Normalize Schwab CSV Asset Type strings into `infer_asset_category` `raw_asset_class` tokens."""
+    t = (asset_type or "").strip()
+    if not t or t in {"--", "-", "N/A", "n/a"}:
+        return None
+    upper = t.upper()
+    if "FIXED INCOME" in upper or "FIXED_INCOME" in upper or "BOND" in upper:
+        return "FIXED_INCOME"
+    if "CASH" in upper or "MONEY MARKET" in upper:
+        return "CASH"
+    return t
+
+
+def _map_schwab_csv_asset_category(
+    asset_type: str | None,
+    *,
+    ticker: str | None = None,
+    description: str | None = None,
+    currency: str = "USD",
+) -> str:
+    """Map Schwab CSV Asset Type + ticker/description into a canonical asset category."""
+    return infer_asset_category(
+        ticker,
+        raw_asset_class=_normalize_schwab_csv_asset_class(asset_type),
+        description=description,
+        currency=currency,
+    )
 
 
 def _resolve_csv_account_id(
@@ -1568,6 +1772,9 @@ def parse_broker_or_bank_csv(
         secondary_cat_col = _first_header(headers, ("asset class", "clase de activo"))
         if secondary_cat_col == cat_col:
             secondary_cat_col = None
+        is_explicit_cat_col = bool(
+            cat_col and _normalize_header_name(cat_col) in _EXPLICIT_CATEGORY_HEADERS
+        )
         ccy_col = _first_header(headers, ("currency", "divisa", "moneda"))
         acct_col = _first_header(headers, ("account", "account_id", "account number", "cuenta", "id de cuenta"))
         cost_total_col, cost_total_ccy = _match_currency_qualified_header(headers, _CCY_QUALIFIED_ORIG_VAL_RE)
@@ -1640,6 +1847,7 @@ def parse_broker_or_bank_csv(
             raw_cat = (row.get(cat_col) or "").strip() if cat_col else ""
             if raw_cat.lower() in _PLACEHOLDER_CELL_VALUES:
                 raw_cat = ""
+            from_explicit_cat_col = bool(raw_cat and is_explicit_cat_col)
             if not raw_cat and secondary_cat_col:
                 cand_cat = (row.get(secondary_cat_col) or "").strip()
                 if cand_cat.lower() not in _PLACEHOLDER_CELL_VALUES:
@@ -1695,18 +1903,58 @@ def parse_broker_or_bank_csv(
             holding_name = ((row.get(name_col) or "").strip() if name_col else "") or raw_ticker
             norm_ticker = normalize_ticker_for_yahoo(raw_ticker)
             ct_raw_cls = _classify_clicktrade_raw_asset_class(raw_cat) if profile_name == "clicktrade_csv" else ""
-            if profile_name == "schwab_csv" and raw_cat:
-                mapped_cat = _map_schwab_csv_asset_category(raw_cat)
-            elif profile_name == "clicktrade_csv":
-                mapped_cat = _map_clicktrade_asset_category(
+            if profile_name == "schwab_csv":
+                holding_raw_cls = _normalize_schwab_csv_asset_class(raw_cat)
+                holding_src_cat = None
+                mapped_cat = _map_schwab_csv_asset_category(
                     raw_cat,
-                    ticker=norm_ticker,
-                    name=holding_name,
+                    ticker=raw_ticker,
+                    description=holding_name,
                     currency=ccy,
-                    raw_cls=ct_raw_cls,
                 )
+            elif profile_name == "clicktrade_csv":
+                explicit_src = extract_explicit_source_category(raw_cat) if from_explicit_cat_col else None
+                if (
+                    explicit_src is not None
+                    and explicit_src.casefold() not in _EXPLICIT_CATEGORY_SPANISH_GENERIC
+                ):
+                    holding_src_cat = explicit_src
+                    holding_raw_cls = None
+                    ct_raw_cls = ""
+                    mapped_cat = infer_asset_category(
+                        raw_ticker,
+                        raw_asset_class=None,
+                        description=holding_name,
+                        currency=ccy,
+                        existing_category=raw_cat,
+                    )
+                else:
+                    if from_explicit_cat_col and explicit_src is None:
+                        generic_cls = extract_generic_raw_asset_class(raw_cat)
+                        ct_raw_cls = (
+                            _classify_clicktrade_raw_asset_class(generic_cls)
+                            if generic_cls is not None
+                            else ""
+                        )
+                    holding_raw_cls = ct_raw_cls or None
+                    holding_src_cat = None
+                    mapped_cat = _map_clicktrade_asset_category(
+                        raw_cat,
+                        ticker=raw_ticker,
+                        name=holding_name,
+                        currency=ccy,
+                        raw_cls=ct_raw_cls,
+                    )
             else:
-                mapped_cat = raw_cat or "Uncategorized"
+                holding_src_cat = extract_explicit_source_category(raw_cat)
+                holding_raw_cls = extract_generic_raw_asset_class(raw_cat)
+                mapped_cat = infer_asset_category(
+                    raw_ticker,
+                    raw_asset_class=holding_raw_cls,
+                    description=holding_name,
+                    currency=ccy,
+                    existing_category=raw_cat or None,
+                )
 
             price = parse_number(row.get(price_col), eu_locale=eu_locale) if price_col else 0.0
             raw_val_cell = (row.get(val_col) or "").strip() if val_col else ""
@@ -1786,12 +2034,21 @@ def parse_broker_or_bank_csv(
                     "normalized_ticker": norm_ticker,
                     "name": holding_name,
                     "asset_category": mapped_cat,
+                    "raw_asset_class": holding_raw_cls,
+                    "source_category": holding_src_cat,
                     "currency": ccy,
                     "quantity": 0.0,
                     "cost_basis_local": 0.0,
                     "market_price_local": price,
                     "market_value_local": 0.0,
                 }
+            else:
+                if aggregated[key]["asset_category"] == "Uncategorized" and mapped_cat != "Uncategorized":
+                    aggregated[key]["asset_category"] = mapped_cat
+                if not aggregated[key].get("raw_asset_class") and holding_raw_cls:
+                    aggregated[key]["raw_asset_class"] = holding_raw_cls
+                if not aggregated[key].get("source_category") and holding_src_cat:
+                    aggregated[key]["source_category"] = holding_src_cat
             aggregated[key]["quantity"] += qty
             aggregated[key]["cost_basis_local"] += cost_basis_local
             aggregated[key]["market_value_local"] += mv_local
@@ -1906,9 +2163,9 @@ def parse_broker_or_bank_csv(
         banner_acct_type = str(schwab_meta.get("account_type") or "taxable") if is_schwab_profile else "taxable"
         banner_tax_bucket = str(schwab_meta.get("tax_bucket") or "taxable") if is_schwab_profile else "taxable"
 
-        day_seen: dict[tuple[str, str, str, str, str], int] = {}
-        ensured_accounts: set[str] = set()
-        warnings: list[str] = []
+        broker_day_seen: dict[tuple[str, str, str, str, str], int] = {}
+        tx_ensured_accounts: set[str] = set()
+        tx_warnings: list[str] = []
         count = 0
         for row in reader:
             dt = _parse_valid_tx_date(row.get(date_col) or "", day_first=eu_locale)
@@ -1930,7 +2187,7 @@ def parse_broker_or_bank_csv(
                 fallback="imported_broker_tx",
             )
 
-            if acc_id not in ensured_accounts:
+            if acc_id not in tx_ensured_accounts:
                 acct_name, acct_type, tax_bucket = _resolve_row_account_meta(
                     acc_id,
                     raw_acct,
@@ -1953,8 +2210,8 @@ def parse_broker_or_bank_csv(
                     conn=conn,
                 )
                 if warn:
-                    warnings.append(warn)
-                ensured_accounts.add(acc_id)
+                    tx_warnings.append(warn)
+                tx_ensured_accounts.add(acc_id)
 
             tx_type, category = _map_broker_csv_action(action_raw, amt, has_symbol=bool(sym))
             amt_usd, _ = repo.convert_to_usd(amt, ccy)
@@ -1962,8 +2219,8 @@ def parse_broker_or_bank_csv(
             merchant = sym or action_raw or "Brokerage"
             full_desc = desc or f"{action_raw} {sym}".strip()
             sig = (dt, f"{amt:.2f}", action_raw.lower(), sym.lower(), full_desc.lower())
-            occ = day_seen.get(sig, 0) + 1
-            day_seen[sig] = occ
+            occ = broker_day_seen.get(sig, 0) + 1
+            broker_day_seen[sig] = occ
             ext_id = hashlib.sha256(
                 f"broker_csv:{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{sig[3]}:{sig[4]}:{occ}".encode("utf-8")
             ).hexdigest()[:24]
@@ -1990,11 +2247,11 @@ def parse_broker_or_bank_csv(
             summary = {
                 "record_type": "brokerage_transactions",
                 "profile": profile_name,
-                "accounts": sorted(ensured_accounts),
+                "accounts": sorted(tx_ensured_accounts),
                 "transactions_ingested": count,
             }
-            if warnings:
-                summary["warnings"] = warnings
+            if tx_warnings:
+                summary["warnings"] = tx_warnings
             return profile_name, summary
 
     # Case 2: Bank / Credit-Card Transaction CSV/TSV
@@ -2007,7 +2264,7 @@ def parse_broker_or_bank_csv(
         acc_id = default_account_id or "imported_bank"
 
         # Deterministic per-day occurrence counter prevents duplicates across overlapping monthly statements
-        day_seen: dict[tuple[str, str, str], int] = {}
+        bank_day_seen: dict[tuple[str, str, str], int] = {}
         bank_warnings: list[str] = []
         count = 0
         for row in reader:
@@ -2033,10 +2290,12 @@ def parse_broker_or_bank_csv(
             amt_eur = amt_usd / fx_usd_per_eur if fx_usd_per_eur > 0 else amt_usd
             merchant = (row.get(merch_col) or "").strip() if merch_col else ""
             desc = (row.get(desc_col) or "").strip() if desc_col else merchant
-            sig = (dt, f"{amt:.2f}", desc.lower())
-            occ = day_seen.get(sig, 0) + 1
-            day_seen[sig] = occ
-            ext_id = hashlib.sha256(f"{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{occ}".encode("utf-8")).hexdigest()[:24]
+            bank_sig = (dt, f"{amt:.2f}", desc.lower())
+            occ = bank_day_seen.get(bank_sig, 0) + 1
+            bank_day_seen[bank_sig] = occ
+            ext_id = hashlib.sha256(
+                f"{acc_id}:{bank_sig[0]}:{bank_sig[1]}:{bank_sig[2]}:{occ}".encode("utf-8")
+            ).hexdigest()[:24]
             repo.upsert_transaction(
                 {
                     "account_id": acc_id,

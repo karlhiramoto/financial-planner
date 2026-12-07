@@ -26,13 +26,14 @@ import re
 import secrets as py_secrets
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
 from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
 from ..secrets import SecretStore
+from .asset_classification import extract_explicit_source_category, extract_generic_raw_asset_class
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .ibkr import (
     _extract_list,
@@ -65,7 +66,7 @@ def _parse_bool_flag(raw: Any) -> bool:
     return str(raw or "").strip().lower() in {"true", "1", "yes"}
 
 
-def _is_finite_number(val: Any) -> bool:
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
@@ -87,7 +88,7 @@ def _select_readonly_scopes(scopes: list[str]) -> list[str]:
 ROBINHOOD_MCP_DEFAULT_URL = "https://agent.robinhood.com/mcp/trading"
 ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT = "https://robinhood.com/oauth"
 ROBINHOOD_DEFAULT_REGISTRATION_ENDPOINT = "https://agent.robinhood.com/oauth/trading/register"
-ROBINHOOD_DEFAULT_TOKEN_ENDPOINT = "https://api.robinhood.com/oauth2/token/"
+ROBINHOOD_DEFAULT_TOKEN_ENDPOINT = "https://api.robinhood.com/oauth2/token/"  # noqa: S105
 ROBINHOOD_DEFAULT_ISSUER = "https://agent.robinhood.com/mcp/trading"
 ROBINHOOD_DEFAULT_SCOPE = "internal"
 ROBINHOOD_DEFAULT_REDIRECT_URI = "http://localhost:8766/callback"
@@ -960,6 +961,10 @@ def _normalize_robinhood_payloads(
         prev["quantity"] = round(float(prev["quantity"]) + float(item["quantity"]), 8)
         prev["cost_basis_local"] = round(float(prev["cost_basis_local"]) + float(item["cost_basis_local"]), 2)
         prev["market_value_local"] = round(float(prev["market_value_local"]) + float(item["market_value_local"]), 2)
+        if not prev.get("raw_asset_class") and item.get("raw_asset_class"):
+            prev["raw_asset_class"] = item["raw_asset_class"]
+        if not prev.get("source_category") and item.get("source_category"):
+            prev["source_category"] = item["source_category"]
         if abs(prev["quantity"]) > 1e-9 and prev["market_value_local"] != 0.0:
             prev["market_price_local"] = round(prev["market_value_local"] / prev["quantity"], 6)
 
@@ -991,9 +996,12 @@ def _normalize_robinhood_payloads(
         ext_acct = str(pos.get("account_number") or pos.get("account_id") or pos.get("accountId") or default_broker_ext).strip()
         norm_sym = normalize_ticker_for_yahoo(sym)
         pos_desc = str(pos.get("description") or pos.get("name") or "").strip() or None
-        existing_cat = str(pos.get("asset_category") or "").strip() or None
+        explicit_raw_cls = str(pos.get("asset_class") or "").strip() or None
+        existing_cat = pos.get("asset_category") if isinstance(pos.get("asset_category"), str) else None
+        src_cat = extract_explicit_source_category(existing_cat)
+        effective_raw_cls = explicit_raw_cls or extract_generic_raw_asset_class(existing_cat) or "STK"
         asset_cat = _map_ibkr_asset_category(
-            pos.get("asset_class") or "STK",
+            effective_raw_cls,
             ccy,
             ticker=sym,
             description=pos_desc,
@@ -1007,6 +1015,8 @@ def _normalize_robinhood_payloads(
                 "normalized_ticker": norm_sym,
                 "name": str(pos.get("name") or pos.get("description") or sym).strip(),
                 "asset_category": asset_cat,
+                "raw_asset_class": effective_raw_cls,
+                "source_category": src_cat,
                 "currency": ccy,
                 "quantity": qty,
                 "cost_basis_local": round(cost_total, 2),
@@ -1043,6 +1053,8 @@ def _normalize_robinhood_payloads(
         if cost_total == 0.0 and avg_cost > 0.0:
             cost_total = avg_cost * qty
         ext_acct = str(pos.get("account_number") or pos.get("account_id") or pos.get("accountId") or default_broker_ext).strip()
+        raw_crypto_cat = str(pos.get("asset_category") or "").strip() or None
+        crypto_src_cat = extract_explicit_source_category(raw_crypto_cat)
         _merge_holding(
             {
                 "account_external_id": ext_acct,
@@ -1050,7 +1062,9 @@ def _normalize_robinhood_payloads(
                 "ticker": norm_sym,
                 "normalized_ticker": norm_sym,
                 "name": str(pos.get("name") or pos.get("currency_name") or norm_sym).strip(),
-                "asset_category": str(pos.get("asset_category") or "Crypto"),
+                "asset_category": crypto_src_cat or "Crypto",
+                "raw_asset_class": "CRYPTO",
+                "source_category": crypto_src_cat,
                 "currency": ccy,
                 "quantity": qty,
                 "cost_basis_local": round(cost_total, 2),
@@ -1107,6 +1121,8 @@ def _normalize_robinhood_payloads(
                 "normalized_ticker": norm_ticker,
                 "name": label,
                 "asset_category": "Options",
+                "raw_asset_class": "OPT",
+                "source_category": None,
                 "currency": str(pos.get("currency") or "USD").upper(),
                 "quantity": signed_qty,
                 "cost_basis_local": round(cost_total, 2),

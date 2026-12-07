@@ -198,6 +198,56 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const state = await getState();
     expect(state.modelContexts[0].text).toContain('full_tax_aware');
     expect(state.messages[0].text).toContain('full_tax_aware');
+
+    // Expandable category row reveals underlying holdings with inline category dropdown
+    const euToggle = panel.getByRole('button', { name: /European Equity.*\(2\)/i });
+    await expect(euToggle).toHaveAttribute('aria-expanded', 'false');
+    await euToggle.click();
+    await expect(euToggle).toHaveAttribute('aria-expanded', 'true');
+    const euHoldingsTable = panel.getByRole('table', { name: 'Holdings in European Equity' });
+    await expect(euHoldingsTable).toContainText('VGK');
+    await expect(euHoldingsTable).toContainText('IEUR');
+    await euToggle.click();
+    await expect(euToggle).toHaveAttribute('aria-expanded', 'false');
+
+    // Inline Target Allocation % Editor hydrates true drift bands (2 / 1.5, never hardcoded 5) and preserves them across save
+    await clearEvents();
+    await panel.getByRole('button', { name: /Edit Targets/i }).click();
+    const targetEditor = panel.getByRole('region', { name: 'Edit Target Allocations' });
+    await expect(targetEditor).toBeVisible();
+    await expect(targetEditor.getByTestId('target-total-badge')).toContainText('Total: 100.0%');
+
+    const readTargetDriftBands = async () => {
+      const rows = targetEditor.locator('.fp-target-grid-row');
+      const count = await rows.count();
+      const map: Record<string, string> = {};
+      for (let i = 0; i < count; i += 1) {
+        const catVal = await rows.nth(i).getByLabel(`Target category row ${i + 1}`).inputValue();
+        const driftVal = await rows.nth(i).getByLabel(`Abs drift band row ${i + 1}`).inputValue();
+        map[catVal] = driftVal;
+      }
+      return map;
+    };
+
+    const bandsBefore = await readTargetDriftBands();
+    expect(bandsBefore['S&P 500']).toBe('2');
+    expect(bandsBefore['REIT']).toBe('1.5');
+
+    await targetEditor.getByRole('button', { name: /Save Targets/i }).click();
+    await expect
+      .poll(async () => (await getState()).toolCalls.some((c) => c.name === 'app_save_profile_settings'))
+      .toBe(true);
+    await expect(panel.getByRole('region', { name: 'Edit Target Allocations' })).toHaveCount(0);
+
+    // Re-open Edit Targets -> drift bands remain unchanged (2 / 1.5) and drift alerts remain intact
+    await panel.getByRole('button', { name: /Edit Targets/i }).click();
+    const bandsAfter = await readTargetDriftBands();
+    expect(bandsAfter['S&P 500']).toBe('2');
+    expect(bandsAfter['REIT']).toBe('1.5');
+    await targetEditor.getByRole('button', { name: 'Close target allocation editor' }).click();
+    await expect(panel.getByRole('region', { name: 'Edit Target Allocations' })).toHaveCount(0);
+    await expect(panel).toContainText('Allocation Drift Alerts:');
+    await assertTabHealthy(frame, 'allocation');
   });
 
   test('4. Connections tab verifies 7 institutions, Drive links, offline VPN sync, CRUD forms, Keyring, and Demo/Live round-trip', async ({
@@ -954,6 +1004,39 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await frame.locator('#fp-tab-accounts').click();
     await assertTabHealthy(frame, 'accounts');
     await expect(panel.getByRole('region', { name: 'Banks and Cash' })).toContainText('Primary Euro Checking');
+
+    // Inline sync-safe holding category override on QQQ -> Tech persists to Allocation and TickerCategoryManager
+    await clearEvents();
+    const qqqSelect = panel.getByLabel('Category for QQQ');
+    await expect(qqqSelect).toHaveValue('Growth');
+    await qqqSelect.selectOption('Tech');
+    await expect
+      .poll(async () => (await getState()).toolCalls.some((c) => c.name === 'app_set_ticker_category'))
+      .toBe(true);
+    await expect(panel.getByLabel('Category sync-locked for QQQ')).toBeVisible();
+
+    // Manage Categories panel shows QQQ override with Manual badge
+    await panel.getByRole('button', { name: /Manage Categories/i }).click();
+    const catMgr = panel.getByRole('region', { name: 'Ticker Category Overrides' });
+    await expect(catMgr).toBeVisible();
+    await expect(catMgr.getByRole('table', { name: 'Saved ticker category overrides' })).toContainText('QQQ');
+    await expect(catMgr.getByRole('table', { name: 'Saved ticker category overrides' })).toContainText('Manual');
+    await catMgr.getByRole('button', { name: 'Close ticker category manager' }).click();
+
+    // Switch to Allocation tab -> verify QQQ override persists in Tech category holdings sub-table
+    await frame.locator('#fp-tab-allocation').click();
+    await assertTabHealthy(frame, 'allocation');
+    const allocPanel = frame.locator('#fp-panel-allocation');
+    const techToggle = allocPanel.getByRole('button', { name: /Tech.*\(1\)/i });
+    await expect(techToggle).toBeVisible();
+    await techToggle.click();
+    await expect(allocPanel.getByRole('table', { name: 'Holdings in Tech' })).toContainText('QQQ');
+
+    // Return to Accounts and reset QQQ back to automatic classification
+    await frame.locator('#fp-tab-accounts').click();
+    await assertTabHealthy(frame, 'accounts');
+    await panel.getByRole('button', { name: 'Reset QQQ category to auto' }).click();
+    await expect(panel.getByLabel('Category sync-locked for QQQ')).toHaveCount(0);
 
     // Dark theme renders cleanly on Accounts tab
     await setTheme('dark');

@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import statistics
 from bisect import bisect_right
+from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import Any, Literal
 
@@ -81,7 +82,7 @@ def compute_twr(
 
 
 def compute_xirr(
-    cashflows: list[tuple[date | str, float]],
+    cashflows: Sequence[tuple[date | str, float]],
     *,
     lower_bound: float = -0.9999,
     upper_bound: float = 10.0,

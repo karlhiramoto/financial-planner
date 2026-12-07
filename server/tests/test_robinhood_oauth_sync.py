@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -19,6 +21,9 @@ from financial_planner.connectors.mcp_readonly_client import (
     ReadOnlyViolationError,
     is_strictly_readonly_tool_name,
 )
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import ExceptionGroup
 from financial_planner.connectors.robinhood import (
     ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT,
     ROBINHOOD_DEFAULT_ISSUER,
@@ -401,7 +406,7 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
 
     # Verify tax lots persisted for both equities and crypto
     open_lots = repo.list_open_tax_lots()
-    lot_tickers = sorted(l["normalized_ticker"] for l in open_lots)
+    lot_tickers = sorted(lot["normalized_ticker"] for lot in open_lots)
     assert lot_tickers == ["BTC-USD", "VTI"]
 
     # Verify canceled order was skipped and bank/cc spending signs are negative
@@ -420,8 +425,8 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
     assert nw["totals"]["cash_usd"] == pytest.approx(1550.0, abs=0.01)
 
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
-    assert by_ticker["VTI"]["asset_category"] == "S&P 500"
-    assert by_ticker["SCHD"]["asset_category"] == "S&P 500"
+    assert by_ticker["VTI"]["asset_category"] == "US Equity"
+    assert by_ticker["SCHD"]["asset_category"] == "US Equity"
     assert nw["totals"]["total_debt_usd"] == pytest.approx(450.0, abs=0.01)
     assert nw["totals"]["total_usd"] == pytest.approx(11900.0, abs=0.01)
 
@@ -982,6 +987,8 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
     tool_defs = [
         ("get_accounts", {"type": "object", "properties": {}}),
         ("get_equity_positions", {"type": "object", "properties": {}}),
+        ("get_crypto_positions", {"type": "object", "properties": {}}),
+        ("get_option_positions", {"type": "object", "properties": {}}),
     ]
 
     def mcp_handler(name: str, args: dict[str, Any]) -> Any:
@@ -1001,6 +1008,30 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
                     {"account_number": "5RH90001", "symbol": "ARKK", "description": "ARK INNOVATION ETF", "quantity": 5, "market_price": 60.0, "market_value": 300.0},
                     {"account_number": "5RH90001", "symbol": "VXF", "asset_class": "ETF", "description": "VANGUARD EXTENDED MARKET ETF", "quantity": 4, "market_price": 190.0, "market_value": 760.0},
                     {"account_number": "5RH90001", "symbol": "AAPL", "asset_category": "Custom Tech", "quantity": 3, "market_price": 230.0, "market_value": 690.0},
+                    {"account_number": "5RH90001", "symbol": "MSFT", "asset_category": "__custom__", "quantity": 2, "market_price": 420.0, "market_value": 840.0},
+                    {"account_number": "5RH90001", "symbol": "SNVXX", "asset_category": "Cash  and  Money  Market", "quantity": 100, "market_price": 1.0, "market_value": 100.0},
+                    {"account_number": "5RH90001", "symbol": "912828XY9", "asset_category": "Fixed  Income", "quantity": 10, "market_price": 100.0, "market_value": 1000.0},
+                ]
+            }
+        if name == "get_crypto_positions":
+            return {
+                "positions": [
+                    {"account_number": "5RH90001", "symbol": "BTC", "name": "Bitcoin", "quantity": 0.1, "market_price": 80000.0, "market_value": 8000.0},
+                ]
+            }
+        if name == "get_option_positions":
+            return {
+                "positions": [
+                    {
+                        "account_number": "5RH90001",
+                        "occ_symbol": "AAPL270115C00250000",
+                        "chain_symbol": "AAPL",
+                        "option_type": "call",
+                        "type": "long",
+                        "quantity": 1.0,
+                        "mark_price": 5.0,
+                        "market_value": 500.0,
+                    }
                 ]
             }
         return {}
@@ -1009,18 +1040,47 @@ async def test_robinhood_equity_asset_category_classification_regression(tmp_pat
     res = await RobinhoodMcpConnector(secrets, session_factory=_make_schema_factory(session)).sync(inst, repo)
     assert res.status == "ok"
 
-    by_ticker = {h["normalized_ticker"]: h["asset_category"] for h in repo.list_latest_holdings()}
+    rows_by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    by_ticker = {k: v["asset_category"] for k, v in rows_by_ticker.items()}
     assert by_ticker == {
         "VOO": "S&P 500",
-        "QQQ": "Growth",
+        "QQQ": "Tech",
         "BND": "US Fixed Income",
         "VEA": "International Equity",
         "VNQ": "REIT",
-        "IBM": "Single Stock",
-        "PG": "Single Stock",
+        "IBM": "US Equity",
+        "PG": "US Equity",
         "ARKK": "Uncategorized",
-        "VXF": "Uncategorized",
+        "VXF": "US Equity",
         "AAPL": "Custom Tech",
+        "MSFT": "US Equity",
+        "SNVXX": "Cash",
+        "912828XY9": "US Fixed Income",
+        "BTC-USD": "Crypto",
+        "AAPL270115C00250000": "Options",
     }
+    assert rows_by_ticker["BTC-USD"]["raw_asset_class"] == "CRYPTO"
+    assert rows_by_ticker["BTC-USD"]["source_category"] is None
+    assert rows_by_ticker["AAPL270115C00250000"]["raw_asset_class"] == "OPT"
+    assert rows_by_ticker["AAPL"]["source_category"] == "Custom Tech"
+    assert rows_by_ticker["VXF"]["raw_asset_class"] == "ETF"
+    assert rows_by_ticker["MSFT"]["raw_asset_class"] == "STK"
+    assert rows_by_ticker["MSFT"]["source_category"] is None
+    assert rows_by_ticker["SNVXX"]["raw_asset_class"] == "CASH AND MONEY MARKET"
+    assert rows_by_ticker["SNVXX"]["source_category"] is None
+    assert rows_by_ticker["912828XY9"]["raw_asset_class"] == "FIXED INCOME"
+    assert rows_by_ticker["912828XY9"]["source_category"] is None
+
+    # PR #24 Comments #3 & #4: Override Robinhood BTC-USD, OCC option, and Custom Tech -> Reset-to-Auto restores exact class!
+    repo.set_ticker_category("BTC-USD", "Crypto - Core")
+    repo.set_ticker_category("AAPL270115C00250000", "Tech")
+    repo.set_ticker_category("AAPL", "Growth")
+    assert repo.delete_ticker_category("BTC-USD", reclassify=True)["new_category"] == "Crypto"
+    assert repo.delete_ticker_category("AAPL270115C00250000", reclassify=True)["new_category"] == "Options"
+    assert repo.delete_ticker_category("AAPL", reclassify=True)["new_category"] == "Custom Tech"
+
+    # Auto-Categorize keeps all 12 holdings intact
+    reclass = repo.reclassify_unlocked_holdings()
+    assert reclass["updated_count"] == 0
 
 

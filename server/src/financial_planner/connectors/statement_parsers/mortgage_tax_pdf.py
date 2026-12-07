@@ -906,15 +906,13 @@ def parse_mortgage_or_tax_pdf(
             pay_date = summary.get("last_payment_date") or stmt_date
             p_paid = float(summary.get("last_principal_paid") or 0.0)
             i_paid = float(summary.get("last_interest_paid") or 0.0)
-            esc_paid = float(
-                summary.get("last_escrow_paid")
-                if summary.get("last_escrow_paid") is not None
-                else (summary.get("monthly_escrow") or 0.0)
-            )
+            last_esc = summary.get("last_escrow_paid")
+            esc_paid = float(last_esc if last_esc is not None else (summary.get("monthly_escrow") or 0.0))
             pi_fallback = float(summary.get("monthly_pi") or 0.0)
+            last_total = summary.get("last_total_payment")
             total_paid = float(
-                summary.get("last_total_payment")
-                if summary.get("last_total_payment") is not None
+                last_total
+                if last_total is not None
                 else ((p_paid + i_paid + esc_paid) if (p_paid + i_paid) > 0.0 else (pi_fallback + esc_paid))
             )
             ledger_recorded = False

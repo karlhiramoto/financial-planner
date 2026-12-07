@@ -734,7 +734,8 @@ def commit_reviewed_statement(
                 if pe_prop != prop_id or pe_mtg != mtg_id:
                     raise ValueError("payment_entry property_id and mortgage_id must match the target mortgage.")
                 pe_date = _validate_strict_iso_day(pay_entry.get("entry_date"), "payment_entry.entry_date")
-                assert pe_date is not None
+                if pe_date is None:
+                    raise ValueError("payment_entry.entry_date is required.")
                 pe_month = _validate_strict_month(pay_entry.get("period_month") or pe_date[:7], "payment_entry.period_month")
                 pe_type = str(pay_entry.get("entry_type") or "mortgage_payment").strip()
                 if pe_type not in ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES:
@@ -793,7 +794,8 @@ def commit_reviewed_statement(
                 prop_row = _require_active_property(conn, item.get("property_id"))
                 prop_id = str(prop_row["id"])
                 e_date = _validate_strict_iso_day(item.get("entry_date"), "entry_date")
-                assert e_date is not None
+                if e_date is None:
+                    raise ValueError("entry_date is required.")
                 e_month = _validate_strict_month(item.get("period_month") or e_date[:7], "period_month")
                 e_type = str(item.get("entry_type") or "").strip()
                 if e_type not in ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES:
@@ -865,7 +867,8 @@ def commit_reviewed_statement(
             fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
             ccy = _validate_strict_currency(payload.get("currency"), default="USD")
             qty = _validate_finite_float(payload.get("quantity"), "quantity")
-            assert qty is not None
+            if qty is None:
+                raise ValueError("quantity is required.")
             price_opt = _validate_finite_float(payload.get("market_price_local"), "market_price_local", allow_none=True)
             mv_opt = _validate_finite_float(payload.get("market_value_local"), "market_value_local", allow_none=True)
             if mv_opt is None:
@@ -923,7 +926,8 @@ def commit_reviewed_statement(
                     if not isinstance(k, str) or not k.strip() or len(k) > 80:
                         raise ValueError("Each totals key must be a non-empty string (<= 80 chars).")
                     val = _validate_finite_float(v, f"totals.{k}", min_value=-MAX_MONETARY_VALUE)
-                    assert val is not None
+                    if val is None:
+                        raise ValueError(f"totals.{k} is required.")
                     clean_totals[k.strip()] = val
             sanitized_summary = {
                 "record_type": "tax_document_summary",

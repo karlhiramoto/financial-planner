@@ -1039,7 +1039,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    assert CURRENT_SCHEMA_VERSION == 4
+    assert CURRENT_SCHEMA_VERSION == 6
     repo = LedgerRepository(db_path)
     acct = repo.get_account("v2_chk")
     assert acct is not None
@@ -1062,7 +1062,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [2, 3, 4]
+        assert versions == [2, 3, 4, 5, 6]
 
     # Re-opening is idempotent
     repo2 = LedgerRepository(db_path)
@@ -1070,7 +1070,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
 
 async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Path) -> None:
-    assert SERVER_API_VERSION == 7
+    assert SERVER_API_VERSION == 8
     mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
 
     tools = await mcp.list_tools()
@@ -1094,9 +1094,16 @@ async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Pat
     # 3. Dashboard state + open_financial_dashboard for tab="accounts"
     state_res = await mcp.call_tool("app_get_dashboard_state", {"tab": "accounts", "currency": "EUR"})
     state = state_res.structured_content
-    assert state["server_api_version"] == 7
+    assert state["server_api_version"] == 8
     assert "app_update_account" in state["server_app_tools"]
+    assert {"app_set_ticker_category", "app_import_ticker_categories", "app_reclassify_holdings"} <= set(
+        state["server_app_tools"]
+    )
     assert state["accounts_overview"]["display_currency"] == "EUR"
+    assert isinstance(state["ticker_categories"], list)
+    assert isinstance(state["available_categories"], list)
+    assert "S&P 500" in state["available_categories"]
+    assert state["accounts_overview"]["available_categories"] == state["available_categories"]
 
     dash_res = await mcp.call_tool("open_financial_dashboard", {"tab": "accounts", "currency": "USD"})
     assert "accounts_overview" in dash_res.structured_content
@@ -1319,3 +1326,73 @@ def test_origin_institution_id_and_reset_overrides_deleted_origin_cases(tmp_path
     assert deactivated == 0
     surviving = repo.get_account("old_broker_acct")
     assert surviving is not None and surviving["active"] is True
+
+
+def test_accounts_overview_holding_category_locked_and_available_categories(tmp_path: Path) -> None:
+    repo = LedgerRepository(tmp_path / "acct_cat_locks.db")
+    repo.upsert_fx_rate("2026-11-27", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "b1", "name": "Demo Broker", "connector_type": "ibkr_flex", "country_group": "US"})
+    repo.upsert_account(
+        {
+            "id": "b1_tax",
+            "institution_id": "b1",
+            "name": "Taxable",
+            "account_type": "taxable",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 500.0,
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "b1_tax",
+            "as_of_date": "2026-11-27",
+            "ticker": "VOO",
+            "normalized_ticker": "VOO",
+            "name": "Vanguard S&P 500 ETF",
+            "asset_category": "S&P 500",
+            "currency": "USD",
+            "quantity": 10.0,
+            "cost_basis_local": 4000.0,
+            "market_price_local": 500.0,
+            "market_value_local": 5000.0,
+            "market_value_usd": 5000.0,
+            "market_value_eur": 4545.45,
+            "source": "test",
+        }
+    )
+    # Legacy unnormalized ticker "BRK B" should match canonical override "BRK-B"
+    repo.upsert_holding(
+        {
+            "account_id": "b1_tax",
+            "as_of_date": "2026-11-27",
+            "ticker": "BRK B",
+            "normalized_ticker": "BRK B",
+            "name": "Synthetic Class B Shares",
+            "asset_category": "US Equity",
+            "currency": "USD",
+            "quantity": 5.0,
+            "cost_basis_local": 2000.0,
+            "market_price_local": 450.0,
+            "market_value_local": 2250.0,
+            "market_value_usd": 2250.0,
+            "market_value_eur": 2045.45,
+            "source": "test",
+        }
+    )
+
+    ov_before = compute_accounts_overview(repo, currency="USD")
+    h_before = {h["ticker"]: h for h in ov_before["broker_institutions"][0]["accounts"][0]["holdings"]}
+    assert h_before["VOO"]["category_locked"] is False
+    assert h_before["BRK B"]["category_locked"] is False
+    assert "S&P 500" in ov_before["available_categories"]
+    assert "US Equity" in ov_before["available_categories"]
+
+    repo.set_ticker_category("BRK-B", "Core Compounders", source="user")
+
+    ov_after = compute_accounts_overview(repo, currency="USD")
+    h_after = {h["ticker"]: h for h in ov_after["broker_institutions"][0]["accounts"][0]["holdings"]}
+    assert h_after["VOO"]["category_locked"] is False
+    assert h_after["BRK B"]["category_locked"] is True
+    assert h_after["BRK B"]["asset_category"] == "Core Compounders"
+    assert "Core Compounders" in ov_after["available_categories"]

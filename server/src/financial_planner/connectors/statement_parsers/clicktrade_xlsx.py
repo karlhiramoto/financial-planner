@@ -27,7 +27,7 @@ import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Generator
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -43,6 +43,7 @@ from .broker_csv_ofx import (
     _extract_clicktrade_currency_tag,
     _first_header,
     _normalize_header_name,
+    _strip_bounded_edge_currency,
     extract_statement_date_from_filename,
     format_clicktrade_account_name,
     mask_clicktrade_account_id,
@@ -88,9 +89,6 @@ _PLAIN_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 _EU_THOUSANDS_INT_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
 _MULTI_DOT_EU_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3}){2,}$")
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
-_EDGE_CURRENCY_TOKEN = r"(?:EUR|USD|GBP|CHF|CAD|AUD|NZD|JPY|SEK|NOK|DKK|PLN|HKD|SGD|MXN|[$€£])"
-_LEADING_CURRENCY_RE = re.compile(rf"^{_EDGE_CURRENCY_TOKEN}[\s\u00a0]*", re.IGNORECASE)
-_TRAILING_CURRENCY_RE = re.compile(rf"[\s\u00a0]*{_EDGE_CURRENCY_TOKEN}$", re.IGNORECASE)
 _FRACTIONAL_SHARES_RE = re.compile(r"\b(?:fracci[oó]n(?:es)?|fractional\s+shares?)\b", re.IGNORECASE)
 
 _STRONG_AUDIT_SIGNATURE_HEADERS: frozenset[str] = frozenset(
@@ -122,11 +120,13 @@ def _col_letters_to_index(letters: str) -> int:
     return idx - 1
 
 
-def _strip_edge_currency(text: str) -> tuple[str, bool]:
-    orig = text.strip()
-    s = _LEADING_CURRENCY_RE.sub("", orig).strip()
-    s = _TRAILING_CURRENCY_RE.sub("", s).strip()
-    return s, (s != orig)
+def _strip_edge_currency(
+    text: str,
+    *,
+    allow_sym: bool = True,
+    allow_iso: bool = True,
+) -> tuple[str, bool, bool]:
+    return _strip_bounded_edge_currency(text, allow_percent=False, allow_sym=allow_sym, allow_iso=allow_iso)
 
 
 def _parse_xlsx_number(raw: str) -> float | None:
@@ -141,19 +141,20 @@ def _parse_xlsx_number(raw: str) -> float | None:
     s = (raw or "").strip()
     if not s or s.lower() in _PLACEHOLDER_CELL_VALUES or s.startswith("#"):
         return None
-    s, had_ccy = _strip_edge_currency(s)
+    s, had_sym, had_iso = _strip_edge_currency(s)
+    had_ccy = had_sym or had_iso
     negative = False
     if s.startswith("-"):
         negative = True
-        s, c2 = _strip_edge_currency(s[1:])
-        had_ccy = had_ccy or c2
+        s, s2, i2 = _strip_edge_currency(s[1:], allow_sym=not had_sym, allow_iso=not had_iso)
+        had_ccy = had_ccy or s2 or i2
     elif s.startswith("+"):
-        s, c2 = _strip_edge_currency(s[1:])
-        had_ccy = had_ccy or c2
+        s, s2, i2 = _strip_edge_currency(s[1:], allow_sym=not had_sym, allow_iso=not had_iso)
+        had_ccy = had_ccy or s2 or i2
     elif s.startswith("(") and s.endswith(")"):
         negative = True
-        s, c3 = _strip_edge_currency(s[1:-1])
-        had_ccy = had_ccy or c3
+        s, s3, i3 = _strip_edge_currency(s[1:-1], allow_sym=not had_sym, allow_iso=not had_iso)
+        had_ccy = had_ccy or s3 or i3
     s = s.replace("\u00a0", "").replace(" ", "")
     if not s or s[0] in "+-":
         return None
@@ -233,7 +234,7 @@ def _read_zip_xml_bounded(
     decoded_scan = _decode_xml_for_safety_scan(raw)
     if _FORBIDDEN_XML_STR_RE.search(decoded_scan):
         raise ValueError("Rejected XML containing DOCTYPE or ENTITY declaration.")
-    return ET.fromstring(raw)
+    return ET.fromstring(raw)  # noqa: S314
 
 
 def _resolve_workbook_target(raw_target: str) -> str | None:
@@ -355,7 +356,7 @@ def _is_ignored_detail_sheet(sheet_name: str) -> bool:
     return cleaned.startswith("_") or cleaned.lower() in _DETAIL_SHEET_NAMES
 
 
-def _iter_xlsx_sheets_lazy(path: Path) -> Iterator[tuple[bool, str, list[list[str]]]]:
+def _iter_xlsx_sheets_lazy(path: Path) -> Generator[tuple[bool, str, list[list[str]]], None, None]:
     """Lazily yield `(date1904, sheet_name, rows)`, skipping ignored detail tabs before decompression."""
     if path.stat().st_size > MAX_XLSX_BYTES:
         raise ValueError("XLSX file exceeds maximum supported size.")

@@ -113,24 +113,36 @@ def _default_country_groups() -> dict[str, CountryGroupConfig]:
 
 def _default_allocation_targets() -> list[AllocationTargetConfig]:
     return [
-        AllocationTargetConfig(category="S&P 500", target_pct=30.0, drift_band_abs_pct=2.0, preferred_ticker="VOO"),
-        AllocationTargetConfig(category="US Fixed Income", target_pct=15.0, drift_band_abs_pct=2.0, preferred_ticker="BND"),
-        AllocationTargetConfig(category="International Equity", target_pct=20.0, drift_band_abs_pct=2.0, preferred_ticker="VEA"),
-        AllocationTargetConfig(category="European Equity", target_pct=15.0, drift_band_abs_pct=2.0, preferred_ticker="VGK"),
+        AllocationTargetConfig(category="S&P 500", target_pct=25.0, drift_band_abs_pct=2.0, preferred_ticker="VOO"),
+        AllocationTargetConfig(category="US Equity", target_pct=10.0, drift_band_abs_pct=2.0, preferred_ticker="VTI"),
         AllocationTargetConfig(category="Growth", target_pct=10.0, drift_band_abs_pct=2.0, preferred_ticker="SCHG"),
-        AllocationTargetConfig(category="REIT", target_pct=10.0, drift_band_abs_pct=1.5, preferred_ticker="VNQ"),
+        AllocationTargetConfig(category="Value", target_pct=5.0, drift_band_abs_pct=2.0, preferred_ticker="VBR"),
+        AllocationTargetConfig(category="Small Cap", target_pct=5.0, drift_band_abs_pct=2.0, preferred_ticker="VTWO"),
+        AllocationTargetConfig(category="Tech", target_pct=5.0, drift_band_abs_pct=2.0, preferred_ticker="QQQ"),
+        AllocationTargetConfig(category="International Equity", target_pct=15.0, drift_band_abs_pct=2.0, preferred_ticker="VEA"),
+        AllocationTargetConfig(category="European Equity", target_pct=10.0, drift_band_abs_pct=2.0, preferred_ticker="VGK"),
+        AllocationTargetConfig(category="US Fixed Income", target_pct=10.0, drift_band_abs_pct=2.0, preferred_ticker="BND"),
+        AllocationTargetConfig(category="REIT", target_pct=5.0, drift_band_abs_pct=1.5, preferred_ticker="VNQ"),
     ]
 
 
 def _default_swap_pairs() -> dict[str, list[str]]:
     return {
-        "VOO": ["VTI", "ITOT", "SCHB"],
-        "SPY": ["VTI", "ITOT", "SCHB"],
+        "VOO": ["RSP", "XLG"],
+        "SPY": ["RSP", "XLG"],
+        "VTI": ["ITOT", "SCHB"],
+        "ITOT": ["VTI", "SCHB"],
+        "SCHB": ["VTI", "ITOT"],
+        "QQQ": ["VGT", "XLK", "FTEC"],
+        "VUG": ["SCHG", "IWF", "VOOG"],
+        "SCHG": ["VUG", "IWF", "VOOG"],
+        "VBR": ["AVUV", "IWN", "SLYV"],
+        "VTWO": ["VB", "IJR", "SCHA"],
+        "XLE": ["VDE", "FENY"],
         "VEA": ["IXUS", "IEFA"],
         "VGK": ["IEUR", "EZU"],
         "VNQ": ["SCHH", "IYR"],
         "BND": ["AGG", "SCHZ"],
-        "QQQ": ["QQQM", "VUG"],
     }
 
 

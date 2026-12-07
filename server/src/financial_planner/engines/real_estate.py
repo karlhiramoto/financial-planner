@@ -337,7 +337,9 @@ def _dedup_mortgage_ledger_entries(
             winning_source_by_key[key] = next(iter(by_src))
             continue
 
-        def _src_score(src_name: str) -> tuple[int, int, int]:
+        def _src_score(
+            src_name: str, by_src: dict[str, list[dict[str, Any]]] = by_src
+        ) -> tuple[int, int, int]:
             rows = by_src[src_name]
             has_split = int(
                 any(

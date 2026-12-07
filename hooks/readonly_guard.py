@@ -137,6 +137,9 @@ LOCAL_SAFE_TOOLS = {
     "app_delete_property_portal",
     "app_upsert_property_ledger_entry",
     "app_delete_property_ledger_entry",
+    "app_set_ticker_category",
+    "app_import_ticker_categories",
+    "app_reclassify_holdings",
 }
 
 WORKSPACE_MUTATE_CMD_RE = re.compile(

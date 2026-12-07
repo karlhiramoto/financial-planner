@@ -16,7 +16,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from ...db.repository import LedgerRepository, normalize_loan_suffix
+from ...db.repository import LedgerRepository
 from .appfolio_pdf import (
     APPFOLIO_MARKER_RE,
     OWNER_STATEMENT_RE,
@@ -352,7 +352,7 @@ def parse_mortgage_payment_csv(
             continue
         desc = _scrub_pii_text(raw_desc)
 
-        def _val(col: int | None) -> float:
+        def _val(col: int | None, row: list[str] = row) -> float:
             if col is None or col >= len(row):
                 return 0.0
             parsed_num = _parse_optional_number(row[col])
@@ -618,7 +618,7 @@ def parse_hoa_statement_csv(
             continue
         desc = _scrub_pii_text(raw_desc)
 
-        def _num(col: int | None) -> float:
+        def _num(col: int | None, row: list[str] = row) -> float:
             if col is None or col >= len(row):
                 return 0.0
             parsed_num = _parse_optional_number(row[col])
@@ -1043,20 +1043,20 @@ def parse_pm_owner_csv(
             continue
         raw_mo = row[mo_col].strip()
         if re.match(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$", raw_mo):
-            mo = raw_mo
+            mo: str | None = raw_mo
         else:
             dt = _safe_parse_csv_date(raw_mo)
             mo = dt[:7] if dt else _extract_statement_month(raw_mo, "")
         if not mo:
             continue
 
-        def _f(col: int | None) -> float:
+        def _f(col: int | None, row: list[str] = row) -> float:
             if col is None or col >= len(row):
                 return 0.0
             parsed_num = _parse_optional_number(row[col])
             return abs(parsed_num) if parsed_num is not None else 0.0
 
-        def _opt_f(col: int | None) -> float | None:
+        def _opt_f(col: int | None, row: list[str] = row) -> float | None:
             if col is None or col >= len(row):
                 return None
             parsed_num = _parse_optional_number(row[col])

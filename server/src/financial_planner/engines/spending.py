@@ -17,14 +17,15 @@ from __future__ import annotations
 
 import re
 import statistics
+import sys
 from bisect import bisect_right
 from datetime import date, timedelta
 from typing import Any
 
-try:
-    import re._parser as _re_parser  # type: ignore[import-not-found]
-except ImportError:  # Python 3.10 fallback
-    import sre_parse as _re_parser  # type: ignore[no-redef]
+if sys.version_info >= (3, 11):
+    import re._parser as _re_parser
+else:
+    import sre_parse as _re_parser
 
 from ..db.repository import LedgerRepository
 

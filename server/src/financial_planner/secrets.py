@@ -15,7 +15,7 @@ import threading
 from typing import Protocol
 
 import keyring
-from keyring.errors import KeyringError, PasswordDeleteError
+from keyring.errors import PasswordDeleteError
 
 SERVICE_NAME = "antigravity-financial-planner"
 CHUNK_MANIFEST_FLAG = "__fp_chunked_v1__"
@@ -141,7 +141,7 @@ class KeyringSecretStore:
         """Swallow backend errors ONLY for rollback or post-commit old-generation cleanup."""
         try:
             self._backend.delete_password(self.service_name, key)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             # Windows WinVaultKeyring may raise pywintypes.error (not a KeyringError subclass);
             # rollback / post-commit cleanup must never abort mid-loop or mask committed saves.
             pass

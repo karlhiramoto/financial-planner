@@ -32,15 +32,21 @@ import {
   AccountUpdateRequest,
   AccountsOverviewReport,
   AccumulationPlanReport,
+  AllocationTargetInput,
   ConnectionsPayload,
   CurrencyCode,
   DrawdownSimulationReport,
   HostBridge,
+  ImportTickerCategoriesRequest,
+  ImportTickerCategoriesResult,
   NetWorthSummary,
   PlanningTabFilters,
   PortfolioPerformance,
   RealEstateSummaryReport,
   RebalancingPlan,
+  ReclassifyHoldingsResult,
+  SetTickerCategoryRequest,
+  SetTickerCategoryResult,
   SpendingAnalysisReport,
   SpendingTabFilters,
   SyncSessionState,
@@ -49,6 +55,7 @@ import {
   TaxLossHarvestingReport,
   TaxPlanSimulation,
   TaxTabFilters,
+  TickerCategoryMapping,
   TimeframeId,
   isSafeHttpUrl,
 } from './types';
@@ -64,6 +71,8 @@ interface AppProps {
     net_worth?: NetWorthSummary;
     accounts_overview?: AccountsOverviewReport;
     rebalancing?: RebalancingPlan;
+    ticker_categories?: TickerCategoryMapping[];
+    available_categories?: string[];
     connections?: ConnectionsPayload;
     analyst?: PortfolioPerformance;
     tlh?: TaxLossHarvestingReport;
@@ -183,7 +192,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 7;
+export const EXPECTED_SERVER_API_VERSION = 8;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -194,6 +203,9 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_toggle_institution',
   'app_delete_institution',
   'app_update_account',
+  'app_set_ticker_category',
+  'app_import_ticker_categories',
+  'app_reclassify_holdings',
   'app_enable_banking_list_aspsps',
   'app_enable_banking_start_auth',
   'app_enable_banking_complete_auth',
@@ -334,6 +346,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [accountsFocusInstitutionId, setAccountsFocusInstitutionId] = useState<string | null>(null);
   const [accountsFocusNonce, setAccountsFocusNonce] = useState<number>(0);
   const [rebalancing, setRebalancing] = useState<RebalancingPlan | null>(initialState?.rebalancing || null);
+  const [tickerCategories, setTickerCategories] = useState<TickerCategoryMapping[]>(
+    initialState?.ticker_categories || [],
+  );
+  const [availableCategories, setAvailableCategories] = useState<string[]>(
+    initialState?.available_categories ||
+      initialState?.accounts_overview?.available_categories ||
+      initialState?.rebalancing?.available_categories ||
+      [],
+  );
   const [connections, setConnections] = useState<ConnectionsPayload | null>(initialState?.connections || null);
   const [analyst, setAnalyst] = useState<PortfolioPerformance | null>(initialState?.analyst || null);
   const [tlh, setTlh] = useState<TaxLossHarvestingReport | null>(initialState?.tlh || null);
@@ -494,11 +515,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const spendingFilterSeqRef = useRef<number>(0);
   const realEstatePeriodRef = useRef<string>(realEstatePeriod);
   const realEstatePeriodSeqRef = useRef<number>(0);
+  const allocationFiltersRef = useRef(allocationFilters);
 
   activeTabRef.current = activeTab;
   currencyRef.current = currency;
   spendingFiltersRef.current = spendingFilters;
   realEstatePeriodRef.current = realEstatePeriod;
+  allocationFiltersRef.current = allocationFilters;
   dataModeRef.current = dataMode;
   connectionsRef.current = connections;
 
@@ -605,6 +628,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           clearSyncSession();
           setAccountsOverview(null);
           setAccountsFocusInstitutionId(null);
+          setRebalancing(null);
+          setTickerCategories([]);
+          setAvailableCategories([]);
+          const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
+            contribution_usd: 0,
+            mode: 'cash_only',
+          };
+          allocationFiltersRef.current = clearedAllocation;
+          setAllocationFilters(clearedAllocation);
           const clearedSpending: SpendingTabFilters = {
             window: source === 'tool_result' ? '90D' : spendingFiltersRef.current.window,
             include_pending: spendingFiltersRef.current.include_pending,
@@ -621,12 +653,29 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
       if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
       if (isPlainObject(data.accounts_overview)) {
-        setAccountsOverview(data.accounts_overview as unknown as AccountsOverviewReport);
+        const acctOv = data.accounts_overview as unknown as AccountsOverviewReport;
+        setAccountsOverview(acctOv);
+        if (!Array.isArray(data.available_categories) && Array.isArray(acctOv.available_categories)) {
+          setAvailableCategories(acctOv.available_categories.filter((c): c is string => typeof c === 'string'));
+        }
       }
       if (isPlainObject(data.rebalancing)) {
         const r = data.rebalancing as unknown as RebalancingPlan;
         setRebalancing(r);
-        setAllocationFilters({ contribution_usd: r.contribution_usd, mode: r.mode });
+        const nextAlloc = { contribution_usd: r.contribution_usd, mode: r.mode };
+        allocationFiltersRef.current = nextAlloc;
+        setAllocationFilters(nextAlloc);
+        if (!Array.isArray(data.available_categories) && Array.isArray(r.available_categories)) {
+          setAvailableCategories(r.available_categories.filter((c): c is string => typeof c === 'string'));
+        }
+      }
+      if (Array.isArray(data.ticker_categories)) {
+        setTickerCategories(
+          data.ticker_categories.filter((item): item is TickerCategoryMapping => isPlainObject(item)) as TickerCategoryMapping[],
+        );
+      }
+      if (Array.isArray(data.available_categories)) {
+        setAvailableCategories(data.available_categories.filter((c): c is string => typeof c === 'string'));
       }
       if (isPlainObject(data.connections)) {
         const conn = data.connections as unknown as ConnectionsPayload;
@@ -811,7 +860,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         const effectiveFilters =
           filters ??
           (tab === 'allocation'
-            ? { ...allocationFilters }
+            ? { ...allocationFiltersRef.current }
             : tab === 'analyst'
               ? { ...analystFilters }
               : tab === 'tax'
@@ -879,7 +928,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearManualRefresh,
       evaluateServerStatus,
       markTabLoaded,
-      allocationFilters,
       analystFilters,
       taxFilters,
       planningFilters,
@@ -1180,6 +1228,175 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     [bridge, clearManualRefresh],
   );
 
+  const applyCategoryMutationResponse = useCallback(
+    async (
+      res: Record<string, unknown>,
+      startMode: 'demo' | 'live',
+      seq: number,
+      reqCurrency: CurrencyCode,
+    ) => {
+      if (!mountedRef.current || dataModeRef.current !== startMode) return;
+      if (seq !== requestSeqRef.current || currencyRef.current !== reqCurrency) {
+        if (activeTabRef.current === 'accounts' || activeTabRef.current === 'allocation') {
+          void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+        }
+        return;
+      }
+
+      let updatedAccounts = false;
+      let updatedRebalancing = false;
+      if (isPlainObject(res.accounts_overview)) {
+        const acctOv = res.accounts_overview as unknown as AccountsOverviewReport;
+        setAccountsOverview(acctOv);
+        updatedAccounts = true;
+        if (!Array.isArray(res.available_categories) && Array.isArray(acctOv.available_categories)) {
+          setAvailableCategories(acctOv.available_categories.filter((c): c is string => typeof c === 'string'));
+        }
+      }
+      if (isPlainObject(res.rebalancing)) {
+        const r = res.rebalancing as unknown as RebalancingPlan;
+        setRebalancing(r);
+        const nextAlloc = { contribution_usd: r.contribution_usd, mode: r.mode };
+        allocationFiltersRef.current = nextAlloc;
+        setAllocationFilters(nextAlloc);
+        updatedRebalancing = true;
+        if (!Array.isArray(res.available_categories) && Array.isArray(r.available_categories)) {
+          setAvailableCategories(r.available_categories.filter((c): c is string => typeof c === 'string'));
+        }
+      }
+      if (Array.isArray(res.ticker_categories)) {
+        setTickerCategories(
+          res.ticker_categories.filter((item): item is TickerCategoryMapping => isPlainObject(item)) as TickerCategoryMapping[],
+        );
+      }
+      if (Array.isArray(res.available_categories)) {
+        setAvailableCategories(res.available_categories.filter((c): c is string => typeof c === 'string'));
+      }
+
+      if (activeTabRef.current === 'accounts' && !updatedAccounts) {
+        await fetchTabStateRef.current('accounts', currencyRef.current);
+      } else if (activeTabRef.current === 'allocation' && !updatedRebalancing) {
+        await fetchTabStateRef.current('allocation', currencyRef.current);
+      }
+    },
+    [],
+  );
+
+  const handleSetTickerCategory = useCallback(
+    async (req: SetTickerCategoryRequest): Promise<SetTickerCategoryResult> => {
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        throw new Error('Category editing is unavailable because host server tools are disabled.');
+      }
+      const startMode = dataModeRef.current;
+      const reqCurrency = currencyRef.current;
+      const seq = ++requestSeqRef.current;
+      clearManualRefresh();
+
+      const args: Record<string, unknown> = {
+        ticker: req.ticker,
+        currency: reqCurrency,
+        allocation_filters: { ...allocationFiltersRef.current },
+      };
+      if (req.category !== undefined) args.category = req.category;
+      if (req.reset_to_auto !== undefined) args.reset_to_auto = req.reset_to_auto;
+
+      const res = await bridge.callServerTool('app_set_ticker_category', args);
+      await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+
+      const mapping = isPlainObject(res.mapping) ? res.mapping : {};
+      return {
+        normalized_ticker:
+          typeof mapping.normalized_ticker === 'string' && mapping.normalized_ticker
+            ? mapping.normalized_ticker
+            : req.ticker.trim().toUpperCase(),
+        category: typeof mapping.category === 'string' ? mapping.category : req.category ?? null,
+        new_category: typeof mapping.new_category === 'string' ? mapping.new_category : null,
+        deleted: typeof mapping.deleted === 'boolean' ? mapping.deleted : undefined,
+        holdings_updated: typeof mapping.holdings_updated === 'number' ? mapping.holdings_updated : 0,
+      };
+    },
+    [bridge, clearManualRefresh, applyCategoryMutationResponse],
+  );
+
+  const handleImportTickerCategories = useCallback(
+    async (req: ImportTickerCategoriesRequest): Promise<ImportTickerCategoriesResult> => {
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        throw new Error('Category import is unavailable because host server tools are disabled.');
+      }
+      const startMode = dataModeRef.current;
+      const reqCurrency = currencyRef.current;
+      const seq = ++requestSeqRef.current;
+      clearManualRefresh();
+
+      const args: Record<string, unknown> = {
+        apply_auto_reclassify: Boolean(req.apply_auto_reclassify),
+        currency: reqCurrency,
+        allocation_filters: { ...allocationFiltersRef.current },
+      };
+      if (req.mappings !== undefined) args.mappings = req.mappings;
+      if (req.raw_text !== undefined) args.raw_text = req.raw_text;
+
+      const res = await bridge.callServerTool('app_import_ticker_categories', args);
+      await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+
+      return {
+        imported_count: typeof res.imported_count === 'number' ? res.imported_count : 0,
+        holdings_updated: typeof res.holdings_updated === 'number' ? res.holdings_updated : 0,
+        skipped_rows: typeof res.skipped_rows === 'number' ? res.skipped_rows : 0,
+        warnings: Array.isArray(res.warnings) ? res.warnings.map((w) => String(w)) : [],
+        reclassified_count: typeof res.reclassified_count === 'number' ? res.reclassified_count : 0,
+      };
+    },
+    [bridge, clearManualRefresh, applyCategoryMutationResponse],
+  );
+
+  const handleReclassifyHoldings = useCallback(async (): Promise<ReclassifyHoldingsResult> => {
+    if (!connectedRef.current || !serverToolsAvailableRef.current) {
+      throw new Error('Auto-categorize is unavailable because host server tools are disabled.');
+    }
+    const startMode = dataModeRef.current;
+    const reqCurrency = currencyRef.current;
+    const seq = ++requestSeqRef.current;
+    clearManualRefresh();
+
+    const res = await bridge.callServerTool('app_reclassify_holdings', {
+      currency: reqCurrency,
+      allocation_filters: { ...allocationFiltersRef.current },
+    });
+    await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+
+    return {
+      updated_count: typeof res.updated_count === 'number' ? res.updated_count : 0,
+      unchanged_count: typeof res.unchanged_count === 'number' ? res.unchanged_count : 0,
+      locked_count: typeof res.locked_count === 'number' ? res.locked_count : 0,
+      changes: Array.isArray(res.changes)
+        ? res.changes.filter((c): c is Record<string, unknown> => isPlainObject(c))
+        : [],
+    };
+  }, [bridge, clearManualRefresh, applyCategoryMutationResponse]);
+
+  const handleSaveAllocationTargets = useCallback(
+    async (targets: AllocationTargetInput[]): Promise<void> => {
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        throw new Error('Saving allocation targets is unavailable because host server tools are disabled.');
+      }
+      const startMode = dataModeRef.current;
+      const reqCurrency = currencyRef.current;
+      const seq = ++requestSeqRef.current;
+      clearManualRefresh();
+
+      const res = await bridge.callServerTool('app_save_profile_settings', {
+        section: 'allocation_targets',
+        payload: {
+          targets,
+          allocation_filters: { ...allocationFiltersRef.current },
+        },
+      });
+      await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+    },
+    [bridge, clearManualRefresh, applyCategoryMutationResponse],
+  );
+
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
     if (e.key === 'ArrowRight') {
       e.preventDefault();
@@ -1221,6 +1438,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearSyncSession();
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
+      setRebalancing(null);
+      setTickerCategories([]);
+      setAvailableCategories([]);
+      const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
+        contribution_usd: 0,
+        mode: 'cash_only',
+      };
+      allocationFiltersRef.current = clearedAllocation;
+      setAllocationFilters(clearedAllocation);
       setDataMode('demo');
       await fetchTabStateRef.current(
         activeTabRef.current,
@@ -1257,6 +1483,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearSyncSession();
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
+      setRebalancing(null);
+      setTickerCategories([]);
+      setAvailableCategories([]);
+      const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
+        contribution_usd: 0,
+        mode: 'cash_only',
+      };
+      allocationFiltersRef.current = clearedAllocation;
+      setAllocationFilters(clearedAllocation);
       setDataMode('live');
       await fetchTabStateRef.current(
         activeTabRef.current,
@@ -1679,21 +1914,36 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             canEdit={connected && canCallServerTools}
             focusInstitutionId={accountsFocusInstitutionId}
             focusNonce={accountsFocusNonce}
+            tickerCategories={tickerCategories}
+            availableCategories={availableCategories}
             onClearFocusInstitution={() => setAccountsFocusInstitutionId(null)}
             onUpdateAccount={handleUpdateAccount}
+            onSetTickerCategory={handleSetTickerCategory}
+            onImportTickerCategories={handleImportTickerCategories}
+            onReclassifyHoldings={handleReclassifyHoldings}
             onOpenConnections={() => void handleSelectTab('connections')}
           />
         )}
 
         {!suppressEmptyLoading && activeTab === 'allocation' && (
           <AllocationTab
+            key={dataMode}
             rebalancing={rebalancing}
             currency={currency}
             bridge={bridge}
+            canEdit={connected && canCallServerTools}
+            tickerCategories={tickerCategories}
+            availableCategories={availableCategories}
             onRecalculate={async (contributionUsd, mode) => {
-              setAllocationFilters({ contribution_usd: contributionUsd, mode });
-              await fetchTabState('allocation', currency, { contribution_usd: contributionUsd, mode });
+              const nextAlloc = { contribution_usd: contributionUsd, mode };
+              allocationFiltersRef.current = nextAlloc;
+              setAllocationFilters(nextAlloc);
+              await fetchTabState('allocation', currency, nextAlloc);
             }}
+            onSetTickerCategory={handleSetTickerCategory}
+            onImportTickerCategories={handleImportTickerCategories}
+            onReclassifyHoldings={handleReclassifyHoldings}
+            onSaveAllocationTargets={handleSaveAllocationTargets}
           />
         )}
 
