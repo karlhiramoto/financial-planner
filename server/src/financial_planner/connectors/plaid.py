@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 from typing import Any
@@ -30,6 +29,10 @@ import httpx
 
 from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
 from ..secrets import SecretStore
+from ..util.numbers import safe_float as _safe_float
+from ..util.numbers import safe_optional_float as _safe_optional_float
+from ..util.text import CONTROL_CHAR_RE
+from ..util.text import mask_digits as _mask_digits
 from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import is_unpriced_holding, normalize_ticker_for_yahoo
@@ -98,8 +101,6 @@ MAX_MUTATION_RESTARTS = 2
 PLAID_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{6,128}\Z")
 PLAID_SECRET_RE = re.compile(r"^[A-Za-z0-9._-]{6,256}\Z")
 PLAID_PUBLIC_TOKEN_RE = re.compile(r"^public-(?:production|sandbox)-[A-Za-z0-9._-]{6,256}\Z")
-LONG_DIGITS_RE = re.compile(r"\b\d{6,}\b")
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class PlaidLinkCompletionError(ValueError):
@@ -109,34 +110,6 @@ class PlaidLinkCompletionError(ValueError):
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
-
-
-def _safe_float(raw: Any, default: float = 0.0) -> float:
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        val = float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return default
-    if not math.isfinite(val):
-        return default
-    return val
-
-
-def _safe_optional_float(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return None
-    if not math.isfinite(val):
-        return None
-    return val
-
-
-def _mask_digits(text: str) -> str:
-    return LONG_DIGITS_RE.sub(lambda m: f"****{m.group(0)[-4:]}", text).strip()
 
 
 def _scrub_plaid_error(

@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 from .market_data import (
     GOOGLE_EXCHANGE_SUFFIX_MAP,
     GOOGLE_STRIP_PREFIXES,
@@ -40,7 +41,6 @@ STANDARD_INVESTMENT_CATEGORIES: tuple[str, ...] = (
 )
 
 MAX_INVESTMENT_CATEGORY_LEN = 80
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _RESERVED_CATEGORY_KEYS: frozenset[str] = frozenset({"__custom__", "__auto__"})
 _OPAQUE_TICKER_PREFIXES: tuple[str, ...] = ("PLAID_", "MANUAL:", "TR-")
 

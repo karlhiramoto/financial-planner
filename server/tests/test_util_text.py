@@ -52,9 +52,7 @@ def test_shared_patterns_match_existing_copies() -> None:
         repository._CONTROL_CHAR_RE,
     ):
         assert CONTROL_CHAR_RE.pattern == copy_re.pattern
-    assert LONG_DIGITS_RE.pattern == plaid.LONG_DIGITS_RE.pattern
-    assert LONG_DIGITS_RE.pattern == simplefin.LONG_DIGITS_RE.pattern
-    assert LONG_DIGITS_RE.pattern == teller.LONG_DIGITS_RE.pattern
+    assert LONG_DIGITS_RE.pattern == r"\b\d{6,}\b"
     assert SSN_RE.pattern == property_statements._PII_SSN_RE.pattern == gdrive_statements._SSN_RE.pattern
     assert EIN_RE.pattern == property_statements._PII_EIN_RE.pattern == gdrive_statements._EIN_RE.pattern
     assert PII_LONG_DIGITS_RE.pattern == property_statements._PII_LONG_DIGITS_RE.pattern

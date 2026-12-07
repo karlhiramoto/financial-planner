@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
+from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 from .asset_classification import (
     extract_explicit_source_category,
     extract_generic_raw_asset_class,
@@ -31,7 +32,6 @@ from .gdrive_statements import resolve_confined_path
 from .market_data import normalize_ticker_for_yahoo
 from .statement_parsers.broker_csv_ofx import parse_number
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ROW_INDEX_RE = re.compile(r"^#?\d+\.?$")
 _ISO_CURRENCIES: frozenset[str] = frozenset(
     {

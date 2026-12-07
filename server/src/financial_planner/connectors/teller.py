@@ -16,9 +16,7 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import os
-import re
 import ssl
 import sys
 import tempfile
@@ -30,28 +28,13 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from ..util.numbers import safe_float as _safe_float
+from ..util.text import mask_digits as _mask_digits
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_TELLER_API_BASE = "https://api.teller.io"
 DEFAULT_TX_COUNT = 250
-LONG_DIGITS_RE = re.compile(r"\b\d{6,}\b")
-
-
-def _safe_float(raw: Any, default: float = 0.0) -> float:
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        val = float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return default
-    if not math.isfinite(val):
-        return default
-    return val
-
-
-def _mask_digits(text: str) -> str:
-    return LONG_DIGITS_RE.sub(lambda m: f"****{m.group(0)[-4:]}", text).strip()
 
 
 def _create_mtls_context(cert_pem: str, key_pem: str) -> ssl.SSLContext:

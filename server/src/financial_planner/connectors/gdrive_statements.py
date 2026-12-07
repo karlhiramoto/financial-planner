@@ -13,7 +13,6 @@ Supports:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -35,6 +34,9 @@ from ..db.repository import (
 )
 from ..profile import GDriveFolderConfig
 from ..secrets import SecretStore
+from ..util.text import EIN_RE as _EIN_RE
+from ..util.text import SSN_RE as _SSN_RE
+from ..util.text import sha256_file
 from .market_data import normalize_ticker_for_yahoo
 from .statement_parsers import _common as _statement_parsers_common
 from .statement_parsers.registry import dispatch_statement_parser
@@ -52,8 +54,6 @@ STRICT_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 STRICT_MONTH_RE = re.compile(r"^(?:19|20)\d{2}-(?:0[1-9]|1[0-2])$")
 ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 GDRIVE_EXTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
-_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_EIN_RE = re.compile(r"\b\d{2}-\d{7}\b")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ \t\-]?[A-Z0-9]{2,4}){3,8}\b")
 _LABELED_ACCT_RE = re.compile(
     r"(?i)\b((?:loan|account|acct|mortgage|routing|iban)"
@@ -178,14 +178,6 @@ def resolve_confined_path(raw_path: str | Path, allowed_root: Path) -> Path:
             f"Access denied: path '{raw_path}' must reside inside the configured imports directory '{root}'."
         ) from exc
     return candidate
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def extract_pdf_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
