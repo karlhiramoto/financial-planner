@@ -25,6 +25,7 @@ EXCLUDED_EMPTY_CONNECTOR_TYPES: frozenset[str] = frozenset({"market_data", "gdri
 REAL_ESTATE_PARSER_HINTS: frozenset[str] = frozenset(
     {"appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement"}
 )
+VALID_CURRENCIES = frozenset({"USD", "EUR"})
 _BANK_NAME_HINT_RE = re.compile(
     r"\b(?:bank|banco|credit\s+union|checking|savings|card|amex|chase|ally|citi|bofa|"
     r"wells\s*fargo|bbva|santander|kutxabank|openbank|revolut|n26|caixa|sabadell|unicaja)\b",
@@ -108,6 +109,9 @@ def compute_net_worth_summary(
     persist_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Compute current deduplicated Net Worth + historical snapshots + FX attribution."""
+    display_ccy = str(currency or "USD").strip().upper()
+    if display_ccy not in VALID_CURRENCIES:
+        raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     accounts = repo.list_accounts(active_only=True)
     holdings = repo.list_latest_holdings(primary_only=True)
@@ -328,8 +332,7 @@ def compute_net_worth_summary(
         key=lambda row: (0 if row["accounts_count"] > 0 else 1, -float(row["total_usd"]), str(row["name"]).lower())
     )
 
-    display_ccy = currency.upper() if currency.upper() in {"USD", "EUR"} else "USD"
-    scale = 1.0 if display_ccy == "USD" else (1.0 / fx_rate if fx_rate > 0 else 1.0)
+    scale =1.0 if display_ccy == "USD" else (1.0 / fx_rate if fx_rate > 0 else 1.0)
 
     return {
         "as_of_date": today_str,

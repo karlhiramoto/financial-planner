@@ -24,6 +24,7 @@ from .net_worth import BROKER_ACCOUNT_TYPES, compute_net_worth_summary
 from .rebalancer import BROAD_FUND_TICKERS
 
 VALID_TIMEFRAMES = {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"}
+VALID_CURRENCIES = frozenset({"USD", "EUR"})
 
 BENCHMARK_LABELS: dict[str, str] = {
     "^GSPC": "S&P 500",
@@ -661,7 +662,9 @@ def analyze_portfolio_performance(
     if tf not in VALID_TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Expected one of {sorted(VALID_TIMEFRAMES)}.")
 
-    display_ccy = currency.upper() if currency.upper() in {"USD", "EUR"} else "USD"
+    display_ccy = str(currency or "USD").strip().upper()
+    if display_ccy not in VALID_CURRENCIES:
+        raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     fx_rows = repo.list_fx_rates("EUR", "USD")
     fx_dates = [str(r["as_of_date"]) for r in fx_rows]
