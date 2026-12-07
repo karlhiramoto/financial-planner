@@ -76,6 +76,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Parametrized 9-tabs × USD/EUR payload-budget & schema contract tests plus ASGI verification of `financial_planner.harness` (CSP, Host/CSRF guards, reset modes, offline VPN stub).
 - **`tests/test_util_numbers.py`, `tests/test_util_dates.py`, `tests/test_util_text.py`, `tests/test_util_currency.py`, `tests/test_util_package.py`**
   - Shared `util/` helpers: AST-verified stdlib-only leaf-module invariant (with anti-tautology tests), input-validation and edge-case checks, Hypothesis property tests, and parity checks across every module-private copy they replace.
+- **`tests/test_util_core_adoption.py`**
+  - Identity checks that the `broker_csv_ofx`, `backup` and `db/repository` control-character guards, the `property_statements` PII patterns and `backup._sha256_file` are the shared `util/text.py` helpers.
 - **`tests/test_rebuild.py`**
   - Cross-platform `rebuild.py` toolchain probes, repo-confined `--clean`, lock/bundle checks, Antigravity & Claude Code hook smoke checks, safe `plugins.json` registration, `--check-only`, `--dry-run`, and `--pull` guards.
 - **`tests/conftest.py`, `tests/factories.py`, `tests/test_factories.py`**

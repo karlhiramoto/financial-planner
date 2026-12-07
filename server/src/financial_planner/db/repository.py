@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 from .enums import (
     BROKER_ACCOUNT_TYPES as BROKER_ACCOUNT_TYPES,
 )
@@ -47,7 +48,6 @@ from .migrations import (
 )
 
 _LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MAX_BULK_TICKER_CATEGORIES = 1000
 MAX_TICKER_LEN = 64
 MAX_TICKER_SOURCE_LEN = 40

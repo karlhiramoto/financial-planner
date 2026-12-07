@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
+from ...util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 from ..asset_classification import (
     extract_explicit_source_category,
     extract_generic_raw_asset_class,
@@ -1099,7 +1100,6 @@ _EXPLICIT_CATEGORY_SPANISH_GENERIC: frozenset[str] = frozenset(
 )
 
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _classify_clicktrade_raw_asset_class(raw_cat: str | None) -> str:
