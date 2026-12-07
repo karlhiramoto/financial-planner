@@ -177,7 +177,7 @@ ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     "plaid": frozenset({"environment", "api_base_url", "country_codes"}),
     "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
     "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
-    "browser_fallback": frozenset({"parser_hint"}),
+    "browser_fallback": frozenset({"parser_hint", "include_account_types", "exclude_account_types"}),
     "sheets_bootstrap": frozenset({"spreadsheet_label"}),
     "market_data": frozenset(),
     "manual": frozenset(),
@@ -534,6 +534,11 @@ def validate_and_sanitize_institution(
         if k in strip_keys:
             continue
         if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        if k in {"include_account_types", "exclude_account_types"}:
+            from .connectors.statement_parsers.troweprice_csv import sanitize_account_type_filter_list
+
+            cleaned_cfg[k] = sanitize_account_type_filter_list(v, field=k)
             continue
         cleaned_cfg[k] = v
 

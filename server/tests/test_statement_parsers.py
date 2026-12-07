@@ -4880,3 +4880,505 @@ def test_spanish_csv_explicit_category_column_preserved_under_clicktrade_profile
     assert repo.delete_ticker_category("AGG", reclassify=True)["new_category"] == "Global Bonds"
     assert repo.delete_ticker_category("CHEM.DE", reclassify=True)["new_category"] == "Petchem"
 
+
+
+def test_troweprice_tx_and_holdings_csv_pii_free_and_filtered(tmp_path: Path) -> None:
+    """T. Rowe Price CSV parser filters account types, normalizes signs, and never stores PII."""
+    import json
+    import math
+
+    repo = LedgerRepository(tmp_path / "trowe.db")
+    repo.upsert_fx_rate("2026-12-04", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "troweprice",
+            "name": "T. Rowe Price",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": 1,
+            "enabled": 1,
+            "config_json": '{"exclude_account_types": ["Trust", "UGMA_UTMA", "UGMA/UTMA"]}',
+        }
+    )
+
+    imports = tmp_path / "imports"
+    imports.mkdir()
+
+    tx_csv = imports / "troweprice_transaction_history_3yr_2026-12-07.csv"
+    tx_csv.write_text(
+        '"Account Type","Trade Date","Transaction Type","Transaction Details","Account Name","Account Ticker","Account Number","Owners","Net Dollar Amount","Quantity","Price","Cost Basis"\n'
+        '"Trust","12/04/2026","CASH DIVIDEND RECEIVED","100 SHRS ACME CORP","Brokerage - Trust","ACME","1000000001-1","John Doe, Mary Doe","$50.00","0.0000","$0.00",\n'
+        '"UGMA_UTMA","12/03/2026","INCOME REINVEST","Dividend Reinv","Equity Index 500 Fund","PREIX","2000000002-2","Child Doe, Jane Doe","$12.34","0.0650","$189.65",\n'
+        '"Traditional IRA","11/05/2026","XXXX CONTRIBUTION","CONTRIBUTION","Equity Index 500 Fund - I Class","PRUIX","3000000003-3","Jane Doe","$625.00","3.2730","$190.95",\n'
+        '"Roth IRA","07/20/2026","ROTH CONVERSION EXCHANGE IN","CONVERSION IN","Equity Index 500 Fund - I Class","PRUIX","4000000004-4","Jane Doe","$15,000.00","77.6200","$193.25",\n'
+        '"Traditional IRA","07/20/2026","ROTH CONVERSION EXCHANGE OUT","CONVERSION OUT","Equity Index 500 Fund - I Class","PRUIX","3000000003-3","Jane Doe","$15,000.00","77.6200","$193.25",\n'
+        '"Rollover IRA","06/26/2026","INCOME REINVEST","Dividend Reinv","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$176.58","1.7665","$99.96",\n'
+        '"Rollover IRA","05/01/2026","DIRECT REGISTRATION FEE","ANNUAL FEE","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$20.00","0.2000","$100.00",\n'
+        '"Rollover IRA","04/15/2026","INTEREST PAYMENT","MONEY MARKET INTEREST","U.S. Treasury Money Fund","PRTXX","5000000005-5","Jane Doe","$14.25","14.2500","$1.00",\n'
+        '"Rollover IRA","04/15/2026","TAX WITHHELD","FEDERAL WITHHOLDING","U.S. Treasury Money Fund","PRTXX","5000000005-5","Jane Doe","$0.00","0.0000","$1.00",\n'
+        '"Rollover IRA","04/14/2026","DIVIDEND WITHHOLDING","NONRESIDENT TAX","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$15.00","0.0000","$1.00",\n'
+        '"Rollover IRA","03/10/2026","SELL","REDEMPTION","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$500.00","5.0000","$100.00",\n'
+        '"Rollover IRA","03/01/2026","TRANSFER OUT","OUTGOING TRANSFER","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$250.00","2.5000","$100.00",\n'
+        '"Rollover IRA","02/15/2026","TRANSFER FROM OTHER ACCOUNT","INCOMING TRANSFER","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$1,000.00","10.0000","$100.00",\n'
+        '"Roth IRA","02/10/2026","TAX-EXEMPT DIVIDEND","TAX FREE INCOME","Tax-Free Income Fund","PRTAX","4000000008-8","Jane Doe","$12.00","1.2000","$10.00",\n'
+        '"Traditional IRA","02/05/2026","ROTH CONVERSION","CONVERSION","Equity Index 500 Fund - I Class","PRUIX","3000000003-3","Jane Doe","$1,500.00","7.5000","$200.00",\n'
+        '"Roth IRA","02/05/2026","ROTH CONVERSION","CONVERSION","Equity Index 500 Fund - I Class","PRUIX","4000000004-4","Jane Doe","$1,500.00","7.5000","$200.00",\n'
+        '"Rollover IRA","02/01/2026","BUY","PURCHASE","Growth Stock Fund - I Class","PRUFX","5000000005-5","Jane Doe","$300.00","3.0000","$100.00",\n',
+        encoding="utf-8",
+    )
+
+    hold_csv = imports / "troweprice_holdings_2026-12-04.csv"
+    hold_csv.write_text(
+        '"Account Type","Account Name","Account Ticker","Account Number","Owners","Quantity","Price","Market Value"\n'
+        '"Trust","Brokerage - Trust","ACME","1000000001-1","John Doe, Mary Doe","100.0","$50.00","$5,000.00"\n'
+        '"Rollover IRA","Equity Index 500 Fund - I Class","PRUIX","5000000006-6","Jane Doe","345.713","$189.73","$65,592.13"\n'
+        '"Roth IRA","Latin America Fund","PRLAX","4000000007-7","Jane Doe","450.971","$21.77","$9,817.64"\n',
+        encoding="utf-8",
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(tx_csv), "filename": tx_csv.name},
+            {"local_path": str(hold_csv), "filename": hold_csv.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 2
+    assert res["needs_review_count"] == 0
+
+    accts = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    assert set(accts.keys()) == {
+        "troweprice_rollover_ira",
+        "troweprice_roth_ira",
+        "troweprice_traditional_ira",
+    }
+    assert accts["troweprice_rollover_ira"]["account_type"] == "traditional_ira"
+    assert accts["troweprice_rollover_ira"]["tax_bucket"] == "tax_deferred"
+    assert accts["troweprice_roth_ira"]["account_type"] == "roth_ira"
+    assert accts["troweprice_roth_ira"]["tax_bucket"] == "tax_free"
+    assert accts["troweprice_traditional_ira"]["institution_id"] == "troweprice"
+
+    txs = repo.list_transactions()
+    assert len(txs) == 16
+    by_type_date = {(t["account_id"], t["tx_type"], t["booking_date"]): t["amount_local"] for t in txs}
+    assert by_type_date[("troweprice_traditional_ira", "deposit", "2026-11-05")] == 625.00
+    # Funded contribution also books the buy leg so wash-sale detection sees the acquisition
+    assert by_type_date[("troweprice_traditional_ira", "buy", "2026-11-05")] == -625.00
+    assert by_type_date[("troweprice_roth_ira", "transfer", "2026-07-20")] == 15000.00
+    assert by_type_date[("troweprice_traditional_ira", "transfer", "2026-07-20")] == -15000.00
+    assert by_type_date[("troweprice_rollover_ira", "dividend", "2026-06-26")] == 176.58
+    assert by_type_date[("troweprice_rollover_ira", "fee", "2026-05-01")] == -20.00
+    assert by_type_date[("troweprice_rollover_ira", "interest", "2026-04-15")] == 14.25
+    assert by_type_date[("troweprice_rollover_ira", "tax", "2026-04-15")] == 0.0
+    assert not math.copysign(1.0, by_type_date[("troweprice_rollover_ira", "tax", "2026-04-15")]) < 0
+    assert by_type_date[("troweprice_rollover_ira", "tax", "2026-04-14")] == -15.00
+    # Ledger-wide cash sign convention: sells are proceeds (+), buys are outflows (-)
+    assert by_type_date[("troweprice_rollover_ira", "sell", "2026-03-10")] == 500.00
+    assert by_type_date[("troweprice_rollover_ira", "buy", "2026-02-01")] == -300.00
+    # External transfers are deposit/withdrawal so TWR/Modified Dietz sees them as cashflows
+    assert by_type_date[("troweprice_rollover_ira", "withdrawal", "2026-03-01")] == -250.00
+    assert by_type_date[("troweprice_rollover_ira", "deposit", "2026-02-15")] == 1000.00
+    # Tax-exempt income stays a dividend, not a negative tax payment
+    assert by_type_date[("troweprice_roth_ira", "dividend", "2026-02-10")] == 12.00
+    # Direction-less Roth conversion: Traditional side is the outflow, Roth side the inflow
+    assert by_type_date[("troweprice_traditional_ira", "transfer", "2026-02-05")] == -1500.00
+    assert by_type_date[("troweprice_roth_ira", "transfer", "2026-02-05")] == 1500.00
+    # Transaction Type is preserved in the description so DRIP / wash-sale detection sees REINVEST
+    reinv = [t for t in txs if t["account_id"] == "troweprice_rollover_ira" and t["booking_date"] == "2026-06-26"]
+    assert reinv and "REINVEST" in reinv[0]["description"].upper()
+
+    # Re-import idempotency: zero duplicate transactions or holdings
+    res_re = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(tx_csv), "filename": tx_csv.name},
+            {"local_path": str(hold_csv), "filename": hold_csv.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res_re["skipped_duplicate"] == 2
+    assert len(repo.list_transactions()) == 16
+
+    holdings = repo.list_latest_holdings(primary_only=False)
+    assert len(holdings) == 2
+    assert {h["normalized_ticker"] for h in holdings} == {"PRUIX", "PRLAX"}
+
+    # Zero-PII check across accounts, transactions, holdings, and extracted_summary_json
+    with repo.connect() as conn:
+        docs = [dict(r) for r in conn.execute("SELECT extracted_summary_json FROM ingested_documents").fetchall()]
+    summaries = [json.loads(d["extracted_summary_json"]) for d in docs]
+    assert summaries[0]["skipped_filtered_rows"] == 2
+    assert summaries[1]["skipped_filtered_rows"] == 1
+    blob = repr(accts) + repr(txs) + repr(holdings) + repr(docs)
+    for pii_token in ("John Doe", "Mary Doe", "Jane Doe", "Child Doe", "1000000001", "2000000002", "3000000003", "4000000004", "5000000005"):
+        assert pii_token not in blob
+
+    # Filtered-all-rows case + include_account_types allowlist still marks document parsed (not needs_review)
+    with repo.connect() as conn:
+        conn.execute(
+            "UPDATE institutions SET config_json = ? WHERE id = ?",
+            ('{"include_account_types": ["Roth IRA"]}', "troweprice"),
+        )
+        conn.commit()
+    all_filtered_csv = imports / "troweprice_trust_only_2026-12-07.csv"
+    all_filtered_csv.write_text(
+        '"Account Type","Trade Date","Transaction Type","Transaction Details","Account Name","Account Ticker","Account Number","Owners","Net Dollar Amount","Quantity","Price","Cost Basis"\n'
+        '"Trust","12/04/2026","CASH DIVIDEND RECEIVED","100 SHRS ACME CORP","Brokerage - Trust","ACME","1000000001-1","John Doe","$50.00","0.0000","$0.00",\n',
+        encoding="utf-8",
+    )
+    res_filtered = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(all_filtered_csv), "filename": all_filtered_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_filtered["parsed"] == 1
+    assert res_filtered["needs_review_count"] == 0
+
+    # Filters configured but no Account Type column: nothing imported, routed to needs_review
+    no_type_csv = imports / "troweprice_no_type_2026-12-07.csv"
+    no_type_csv.write_text(
+        '"Account Number","Fund Name","Ticker","Shares","Share Price","Balance"\n'
+        '"999888777","Blue Chip Growth","TRBCX","10.0","$100.00","$1,000.00"\n',
+        encoding="utf-8",
+    )
+    res_no_type = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(no_type_csv), "filename": no_type_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_no_type["parsed"] == 0
+    assert res_no_type["needs_review_count"] == 1
+    assert not any(h["normalized_ticker"] == "TRBCX" for h in repo.list_latest_holdings(primary_only=False))
+
+    # Without filters, a legacy no-Account-Type file falls back to masked account numbers (full number never stored)
+    with repo.connect() as conn:
+        conn.execute("UPDATE institutions SET config_json = ? WHERE id = ?", ("{}", "troweprice"))
+        conn.commit()
+    no_type_csv2 = imports / "troweprice_no_type_unfiltered_2026-12-07.csv"
+    no_type_csv2.write_text(
+        '"Account Number","Fund Name","Ticker","Shares","Share Price","Balance"\n'
+        '"999888777","Blue Chip Growth","TRBCX","10.0","$100.00","$1,000.00"\n'
+        '"111222333","Blue Chip Growth","TRBCX","5.0","$100.00","$500.00"\n',
+        encoding="utf-8",
+    )
+    res_no_type2 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(no_type_csv2), "filename": no_type_csv2.name}],
+        allowed_root=imports,
+    )
+    assert res_no_type2["parsed"] == 1
+    trbcx = [h for h in repo.list_latest_holdings(primary_only=False) if h["normalized_ticker"] == "TRBCX"]
+    assert len({h["account_id"] for h in trbcx}) == 2
+    acct_blob = repr(repo.list_accounts(active_only=False))
+    assert "999888777" not in acct_blob and "111222333" not in acct_blob
+    with repo.connect() as conn:
+        warn_row = conn.execute(
+            "SELECT extracted_summary_json FROM ingested_documents WHERE filename = ?", (no_type_csv2.name,)
+        ).fetchone()
+    assert "no 'Account Type' column" in warn_row["extracted_summary_json"]
+
+    # Same Account Type with different owners warns (owners compared only as in-memory digests)
+    multi_owner_csv = imports / "troweprice_multi_owner_2026-12-07.csv"
+    multi_owner_csv.write_text(
+        '"Account Type","Account Name","Account Ticker","Account Number","Owners","Quantity","Price","Market Value"\n'
+        '"Joint","Equity Index 500 Fund","PREIX","6000000001-1","Alice Example","1.0","$100.00","$100.00"\n'
+        '"Joint","Equity Index 500 Fund","PREIX","6000000002-2","Bob Example","2.0","$100.00","$200.00"\n'
+        '"Mystery Plan","Equity Index 500 Fund","PREIX","6000000003-3","Alice Example","1.0","$100.00","$100.00"\n',
+        encoding="utf-8",
+    )
+    res_multi = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(multi_owner_csv), "filename": multi_owner_csv.name}],
+        allowed_root=imports,
+    )
+    assert res_multi["parsed"] == 1
+    with repo.connect() as conn:
+        multi_row = conn.execute(
+            "SELECT extracted_summary_json FROM ingested_documents WHERE filename = ?", (multi_owner_csv.name,)
+        ).fetchone()
+    multi_summary = multi_row["extracted_summary_json"]
+    assert "troweprice_joint" in multi_summary and "different owner registrations" in multi_summary
+    assert "Unrecognized T. Rowe Price account type for 'troweprice_mystery_plan'" in multi_summary
+    assert "Alice" not in multi_summary and "Bob" not in multi_summary
+
+    # Negative-match isolation: generic CSV with Account Type + Net Dollar Amount is not misclassified as T. Rowe Price
+    generic_bank = imports / "generic_checking_2026-12-07.csv"
+    generic_bank.write_text(
+        '"Account Type","Date","Description","Net Dollar Amount"\n'
+        '"Checking","12/01/2026","Coffee Shop","-5.25"\n',
+        encoding="utf-8",
+    )
+    res_gen = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(generic_bank), "filename": generic_bank.name, "account_id": "gen_chk"}],
+        allowed_root=imports,
+    )
+    assert res_gen["parsed"] == 1
+    assert any(t["account_id"] == "gen_chk" for t in repo.list_transactions())
+
+    # Backup & main institution config validation preserves exclude_account_types / include_account_types
+    from financial_planner.backup import (
+        ALLOWED_CONFIG_KEYS_BY_CONNECTOR as BACKUP_ALLOWED_KEYS,
+        validate_and_sanitize_institution,
+    )
+    from financial_planner.main import ALLOWED_CONFIG_KEYS_BY_CONNECTOR as MAIN_ALLOWED_KEYS
+
+    filter_keys = {"include_account_types", "exclude_account_types"}
+    assert filter_keys <= BACKUP_ALLOWED_KEYS["browser_fallback"]
+    assert filter_keys <= MAIN_ALLOWED_KEYS["browser_fallback"]
+    # Not accepted where the parser never reads them (would be silently ignored)
+    for conn_type in ("gdrive_folder", "manual"):
+        assert not (filter_keys & BACKUP_ALLOWED_KEYS[conn_type])
+        assert not (filter_keys & MAIN_ALLOWED_KEYS[conn_type])
+
+    sanitized_inst, _ = validate_and_sanitize_institution(
+        {
+            "id": "troweprice",
+            "name": "T. Rowe Price",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "config_json": '{"exclude_account_types": ["Trust", "UGMA_UTMA", "trust"]}',
+        },
+        strip_ledger_coupled=False,
+    )
+    assert sanitized_inst["config"] == {"exclude_account_types": ["Trust", "UGMA_UTMA"]}
+
+
+@pytest.mark.parametrize(
+    ("action", "amount", "account_type", "expected"),
+    [
+        ("BUY", 300.0, "taxable", ("buy", -300.0)),
+        ("SELL", 500.0, "taxable", ("sell", 500.0)),
+        ("SHARES PURCHASED", 500.0, "taxable", ("buy", -500.0)),
+        ("SHARES PURCHASED ACH", 250.0, "taxable", ("buy", -250.0)),
+        ("PERIODIC PURCHASE - ACH", 100.0, "taxable", ("buy", -100.0)),
+        ("WIRE PURCHASE", 100.0, "taxable", ("buy", -100.0)),
+        ("SHARES REDEEMED ACH", 145.75, "taxable", ("sell", 145.75)),
+        ("WITHDRAWAL PAYMENT", 238.73, "taxable", ("sell", 238.73)),
+        ("XXXX CONTRIBUTION", 625.0, "traditional_ira", ("buy", -625.0)),
+        ("PRE TAX CONTRIBUTION", 100.0, "401k", ("buy", -100.0)),
+        ("AFTER TAX CONTRIBUTION", 100.0, "401k", ("buy", -100.0)),
+        ("CASH DIVIDEND REINVESTED", 21.57, "taxable", ("dividend", 21.57)),
+        ("PARTNERSHIP DISTRIBUTION", 269.32, "taxable", ("dividend", 269.32)),
+        ("CAP GAIN DISTRIBUTION", 100.0, "taxable", ("dividend", 100.0)),
+        ("TAX-EXEMPT DIVIDEND", 12.0, "taxable", ("dividend", 12.0)),
+        ("TAX FREE INCOME DIVIDEND", 12.0, "taxable", ("dividend", 12.0)),
+        ("FEDERAL TAX-EXEMPT DIVIDEND", 100.0, "taxable", ("dividend", 100.0)),
+        ("STATE TAX-FREE INCOME", 100.0, "taxable", ("dividend", 100.0)),
+        ("INTEREST INCOME", 5.0, "taxable", ("interest", 5.0)),
+        ("FOREIGN TAX PAID", 3.0, "taxable", ("tax", -3.0)),
+        ("TAX ON DIVIDEND", 3.0, "taxable", ("tax", -3.0)),
+        ("DIVIDEND WITHHOLDING", 15.0, "taxable", ("tax", -15.0)),
+        ("SWEEP TO BROKERAGE ACCOUNT", 1000.0, "taxable", ("transfer", -1000.0)),
+        ("PURCHASED FROM BRKGE ACCT", 5.5, "taxable", ("transfer", 5.5)),
+        ("EXCHANGE TO FUND XX", 10768.84, "roth_ira", ("sell", 10768.84)),
+        ("EXCHANGE FROM FUND XX", 10768.84, "roth_ira", ("buy", -10768.84)),
+        ("EXCHANGE PURCHASE", 500.0, "taxable", ("buy", -500.0)),
+        ("AMA CONVERSION", 52514.19, "traditional_ira", ("sell", 52514.19)),
+        ("NON_TAX CONV {FMACCOUNT}", 52514.19, "traditional_ira", ("buy", -52514.19)),
+        ("ROTH CONVERSION", 1500.0, "traditional_ira", ("transfer", -1500.0)),
+        ("ROTH CONVERSION", 1500.0, "roth_ira", ("transfer", 1500.0)),
+        ("ROTH CONVERSION DISTRIBUTION", 1500.0, "traditional_ira", ("transfer", -1500.0)),
+        ("ROTH CONVERSION EXCHANGE IN", 1500.0, "roth_ira", ("transfer", 1500.0)),
+        ("TRANSFER FROM OTHER ACCOUNT", 1000.0, "traditional_ira", ("deposit", 1000.0)),
+        ("TRANSFER TO XXXXXXXXXX", 0.0, "taxable", ("withdrawal", 0.0)),
+        ("ROLLOVER CONTRIBUTION", 100000.0, "traditional_ira", ("buy", -100000.0)),
+        ("INCOMING ROLLOVER", 100000.0, "traditional_ira", ("deposit", 100000.0)),
+        ("EXCESS CONTRIBUTION RETURN", 200.0, "roth_ira", ("sell", 200.0)),
+        ("CONTRIBUTION REVERSAL", 200.0, "traditional_ira", ("sell", 200.0)),
+        ("CONVERSION CONTRIBUTION", 1500.0, "roth_ira", ("transfer", 1500.0)),
+        ("WITHDRAWAL FEE", 10.0, "taxable", ("fee", -10.0)),
+        ("WIRE REDEMPTION FEE", 10.0, "taxable", ("fee", -10.0)),
+        ("INTEREST WITHDRAWAL", 10.0, "taxable", ("interest", 10.0)),
+        ("FOREIGN TAX PAID ON DIVIDEND", 4.0, "taxable", ("tax", -4.0)),
+        ("FEDERAL INCOME TAX", 100.0, "traditional_ira", ("tax", -100.0)),
+        ("STATE INCOME TAX", 50.0, "traditional_ira", ("tax", -50.0)),
+        ("DIVIDEND FEDERAL TAX", 4.0, "taxable", ("tax", -4.0)),
+        ("ROTH CONV FED TAX", 100.0, "traditional_ira", ("tax", -100.0)),
+        ("CONTRIBUTION", 0.0, "traditional_ira", ("buy", 0.0)),
+        ("SECURITY RECEIVED", 0.0, "taxable", ("deposit", 0.0)),
+        ("SECURITY RECEIVED", 750.0, "taxable", ("deposit", 750.0)),
+        ("REVERSE SPLIT", 25.0, "taxable", ("corporate_action", 0.0)),
+        ("STOCK SPIN-OFF RECEIVED", 0.0, "taxable", ("corporate_action", 0.0)),
+        ("TAX REFUND", 50.0, "taxable", ("tax", 50.0)),
+        ("STATE TAX REFUND", 50.0, "taxable", ("tax", 50.0)),
+        ("TAX PAYMENT REVERSAL", 50.0, "taxable", ("tax", -50.0)),
+        ("FEE REFUND", 20.0, "taxable", ("fee", 20.0)),
+        ("SECURITIES DELIVERED", 750.0, "taxable", ("withdrawal", -750.0)),
+        ("AUTOMATIC REINVESTMENT", 12.0, "taxable", ("dividend", 12.0)),
+        ("FED TAX-DEFERRED", 10.0, "traditional_ira", ("corporate_action", 10.0)),
+        ("SYSTEMATIC PURCHASE", 100.0, "taxable", ("buy", -100.0)),
+        ("TELEPHONE REDEMPTION", 100.0, "taxable", ("sell", 100.0)),
+        ("PURCHASE CANCELLED", 100.0, "taxable", ("sell", 100.0)),
+        ("SOMETHING NEW", 5.0, "taxable", ("corporate_action", 5.0)),
+    ],
+)
+def test_troweprice_action_sign_mapping(action: str, amount: float, account_type: str, expected: tuple[str, float]) -> None:
+    """T. Rowe Price actions follow the ledger-wide cash sign convention and never emit -0.0."""
+    import math
+
+    from financial_planner.connectors.statement_parsers.troweprice_csv import (
+        normalize_troweprice_tx_action_and_amount,
+    )
+
+    tx_type, _cat, signed = normalize_troweprice_tx_action_and_amount(
+        action, amount, has_symbol=True, account_type=account_type
+    )
+    assert (tx_type, signed) == expected
+    if signed == 0.0:
+        assert math.copysign(1.0, signed) > 0
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        ("XXXX CONTRIBUTION", ("deposit", 1)),
+        ("SHARES PURCHASED ACH", ("deposit", 1)),
+        ("WIRE PURCHASE", ("deposit", 1)),
+        ("SYSTEMATIC PURCHASE", ("deposit", 1)),
+        ("TELEPHONE REDEMPTION", ("withdrawal", -1)),
+        ("ACH PURCHASE CANCELLED", ("withdrawal", -1)),
+        ("REVERSE SPLIT", None),
+        ("AUTOMATIC REINVESTMENT", None),
+        ("SHARES REDEEMED ACH", ("withdrawal", -1)),
+        ("WITHDRAWAL PAYMENT", ("withdrawal", -1)),
+        ("EXCESS CONTRIBUTION RETURN", ("withdrawal", -1)),
+        ("WITHDRAWAL FEE", None),
+        ("PURCHASE CHECK FEE", None),
+        ("INTEREST WITHDRAWAL", None),
+        ("ROTH CONVERSION CONTRIBUTION", None),
+        ("FEDERAL TAX WITHHELD", None),
+        ("BUY", None),
+        ("EXCHANGE PURCHASE", None),
+    ],
+)
+def test_troweprice_external_cash_leg(action: str, expected: tuple[str, int] | None) -> None:
+    """Only externally funded purchases / paid-out redemptions get a deposit/withdrawal cash leg."""
+    from financial_planner.connectors.statement_parsers.troweprice_csv import troweprice_external_cash_leg
+
+    assert troweprice_external_cash_leg(action) == expected
+
+
+def test_troweprice_tx_csv_cash_legs_wash_sale_and_missing_account_type(tmp_path: Path) -> None:
+    """Funded purchases book buy + deposit legs; tx CSVs without Account Type fall back or need review."""
+    import re
+
+    from financial_planner.engines.tax_planner import _is_wash_sale_acquisition_tx
+
+    repo = LedgerRepository(tmp_path / "trowe_tx.db")
+    repo.upsert_institution(
+        {
+            "id": "troweprice",
+            "name": "T. Rowe Price",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": 1,
+            "enabled": 1,
+            "config_json": "{}",
+        }
+    )
+    imports = tmp_path / "imports"
+    imports.mkdir()
+    header = (
+        '"Account Type","Trade Date","Transaction Type","Transaction Details","Account Name",'
+        '"Account Ticker","Account Number","Owners","Net Dollar Amount","Quantity","Price","Cost Basis"\n'
+    )
+    tx_csv = imports / "troweprice_ach_2026-12-07.csv"
+    tx_csv.write_text(
+        header
+        + '"Individual","06/26/2026","SHARES PURCHASED ACH","ACH PURCHASE","Equity Index 500 Fund","PREIX",'
+        '"7000000001-1","Pat Example","$250.00","1.2500","$200.00",\n'
+        + '"Individual","06/20/2026","SHARES REDEEMED ACH","ACH REDEMPTION","Equity Index 500 Fund","PREIX",'
+        '"7000000001-1","Pat Example","$400.00","2.0000","$200.00",\n',
+        encoding="utf-8",
+    )
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(tx_csv), "filename": tx_csv.name}],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 1
+    txs = repo.list_transactions()
+    legs = sorted((t["booking_date"], t["tx_type"], t["amount_local"]) for t in txs)
+    assert legs == [
+        ("2026-06-20", "sell", 400.0),
+        ("2026-06-20", "withdrawal", -400.0),
+        ("2026-06-26", "buy", -250.0),
+        ("2026-06-26", "deposit", 250.0),
+    ]
+    buy_leg = next(t for t in txs if t["tx_type"] == "buy")
+    assert _is_wash_sale_acquisition_tx(buy_leg, [re.compile(r"\bPREIX\b")])
+
+    # Re-import of a modified copy (new document hash) upserts both legs idempotently by external_tx_id
+    tx_csv_copy = imports / "troweprice_ach_copy_2026-12-07.csv"
+    tx_csv_copy.write_text(
+        tx_csv.read_text(encoding="utf-8")
+        + '"Individual","06/27/2026","WITHDRAWAL FEE","FEE","Equity Index 500 Fund","PREIX",'
+        '"7000000001-1","Pat Example","$10.00","0.0000","$0.00",\n',
+        encoding="utf-8",
+    )
+    ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(tx_csv_copy), "filename": tx_csv_copy.name}],
+        allowed_root=imports,
+    )
+    after = sorted((t["booking_date"], t["tx_type"], t["amount_local"]) for t in repo.list_transactions())
+    # Original 4 legs unchanged; the fee row adds only a fee (no fake withdrawal cash leg)
+    assert after == sorted(legs + [("2026-06-27", "fee", -10.0)])
+
+    # Transaction CSV without Account Type: masked-number fallback + warning (no filters configured)
+    no_type_header = (
+        '"Trade Date","Transaction Type","Transaction Details","Account Ticker","Account Number",'
+        '"Net Dollar Amount","Quantity","Price"\n'
+    )
+    no_type_tx = imports / "troweprice_no_type_tx_2026-12-07.csv"
+    no_type_tx.write_text(
+        no_type_header + '"05/01/2026","BUY","PURCHASE","PRUFX","888777666","$100.00","1.0000","$100.00"\n',
+        encoding="utf-8",
+    )
+    res_nt = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(no_type_tx), "filename": no_type_tx.name}],
+        allowed_root=imports,
+    )
+    assert res_nt["parsed"] == 1
+    assert "888777666" not in repr(repo.list_accounts(active_only=False))
+    with repo.connect() as conn:
+        row = conn.execute(
+            "SELECT extracted_summary_json FROM ingested_documents WHERE filename = ?", (no_type_tx.name,)
+        ).fetchone()
+    assert "no 'Account Type' column" in row["extracted_summary_json"]
+
+    # Same file shape with filters configured: nothing imported, routed to needs_review
+    with repo.connect() as conn:
+        conn.execute(
+            "UPDATE institutions SET config_json = ? WHERE id = ?",
+            ('{"exclude_account_types": ["Trust"]}', "troweprice"),
+        )
+        conn.commit()
+    no_type_tx2 = imports / "troweprice_no_type_tx_filtered_2026-12-07.csv"
+    no_type_tx2.write_text(
+        no_type_header + '"05/02/2026","BUY","PURCHASE","PRUFX","888777666","$100.00","1.0000","$100.00"\n',
+        encoding="utf-8",
+    )
+    before = len(repo.list_transactions())
+    res_nt2 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(no_type_tx2), "filename": no_type_tx2.name}],
+        allowed_root=imports,
+    )
+    assert res_nt2["parsed"] == 0
+    assert res_nt2["needs_review_count"] == 1
+    assert len(repo.list_transactions()) == before
