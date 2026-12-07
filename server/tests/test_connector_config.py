@@ -1,0 +1,66 @@
+"""Single source of truth for the institution / connector configuration contract.
+
+`main.py` (MCP tools) and `backup.py` (import/export) previously kept identical hand-synced copies
+of these constants, so every new connector config key had to be added twice. Both now re-export
+the objects defined in `financial_planner.connector_config`.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from financial_planner import backup, connector_config, main
+
+SHARED_NAMES = (
+    "ALLOWED_CONFIG_KEYS_BY_CONNECTOR",
+    "ALLOWED_CONNECTOR_TYPES",
+    "ALLOWED_PORTAL_PARSER_HINTS",
+    "PORTAL_COUNTRY_GROUP_RE",
+    "RESERVED_SHARED_CREDENTIAL_SLUGS",
+    "SLUG_RE",
+)
+
+
+@pytest.mark.parametrize("name", SHARED_NAMES)
+@pytest.mark.parametrize("module", [main, backup], ids=["main", "backup"])
+def test_modules_reexport_shared_objects(module: object, name: str) -> None:
+    assert getattr(module, name) is getattr(connector_config, name)
+
+
+@pytest.mark.parametrize("module", [main, backup], ids=["main", "backup"])
+def test_modules_share_portal_url_validator(module: object) -> None:
+    assert module._validate_portal_url is connector_config.validate_portal_url  # type: ignore[attr-defined]
+
+
+def test_every_connector_type_has_a_config_key_allowlist() -> None:
+    assert set(connector_config.ALLOWED_CONFIG_KEYS_BY_CONNECTOR) == set(connector_config.ALLOWED_CONNECTOR_TYPES)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("   ", None),
+        (" https://portal.example.invalid/owner ", "https://portal.example.invalid/owner"),
+        ("http://portal.example.invalid", "http://portal.example.invalid"),
+    ],
+)
+def test_validate_portal_url_accepts(raw: str | None, expected: str | None) -> None:
+    assert connector_config.validate_portal_url(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        123,
+        "ftp://portal.example.invalid",
+        "https://",
+        "https://user:pw@portal.example.invalid",
+        "https://portal.example.invalid/a b",
+        "https://portal.example.invalid/\x7f",
+        "https://portal.example.invalid/" + "a" * 2048,
+    ],
+)
+def test_validate_portal_url_rejects(raw: object) -> None:
+    with pytest.raises(ValueError, match="portal_url"):
+        connector_config.validate_portal_url(raw)
