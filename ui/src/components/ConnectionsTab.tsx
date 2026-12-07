@@ -1,5 +1,8 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
   ExternalLink,
   Eye,
@@ -19,7 +22,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
+import { ConnectionsPayload, CredentialChecklistItem, HostBridge, InstitutionItem } from '../types';
+import { BackupRestoreCard } from './BackupRestoreCard';
 import {
   CONNECTOR_TYPE_OPTIONS,
   GuideSegment,
@@ -29,6 +33,17 @@ import {
   normalizeInstitutionSlugPreview,
   resolveKeyringShortcutSlug,
 } from './institutionGuides';
+import {
+  CONSENT_WARN_DAYS,
+  DEFAULT_INSTITUTION_SORT,
+  INSTITUTION_SORT_COLUMNS,
+  InstitutionSortState,
+  daysUntilConsentExpiry,
+  formatInstitutionFreshnessLabel,
+  getNextInstitutionSort,
+  normalizeInstitutionStatus,
+  sortInstitutions,
+} from './institutionTableSort';
 
 const MAX_SECRET_UTF8_BYTES = 256 * 1024;
 const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
@@ -201,15 +216,9 @@ interface Props {
     triggerEl?: HTMLButtonElement | null,
   ) => Promise<void>;
   onRefresh: () => Promise<void>;
+  onBackupImported?: (mode: 'full' | 'connections_only' | 'credentials_only') => Promise<void>;
   onLoadDemo: () => Promise<void>;
   onSwitchToLive: () => Promise<void>;
-}
-
-function daysUntil(iso: string | null): number | null {
-  if (!iso) return null;
-  const ms = Date.parse(iso) - Date.now();
-  if (Number.isNaN(ms)) return null;
-  return Math.ceil(ms / (1000 * 60 * 60 * 24));
 }
 
 export const ConnectionsTab: React.FC<Props> = ({
@@ -222,6 +231,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   onStartBrowserSync,
   onSyncCountry,
   onRefresh,
+  onBackupImported,
   onLoadDemo,
   onSwitchToLive,
 }) => {
@@ -229,6 +239,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const [forceSync, setForceSync] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [instSort, setInstSort] = useState<InstitutionSortState>(DEFAULT_INSTITUTION_SORT);
 
   // Add Google Drive Folder form state
   const [folderInput, setFolderInput] = useState('');
@@ -502,6 +513,14 @@ export const ConnectionsTab: React.FC<Props> = ({
     };
   }, []);
 
+  const { sortedInstitutions, sortReferenceNowMs } = useMemo(() => {
+    const nowMs = Date.now();
+    return {
+      sortedInstitutions: sortInstitutions(connections?.institutions ?? [], instSort, nowMs),
+      sortReferenceNowMs: nowMs,
+    };
+  }, [connections?.institutions, instSort]);
+
   if (!connections) {
     return (
       <div className="fp-card">
@@ -746,6 +765,25 @@ export const ConnectionsTab: React.FC<Props> = ({
       savingInstRef.current = false;
       if (mountedRef.current) setSavingInst(false);
     }
+  };
+
+  const resetEnableBankingAuthState = () => {
+    authTargetIdRef.current = null;
+    authLoadSeqRef.current += 1;
+    authStartSeqRef.current += 1;
+    authCompleteSeqRef.current += 1;
+    loadingAspspsRef.current = false;
+    startingAuthRef.current = false;
+    completingAuthRef.current = false;
+    setLoadingAspsps(false);
+    setStartingAuth(false);
+    setCompletingAuth(false);
+    setAuthTargetInst(null);
+    setAuthLinkData(null);
+    setAuthCallbackInput('');
+    setAuthFeedback(null);
+    setAuthAvailableAspsps([]);
+    authTriggerRef.current = null;
   };
 
   const resetRobinhoodAuthState = () => {
@@ -1459,6 +1497,44 @@ export const ConnectionsTab: React.FC<Props> = ({
     setCredFocusRequest((prev) => ({ target: focusTarget, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  const handleChecklistAction = (item: CredentialChecklistItem) => {
+    if (!connections) return;
+    if (item.action_type === 'prefill_keyring') {
+      if (savingCredential) return;
+      const isKnownOption = CREDENTIAL_FIELD_OPTIONS.some((opt) => opt.value === item.field);
+      setCredInst(item.secret_id);
+      if (isKnownOption) {
+        setCredFieldMode(item.field);
+        setCustomFieldDraft('');
+        setCommittedCustomField('');
+      } else {
+        setCredFieldMode(CUSTOM_FIELD_OPTION);
+        setCustomFieldDraft(item.field);
+        setCommittedCustomField(item.field);
+      }
+      applyFieldTransition(true);
+      setCredFeedback({
+        kind: 'status',
+        text: `Pre-filled OS Keyring for '${item.secret_id}' (${item.field}). Enter or select the value and click Save to Keyring.`,
+      });
+      const focusTarget: 'secret' | 'pem' = isPemCredentialField(item.field) ? 'pem' : 'secret';
+      setCredFocusRequest((prev) => ({ target: focusTarget, seq: (prev?.seq ?? 0) + 1 }));
+      return;
+    }
+
+    const targetInst = connections.institutions.find((i) => i.id === item.secret_id);
+    if (!targetInst) return;
+    if (item.action_type === 'enable_banking_sca') {
+      openEnableBankingAuth(targetInst, null);
+    } else if (item.action_type === 'robinhood_oauth') {
+      openRobinhoodAuth(targetInst, null);
+    } else if (item.action_type === 'plaid_link') {
+      openPlaidLink(targetInst, null);
+    } else if (item.action_type === 'edit_institution') {
+      startEditInstitution(targetInst);
+    }
+  };
+
   const handlePemFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     // Reset input immediately so re-selecting the same file still fires onChange.
@@ -2009,21 +2085,46 @@ export const ConnectionsTab: React.FC<Props> = ({
           </div>
         </div>
         <div className="fp-table-wrap">
-          <table className="fp-table">
+          <table className="fp-table" aria-label="Linked Financial Institutions">
             <thead>
               <tr>
-                <th>Country</th>
-                <th>Institution</th>
-                <th>Connector</th>
-                <th>Status</th>
-                <th>Freshness / Consent</th>
-                <th>Auth</th>
-                <th>Actions</th>
+                {INSTITUTION_SORT_COLUMNS.map((col) => {
+                  const isActive = instSort.key === col.key;
+                  const ariaSort = isActive
+                    ? instSort.direction === 'asc'
+                      ? 'ascending'
+                      : 'descending'
+                    : 'none';
+                  const nextDir = isActive && instSort.direction === 'asc' ? 'descending' : 'ascending';
+                  return (
+                    <th key={col.key} scope="col" aria-sort={ariaSort} className="fp-th-sortable">
+                      <button
+                        type="button"
+                        className={`fp-sort-btn${isActive ? ' fp-sort-btn--active' : ''}`}
+                        title={`Sort by ${col.label} (${nextDir})`}
+                        onClick={() => setInstSort((prev) => getNextInstitutionSort(prev, col.key))}
+                      >
+                        <span>{col.label}</span>
+                        {isActive ? (
+                          instSort.direction === 'asc' ? (
+                            <ArrowUp size={12} aria-hidden="true" className="fp-sort-icon fp-sort-icon--active" />
+                          ) : (
+                            <ArrowDown size={12} aria-hidden="true" className="fp-sort-icon fp-sort-icon--active" />
+                          )
+                        ) : (
+                          <ArrowUpDown size={12} aria-hidden="true" className="fp-sort-icon" />
+                        )}
+                      </button>
+                    </th>
+                  );
+                })}
+                <th scope="col">Actions</th>
               </tr>
             </thead>
             <tbody>
-              {connections.institutions.map((inst) => {
-                const consentDays = daysUntil(inst.consent_expires_at);
+              {sortedInstitutions.map((inst) => {
+                const consentDays = daysUntilConsentExpiry(inst.consent_expires_at, sortReferenceNowMs);
+                const statusLabel = normalizeInstitutionStatus(inst.last_sync_status);
                 const isBuiltInMarketData = inst.id === 'market_data_global';
                 return (
                   <tr key={inst.id}>
@@ -2054,24 +2155,22 @@ export const ConnectionsTab: React.FC<Props> = ({
                     <td>
                       <span
                         className={`fp-badge ${
-                          inst.last_sync_status === 'ok'
+                          statusLabel === 'ok'
                             ? 'fp-badge--ok'
-                            : inst.last_sync_status === 'needs_consent'
+                            : statusLabel === 'needs_consent'
                               ? 'fp-badge--warn'
-                              : inst.last_sync_status === 'error' || inst.last_sync_status === 'vpn_mismatch'
+                              : statusLabel === 'error' || statusLabel === 'vpn_mismatch'
                                 ? 'fp-badge--danger'
                                 : ''
                         }`}
                       >
-                        {inst.last_sync_status || 'pending'}
+                        {statusLabel}
                       </span>
                     </td>
                     <td className="fp-muted">
-                      <div>
-                        {inst.is_fresh_24h ? 'Fresh (<24h)' : inst.last_synced_at ? inst.last_synced_at.slice(0, 10) : 'Never'}
-                      </div>
+                      <div>{formatInstitutionFreshnessLabel(inst)}</div>
                       {consentDays !== null && (
-                        <span className={`fp-badge ${consentDays < 14 ? 'fp-badge--warn' : ''}`}>
+                        <span className={`fp-badge ${consentDays < CONSENT_WARN_DAYS ? 'fp-badge--warn' : ''}`}>
                           Consent: {consentDays > 0 ? `${consentDays}d left` : 'Expired'}
                         </span>
                       )}
@@ -3203,6 +3302,30 @@ export const ConnectionsTab: React.FC<Props> = ({
           )}
         </form>
       </div>
+
+      <BackupRestoreCard
+        connections={connections}
+        bridge={bridge}
+        onRefresh={onRefresh}
+        onBackupImported={async (mode) => {
+          // Server clears pending OAuth/SCA/Plaid auth leases on all backup/credential imports,
+          // so fully reset all interactive auth dialogs, seq refs, in-flight locks, and pasted inputs.
+          resetEnableBankingAuthState();
+          resetRobinhoodAuthState();
+          resetPlaidLinkState();
+          if (mode === 'full' || mode === 'connections_only') {
+            setEditingInstId(null);
+            editingInstIdRef.current = null;
+            setConfirmDeleteInst(null);
+          }
+          if (onBackupImported) {
+            await onBackupImported(mode);
+          } else {
+            await onRefresh();
+          }
+        }}
+        onChecklistAction={handleChecklistAction}
+      />
 
       {connections.recent_documents.length > 0 && (
         <div className="fp-card">

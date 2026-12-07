@@ -2713,34 +2713,41 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v8 expectations, flags API v7 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(8);
+  it('validates API v9 expectations, flags API v8 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(9);
     expect(REQUIRED_APP_TOOLS).toContain('app_update_account');
     expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property');
     expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property_portal');
     expect(REQUIRED_APP_TOOLS).toContain('app_set_ticker_category');
     expect(REQUIRED_APP_TOOLS).toContain('app_import_ticker_categories');
     expect(REQUIRED_APP_TOOLS).toContain('app_reclassify_holdings');
+    expect(REQUIRED_APP_TOOLS).toContain('app_list_backups');
+    expect(REQUIRED_APP_TOOLS).toContain('app_export_backup');
+    expect(REQUIRED_APP_TOOLS).toContain('app_inspect_backup');
+    expect(REQUIRED_APP_TOOLS).toContain('app_import_backup');
     expect(extractMissingServerTool(new Error('Unknown tool: get_accounts_overview'))).toBe('get_accounts_overview');
+    expect(extractMissingServerTool(new Error('Unknown tool: export_database_backup'))).toBe(
+      'export_database_backup',
+    );
     expect(extractMissingServerTool(new Error('Unknown tool: manage_real_estate_asset'))).toBe('manage_real_estate_asset');
     expect(extractMissingServerTool(new Error('Unknown tool: app_set_ticker_category'))).toBe(
       'app_set_ticker_category',
     );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 7, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 8, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v8/i);
+    ).toMatch(/older than this dashboard UI.*requires v9/i);
     expect(
       detectStaleServerPayload(
         {
           server_api_version: EXPECTED_SERVER_API_VERSION,
-          server_app_tools: REQUIRED_APP_TOOLS.filter((t) => t !== 'app_set_ticker_category'),
+          server_app_tools: REQUIRED_APP_TOOLS.filter((t) => t !== 'app_export_backup'),
         },
         'dashboard_state',
       ),
-    ).toMatch(/missing required dashboard tool\(s\): app_set_ticker_category/i);
+    ).toMatch(/missing required dashboard tool\(s\): app_export_backup/i);
 
     const nwWithInstSummary: NetWorthSummary = {
       ...SAMPLE_NW,

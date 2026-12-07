@@ -17,12 +17,19 @@
 *.cer
 *.der
 credentials.json
+credentials.enc
+*.enc
 token.json
 secrets.json
 profile.yaml
 profile.yml
 profile.local.*
 imports/
+backups/
+*.fpbackup
+financial-planner-backup-*.zip
+financial-planner-connections-*.zip
+pre-import-*.zip
 data/
 private/
 
