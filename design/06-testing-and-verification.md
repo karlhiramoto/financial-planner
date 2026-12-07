@@ -101,9 +101,9 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `App.test.tsx` & `HostBridge.test.tsx`: all 9 live React tabs, USD/EUR formatting toggle, `live` ↔ `demo` mode isolation, API v9 stale-server detection, host capability gating (`canMessage`/`openLinks`), and incomplete-payload guards.
   - `AccountsTab.test.tsx` & `AllocationTab.test.tsx`: Brokers/Banks hierarchy, filters, inline sync-safe `app_update_account`, `TickerCategoryManager` overrides/import/auto-categorize, untargeted categories, and Hamilton Largest Remainder target normalization.
   - `BackupRestoreCard.test.tsx` & `ConnectionsTableSort.test.tsx`: portable backup export/import/encryption UI, column-header sorting (`institutionTableSort.ts`), and Required Keys checklist.
+  - `fixtures.ts` & `fixtures.test.ts`: shared synthetic test fixtures (`makeBridge`, `makeInstitution`, `makeConnections`, `currentServerFields`/`dashboardStateResult` reading `EXPECTED_SERVER_API_VERSION`/`REQUIRED_APP_TOOLS`, and `deferred`); new UI tests import these instead of local copies.
   - `InstitutionLinkingGuide.test.tsx`, `RobinhoodOAuth.test.tsx`, `PlaidLink.test.tsx`, & `SyncStatusDrawer.test.tsx`: per-connector setup guides, OAuth/Hosted Link handshakes, and sticky bottom sync drawer states.
   - `TaxTab.test.tsx`, `SpendingTab.test.tsx`, & `RealEstateAndPlanning.test.tsx`: TLH wash-sale badges, spending triage & rule editor, real estate CRUD/period pills, and Monte Carlo planning controls.
-  - `fixtures.ts` & `fixtures.test.ts`: shared synthetic test fixtures (`makeBridge`, `makeInstitution`, `makeConnections`, `currentServerFields`/`dashboardStateResult` reading `EXPECTED_SERVER_API_VERSION`/`REQUIRED_APP_TOOLS`, and `deferred`); new UI tests import these instead of local copies.
 - **Single-File Bundle Check (`server/src/financial_planner/ui_dist/dashboard.html`):**
   - Exists and is `< 2 MiB`.
   - Contains zero external `http://` or `https://` `<script src=...>` or `<link rel="stylesheet" href=...>` tags (Antigravity CSP compliance).
