@@ -320,11 +320,11 @@ class SimpleFinConnector:
                 resp.raise_for_status()
                 body = resp.json()
 
-            for raw_err in body.get("errors") or []:
-                if raw_err:
-                    warnings.append(
-                        _scrub_simplefin_error(str(raw_err), access_url=access_url, username=username, password=password)
-                    )
+            upstream_errors = [raw_err for raw_err in body.get("errors") or [] if raw_err]
+            for raw_err in upstream_errors:
+                warnings.append(
+                    _scrub_simplefin_error(str(raw_err), access_url=access_url, username=username, password=password)
+                )
 
             for raw_acct in body.get("accounts") or []:
                 if not isinstance(raw_acct, dict):
@@ -438,9 +438,16 @@ class SimpleFinConnector:
                         }
                     )
 
-            with repo.connect() as conn:
+            with repo.immediate_transaction() as conn:
                 for acc in accounts_to_persist:
+                    repo.prepare_account_reactivation(conn, acc["id"])
                     repo.upsert_account(acc, conn=conn)
+                # Only a clean, non-empty response is authoritative: SimpleFIN reports per-bank
+                # connection failures in `errors` while omitting those banks' accounts.
+                if accounts_to_persist and not upstream_errors:
+                    repo.deactivate_missing_institution_accounts(
+                        conn, inst_id, [str(acc["id"]) for acc in accounts_to_persist]
+                    )
                 for h in holdings_to_persist:
                     repo.upsert_holding(h, conn=conn)
                 for tx in txs_to_persist:

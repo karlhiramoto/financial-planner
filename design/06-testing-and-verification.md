@@ -50,6 +50,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Golden Vector #4 (US IRS §1091 ±30d + IRA/Roth permanent wash-sale risk, Spain ±2-month rule), swap-pair category parity, `simulate_tax_plan` (Roth ladder, gain harvesting, FBAR/PFIC/Modelo 720), and `1099`/`1098`/mortgage PDF parsing.
 - **`tests/test_banking_and_spending.py`**
   - Enable Banking AIS-only RS256 JWT & consent lifecycle, SimpleFIN setup-token claim & sync, legacy Teller compatibility, Spending categorization rules, property tagging, internal/FX transfer pairing, and recurring detection.
+- **`tests/test_simplefin_account_lifecycle.py`**
+  - SimpleFIN deactivation of accounts missing from clean responses, reactivation on return, and no deactivation on partial (`errors`) or empty responses.
 - **`tests/test_plaid_connector.py`**
   - Plaid read-only Hosted Link & Update Mode, host pinning, endpoint allowlist, `/accounts/get`, incremental `/transactions/sync` cursor & pending-to-posted lock preservation, and `/investments/holdings/get` zero-double-counting.
 - **`tests/test_real_estate_and_planning.py`**
