@@ -201,6 +201,7 @@ def ingest_document_manifest(
     manifest: list[dict[str, Any]],
     allowed_root: Path | None = None,
     reprocess_needs_review: bool = False,
+    out_parsed_doc_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """Deduplicate, parse, and record local or Google-Drive-downloaded statements atomically."""
     fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
@@ -446,6 +447,8 @@ def ingest_document_manifest(
                                 conn=conn,
                             )
                         parsed_count += 1
+                        if out_parsed_doc_ids is not None:
+                            out_parsed_doc_ids.append(doc_id)
                 else:
                     if suffix == ".pdf" or "pdf" in effective_mime:
                         preview = extract_pdf_preview(local_path)
@@ -877,7 +880,7 @@ def commit_reviewed_statement(
                 mv_local = round(qty * price_opt, 2)
             else:
                 mv_local = round(mv_opt, 2)
-            price_local = price_opt if price_opt is not None else (round(mv_local / qty, 4) if abs(qty) > 1e-9 else 0.0)
+            price_local = price_opt if price_opt is not None else (round(abs(mv_local / qty), 4) if abs(qty) > 1e-9 else 0.0)
             mv_usd, _ = repo.convert_to_usd(mv_local, ccy)
             cost_basis_local = _validate_finite_float(payload.get("cost_basis_local"), "cost_basis_local", default=0.0)
             repo.upsert_holding(
@@ -906,6 +909,7 @@ def commit_reviewed_statement(
                 "ticker": ticker,
                 "as_of_date": as_of,
                 "currency": ccy,
+                "market_price_local": price_local,
                 "market_value_local": mv_local,
                 "committed_count": 1,
             }
@@ -956,6 +960,7 @@ def commit_reviewed_statement(
         "record_type": record_type,
         "committed_count": committed_count,
         "source_url": doc.get("source_url"),
+        "summary": sanitized_summary,
     }
 
 

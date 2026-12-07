@@ -1013,3 +1013,82 @@ TestAccountLifecycleStateMachine.settings = settings(
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow],
 )
+
+
+@BASE_SETTINGS
+@given(
+    raw_ticker=st.one_of(
+        st.text(min_size=0, max_size=40),
+        st.sampled_from(
+            [
+                "CASH:USD",
+                "MANUAL:FUND",
+                "TR-001",
+                "OPT:AAPL:2027-01-15:C:250",
+                "PLAID_1a2b3c4d",
+                "AAPL260116C00200000",
+                "../../v1/admin?x=1",
+                "AAPL#frag",
+                "AAPL\n",
+                "BRK.B",
+                "VOO",
+                "BATS:xlon",
+            ]
+        ),
+    ),
+    raw_asset_class=st.one_of(st.none(), st.sampled_from(["STK", "ETF", "OPT", "BOND", "CASH", "FIXED INCOME", ""])),
+    qty=st.one_of(st.floats(allow_nan=True, allow_infinity=True), st.sampled_from([0.0, 1.0, -5.0, "bad"]), st.none()),
+    px=st.one_of(st.floats(allow_nan=True, allow_infinity=True), st.sampled_from([0.0, -1.0, 100.0, "bad"]), st.none()),
+    mv=st.one_of(st.floats(allow_nan=True, allow_infinity=True), st.sampled_from([0.0, 5000.0, "bad"]), st.none()),
+)
+def test_unpriced_and_quoteable_guards_reject_hostile_symbols_and_never_crash(
+    raw_ticker: str,
+    raw_asset_class: str | None,
+    qty: object,
+    px: object,
+    mv: object,
+) -> None:
+    """Arbitrary ticker/numeric holding dicts never crash and enforce unpriced & quoteable security invariants."""
+    from financial_planner.connectors.market_data import (
+        PRESERVE_PREFIXES,
+        _OCC_OPTION_RE,
+        _SAFE_YAHOO_SYMBOL_RE,
+        is_market_quoteable_holding,
+        is_unpriced_holding,
+        normalize_ticker_for_yahoo,
+    )
+
+    holding = {
+        "normalized_ticker": raw_ticker,
+        "raw_asset_class": raw_asset_class,
+        "quantity": qty,
+        "market_price_local": px,
+        "market_value_local": mv,
+    }
+    res_unp = is_unpriced_holding(holding)
+    res_q = is_market_quoteable_holding(holding)
+    assert isinstance(res_unp, bool)
+    assert isinstance(res_q, bool)
+    norm = raw_ticker.strip().upper()
+    raw_cls = (raw_asset_class or "").strip().upper()
+    if res_unp:
+        assert norm != ""
+        assert not norm.startswith("CASH:")
+        assert not norm.startswith("OPT:")
+        assert not _OCC_OPTION_RE.match(norm)
+        assert raw_cls not in {"OPT", "CASH"}
+        qty_f = float(qty or 0.0)  # type: ignore[arg-type]
+        px_f = float(px or 0.0)  # type: ignore[arg-type]
+        mv_f = float(mv or 0.0)  # type: ignore[arg-type]
+        assert math.isfinite(qty_f) and abs(qty_f) > 1e-9
+        assert not math.isfinite(px_f) or px_f <= 1e-9
+        assert not math.isfinite(mv_f) or abs(mv_f) <= 1e-9
+    if res_q:
+        assert not norm.startswith(PRESERVE_PREFIXES)
+        assert not _OCC_OPTION_RE.match(norm)
+        assert raw_cls not in {"OPT", "BOND", "CASH", "FIXED INCOME"}
+        yahoo_sym = normalize_ticker_for_yahoo(norm)
+        assert ".." not in yahoo_sym
+        assert _SAFE_YAHOO_SYMBOL_RE.match(yahoo_sym)
+        assert not any(ch in yahoo_sym for ch in "/?#&% \t\r\n")
+

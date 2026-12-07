@@ -1554,7 +1554,7 @@ class LedgerRepository:
             rows = conn.execute(
                 f"""
                 SELECT h.*, COALESCE(NULLIF(TRIM(a.display_name), ''), a.name) AS account_name,
-                       a.tax_bucket, a.account_type, a.institution_id, a.dedup_group
+                       a.tax_bucket, a.account_type, a.institution_id, a.origin_institution_id, a.dedup_group
                 FROM holdings h
                 JOIN accounts a ON a.id = h.account_id
                 JOIN (
@@ -1574,46 +1574,92 @@ class LedgerRepository:
     def snapshot_known_holding_prices(
         self,
         *,
+        max_as_of_date: str | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> dict[tuple[str | None, str, str], tuple[float, str, str]]:
-        """Capture latest positive holding prices per (account_id, canonical_ticker, currency) and globally."""
-        from ..connectors.market_data import _is_option_holding, normalize_ticker_for_yahoo  # noqa: PLC0415
+        """Capture latest positive holding prices per (account_id, canonical_ticker, currency) and globally.
+
+        Normalizes par-quoted bond / contract-scaled holdings to effective per-unit prices (`abs(mv / qty)`),
+        protects tiny fractional-share rounding residuals (`<= 0.02` local variance), excludes options and
+        cash markers, restricts cross-account fallback (`account_id=None`) strictly to active accounts and
+        unscaled market-traded tickers, and keeps opaque non-market prefixes (`MANUAL:`, `TR-`, `PLAID_`)
+        account-local. When `max_as_of_date` is provided, considers only rows with `as_of_date <= max_as_of_date`.
+        """
+        from ..connectors.market_data import (  # noqa: PLC0415
+            PRESERVE_PREFIXES,
+            _is_bond_holding,
+            _is_cash_holding,
+            _is_option_holding,
+            _norm_currency,
+            normalize_ticker_for_yahoo,
+        )
 
         def _exec(c: sqlite3.Connection) -> dict[tuple[str | None, str, str], tuple[float, str, str]]:
+            date_clause = "AND h.as_of_date <= ?" if max_as_of_date is not None else ""
+            params: tuple[Any, ...] = (max_as_of_date,) if max_as_of_date is not None else ()
             rows = c.execute(
-                """
-                SELECT account_id, normalized_ticker, ticker, asset_category, raw_asset_class,
-                       currency, market_price_local, as_of_date, source
-                FROM holdings
-                WHERE market_price_local > 1e-9
-                  AND ABS(quantity) > 1e-9
-                ORDER BY as_of_date DESC, id DESC
-                """
+                f"""
+                SELECT h.account_id, h.normalized_ticker, h.ticker, h.asset_category, h.raw_asset_class,
+                       h.currency, h.quantity, h.market_price_local, h.market_value_local,
+                       h.as_of_date, h.source, a.active AS account_active
+                FROM holdings h
+                JOIN accounts a ON a.id = h.account_id
+                WHERE h.market_price_local > 1e-9
+                  AND ABS(h.quantity) > 1e-9
+                  {date_clause}
+                ORDER BY h.as_of_date DESC, a.active DESC, h.id DESC
+                """,  # noqa: S608
+                params,
             ).fetchall()
             out: dict[tuple[str | None, str, str], tuple[float, str, str]] = {}
             for r in rows:
                 row_dict = dict(r)
-                if _is_option_holding(row_dict):
+                if _is_option_holding(row_dict) or _is_cash_holding(row_dict):
                     continue
                 px = float(row_dict["market_price_local"] or 0.0)
-                if not math.isfinite(px) or px <= 1e-9:
+                qty = float(row_dict["quantity"] or 0.0)
+                mv = float(row_dict["market_value_local"] or 0.0)
+                if not (math.isfinite(px) and px > 1e-9 and math.isfinite(qty) and abs(qty) > 1e-9):
                     continue
+                is_bond = _is_bond_holding(row_dict)
+                is_contract_scaled = (
+                    (not is_bond)
+                    and math.isfinite(mv)
+                    and abs(mv) > 1e-9
+                    and abs(abs(mv) - abs(qty) * px) > 0.02
+                    and (abs((abs(mv) / abs(qty)) - px) / px > 0.10)
+                )
+                if is_bond or is_contract_scaled:
+                    if not (math.isfinite(mv) and abs(mv) > 1e-9):
+                        # Never cache raw par-percentage bond price without a matching market value
+                        continue
+                    effective_px = abs(mv) / abs(qty)
+                    if not (math.isfinite(effective_px) and effective_px > 1e-9):
+                        continue
+                    px = effective_px
+
                 raw_sym = str(row_dict["normalized_ticker"] or row_dict["ticker"] or "").strip()
                 if not raw_sym or raw_sym.upper().startswith("CASH:"):
                     continue
                 canon = normalize_ticker_for_yahoo(raw_sym)
                 if not canon or canon.startswith("CASH:"):
                     continue
-                ccy = str(row_dict["currency"] or "USD").strip().upper()
+                ccy = _norm_currency(row_dict.get("currency"))
                 as_of = str(row_dict["as_of_date"] or "")
                 src = str(row_dict["source"] or "unknown")
                 acct_id = str(row_dict["account_id"])
                 acct_key = (acct_id, canon, ccy)
                 if acct_key not in out:
                     out[acct_key] = (px, as_of, src)
-                global_key = (None, canon, ccy)
-                if global_key not in out:
-                    out[global_key] = (px, as_of, src)
+                if (
+                    bool(row_dict.get("account_active", 1))
+                    and not canon.startswith(PRESERVE_PREFIXES)
+                    and not is_bond
+                    and not is_contract_scaled
+                ):
+                    global_key = (None, canon, ccy)
+                    if global_key not in out:
+                        out[global_key] = (px, as_of, src)
             return out
 
         if conn is not None:
@@ -1629,36 +1675,66 @@ class LedgerRepository:
         account_id: str | None = None,
         pre_snapshot: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None,
         live_snapshot: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None,
+        max_as_of_date: str | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> tuple[float, str, str] | None:
         """Return the newest positive `(price_local, as_of_date, source)` for a ticker in matching currency.
 
         Checks both current SQLite `holdings` and an optional `pre_snapshot` (to survive same-day
-        re-sync overwrites that temporarily wrote `0.0`), preferring same-account history first and
-        then cross-account history in the same currency.
+        re-sync overwrites that temporarily wrote `0.0`). Non-market opaque prefixes (`MANUAL:`, `TR-`,
+        `PLAID_`) are restricted to same-account history only; market-traded tickers prefer the newest
+        `as_of_date` across active accounts (breaking ties in favor of same-account history). When
+        `max_as_of_date` is set, prices newer than `max_as_of_date` are excluded so future prices are
+        never stamped onto backdated historical snapshots.
         """
-        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+        from ..connectors.market_data import (  # noqa: PLC0415
+            PRESERVE_PREFIXES,
+            _norm_currency,
+            normalize_ticker_for_yahoo,
+        )
 
         raw_sym = str(normalized_ticker or "").strip()
         if not raw_sym:
             return None
         canon = normalize_ticker_for_yahoo(raw_sym)
-        ccy = str(currency or "USD").strip().upper()
+        if not canon or canon.startswith("CASH:"):
+            return None
+        ccy = _norm_currency(currency)
         live_snap = live_snapshot if live_snapshot is not None else self.snapshot_known_holding_prices(conn=conn)
+        bounded_live_snap: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None
+
+        def _within_bound(entry: tuple[float, str, str] | None) -> tuple[float, str, str] | None:
+            if entry is None:
+                return None
+            if max_as_of_date is not None and entry[1] and entry[1] > max_as_of_date:
+                return None
+            return entry
 
         def _pick(key: tuple[str | None, str, str]) -> tuple[float, str, str] | None:
-            live_entry = live_snap.get(key)
-            pre_entry = pre_snapshot.get(key) if pre_snapshot else None
+            nonlocal bounded_live_snap
+            raw_live = live_snap.get(key)
+            if max_as_of_date is not None and raw_live is not None and raw_live[1] > max_as_of_date:
+                if bounded_live_snap is None:
+                    bounded_live_snap = self.snapshot_known_holding_prices(
+                        max_as_of_date=max_as_of_date,
+                        conn=conn,
+                    )
+                live_entry = _within_bound(bounded_live_snap.get(key))
+            else:
+                live_entry = _within_bound(raw_live)
+            pre_entry = _within_bound(pre_snapshot.get(key) if pre_snapshot else None)
             if live_entry and pre_entry:
                 # Prefer the newer as_of_date; on tie prefer live_entry (both are positive)
                 return live_entry if live_entry[1] >= pre_entry[1] else pre_entry
             return live_entry or pre_entry
 
-        if account_id:
-            same_acct = _pick((account_id, canon, ccy))
-            if same_acct is not None:
-                return same_acct
-        return _pick((None, canon, ccy))
+        same_acct = _pick((account_id, canon, ccy)) if account_id else None
+        if canon.startswith(PRESERVE_PREFIXES):
+            return same_acct
+        global_entry = _pick((None, canon, ccy))
+        if same_acct is not None and global_entry is not None:
+            return same_acct if same_acct[1] >= global_entry[1] else global_entry
+        return same_acct or global_entry
 
     def insert_tax_lot(self, data: dict[str, Any]) -> int:
         with self.connect() as conn:

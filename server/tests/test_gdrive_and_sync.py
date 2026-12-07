@@ -398,7 +398,8 @@ async def test_auto_market_data_unblock_targeted_when_fresh_and_full_when_stale(
     """SyncOrchestrator auto-unblocks unpriced holdings via targeted fetch (when fresh) or full sync (when stale)."""
     repo = LedgerRepository(tmp_path / "auto_md.db")
     profile = load_profile(tmp_path)
-    repo.upsert_fx_rate("2026-12-07", "EUR", "USD", 1.10, "test")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
     repo.upsert_institution(
         {
             "id": "market_data_global",
@@ -459,6 +460,7 @@ async def test_auto_market_data_unblock_targeted_when_fresh_and_full_when_stale(
     latest = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
     assert latest["VTWO"]["market_price_local"] == pytest.approx(111.50)
     assert latest["VTWO"]["market_value_usd"] == pytest.approx(11150.0)
+    assert latest["VTWO"]["cost_basis_local"] == pytest.approx(8000.0)
     assert latest["VTWO"]["source"] == "market_data"
     # Options contract MUST remain excluded from Yahoo equity quoting
     assert latest["OPT:AAPL:2027-01-15:C:250"]["market_price_local"] == 0.0
@@ -599,8 +601,10 @@ async def test_last_known_price_fallback_same_day_prior_day_cross_account_and_di
     }
     assert rh_holdings["VTWO"]["market_price_local"] == pytest.approx(111.44)
     assert rh_holdings["VTWO"]["market_value_usd"] == pytest.approx(12.0 * 111.44, abs=0.02)
+    assert rh_holdings["VTWO"]["cost_basis_local"] == pytest.approx(960.0)
     assert rh_holdings["VOO"]["market_price_local"] == pytest.approx(550.0)
     assert rh_holdings["VOO"]["market_value_usd"] == pytest.approx(1100.0)
+    assert rh_holdings["VOO"]["cost_basis_local"] == pytest.approx(1000.0)
     # Currency isolation: EUR holding MUST NOT borrow USD price (and MUST NOT borrow cost_basis!)
     assert rh_holdings["VOO_EUR_ONLY"]["market_price_local"] == 0.0
 
@@ -638,7 +642,7 @@ async def test_last_known_price_fallback_same_day_prior_day_cross_account_and_di
 
 
 async def test_resolve_unpriced_holdings_preserves_siblings_and_future_utc_dates(tmp_path: Path) -> None:
-    """Targeted price unblock carries forward siblings on date advance and preserves future UTC+ dates."""
+    """Targeted price unblock updates rows in-place on their existing as_of_date (preserving siblings & UTC+ dates)."""
     repo = LedgerRepository(tmp_path / "siblings.db")
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     older_str = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d")
@@ -677,9 +681,11 @@ async def test_resolve_unpriced_holdings_preserves_siblings_and_future_utc_dates
     assert res.holdings_updated == 2
 
     latest = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
-    # Sibling VOO in acc_old MUST NOT disappear when VTWO advances to today_str!
+    # Sibling VOO in acc_old stays untouched on older_str and VTWO updates in-place on older_str (never advancing to today_str!)
     assert ("acc_old", "VOO") in latest
+    assert latest[("acc_old", "VOO")]["as_of_date"] == older_str
     assert latest[("acc_old", "VOO")]["market_value_usd"] == pytest.approx(5600.0)
+    assert latest[("acc_old", "VTWO")]["as_of_date"] == older_str
     assert latest[("acc_old", "VTWO")]["market_value_usd"] == pytest.approx(2200.0)
     # Future UTC+1 date stays at future_str so MAX(as_of_date) returns the priced row!
     assert latest[("acc_fut", "QQQ")]["as_of_date"] == future_str
@@ -890,6 +896,340 @@ async def test_loop1_review_regressions_ordering_liquidation_options_bonds_and_c
     assert [r["institution_id"] for r in res_once["results"]] == ["robinhood", "market_data_global"]
     assert res_once["results"][1]["status"] == "error"
     assert res_once["results"][1]["holdings_updated"] == 1
+
+
+async def test_pr33_review_regressions_valuation_currency_dates_lifecycle_and_caps(tmp_path: Path) -> None:
+    """PR #33 deep-review regressions: par-quoted bonds, OCC/cash/PLAID/URL guards, GBp & FX mismatch, in-place T-1 & historical dates, inactive/MANUAL isolation, reassigned accounts, partial crash, partial sale, and caps."""
+    from financial_planner.connectors.ibkr import _persist_broker_snapshot
+    from financial_planner.connectors.market_data import (
+        MAX_AUTO_QUOTE_TICKERS,
+        MAX_MARKET_DATA_WARNINGS,
+        apply_last_known_price_fallback,
+        is_market_quoteable_holding,
+        is_unpriced_holding,
+    )
+    from financial_planner.engines.accounts import compute_accounts_overview
+    from financial_planner.engines.net_worth import compute_net_worth_summary
+
+    repo = LedgerRepository(tmp_path / "pr33_rev.db")
+    profile = load_profile(tmp_path)
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    old_2025 = "2025-12-31"
+    repo.upsert_institution({"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL", "require_vpn_match": False})
+    repo.upsert_institution({"id": "robinhood", "name": "Robinhood", "connector_type": "robinhood_mcp", "country_group": "US", "require_vpn_match": False})
+    repo.upsert_institution({"id": "statement_imports", "name": "Statements", "connector_type": "browser_fallback", "country_group": "GLOBAL", "require_vpn_match": False})
+
+    # 1. Par-quoted BOND fallback uses effective per-unit price (0.985 -> $9,850, NEVER 100x $985,000) and is excluded from Yahoo quoting
+    repo.upsert_account({"id": "bond_a", "institution_id": "robinhood", "name": "Bond A", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "bond_a", "as_of_date": yesterday_str, "ticker": "912828XY9", "normalized_ticker": "912828XY9",
+            "asset_category": "US Fixed Income", "raw_asset_class": "BOND", "currency": "USD", "quantity": 10000.0,
+            "market_price_local": 98.5, "market_value_local": 9850.0, "market_value_usd": 9850.0, "market_value_eur": 8954.55, "source": "ibkr_flex",
+        }
+    )
+    bond_unpriced = {
+        "account_id": "bond_a", "as_of_date": today_str, "ticker": "912828XY9", "normalized_ticker": "912828XY9",
+        "asset_category": "US Fixed Income", "raw_asset_class": "BOND", "currency": "USD", "quantity": 10000.0,
+        "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "ibkr_flex",
+    }
+    assert not is_market_quoteable_holding(bond_unpriced)
+    # Bond ETFs (raw_asset_class="ETF") MUST remain quoteable!
+    assert is_market_quoteable_holding({"normalized_ticker": "BND", "raw_asset_class": "ETF", "asset_category": "US Fixed Income"})
+    repo.upsert_holding(bond_unpriced)
+    fb_cnt, _, _ = apply_last_known_price_fallback(repo, [bond_unpriced])
+    assert fb_cnt == 1
+    bond_latest = {h["normalized_ticker"]: h for h in repo.list_latest_holdings() if h["account_id"] == "bond_a"}["912828XY9"]
+    assert bond_latest["market_value_local"] == pytest.approx(9850.0, abs=0.05)
+
+    # 2. OCC option symbol, raw_asset_class="CASH" ("USD"), PLAID_*, value-only holding, and hostile URL tickers
+    assert not is_unpriced_holding({"normalized_ticker": "AAPL260116C00200000", "quantity": 1.0, "market_price_local": 0.0, "market_value_local": 0.0})
+    assert not is_market_quoteable_holding({"normalized_ticker": "AAPL260116C00200000"})
+    assert not is_unpriced_holding({"normalized_ticker": "USD", "raw_asset_class": "CASH", "quantity": 500.0, "market_price_local": 0.0, "market_value_local": 0.0})
+    assert not is_market_quoteable_holding({"normalized_ticker": "USD", "raw_asset_class": "CASH"})
+    assert not is_market_quoteable_holding({"normalized_ticker": "PLAID_1a2b3c4d"})
+    assert not is_market_quoteable_holding({"normalized_ticker": "../../v1/admin?x=1"})
+    assert not is_market_quoteable_holding({"normalized_ticker": "AAPL#frag"})
+    assert not is_unpriced_holding({"normalized_ticker": "VTI", "quantity": 10.0, "market_price_local": 0.0, "market_value_local": 5000.0})
+    assert not is_unpriced_holding({"normalized_ticker": "VTI", "quantity": "bad", "market_price_local": 0.0, "market_value_local": 0.0})
+
+    # 3. LSE GBp pence normalization (3000 GBp -> 30.0 GBP), quote currency mismatch guard (USD quote rejected for EUR holding),
+    #    missing FX fetch in targeted resolve_unpriced_holdings, and exact Net Worth <-> Accounts Overview reconciliation!
+    repo.upsert_account({"id": "uk_acc", "institution_id": "robinhood", "name": "UK Broker", "account_type": "taxable", "currency": "GBP"})
+    repo.upsert_holding(
+        {
+            "account_id": "uk_acc", "as_of_date": today_str, "ticker": "BATS:xlon", "normalized_ticker": "BATS.L",
+            "asset_category": "European Equity", "currency": "GBP", "quantity": 10.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "uk_acc", "as_of_date": today_str, "ticker": "AAPL", "normalized_ticker": "AAPL",
+            "asset_category": "Single Stock", "currency": "EUR", "quantity": 2.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    fx_calls: list[str] = []
+
+    def quote_with_ccy(sym: str) -> tuple[float, str | None] | None:
+        if sym.endswith("=X"):
+            fx_calls.append(sym)
+            return {"EURUSD=X": (1.10, "USD"), "GBPUSD=X": (1.25, "USD")}.get(sym)
+        return {"BATS.L": (3000.0, "GBp"), "AAPL": (200.0, "USD")}.get(sym)
+
+    md_gbp = MarketDataConnector(quote_fetcher=quote_with_ccy)
+    uk_unpriced = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "uk_acc"]
+    res_gbp = await md_gbp.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=uk_unpriced)
+    assert "EURUSD=X" in fx_calls and "GBPUSD=X" in fx_calls
+    uk_latest = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "uk_acc"}
+    assert uk_latest["BATS.L"]["market_price_local"] == pytest.approx(30.0)
+    assert uk_latest["BATS.L"]["market_value_local"] == pytest.approx(300.0)
+    assert uk_latest["BATS.L"]["market_value_usd"] == pytest.approx(375.0)
+    # AAPL held in EUR must NOT accept USD 200.0 quote!
+    assert uk_latest["AAPL"]["market_price_local"] == 0.0
+    assert any("does not match holding currency EUR" in w for w in res_gbp.warnings)
+    nw = compute_net_worth_summary(repo)
+    ao = compute_accounts_overview(repo)
+    assert ao["totals"]["brokers_usd"] == pytest.approx(nw["totals"]["brokers_usd"], abs=0.01)
+
+    # Inverse FX already cached ("USD" -> "CHF") must NOT trigger redundant CHFUSD=X fetch
+    repo.upsert_fx_rate(today_str, "USD", "CHF", 0.90, "test")
+    repo.upsert_account({"id": "ch_acc", "institution_id": "robinhood", "name": "CH Broker", "account_type": "taxable", "currency": "CHF"})
+    repo.upsert_holding(
+        {
+            "account_id": "ch_acc", "as_of_date": today_str, "ticker": "NESN.SW", "normalized_ticker": "NESN.SW",
+            "asset_category": "European Equity", "currency": "CHF", "quantity": 1.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    fx_calls.clear()
+    ch_unp = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "ch_acc"]
+    md_ch = MarketDataConnector(quote_fetcher=lambda s: (fx_calls.append(s) or None) if s.endswith("=X") else {"NESN.SW": (90.0, "CHF")}.get(s))
+    await md_ch.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=ch_unp)
+    assert "CHFUSD=X" not in fx_calls
+
+    # 4. In-place T-1 update + >7d historical snapshot skipped (never stamped with today's spot price or advanced to today)
+    repo.upsert_account({"id": "hist_acc", "institution_id": "robinhood", "name": "Hist Acc", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "hist_acc", "as_of_date": old_2025, "ticker": "SPY", "normalized_ticker": "SPY",
+            "asset_category": "S&P 500", "currency": "USD", "quantity": 5.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    hist_calls: list[str] = []
+    md_hist = MarketDataConnector(price_fetcher=lambda s: hist_calls.append(s) or 600.0)
+    hist_unp = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "hist_acc"]
+    res_hist = await md_hist.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=hist_unp)
+    assert hist_calls == []
+    assert any("older than" in w for w in res_hist.warnings)
+    hist_row = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "hist_acc"][0]
+    assert hist_row["as_of_date"] == old_2025
+    assert hist_row["market_price_local"] == 0.0
+
+    # 5. Inactive account isolation, MANUAL:* account-local isolation, and cross-account newer-date preference
+    repo.upsert_account({"id": "dead_acc", "institution_id": "robinhood", "name": "Dead", "account_type": "taxable", "currency": "USD", "active": False})
+    repo.upsert_holding(
+        {
+            "account_id": "dead_acc", "as_of_date": today_str, "ticker": "XYZ", "normalized_ticker": "XYZ",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 999.0, "market_value_local": 999.0, "market_value_usd": 999.0, "market_value_eur": 908.18, "source": "manual",
+        }
+    )
+    assert repo.get_last_known_price("XYZ", "USD", account_id="bond_a") is None
+
+    repo.upsert_account({"id": "m_acc1", "institution_id": "robinhood", "name": "M1", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_account({"id": "m_acc2", "institution_id": "robinhood", "name": "M2", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "m_acc1", "as_of_date": today_str, "ticker": "MANUAL:FUND", "normalized_ticker": "MANUAL:FUND",
+            "asset_category": "Multi-Asset", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 1234.0, "market_value_local": 1234.0, "market_value_usd": 1234.0, "market_value_eur": 1121.82, "source": "manual",
+        }
+    )
+    assert repo.get_last_known_price("MANUAL:FUND", "USD", account_id="m_acc2") is None
+    assert repo.get_last_known_price("MANUAL:FUND", "USD", account_id="m_acc1") is not None
+
+    # Newer cross-account date beats stale same-account date for market-traded tickers
+    repo.upsert_holding(
+        {
+            "account_id": "m_acc1", "as_of_date": "2022-01-01", "ticker": "MSFT", "normalized_ticker": "MSFT",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 250.0, "market_value_local": 250.0, "market_value_usd": 250.0, "market_value_eur": 227.27, "source": "manual",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "m_acc2", "as_of_date": today_str, "ticker": "MSFT", "normalized_ticker": "MSFT",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 450.0, "market_value_local": 450.0, "market_value_usd": 450.0, "market_value_eur": 409.09, "source": "market_data",
+        }
+    )
+    picked_msft = repo.get_last_known_price("MSFT", "USD", account_id="m_acc1")
+    assert picked_msft is not None and picked_msft[0] == pytest.approx(450.0)
+
+    # 6. Reassigned (institution_locked=1) account still auto-unblocked when origin institution syncs
+    repo.upsert_account({"id": "robinhood_acc1", "institution_id": "robinhood", "name": "Demo Broker Account", "account_type": "taxable", "currency": "USD"})
+    repo.update_account_metadata("robinhood_acc1", institution_id="statement_imports")
+    reassigned_broker = _UnpricedBrokerStub([{"ticker": "QQQ", "quantity": 3.0, "market_price_local": 0.0}])
+    md_reassigned = MarketDataConnector(price_fetcher=lambda s: {"QQQ": 510.0, "EURUSD=X": 1.10}.get(s), benchmark_fetcher=lambda _: [])
+    orch_reassigned = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": reassigned_broker, "market_data": md_reassigned})
+    res_reassigned = await orch_reassigned.run_sync(institution_ids=["robinhood"], force=True)
+    assert res_reassigned["overall_status"] == "ok"
+    assert {h["normalized_ticker"]: h["market_price_local"] for h in repo.list_latest_holdings() if h["account_id"] == "robinhood_acc1"}["QQQ"] == pytest.approx(510.0)
+
+    # 7. Partial same-day sale in _persist_broker_snapshot removes sold 'market_data'-retagged holding while keeping remaining one
+    repo.upsert_holding(
+        {
+            "account_id": "robinhood_acc1", "as_of_date": today_str, "ticker": "NVDA", "normalized_ticker": "NVDA",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 4.0,
+            "market_price_local": 130.0, "market_value_local": 520.0, "market_value_usd": 520.0, "market_value_eur": 472.73, "source": "market_data",
+        }
+    )
+    _persist_broker_snapshot(
+        repo,
+        inst_id="robinhood",
+        source_tag="robinhood_mcp",
+        parsed={
+            "accounts": [{"external_id": "ACC1", "name": "Demo Broker Account", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 500.0, "balance_as_of": today_str}],
+            "holdings": [{"account_external_id": "ACC1", "as_of_date": today_str, "ticker": "QQQ", "normalized_ticker": "QQQ", "asset_category": "Tech", "currency": "USD", "quantity": 3.0, "market_price_local": 510.0, "market_value_local": 1530.0}],
+            "tax_lots": [],
+            "transactions": [],
+        },
+    )
+    post_sale = {h["normalized_ticker"] for h in repo.list_latest_holdings() if h["account_id"] == "robinhood_acc1"}
+    assert post_sale == {"QQQ"}
+
+    # 8. Partial crash recovery (1 of 2 unpriced holdings resolved via fallback) MUST report status="error" & overall="partial"
+    class _CrashMd:
+        connector_type = "market_data"
+
+        async def check_health(self, institution: dict) -> HealthStatus:
+            return HealthStatus(institution_id=institution["id"], ok=True, has_credentials=True)
+
+        async def sync(self, institution: dict, r: LedgerRepository, force: bool = False) -> SyncResult:
+            del institution, r, force
+            raise RuntimeError("boom partial")
+
+    broker_partial = _UnpricedBrokerStub(
+        [
+            {"ticker": "MSFT", "quantity": 1.0, "market_price_local": 0.0},
+            {"ticker": "NO_HISTORY_EVER", "quantity": 1.0, "market_price_local": 0.0},
+        ]
+    )
+    orch_partial = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker_partial, "market_data": _CrashMd()})
+    res_partial = await orch_partial.run_sync(institution_ids=["robinhood"], force=True)
+    assert res_partial["overall_status"] == "partial"
+    md_part = next(r for r in res_partial["results"] if r["institution_id"] == "market_data_global")
+    assert md_part["status"] == "error"
+    assert md_part["holdings_updated"] == 1
+
+    # 9. Auto-quote ticker cap (MAX_AUTO_QUOTE_TICKERS) and warning cap (MAX_MARKET_DATA_WARNINGS)
+    repo.upsert_account({"id": "cap_acc", "institution_id": "robinhood", "name": "Cap Acc", "account_type": "taxable", "currency": "USD"})
+    many_unpriced = [
+        {
+            "account_id": "cap_acc", "as_of_date": today_str, "ticker": f"T{i:03d}", "normalized_ticker": f"T{i:03d}",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+        for i in range(MAX_AUTO_QUOTE_TICKERS + 15)
+    ]
+    seen_cap_syms: list[str] = []
+    md_cap = MarketDataConnector(price_fetcher=lambda s: seen_cap_syms.append(s) or None)
+    res_cap = await md_cap.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=many_unpriced)
+    assert len(seen_cap_syms) == MAX_AUTO_QUOTE_TICKERS
+    assert len(res_cap.warnings) <= MAX_MARKET_DATA_WARNINGS + 1
+    assert any("Auto-quote capped" in w for w in res_cap.warnings)
+
+    # 10. Loop 2 regressions:
+    # (a) Fractional DRIP rounding residual (qty=0.001, px=15.0, mv=0.02) must NOT trigger >10% contract-scaled override!
+    repo.upsert_account({"id": "drip_acc", "institution_id": "robinhood", "name": "DRIP Acc", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "drip_acc", "as_of_date": today_str, "ticker": "DRIPX", "normalized_ticker": "DRIPX",
+            "asset_category": "US Equity", "currency": "USD", "quantity": 0.001,
+            "market_price_local": 15.0, "market_value_local": 0.02, "market_value_usd": 0.02, "market_value_eur": 0.02, "source": "robinhood_mcp",
+        }
+    )
+    drip_px = repo.get_last_known_price("DRIPX", "USD", account_id="bond_a")
+    assert drip_px is not None and drip_px[0] == pytest.approx(15.0)
+
+    # (b) Untyped non-bond contract-scaled holding must NOT leak its scaled price into cross-account global_key!
+    repo.upsert_holding(
+        {
+            "account_id": "drip_acc", "as_of_date": today_str, "ticker": "SCALED1", "normalized_ticker": "SCALED1",
+            "asset_category": "US Fixed Income", "currency": "USD", "quantity": 10000.0,
+            "market_price_local": 99.0, "market_value_local": 9900.0, "market_value_usd": 9900.0, "market_value_eur": 9000.0, "source": "csv_statement",
+        }
+    )
+    assert repo.get_last_known_price("SCALED1", "USD", account_id="bond_a") is None
+    same_scaled = repo.get_last_known_price("SCALED1", "USD", account_id="drip_acc")
+    assert same_scaled is not None and same_scaled[0] == pytest.approx(0.99)
+
+    # (c) Offline apply_last_known_price_fallback must NOT stamp 2026 price onto a 2024 historical statement,
+    #     while still allowing a genuine 2024 historical price!
+    repo.upsert_account({"id": "backdate_acc", "institution_id": "robinhood", "name": "Backdate", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "backdate_acc", "as_of_date": "2024-12-31", "ticker": "MSFT", "normalized_ticker": "MSFT",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 2.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    # m_acc2 has MSFT at 450.0 on today_str (2026) and m_acc1 has MSFT at 250.0 on 2022-01-01 -> must pick 250.0 (2022), NOT 450.0 (2026)!
+    back_rows = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "backdate_acc"]
+    fb_back, _, _ = apply_last_known_price_fallback(repo, back_rows, reason="market_data_global disabled")
+    assert fb_back == 1
+    back_after = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "backdate_acc"][0]
+    assert back_after["market_price_local"] == pytest.approx(250.0)
+
+    # (d) Partial-write crash recovery must NOT overwrite freshly committed live prices with stale fallback prices!
+    repo.upsert_institution({"id": "mid_broker", "name": "Mid Broker", "connector_type": "robinhood_mcp", "country_group": "US", "require_vpn_match": False})
+
+    class _PartialWriteCrashMd:
+        connector_type = "market_data"
+        uses_live_network = False
+
+        async def check_health(self, institution: dict) -> HealthStatus:
+            return HealthStatus(institution_id=institution["id"], ok=True, has_credentials=True)
+
+        async def sync(self, institution: dict, r: LedgerRepository, force: bool = False) -> SyncResult:
+            del institution, force
+            # Commit a fresh live price for MSFT (499.0 vs stale 450.0), then crash before pricing DRIPX
+            msft_row = next(h for h in r.list_latest_holdings(primary_only=False) if h["account_id"] == "mid_broker_acc1" and h["normalized_ticker"] == "MSFT")
+            r.upsert_holding({**msft_row, "market_price_local": 499.0, "market_value_local": 499.0, "market_value_usd": 499.0, "market_value_eur": 453.64, "source": "market_data"})
+            raise RuntimeError("mid-flight crash")
+
+    broker_mid = _UnpricedBrokerStub(
+        [
+            {"ticker": "MSFT", "quantity": 1.0, "market_price_local": 0.0},
+            {"ticker": "DRIPX", "quantity": 2.0, "market_price_local": 0.0},
+        ]
+    )
+    orch_mid = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker_mid, "market_data": _PartialWriteCrashMd()})
+    res_mid = await orch_mid.run_sync(institution_ids=["mid_broker"], force=True)
+    assert res_mid["overall_status"] == "ok"
+    mid_latest = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "mid_broker_acc1"}
+    # Freshly committed 499.0 MUST NOT be clobbered by stale 450.0 fallback!
+    assert mid_latest["MSFT"]["market_price_local"] == pytest.approx(499.0)
+    # Remaining unpriced DRIPX WAS recovered via fallback at 15.0!
+    assert mid_latest["DRIPX"]["market_price_local"] == pytest.approx(15.0)
+
+    # (e) Demo Mode SyncOrchestrator with default live MarketDataConnector() NEVER issues outbound Yahoo network calls!
+    broker_demo = _UnpricedBrokerStub([{"ticker": "DRIPX", "quantity": 2.0, "market_price_local": 0.0}])
+    orch_demo = SyncOrchestrator(
+        repo,
+        profile,
+        connectors={"robinhood_mcp": broker_demo, "market_data": MarketDataConnector()},
+        is_demo=True,
+    )
+    res_demo = await orch_demo.run_sync(institution_ids=["mid_broker"], force=True)
+    assert res_demo["overall_status"] == "ok"
+    assert [r["institution_id"] for r in res_demo["results"]] == ["mid_broker"]
+    assert any("demo mode offline fallback" in w for w in res_demo["results"][0]["warnings"])
+
 
 
 

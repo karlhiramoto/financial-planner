@@ -32,7 +32,7 @@ from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
 from ..secrets import SecretStore
 from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
-from .market_data import normalize_ticker_for_yahoo
+from .market_data import is_unpriced_holding, normalize_ticker_for_yahoo
 
 SHARED_PLAID_SECRET_ID = "plaid"  # noqa: S105
 DEFAULT_PLAID_ENVIRONMENT = "production"
@@ -1440,6 +1440,13 @@ class PlaidConnector:
                                         "source": "plaid",
                                     }
                         holdings_to_persist.extend(holdings_by_key.values())
+                        # Determine unpriced non-cash accounts strictly AFTER aggregation using `is_unpriced_holding`
+                        # so worthless $0.00 options/derivatives and mixed-lot priced tickers never wipe residual cash.
+                        unpriced_non_cash_accts = {
+                            str(h["account_id"])
+                            for h in holdings_by_key.values()
+                            if is_unpriced_holding(h)
+                        }
 
                         # Prevent Net Worth double-counting: for investment accounts where holdings were synced,
                         # set `balance_local` strictly to cash-equivalent holdings (or non-negative residual cash).
@@ -1452,6 +1459,14 @@ class PlaidConnector:
                                 continue
                             if local_acct_id in seen_cash_equiv_accts:
                                 acct_rec["balance_local"] = round(cash_equiv_sum_acct_ccy.get(local_acct_id, 0.0), 2)
+                            elif local_acct_id in unpriced_non_cash_accts:
+                                # Avoid dumping unpriced holdings' equity value into residual cash `balance_local`,
+                                # which would double-count once `market_data_global` prices them right after sync.
+                                acct_rec["balance_local"] = 0.0
+                                warnings.append(
+                                    f"Plaid account '{acct_rec['name']}' reported unpriced holdings without a cash-equivalent security; "
+                                    "skipped residual cash inference to avoid double-counting after market-data pricing."
+                                )
                             else:
                                 raw_total = raw_balance_by_local_id.get(local_acct_id)
                                 pos_sum = non_cash_sum_acct_ccy.get(local_acct_id, 0.0)

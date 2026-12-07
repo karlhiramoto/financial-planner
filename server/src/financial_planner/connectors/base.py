@@ -145,11 +145,14 @@ class SyncOrchestrator:
         profile: UserProfile,
         connectors: dict[str, BaseConnector] | None = None,
         ip_checker: IpCountryChecker | None = None,
+        *,
+        is_demo: bool = False,
     ) -> None:
         self.repo = repo
         self.profile = profile
         self.connectors: dict[str, BaseConnector] = connectors or {}
         self.ip_checker = ip_checker or IpCountryChecker()
+        self.is_demo = bool(is_demo)
 
     def register(self, connector: BaseConnector) -> None:
         self.connectors[connector.connector_type] = connector
@@ -255,8 +258,9 @@ class SyncOrchestrator:
                 else:
                     res = await connector.sync(inst, self.repo, force=force)
                 safe_err = redact_secrets(res.error)
-                if safe_err != res.error:
-                    res = res.model_copy(update={"error": safe_err})
+                safe_warns = [redact_secrets(w) or w for w in res.warnings]
+                if safe_err != res.error or safe_warns != res.warnings:
+                    res = res.model_copy(update={"error": safe_err, "warnings": safe_warns})
                 self.repo.update_institution_sync_state(
                     inst_id,
                     status=res.status,
@@ -288,10 +292,16 @@ class SyncOrchestrator:
                 is_unpriced_holding,
             )
 
+            def _belongs_to_synced_inst(holding: dict[str, Any]) -> bool:
+                return (
+                    str(holding.get("institution_id") or "") in synced_inst_ids
+                    or str(holding.get("origin_institution_id") or "") in synced_inst_ids
+                )
+
             unpriced = [
                 h
                 for h in self.repo.list_latest_holdings(primary_only=False)
-                if str(h.get("institution_id") or "") in synced_inst_ids and is_unpriced_holding(h)
+                if _belongs_to_synced_inst(h) and is_unpriced_holding(h)
             ]
             if unpriced:
                 has_quoteable = any(is_market_quoteable_holding(h) for h in unpriced)
@@ -311,6 +321,10 @@ class SyncOrchestrator:
                         market_data_result_idx[mid] = len(results)
                         results.append(res_obj)
 
+                demo_blocks_live_network = bool(
+                    self.is_demo and getattr(md_connector, "uses_live_network", False)
+                )
+
                 if (
                     has_quoteable
                     and md_inst
@@ -318,6 +332,7 @@ class SyncOrchestrator:
                     and not md_already_attempted
                     and bool(md_inst.get("enabled", True))
                     and md_connector is not None
+                    and not demo_blocks_live_network
                 ):
                     md_id = md_id_opt
                     try:
@@ -364,7 +379,7 @@ class SyncOrchestrator:
                         still_unpriced = [
                             h
                             for h in self.repo.list_latest_holdings(primary_only=False)
-                            if str(h.get("institution_id") or "") in synced_inst_ids and is_unpriced_holding(h)
+                            if _belongs_to_synced_inst(h) and is_unpriced_holding(h)
                         ]
                         if still_unpriced and not hasattr(md_connector, "resolve_unpriced_holdings"):
                             fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
@@ -389,13 +404,25 @@ class SyncOrchestrator:
                         _store_md_result(md_id, md_res)
                     except Exception as exc:  # noqa: BLE001
                         err_msg = redact_secrets(f"{type(exc).__name__}: {exc}") or "Market data price unblock failed"
+                        # Re-query SQLite so holdings already priced before the crash are never overwritten
+                        # by stale fallback prices from the pre-call `unpriced` snapshot.
+                        target_keys = {
+                            (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
+                            for h in unpriced
+                        }
+                        still_unpriced_after_crash = [
+                            h
+                            for h in self.repo.list_latest_holdings(primary_only=False)
+                            if (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"])) in target_keys
+                            and is_unpriced_holding(h)
+                        ]
                         fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
                             self.repo,
-                            unpriced,
+                            still_unpriced_after_crash,
                             pre_snapshot=pre_sync_prices,
                             reason=f"market_data_global error: {err_msg}",
                         )
-                        if fb_updated > 0:
+                        if still_unpriced_after_crash and fb_updated >= len(still_unpriced_after_crash):
                             _store_md_result(
                                 md_id,
                                 SyncResult(
@@ -413,7 +440,12 @@ class SyncOrchestrator:
                                 SyncResult(
                                     institution_id=md_id,
                                     status="error",
-                                    warnings=fb_warnings,
+                                    holdings_updated=fb_updated,
+                                    warnings=(
+                                        [f"market_data_global failed ({err_msg}); partial last-known-price fallback applied.", *fb_warnings]
+                                        if fb_updated > 0
+                                        else fb_warnings
+                                    ),
                                     error=err_msg,
                                 ),
                             )
@@ -422,12 +454,16 @@ class SyncOrchestrator:
                         "non-market holding"
                         if not has_quoteable
                         else (
-                            "market_data_global failed earlier in sync"
-                            if md_already_attempted
+                            "demo mode offline fallback"
+                            if demo_blocks_live_network
                             else (
-                                "market_data_global disabled"
-                                if md_inst and not bool(md_inst.get("enabled", True))
-                                else "market_data_global unavailable"
+                                "market_data_global failed earlier in sync"
+                                if md_already_attempted
+                                else (
+                                    "market_data_global disabled"
+                                    if md_inst and not bool(md_inst.get("enabled", True))
+                                    else "market_data_global unavailable"
+                                )
                             )
                         )
                     )
