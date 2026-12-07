@@ -14,20 +14,8 @@ import {
   parseInstitutionTimestampMs,
   sortInstitutions,
 } from '../components/institutionTableSort';
-import { ConnectionsPayload, HostBridge, InstitutionItem } from '../types';
-
-function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
-  return {
-    canMessage: true,
-    canUpdateContext: true,
-    canOpenLinks: true,
-    callServerTool: vi.fn(async () => ({})),
-    sendMessage: vi.fn(async () => undefined),
-    updateModelContext: vi.fn(async () => undefined),
-    openLink: vi.fn(async () => undefined),
-    ...overrides,
-  };
-}
+import { ConnectionsPayload, InstitutionItem } from '../types';
+import { makeBridge } from './fixtures';
 
 function makeInst(overrides: Partial<InstitutionItem> & { id: string; name: string }): InstitutionItem {
   return {

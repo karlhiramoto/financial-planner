@@ -7,23 +7,10 @@ import {
 } from '../components/AllocationTab';
 import {
   AllocationTargetInput,
-  HostBridge,
   RebalancingPlan,
   TickerCategoryMapping,
 } from '../types';
-
-function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
-  return {
-    canMessage: true,
-    canUpdateContext: true,
-    canOpenLinks: true,
-    callServerTool: vi.fn(async () => ({})),
-    sendMessage: vi.fn(async () => {}),
-    updateModelContext: vi.fn(async () => {}),
-    openLink: vi.fn(async () => {}),
-    ...overrides,
-  };
-}
+import { makeBridge } from './fixtures';
 
 const SAMPLE_PLAN: RebalancingPlan = {
   read_only_notice: 'Read-only rebalancing plan. No trades have been placed or drafted.',

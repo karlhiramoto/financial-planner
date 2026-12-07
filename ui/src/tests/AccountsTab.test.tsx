@@ -1,20 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { AccountsTab } from '../components/AccountsTab';
-import { AccountsOverviewReport, HostBridge } from '../types';
-
-function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
-  return {
-    canMessage: true,
-    canUpdateContext: true,
-    canOpenLinks: true,
-    callServerTool: vi.fn(async () => ({})),
-    sendMessage: vi.fn(async () => {}),
-    updateModelContext: vi.fn(async () => {}),
-    openLink: vi.fn(async () => {}),
-    ...overrides,
-  };
-}
+import { AccountsOverviewReport } from '../types';
+import { makeBridge } from './fixtures';
 
 const SAMPLE_OVERVIEW: AccountsOverviewReport = {
   as_of_date: '2026-12-05',

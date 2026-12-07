@@ -7,7 +7,7 @@ import {
   PlanningTabFilters,
 } from '../components/PlanningTab';
 import { RealEstateSummaryReport, RealEstateTab } from '../components/RealEstateTab';
-import { HostBridge } from '../types';
+import { makeBridge } from './fixtures';
 
 const SAMPLE_REAL_ESTATE: RealEstateSummaryReport = {
   display_currency: 'USD',
@@ -337,19 +337,6 @@ const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
   warnings: ['FX stress +10% applied to EUR expenses and EU pension.'],
   advisory_disclaimer: 'Monte Carlo simulations are illustrative projections only.',
 };
-
-function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
-  return {
-    canMessage: true,
-    canUpdateContext: true,
-    canOpenLinks: true,
-    callServerTool: vi.fn(async () => ({})),
-    sendMessage: vi.fn(async () => {}),
-    updateModelContext: vi.fn(async () => {}),
-    openLink: vi.fn(async () => {}),
-    ...overrides,
-  };
-}
 
 describe('RealEstateTab', () => {
   it('renders Primary Residence excluded badge, Rental Cap Rate/DSCR, observed_statements badge, USD-converted EUR rental statements, and Drive PDF openLink', async () => {
