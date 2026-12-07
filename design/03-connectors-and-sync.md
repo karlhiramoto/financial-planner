@@ -21,6 +21,8 @@ class BaseConnector(Protocol):
     async def sync(self, institution: InstitutionConfig, repo: LedgerRepository, force: bool = False) -> SyncResult: ...
 ```
 
+- **Upstream numeric coercion:** Every connector's `_safe_float` (and Plaid's `_safe_optional_float`) returns the caller's default (`None` for `_safe_optional_float`) for `None`, JSON booleans, unparseable strings, and non-finite values (`NaN`, `±inf`, overflow such as `1e400`), because `upsert_account` / `upsert_holding` / `upsert_transaction` carry no finite guard of their own.
+
 ## 2. Country / VPN Partitioning & Daily Freshness State Machine
 
 Executed by `SyncOrchestrator.run_sync(country=None, institution_ids=None, force=False)`:
