@@ -435,7 +435,7 @@ def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: P
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [1, 2, 3, 4, 5]
+        assert versions == [1, 2, 3, 4, 5, 6]
         h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
         assert {"raw_asset_class", "source_category"} <= h_cols
 
@@ -562,7 +562,7 @@ def test_schema_v3_without_origin_institution_id_migrates_idempotently_and_upser
         cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
         assert "origin_institution_id" in cols
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4, 5]
+        assert versions == [3, 4, 5, 6]
 
     plain = repo.get_account("early_plain")
     moved = repo.get_account("early_moved")
@@ -728,10 +728,251 @@ def test_schema_v3_without_origin_institution_id_migrates_idempotently_and_upser
     assert repo2.get_account("imported_locked") is not None
 
 
+def test_schema_v3_to_v6_migration_real_estate_crud_cascades_and_loan_masking(tmp_path: Path) -> None:
+    import sqlite3
+
+    from financial_planner.db.repository import CURRENT_SCHEMA_VERSION, normalize_loan_suffix
+
+    assert CURRENT_SCHEMA_VERSION == 6
+
+    # 1. Build a genuine legacy v3 database lacking property_portals, property_ledger_entries, and v4 columns
+    db_path = tmp_path / "legacy_v3.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations(version, applied_at) VALUES (3, '2026-08-01T00:00:00Z');
+        CREATE TABLE properties (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, property_role TEXT NOT NULL, country TEXT NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD', estimated_value REAL NOT NULL DEFAULT 0.0,
+            valuation_as_of TEXT, property_manager TEXT, monthly_rent_target REAL DEFAULT 0.0,
+            annual_property_tax REAL DEFAULT 0.0, annual_insurance REAL DEFAULT 0.0,
+            monthly_hoa REAL DEFAULT 0.0, active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE ingested_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source_type TEXT NOT NULL, external_id TEXT,
+            source_url TEXT, folder_id TEXT, filename TEXT NOT NULL, mime_type TEXT,
+            file_hash_sha256 TEXT NOT NULL, modified_time TEXT, parser_used TEXT,
+            status TEXT NOT NULL, extracted_summary_json TEXT, raw_preview_text TEXT,
+            ingested_at TEXT NOT NULL
+        );
+        CREATE TABLE mortgages (
+            id TEXT PRIMARY KEY, property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+            servicer TEXT, currency TEXT NOT NULL DEFAULT 'USD', principal_balance REAL NOT NULL DEFAULT 0.0,
+            interest_rate_pct REAL NOT NULL DEFAULT 0.0, monthly_pi REAL NOT NULL DEFAULT 0.0,
+            monthly_escrow REAL NOT NULL DEFAULT 0.0, maturity_date TEXT, balance_as_of TEXT,
+            source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL
+        );
+        INSERT INTO properties(id, name, property_role, country, estimated_value)
+            VALUES ('legacy_r1', 'Legacy Rental 1', 'managed_rental', 'US', 220000.0);
+        INSERT INTO mortgages(id, property_id, servicer, principal_balance, interest_rate_pct, monthly_pi)
+            VALUES ('legacy_m1', 'legacy_r1', 'Legacy Servicer', 150000.0, 4.25, 950.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening LedgerRepository migrates v3 -> v6 cleanly and preserves legacy rows
+    repo = LedgerRepository(db_path)
+    with repo.connect() as c:
+        prop_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(properties)").fetchall()}
+        mtg_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(mortgages)").fetchall()}
+        tables = {str(r["name"]) for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
+
+    assert {"pm_portal_id", "hoa_portal_id", "hoa_name", "hoa_billing_frequency", "hoa_paid_by", "tax_insurance_paid_by", "statement_match_aliases_json"} <= prop_cols
+    assert {"portal_id", "loan_suffix", "escrow_balance", "escrow_includes_tax", "escrow_includes_insurance", "active"} <= mtg_cols
+    assert {"property_portals", "property_ledger_entries"} <= tables
+    assert versions == [3, 4, 5, 6]
+
+    legacy_prop = repo.get_property("legacy_r1")
+    assert legacy_prop is not None
+    assert legacy_prop["hoa_paid_by"] == "auto"
+    assert legacy_prop["tax_insurance_paid_by"] == "auto"
+    assert legacy_prop["statement_match_aliases"] == []
+    legacy_mtg_initial = repo.get_mortgage("legacy_m1")
+    assert legacy_mtg_initial is not None
+    assert legacy_mtg_initial["portal_id"] is None
+    assert legacy_mtg_initial["loan_suffix"] is None
+    assert legacy_mtg_initial["escrow_includes_tax"] is True
+    assert legacy_mtg_initial["escrow_includes_insurance"] is True
+
+    # 2. Loan suffix masking strips full loan numbers strictly down to masked last-4 and rejects invalid inputs
+    assert normalize_loan_suffix("001234567894821") == "...4821"
+    assert normalize_loan_suffix("****-9012") == "...9012"
+    assert normalize_loan_suffix("   ") is None
+    for bad_sfx in (True, 12.34, "12", "x" * 65, "1234\n5678"):
+        with pytest.raises(ValueError):
+            normalize_loan_suffix(bad_sfx)  # type: ignore[arg-type]
+
+    # 3. Portal CRUD + 1-to-many links + partial-update preservation + ON DELETE SET NULL
+    repo.upsert_property_portal(
+        {
+            "id": "pm_portal_1",
+            "name": "Demo Multi-Home PM",
+            "portal_kind": "property_manager",
+            "platform": "propertyware",
+            "portal_url": "https://app.propertyware.com/pw/index.html#/login/owner/demo_pm",
+            "country_group": "US",
+            "parser_hint": "propertyware_pdf",
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "legacy_r1",
+            "name": "Legacy Rental 1",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 240000.0,
+            "pm_portal_id": "pm_portal_1",
+            "hoa_paid_by": "owner_direct",
+            "tax_insurance_paid_by": "escrow",
+            "statement_match_aliases": ["123 Oak St", "Oak House"],
+        }
+    )
+    # Partial upsert omitting v4 fields MUST preserve existing v4 metadata!
+    repo.upsert_property(
+        {
+            "id": "legacy_r1",
+            "name": "Legacy Rental 1 Renamed",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 245000.0,
+        }
+    )
+    after_partial = repo.get_property("legacy_r1")
+    assert after_partial is not None
+    assert after_partial["pm_portal_id"] == "pm_portal_1"
+    assert after_partial["hoa_paid_by"] == "owner_direct"
+    assert after_partial["tax_insurance_paid_by"] == "escrow"
+    assert after_partial["statement_match_aliases"] == ["123 Oak St", "Oak House"]
+
+    # Deleting portal unlinks property cleanly without deleting the property
+    assert repo.delete_property_portal("pm_portal_1") is True
+    after_portal_del = repo.get_property("legacy_r1")
+    assert after_portal_del is not None
+    assert after_portal_del["pm_portal_id"] is None
+
+    # 4. Monotonic mortgage balance guard + explicit None clearing + ledger entry SHA-256 dedup + cascade delete
+    assert (
+        repo.upsert_mortgage(
+            {
+                "id": "legacy_m1",
+                "property_id": "legacy_r1",
+                "servicer": "Demo Loan Co",
+                "loan_suffix": "9876543214821",
+                "currency": "USD",
+                "principal_balance": 140000.0,
+                "interest_rate_pct": 4.25,
+                "monthly_pi": 950.0,
+                "monthly_escrow": 350.0,
+                "balance_as_of": "2026-06-01",
+            },
+            monotonic_balance_date=True,
+        )
+        is True
+    )
+    # Older balance_as_of MUST NOT overwrite newer balance and returns False!
+    assert (
+        repo.upsert_mortgage(
+            {
+                "id": "legacy_m1",
+                "property_id": "legacy_r1",
+                "servicer": "Demo Loan Co",
+                "currency": "USD",
+                "principal_balance": 149000.0,
+                "interest_rate_pct": 4.25,
+                "monthly_pi": 950.0,
+                "monthly_escrow": 320.0,
+                "balance_as_of": "2024-06-01",
+            },
+            monotonic_balance_date=True,
+        )
+        is False
+    )
+    # Missing balance_as_of with monotonic guard when existing row has balance_as_of also returns False!
+    assert (
+        repo.upsert_mortgage(
+            {
+                "id": "legacy_m1",
+                "property_id": "legacy_r1",
+                "currency": "USD",
+                "principal_balance": 155000.0,
+                "interest_rate_pct": 4.25,
+                "monthly_pi": 950.0,
+            },
+            monotonic_balance_date=True,
+        )
+        is False
+    )
+    mtg = repo.get_mortgage("legacy_m1")
+    assert mtg is not None
+    assert mtg["principal_balance"] == pytest.approx(140000.0)
+    assert mtg["balance_as_of"] == "2026-06-01"
+    assert mtg["loan_suffix"] == "...4821"
+
+    # Explicit None clears optional fields on partial upsert while omitted fields stay preserved
+    repo.upsert_mortgage(
+        {
+            "id": "legacy_m1",
+            "property_id": "legacy_r1",
+            "currency": "USD",
+            "principal_balance": 139500.0,
+            "interest_rate_pct": 4.25,
+            "monthly_pi": 950.0,
+            "loan_suffix": None,
+        }
+    )
+    mtg_cleared = repo.get_mortgage("legacy_m1")
+    assert mtg_cleared is not None
+    assert mtg_cleared["loan_suffix"] is None
+    assert mtg_cleared["servicer"] == "Demo Loan Co"
+
+    # Identical ledger entries deduplicate via deterministic external_ref
+    e1 = repo.upsert_property_ledger_entry(
+        {
+            "property_id": "legacy_r1",
+            "entry_date": "2026-05-01",
+            "entry_type": "hoa_dues",
+            "currency": "USD",
+            "amount_total": 150.0,
+            "payee": "Oakridge HOA",
+            "description": "Monthly Assessment",
+            "source": "hoa_csv",
+        }
+    )
+    e2 = repo.upsert_property_ledger_entry(
+        {
+            "property_id": "legacy_r1",
+            "entry_date": "2026-05-01",
+            "entry_type": "hoa_dues",
+            "currency": "USD",
+            "amount_total": 150.0,
+            "payee": "Oakridge HOA",
+            "description": "Monthly Assessment",
+            "source": "hoa_csv",
+        }
+    )
+    assert e1 == e2
+    assert len(repo.list_property_ledger_entries(property_id="legacy_r1")) == 1
+
+    # Deleting property cascades mortgages & ledger entries cleanly
+    assert repo.delete_property("legacy_r1") is True
+    assert repo.get_mortgage("legacy_m1") is None
+    assert repo.list_property_ledger_entries(property_id="legacy_r1") == []
+
+    # Re-opening migrated DB is idempotent
+    repo_again = LedgerRepository(db_path)
+    assert repo_again.list_properties_with_mortgages() == []
+
+
 async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo_clear(tmp_path: Path) -> None:
     import sqlite3
 
-    assert CURRENT_SCHEMA_VERSION == 5
+    assert CURRENT_SCHEMA_VERSION == 6
 
     # 1. Seed a legacy v3 DB without ticker_categories and verify idempotent migration to v4
     db_path = tmp_path / "v3_to_v4.db"
@@ -773,7 +1014,7 @@ async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo
         }
         assert "ticker_categories" in tables
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4, 5]
+        assert versions == [3, 4, 5, 6]
 
     repo.upsert_institution({"id": "b_us", "name": "Demo Broker", "connector_type": "ibkr_flex", "country_group": "US"})
     repo.upsert_account({"id": "acct_1", "institution_id": "b_us", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD"})
@@ -1507,7 +1748,7 @@ async def test_schema_v4_to_v5_migration_raw_asset_class_source_category_and_res
         h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
         assert {"raw_asset_class", "source_category"} <= h_cols
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [4, 5]
+        assert versions == [4, 5, 6]
     repo2 = LedgerRepository(db_path)
     assert len(repo2.list_latest_holdings()) == 2
 

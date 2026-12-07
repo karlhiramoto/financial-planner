@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
   CONNECTOR_TYPE_OPTIONS,
+  buildBrowserSyncPrompt,
   getInstitutionLinkingGuide,
   normalizeInstitutionSlugPreview,
 } from '../components/institutionGuides';
@@ -842,5 +843,48 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       expect(guide.steps.length).toBeGreaterThan(0);
     }
     expect(normalizeInstitutionSlugPreview('  My Bank  ')).toBe('my_bank');
+  });
+
+  it('builds sanitized read-only browser sync prompts with and without optional portal/VPN/importsDir', () => {
+    const basic = buildBrowserSyncPrompt({
+      id: 'ally_bank',
+      name: 'Ally\nBank\r\n\u2028\u202EPortal\u200B"Quote"',
+      country_group: 'us',
+      portal_url: 'javascript:alert(1)',
+      require_vpn_match: false,
+    });
+    expect(basic).not.toContain('\n');
+    expect(basic).not.toContain('\r');
+    expect(basic).not.toContain('\u2028');
+    expect(basic).not.toContain('\u202E');
+    expect(basic).not.toContain('\u200B');
+    expect(basic).toContain('"Ally Bank Portal \\"Quote\\"" (institution_id: ally_bank, country_group: US)');
+    expect(basic).not.toContain('portal_url:');
+    expect(basic).not.toContain('javascript:');
+    expect(basic).not.toContain('Verify my VPN');
+    expect(basic).toContain('${PLUGIN_DATA}/imports/manual/ally_bank/');
+
+    const freeTextUrl = buildBrowserSyncPrompt({
+      id: 'bad_url_inst',
+      name: 'Bad URL Bank',
+      country_group: 'US',
+      portal_url: 'not a valid url',
+      require_vpn_match: false,
+    });
+    expect(freeTextUrl).not.toContain('portal_url:');
+
+    const full = buildBrowserSyncPrompt(
+      {
+        id: 'clicktrade',
+        name: 'ClickTrade',
+        country_group: 'es',
+        portal_url: 'https://www.clicktrade.es/',
+        require_vpn_match: true,
+      },
+      '/tmp/fp-imports',
+    );
+    expect(full).toContain('"ClickTrade" (institution_id: clicktrade, country_group: ES, portal_url: https://www.clicktrade.es/)');
+    expect(full).toContain('Verify my VPN matches ES before opening the portal.');
+    expect(full).toContain('/tmp/fp-imports/manual/clicktrade/');
   });
 });

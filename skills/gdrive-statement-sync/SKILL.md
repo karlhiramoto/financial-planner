@@ -2,11 +2,12 @@
 name: gdrive-statement-sync
 description: >-
   Incrementally pull and parse financial statements (AppFolio/Propertyware owner
-  PDFs, brokerage CSV/PDFs, bank/card exports, mortgage statements, 1099/1098
-  tax forms) from the user's linked Google Drive folders using strictly
-  read-only `gdrive readonly` commands and local deduplicated ingestion. Use
-  when the user asks to sync Google Drive statements or clicks Sync Drive
-  Statements in the Connections tab.
+  PDFs & CSVs, mortgage statements & payment-history CSVs, HOA statements &
+  account ledgers, brokerage CSV/PDFs, bank/card exports, 1099/1098 tax forms)
+  from the user's linked Google Drive folders using strictly read-only
+  `gdrive readonly` commands and local deduplicated ingestion. Use when the user
+  asks to sync Google Drive statements or clicks Sync Drive Statements in the
+  Connections tab.
 ---
 
 # Linked Google Drive Statement Sync (Read-Only)
@@ -39,7 +40,7 @@ Google Drive sync belongs to `country_group = "GLOBAL"` and works safely while t
      `gdrive readonly export <FILE_ID> "<LOCAL_PATH>.csv" --format csv`
 
 4. **Ingest, Validate & Resolve `needs_review` Items:**
-   - Call `ingest_documents(source="gdrive", manifest=[...])` with metadata for each downloaded file.
+   - Call `ingest_documents(source="gdrive", manifest=[...], portal_id=..., property_id=..., parser_hint=..., reprocess_needs_review=False)` with metadata for each downloaded file (pass `portal_id`, `property_id`, or `parser_hint` when the folder maps to a known property manager, mortgage servicer, or HOA portal, and set `reprocess_needs_review=True` when retrying previously unmatched `needs_review` files after adding properties, aliases, or `loan_suffix`).
    - Report how many documents were `parsed`, `skipped_duplicate`, or `needs_review`.
-   - For any `needs_review` PDF (unrecognized layout), inspect its `raw_preview_text`, present the proposed structured fields to the user in chat for confirmation, and upon approval commit them via `record_parsed_statement(document_id=..., record_type=..., payload=...)`.
-   - Finish by calling `open_financial_dashboard(tab="connections")` (or the relevant data tab) to refresh the side pane.
+   - For any `needs_review` document (unrecognized layout or unmatched multi-property/mortgage/HOA statement), inspect **both** `extracted_summary` (which contains any already-parsed numbers and warnings) and `raw_preview_text`, present the proposed structured fields to the user in chat for confirmation, and upon approval commit them via `record_parsed_statement(document_id=..., record_type=..., payload=...)` (supporting `property_cashflow` — including batch `{"cashflows": [...]}` for multi-property owner PDFs — `mortgage_update`, `property_ledger_entry` — including batch `{"entries": [...]}` for HOA/mortgage payment ledgers — `tax_document_summary`, and `holding_snapshot`).
+   - Finish by calling `open_financial_dashboard(tab="connections")` (or `tab="real_estate"` / the relevant data tab) to refresh the side pane.

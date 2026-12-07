@@ -594,8 +594,14 @@ async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingesti
         ).fetchall()
     assert [r["source"] for r in sept_rows] == ["propertyware_pdf"]
 
-    re_after = (await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1"})).structured_content
-    assert re_after["rentals"][0]["months_observed"] == 3
+    re_after_all = (
+        await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1", "period": "ALL"})
+    ).structured_content
+    assert re_after_all["rentals"][0]["months_observed"] == 3
+    re_after_2025 = (
+        await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1", "period": "2025"})
+    ).structured_content
+    assert re_after_2025["rentals"][0]["months_observed"] == 2
 
     # 6. Invalid Phase 5 inputs rejected cleanly
     for bad_filters in (
@@ -1932,7 +1938,7 @@ async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_ca
 
 async def test_investment_category_app_tools_and_allocation_targets_hardening(tmp_path: Path) -> None:
     mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
-    assert main_mod.SERVER_API_VERSION == 7
+    assert main_mod.SERVER_API_VERSION == 8
 
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
@@ -1998,7 +2004,7 @@ async def test_investment_category_app_tools_and_allocation_targets_hardening(tm
     # 1. app_get_dashboard_state on accounts & allocation includes ticker_categories and available_categories
     for tab_name in ("accounts", "allocation"):
         st = (await mcp.call_tool("app_get_dashboard_state", {"tab": tab_name})).structured_content
-        assert st["server_api_version"] == 7
+        assert st["server_api_version"] == 8
         assert st["ticker_categories"] == []
         assert "Tech" in st["available_categories"]
         dash = (await mcp.call_tool("open_financial_dashboard", {"tab": tab_name})).structured_content
