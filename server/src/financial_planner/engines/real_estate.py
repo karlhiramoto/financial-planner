@@ -14,15 +14,17 @@ Implements exact formulas specified in `design/04-financial-engines.md#6`:
 
 from __future__ import annotations
 
-import calendar
-import math
 import re
 from datetime import date
 from typing import Any
 
 from ..db.repository import LedgerRepository
+from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.dates import add_months as _add_months
+from ..util.dates import month_shift as _month_shift
+from ..util.numbers import validate_finite as _validate_finite
 
-VALID_CURRENCIES = {"USD", "EUR"}
+VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 HOA_MIN_MONTHS_BY_FREQ = {
     "monthly": 1,
@@ -36,33 +38,6 @@ ADVISORY_DISCLAIMER = (
     "summaries are deterministic planning estimates based on local statements, property valuations, "
     "and cached FX rates — not formal appraisals, tax, or investment advice."
 )
-
-
-def _add_months(d: date, months: int) -> date:
-    month_idx = (d.year * 12 + (d.month - 1)) + months
-    year = month_idx // 12
-    month = (month_idx % 12) + 1
-    day = min(d.day, calendar.monthrange(year, month)[1])
-    return date(year, month, day)
-
-
-def _month_shift(ym: str, delta_months: int) -> str:
-    yr, mo = int(ym[:4]), int(ym[5:7])
-    idx = (yr * 12 + (mo - 1)) + delta_months
-    return f"{idx // 12:04d}-{(idx % 12) + 1:02d}"
-
-
-def _validate_finite(name: str, value: Any, *, min_val: float | None = None, max_val: float | None = None) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number.")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ValueError(f"{name} must be finite (got {value!r}).")
-    if min_val is not None and num < min_val:
-        raise ValueError(f"{name} must be >= {min_val} (got {num}).")
-    if max_val is not None and num > max_val:
-        raise ValueError(f"{name} must be <= {max_val} (got {num}).")
-    return num
 
 
 def _parse_date(raw: str | date | None) -> date:
@@ -1003,9 +978,7 @@ def get_real_estate_summary(
     period: str = "TTM",
 ) -> dict[str, Any]:
     """Compute primary residence vs. rental portfolio analytics, multi-year rollups, amortization, and provenance."""
-    display_currency = str(currency or "").strip().upper() or "USD"
-    if display_currency not in VALID_CURRENCIES:
-        raise ValueError(f"Unsupported currency '{display_currency}'. Expected one of {sorted(VALID_CURRENCIES)}.")
+    display_currency = resolve_display_currency(currency)
     active_period = _normalize_period(period)
     today = date.today()
 

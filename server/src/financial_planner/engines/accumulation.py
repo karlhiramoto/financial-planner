@@ -16,6 +16,8 @@ from typing import Any
 
 from ..db.repository import LedgerRepository
 from ..profile import UserProfile
+from ..util.numbers import validate_finite as _validate_finite
+from ..util.numbers import validate_int_range as _validate_int
 from .net_worth import compute_net_worth_summary
 from .real_estate import compute_amortization_schedule, get_real_estate_summary
 from .rebalancer import BROAD_FUND_TICKERS
@@ -28,27 +30,6 @@ ADVISORY_DISCLAIMER = (
     "projections are deterministic informational models using configured return assumptions — not "
     "licensed financial or tax advice. No trades or mortgage payments are executed."
 )
-
-
-def _validate_finite(name: str, value: Any, *, min_val: float | None = None, max_val: float | None = None) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number.")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ValueError(f"{name} must be finite (got {value!r}).")
-    if min_val is not None and num < min_val:
-        raise ValueError(f"{name} must be >= {min_val} (got {num}).")
-    if max_val is not None and num > max_val:
-        raise ValueError(f"{name} must be <= {max_val} (got {num}).")
-    return num
-
-
-def _validate_int(name: str, value: Any, *, min_val: int, max_val: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer between {min_val} and {max_val}.")
-    if value < min_val or value > max_val:
-        raise ValueError(f"{name} must be between {min_val} and {max_val} (got {value}).")
-    return value
 
 
 def _estimate_equity_bond_mix(repo: LedgerRepository) -> tuple[float, float]:

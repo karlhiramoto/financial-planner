@@ -28,8 +28,11 @@ else:
     import sre_parse as _re_parser
 
 from ..db.repository import LedgerRepository
+from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.dates import parse_iso_date_lenient as _parse_row_date
+from ..util.dates import parse_iso_date_strict as _parse_strict_iso_date
 
-VALID_CURRENCIES = {"USD", "EUR"}
+VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 BROKERAGE_PROTECTED_TX_TYPES = {"buy", "sell", "dividend", "interest"}
 ALLOWED_RULE_TX_TYPES: frozenset[str] = frozenset(
     {
@@ -838,27 +841,6 @@ def compile_safe_category_regex(pattern: str) -> re.Pattern[str]:
         raise ValueError(f"Invalid regex pattern '{clean}': {exc}") from exc
 
 
-def _parse_strict_iso_date(name: str, raw: str | None) -> date | None:
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not re.match(r"^\d{4}-\d{2}-\d{2}$", s):
-        raise ValueError(f"{name} must be a valid YYYY-MM-DD date (got {raw!r}).")
-    try:
-        return date.fromisoformat(s)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a valid YYYY-MM-DD date (got {raw!r}).") from exc
-
-
-def _parse_row_date(raw: str | None) -> date | None:
-    if not raw:
-        return None
-    try:
-        return date.fromisoformat(str(raw).strip()[:10])
-    except ValueError:
-        return None
-
-
 def _normalize_merchant_key(raw: str | None) -> str:
     """Normalize merchant string for recurring charge grouping (lowercase, strip store/ref digits)."""
     if not raw:
@@ -1582,7 +1564,7 @@ def _convert_tx_amounts(
     amt_local = float(tx.get("amount_local") or 0.0)
     booking_date = str(tx.get("booking_date") or "")[:10]
     hist_fx = _lookup_nearest_fx(fx_dates, fx_vals, booking_date, latest_fx)
-    safe_fx = hist_fx if hist_fx > 0.0 else (latest_fx if latest_fx > 0.0 else 1.10)
+    safe_fx = hist_fx if hist_fx > 0.0 else (latest_fx if latest_fx > 0.0 else DEFAULT_FX_USD_PER_EUR)
 
     if ccy == "USD":
         return amt_local, amt_local / safe_fx
@@ -1609,9 +1591,7 @@ def analyze_spending(
     uncategorized_group_limit: int = 50,
 ) -> dict[str, Any]:
     """Analyze multi-currency banking & credit card spending, burn rate, savings rate, and recurring charges."""
-    display_currency = str(currency or "").strip().upper() or "USD"
-    if display_currency not in VALID_CURRENCIES:
-        raise ValueError(f"Unsupported currency '{display_currency}'. Expected one of {sorted(VALID_CURRENCIES)}.")
+    display_currency = resolve_display_currency(currency)
 
     start_dt = _parse_strict_iso_date("start_date", start_date)
     end_dt = _parse_strict_iso_date("end_date", end_date)

@@ -12,15 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from financial_planner.connectors import enable_banking, ibkr, plaid, robinhood, schwab, simplefin, teller
-from financial_planner.engines.accounts import _round2 as accounts_round2
-from financial_planner.engines.accumulation import _validate_finite as accumulation_validate_finite
-from financial_planner.engines.accumulation import _validate_int as accumulation_validate_int
-from financial_planner.engines.drawdown import _validate_finite as drawdown_validate_finite
-from financial_planner.engines.drawdown import _validate_int as drawdown_validate_int
-from financial_planner.engines.net_worth import _round2 as net_worth_round2
-from financial_planner.engines.real_estate import _validate_finite as real_estate_validate_finite
-from financial_planner.engines.tax_planner import _validate_finite_number as tax_validate_finite
-from financial_planner.engines.tax_planner import _validate_int_range as tax_validate_int_range
+from financial_planner.engines import accounts, accumulation, drawdown, net_worth, real_estate, tax_planner
 from financial_planner.util.numbers import (
     round2,
     safe_float,
@@ -102,29 +94,29 @@ def test_safe_float_rejects_bool_non_finite_and_preserves_nan_sentinel() -> None
 
 
 @pytest.mark.parametrize("value", [0.0, -0.0, -0.004, -0.001, 0.005, 1.005, 2.675, -12.345, 1e9 + 0.129])
-def test_round2_matches_engine_copies_and_clamps_negative_zero(value: float) -> None:
-    """`round2` matches both net-worth and accounts copies and never returns `-0.0`."""
+def test_round2_rounds_to_cents_and_clamps_negative_zero(value: float) -> None:
+    """`round2` rounds like `round(x, 2)` and never returns `-0.0`."""
     out = round2(value)
-    assert out == net_worth_round2(value)
-    assert out == accounts_round2(value)
+    assert out == round(value, 2)
     if out == 0.0:
         assert math.copysign(1.0, out) == 1.0
 
 
-VALIDATE_CASES: list[tuple[Any, dict[str, Any]]] = [
-    (5, {}),
-    (0.0, {"min_val": 0.0, "max_val": 10.0}),
-    (10.0, {"min_val": 0.0, "max_val": 10.0}),
-    (5.5, {"min_val": 0.0, "max_val": 10.0}),
-    (-1, {"min_val": 0.0}),
-    (11, {"max_val": 10.0}),
-    (True, {}),
-    (False, {}),
-    ("5", {}),
-    (None, {}),
-    (float("nan"), {}),
-    (float("inf"), {}),
-    (float("-inf"), {}),
+_NOT_NUMBER = ("err", "rate must be a finite number.", None)
+VALIDATE_CASES: list[tuple[Any, dict[str, Any], tuple[str, Any, type | None]]] = [
+    (5, {}, ("ok", 5.0, float)),
+    (0.0, {"min_val": 0.0, "max_val": 10.0}, ("ok", 0.0, float)),
+    (10.0, {"min_val": 0.0, "max_val": 10.0}, ("ok", 10.0, float)),
+    (5.5, {"min_val": 0.0, "max_val": 10.0}, ("ok", 5.5, float)),
+    (-1, {"min_val": 0.0}, ("err", "rate must be >= 0.0 (got -1.0).", None)),
+    (11, {"max_val": 10.0}, ("err", "rate must be <= 10.0 (got 11.0).", None)),
+    (True, {}, _NOT_NUMBER),
+    (False, {}, _NOT_NUMBER),
+    ("5", {}, _NOT_NUMBER),
+    (None, {}, _NOT_NUMBER),
+    (float("nan"), {}, ("err", "rate must be finite (got nan).", None)),
+    (float("inf"), {}, ("err", "rate must be finite (got inf).", None)),
+    (float("-inf"), {}, ("err", "rate must be finite (got -inf).", None)),
 ]
 
 
@@ -136,25 +128,45 @@ def _outcome(fn: Any, *args: Any, **kwargs: Any) -> tuple[str, Any, type | None]
         return ("err", str(exc), None)
 
 
-@pytest.mark.parametrize(("value", "bounds"), VALIDATE_CASES)
-def test_validate_finite_matches_all_engine_copies(value: Any, bounds: dict[str, Any]) -> None:
-    """`validate_finite` returns (with exact type) or raises identically to all four engine copies."""
-    expected = _outcome(accumulation_validate_finite, "rate", value, **bounds)
-    actual = _outcome(validate_finite, "rate", value, **bounds)
-    assert actual == expected
-    assert _outcome(drawdown_validate_finite, "rate", value, **bounds) == expected
-    assert _outcome(real_estate_validate_finite, "rate", value, **bounds) == expected
-    assert _outcome(tax_validate_finite, "rate", value, **bounds) == expected
+@pytest.mark.parametrize(("value", "bounds", "expected"), VALIDATE_CASES)
+def test_validate_finite_outcomes(value: Any, bounds: dict[str, Any], expected: tuple[str, Any, type | None]) -> None:
+    """`validate_finite` returns a float or raises the exact messages the former engine copies raised."""
+    assert _outcome(validate_finite, "rate", value, **bounds) == expected
 
 
-@pytest.mark.parametrize("value", [0, 30, 100, -1, 101, True, False, 5.0, "5", None])
-def test_validate_int_range_matches_all_engine_copies(value: Any) -> None:
-    """`validate_int_range` returns or raises with the same message as all three engine copies."""
-    expected = _outcome(accumulation_validate_int, "years", value, min_val=0, max_val=100)
-    actual = _outcome(validate_int_range, "years", value, min_val=0, max_val=100)
-    assert actual == expected
-    assert _outcome(drawdown_validate_int, "years", value, min_val=0, max_val=100) == expected
-    assert _outcome(tax_validate_int_range, "years", value, min_val=0, max_val=100) == expected
+_NOT_INT = ("err", "years must be an integer between 0 and 100.", None)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, ("ok", 0, int)),
+        (30, ("ok", 30, int)),
+        (100, ("ok", 100, int)),
+        (-1, ("err", "years must be between 0 and 100 (got -1).", None)),
+        (101, ("err", "years must be between 0 and 100 (got 101).", None)),
+        (True, _NOT_INT),
+        (False, _NOT_INT),
+        (5.0, _NOT_INT),
+        ("5", _NOT_INT),
+        (None, _NOT_INT),
+    ],
+)
+def test_validate_int_range_outcomes(value: Any, expected: tuple[str, Any, type | None]) -> None:
+    """`validate_int_range` returns the int or raises the exact messages the former engine copies raised."""
+    assert _outcome(validate_int_range, "years", value, min_val=0, max_val=100) == expected
+
+
+def test_engines_use_shared_number_helpers() -> None:
+    """Engine-private names are aliases of the shared helpers, not drifting copies."""
+    assert net_worth._round2 is round2
+    assert accounts._round2 is round2
+    for engine in (accumulation, drawdown, real_estate):
+        assert engine._validate_finite is validate_finite, engine.__name__
+    assert tax_planner._validate_finite_number is validate_finite
+    for engine in (accumulation, drawdown):
+        assert engine._validate_int is validate_int_range, engine.__name__
+    assert tax_planner._validate_int_range is validate_int_range
 
 
 def test_validators_reject_bool_and_bounds() -> None:

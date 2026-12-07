@@ -11,12 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from financial_planner.connectors.statement_parsers._common import ISO_DATE_RE as common_iso_date_re
-from financial_planner.engines.real_estate import _add_months as real_estate_add_months
-from financial_planner.engines.real_estate import _month_shift as real_estate_month_shift
-from financial_planner.engines.spending import _parse_row_date as spending_parse_row_date
-from financial_planner.engines.spending import _parse_strict_iso_date as spending_parse_strict
-from financial_planner.engines.tax_planner import _add_months as tax_add_months
-from financial_planner.engines.tax_planner import _parse_iso_date as tax_parse_iso_date
+from financial_planner.engines import real_estate, spending, tax_planner
 from financial_planner.util.dates import (
     ISO_DATE_RE,
     add_months,
@@ -40,11 +35,9 @@ PROP_SETTINGS = settings(max_examples=150, deadline=None)
         (date(2026, 8, 31), 360, date(2056, 8, 31)),
     ],
 )
-def test_add_months_clamps_and_matches_engine_copies(start: date, months: int, expected: date) -> None:
-    """`add_months` clamps month-end days and matches both real-estate and tax-planner copies."""
+def test_add_months_clamps_month_end(start: date, months: int, expected: date) -> None:
+    """`add_months` clamps month-end days to the target month length."""
     assert add_months(start, months) == expected
-    assert add_months(start, months) == real_estate_add_months(start, months)
-    assert add_months(start, months) == tax_add_months(start, months)
 
 
 @pytest.mark.parametrize("bad_months", [True, False, 1.0, "1", None])
@@ -62,10 +55,13 @@ def test_add_months_rejects_out_of_range_year() -> None:
         add_months(date(9999, 12, 15), 1)
 
 
-@pytest.mark.parametrize(("ym", "delta"), [("2026-01", -1), ("2026-12", 1), ("2026-06", -18), ("2026-06", 0)])
-def test_month_shift_matches_engine_copy(ym: str, delta: int) -> None:
-    """`month_shift` matches the real-estate engine copy across year boundaries."""
-    assert month_shift(ym, delta) == real_estate_month_shift(ym, delta)
+@pytest.mark.parametrize(
+    ("ym", "delta", "expected"),
+    [("2026-01", -1, "2025-12"), ("2026-12", 1, "2027-01"), ("2026-06", -18, "2024-12"), ("2026-06", 0, "2026-06")],
+)
+def test_month_shift_crosses_year_boundaries(ym: str, delta: int, expected: str) -> None:
+    """`month_shift` crosses year boundaries in both directions."""
+    assert month_shift(ym, delta) == expected
     assert month_shift("2026-01", -1) == "2025-12"
 
 
@@ -94,23 +90,22 @@ def test_month_shift_rejects_out_of_range_year() -> None:
         month_shift("9999-12", 1)
 
 
-LENIENT_INPUTS: list[Any] = [
-    None,
-    "",
-    "2026-02-28",
-    " 2026-02-28 ",
-    "2026-02-28T13:45:00Z",
-    "2026-02-30",
-    "02/28/2026",
-    "garbage",
+LENIENT_CASES: list[tuple[Any, date | None]] = [
+    (None, None),
+    ("", None),
+    ("2026-02-28", date(2026, 2, 28)),
+    (" 2026-02-28 ", date(2026, 2, 28)),
+    ("2026-02-28T13:45:00Z", date(2026, 2, 28)),
+    ("2026-02-30", None),
+    ("02/28/2026", None),
+    ("garbage", None),
 ]
 
 
-@pytest.mark.parametrize("raw", LENIENT_INPUTS)
-def test_parse_iso_date_lenient_matches_engine_copies(raw: Any) -> None:
-    """Lenient parsing matches both the spending and tax-planner copies."""
-    assert parse_iso_date_lenient(raw) == spending_parse_row_date(raw)
-    assert parse_iso_date_lenient(raw) == tax_parse_iso_date(raw)
+@pytest.mark.parametrize(("raw", "expected"), LENIENT_CASES)
+def test_parse_iso_date_lenient_outcomes(raw: Any, expected: date | None) -> None:
+    """Lenient parsing reads the leading date of timestamps and returns `None` for blank/invalid input."""
+    assert parse_iso_date_lenient(raw) == expected
 
 
 def _outcome(fn: Any, *args: Any) -> tuple[str, Any]:
@@ -120,23 +115,37 @@ def _outcome(fn: Any, *args: Any) -> tuple[str, Any]:
         return ("err", str(exc))
 
 
+def _strict_err(raw: Any) -> tuple[str, Any]:
+    return ("err", f"start_date must be a valid YYYY-MM-DD date (got {raw!r}).")
+
+
 @pytest.mark.parametrize(
-    "raw",
+    ("raw", "expected"),
     [
-        None,
-        "2026-02-28",
-        " 2026-02-28 ",
-        "2026-02-28\n",
-        "2026-02-30",
-        "2026-2-28",
-        "2026-02-28T00:00",
-        "٢٠٢٦-٠٢-٢٨",
-        "",
+        (None, ("ok", None)),
+        ("2026-02-28", ("ok", date(2026, 2, 28))),
+        (" 2026-02-28 ", ("ok", date(2026, 2, 28))),
+        ("2026-02-28\n", ("ok", date(2026, 2, 28))),
+        ("2026-02-30", _strict_err("2026-02-30")),
+        ("2026-2-28", _strict_err("2026-2-28")),
+        ("2026-02-28T00:00", _strict_err("2026-02-28T00:00")),
+        ("٢٠٢٦-٠٢-٢٨", _strict_err("٢٠٢٦-٠٢-٢٨")),
+        ("", _strict_err("")),
     ],
 )
-def test_parse_iso_date_strict_matches_spending_copy(raw: Any) -> None:
-    """Strict parsing returns or raises with the same message as the spending engine copy."""
-    assert _outcome(parse_iso_date_strict, "start_date", raw) == _outcome(spending_parse_strict, "start_date", raw)
+def test_parse_iso_date_strict_outcomes(raw: Any, expected: tuple[str, Any]) -> None:
+    """Strict parsing returns the date or raises the exact message the former spending copy raised."""
+    assert _outcome(parse_iso_date_strict, "start_date", raw) == expected
+
+
+def test_engines_use_shared_date_helpers() -> None:
+    """Engine-private names are aliases of the shared helpers, not drifting copies."""
+    assert real_estate._add_months is add_months
+    assert tax_planner._add_months is add_months
+    assert real_estate._month_shift is month_shift
+    assert spending._parse_row_date is parse_iso_date_lenient
+    assert tax_planner._parse_iso_date is parse_iso_date_lenient
+    assert spending._parse_strict_iso_date is parse_iso_date_strict
 
 
 def test_strict_parser_and_iso_regex_reject_timestamps_newlines_and_unicode_digits() -> None:
