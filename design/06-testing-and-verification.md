@@ -40,24 +40,36 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - In-process FastMCP protocol verification across all model-facing and `visibility: ["app"]` tools, live `profile.yaml` reload, `demo` vs. `live` isolation, automatic price unblocking on ingestion/bootstrap, and single-file CSP bundle compliance.
 - **`tests/test_analyst.py`**
   - Golden vector tests for TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta/Correlation, blended `60/40` & custom benchmarks, and Portfolio X-Ray.
+- **`tests/test_account_type_mapping.py`**
+  - Cross-connector 401(k) / IRA / Roth account-type classification parity.
 - **`tests/test_broker_connectors.py`**
   - `ReadOnlyMcpClient` double read-only gate, IBKR Flex XML & MCP, Schwab GET-only API & MCP, shared `asset_classification.py` taxonomy & provenance, and token redaction.
+- **`tests/test_connector_safe_float.py`**
+  - Cross-connector parity for `_safe_float` and `plaid._safe_optional_float` (non-finite/overflow/`Decimal`, boolean, `NaN`-sentinel default, and thousands-separator inputs).
 - **`tests/test_robinhood_oauth_sync.py`**
   - Robinhood Official MCP OAuth 2.1 PKCE + DCR, host pinning, `{"data": ..., "guide": ...}` envelope unwrapping, `rhs_account_number` crypto scoping, read-only allowlist enforcement, and mode-switch isolation.
+- **`tests/test_sheets_number_parsing.py`**
+  - Google Sheets bootstrap `_clean_number` & `_infer_sheet_eu_locale` unit tests (EU/US/accounting/percentage/scientific/`US$`/NBSP/NNBSP formats, multi-dot & Euro-tagged EU thousands, `-0.0`/overflow/conflicting-sign/sentinel guards) plus end-to-end EU and US sheet import regressions for Net Worth totals, TMOAP holdings, and rebalancing targets.
 - **`tests/test_statement_parsers.py`**
   - OFX/QFX, Schwab/ClickTrade/Vanguard/T. Rowe Price/generic broker CSVs, ClickTrade `.xlsx` OOXML security & parsing, mortgage/HOA/AppFolio/Propertyware CSVs, institution auto-attachment, and `needs_review` fallback.
 - **`tests/test_bounded_statement_reads.py`**
   - Shared `read_bounded_text` hardening (`S_ISREG`, `fstat`, `read(limit + 1)` TOCTOU/growing-file guard, exact byte/UTF-8 boundaries, universal newlines, directory/FIFO rejection, invalid caps), delegation across OFX/QFX/broker/Guideline/property CSV parsers, and zero-PII size-cap notices in `needs_review` previews.
 - **`tests/test_parser_common.py`**
   - AST-verified leaf-module invariant for `statement_parsers/_common.py` (zero sibling-parser or connector imports), explicit compatibility re-export identity in `broker_csv_ofx.py`, and direct `_common` import provenance across `guideline.py`, `mortgage_tax_pdf.py`, `property_statements.py`, and `clicktrade_xlsx.py`.
+- **`tests/test_display_currency_validation.py`**
+  - Display-currency validation parity across all 5 display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`: exact `ValueError` message on unsupported values, padded/lowercase normalization, `""`/`"   "`/`None` → `USD`, pre-snapshot rejection on `persist_snapshot=True`) and MCP-level strict vs. dashboard/real-estate clamping & `profile.base_currency` preservation.
 - **`tests/test_tax_planner.py`**
   - Golden Vector #4 (US IRS §1091 ±30d + IRA/Roth permanent wash-sale risk, Spain ±2-month rule), swap-pair category parity, `simulate_tax_plan` (Roth ladder, gain harvesting, FBAR/PFIC/Modelo 720), and `1099`/`1098`/mortgage PDF parsing.
 - **`tests/test_banking_and_spending.py`**
   - Enable Banking AIS-only RS256 JWT & consent lifecycle, SimpleFIN setup-token claim & sync, legacy Teller compatibility, Spending categorization rules, property tagging, internal/FX transfer pairing, and recurring detection.
+- **`tests/test_simplefin_account_lifecycle.py`**
+  - SimpleFIN deactivation of accounts missing from clean responses (preserving `institution_locked` and other institutions' accounts), `dedup_group` primary reactivation invariants, and no deactivation on partial (`errors`, incl. non-list/whitespace), malformed `accounts`, or empty responses.
 - **`tests/test_plaid_connector.py`**
   - Plaid read-only Hosted Link & Update Mode, host pinning, endpoint allowlist, `/accounts/get`, incremental `/transactions/sync` cursor & pending-to-posted lock preservation, and `/investments/holdings/get` zero-double-counting.
 - **`tests/test_real_estate_and_planning.py`**
   - Golden Vector #5 AppFolio/Propertyware PDFs & reserve checksums, non-double-counting OpEx/Escrow/HOA/Debt composition, primary residence exclusion, mortgage amortization, Accumulation waterfall, and seeded Monte Carlo Retirement Drawdown.
+- **`tests/test_connector_config.py`**
+  - `main.py` and `backup.py` re-export the shared `connector_config` contract objects, plus `validate_portal_url` acceptance and rejection cases.
 - **`tests/test_demo_harness_contract.py`**
   - Parametrized 9-tabs × USD/EUR payload-budget & schema contract tests plus ASGI verification of `financial_planner.harness` (CSP, Host/CSRF guards, reset modes, offline VPN stub).
 - **`tests/test_rebuild.py`**
@@ -116,7 +128,7 @@ Bridges the real Python FastMCP server to the real built single-file React MCP A
 ### 1.5 Continuous Integration & Code Review Gates
 
 - **GitHub Actions CI (`.github/workflows/ci.yml`):** Runs automatically on pushes to `main` and all pull requests using SHA-pinned Node 24 actions and `persist-credentials: false`:
-  - `python-checks` matrix (`ubuntu-latest` & `windows-latest` × Python `3.12`): `uv sync --locked --extra dev`, `uv run --no-sync ruff check src tests ../hooks ../rebuild.py`, `uv run --no-sync mypy`, and `uv run --no-sync pytest -v`.
+  - `python-checks` matrix (`ubuntu-latest` × Python `3.12`; `windows-latest` disabled): `uv sync --locked --extra dev`, `uv run --no-sync ruff check src tests ../hooks ../rebuild.py`, `uv run --no-sync mypy`, and `uv run --no-sync pytest -v`.
   - `ui-and-e2e` (`ubuntu-latest`): `uv sync --locked --extra dev`, `npm ci`, `npm run test -- --run`, `npm run build`, `npx tsc -p e2e/tsconfig.json --noEmit`, non-vacuous built-bundle CSP/size verification (`test -f src/financial_planner/ui_dist/dashboard.html && uv run --no-sync pytest tests/test_mcp_protocol.py -k test_singlefile_ui_bundle_is_csp_compliant_when_built -v`), and Playwright Chromium `UV_NO_SYNC=1 npx playwright test` (uploading `playwright-report` on failure with `if-no-files-found: ignore`).
 - **Code Review Checklist & Claude Review (`REVIEW_CHECKLIST.md`, `CLAUDE.md`, `.github/workflows/claude-code-review.yml`):** Living domain-specific checklist anchored to past escaped bugs and cross-module invariants, shared by both local pre-commit specialist reviewers and automated GitHub PR reviews.
 

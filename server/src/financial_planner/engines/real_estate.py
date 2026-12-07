@@ -1003,7 +1003,7 @@ def get_real_estate_summary(
     period: str = "TTM",
 ) -> dict[str, Any]:
     """Compute primary residence vs. rental portfolio analytics, multi-year rollups, amortization, and provenance."""
-    display_currency = str(currency or "USD").strip().upper()
+    display_currency = str(currency or "").strip().upper() or "USD"
     if display_currency not in VALID_CURRENCIES:
         raise ValueError(f"Unsupported currency '{display_currency}'. Expected one of {sorted(VALID_CURRENCIES)}.")
     active_period = _normalize_period(period)

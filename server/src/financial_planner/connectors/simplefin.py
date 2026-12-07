@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -48,9 +49,12 @@ def _safe_float(raw: Any, default: float = 0.0) -> float:
     if raw is None or isinstance(raw, bool):
         return default
     try:
-        return float(str(raw).replace(",", "").strip())
+        val = float(str(raw).replace(",", "").strip())
     except ValueError:
         return default
+    if not math.isfinite(val):
+        return default
+    return val
 
 
 def _epoch_to_iso_date(raw: Any) -> str:
@@ -192,7 +196,9 @@ def _classify_simplefin_account(raw_acct: dict[str, Any]) -> tuple[str, str]:
 
     if "roth" in name_l:
         return "roth_ira", "tax_free"
-    if "ira" in name_l or "401k" in name_l or "401(k)" in name_l:
+    if re.search(r"(?<!\d)401(?:[\s_-]*k|\s*\(\s*k\s*\))(?![a-z0-9])", name_l):
+        return "401k", "tax_deferred"
+    if "ira" in name_l:
         return "traditional_ira", "tax_deferred"
     if raw_acct.get("holdings") or any(k in combined for k in ("brokerage", "investment")):
         return "taxable", "taxable"
@@ -320,17 +326,67 @@ class SimpleFinConnector:
                 resp.raise_for_status()
                 body = resp.json()
 
-            for raw_err in body.get("errors") or []:
-                if raw_err:
-                    warnings.append(
-                        _scrub_simplefin_error(str(raw_err), access_url=access_url, username=username, password=password)
-                    )
+            if not isinstance(body, dict):
+                raise ValueError("SimpleFIN response payload must be a JSON object.")
 
-            for raw_acct in body.get("accounts") or []:
-                if not isinstance(raw_acct, dict):
+            raw_errors = body.get("errors")
+            if raw_errors is None:
+                upstream_errors: list[Any] = []
+            elif isinstance(raw_errors, list):
+                upstream_errors = list(raw_errors)
+            elif raw_errors:
+                upstream_errors = [raw_errors]
+            else:
+                upstream_errors = []
+
+            emitted_unspecified_error = False
+            for raw_err in upstream_errors:
+                raw_text = "" if raw_err is None else str(raw_err).strip()
+                if not raw_text:
+                    if not emitted_unspecified_error:
+                        warnings.append(
+                            "SimpleFIN reported an unspecified upstream error; skipped deactivating missing accounts."
+                        )
+                        emitted_unspecified_error = True
                     continue
-                raw_id = str(raw_acct.get("id") or "").strip()
+                cleaned_err = _scrub_simplefin_error(
+                    raw_text,
+                    access_url=access_url,
+                    username=username,
+                    password=password,
+                ).strip()
+                if cleaned_err:
+                    warnings.append(cleaned_err)
+
+            had_malformed_accounts = False
+            malformed_account_entries = 0
+            raw_accounts = body.get("accounts")
+            if raw_accounts is None:
+                raw_accounts_list: list[Any] = []
+            elif isinstance(raw_accounts, list):
+                raw_accounts_list = raw_accounts
+            else:
+                had_malformed_accounts = True
+                raw_accounts_list = []
+                warnings.append(
+                    "SimpleFIN response 'accounts' field was not a list; skipped deactivating missing accounts."
+                )
+
+            for raw_acct in raw_accounts_list:
+                if not isinstance(raw_acct, dict):
+                    had_malformed_accounts = True
+                    malformed_account_entries += 1
+                    continue
+                raw_id_val = raw_acct.get("id")
+                if isinstance(raw_id_val, str):
+                    raw_id = raw_id_val.strip()
+                elif isinstance(raw_id_val, int) and not isinstance(raw_id_val, bool):
+                    raw_id = str(raw_id_val)
+                else:
+                    raw_id = ""
                 if not raw_id:
+                    had_malformed_accounts = True
+                    malformed_account_entries += 1
                     continue
                 masked_slug = mask_account_identifier(raw_id, prefix=f"{inst_id}_sf") or f"{inst_id}_acct"
                 local_account_id = f"{inst_id}:{masked_slug}"
@@ -438,9 +494,24 @@ class SimpleFinConnector:
                         }
                     )
 
-            with repo.connect() as conn:
+            if malformed_account_entries:
+                warnings.append(
+                    f"Skipped {malformed_account_entries} malformed SimpleFIN account "
+                    f"{'entry' if malformed_account_entries == 1 else 'entries'}; "
+                    "skipped deactivating missing accounts."
+                )
+
+            with repo.immediate_transaction() as conn:
                 for acc in accounts_to_persist:
+                    repo.prepare_account_reactivation(conn, acc["id"])
                     repo.upsert_account(acc, conn=conn)
+                # Only a clean, non-empty response is authoritative: SimpleFIN reports per-bank
+                # connection failures in `errors` while omitting those banks' accounts, and any
+                # malformed `accounts` field/entry indicates an incomplete or corrupted payload.
+                if accounts_to_persist and not upstream_errors and not had_malformed_accounts:
+                    repo.deactivate_missing_institution_accounts(
+                        conn, inst_id, [str(acc["id"]) for acc in accounts_to_persist]
+                    )
                 for h in holdings_to_persist:
                     repo.upsert_holding(h, conn=conn)
                 for tx in txs_to_persist:
