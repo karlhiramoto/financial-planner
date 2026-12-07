@@ -101,6 +101,20 @@ Use this workflow when a financial institution has no read-only API or official 
   2. Prefer downloading the multi-year **Payment History CSV** (containing Date, Total Payment, Principal, Interest, Escrow, and Ending Principal Balance) alongside recent **Monthly Mortgage Statement PDFs** and annual **Form 1098 PDFs**.
 - **Save & Ingest:** Save into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. Historical statements never overwrite newer mortgage balances (monotonic `balance_as_of` guard) while still recording full multi-year `mortgage_payment` P/I/Escrow ledger history.
 
+### Provident Funding (Loan Summary, Payment History DOM & PDFs)
+- **Portal & VPN:** Set `country_group: "US"` (`https://www.provident.com/`), `portal_kind: "mortgage_servicer"`, `parser_hint: "mortgage_pdf"`. Confirm a US VPN is active before opening the portal, then pause for manual sign-in (top-right customer login banner) and any MFA/security check until `Servicing/Account/LoanSummary.aspx` loads.
+- **Export Constraint:** Provident Funding exposes **PDF-only** documents (`PaymentHistory_<loan>.pdf` on `Servicing/Payment/History.aspx`, Monthly Statement of Account PDFs on `Servicing/Letters/Letters.aspx`, and Form 1098 PDFs on `Servicing/Forms/AnnualStatements.aspx?letters=1`) with **no CSV/Excel/OFX export** and **no HTML statement view**. Because automated agent browsers block `application/pdf` downloads (`DOWNLOAD_BLOCKED`), use the read-only DOM extraction path below (or ask the user to download PDFs manually in their browser).
+- **Read-Only DOM Extraction & Persistence (Recommended when PDF downloads are blocked):**
+  1. Navigate strictly read-only to **Loan Summary** (`Servicing/Account/LoanSummary.aspx`) and read the masked `...last4` loan suffix, current principal balance, interest rate, monthly P&I, monthly escrow, escrow balance, and maturity date.
+  2. Navigate strictly read-only to **Payment History** (`Servicing/Payment/History.aspx`), select the full date range (`Show All`), and expand each row's Details toggler to extract every `Loan Payment` row (`entry_date`, `amount_total`, `principal_amount`, `interest_amount`, `escrow_amount`, `ending_balance`).
+  3. **Escrow Double-Count Guard:** Record **only** the monthly `mortgage_payment` rows (which already carry `escrow_amount`) and **omit** escrow-paid `Disbursement - County tax` / `School tax` / `Hazard insurance` / `Corp Adv` escrow-advance rows from `property_ledger_entries`, because `real_estate.py` sums `observed_escrow` plus direct `property_tax`/`insurance` entries.
+  4. Review the extracted loan summary and payment count with the user, and **only after explicit confirmation**, persist via `manage_real_estate_asset`:
+     - `action="upsert_portal"` (`id: "provident"`, `portal_kind: "mortgage_servicer"`, `parser_hint: "mortgage_pdf"`, `country_group: "US"`)
+     - `action="upsert_mortgage"` (linking `property_id`, `portal_id: "provident"`, `loan_suffix`, `principal_balance`, `interest_rate_pct`, `monthly_pi`, `monthly_escrow`, `escrow_balance`, `maturity_date`, `balance_as_of`)
+     - `action="record_ledger_entries"` (`entry_type: "mortgage_payment"`, `source: "browser_dom"`, deterministic `external_ref: "provident_<last4>_<YYYY-MM-DD>_pmt"`)
+- **Manual PDF Fallback:** If the user downloads `PaymentHistory_*.pdf`, Monthly Statement PDFs, or Form 1098 PDFs manually into `<imports_dir>/manual/provident/`, call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/provident", portal_id="provident")`.
+- **Guardrails:** NEVER click `Make a Payment`, `AutoPay`, `Escrow Settings`, `Mortgage Assistance` modifications, or `Profile/Password` links.
+
 ### HOA Owner Portals (Account Ledger CSV & Assessment Statements)
 - **Portal & VPN:** Save an `hoa` portal (`parser_hint: "hoa_statement"`) and link the property (`hoa_portal_id`, `hoa_paid_by: "owner_direct"`, `hoa_billing_frequency`). Pause for manual sign-in / MFA.
 - **Read-Only Export:**
