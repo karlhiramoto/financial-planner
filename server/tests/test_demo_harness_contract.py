@@ -63,7 +63,13 @@ def _assert_keys(obj: dict[str, Any], required: set[str], label: str) -> None:
     assert not missing, f"{label} missing required keys: {missing}"
 
 
-def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any]) -> None:
+def _assert_tab_payload_contract(
+    tab: str,
+    currency: str,
+    payload: dict[str, Any],
+    *,
+    is_app_state: bool = False,
+) -> None:
     """Validate nested domain schemas matching `ui/src/types.ts` and non-empty demo data."""
     assert payload["currency"] == currency
     assert payload["data_mode"] == "demo"
@@ -344,6 +350,8 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
             {
                 "data_mode",
                 "imports_dir",
+                "backups_dir",
+                "current_schema_version",
                 "ip_preflight_enabled",
                 "country_groups",
                 "institutions",
@@ -355,6 +363,48 @@ def _assert_tab_payload_contract(tab: str, currency: str, payload: dict[str, Any
             "connections",
         )
         assert conns["data_mode"] == "demo"
+        assert isinstance(conns["backups_dir"], str) and len(conns["backups_dir"]) > 0
+        assert isinstance(conns["current_schema_version"], int) and conns["current_schema_version"] >= 6
+        if is_app_state:
+            _assert_keys(
+                conns,
+                {"backups", "credential_setup_checklist", "credential_setup_summary"},
+                "connections (app_state)",
+            )
+            assert isinstance(conns["backups"], list)
+            assert isinstance(conns["credential_setup_checklist"], list)
+            assert len(conns["credential_setup_checklist"]) >= 1
+            for item in conns["credential_setup_checklist"]:
+                _assert_keys(
+                    item,
+                    {
+                        "key_id",
+                        "scope",
+                        "connector_type",
+                        "secret_id",
+                        "field",
+                        "required",
+                        "status",
+                        "kind",
+                        "action_type",
+                        "portability",
+                        "used_by_institutions",
+                        "institution_enabled",
+                        "hint",
+                        "was_configured_on_source",
+                        "included_in_encrypted_bundle",
+                    },
+                    f"connections.credential_setup_checklist[{item.get('key_id')}]",
+                )
+            _assert_keys(
+                conns["credential_setup_summary"],
+                {"total", "ready", "missing", "invalid", "config_missing", "action_required", "optional", "info", "deprecated"},
+                "connections.credential_setup_summary",
+            )
+        else:
+            # Entrypoint open_financial_dashboard omits heavy UI-only fields to stay well within 200 KB budget
+            assert "credential_setup_checklist" not in conns
+            assert "backups" not in conns
         assert len(conns["institutions"]) == 7
         for inst in conns["institutions"]:
             _assert_keys(
@@ -756,7 +806,7 @@ async def test_app_get_dashboard_state_contract_all_tabs_and_currencies(
     encoded = json.dumps(structured, allow_nan=False).encode("utf-8")
     assert len(encoded) < APP_STATE_BUDGET_BYTES, f"app_get_dashboard_state({tab}, {currency}) exceeded 1 MiB"
     assert structured["tab"] == tab
-    _assert_tab_payload_contract(tab, currency, structured)
+    _assert_tab_payload_contract(tab, currency, structured, is_app_state=True)
 
 
 async def test_interactive_filter_matrix_across_all_filterable_tabs(demo_server) -> None:

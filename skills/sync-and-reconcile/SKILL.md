@@ -2,10 +2,12 @@
 name: sync-and-reconcile
 description: >-
   Run VPN-safe, country-partitioned on-demand syncs for configured financial
-  institutions, refresh daily market prices/FX/benchmarks, or perform an
-  optional one-time read-only Google Sheets bootstrap into the local SQLite
-  ledger. Use when the user asks to refresh balances, sync US or EU accounts,
-  check connection health, or import historical spreadsheets.
+  institutions, refresh daily market prices/FX/benchmarks, perform an optional
+  one-time read-only Google Sheets bootstrap, or export/inspect/import portable
+  database and connection backups (with legacy schema auto-upgrade and Required
+  Keys checklists for moving between computers). Use when the user asks to
+  refresh balances, sync US or EU accounts, check connection health, import
+  historical spreadsheets, or back up, export, import, or migrate their ledger.
 ---
 
 # Sync & Reconcile Financial Data (Read-Only)
@@ -36,3 +38,13 @@ Use this **only** when the user wants to migrate existing Net Worth or TMOAP-sty
    - `gsheets readonly read <TMOAP_ID> "'Re-Balancing'!A1:P45" --json` → `rebalancing.json` *(optional; also works standalone and syncs imported target weights back into `profile.yaml`)*
 3. Call `import_sheets_bootstrap(net_worth_json_path=..., tmoap_json_path=..., setup_json_path=..., rebalancing_json_path=..., dedup_tickers=[...])` with any non-empty subset of those files to import historical net worth snapshots, holdings, sync-safe ticker category overrides, and/or target allocation weights into `${PLUGIN_DATA}/ledger.db`.
 4. Verify with `get_net_worth_summary` (and `analyze_rebalancing` when holdings/categories/targets were imported) and confirm zero double-counting across `dedup_group` accounts. Once migrated, remind the user that the spreadsheets are no longer required for day-to-day planning.
+
+## 4. Portable Backups, Migration to Another Computer & Key Setup
+
+1. **Exporting via Chat (Strictly Secret-Free):**
+   - Call `export_database_backup(scope="full" | "connections_config", label=...)` to write a checksummed `.zip` archive into `${PLUGIN_DATA}/backups/`.
+   - Never ask for a passphrase or API keys in chat. If the user wants an optional passphrase-encrypted keyring bundle (`credentials.enc`), direct them to the **Connections → Database Backup, Export & Import** panel in the Financial Planner dashboard UI (which bypasses chat).
+2. **Inspecting & Importing on Another Computer:**
+   - Call `inspect_database_backup()` (no args) to list available `.zip` / raw `.db` backups in `${PLUGIN_DATA}/backups/` and `imports/`, or `inspect_database_backup(backup_path=...)` to preview schema upgrades (`v0`..`v5` → `v6`), warnings, and the live **Required Keys Setup Checklist** compared against the target computer's OS Keyring.
+   - Call `import_database_backup(backup_path=..., import_mode="full" | "connections_only", confirm_replace=True)` only after reviewing the preview with the user (`hooks/readonly_guard.py` enforces `force_ask` host confirmation). Full imports automatically save a `pre-import-*.zip` safety snapshot before replacing `ledger.db` and `profile.yaml`.
+   - After import, report every missing key (`secret_id:field`) and interactive OAuth/SCA/Plaid Link step from `credential_setup_checklist`, and direct the user to the **Connections** tab to enter keys or unlock any `credentials.enc` bundle securely.
