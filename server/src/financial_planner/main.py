@@ -38,7 +38,7 @@ from .connectors.asset_classification import (
     canonicalize_investment_category,
     validate_investment_category_label,
 )
-from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, validate_secure_endpoint_url
+from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, redact_secrets, validate_secure_endpoint_url
 from .connectors.enable_banking import (
     MAX_PSD2_CONSENT_DAYS,
     SHARED_ENABLE_BANKING_SECRET_ID,
@@ -59,7 +59,14 @@ from .connectors.gdrive_statements import (
     resolve_confined_path,
 )
 from .connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector
-from .connectors.market_data import MarketDataConnector, normalize_ticker_for_yahoo
+from .connectors.market_data import (
+    KnownPriceSnapshot,
+    MarketDataConnector,
+    apply_last_known_price_fallback,
+    is_market_quoteable_holding,
+    is_unpriced_holding,
+    normalize_ticker_for_yahoo,
+)
 from .connectors.mcp_readonly_client import load_oauth_token_json
 from .connectors.plaid import (
     DEFAULT_PLAID_ENVIRONMENT,
@@ -517,6 +524,121 @@ class AppRuntime:
         for custom_conn in self._connector_overrides:
             orch.register(custom_conn)
         return orch
+
+    async def resolve_unpriced_holdings_after_write(
+        self,
+        *,
+        pre_snapshot: KnownPriceSnapshot,
+        pre_unpriced_keys: set[tuple[str, str, str]],
+        explicit_keys: set[tuple[str, str, str]] | None = None,
+        explicit_account_ids: set[str] | None = None,
+        explicit_sources: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Unblock newly or explicitly written unpriced holdings via `market_data_global` or offline fallback."""
+        current_unpriced = [
+            h
+            for h in self.repo.list_latest_holdings(primary_only=False)
+            if is_unpriced_holding(h)
+        ]
+
+        def _is_in_scope(h: dict[str, Any]) -> bool:
+            key = (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
+            if explicit_keys and key in explicit_keys:
+                return True
+            if explicit_account_ids and str(h["account_id"]) in explicit_account_ids:
+                return True
+            if explicit_sources and str(h.get("source") or "") in explicit_sources:
+                return True
+            return key not in pre_unpriced_keys
+
+        target_unpriced = [h for h in current_unpriced if _is_in_scope(h)]
+        if not target_unpriced:
+            return None
+
+        has_quoteable = any(is_market_quoteable_holding(h) for h in target_unpriced)
+        orch = self.orchestrator
+        all_insts = self.repo.list_institutions(enabled_only=False)
+        md_inst = next(
+            (i for i in all_insts if i["id"] == "market_data_global"),
+            next((i for i in all_insts if i["connector_type"] == "market_data"), None),
+        )
+        md_connector = orch.connectors.get("market_data")
+        if has_quoteable and md_inst and bool(md_inst.get("enabled", True)) and md_connector is not None:
+            md_id = str(md_inst["id"])
+            try:
+                if hasattr(md_connector, "resolve_unpriced_holdings"):
+                    md_res = await md_connector.resolve_unpriced_holdings(
+                        md_inst,
+                        self.repo,
+                        unpriced_holdings=target_unpriced,
+                        fallback_prices=pre_snapshot,
+                    )
+                else:
+                    md_res = await md_connector.sync(md_inst, self.repo, force=True)
+                    still_unpriced = [
+                        h
+                        for h in self.repo.list_latest_holdings(primary_only=False)
+                        if is_unpriced_holding(h) and _is_in_scope(h)
+                    ]
+                    if still_unpriced:
+                        fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+                            self.repo,
+                            still_unpriced,
+                            pre_snapshot=pre_snapshot,
+                            reason="market_data_global returned no quote",
+                        )
+                        merged_warnings = list(md_res.warnings)
+                        for w in fb_warnings:
+                            if w not in merged_warnings:
+                                merged_warnings.append(w)
+                        md_res = md_res.model_copy(
+                            update={
+                                "holdings_updated": md_res.holdings_updated + fb_updated,
+                                "warnings": merged_warnings,
+                            }
+                        )
+                return {
+                    "source": md_id,
+                    "status": md_res.status,
+                    "holdings_updated": md_res.holdings_updated,
+                    "warnings": [redact_secrets(w) or w for w in md_res.warnings],
+                }
+            except Exception as exc:  # noqa: BLE001
+                err_msg = redact_secrets(f"{type(exc).__name__}: {exc}") or "market_data_global error"
+                fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+                    self.repo,
+                    target_unpriced,
+                    pre_snapshot=pre_snapshot,
+                    reason=f"market_data_global error: {err_msg}",
+                )
+                return {
+                    "source": "last_known_price",
+                    "status": "ok" if fb_updated > 0 else "error",
+                    "holdings_updated": fb_updated,
+                    "warnings": [f"market_data_global failed ({err_msg}); fell back to last known prices.", *fb_warnings],
+                }
+
+        reason = (
+            "non-market holding"
+            if not has_quoteable
+            else (
+                "market_data_global disabled"
+                if md_inst and not bool(md_inst.get("enabled", True))
+                else "market_data_global unavailable"
+            )
+        )
+        fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+            self.repo,
+            target_unpriced,
+            pre_snapshot=pre_snapshot,
+            reason=reason,
+        )
+        return {
+            "source": "last_known_price",
+            "status": "ok",
+            "holdings_updated": fb_updated,
+            "warnings": fb_warnings,
+        }
 
     def activate_demo_mode(self, *, reset: bool = True) -> dict[str, int]:
         """Switch active view to isolated `demo_ledger.db` without touching live data or OS Keyring."""
@@ -2104,7 +2226,7 @@ def create_server(
         return result
 
     @mcp.tool(name="import_sheets_bootstrap", title="Import Google Sheets Bootstrap (Read-Only)")
-    def import_sheets_bootstrap(
+    async def import_sheets_bootstrap(
         net_worth_json_path: str | None = None,
         tmoap_json_path: str | None = None,
         setup_json_path: str | None = None,
@@ -2177,6 +2299,16 @@ def create_server(
                 validated_targets = [AllocationTargetConfig.model_validate(t) for t in imported_targets]
                 runtime.validate_live_profile_on_disk()
 
+        pre_prices: KnownPriceSnapshot = {}
+        pre_unpriced_keys: set[tuple[str, str, str]] = set()
+        if tmoap_resolved is not None:
+            pre_prices = runtime.repo.snapshot_known_holding_prices()
+            pre_unpriced_keys = {
+                (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
+                for h in runtime.repo.list_latest_holdings(primary_only=False)
+                if is_unpriced_holding(h)
+            }
+
         summary: dict[str, Any] = {"status": "ok", "read_only": True}
         if nw_resolved is not None:
             summary["net_worth"] = import_net_worth_totals_json(
@@ -2240,12 +2372,24 @@ def create_server(
         elif rebal_resolved is not None:
             summary["warnings"] = []
 
+        if tmoap_resolved is not None:
+            price_res = await runtime.resolve_unpriced_holdings_after_write(
+                pre_snapshot=pre_prices,
+                pre_unpriced_keys=pre_unpriced_keys,
+                explicit_sources={"sheets_bootstrap"},
+            )
+            if price_res is not None:
+                summary["price_resolution"] = price_res
+                if price_res.get("warnings"):
+                    combined_warnings = [*combined_warnings, *price_res["warnings"]]
+                    summary["warnings"] = combined_warnings
+
         if nw_resolved is not None or tmoap_resolved is not None:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return summary
 
     @mcp.tool(name="ingest_documents", title="Ingest Financial Statements")
-    def ingest_documents(
+    async def ingest_documents(
         source: Literal["gdrive", "local_import", "browser_download"] = "gdrive",
         manifest: list[dict[str, Any]] | None = None,
         folder_path: str | None = None,
@@ -2281,6 +2425,15 @@ def create_server(
                 entry["property_id"] = property_id
             if parser_hint and "parser_hint" not in entry:
                 entry["parser_hint"] = parser_hint
+        with runtime.repo.connect() as conn:
+            max_doc_row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM ingested_documents").fetchone()
+            max_doc_id_before = int(max_doc_row[0]) if max_doc_row else 0
+        pre_prices = runtime.repo.snapshot_known_holding_prices()
+        pre_unpriced_keys = {
+            (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
+            for h in runtime.repo.list_latest_holdings(primary_only=False)
+            if is_unpriced_holding(h)
+        }
         result = ingest_document_manifest(
             runtime.repo,
             source=source,
@@ -2289,11 +2442,24 @@ def create_server(
             reprocess_needs_review=reprocess_needs_review,
         )
         if result["parsed"] > 0:
+            with runtime.repo.connect() as conn:
+                touched_rows = conn.execute(
+                    "SELECT DISTINCT account_id FROM holdings WHERE source_document_id > ?",
+                    (max_doc_id_before,),
+                ).fetchall()
+            touched_acct_ids = {str(r["account_id"]) for r in touched_rows}
+            price_res = await runtime.resolve_unpriced_holdings_after_write(
+                pre_snapshot=pre_prices,
+                pre_unpriced_keys=pre_unpriced_keys,
+                explicit_account_ids=touched_acct_ids,
+            )
+            if price_res is not None:
+                result["price_resolution"] = price_res
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return result
 
     @mcp.tool(name="record_parsed_statement", title="Commit Verified Statement Data")
-    def record_parsed_statement(
+    async def record_parsed_statement(
         document_id: StrictInt,
         record_type: Literal[
             "property_cashflow",
@@ -2307,12 +2473,39 @@ def create_server(
         """Commit user-verified structured fields extracted from a `needs_review` document."""
         if isinstance(document_id, bool) or not isinstance(document_id, int) or not (1 <= document_id <= _SQLITE_MAX_INT64):
             raise ValueError("document_id must be a positive 64-bit integer.")
+        pre_prices: KnownPriceSnapshot = {}
+        pre_unpriced_keys: set[tuple[str, str, str]] = set()
+        if record_type == "holding_snapshot":
+            pre_prices = runtime.repo.snapshot_known_holding_prices()
+            pre_unpriced_keys = {
+                (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
+                for h in runtime.repo.list_latest_holdings(primary_only=False)
+                if is_unpriced_holding(h)
+            }
         res = commit_reviewed_statement(
             runtime.repo,
             document_id=document_id,
             record_type=record_type,
             payload=payload,
         )
+        if record_type == "holding_snapshot":
+            snap_summary = res.get("summary") or {}
+            explicit_snap_keys: set[tuple[str, str, str]] = set()
+            if snap_summary.get("account_id") and snap_summary.get("as_of_date") and snap_summary.get("ticker"):
+                explicit_snap_keys.add(
+                    (
+                        str(snap_summary["account_id"]),
+                        str(snap_summary["as_of_date"]),
+                        normalize_ticker_for_yahoo(str(snap_summary["ticker"])),
+                    )
+                )
+            price_res = await runtime.resolve_unpriced_holdings_after_write(
+                pre_snapshot=pre_prices,
+                pre_unpriced_keys=pre_unpriced_keys,
+                explicit_keys=explicit_snap_keys,
+            )
+            if price_res is not None:
+                res["price_resolution"] = price_res
         compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return res
 

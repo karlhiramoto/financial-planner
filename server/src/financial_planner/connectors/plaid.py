@@ -1513,11 +1513,11 @@ class PlaidConnector:
                     repo.upsert_holding(h, conn=conn)
 
                 if investments_holdings_succeeded:
-                    # Remove stale/sold holdings from same-day snapshot
+                    # Remove stale/sold holdings from same-day snapshot (including 'market_data' price refreshes)
                     for acc_id, active_tickers in synced_tickers_by_acct.items():
                         placeholders = ",".join("?" for _ in active_tickers)
                         conn.execute(
-                            f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source = 'plaid' "  # noqa: S608
+                            f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN ('plaid', 'market_data') "  # noqa: S608
                             f"AND normalized_ticker NOT IN ({placeholders})",
                             [acc_id, as_of_today, *sorted(active_tickers)],
                         )
@@ -1544,7 +1544,7 @@ class PlaidConnector:
                         ).fetchone()
                         if prior_row:
                             conn.execute(
-                                "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source = 'plaid'",
+                                "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN ('plaid', 'market_data')",
                                 (acc_id, as_of_today),
                             )
                             repo.upsert_holding(

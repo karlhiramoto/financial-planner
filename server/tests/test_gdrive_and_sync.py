@@ -340,3 +340,556 @@ async def test_vpn_preflight_freshness_cache_and_secret_redaction(tmp_path: Path
     assert "abc123" not in err_text
     assert "[REDACTED]" in err_text
     assert redact_secrets("Bearer xyz987") == "Bearer [REDACTED]"
+
+
+class _UnpricedBrokerStub:
+    """Stub broker connector that writes holdings without market prices (e.g., Robinhood equity positions)."""
+
+    connector_type = "robinhood_mcp"
+
+    def __init__(self, holdings_to_write: list[dict[str, object]]) -> None:
+        self.holdings_to_write = holdings_to_write
+        self.calls = 0
+
+    async def check_health(self, institution: dict) -> HealthStatus:
+        return HealthStatus(institution_id=institution["id"], ok=True, has_credentials=True)
+
+    async def sync(self, institution: dict, repo: LedgerRepository, force: bool = False) -> SyncResult:
+        del force
+        self.calls += 1
+        inst_id = institution["id"]
+        repo.upsert_account(
+            {
+                "id": f"{inst_id}_acc1",
+                "institution_id": inst_id,
+                "external_id": "ACC1",
+                "name": "Demo Broker Account",
+                "account_type": "taxable",
+                "tax_bucket": "taxable",
+                "currency": "USD",
+                "balance_local": 10.0,
+                "balance_as_of": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            }
+        )
+        for h in self.holdings_to_write:
+            repo.upsert_holding(
+                {
+                    "account_id": f"{inst_id}_acc1",
+                    "as_of_date": h.get("as_of_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "ticker": h["ticker"],
+                    "normalized_ticker": h.get("normalized_ticker", h["ticker"]),
+                    "name": h.get("name", h["ticker"]),
+                    "asset_category": h.get("asset_category", "Small Cap"),
+                    "raw_asset_class": h.get("raw_asset_class"),
+                    "currency": h.get("currency", "USD"),
+                    "quantity": h["quantity"],
+                    "cost_basis_local": h.get("cost_basis_local", 0.0),
+                    "market_price_local": h.get("market_price_local", 0.0),
+                    "market_value_local": h.get("market_value_local", 0.0),
+                    "market_value_usd": h.get("market_value_usd", 0.0),
+                    "market_value_eur": h.get("market_value_eur", 0.0),
+                    "source": "robinhood_mcp",
+                }
+            )
+        return SyncResult(institution_id=inst_id, status="ok", accounts_updated=1, holdings_updated=len(self.holdings_to_write))
+
+
+async def test_auto_market_data_unblock_targeted_when_fresh_and_full_when_stale(tmp_path: Path) -> None:
+    """SyncOrchestrator auto-unblocks unpriced holdings via targeted fetch (when fresh) or full sync (when stale)."""
+    repo = LedgerRepository(tmp_path / "auto_md.db")
+    profile = load_profile(tmp_path)
+    repo.upsert_fx_rate("2026-12-07", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "market_data_global",
+            "name": "Daily Market Prices, FX & Benchmarks",
+            "connector_type": "market_data",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+            "sync_cadence_hours": 24,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "robinhood",
+            "name": "Robinhood",
+            "connector_type": "robinhood_mcp",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "sync_cadence_hours": 24,
+        }
+    )
+
+    # Mark market_data_global FRESH (< 24h) -> must use targeted resolve_unpriced_holdings (NO benchmark fetch!)
+    fresh_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repo.update_institution_sync_state("market_data_global", status="ok", synced_at=fresh_ts)
+
+    price_calls: list[str] = []
+    bench_calls: list[str] = []
+
+    def fake_price(sym: str) -> float | None:
+        price_calls.append(sym)
+        return {"VTWO": 111.50, "EURUSD=X": 1.10}.get(sym)
+
+    def fake_bench(sym: str) -> list[tuple[str, float]]:
+        bench_calls.append(sym)
+        return [("2026-12-01", 6000.0)]
+
+    broker = _UnpricedBrokerStub(
+        [
+            {"ticker": "VTWO", "quantity": 100.0, "cost_basis_local": 8000.0, "market_price_local": 0.0, "market_value_local": 0.0},
+            {"ticker": "OPT:AAPL:2027-01-15:C:250", "asset_category": "Options", "raw_asset_class": "OPT", "quantity": 1.0, "market_price_local": 0.0, "market_value_local": 0.0},
+            {"ticker": "CASH:ZERO", "asset_category": "Cash", "quantity": 0.0, "market_price_local": 0.0, "market_value_local": 0.0},
+        ]
+    )
+    md = MarketDataConnector(benchmarks=["^GSPC"], price_fetcher=fake_price, benchmark_fetcher=fake_bench)
+    orch = SyncOrchestrator(
+        repo,
+        profile,
+        connectors={"robinhood_mcp": broker, "market_data": md},
+        ip_checker=StubIpChecker("US"),
+    )
+
+    res_fresh = await orch.run_sync(country="US", force=True)
+    assert res_fresh["overall_status"] == "ok"
+    assert [r["institution_id"] for r in res_fresh["results"]] == ["robinhood", "market_data_global"]
+    assert price_calls == ["VTWO"]  # Strictly targeted: no FX re-fetch (cached), no OPT, no CASH:ZERO
+    assert bench_calls == []  # Fresh market_data_global skips 5y benchmarks
+
+    latest = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}
+    assert latest["VTWO"]["market_price_local"] == pytest.approx(111.50)
+    assert latest["VTWO"]["market_value_usd"] == pytest.approx(11150.0)
+    assert latest["VTWO"]["source"] == "market_data"
+    # Options contract MUST remain excluded from Yahoo equity quoting
+    assert latest["OPT:AAPL:2027-01-15:C:250"]["market_price_local"] == 0.0
+
+    # Now mark market_data_global STALE (> 24h) -> must run full sync (including benchmarks) and update last_synced_at
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repo.update_institution_sync_state("market_data_global", status="ok", synced_at=stale_ts)
+    price_calls.clear()
+    bench_calls.clear()
+
+    res_stale = await orch.run_sync(country="US", force=True)
+    assert res_stale["overall_status"] == "ok"
+    assert [r["institution_id"] for r in res_stale["results"]] == ["robinhood", "market_data_global"]
+    assert "^GSPC" in bench_calls
+    md_row = next(i for i in repo.list_institutions(enabled_only=False) if i["id"] == "market_data_global")
+    assert md_row["last_synced_at"] != stale_ts
+
+
+async def test_last_known_price_fallback_same_day_prior_day_cross_account_and_disabled(tmp_path: Path) -> None:
+    """Offline/Yahoo-failure/disabled market_data_global falls back to last known price in matching currency."""
+    repo = LedgerRepository(tmp_path / "fallback.db")
+    profile = load_profile(tmp_path)
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "market_data_global",
+            "name": "Market Data",
+            "connector_type": "market_data",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "robinhood",
+            "name": "Robinhood",
+            "connector_type": "robinhood_mcp",
+            "country_group": "US",
+            "require_vpn_match": True,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "schwab",
+            "name": "Schwab",
+            "connector_type": "manual",
+            "country_group": "US",
+            "require_vpn_match": False,
+        }
+    )
+    repo.upsert_account({"id": "schwab_acc", "institution_id": "schwab", "name": "Schwab", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_account({"id": "robinhood_acc1", "institution_id": "robinhood", "name": "RH", "account_type": "taxable", "currency": "USD"})
+
+    # Seed same-day positive price for VTWO (USD) on robinhood_acc1 and cross-account positive price for VOO (USD) on schwab_acc
+    repo.upsert_holding(
+        {
+            "account_id": "robinhood_acc1",
+            "as_of_date": today_str,
+            "ticker": "VTWO",
+            "normalized_ticker": "VTWO",
+            "asset_category": "Small Cap",
+            "currency": "USD",
+            "quantity": 10.0,
+            "cost_basis_local": 800.0,
+            "market_price_local": 111.44,
+            "market_value_local": 1114.40,
+            "market_value_usd": 1114.40,
+            "market_value_eur": 1013.09,
+            "source": "market_data",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "schwab_acc",
+            "as_of_date": yesterday_str,
+            "ticker": "VOO",
+            "normalized_ticker": "VOO",
+            "asset_category": "S&P 500",
+            "currency": "USD",
+            "quantity": 5.0,
+            "market_price_local": 550.0,
+            "market_value_local": 2750.0,
+            "market_value_usd": 2750.0,
+            "market_value_eur": 2500.0,
+            "source": "csv_statement",
+        }
+    )
+
+    # 1. Same-day re-sync overwrites VTWO with 0.0 (and new quantity=12), adds unpriced VOO (USD) + unpriced VOO (EUR),
+    # while Yahoo raises RuntimeError -> must preserve 111.44 for VTWO, borrow 550.0 for USD VOO, and NEVER borrow USD price for EUR VOO!
+    broker = _UnpricedBrokerStub(
+        [
+            {"ticker": "VTWO", "quantity": 12.0, "cost_basis_local": 960.0, "market_price_local": 0.0},
+            {"ticker": "VOO", "currency": "USD", "quantity": 2.0, "cost_basis_local": 1000.0, "market_price_local": 0.0},
+            {"ticker": "VOO_EUR", "normalized_ticker": "VOO", "currency": "EUR", "quantity": 3.0, "cost_basis_local": 1500.0, "market_price_local": 0.0},
+        ]
+    )
+    # Use distinct normalized_ticker for EUR test so UNIQUE(account_id, as_of_date, normalized_ticker) doesn't collide
+    broker.holdings_to_write[2]["normalized_ticker"] = "VOO_EUR_ONLY"
+    # Seed a USD price for VOO_EUR_ONLY in schwab_acc to prove currency isolation
+    repo.upsert_holding(
+        {
+            "account_id": "schwab_acc",
+            "as_of_date": yesterday_str,
+            "ticker": "VOO_EUR_ONLY",
+            "normalized_ticker": "VOO_EUR_ONLY",
+            "asset_category": "S&P 500",
+            "currency": "USD",
+            "quantity": 1.0,
+            "market_price_local": 500.0,
+            "market_value_local": 500.0,
+            "market_value_usd": 500.0,
+            "market_value_eur": 454.55,
+            "source": "csv_statement",
+        }
+    )
+
+    def failing_price(_sym: str) -> float | None:
+        raise RuntimeError("offline")
+
+    repo.update_institution_sync_state("market_data_global", status="ok", synced_at=f"{today_str}T00:01:00Z")
+    md_offline = MarketDataConnector(benchmarks=["^GSPC"], price_fetcher=failing_price, benchmark_fetcher=lambda _: [])
+    orch = SyncOrchestrator(
+        repo,
+        profile,
+        connectors={"robinhood_mcp": broker, "market_data": md_offline},
+        ip_checker=StubIpChecker("US"),
+    )
+    res = await orch.run_sync(institution_ids=["robinhood"], force=True)
+    assert res["overall_status"] == "ok"
+
+    rh_holdings = {
+        h["normalized_ticker"]: h
+        for h in repo.list_latest_holdings()
+        if h["account_id"] == "robinhood_acc1"
+    }
+    assert rh_holdings["VTWO"]["market_price_local"] == pytest.approx(111.44)
+    assert rh_holdings["VTWO"]["market_value_usd"] == pytest.approx(12.0 * 111.44, abs=0.02)
+    assert rh_holdings["VOO"]["market_price_local"] == pytest.approx(550.0)
+    assert rh_holdings["VOO"]["market_value_usd"] == pytest.approx(1100.0)
+    # Currency isolation: EUR holding MUST NOT borrow USD price (and MUST NOT borrow cost_basis!)
+    assert rh_holdings["VOO_EUR_ONLY"]["market_price_local"] == 0.0
+
+    # 2. Disable market_data_global -> zero outbound price_fetcher calls, still falls back offline!
+    with repo.connect() as conn:
+        conn.execute("UPDATE institutions SET enabled = 0 WHERE id = 'market_data_global'")
+    calls_when_disabled: list[str] = []
+    md_spy = MarketDataConnector(price_fetcher=lambda s: calls_when_disabled.append(s) or 999.0)
+    orch_disabled = SyncOrchestrator(
+        repo,
+        profile,
+        connectors={"robinhood_mcp": broker, "market_data": md_spy},
+        ip_checker=StubIpChecker("US"),
+    )
+    res_dis = await orch_disabled.run_sync(institution_ids=["robinhood"], force=True)
+    assert res_dis["overall_status"] == "ok"
+    assert calls_when_disabled == []
+    assert [r["institution_id"] for r in res_dis["results"]] == ["robinhood"]
+    assert any("fell back to last known price" in w for w in res_dis["results"][0]["warnings"])
+
+    # 3. VPN-blocked US sync MUST NOT trigger market_data_global
+    with repo.connect() as conn:
+        conn.execute("UPDATE institutions SET enabled = 1 WHERE id = 'market_data_global'")
+    orch_vpn = SyncOrchestrator(
+        repo,
+        profile,
+        connectors={"robinhood_mcp": broker, "market_data": md_spy},
+        ip_checker=StubIpChecker("ES"),
+    )
+    res_vpn = await orch_vpn.run_sync(country="US", force=True)
+    assert res_vpn["overall_status"] == "blocked_vpn"
+    assert calls_when_disabled == []
+    assert "market_data_global" not in [r["institution_id"] for r in res_vpn["results"]]
+    assert next(r for r in res_vpn["results"] if r["institution_id"] == "robinhood")["status"] == "vpn_mismatch"
+
+
+async def test_resolve_unpriced_holdings_preserves_siblings_and_future_utc_dates(tmp_path: Path) -> None:
+    """Targeted price unblock carries forward siblings on date advance and preserves future UTC+ dates."""
+    repo = LedgerRepository(tmp_path / "siblings.db")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    older_str = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d")
+    future_str = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "market_data_global", "name": "Market", "connector_type": "market_data", "country_group": "GLOBAL"})
+    repo.upsert_account({"id": "acc_old", "institution_id": "market_data_global", "name": "Old CSV", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_account({"id": "acc_fut", "institution_id": "market_data_global", "name": "Future TZ", "account_type": "taxable", "currency": "USD"})
+
+    repo.upsert_holding(
+        {
+            "account_id": "acc_old", "as_of_date": older_str, "ticker": "VOO", "normalized_ticker": "VOO",
+            "asset_category": "S&P 500", "currency": "USD", "quantity": 10.0,
+            "market_price_local": 560.0, "market_value_local": 5600.0, "market_value_usd": 5600.0, "market_value_eur": 5090.91, "source": "csv_statement",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "acc_old", "as_of_date": older_str, "ticker": "VTWO", "normalized_ticker": "VTWO",
+            "asset_category": "Small Cap", "currency": "USD", "quantity": 20.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "acc_fut", "as_of_date": future_str, "ticker": "QQQ", "normalized_ticker": "QQQ",
+            "asset_category": "Tech", "currency": "USD", "quantity": 5.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+
+    md = MarketDataConnector(price_fetcher=lambda s: {"VTWO": 110.0, "QQQ": 500.0}.get(s))
+    unpriced = [h for h in repo.list_latest_holdings(primary_only=False) if h["market_price_local"] == 0.0]
+    res = await md.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=unpriced)
+    assert res.status == "ok"
+    assert res.holdings_updated == 2
+
+    latest = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings(primary_only=False)}
+    # Sibling VOO in acc_old MUST NOT disappear when VTWO advances to today_str!
+    assert ("acc_old", "VOO") in latest
+    assert latest[("acc_old", "VOO")]["market_value_usd"] == pytest.approx(5600.0)
+    assert latest[("acc_old", "VTWO")]["market_value_usd"] == pytest.approx(2200.0)
+    # Future UTC+1 date stays at future_str so MAX(as_of_date) returns the priced row!
+    assert latest[("acc_fut", "QQQ")]["as_of_date"] == future_str
+    assert latest[("acc_fut", "QQQ")]["market_value_usd"] == pytest.approx(2500.0)
+
+
+async def test_loop1_review_regressions_ordering_liquidation_options_bonds_and_crash_fallback(tmp_path: Path) -> None:
+    """Covers Loop 1 review catches: target ordering, same-day liquidation, option isolation, sibling MV preservation, non-quoteable skip, sync() fallback, and crash recovery."""
+    from financial_planner.connectors.ibkr import _persist_broker_snapshot
+
+    repo = LedgerRepository(tmp_path / "loop1.db")
+    profile = load_profile(tmp_path)
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL", "require_vpn_match": False})
+    repo.upsert_institution({"id": "robinhood", "name": "Robinhood", "connector_type": "robinhood_mcp", "country_group": "US", "require_vpn_match": False})
+
+    # 1. Explicit institution_ids=["robinhood", "market_data_global"]: robinhood MUST run BEFORE market_data_global!
+    order_log: list[str] = []
+
+    class _OrderedBroker(_UnpricedBrokerStub):
+        async def sync(self, institution: dict, r: LedgerRepository, force: bool = False) -> SyncResult:
+            order_log.append(institution["id"])
+            return await super().sync(institution, r, force=force)
+
+    broker = _OrderedBroker([{"ticker": "VTWO", "quantity": 10.0, "market_price_local": 0.0}])
+    md = MarketDataConnector(
+        benchmarks=["^GSPC"],
+        price_fetcher=lambda s: order_log.append(f"quote:{s}") or {"VTWO": 115.0, "EURUSD=X": 1.10}.get(s),
+        benchmark_fetcher=lambda _: [("2026-12-01", 6000.0)],
+    )
+    orch = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker, "market_data": md})
+    res_both = await orch.run_sync(institution_ids=["robinhood", "market_data_global"], force=True)
+    assert res_both["overall_status"] == "ok"
+    assert [r["institution_id"] for r in res_both["results"]] == ["robinhood", "market_data_global"]
+    assert order_log[0] == "robinhood"
+    assert "quote:VTWO" in order_log
+    assert {h["normalized_ticker"]: h["market_price_local"] for h in repo.list_latest_holdings()}["VTWO"] == pytest.approx(115.0)
+
+    # 2. Same-day sale/liquidation via _persist_broker_snapshot MUST delete 'market_data'-tagged sold holding (zero ghost!)
+    _persist_broker_snapshot(
+        repo,
+        inst_id="robinhood",
+        source_tag="robinhood_mcp",
+        parsed={
+            "accounts": [{"external_id": "ACC1", "name": "Demo Broker Account", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 1160.0, "balance_as_of": today_str}],
+            "holdings": [],
+            "tax_lots": [],
+            "transactions": [],
+        },
+    )
+    assert [h for h in repo.list_latest_holdings() if h["account_id"] == "robinhood_acc1"] == []
+
+    # 3. Option-premium isolation: non-OPT: option row must NEVER poison equity fallback snapshot
+    repo.upsert_account({"id": "opt_acc", "institution_id": "robinhood", "name": "Opt Acc", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "opt_acc", "as_of_date": yesterday_str, "ticker": "AAPL", "normalized_ticker": "AAPL",
+            "asset_category": "Options", "raw_asset_class": "OPT", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 3.50, "market_value_local": 350.0, "market_value_usd": 350.0, "market_value_eur": 318.18, "source": "robinhood_mcp",
+        }
+    )
+    assert repo.get_last_known_price("AAPL", "USD", account_id="opt_acc") is None
+    assert repo.get_last_known_price("AAPL", "USD") is None
+
+    # 4. Sibling value-only (price=0, mv>0) and contract-scaled bond (qty=10000, price=98.5, mv=9850) preserved on date advance!
+    repo.upsert_account({"id": "bond_acc", "institution_id": "robinhood", "name": "Bond Acc", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "bond_acc", "as_of_date": yesterday_str, "ticker": "MANUAL:FUND", "normalized_ticker": "MANUAL:FUND",
+            "asset_category": "Multi-Asset", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 0.0, "market_value_local": 5000.0, "market_value_usd": 5000.0, "market_value_eur": 4545.45, "source": "manual",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "bond_acc", "as_of_date": yesterday_str, "ticker": "BOND99", "normalized_ticker": "BOND99",
+            "asset_category": "US Fixed Income", "raw_asset_class": "BOND", "currency": "USD", "quantity": 10000.0,
+            "market_price_local": 98.5, "market_value_local": 9850.0, "market_value_usd": 9850.0, "market_value_eur": 8954.55, "source": "csv_statement",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "bond_acc", "as_of_date": yesterday_str, "ticker": "VTI", "normalized_ticker": "VTI",
+            "asset_category": "US Equity", "currency": "USD", "quantity": 10.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    md_vti = MarketDataConnector(price_fetcher=lambda s: {"VTI": 280.0}.get(s))
+    unp = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "bond_acc" and h["normalized_ticker"] == "VTI"]
+    await md_vti.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=unp)
+    bond_latest = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "bond_acc"}
+    assert bond_latest["VTI"]["market_value_usd"] == pytest.approx(2800.0)
+    assert bond_latest["MANUAL:FUND"]["market_value_usd"] == pytest.approx(5000.0)
+    assert bond_latest["BOND99"]["market_value_usd"] == pytest.approx(9850.0)
+
+    # 5. Non-quoteable-only (MANUAL:NOTE) skips outbound market_data_global and uses offline fallback
+    repo.upsert_holding(
+        {
+            "account_id": "robinhood_acc1", "as_of_date": yesterday_str, "ticker": "MANUAL:NOTE", "normalized_ticker": "MANUAL:NOTE",
+            "asset_category": "US Fixed Income", "currency": "USD", "quantity": 10.0,
+            "market_price_local": 100.0, "market_value_local": 1000.0, "market_value_usd": 1000.0, "market_value_eur": 909.09, "source": "manual",
+        }
+    )
+    outbound_calls: list[str] = []
+    md_spy = MarketDataConnector(price_fetcher=lambda s: outbound_calls.append(s) or 999.0)
+    broker_manual = _UnpricedBrokerStub([{"ticker": "MANUAL:NOTE", "quantity": 10.0, "market_price_local": 0.0}])
+    orch_manual = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker_manual, "market_data": md_spy})
+    res_manual = await orch_manual.run_sync(institution_ids=["robinhood"], force=True)
+    assert outbound_calls == []
+    assert [r["institution_id"] for r in res_manual["results"]] == ["robinhood"]
+    assert {h["normalized_ticker"]: h["market_value_usd"] for h in repo.list_latest_holdings() if h["account_id"] == "robinhood_acc1"}["MANUAL:NOTE"] == pytest.approx(1000.0)
+
+    # 6. MarketDataConnector.sync() fallback on advancing + non-advancing accounts AND secret redaction in warnings
+    repo.upsert_account({"id": "non_adv_acc", "institution_id": "robinhood", "name": "Non Adv", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "non_adv_acc", "as_of_date": yesterday_str, "ticker": "SCHD", "normalized_ticker": "SCHD",
+            "asset_category": "US Equity", "currency": "USD", "quantity": 10.0,
+            "market_price_local": 80.0, "market_value_local": 800.0, "market_value_usd": 800.0, "market_value_eur": 727.27, "source": "robinhood_mcp",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "non_adv_acc", "as_of_date": today_str, "ticker": "SCHD", "normalized_ticker": "SCHD",
+            "asset_category": "US Equity", "currency": "USD", "quantity": 10.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "robinhood_mcp",
+        }
+    )
+
+    def secret_err_fetcher(sym: str) -> float | None:
+        if sym == "SCHD":
+            raise RuntimeError("Proxy error https://user:topsecret@proxy.invalid/quote?token=abc999")
+        return {"VTI": 285.0, "EURUSD=X": 1.10}.get(sym)
+
+    md_sec = MarketDataConnector(benchmarks=["^GSPC"], price_fetcher=secret_err_fetcher, benchmark_fetcher=lambda _: [])
+    res_sec = await md_sec.sync({"id": "market_data_global"}, repo)
+    assert res_sec.status == "ok"
+    assert all("topsecret" not in w and "abc999" not in w for w in res_sec.warnings)
+    assert {h["normalized_ticker"]: h["market_price_local"] for h in repo.list_latest_holdings() if h["account_id"] == "non_adv_acc"}["SCHD"] == pytest.approx(80.0)
+
+    # 7. Unexpected exception from market_data connector: recovers via fallback (status='ok') vs unrecoverable (status='error')
+    class _CrashingMdConnector:
+        connector_type = "market_data"
+
+        async def check_health(self, institution: dict) -> HealthStatus:
+            return HealthStatus(institution_id=institution["id"], ok=True, has_credentials=True)
+
+        async def sync(self, institution: dict, r: LedgerRepository, force: bool = False) -> SyncResult:
+            del institution, r, force
+            raise RuntimeError("Bearer secret_md_tok boom")
+
+    broker_crash_ok = _UnpricedBrokerStub([{"ticker": "SCHD", "quantity": 5.0, "market_price_local": 0.0}])
+    orch_crash_ok = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker_crash_ok, "market_data": _CrashingMdConnector()})
+    res_cok = await orch_crash_ok.run_sync(institution_ids=["robinhood"], force=True)
+    assert res_cok["overall_status"] == "ok"
+    md_cok = next(r for r in res_cok["results"] if r["institution_id"] == "market_data_global")
+    assert md_cok["status"] == "ok"
+    assert md_cok["holdings_updated"] == 1
+    assert all("secret_md_tok" not in w for w in md_cok["warnings"])
+
+    broker_crash_err = _UnpricedBrokerStub([{"ticker": "NEVER_SEEN_TICKER", "quantity": 5.0, "market_price_local": 0.0}])
+    orch_crash_err = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker_crash_err, "market_data": _CrashingMdConnector()})
+    res_cerr = await orch_crash_err.run_sync(institution_ids=["robinhood"], force=True)
+    assert res_cerr["overall_status"] == "partial"
+    md_cerr = next(r for r in res_cerr["results"] if r["institution_id"] == "market_data_global")
+    assert md_cerr["status"] == "error"
+    assert "secret_md_tok" not in (md_cerr["error"] or "")
+
+    # 8. Loop 2 regression: explicit market_data_global in targets when skipped_fresh or failed must NOT duplicate results or double-call
+    fresh_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repo.update_institution_sync_state("market_data_global", status="ok", synced_at=fresh_ts)
+    repo.update_institution_sync_state("robinhood", status="ok", synced_at=f"{yesterday_str}T00:00:00Z")
+    targeted_calls: list[str] = []
+    md_targeted = MarketDataConnector(
+        benchmarks=["^GSPC"],
+        price_fetcher=lambda s: targeted_calls.append(s) or {"SCHD": 82.0}.get(s),
+        benchmark_fetcher=lambda _: [("2026-12-01", 6000.0)],
+    )
+    broker_fresh_md = _UnpricedBrokerStub([{"ticker": "SCHD", "quantity": 5.0, "market_price_local": 0.0}])
+    orch_fresh_md = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker_fresh_md, "market_data": md_targeted})
+    res_single_md = await orch_fresh_md.run_sync(institution_ids=["robinhood", "market_data_global"], force=False)
+    assert [r["institution_id"] for r in res_single_md["results"]] == ["robinhood", "market_data_global"]
+    assert res_single_md["results"][1]["status"] == "ok"
+    assert "SCHD" in targeted_calls
+    assert "EURUSD=X" not in targeted_calls
+
+    # When market_data_global is in targets and fails in main loop, it must NOT be invoked a second time
+    class _CountingCrashMd:
+        connector_type = "market_data"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def check_health(self, institution: dict) -> HealthStatus:
+            return HealthStatus(institution_id=institution["id"], ok=True, has_credentials=True)
+
+        async def sync(self, institution: dict, r: LedgerRepository, force: bool = False) -> SyncResult:
+            del institution, r, force
+            self.calls += 1
+            raise RuntimeError("boom once")
+
+    counting_crash = _CountingCrashMd()
+    orch_once = SyncOrchestrator(repo, profile, connectors={"robinhood_mcp": broker_fresh_md, "market_data": counting_crash})
+    res_once = await orch_once.run_sync(institution_ids=["robinhood", "market_data_global"], force=True)
+    assert counting_crash.calls == 1
+    assert [r["institution_id"] for r in res_once["results"]] == ["robinhood", "market_data_global"]
+    assert res_once["results"][1]["status"] == "error"
+    assert res_once["results"][1]["holdings_updated"] == 1
+
+
+

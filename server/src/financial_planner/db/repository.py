@@ -1623,6 +1623,95 @@ class LedgerRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def snapshot_known_holding_prices(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[tuple[str | None, str, str], tuple[float, str, str]]:
+        """Capture latest positive holding prices per (account_id, canonical_ticker, currency) and globally."""
+        from ..connectors.market_data import _is_option_holding, normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        def _exec(c: sqlite3.Connection) -> dict[tuple[str | None, str, str], tuple[float, str, str]]:
+            rows = c.execute(
+                """
+                SELECT account_id, normalized_ticker, ticker, asset_category, raw_asset_class,
+                       currency, market_price_local, as_of_date, source
+                FROM holdings
+                WHERE market_price_local > 1e-9
+                  AND ABS(quantity) > 1e-9
+                ORDER BY as_of_date DESC, id DESC
+                """
+            ).fetchall()
+            out: dict[tuple[str | None, str, str], tuple[float, str, str]] = {}
+            for r in rows:
+                row_dict = dict(r)
+                if _is_option_holding(row_dict):
+                    continue
+                px = float(row_dict["market_price_local"] or 0.0)
+                if not math.isfinite(px) or px <= 1e-9:
+                    continue
+                raw_sym = str(row_dict["normalized_ticker"] or row_dict["ticker"] or "").strip()
+                if not raw_sym or raw_sym.upper().startswith("CASH:"):
+                    continue
+                canon = normalize_ticker_for_yahoo(raw_sym)
+                if not canon or canon.startswith("CASH:"):
+                    continue
+                ccy = str(row_dict["currency"] or "USD").strip().upper()
+                as_of = str(row_dict["as_of_date"] or "")
+                src = str(row_dict["source"] or "unknown")
+                acct_id = str(row_dict["account_id"])
+                acct_key = (acct_id, canon, ccy)
+                if acct_key not in out:
+                    out[acct_key] = (px, as_of, src)
+                global_key = (None, canon, ccy)
+                if global_key not in out:
+                    out[global_key] = (px, as_of, src)
+            return out
+
+        if conn is not None:
+            return _exec(conn)
+        with self.connect() as c:
+            return _exec(c)
+
+    def get_last_known_price(
+        self,
+        normalized_ticker: str,
+        currency: str,
+        *,
+        account_id: str | None = None,
+        pre_snapshot: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None,
+        live_snapshot: dict[tuple[str | None, str, str], tuple[float, str, str]] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[float, str, str] | None:
+        """Return the newest positive `(price_local, as_of_date, source)` for a ticker in matching currency.
+
+        Checks both current SQLite `holdings` and an optional `pre_snapshot` (to survive same-day
+        re-sync overwrites that temporarily wrote `0.0`), preferring same-account history first and
+        then cross-account history in the same currency.
+        """
+        from ..connectors.market_data import normalize_ticker_for_yahoo  # noqa: PLC0415
+
+        raw_sym = str(normalized_ticker or "").strip()
+        if not raw_sym:
+            return None
+        canon = normalize_ticker_for_yahoo(raw_sym)
+        ccy = str(currency or "USD").strip().upper()
+        live_snap = live_snapshot if live_snapshot is not None else self.snapshot_known_holding_prices(conn=conn)
+
+        def _pick(key: tuple[str | None, str, str]) -> tuple[float, str, str] | None:
+            live_entry = live_snap.get(key)
+            pre_entry = pre_snapshot.get(key) if pre_snapshot else None
+            if live_entry and pre_entry:
+                # Prefer the newer as_of_date; on tie prefer live_entry (both are positive)
+                return live_entry if live_entry[1] >= pre_entry[1] else pre_entry
+            return live_entry or pre_entry
+
+        if account_id:
+            same_acct = _pick((account_id, canon, ccy))
+            if same_acct is not None:
+                return same_acct
+        return _pick((None, canon, ccy))
+
     def insert_tax_lot(self, data: dict[str, Any]) -> int:
         with self.connect() as conn:
             cur = conn.execute(

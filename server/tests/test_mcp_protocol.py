@@ -2734,3 +2734,99 @@ async def test_import_sheets_bootstrap_row_warnings_targets_last_and_demo_source
     assert {t["category"] for t in runtime.live_repo.list_allocation_targets()} == {"S&P 500", "Core Compounders"}
     assert [t.category for t in runtime.live_profile.allocation_targets] == ["S&P 500", "Core Compounders"]
     assert "Core Compounders" in profile_path.read_text(encoding="utf-8")
+
+
+async def test_ingestion_and_reviewed_holding_auto_unblock_prices(tmp_path: Path) -> None:
+    """ingest_documents, record_parsed_statement, and import_sheets_bootstrap auto-unblock unpriced holdings via market_data_global."""
+    from financial_planner.connectors.market_data import MarketDataConnector
+
+    quoted: list[str] = []
+    md_mock = MarketDataConnector(
+        benchmarks=["^GSPC"],
+        price_fetcher=lambda s: quoted.append(s) or {"VTWO": 112.0, "IWM": 220.0, "VEA": 52.0, "EURUSD=X": 1.10}.get(s),
+        benchmark_fetcher=lambda _: [("2026-12-01", 6000.0)],
+    )
+    mcp, runtime = create_server(
+        data_dir=tmp_path,
+        demo=False,
+        secret_store=MemorySecretStore(),
+        connector_overrides=[md_mock],
+    )
+    runtime.live_repo.upsert_fx_rate("2026-12-07", "EUR", "USD", 1.10, "test")
+
+    # 1. ingest_documents with an unpriced broker CSV automatically quotes VTWO and updates Net Worth
+    csv_path = runtime.imports_dir / "unpriced_positions.csv"
+    csv_path.write_text(
+        "Ticker,Currency,Category,Quantity,Price,Account\n"
+        "VTWO,USD,Small Cap,10,0,demo_broker\n",
+        encoding="utf-8",
+    )
+    ing = (
+        await mcp.call_tool(
+            "ingest_documents",
+            {"source": "local_import", "manifest": [{"local_path": str(csv_path), "filename": csv_path.name}]},
+        )
+    ).structured_content
+    assert ing["parsed"] == 1
+    assert ing["price_resolution"]["holdings_updated"] == 1
+    assert "VTWO" in quoted
+    nw = (await mcp.call_tool("get_net_worth_summary", {})).structured_content
+    assert nw["totals"]["brokers_usd"] == pytest.approx(1120.0, abs=0.05)
+
+    # 2. record_parsed_statement(holding_snapshot) omitting price auto-quotes IWM
+    quoted.clear()
+    txt_path = runtime.imports_dir / "manual_stmt.txt"
+    txt_path.write_text("Manual Broker Statement\nHolding: IWM 5 shares\n", encoding="utf-8")
+    needs_rev = (
+        await mcp.call_tool(
+            "ingest_documents",
+            {"source": "local_import", "manifest": [{"local_path": str(txt_path), "filename": txt_path.name}]},
+        )
+    ).structured_content
+    assert needs_rev["needs_review_count"] == 1
+    doc_id = needs_rev["needs_review"][0]["document_id"]
+    acct_id = runtime.live_repo.list_accounts()[0]["id"]
+    rec = (
+        await mcp.call_tool(
+            "record_parsed_statement",
+            {
+                "document_id": doc_id,
+                "record_type": "holding_snapshot",
+                "payload": {
+                    "account_id": acct_id,
+                    "ticker": "IWM",
+                    "as_of_date": "2026-12-07",
+                    "quantity": 5.0,
+                    "currency": "USD",
+                },
+            },
+        )
+    ).structured_content
+    assert rec["status"] == "parsed"
+    assert rec["price_resolution"]["holdings_updated"] == 1
+    assert quoted == ["IWM"]
+    latest = {h["normalized_ticker"]: h for h in runtime.live_repo.list_latest_holdings()}
+    assert latest["IWM"]["market_value_usd"] == pytest.approx(1100.0)
+
+    # 3. import_sheets_bootstrap(tmoap_json_path=...) with an unpriced holding auto-quotes VEA and updates Net Worth
+    quoted.clear()
+    tmoap_json = runtime.imports_dir / "tmoap_unpriced.json"
+    tmoap_json.write_text(
+        json.dumps(
+            [
+                ["Stock / ETF Ticker Symbol", "Currency", "Investment Category", "Quantity of Units", "Cost Base", "Market Value (from Google Finance)", "Market Value (MANUAL INPUT)"],
+                ["VEA", "USD", "International Equity", "20", "900.00", "0.00", ""],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    boot = (
+        await mcp.call_tool("import_sheets_bootstrap", {"tmoap_json_path": str(tmoap_json)})
+    ).structured_content
+    assert boot["status"] == "ok"
+    assert boot["price_resolution"]["holdings_updated"] == 1
+    assert quoted == ["VEA"]
+    latest_after_boot = {h["normalized_ticker"]: h for h in runtime.live_repo.list_latest_holdings()}
+    assert latest_after_boot["VEA"]["market_value_usd"] == pytest.approx(1040.0)
+
+

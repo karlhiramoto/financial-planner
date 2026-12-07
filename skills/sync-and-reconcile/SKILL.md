@@ -23,6 +23,9 @@ Always call `get_connections_status` before triggering any remote sync:
    - If the IP pre-flight check returns `status: "vpn_mismatch"`, **stop** and tell the user which VPN country is required before retrying (do not bypass unless the user explicitly says `skip_vpn_check=True`).
    - Respect the 24-hour freshness cache (`skipped_fresh`) unless the user specifically asks for a forced same-day refresh (`force=True`).
 3. Report per-institution sync results, updated FX rate, and any expiring consents (e.g., EU PSD2 180-day renewal warnings).
+4. **Automatic Price Unblocking (`market_data_global` + Last-Known Price Fallback):**
+   - `sync_sources` automatically unblocks unpriced non-cash/non-option holdings (`market_price_local == 0`) via `market_data_global` (fast targeted quote fetch when fresh `< 24h`, full sync when stale `> 24h`), while `ingest_documents`, `record_parsed_statement`, and `import_sheets_bootstrap` always run the fast targeted quote fetch; all four paths fall back offline to the last known positive price in matching currency when `market_data_global` is disabled, offline, or Yahoo cannot quote the ticker.
+   - Because `market_data_global` is strictly public read-only `GLOBAL` data (no VPN required), if you ever observe an unpriced quoteable holding in the ledger, run `sync_sources(institution_ids=["market_data_global"], force=True)` automatically without pausing to ask the user.
 
 ## 3. Optional One-Time Read-Only Google Sheets Bootstrap
 
