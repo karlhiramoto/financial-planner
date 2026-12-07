@@ -192,7 +192,7 @@ def _classify_simplefin_account(raw_acct: dict[str, Any]) -> tuple[str, str]:
 
     if "roth" in name_l:
         return "roth_ira", "tax_free"
-    if "401k" in name_l or "401(k)" in name_l:
+    if re.search(r"(?<!\d)401(?:[\s_-]*k|\s*\(\s*k\s*\))(?![a-z0-9])", name_l):
         return "401k", "tax_deferred"
     if "ira" in name_l:
         return "traditional_ira", "tax_deferred"

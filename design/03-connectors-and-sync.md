@@ -126,7 +126,7 @@ All broker connectors (`ibkr.py`, `robinhood.py`, `schwab.py`, `plaid.py`, `simp
 ### 3.6 Cross-Connector Account-Type Parity
 
 - Every connector account-type mapper (IBKR, Robinhood, Schwab API & CSV labels, SimpleFIN, Plaid) maps 401(k) plans (`401k`, `401(k)`, `Solo 401k`) to the canonical `AccountType.K401` (`"401k"`, `tax_deferred`).
-- Roth markers win first (`roth_ira`, `tax_free`), then 401(k), then generic IRA/SEP/SIMPLE/403(b)/457(b)/retirement markers (`traditional_ira`, `tax_deferred`).
+- Roth markers win first (`roth_ira`, `tax_free`), then 401(k), then each mapper's supported generic IRA/SEP/SIMPLE/403(b)/457(b)/retirement markers (`traditional_ira`, `tax_deferred`).
 - Bare digit runs inside masked account names (e.g. `...4012`) never trigger 401(k) classification.
 - User-locked classifications (`account_type_locked = 1`) are never overwritten by a re-sync.
 
