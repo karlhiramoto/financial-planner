@@ -21,6 +21,7 @@ import {
   formatMoney,
   formatSignedCurrency,
 } from '../types';
+import { formatPct, resolveFx } from '../lib/format';
 
 interface Props {
   performance: PortfolioPerformance | null;
@@ -47,8 +48,7 @@ const BENCH_COLOR_MAP: Record<string, string> = Object.fromEntries(
 );
 
 function fmtPct(val: number | null | undefined, signed = true): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return '—';
-  return `${signed && val > 0 ? '+' : ''}${val.toFixed(2)}%`;
+  return formatPct(val, 2, signed);
 }
 
 function fmtNum(val: number | null | undefined, decimals = 2): string {
@@ -110,7 +110,7 @@ export const AnalystTab: React.FC<Props> = ({
     );
   }
 
-  const fx = performance.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(performance.fx_usd_per_eur);
   // Format pre-converted chart series in performance.currency so symbols never desync during an in-flight toggle!
   const seriesCcy: CurrencyCode = performance.currency || currency;
   const m = performance.metrics;

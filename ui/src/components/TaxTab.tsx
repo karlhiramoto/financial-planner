@@ -13,6 +13,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
+import { errMsg, resolveFx } from '../lib/format';
 
 export interface TlhConflict {
   tx_id: number | string;
@@ -320,9 +321,8 @@ export const TaxTab: React.FC<TaxTabProps> = ({
     );
   }
 
-  const fx = tlh?.fx_usd_per_eur || taxPlan?.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(tlh?.fx_usd_per_eur, taxPlan?.fx_usd_per_eur);
   const activePack = tlh?.tax_residency_pack || taxPlan?.tax_residency_pack || residencyPack;
-  const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const ytd = taxPlan?.ytd_summary;
   const netRealizedUsd = ytd ? ytd.realized_st_gain_usd + ytd.realized_lt_gain_usd : 0;

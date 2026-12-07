@@ -20,6 +20,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
+import { errMsg, resolveFx as resolveFxRate } from '../lib/format';
 
 export interface AccumulationPlanReport {
   inputs: Record<string, unknown>;
@@ -178,7 +179,7 @@ function parseStrictNumber(
 }
 
 function toDisplayAmount(usdAmount: number, currency: CurrencyCode, fx: number): number {
-  const rate = fx > 0 ? fx : 1.1;
+  const rate = resolveFxRate(fx);
   return currency === 'EUR' ? usdAmount / rate : usdAmount;
 }
 
@@ -195,10 +196,8 @@ function resolveFx(
       : undefined,
     drawdown?.summary.fx_usd_per_eur_stressed,
   ];
-  for (const val of candidates) {
-    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
-  }
-  return 1.1;
+  const [first, ...rest] = candidates;
+  return resolveFxRate(first, ...rest);
 }
 
 function successBadgeClass(prob: number): string {
@@ -276,7 +275,6 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   }
 
   const fx = resolveFx(accumulation, drawdown);
-  const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const areInputsModified = (): boolean =>
     monthlySurplus.trim() !== String(filters.monthly_surplus_usd) ||

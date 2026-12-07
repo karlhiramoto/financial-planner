@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import { MessageSquare, AlertTriangle, Database, ChevronRight } from 'lucide-react';
 import { CurrencyCode, HostBridge, NetWorthSummary, formatMoney, formatSignedCurrency } from '../types';
+import { resolveFx } from '../lib/format';
 
 interface Props {
   netWorth: NetWorthSummary | null;
@@ -39,7 +40,7 @@ export const OverviewTab: React.FC<Props> = ({
     );
   }
 
-  const fx = netWorth.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(netWorth.fx_usd_per_eur);
   const t = netWorth.totals;
   const isEmpty =
     t.total_usd === 0 &&

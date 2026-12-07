@@ -27,6 +27,7 @@ import {
   TickerCategoryMapping,
   formatMoney,
 } from '../types';
+import { CONTROL_CHAR_RE, resolveFx } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -57,7 +58,6 @@ interface TargetDraftRow {
   preferredTicker: string;
 }
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 const MAX_PREFERRED_TICKER_LEN = 32;
 const DEFAULT_DRIFT_BAND_ABS_PCT = 2;
 const DEFAULT_DRIFT_BAND_REL_PCT = 20;
@@ -284,7 +284,7 @@ export const AllocationTab: React.FC<Props> = ({
     );
   }
 
-  const fx = rebalancing.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(rebalancing.fx_usd_per_eur);
   const chartData = buildAllocationChartData(rebalancing.categories);
   const isDenseChart = chartData.length > 6;
 

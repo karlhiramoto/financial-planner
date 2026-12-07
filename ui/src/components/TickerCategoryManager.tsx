@@ -22,10 +22,10 @@ import {
   SetTickerCategoryResult,
   TickerCategoryMapping,
 } from '../types';
+import { CONTROL_CHAR_RE } from '../lib/format';
 
 export const CUSTOM_CATEGORY_SENTINEL = '__custom__';
 const RESERVED_CATEGORIES = new Set(['__custom__', '__auto__', 'uncategorized']);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 const MAX_CATEGORY_LENGTH = 80;
 const MAX_TICKER_LENGTH = 64;
 const MAX_PASTE_BYTES = 256 * 1024;

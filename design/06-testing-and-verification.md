@@ -109,6 +109,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `InstitutionLinkingGuide.test.tsx`, `RobinhoodOAuth.test.tsx`, `PlaidLink.test.tsx`, & `SyncStatusDrawer.test.tsx`: per-connector setup guides, OAuth/Hosted Link handshakes, and sticky bottom sync drawer states.
   - `TaxTab.test.tsx`, `SpendingTab.test.tsx`, & `RealEstateAndPlanning.test.tsx`: TLH wash-sale badges, spending triage & rule editor, real estate CRUD/period pills, and Monte Carlo planning controls.
   - `format.test.ts`: shared `ui/src/lib/format.ts` helpers (`resolveFx` single and multi-candidate fallback for zero/negative/non-finite rates, `formatPct` non-finite/rounded-zero/decimals guards, `formatLocalAmount` currency-trimming/non-finite/rounded-zero cases, `formatBytes` boundary and invalid-size guards, error-message, and stateless control-character cases).
+  - `OverviewTab.test.tsx`: Overview FX fallback renders `EUR/USD 1.1000` for zero, negative, `NaN` and infinite payload rates and keeps a valid rate as-is.
 - **Single-File Bundle Check (`server/src/financial_planner/ui_dist/dashboard.html`):**
   - Exists and is `< 2 MiB`.
   - Contains zero external `http://` or `https://` `<script src=...>` or `<link rel="stylesheet" href=...>` tags (Antigravity CSP compliance).

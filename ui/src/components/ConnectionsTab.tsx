@@ -30,6 +30,7 @@ import {
   InstitutionItem,
   isSafeHttpUrl,
 } from '../types';
+import { errMsg } from '../lib/format';
 import { BackupRestoreCard } from './BackupRestoreCard';
 import {
   CONNECTOR_TYPE_OPTIONS,
@@ -598,7 +599,6 @@ export const ConnectionsTab: React.FC<Props> = ({
     );
   }
 
-  const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const runCountrySync = async (country: string, triggerEl: HTMLButtonElement | null) => {
     setFeedback(null);

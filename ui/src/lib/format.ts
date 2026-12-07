@@ -1,8 +1,8 @@
 /**
  * Shared display formatting and input-guard helpers.
  *
- * Tabs keep private copies of these today (see each helper's "Source" note). New code should
- * import from here; existing tabs move over one at a time so in-flight branches are not disrupted.
+ * Tabs import these instead of keeping private copies; each helper's "Source" note names the
+ * copy it replaced.
  */
 import { formatSignedCurrency, type CurrencyCode } from '../types';
 

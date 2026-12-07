@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
+import { errMsg, formatLocalAmount, resolveFx } from '../lib/format';
 
 export interface SpendingCategorySlice {
   category: string;
@@ -256,20 +257,6 @@ function inferTransferTxType(category: string): '' | 'transfer' | 'fx_conversion
   if (lower === 'transfer') return 'transfer';
   if (lower === 'fx conversion' || lower === 'fx_conversion') return 'fx_conversion';
   return '';
-}
-
-function formatLocalAmount(amount: number, currencyCode: string, decimals = 2): string {
-  const code = (currencyCode || 'USD').toUpperCase();
-  if (code === 'USD' || code === 'EUR') {
-    return formatSignedCurrency(amount, code, decimals);
-  }
-  const absFormatted = Math.abs(amount).toLocaleString('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  });
-  const sign = amount < 0 ? '-' : '';
-  if (code === 'GBP') return `${sign}£${absFormatted}`;
-  return `${sign}${absFormatted} ${code}`;
 }
 
 function escapeRegexLiteral(raw: string): string {
@@ -697,11 +684,10 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     );
   }
 
-  const fx = spending.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(spending.fx_usd_per_eur);
   // Format chart series strictly in spending.display_currency so currency symbols never desync during in-flight toggles
   const chartCcy: CurrencyCode = spending.display_currency || currency;
   const s = spending.summary;
-  const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const monthsDivisor = spending.months_covered > 0 ? spending.months_covered : 1;
   const monthlyIncomeEur = s.monthly_income_eur ?? s.total_income_eur / monthsDivisor;
