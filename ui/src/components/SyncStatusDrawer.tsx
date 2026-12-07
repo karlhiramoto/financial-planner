@@ -309,6 +309,9 @@ interface SyncStatusDrawerProps {
   expanded: boolean;
   institutionNames: Readonly<Record<string, string>>;
   institutionConnectors?: Readonly<Record<string, string>>;
+  browserSyncEligibleIds?: ReadonlySet<string>;
+  browserSyncPendingId?: string | null;
+  browserSyncNotice?: string | null;
   onStartBrowserSync?: (institutionId: string) => void | Promise<void>;
   onToggleExpanded: () => void;
   onDismiss: () => void;
@@ -319,6 +322,9 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
   expanded,
   institutionNames,
   institutionConnectors,
+  browserSyncEligibleIds,
+  browserSyncPendingId = null,
+  browserSyncNotice = null,
   onStartBrowserSync,
   onToggleExpanded,
   onDismiss,
@@ -610,6 +616,16 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                     Updated: {totalParts.join(' · ')}
                   </p>
                 )}
+                {browserSyncNotice && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="fp-kpi-sub fp-sync-lead"
+                    data-testid="sync-drawer-browser-notice"
+                  >
+                    {browserSyncNotice}
+                  </div>
+                )}
                 {allSkippedFresh && (
                   <p className="fp-kpi-sub fp-sync-lead">
                     All enabled sources were synced within their cadence window. Check &ldquo;Force refresh
@@ -652,17 +668,28 @@ export const SyncStatusDrawer: React.FC<SyncStatusDrawerProps> = ({
                                 {formatStatusLabel(item.status, manualResult)}
                               </span>
                               {connType === 'browser_fallback' &&
-                                item.status === 'needs_consent' &&
-                                onStartBrowserSync && (
-                                  <button
-                                    type="button"
-                                    className="fp-btn fp-btn--primary"
-                                    aria-label={`Browser Sync for ${displayName}`}
-                                    onClick={() => onStartBrowserSync(item.institution_id)}
-                                  >
-                                    <Globe size={12} aria-hidden="true" /> Browser Sync
-                                  </button>
-                                )}
+                                onStartBrowserSync &&
+                                (!browserSyncEligibleIds || browserSyncEligibleIds.has(item.institution_id)) && (() => {
+                                  const isSendingThis = browserSyncPendingId === item.institution_id;
+                                  const isAnySending = browserSyncPendingId !== null;
+                                  return (
+                                    <button
+                                      type="button"
+                                      className="fp-btn fp-btn--primary"
+                                      aria-label={`Browser Sync for ${displayName}`}
+                                      aria-busy={isSendingThis || undefined}
+                                      aria-disabled={isAnySending || undefined}
+                                      title={isAnySending ? 'Waiting for browser sync prompt to finish.' : undefined}
+                                      onClick={() => {
+                                        if (isAnySending) return;
+                                        onStartBrowserSync(item.institution_id);
+                                      }}
+                                    >
+                                      <Globe size={12} aria-hidden="true" />{' '}
+                                      {isSendingThis ? 'Sending…' : 'Browser Sync'}
+                                    </button>
+                                  );
+                                })()}
                             </div>
                           </div>
                           {countsText && <div className="fp-sync-row-counts">{countsText}</div>}

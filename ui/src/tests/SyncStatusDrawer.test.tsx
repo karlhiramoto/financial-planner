@@ -1452,9 +1452,9 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       expect(sendMessage).toHaveBeenCalledTimes(1);
     });
     const prompt = sendMessage.mock.calls[0][0] as string;
-    expect(prompt).toContain('Ally Bank');
+    expect(prompt).toContain('"Ally Bank"');
     expect(prompt).toContain('institution_id: ally_bank');
-    expect(prompt).toContain('https://secure.ally.com');
+    expect(prompt).toContain('https://secure.ally.com/');
     expect(prompt).toContain('Verify my VPN matches US');
     expect(prompt).toContain('C:\\Users\\example\\imports\\manual\\ally_bank\\');
     expect(prompt).toContain('ingest_documents(source="browser_download")');
@@ -1477,6 +1477,9 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       expect(sendMessage).toHaveBeenCalledTimes(2);
     });
     expect(sendMessage.mock.calls[1][0]).toBe(prompt);
+    expect(within(drawer).getByTestId('sync-drawer-browser-notice')).toHaveTextContent(
+      /Requested guided browser sync for Ally Bank in chat/i,
+    );
   });
 
   it('hides Browser Sync buttons when bridge.canMessage is false and surfaces drawer sendMessage errors', async () => {
@@ -1608,5 +1611,212 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
         ),
       ).toBe(true);
     });
+  });
+
+  it('guards Browser Sync against disabled drawer rows, supports vpn_mismatch/skipped_fresh/ok, prevents double-clicks, and drops late live->demo feedback', async () => {
+    let allyEnabled = true;
+    let currentMode: 'live' | 'demo' = 'live';
+    let resolveSend!: () => void;
+    const sendMessage = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+
+    const buildConnections = (mode: 'live' | 'demo' = 'live') => ({
+      ...makeConnections({ data_mode: mode }),
+      institutions: [
+        {
+          id: 'ally_vpn',
+          name: 'Ally VPN',
+          connector_type: 'browser_fallback',
+          country_group: 'US',
+          require_vpn_match: true,
+          enabled: allyEnabled,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://secure.ally.com',
+          config_json: '{}',
+          accounts_count: 0,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+        {
+          id: 'fresh_portal',
+          name: 'Fresh Portal',
+          connector_type: 'browser_fallback',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: '2026-12-01T19:00:00Z',
+          last_sync_status: 'ok',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://portal.example.com',
+          config_json: '{}',
+          accounts_count: 1,
+          is_fresh_24h: true,
+          has_credentials: false,
+        },
+        {
+          id: 'ok_portal',
+          name: 'OK Portal',
+          connector_type: 'browser_fallback',
+          country_group: 'US',
+          require_vpn_match: false,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: '2026-12-01T20:00:00Z',
+          last_sync_status: 'ok',
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: 'https://ok.example.com',
+          config_json: '{}',
+          accounts_count: 1,
+          is_fresh_24h: false,
+          has_credentials: false,
+        },
+      ],
+    });
+
+    const bridge: HostBridge = {
+      ...makeBridge(async (name, args) => {
+        if (name === 'sync_sources') {
+          return {
+            scope_type: 'country',
+            scope_value: 'US',
+            detected_ip_country: 'ES',
+            overall_status: 'partial',
+            results: [
+              {
+                institution_id: 'ally_vpn',
+                status: 'vpn_mismatch',
+                accounts_updated: 0,
+                holdings_updated: 0,
+                transactions_added: 0,
+                documents_ingested: 0,
+                warnings: ['Detected IP ES does not match US.'],
+                error: null,
+                synced_at: '2026-12-01T20:00:00Z',
+              },
+              {
+                institution_id: 'fresh_portal',
+                status: 'skipped_fresh',
+                accounts_updated: 0,
+                holdings_updated: 0,
+                transactions_added: 0,
+                documents_ingested: 0,
+                warnings: ['Synced within 24h.'],
+                error: null,
+                synced_at: '2026-12-01T20:00:00Z',
+              },
+              {
+                institution_id: 'ok_portal',
+                status: 'ok',
+                accounts_updated: 1,
+                holdings_updated: 0,
+                transactions_added: 0,
+                documents_ingested: 1,
+                warnings: [],
+                error: null,
+                synced_at: '2026-12-01T20:00:00Z',
+              },
+            ],
+          };
+        }
+        if (name === 'app_toggle_institution') {
+          if (args.institution_id === 'ally_vpn') {
+            allyEnabled = Boolean(args.enabled);
+          }
+          return { status: 'updated' };
+        }
+        if (name === 'load_demo_data') {
+          currentMode = 'demo';
+          return { status: 'ok', data_mode: 'demo' };
+        }
+        if (name === 'app_get_dashboard_state') {
+          return {
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            data_mode: currentMode,
+            net_worth: SAMPLE_NET_WORTH,
+            connections: buildConnections(currentMode),
+          };
+        }
+        return {};
+      }),
+      canMessage: true,
+      sendMessage,
+    };
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'live',
+          connections: buildConnections('live'),
+        }}
+      />,
+    );
+
+    // 1. Sync US -> browser_fallback rows with vpn_mismatch, skipped_fresh, and ok all show Browser Sync
+    fireEvent.click(screen.getByRole('button', { name: /Sync US/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
+    });
+    const drawer = screen.getByTestId('sync-status-drawer');
+    expect(within(drawer).getByRole('button', { name: 'Browser Sync for Ally VPN' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: 'Browser Sync for Fresh Portal' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: 'Browser Sync for OK Portal' })).toBeInTheDocument();
+
+    // 2. Double-clicking Browser Sync while pending only calls sendMessage once and marks button busy
+    const drawerVpnBtn = within(drawer).getByRole('button', { name: 'Browser Sync for Ally VPN' });
+    fireEvent.click(drawerVpnBtn);
+    fireEvent.click(drawerVpnBtn);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(drawerVpnBtn).toHaveAttribute('aria-busy', 'true');
+    expect(drawerVpnBtn).toHaveAttribute('aria-disabled', 'true');
+    await act(async () => {
+      resolveSend();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(drawer).getByTestId('sync-drawer-browser-notice')).toHaveTextContent(
+        /Requested guided browser sync for Ally VPN in chat/i,
+      );
+    });
+
+    // 3. Disabling Ally VPN in the table hides its Browser Sync button in the open drawer (no silent no-op)
+    const allyRow = within(screen.getByRole('table')).getByText('Ally VPN').closest('tr')!;
+    fireEvent.click(within(allyRow).getByRole('button', { name: 'Disable' }));
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId('sync-status-drawer')).queryByRole('button', {
+          name: 'Browser Sync for Ally VPN',
+        }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 4. Starting Browser Sync from the table in Live mode and switching to Demo before it resolves drops late feedback
+    fireEvent.click(
+      within(screen.getByRole('table')).getByRole('button', { name: 'Browser Sync for Fresh Portal' }),
+    );
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/DEMO MODE/i)).toBeInTheDocument();
+    });
+    await act(async () => {
+      resolveSend();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Requested guided browser sync for Fresh Portal in chat/i)).not.toBeInTheDocument();
   });
 });
