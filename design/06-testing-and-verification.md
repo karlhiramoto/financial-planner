@@ -52,6 +52,10 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Google Sheets bootstrap `_clean_number` & `_infer_sheet_eu_locale` unit tests (EU/US/accounting/percentage/scientific/`US$`/NBSP/NNBSP formats, multi-dot & Euro-tagged EU thousands, `-0.0`/overflow/conflicting-sign/sentinel guards) plus end-to-end EU and US sheet import regressions for Net Worth totals, TMOAP holdings, and rebalancing targets.
 - **`tests/test_statement_parsers.py`**
   - OFX/QFX, Schwab/ClickTrade/Vanguard/T. Rowe Price/generic broker CSVs, ClickTrade `.xlsx` OOXML security & parsing, mortgage/HOA/AppFolio/Propertyware CSVs, institution auto-attachment, and `needs_review` fallback.
+- **`tests/test_bounded_statement_reads.py`**
+  - Shared `read_bounded_text` hardening (`S_ISREG`, `fstat`, `read(limit + 1)` TOCTOU/growing-file guard, exact byte/UTF-8 boundaries, universal newlines, directory/FIFO rejection, invalid caps), delegation across OFX/QFX/broker/Guideline/property CSV parsers, and zero-PII size-cap notices in `needs_review` previews.
+- **`tests/test_parser_common.py`**
+  - AST-verified leaf-module invariant for `statement_parsers/_common.py` (zero sibling-parser or connector imports), explicit compatibility re-export identity in `broker_csv_ofx.py`, and direct `_common` import provenance across `guideline.py`, `mortgage_tax_pdf.py`, `property_statements.py`, and `clicktrade_xlsx.py`.
 - **`tests/test_display_currency_validation.py`**
   - Display-currency validation parity across all 5 display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`: exact `ValueError` message on unsupported values, padded/lowercase normalization, `""`/`"   "`/`None` → `USD`, pre-snapshot rejection on `persist_snapshot=True`) and MCP-level strict vs. dashboard/real-estate clamping & `profile.base_currency` preservation.
 - **`tests/test_tax_planner.py`**
