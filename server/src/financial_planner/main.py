@@ -2354,6 +2354,7 @@ def create_server(
     @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
     def get_connections_status(country: str | None = None) -> dict[str, Any]:
         """List configured financial institutions, linked Google Drive folders, freshness, and consent status."""
+        runtime.reload_live_profile_if_changed()
         return _build_connections_payload(country=country)
 
     @mcp.tool(name="sync_sources", title="Sync Financial Sources (On-Demand)")
@@ -2364,9 +2365,8 @@ def create_server(
         skip_vpn_check: bool = False,
     ) -> dict[str, Any]:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
-        # Reload before taking the lifecycle lock so the orchestrator sees current country groups.
-        runtime.reload_live_profile_if_changed()
         with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
             runtime._active_sync_count += 1
             mode_demo = runtime.demo
             start_epoch = runtime._restore_epoch[mode_demo]
@@ -3882,10 +3882,12 @@ def create_server(
                     f"institutions still exist ({', '.join(other_plaid[:5])}). Uncheck 'Also delete credentials' "
                     "or remove those institutions first."
                 )
-        if delete_credentials and clean_id == "gdrive_oauth" and runtime.profile.gdrive_folders:
-            raise ValueError(
-                "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
-            )
+        if delete_credentials and clean_id == "gdrive_oauth":
+            runtime.reload_live_profile_if_changed()
+            if runtime.profile.gdrive_folders:
+                raise ValueError(
+                    "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
+                )
 
         # M7: Clear per-institution session_id BEFORE committing DB deletion so re-creating the slug
         # never silently inherits an old session (and track honestly whether session cleanup succeeded).
@@ -3940,6 +3942,7 @@ def create_server(
         currency: str | None = None,
     ) -> dict[str, Any]:
         """Update sync-safe account nickname, classification, institution, or net-worth inclusion from the UI."""
+        runtime.reload_live_profile_if_changed()
         if include_in_net_worth is not None and not isinstance(include_in_net_worth, bool):
             raise ValueError("include_in_net_worth must be a boolean.")
         if not isinstance(reset_overrides, bool):
@@ -5108,6 +5111,7 @@ def create_server(
         *,
         persist_snapshot: bool = False,
     ) -> dict[str, Any]:
+        runtime.reload_live_profile_if_changed()
         req_ccy = (currency or runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
         return {
