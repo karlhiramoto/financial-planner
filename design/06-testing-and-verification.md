@@ -40,6 +40,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - In-process FastMCP protocol verification across all model-facing and `visibility: ["app"]` tools, live `profile.yaml` reload, `demo` vs. `live` isolation, automatic price unblocking on ingestion/bootstrap, and single-file CSP bundle compliance.
 - **`tests/test_analyst.py`**
   - Golden vector tests for TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta/Correlation, blended `60/40` & custom benchmarks, and Portfolio X-Ray.
+- **`tests/test_account_type_mapping.py`**
+  - Cross-connector 401(k) / IRA / Roth account-type classification parity.
 - **`tests/test_broker_connectors.py`**
   - `ReadOnlyMcpClient` double read-only gate, IBKR Flex XML & MCP, Schwab GET-only API & MCP, shared `asset_classification.py` taxonomy & provenance, and token redaction.
 - **`tests/test_robinhood_oauth_sync.py`**

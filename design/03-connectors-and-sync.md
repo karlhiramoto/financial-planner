@@ -123,6 +123,13 @@ All broker connectors (`ibkr.py`, `robinhood.py`, `schwab.py`, `plaid.py`, `simp
      - `sheets_bootstrap.py`: `import_tmoap_holdings_json` sets `source_category=extract_explicit_source_category(cat)` and routes generic `raw_cls` labels via `extract_generic_raw_asset_class()` through `infer_asset_category(...)`.
      - Before persistence, `LedgerRepository.upsert_holding()` checks `ticker_categories` first (preserving user or `Setup`-tab overrides) and preserves existing `raw_asset_class`/`source_category` via `COALESCE(...)` across syncs and daily `market_data` refreshes.
 
+### 3.6 Cross-Connector Account-Type Parity
+
+- Every connector account-type mapper (IBKR, Robinhood, Schwab API & CSV labels, SimpleFIN, Plaid) maps 401(k) plans (`401k`, `401(k)`, `Solo 401k`) to the canonical `AccountType.K401` (`"401k"`, `tax_deferred`).
+- Roth markers win first (`roth_ira`, `tax_free`), then 401(k), then generic IRA/SEP/SIMPLE/403(b)/457(b)/retirement markers (`traditional_ira`, `tax_deferred`).
+- Bare digit runs inside masked account names (e.g. `...4012`) never trigger 401(k) classification.
+- User-locked classifications (`account_type_locked = 1`) are never overwritten by a re-sync.
+
 ## 4. Open Banking & Credit Card Connectors
 
 ### 4.1 European PSD2 / XS2A (`connectors/enable_banking.py`)

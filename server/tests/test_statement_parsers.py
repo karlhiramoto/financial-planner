@@ -874,7 +874,7 @@ def test_pr19_loop1_regressions_filename_dates_underscore_masking_placeholder_pr
     # "2026 401k ...777" preserved as traditional_ira / tax_deferred with tail 777 (not mangled to 6401)
     assert "schwab_2026_401k_777" in accounts
     assert "schwab_6401" not in accounts
-    assert accounts["schwab_2026_401k_777"]["account_type"] == "traditional_ira"
+    assert accounts["schwab_2026_401k_777"]["account_type"] == "401k"
     assert accounts["schwab_2026_401k_777"]["tax_bucket"] == "tax_deferred"
 
     # Non-trailing -800 rejected as tail

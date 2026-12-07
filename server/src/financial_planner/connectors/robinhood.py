@@ -705,7 +705,9 @@ def _map_robinhood_account_type(raw_type: str | None, raw_name: str | None = Non
         return "credit_card", "debt"
     if "roth" in combined:
         return "roth_ira", "tax_free"
-    if "ira" in combined or "retirement" in combined or "401" in combined:
+    if re.search(r"\b401\s*\(?k\)?(?![a-z0-9])", combined):
+        return "401k", "tax_deferred"
+    if "ira" in combined or "retirement" in combined:
         return "traditional_ira", "tax_deferred"
     if "saving" in combined:
         return "savings", "cash"
