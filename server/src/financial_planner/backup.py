@@ -34,7 +34,7 @@ import threading
 import zipfile
 import zlib
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 from typing import Any, Literal
@@ -186,7 +186,9 @@ ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
 # System-managed non-secret config keys persisted by connectors in `institutions.config_json`
 # during normal operation (allowed in full database backups, never secrets).
 EXPORTABLE_SYSTEM_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
-    "plaid": frozenset({"plaid_item_id", "plaid_institution_name", "transactions_cursor"}),
+    "plaid": frozenset(
+        {"plaid_item_id", "plaid_institution_name", "transactions_cursor", "pending_residual_cash_reconcile"}
+    ),
     "schwab_api": frozenset({"tx_lookback_days"}),
     "teller": frozenset({"tx_count"}),
 }
@@ -194,7 +196,7 @@ EXPORTABLE_SYSTEM_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
 # Ledger-coupled incremental sync keys stripped on `connections_config` export and
 # `connections_only` import so a fresh computer starts a clean initial sync.
 LEDGER_COUPLED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
-    "plaid": frozenset({"transactions_cursor", "plaid_item_id"}),
+    "plaid": frozenset({"transactions_cursor", "plaid_item_id", "pending_residual_cash_reconcile"}),
 }
 
 BUILT_IN_INSTITUTION_IDS = frozenset({"market_data_global"})
@@ -604,6 +606,47 @@ def validate_and_sanitize_institution(
         if len(sv) > MAX_TRANSACTIONS_CURSOR_LEN or BACKUP_CONTROL_CHAR_RE.search(sv):
             raise ValueError(f"Invalid transactions_cursor for institution '{inst_id}'.")
         cleaned_cfg["transactions_cursor"] = sv
+    if "pending_residual_cash_reconcile" in cleaned_cfg:
+        raw_pr = cleaned_cfg["pending_residual_cash_reconcile"]
+        if not isinstance(raw_pr, dict) or len(raw_pr) > 100:
+            raise ValueError(f"Invalid pending_residual_cash_reconcile for institution '{inst_id}'.")
+        clean_pr: dict[str, dict[str, Any]] = {}
+        for k_acct, v_entry in raw_pr.items():
+            if not isinstance(k_acct, str) or not isinstance(v_entry, dict):
+                raise ValueError(f"Invalid pending_residual_cash_reconcile entry for institution '{inst_id}'.")
+            acct_k = k_acct.strip()
+            if (
+                not acct_k
+                or len(acct_k) > 128
+                or BACKUP_CONTROL_CHAR_RE.search(acct_k)
+                or not (set(v_entry.keys()) <= {"as_of_date", "tickers"})
+            ):
+                raise ValueError(f"Invalid pending_residual_cash_reconcile entry for institution '{inst_id}'.")
+            raw_as_of = v_entry.get("as_of_date")
+            raw_tickers = v_entry.get("tickers")
+            if (
+                not isinstance(raw_as_of, str)
+                or len(raw_as_of.strip()) != 10
+                or BACKUP_CONTROL_CHAR_RE.search(raw_as_of)
+                or not isinstance(raw_tickers, list)
+                or not (1 <= len(raw_tickers) <= 200)
+            ):
+                raise ValueError(f"Invalid pending_residual_cash_reconcile payload for institution '{inst_id}'.")
+            as_of = raw_as_of.strip()
+            try:
+                date.fromisoformat(as_of)
+            except ValueError as exc:
+                raise ValueError(f"Invalid pending_residual_cash_reconcile date for institution '{inst_id}'.") from exc
+            clean_tickers: list[str] = []
+            for tk in raw_tickers:
+                if not isinstance(tk, str):
+                    raise ValueError(f"Invalid pending_residual_cash_reconcile ticker for institution '{inst_id}'.")
+                tks = tk.strip()
+                if not tks or len(tks) > 64 or BACKUP_CONTROL_CHAR_RE.search(tks):
+                    raise ValueError(f"Invalid pending_residual_cash_reconcile ticker for institution '{inst_id}'.")
+                clean_tickers.append(tks)
+            clean_pr[acct_k] = {"as_of_date": as_of, "tickers": clean_tickers}
+        cleaned_cfg["pending_residual_cash_reconcile"] = clean_pr
 
     sanitized = {
         "id": inst_id,
@@ -1858,6 +1901,7 @@ def _reset_plaid_item_sync_state(repo: LedgerRepository, institution_id: str) ->
         cfg.pop("transactions_cursor", None)
         cfg.pop("plaid_item_id", None)
         cfg.pop("plaid_institution_name", None)
+        cfg.pop("pending_residual_cash_reconcile", None)
         conn.execute(
             """
             UPDATE institutions
@@ -3024,6 +3068,7 @@ def import_backup_source(
                                     merged_cfg.pop("transactions_cursor", None)
                                     merged_cfg.pop("plaid_item_id", None)
                                     merged_cfg.pop("plaid_institution_name", None)
+                                    merged_cfg.pop("pending_residual_cash_reconcile", None)
 
                             # Re-validate merged config against full institution validator.
                             revalidated, _ = validate_and_sanitize_institution(

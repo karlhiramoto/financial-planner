@@ -951,6 +951,9 @@ async def test_pr33_review_regressions_valuation_currency_dates_lifecycle_and_ca
     assert not is_market_quoteable_holding({"normalized_ticker": "PLAID_1a2b3c4d"})
     assert not is_market_quoteable_holding({"normalized_ticker": "../../v1/admin?x=1"})
     assert not is_market_quoteable_holding({"normalized_ticker": "AAPL#frag"})
+    # Valid Yahoo NSE/BSE symbols containing '&' MUST remain quoteable
+    assert is_market_quoteable_holding({"normalized_ticker": "M&M.NS"})
+    assert is_market_quoteable_holding({"normalized_ticker": "M&MFIN.NS"})
     assert not is_unpriced_holding({"normalized_ticker": "VTI", "quantity": 10.0, "market_price_local": 0.0, "market_value_local": 5000.0})
     assert not is_unpriced_holding({"normalized_ticker": "VTI", "quantity": "bad", "market_price_local": 0.0, "market_value_local": 0.0})
 
@@ -1024,7 +1027,7 @@ async def test_pr33_review_regressions_valuation_currency_dates_lifecycle_and_ca
     hist_unp = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "hist_acc"]
     res_hist = await md_hist.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=hist_unp)
     assert hist_calls == []
-    assert any("older than" in w for w in res_hist.warnings)
+    assert any("outside the live spot quote window" in w for w in res_hist.warnings)
     hist_row = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "hist_acc"][0]
     assert hist_row["as_of_date"] == old_2025
     assert hist_row["market_price_local"] == 0.0
@@ -1229,6 +1232,112 @@ async def test_pr33_review_regressions_valuation_currency_dates_lifecycle_and_ca
     assert res_demo["overall_status"] == "ok"
     assert [r["institution_id"] for r in res_demo["results"]] == ["mid_broker"]
     assert any("demo mode offline fallback" in w for w in res_demo["results"][0]["warnings"])
+
+    # 11. PR #36 review regressions:
+    # (a) Out-of-window (>7d) holdings in resolve_unpriced_holdings skip live Yahoo quotes BUT STILL flow to
+    #     max_as_of_date-bounded offline fallback (matching disabled/offline mode parity)!
+    repo.upsert_account({"id": "hist_prior_acc", "institution_id": "robinhood", "name": "Hist Prior", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "hist_prior_acc", "as_of_date": "2024-12-31", "ticker": "MSFT", "normalized_ticker": "MSFT",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 3.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+    )
+    hist_prior_calls: list[str] = []
+    md_hist_prior = MarketDataConnector(price_fetcher=lambda s: hist_prior_calls.append(s) or 999.0)
+    hp_unp = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "hist_prior_acc"]
+    res_hp = await md_hist_prior.resolve_unpriced_holdings({"id": "market_data_global"}, repo, unpriced_holdings=hp_unp)
+    assert hist_prior_calls == []  # Zero live Yahoo spot calls for 2024-12-31
+    assert res_hp.holdings_updated == 1
+    assert all("Yahoo quote unavailable" not in w for w in res_hp.warnings)
+    assert any("outside live spot window" in w for w in res_hp.warnings)
+    hp_after = [h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "hist_prior_acc"][0]
+    assert hp_after["as_of_date"] == "2024-12-31"
+    # Picks 2022-01-01 price (250.0), NEVER today's 450.0/499.0 and NEVER stuck at $0.00!
+    assert hp_after["market_price_local"] == pytest.approx(250.0)
+    assert hp_after["market_value_local"] == pytest.approx(750.0)
+
+    # (b) Bounded snapshot cache in apply_last_known_price_fallback builds snapshot_known_holding_prices(max_as_of_date=...)
+    #     at most ONCE per distinct date across a multi-row batch!
+    repo.upsert_account({"id": "batch_hist_acc", "institution_id": "robinhood", "name": "Batch Hist", "account_type": "taxable", "currency": "USD"})
+    batch_rows = [
+        {
+            "account_id": "batch_hist_acc", "as_of_date": "2024-12-31", "ticker": t, "normalized_ticker": t,
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 0.0, "market_value_local": 0.0, "market_value_usd": 0.0, "market_value_eur": 0.0, "source": "csv_statement",
+        }
+        for t in ("MSFT", "DRIPX")
+    ]
+    for br in batch_rows:
+        repo.upsert_holding(br)
+    bounded_calls: list[str] = []
+    orig_snapshot = repo.snapshot_known_holding_prices
+
+    def _counting_snapshot(*, max_as_of_date: str | None = None, conn: object = None) -> object:
+        if max_as_of_date is not None:
+            bounded_calls.append(max_as_of_date)
+        return orig_snapshot(max_as_of_date=max_as_of_date, conn=conn)  # type: ignore[arg-type]
+
+    repo.snapshot_known_holding_prices = _counting_snapshot  # type: ignore[method-assign]
+    try:
+        apply_last_known_price_fallback(repo, batch_rows, reason="batch test")
+    finally:
+        repo.snapshot_known_holding_prices = orig_snapshot  # type: ignore[method-assign]
+    assert bounded_calls == ["2025-01-01"]
+
+    # (c) Non-finite FX overflow during MarketDataConnector.sync() carry-forward preserves the sibling row
+    #     instead of dropping it (anti-tautology: mv_local=1e307 is finite, mv_eur=1e307/1e-2=inf hits the post-FX guard!)
+    repo.upsert_account({"id": "ovf_acc", "institution_id": "robinhood", "name": "Ovf Acc", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "ovf_acc", "as_of_date": yesterday_str, "ticker": "VOO", "normalized_ticker": "VOO",
+            "asset_category": "S&P 500", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 500.0, "market_value_local": 500.0, "market_value_usd": 500.0, "market_value_eur": 454.55, "source": "csv_statement",
+        }
+    )
+    repo.upsert_holding(
+        {
+            "account_id": "ovf_acc", "as_of_date": yesterday_str, "ticker": "BIGQ", "normalized_ticker": "BIGQ",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1e307,
+            "market_price_local": 10.0, "market_value_local": 100.0, "market_value_usd": 100.0, "market_value_eur": 90.91, "source": "csv_statement",
+        }
+    )
+    # BIGQ quote 1.0 -> mv_local = 1e307 (finite!), EURUSD=X = 1e-2 -> mv_eur = 1e309 = inf -> triggers post-FX carry-forward guard!
+    md_ovf = MarketDataConnector(
+        benchmarks=[],
+        price_fetcher=lambda s: {"VOO": 510.0, "BIGQ": 1.0, "EURUSD=X": 1e-2}.get(s),
+    )
+    res_ovf = await md_ovf.sync({"id": "market_data_global"}, repo)
+    ovf_latest = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=False) if h["account_id"] == "ovf_acc"}
+    assert "BIGQ" in ovf_latest  # Sibling MUST NOT vanish on FX overflow!
+    assert ovf_latest["BIGQ"]["as_of_date"] == today_str
+    assert ovf_latest["BIGQ"]["market_value_local"] == pytest.approx(100.0)
+    assert any("during carry-forward; retained prior finite values" in w for w in res_ovf.warnings)
+    # Confirm BIGQ did not increment holdings_updated (only VOO in ovf_acc + other non-overflow quotes did)
+    ovf_only_repo = LedgerRepository(tmp_path / "ovf_only.db")
+    ovf_only_repo.upsert_institution({"id": "market_data_global", "name": "Market", "connector_type": "market_data", "country_group": "GLOBAL"})
+    ovf_only_repo.upsert_account({"id": "ovf1", "institution_id": "market_data_global", "name": "Ovf1", "account_type": "taxable", "currency": "USD"})
+    ovf_only_repo.upsert_holding(
+        {
+            "account_id": "ovf1", "as_of_date": yesterday_str, "ticker": "VOO", "normalized_ticker": "VOO",
+            "asset_category": "S&P 500", "currency": "USD", "quantity": 1.0,
+            "market_price_local": 500.0, "market_value_local": 500.0, "market_value_usd": 500.0, "market_value_eur": 454.55, "source": "csv_statement",
+        }
+    )
+    ovf_only_repo.upsert_holding(
+        {
+            "account_id": "ovf1", "as_of_date": yesterday_str, "ticker": "BIGQ", "normalized_ticker": "BIGQ",
+            "asset_category": "Single Stock", "currency": "USD", "quantity": 1e307,
+            "market_price_local": 10.0, "market_value_local": 100.0, "market_value_usd": 100.0, "market_value_eur": 90.91, "source": "csv_statement",
+        }
+    )
+    res_ovf_iso = await md_ovf.sync({"id": "market_data_global"}, ovf_only_repo)
+    assert res_ovf_iso.holdings_updated == 1
+    assert any("during carry-forward; retained prior finite values" in w for w in res_ovf_iso.warnings)
+    ovf_iso_latest = {h["normalized_ticker"]: h for h in ovf_only_repo.list_latest_holdings(primary_only=False)}
+    assert set(ovf_iso_latest.keys()) == {"VOO", "BIGQ"}
+    assert ovf_iso_latest["BIGQ"]["market_value_local"] == pytest.approx(100.0)
 
 
 

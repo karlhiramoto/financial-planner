@@ -35,6 +35,7 @@ Living, domain-specific review checklist used by both local pre-commit specialis
 - [ ] **Primary vs. rental isolation:** Primary residence equity and costs are strictly excluded from rental NOI, Cap Rate, Cash-on-Equity ROE, and DSCR.
 - [ ] **Sign & lot conventions:** Liabilities, withdrawals, withholding taxes, same-day reversal/rebooking pairs, and contract-scaled instruments (options/bonds vs. bond ETFs) use consistent signs and carry-forward-safe prices.
 - [ ] **Numerical & payload safety:** Zero `NaN`/`Infinity` leaks (`allow_nan=False`), `open_financial_dashboard` payload `< 200 KB`, `app_get_dashboard_state` payload `< 1 MiB`, and model-facing lists bounded (e.g., `holdings_limit_per_account`).
+- [ ] **Fallback parity & residual-cash reconciliation:** Skipping live spot quotes on out-of-window/unquoteable holdings must still route them through bounded offline fallback (consistent with disabled/offline mode), and double-count guards must adjust inferred residual cash strictly by the newly priced delta rather than zeroing real uninvested cash.
 
 ## 5. MCP Contracts, UI / CSP & Documentation Sync
 

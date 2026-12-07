@@ -613,10 +613,15 @@ class AppRuntime:
                     )
                 else:
                     md_res = await md_connector.sync(md_inst, repo, force=True)
+                    still_unpriced_keys = {
+                        (str(h["account_id"]), str(h["normalized_ticker"]))
+                        for h in target_unpriced
+                    }
                     still_unpriced = [
                         h
                         for h in repo.list_latest_holdings(primary_only=False)
-                        if is_unpriced_holding(h) and _is_in_scope(h)
+                        if is_unpriced_holding(h)
+                        and (str(h["account_id"]), str(h["normalized_ticker"])) in still_unpriced_keys
                     ]
                     if still_unpriced:
                         fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
@@ -649,13 +654,13 @@ class AppRuntime:
                 # Re-query SQLite so holdings already priced before the exception are never overwritten
                 # with stale fallback prices from the pre-call `target_unpriced` list.
                 target_keys = {
-                    (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
+                    (str(h["account_id"]), str(h["normalized_ticker"]))
                     for h in target_unpriced
                 }
                 still_unpriced_after_crash = [
                     h
                     for h in repo.list_latest_holdings(primary_only=False)
-                    if (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"])) in target_keys
+                    if (str(h["account_id"]), str(h["normalized_ticker"])) in target_keys
                     and is_unpriced_holding(h)
                 ]
                 fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
@@ -3694,6 +3699,7 @@ def create_server(
                         cleaned_cfg.pop("transactions_cursor", None)
                         cleaned_cfg.pop("plaid_item_id", None)
                         cleaned_cfg.pop("plaid_institution_name", None)
+                        cleaned_cfg.pop("pending_residual_cash_reconcile", None)
             for url_key in ("mcp_url", "base_url", "api_base_url", "oauth_token_url", "redirect_url"):
                 if cleaned_cfg.get(url_key):
                     if connector_type == "enable_banking" and url_key == "api_base_url":
@@ -4509,6 +4515,7 @@ def create_server(
                     if item_changed:
                         latest_cfg.pop("transactions_cursor", None)
                         latest_cfg.pop("plaid_institution_name", None)
+                        latest_cfg.pop("pending_residual_cash_reconcile", None)
                     if inferred_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
                         latest_cfg.pop("api_base_url", None)
                     conn.execute(
@@ -4633,6 +4640,7 @@ def create_server(
                     latest_cfg.pop("plaid_institution_name", None)
                 if item_changed:
                     latest_cfg.pop("transactions_cursor", None)
+                    latest_cfg.pop("pending_residual_cash_reconcile", None)
                 if pending_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
                     latest_cfg.pop("api_base_url", None)
                 conn.execute(
