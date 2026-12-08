@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from fastmcp import FastMCP
 
-from financial_planner import backup, main
+from financial_planner import backup
 from financial_planner.connectors.statement_parsers import (
     _common,
     appfolio_pdf,
@@ -25,6 +25,7 @@ from financial_planner.connectors.statement_parsers import (
 from financial_planner.db import repository
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.main import AppRuntime
+from financial_planner.tools import dashboard as dashboard_tools
 from financial_planner.tools import institutions as institutions_tools
 from financial_planner.tools import real_estate as real_estate_tools
 from financial_planner.util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES
@@ -38,7 +39,7 @@ from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, PII_LONG_DIGITS
         pytest.param(broker_csv_ofx, "_CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="broker_csv_ofx-control-char"),
         pytest.param(backup, "BACKUP_CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="backup-control-char"),
         pytest.param(repository, "_CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="repository-control-char"),
-        pytest.param(main, "CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="main-control-char"),
+        pytest.param(dashboard_tools, "CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="dashboard-tools-control-char"),
         pytest.param(property_statements, "_PII_SSN_RE", SSN_RE, id="property_statements-ssn"),
         pytest.param(property_statements, "_PII_EIN_RE", EIN_RE, id="property_statements-ein"),
         pytest.param(property_statements, "_PII_LONG_DIGITS_RE", PII_LONG_DIGITS_RE, id="property_statements-long-digits"),
@@ -68,7 +69,12 @@ from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, PII_LONG_DIGITS
             id="institutions-tools-display-currencies",
         ),
         pytest.param(repository, "DEFAULT_FX_USD_PER_EUR", DEFAULT_FX_USD_PER_EUR, id="repository-default-fx"),
-        pytest.param(main, "SUPPORTED_DISPLAY_CURRENCIES", SUPPORTED_DISPLAY_CURRENCIES, id="main-display-currencies"),
+        pytest.param(
+            dashboard_tools,
+            "SUPPORTED_DISPLAY_CURRENCIES",
+            SUPPORTED_DISPLAY_CURRENCIES,
+            id="dashboard-tools-display-currencies",
+        ),
     ],
 )
 def test_core_modules_use_shared_util_helpers(module: object, attr: str, expected: object) -> None:

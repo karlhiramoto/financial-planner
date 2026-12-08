@@ -8,6 +8,8 @@ third-party packages or other `financial_planner` modules, or the split reintrod
 `runtime.py` (`AppRuntime` and the data-dir helpers) may import connectors and storage layers but never
 `main`, `tools` or `harness`; `main.py` re-exports its public names. `pending_auth.py` (the generic
 `PendingAuthStore` behind `runtime.py`'s Enable Banking/Robinhood/Plaid sessions) is stdlib-only.
+`connections_payload.py` (the connections status builder shared via `ToolContext`) sits at the
+same layer as `runtime.py`: importing it never loads `main`, `tools` or `harness`.
 """
 
 from __future__ import annotations
@@ -272,6 +274,12 @@ def test_runtime_never_imports_main_tools_or_harness() -> None:
     assert _forbidden_runtime_imports((PKG_DIR / "runtime.py").read_text(encoding="utf-8")) == []
 
 
+def test_connections_payload_never_imports_main_or_harness() -> None:
+    """Its only `.tools` import is type-only (`TYPE_CHECKING`); the isolated probe below covers runtime loading."""
+    source = (PKG_DIR / "connections_payload.py").read_text(encoding="utf-8")
+    assert [v for v in _forbidden_runtime_imports(source) if v != "from .tools import ConnectionsPayloadBuilder"] == []
+
+
 @pytest.mark.parametrize(
     "bad_source",
     [
@@ -291,12 +299,13 @@ def test_runtime_import_guard_catches_forbidden_imports(bad_source: str) -> None
     assert _forbidden_runtime_imports(bad_source), f"Guard missed forbidden import: {bad_source!r}"
 
 
-def test_runtime_has_no_transitive_main_tools_or_harness_import() -> None:
-    """Fresh isolated interpreter check: importing `runtime` never loads `main`, `tools`, or `harness`."""
+@pytest.mark.parametrize("module_name", ["runtime", "connections_payload"])
+def test_runtime_has_no_transitive_main_tools_or_harness_import(module_name: str) -> None:
+    """Fresh isolated interpreter check: importing `runtime` / `connections_payload` never loads `main`, `tools`, or `harness`."""
     probe = (
         "import json, sys; "
         "sys.path.insert(0, sys.argv[1]); "
-        "import financial_planner.runtime; "
+        f"import financial_planner.{module_name}; "
         "forbidden = {'main', 'tools', 'harness'}; "
         "found = sorted(m for m in sys.modules if m.startswith('financial_planner.') and m.split('.')[1] in forbidden); "
         "print(json.dumps(found))"
