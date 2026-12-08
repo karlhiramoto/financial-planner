@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -96,7 +96,7 @@ def _read_profile_bytes(data_dir: Path) -> bytes | None:
 _T = TypeVar("_T")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class SyncLease:
     """Mode, restore epoch, repository and orchestrator pinned when a sync lease was taken."""
 
@@ -105,13 +105,17 @@ class SyncLease:
     start_epoch: int
     repo: LedgerRepository
     orchestrator: SyncOrchestrator
+    _released: bool = field(default=False, init=False, repr=False)
 
     def run_if_current(self, action: Callable[[], _T]) -> _T | None:
-        """Run `action` under the lifecycle lock only if no restore/reset bumped this mode's epoch.
+        """Run `action` under the lifecycle lock only while held and this mode's epoch is unchanged.
 
         Returns `action()`'s result, or `None` (without calling it) when the lease is stale.
+        Raises `RuntimeError` if invoked after the `with runtime.sync_lease():` block has exited.
         """
         with self.runtime._lifecycle_lock:
+            if self._released:
+                raise RuntimeError("SyncLease has already been released.")
             if self.runtime._restore_epoch[self.demo] == self.start_epoch:
                 return action()
         return None
@@ -455,6 +459,7 @@ class AppRuntime:
             yield lease
         finally:
             with self._lifecycle_lock:
+                object.__setattr__(lease, "_released", True)
                 self._active_sync_count = max(0, self._active_sync_count - 1)
 
     @property

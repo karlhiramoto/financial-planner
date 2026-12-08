@@ -75,7 +75,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_tool_registry_snapshot.py`** (temporary, removed at the end of the Phase 5 `main.py` split)
   - Compares every registered tool (name, title, description, input/output schema, annotations, meta) and resource across `HOST_MODES` (live and demo modes) with `tests/golden/mcp_tool_registry.json`; regenerate with `FP_UPDATE_TOOL_SNAPSHOT=1` after an intentional tool change.
 - **`tests/test_sync_lease.py`**
-  - `AppRuntime.sync_lease()` blocks lifecycle operations while held and always releases (normal exit, exception, task cancellation, failed profile reload), stacks across overlapping leases, pins mode/repository/orchestrator, honours `reload_profile`, and `SyncLease.run_if_current` runs only while this mode's restore epoch is unchanged.
+  - `AppRuntime.sync_lease()` blocks lifecycle operations while held and always releases (normal exit, exception, task cancellation, failed profile reload, failed orchestrator build), stacks across overlapping leases, pins live/demo mode, non-zero epochs, repository and orchestrator, honours `reload_profile`, runs `SyncLease.run_if_current` under `_lifecycle_lock` only while held and current, and confirms all 4 write-heavy MCP tools acquire the lease with the expected `reload_profile` flag.
 - **`tests/test_tax_planner.py`**
   - Golden Vector #4 (US IRS §1091 ±30d + IRA/Roth permanent wash-sale risk, Spain ±2-month rule), swap-pair category parity, `simulate_tax_plan` (Roth ladder, gain harvesting, FBAR/PFIC/Modelo 720), and `1099`/`1098`/mortgage PDF parsing.
 - **`tests/test_banking_and_spending.py`**
