@@ -36,7 +36,7 @@ It pairs a local Python MCP server + SQLite ledger with an interactive **Antigra
 
 ### 1. Setup (New Install) or Rebuild After `git pull`
 
-Run the cross-platform root rebuild script (Windows, macOS, and Linux; requires Python 3.10+, `uv`, and Node.js 20+):
+Run the cross-platform root rebuild script (Windows, macOS, and Linux; requires Python 3.10+, `uv`, and Node.js 22+):
 
 ```bash
 # Windows / macOS / Linux (new install or right after `git pull`)
@@ -126,4 +126,4 @@ This software provides personal financial analytics and modeling for educational
 
 ## License
 
-[MIT](./LICENSE)
+Copyright 2026 Karl Hiramoto. Licensed under the [Apache License, Version 2.0](./LICENSE).

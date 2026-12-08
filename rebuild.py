@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     WhichFunc = Callable[[str], str | None]
 
 MIN_PYTHON = (3, 10)
-MIN_NODE_MAJOR = 20
+MIN_NODE_MAJOR = 22
 
 UI_BUNDLE_REL = Path("server") / "src" / "financial_planner" / "ui_dist" / "dashboard.html"
 UI_BUNDLE_SOFT_LIMIT_BYTES = 2 * 1024 * 1024
@@ -260,14 +260,14 @@ def _install_hint(tool: str, platform_name: str) -> str:
             "linux": "curl -LsSf https://astral.sh/uv/install.sh | sh",
         },
         "node": {
-            "windows": "winget install OpenJS.NodeJS.LTS  (or download Node.js 20+ LTS from https://nodejs.org/)",
-            "macos": "brew install node@22  (or download Node.js 20+ LTS from https://nodejs.org/)",
-            "linux": "Install Node.js 20+ LTS via nvm, NodeSource, or your distro package manager (https://nodejs.org/)",
+            "windows": "winget install OpenJS.NodeJS.LTS  (or download Node.js 22+ LTS from https://nodejs.org/)",
+            "macos": "brew install node@22  (or download Node.js 22+ LTS from https://nodejs.org/)",
+            "linux": "Install Node.js 22+ LTS via nvm, NodeSource, or your distro package manager (https://nodejs.org/)",
         },
         "npm": {
-            "windows": "npm ships with Node.js -- reinstall Node.js 20+ LTS (winget install OpenJS.NodeJS.LTS)",
+            "windows": "npm ships with Node.js -- reinstall Node.js 22+ LTS (winget install OpenJS.NodeJS.LTS)",
             "macos": "npm ships with Node.js -- run `brew install node@22` or install from https://nodejs.org/",
-            "linux": "Install npm alongside Node.js 20+ LTS (e.g., `sudo apt install nodejs npm` or use nvm)",
+            "linux": "Install npm alongside Node.js 22+ LTS (e.g., `sudo apt install nodejs npm` or use nvm)",
         },
         "git": {
             "windows": "winget install Git.Git",

@@ -152,7 +152,7 @@ def test_check_toolchains_reports_os_specific_missing_prereqs_and_python_path_wa
     joined = "\n".join(errors)
     assert "Python 3.10+" in joined
     assert expected_uv_hint in joined
-    assert "Node.js 20+" in joined
+    assert "Node.js 22+" in joined
     assert "`npm`" in joined
     assert "`npx`" in joined
     assert "`git`" in joined
@@ -203,7 +203,7 @@ def test_check_toolchains_probes_only_needed_tools_catches_git_stub_and_old_pyth
     assert any("xcode-select --install" in e for e in errors_git)
     assert any("`npx`" in e for e in errors_git)
 
-    # 3. Node < 20 fails; Node >= 20 passes cleanly
+    # 3. Node < 22 fails; Node >= 22 passes cleanly
     _, errors_old_node, _ = rebuild.check_toolchains(
         repo,
         need_server=True,
@@ -212,10 +212,10 @@ def test_check_toolchains_probes_only_needed_tools_catches_git_stub_and_old_pyth
         need_npx=False,
         platform_name="linux",
         which=_fake_which_factory(bins),
-        runner=_version_runner({"uv": "uv 0.13.7", "node": "v18.20.4", "npm": "10.8.0", "python": "Python 3.11.5"}),
+        runner=_version_runner({"uv": "uv 0.13.7", "node": "v20.19.0", "npm": "10.8.0", "python": "Python 3.11.5"}),
         python_version=(3, 11, 5),
     )
-    assert any("Node.js 20+ is required, but found v18.20.4" in e for e in errors_old_node)
+    assert any("Node.js 22+ is required, but found v20.19.0" in e for e in errors_old_node)
 
     info_ok, errors_ok, warnings_ok = rebuild.check_toolchains(
         repo,
