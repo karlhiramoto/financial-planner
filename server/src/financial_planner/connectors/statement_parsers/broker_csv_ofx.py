@@ -1100,8 +1100,6 @@ _EXPLICIT_CATEGORY_SPANISH_GENERIC: frozenset[str] = frozenset(
 )
 
 
-
-
 def _classify_clicktrade_raw_asset_class(raw_cat: str | None) -> str:
     """Classify ClickTrade / Saxo instrument type before allocation-bucket inference."""
     raw_str = raw_cat or ""

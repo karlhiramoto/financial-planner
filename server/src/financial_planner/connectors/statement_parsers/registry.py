@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository
+from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from .appfolio_pdf import parse_appfolio_owner_pdf
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
 from .clicktrade_xlsx import parse_clicktrade_xlsx
@@ -68,7 +69,7 @@ def dispatch_statement_parser(
     default_account_id: str | None = None,
     default_property_id: str | None = None,
     portal_id: str | None = None,
-    fx_usd_per_eur: float = 1.10,
+    fx_usd_per_eur: float = DEFAULT_FX_USD_PER_EUR,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Dispatch a downloaded statement file to the highest-confidence deterministic parser."""

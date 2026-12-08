@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
+from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ..asset_classification import infer_asset_category
 from ..market_data import normalize_ticker_for_yahoo
 from ._common import normalize_date_str, parse_number, read_bounded_text
@@ -534,7 +535,7 @@ def parse_guideline_statement_pdf(
     *,
     document_id: int,
     parser_hint: str = "auto",
-    fx_usd_per_eur: float = 1.10,
+    fx_usd_per_eur: float = DEFAULT_FX_USD_PER_EUR,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse a Guideline / Gusto 401(k) statement PDF and split holdings into Pre-Tax & Roth accounts."""
