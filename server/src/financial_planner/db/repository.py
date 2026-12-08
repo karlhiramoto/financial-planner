@@ -14,6 +14,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..util.currency import DEFAULT_FX_USD_PER_EUR
+from ..util.dates import ISO_DATE_RE
+from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 from .enums import (
     BROKER_ACCOUNT_TYPES as BROKER_ACCOUNT_TYPES,
 )
@@ -47,7 +50,6 @@ from .migrations import (
 )
 
 _LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MAX_BULK_TICKER_CATEGORIES = 1000
 MAX_TICKER_LEN = 64
 MAX_TICKER_SOURCE_LEN = 40
@@ -2821,7 +2823,7 @@ class LedgerRepository:
         """Atomically upsert a mortgage, HOA, or direct property ledger entry with deterministic deduplication."""
         prop_id = str(data["property_id"]).strip()
         raw_entry_date = str(data.get("entry_date") or "").strip()
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_entry_date):
+        if not ISO_DATE_RE.match(raw_entry_date):
             raise ValueError(f"entry_date must be YYYY-MM-DD (got {data.get('entry_date')!r}).")
         try:
             date.fromisoformat(raw_entry_date)
@@ -3221,9 +3223,9 @@ class LedgerRepository:
             if inv and float(inv["rate"]) > 0:
                 return 1.0 / float(inv["rate"]), str(inv["as_of_date"])
         if b == "EUR" and q == "USD":
-            return 1.10, "fallback"
+            return DEFAULT_FX_USD_PER_EUR, "fallback"
         if b == "USD" and q == "EUR":
-            return 1.0 / 1.10, "fallback"
+            return 1.0 / DEFAULT_FX_USD_PER_EUR, "fallback"
         return 1.0, "missing"
 
     def convert_to_usd(self, amount_local: float, currency: str) -> tuple[float, str | None]:

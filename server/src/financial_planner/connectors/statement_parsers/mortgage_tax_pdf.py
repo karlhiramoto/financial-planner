@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, normalize_loan_suffix
-from ._common import normalize_date_str, parse_number
+from ...util.currency import DEFAULT_FX_USD_PER_EUR
+from ...util.text import EIN_RE, PII_LONG_DIGITS_RE, SSN_RE
+from ._common import ISO_DATE_RE, normalize_date_str, parse_number
 
 MAX_PDF_PAGES = 25
 MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MiB DoS cap before opening with pdfplumber
@@ -158,9 +160,9 @@ def _sanitize_entity_name(raw: str | None) -> str | None:
         flags=re.IGNORECASE,
     )
     # Strip inline SSN (###-##-####), EIN (##-#######), and bare 7+ digit numbers
-    cleaned = re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "", cleaned)
-    cleaned = re.sub(r"\b\d{2}-\d{7}\b", "", cleaned)
-    cleaned = re.sub(r"\b\d{7,}\b", "", cleaned)
+    cleaned = SSN_RE.sub("", cleaned)
+    cleaned = EIN_RE.sub("", cleaned)
+    cleaned = PII_LONG_DIGITS_RE.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" :-|,")
     return cleaned[:100] if cleaned else None
 
@@ -229,7 +231,7 @@ def _parse_human_date(raw: str | None) -> str | None:
         except ValueError:
             pass
     norm = normalize_date_str(cleaned)
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", norm):
+    if ISO_DATE_RE.match(norm):
         return norm
     return None
 
@@ -812,7 +814,7 @@ def parse_mortgage_or_tax_pdf(
     default_account_id: str | None = None,
     default_property_id: str | None = None,
     portal_id: str | None = None,
-    fx_usd_per_eur: float = 1.10,
+    fx_usd_per_eur: float = DEFAULT_FX_USD_PER_EUR,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Extract text from a local PDF via `pdfplumber` and parse tax (1099/1098) or mortgage statements.

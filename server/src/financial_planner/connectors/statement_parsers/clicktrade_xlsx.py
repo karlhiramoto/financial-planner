@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
+from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ..market_data import normalize_ticker_for_yahoo
 from ._common import (
     _PLACEHOLDER_CELL_VALUES,
@@ -892,7 +893,7 @@ def parse_clicktrade_xlsx(
     *,
     document_id: int,
     default_account_id: str | None = None,
-    fx_usd_per_eur: float = 1.10,
+    fx_usd_per_eur: float = DEFAULT_FX_USD_PER_EUR,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse supported ClickTrade / Saxo `.xlsx` Audit Balance or Transactions workbooks."""

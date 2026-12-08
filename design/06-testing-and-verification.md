@@ -78,6 +78,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Parametrized 9-tabs × USD/EUR payload-budget & schema contract tests plus ASGI verification of `financial_planner.harness` (CSP, Host/CSRF guards, reset modes, offline VPN stub).
 - **`tests/test_util_numbers.py`, `tests/test_util_dates.py`, `tests/test_util_text.py`, `tests/test_util_currency.py`, `tests/test_util_package.py`**
   - Shared `util/` helpers: AST-verified stdlib-only leaf-module invariant (with anti-tautology tests), input-validation and edge-case checks, Hypothesis property tests, and parity checks across every module-private copy they replace.
+- **`tests/test_util_core_adoption.py`**
+  - Parametrized identity and adoption checks across statement parsers, `backup`, `db/repository`, and `main` for shared `util.text` (`CONTROL_CHAR_RE`, `SSN_RE`, `EIN_RE`, `PII_LONG_DIGITS_RE`, `sha256_file`), `util.currency` (`DEFAULT_FX_USD_PER_EUR`, `SUPPORTED_DISPLAY_CURRENCIES`), and `util.dates` (`ISO_DATE_RE`), plus explicit anti-tautology pattern-pinning and match/non-match behavioral checks.
 - **`tests/test_rebuild.py`**
   - Cross-platform `rebuild.py` toolchain probes, repo-confined `--clean`, lock/bundle checks, Antigravity & Claude Code hook smoke checks, safe `plugins.json` registration, `--check-only`, `--dry-run`, and `--pull` guards.
 - **`tests/conftest.py`, `tests/factories.py`, `tests/test_factories.py`**

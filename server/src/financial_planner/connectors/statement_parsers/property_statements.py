@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository
+from ...util.text import EIN_RE as _PII_EIN_RE
+from ...util.text import PII_LONG_DIGITS_RE as _PII_LONG_DIGITS_RE
+from ...util.text import SSN_RE as _PII_SSN_RE
 from ._common import ISO_DATE_RE, normalize_date_str, parse_number, read_bounded_text
 from .appfolio_pdf import (
     APPFOLIO_MARKER_RE,
@@ -47,9 +50,6 @@ from .mortgage_tax_pdf import (
 MAX_CSV_BYTES = 10 * 1024 * 1024
 MAX_CSV_ROWS = 50_000
 MAX_PREAMBLE_CHARS = 16_384
-_PII_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_PII_EIN_RE = re.compile(r"\b\d{2}-\d{7}\b")
-_PII_LONG_DIGITS_RE = re.compile(r"\b\d{7,}\b")
 
 
 def _scrub_pii_text(text: str, max_len: int = 240) -> str:

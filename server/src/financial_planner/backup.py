@@ -100,6 +100,8 @@ from .profile import (
     parse_profile_bytes,
 )
 from .secrets import MAX_SECRET_UTF8_BYTES, SecretStore, _secret_key
+from .util.text import CONTROL_CHAR_RE as BACKUP_CONTROL_CHAR_RE
+from .util.text import sha256_file as _sha256_file
 
 BACKUP_FORMAT = "financial-planner-backup"
 BACKUP_FORMAT_VERSION = 1
@@ -136,7 +138,6 @@ MAX_PASSPHRASE_LEN = 256
 MAX_ENCRYPTED_CREDENTIAL_ENTRIES = 500
 
 BACKUP_LABEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$")
-BACKUP_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 CREDENTIAL_FIELD_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
 ENVELOPE_ALLOWED_TOP_KEYS = frozenset(
     {
@@ -171,17 +172,6 @@ LEDGER_COUPLED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
 
 BUILT_IN_INSTITUTION_IDS = frozenset({"market_data_global"})
 ANTIGRAVITY_GDRIVE_PLUGIN_ID = "antigravity_gdrive_plugin"
-
-
-def _sha256_file(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            hasher.update(chunk)
-    return hasher.hexdigest()
 
 
 def _is_under_staging(path: Path, backups_root: Path) -> bool:

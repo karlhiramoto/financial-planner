@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository
+from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from .mortgage_tax_pdf import (
     MAX_PDF_BYTES,
     MAX_PDF_PAGES,
@@ -802,7 +803,7 @@ def parse_appfolio_owner_pdf(
     parser_hint: str = "auto",
     default_property_id: str | None = None,
     portal_id: str | None = None,
-    fx_usd_per_eur: float = 1.10,
+    fx_usd_per_eur: float = DEFAULT_FX_USD_PER_EUR,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Extract and parse an AppFolio Owner Statement PDF, upserting into `property_cashflows` on match."""

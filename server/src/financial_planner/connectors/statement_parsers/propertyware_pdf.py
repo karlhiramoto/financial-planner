@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository
+from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from .appfolio_pdf import (
     PROPERTYWARE_MARKER_RE,
     extract_pdf_text_bounded,
@@ -55,7 +56,7 @@ def parse_propertyware_owner_pdf(
     parser_hint: str = "auto",
     default_property_id: str | None = None,
     portal_id: str | None = None,
-    fx_usd_per_eur: float = 1.10,
+    fx_usd_per_eur: float = DEFAULT_FX_USD_PER_EUR,
     conn: sqlite3.Connection,
 ) -> tuple[str, dict[str, Any]] | None:
     """Extract and parse a Propertyware Owner Statement PDF, upserting into `property_cashflows` on match."""

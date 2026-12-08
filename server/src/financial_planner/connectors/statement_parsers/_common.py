@@ -15,6 +15,7 @@ import stat
 from pathlib import Path
 
 from ...db.repository import utc_now_iso
+from ...util.dates import ISO_DATE_RE as ISO_DATE_RE
 
 # DoS cap for text statements (OFX/QFX, broker/bank CSV), matching the 25 MiB PDF/XLSX caps.
 MAX_TEXT_STATEMENT_BYTES = 25 * 1024 * 1024
@@ -221,7 +222,6 @@ def normalize_date_str(raw: str | None, *, day_first: bool = False) -> str:
 
 # ── Shared Date / Cell Constants ───────────────────────────────────────────
 
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MONTH_ABBR_TO_NUM: dict[str, int] = {
     "jan": 1,
     "ene": 1,

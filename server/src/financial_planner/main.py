@@ -175,6 +175,9 @@ from .profile import (
     save_profile_with_bytes,
 )
 from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
+from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
+from .util.dates import ISO_DATE_RE
+from .util.text import CONTROL_CHAR_RE
 
 APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
@@ -1471,7 +1474,7 @@ def create_server(
         """Open or update the Financial Planner dashboard (or return a text/structured summary in chat-only hosts)."""
         runtime.reload_live_profile_if_changed()
         req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
-        active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
+        active_ccy = req_ccy if req_ccy in SUPPORTED_DISPLAY_CURRENCIES else "USD"
         nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
         rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
         conns = _build_connections_payload()
@@ -1737,7 +1740,7 @@ def create_server(
             return None
         if not isinstance(raw, str):
             raise ValueError(f"{label} must be a string or null.")
-        if re.search(r"[\x00-\x1f\x7f-\x9f]", raw):
+        if CONTROL_CHAR_RE.search(raw):
             raise ValueError(f"{label} cannot contain control characters.")
         cleaned = raw.strip()
         if not cleaned:
@@ -1750,7 +1753,7 @@ def create_server(
         cleaned = _validate_opt_text(raw, label, max_len=32)
         if cleaned is None:
             return None
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned):
+        if not ISO_DATE_RE.match(cleaned):
             raise ValueError(f"{label} must be YYYY-MM-DD.")
         try:
             date.fromisoformat(cleaned)
@@ -2851,7 +2854,7 @@ def create_server(
             raise ValueError("currency must be 'USD' or 'EUR'.")
         clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
         req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
-        if req_ccy not in {"USD", "EUR"}:
+        if req_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
             raise ValueError(f"Unsupported currency '{req_ccy}'. Expected 'USD' or 'EUR'.")
         return req_ccy
 
@@ -2892,7 +2895,7 @@ def create_server(
     def _validate_ticker_input(raw: Any) -> str:
         if not isinstance(raw, str):
             raise ValueError("ticker must be a non-empty string.")
-        if re.search(r"[\x00-\x1f\x7f-\x9f]", raw):
+        if CONTROL_CHAR_RE.search(raw):
             raise ValueError("ticker cannot contain control characters.")
         clean = raw.strip()
         if not clean:
@@ -2913,7 +2916,7 @@ def create_server(
         runtime.reload_live_profile_if_changed()
         f = filters or {}
         req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
-        active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
+        active_ccy = req_ccy if req_ccy in SUPPORTED_DISPLAY_CURRENCIES else "USD"
         base_info: dict[str, Any] = {
             "tab": tab,
             "currency": active_ccy,
@@ -3211,7 +3214,7 @@ def create_server(
                 if raw_pref is None:
                     pref_ticker: str | None = None
                 elif isinstance(raw_pref, str):
-                    if re.search(r"[\x00-\x1f\x7f-\x9f]", raw_pref):
+                    if CONTROL_CHAR_RE.search(raw_pref):
                         raise ValueError("preferred_ticker cannot contain control characters.")
                     trimmed_pref = raw_pref.strip()
                     if not trimmed_pref:
@@ -3692,7 +3695,7 @@ def create_server(
 
             if "query_id" in cleaned_cfg:
                 qid = str(cleaned_cfg["query_id"]).strip()
-                if not qid or len(qid) > 64 or re.search(r"[\x00-\x1f\x7f-\x9f]", qid):
+                if not qid or len(qid) > 64 or CONTROL_CHAR_RE.search(qid):
                     raise ValueError("query_id must be a non-empty string (<= 64 chars, no control characters).")
                 cleaned_cfg["query_id"] = qid
 
@@ -3899,7 +3902,7 @@ def create_server(
             raise ValueError("currency must be 'USD' or 'EUR'.")
         clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
         req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
-        if req_ccy not in {"USD", "EUR"}:
+        if req_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
             raise ValueError(f"Unsupported currency '{req_ccy}'. Expected 'USD' or 'EUR'.")
 
         updated_account = runtime.repo.update_account_metadata(
@@ -5061,7 +5064,7 @@ def create_server(
     ) -> dict[str, Any]:
         runtime.reload_live_profile_if_changed()
         req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
-        active_ccy = req_ccy if req_ccy in {"USD", "EUR"} else "USD"
+        active_ccy = req_ccy if req_ccy in SUPPORTED_DISPLAY_CURRENCIES else "USD"
         return {
             "real_estate": compute_real_estate_summary(runtime.repo, currency=active_ccy, period=period),
             "net_worth": compute_net_worth_summary(runtime.repo, currency=active_ccy, persist_snapshot=persist_snapshot),
