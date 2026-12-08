@@ -46,6 +46,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Cross-connector 401(k) / IRA / Roth account-type classification parity.
 - **`tests/test_broker_connectors.py`**
   - `ReadOnlyMcpClient` double read-only gate, IBKR Flex XML & MCP, Schwab GET-only API & MCP, shared `asset_classification.py` taxonomy & provenance, and token redaction.
+- **`tests/test_broker_mcp_connector.py`**
+  - `ReadOnlyBrokerMcpConnector` contract for IBKR/Schwab MCP (allowlisted tool candidates and preference order, default vs. configured endpoint, health and `needs_consent` messages, source tag, redacted errors) and identity checks that `ibkr`/`schwab`/`robinhood` share `broker_snapshot`.
 - **`tests/test_connector_safe_float.py`**
   - Cross-connector parity for `_safe_float` and `plaid._safe_optional_float` (non-finite/overflow/`Decimal`, boolean, `NaN`-sentinel default, and thousands-separator inputs).
 - **`tests/test_util_connector_adoption.py`**

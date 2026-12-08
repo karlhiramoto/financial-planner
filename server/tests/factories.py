@@ -232,12 +232,14 @@ def make_mcp_factory(
     session: FakeMcpSession,
     *,
     seen_headers: list[dict[str, str]] | None = None,
+    seen_urls: list[str] | None = None,
 ) -> Callable[[str, dict[str, str]], AbstractAsyncContextManager[FakeMcpSession]]:
-    """Return a ``session_factory(url, headers)`` that yields ``session``, optionally recording headers."""
+    """Return a ``session_factory(url, headers)`` that yields ``session``, optionally recording headers/URLs."""
 
     @asynccontextmanager
     async def _factory(url: str, headers: dict[str, str]) -> AsyncIterator[FakeMcpSession]:
-        del url
+        if seen_urls is not None:
+            seen_urls.append(url)
         if seen_headers is not None:
             seen_headers.append(dict(headers))
         yield session
