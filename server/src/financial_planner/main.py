@@ -172,8 +172,8 @@ from .tool_args import parse_signed_float as _parse_signed_float  # noqa: F401  
 from .tool_args import parse_strict_bool as _parse_strict_bool
 from .tool_args import resolve_spending_window as _resolve_spending_window
 from .tools import ToolContext
-from .tools import categories as categories_tools
 from .tools import backup as backup_tools
+from .tools import categories as categories_tools
 from .tools import real_estate as real_estate_tools
 from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
 from .util.text import CONTROL_CHAR_RE

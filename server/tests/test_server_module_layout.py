@@ -353,7 +353,7 @@ def _forbidden_tool_imports(source: str, module_name: str, tool_modules: frozens
 
 
 def test_tools_package_has_tool_groups() -> None:
-    assert {"backup", "real_estate"} <= TOOL_GROUP_MODULES
+    assert {"backup", "categories", "real_estate"} <= TOOL_GROUP_MODULES
     subdirs = [p.name for p in TOOLS_DIR.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert subdirs == [], f"Unexpected subpackages under tools/: {subdirs}"
 

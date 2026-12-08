@@ -17,10 +17,8 @@ from ..engines.spending import (
     BROKERAGE_PROTECTED_TX_TYPES,
     apply_categorization_and_dedup,
     compile_safe_category_regex,
-    reset_rule_matched_transactions,
-)
-from ..engines.spending import (
     preview_category_rule as compute_category_rule_preview,
+    reset_rule_matched_transactions,
 )
 from ..tool_args import resolve_spending_window as _resolve_spending_window
 from . import ToolContext
