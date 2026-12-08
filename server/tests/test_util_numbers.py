@@ -12,7 +12,16 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from financial_planner.connectors import enable_banking, ibkr, plaid, robinhood, schwab, simplefin, teller
-from financial_planner.engines import accounts, accumulation, drawdown, net_worth, real_estate, tax_planner
+from financial_planner.engines import (
+    accounts,
+    accumulation,
+    drawdown,
+    net_worth,
+    real_estate,
+    rebalancer,
+    spending,
+    tax_planner,
+)
 from financial_planner.util.numbers import (
     round2,
     safe_float,
@@ -93,11 +102,26 @@ def test_safe_float_rejects_bool_non_finite_and_preserves_nan_sentinel() -> None
     assert safe_optional_float("0") == 0.0
 
 
-@pytest.mark.parametrize("value", [0.0, -0.0, -0.004, -0.001, 0.005, 1.005, 2.675, -12.345, 1e9 + 0.129])
-def test_round2_rounds_to_cents_and_clamps_negative_zero(value: float) -> None:
-    """`round2` rounds like `round(x, 2)` and never returns `-0.0`."""
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(0.0, 0.0, id="zero"),
+        pytest.param(-0.0, 0.0, id="neg-zero"),
+        pytest.param(-0.004, 0.0, id="neg-sub-cent-4"),
+        pytest.param(-0.001, 0.0, id="neg-sub-cent-1"),
+        pytest.param(0.005, 0.01, id="half-cent-up"),
+        pytest.param(1.005, 1.0, id="binary-float-1.005"),
+        pytest.param(2.675, 2.67, id="binary-float-2.675"),
+        pytest.param(-12.345, -12.35, id="neg-half-cent"),
+        pytest.param(1e9 + 0.129, 1_000_000_000.13, id="large-amount"),
+        pytest.param(5, 5.0, id="int-coerced-to-float"),
+    ],
+)
+def test_round2_rounds_to_cents_and_clamps_negative_zero(value: float, expected: float) -> None:
+    """`round2` rounds to cents as a `float` and never returns `-0.0`."""
     out = round2(value)
-    assert out == round(value, 2)
+    assert out == expected
+    assert type(out) is float
     if out == 0.0:
         assert math.copysign(1.0, out) == 1.0
 
@@ -157,16 +181,26 @@ def test_validate_int_range_outcomes(value: Any, expected: tuple[str, Any, type 
     assert _outcome(validate_int_range, "years", value, min_val=0, max_val=100) == expected
 
 
-def test_engines_use_shared_number_helpers() -> None:
+@pytest.mark.parametrize(
+    ("module", "attr", "expected"),
+    [
+        pytest.param(net_worth, "_round2", round2, id="net_worth._round2"),
+        pytest.param(accounts, "_round2", round2, id="accounts._round2"),
+        pytest.param(rebalancer, "round2", round2, id="rebalancer.round2"),
+        pytest.param(accumulation, "_validate_finite", validate_finite, id="accumulation._validate_finite"),
+        pytest.param(drawdown, "_validate_finite", validate_finite, id="drawdown._validate_finite"),
+        pytest.param(real_estate, "_validate_finite", validate_finite, id="real_estate._validate_finite"),
+        pytest.param(tax_planner, "_validate_finite_number", validate_finite, id="tax_planner._validate_finite_number"),
+        pytest.param(accumulation, "_validate_int", validate_int_range, id="accumulation._validate_int"),
+        pytest.param(drawdown, "_validate_int", validate_int_range, id="drawdown._validate_int"),
+        pytest.param(real_estate, "validate_int_range", validate_int_range, id="real_estate.validate_int_range"),
+        pytest.param(spending, "validate_int_range", validate_int_range, id="spending.validate_int_range"),
+        pytest.param(tax_planner, "_validate_int_range", validate_int_range, id="tax_planner._validate_int_range"),
+    ],
+)
+def test_engines_use_shared_number_helpers(module: Any, attr: str, expected: Any) -> None:
     """Engine-private names are aliases of the shared helpers, not drifting copies."""
-    assert net_worth._round2 is round2
-    assert accounts._round2 is round2
-    for engine in (accumulation, drawdown, real_estate):
-        assert engine._validate_finite is validate_finite, engine.__name__
-    assert tax_planner._validate_finite_number is validate_finite
-    for engine in (accumulation, drawdown):
-        assert engine._validate_int is validate_int_range, engine.__name__
-    assert tax_planner._validate_int_range is validate_int_range
+    assert getattr(module, attr) is expected
 
 
 def test_validators_reject_bool_and_bounds() -> None:

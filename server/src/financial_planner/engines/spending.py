@@ -31,6 +31,7 @@ from ..db.repository import LedgerRepository
 from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
 from ..util.dates import parse_iso_date_lenient as _parse_row_date
 from ..util.dates import parse_iso_date_strict as _parse_strict_iso_date
+from ..util.numbers import validate_int_range
 
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 BROKERAGE_PROTECTED_TX_TYPES = {"buy", "sell", "dividend", "interest"}
@@ -1072,8 +1073,7 @@ def preview_category_rule(
     end_dt = _parse_strict_iso_date("end_date", end_date)
     if start_dt and end_dt and start_dt > end_dt:
         raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date}).")
-    if isinstance(sample_limit, bool) or not isinstance(sample_limit, int) or sample_limit < 1 or sample_limit > 25:
-        raise ValueError("sample_limit must be an integer between 1 and 25.")
+    sample_limit = validate_int_range("sample_limit", sample_limit, min_val=1, max_val=25)
 
     def _invalid(msg: str) -> dict[str, Any]:
         return {
@@ -1636,7 +1636,8 @@ def analyze_spending(
     warnings: list[str] = []
     seen_warnings: set[str] = set()
     if fx_as_of == "fallback":
-        msg = "No cached EUR/USD FX rates found; using fallback rate (1.10) until GLOBAL market sync runs."
+        fallback_display = latest_fx if latest_fx > 0.0 else DEFAULT_FX_USD_PER_EUR
+        msg = f"No cached EUR/USD FX rates found; using fallback rate ({fallback_display:.2f}) until GLOBAL market sync runs."
         warnings.append(msg)
         seen_warnings.add(msg)
 

@@ -15,6 +15,7 @@ from ..connectors.asset_classification import (
 )
 from ..connectors.market_data import normalize_ticker_for_yahoo
 from ..db.repository import LedgerRepository
+from ..util.numbers import round2
 
 TAX_ADVANTAGED_BUCKETS = {"tax_free", "tax_deferred", "eu_pension"}
 VALID_MODES = {"cash_only", "tax_advantaged_first", "full_tax_aware"}
@@ -317,9 +318,7 @@ def compute_rebalancing_plan(
     rounded_deltas: dict[str, float] = {}
     post_values: dict[str, float] = {}
     for cat in all_categories:
-        rec = round(recommended_delta.get(cat, 0.0), 2)
-        if rec == 0.0:
-            rec = 0.0
+        rec = round2(recommended_delta.get(cat, 0.0))
         rounded_deltas[cat] = rec
         post_values[cat] = round(max(0.0, current_by_cat.get(cat, 0.0) + rec), 2)
     actual_post_total_usd = round(sum(post_values.values()), 2)

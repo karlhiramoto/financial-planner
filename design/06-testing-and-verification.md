@@ -60,6 +60,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - AST-verified leaf-module invariant for `statement_parsers/_common.py` (zero sibling-parser or connector imports), explicit compatibility re-export identity in `broker_csv_ofx.py`, and direct `_common` import provenance across `guideline.py`, `mortgage_tax_pdf.py`, `property_statements.py`, and `clicktrade_xlsx.py`.
 - **`tests/test_display_currency_validation.py`**
   - Display-currency validation parity across all 5 display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`: exact `ValueError` message on unsupported values, padded/lowercase normalization, `""`/`"   "`/`None` → `USD`, pre-snapshot rejection on `persist_snapshot=True`) and MCP-level strict vs. dashboard/real-estate clamping & `profile.base_currency` preservation.
+- **`tests/test_util_engine_adoption.py`**
+  - Identity and delegation checks that engine display-currency (`VALID_CURRENCIES`, `resolve_display_currency`), FX fallback (`DEFAULT_FX_USD_PER_EUR` and warning formatting), and bounded-integer (`validate_int_range`) guards use the shared `util/` helpers rather than private copies.
 - **`tests/test_tax_planner.py`**
   - Golden Vector #4 (US IRS §1091 ±30d + IRA/Roth permanent wash-sale risk, Spain ±2-month rule), swap-pair category parity, `simulate_tax_plan` (Roth ladder, gain harvesting, FBAR/PFIC/Modelo 720), and `1099`/`1098`/mortgage PDF parsing.
 - **`tests/test_banking_and_spending.py`**

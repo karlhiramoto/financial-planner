@@ -62,7 +62,6 @@ def test_add_months_rejects_out_of_range_year() -> None:
 def test_month_shift_crosses_year_boundaries(ym: str, delta: int, expected: str) -> None:
     """`month_shift` crosses year boundaries in both directions."""
     assert month_shift(ym, delta) == expected
-    assert month_shift("2026-01", -1) == "2025-12"
 
 
 @pytest.mark.parametrize(
@@ -138,14 +137,20 @@ def test_parse_iso_date_strict_outcomes(raw: Any, expected: tuple[str, Any]) -> 
     assert _outcome(parse_iso_date_strict, "start_date", raw) == expected
 
 
-def test_engines_use_shared_date_helpers() -> None:
+@pytest.mark.parametrize(
+    ("module", "attr", "expected"),
+    [
+        pytest.param(real_estate, "_add_months", add_months, id="real_estate._add_months"),
+        pytest.param(tax_planner, "_add_months", add_months, id="tax_planner._add_months"),
+        pytest.param(real_estate, "_month_shift", month_shift, id="real_estate._month_shift"),
+        pytest.param(spending, "_parse_row_date", parse_iso_date_lenient, id="spending._parse_row_date"),
+        pytest.param(tax_planner, "_parse_iso_date", parse_iso_date_lenient, id="tax_planner._parse_iso_date"),
+        pytest.param(spending, "_parse_strict_iso_date", parse_iso_date_strict, id="spending._parse_strict_iso_date"),
+    ],
+)
+def test_engines_use_shared_date_helpers(module: Any, attr: str, expected: Any) -> None:
     """Engine-private names are aliases of the shared helpers, not drifting copies."""
-    assert real_estate._add_months is add_months
-    assert tax_planner._add_months is add_months
-    assert real_estate._month_shift is month_shift
-    assert spending._parse_row_date is parse_iso_date_lenient
-    assert tax_planner._parse_iso_date is parse_iso_date_lenient
-    assert spending._parse_strict_iso_date is parse_iso_date_strict
+    assert getattr(module, attr) is expected
 
 
 def test_strict_parser_and_iso_regex_reject_timestamps_newlines_and_unicode_digits() -> None:

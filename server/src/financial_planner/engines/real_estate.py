@@ -19,10 +19,11 @@ from datetime import date
 from typing import Any
 
 from ..db.repository import LedgerRepository
-from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
 from ..util.dates import add_months as _add_months
 from ..util.dates import month_shift as _month_shift
 from ..util.numbers import validate_finite as _validate_finite
+from ..util.numbers import validate_int_range
 
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
@@ -74,8 +75,7 @@ def compute_amortization_schedule(
     principal = _validate_finite("principal_balance", principal_balance, min_val=0.0)
     apr_pct = _validate_finite("interest_rate_pct", interest_rate_pct, min_val=0.0, max_val=50.0)
     pi = _validate_finite("monthly_pi", monthly_pi, min_val=0.0)
-    if isinstance(max_months, bool) or not isinstance(max_months, int) or max_months < 1 or max_months > 1200:
-        raise ValueError("max_months must be an integer between 1 and 1200.")
+    max_months = validate_int_range("max_months", max_months, min_val=1, max_val=1200)
 
     start_dt = _parse_date(start_date)
 
@@ -986,7 +986,8 @@ def get_real_estate_summary(
     warnings: list[str] = []
     seen_warnings: set[str] = set()
     if fx_as_of == "fallback":
-        msg = "No cached EUR/USD FX rates found; using fallback rate (1.10) until GLOBAL market sync runs."
+        fallback_display = fx_rate if fx_rate > 0.0 else DEFAULT_FX_USD_PER_EUR
+        msg = f"No cached EUR/USD FX rates found; using fallback rate ({fallback_display:.2f}) until GLOBAL market sync runs."
         warnings.append(msg)
         seen_warnings.add(msg)
 

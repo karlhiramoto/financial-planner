@@ -20,7 +20,7 @@ from datetime import date, timedelta
 from typing import Any, Literal
 
 from ..db.repository import LedgerRepository
-from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
 from .net_worth import BROKER_ACCOUNT_TYPES, compute_net_worth_summary
 from .rebalancer import BROAD_FUND_TICKERS
 
@@ -365,7 +365,7 @@ def _lookup_nearest_fx(fx_dates: list[str], fx_vals: list[float], target_date: s
         return val
     if fx_vals and fx_vals[0] > 0:
         return fx_vals[0]
-    return fallback if fallback > 0 else 1.1
+    return fallback if fallback > 0 else DEFAULT_FX_USD_PER_EUR
 
 
 def _load_benchmark_series_on_dates(
