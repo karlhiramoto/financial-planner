@@ -1,7 +1,7 @@
 """Analytics MCP tools: net worth, accounts overview, rebalancing, performance, tax-loss harvesting,
 tax-plan simulation, spending, working-years accumulation and retirement drawdown.
 
-These read-only engine wrappers moved verbatim from `main.create_server` (Phase 5.8).
+These engine-wrapper tools moved verbatim from `main.create_server` (Phase 5.8).
 """
 
 from __future__ import annotations
@@ -16,13 +16,9 @@ from ..engines.analyst import analyze_portfolio_performance as compute_portfolio
 from ..engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
 from ..engines.net_worth import compute_net_worth_summary
 from ..engines.rebalancer import compute_rebalancing_plan
-from ..engines.spending import (
-    analyze_spending as compute_spending_analysis,
-)
+from ..engines.spending import analyze_spending as compute_spending_analysis
 from ..engines.tax_planner import (
     analyze_tax_loss_harvesting as compute_tax_loss_harvesting,
-)
-from ..engines.tax_planner import (
     simulate_tax_plan as compute_tax_plan_simulation,
 )
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
