@@ -139,6 +139,11 @@ Antigravity enforces strict iframe CSP (`default-src 'none'`; inline scripts/sty
 2. Bundle size MUST remain well under Antigravity's 10 MiB resource limit (target: `< 2 MiB`).
 3. Do NOT rely on `localStorage`, `IndexedDB`, or cookies inside the MCP App iframe (Antigravity isolates each view on a unique ephemeral origin). Persist all user edits eagerly through `app.callServerTool("app_*", ...)` into `${PLUGIN_DATA}`.
 4. Override HTML path via `FINANCIAL_PLANNER_UI_HTML` env var for live UI iteration without rebuilding Python packaging.
+5. Keep Recharts' transitive `react-is` in lockstep with React via `ui/package.json` `overrides.recharts["react-is@18"] = "$react"`:
+   - Recharts 2.x flattens chart children with `react-is` `isFragment`.
+   - A stale `react-is` (e.g. 18.x under React 19) does not recognize newer React elements, so Fragment-wrapped series are silently dropped.
+   - Keep the `@18` range qualifier (do not simplify to unqualified `overrides.recharts["react-is"]`): npm 11 (Node 24) propagates an unqualified scoped override down into hoisted `prop-types/node_modules/react-is` (`^16.13.1`) while npm 10 (Node 22 CI) does not, breaking cross-version `npm ci`.
+   - `ui/src/tests/RechartsReactCompat.test.tsx` guards this.
 
 ## 4. Clean-Room Rebuild Procedure & Root `rebuild.py`
 
