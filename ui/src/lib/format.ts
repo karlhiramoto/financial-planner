@@ -1,8 +1,8 @@
 /**
  * Shared display formatting and input-guard helpers.
  *
- * Tabs keep private copies of these today (see each helper's "Source" note). New code should
- * import from here; existing tabs move over one at a time so in-flight branches are not disrupted.
+ * Tabs import these instead of keeping private copies; each helper's "Source" note names the
+ * copy it replaced.
  */
 import { formatSignedCurrency, type CurrencyCode } from '../types';
 
@@ -77,7 +77,7 @@ export function formatLocalAmount(
 
 /**
  * Human-readable byte size (B / KB / MB, 1024-based), or `—` for negative or non-finite values.
- * Promotes values that round to `1024.0 KB` into `1.00 MB`. Source: BackupRestoreCard `formatByteSize`.
+ * Promotes values that round to `1024.0 KB` into `1.00 MB`. Source: BackupRestoreCard / ConnectionsTab `formatByteSize`.
  */
 export function formatBytes(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
@@ -89,7 +89,7 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-/** Message text for a caught value. Source: the `errMsg` closures in Connections/Planning/RealEstate/Spending/Tax tabs. */
+/** Message text for a caught value. Source: tabs and App error-formatting helpers. */
 export function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }

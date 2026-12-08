@@ -798,7 +798,7 @@ export function formatSignedCurrency(amount: number, currency: CurrencyCode, dec
 }
 
 export function formatMoney(usdAmount: number, currency: CurrencyCode, fxUsdPerEur: number): string {
-  const rate = fxUsdPerEur > 0 ? fxUsdPerEur : 1.1;
+  const rate = Number.isFinite(fxUsdPerEur) && fxUsdPerEur > 0 ? fxUsdPerEur : 1.1;
   const val = currency === 'EUR' ? usdAmount / rate : usdAmount;
   return formatSignedCurrency(val, currency, 0);
 }

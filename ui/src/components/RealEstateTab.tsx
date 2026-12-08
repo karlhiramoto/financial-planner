@@ -34,6 +34,7 @@ import {
   formatSignedCurrency,
   isSafeHttpUrl,
 } from '../types';
+import { errMsg, formatLocalAmount, formatPct as fmtPct, resolveFx } from '../lib/format';
 
 export interface MortgageSummary {
   id: number | string;
@@ -390,25 +391,6 @@ const ENTRY_TYPE_LABELS: Record<string, string> = {
   other_expense: 'Other Expense',
   rent_credit: 'Rent Credit',
 };
-
-function fmtPct(val: number | null | undefined, decimals = 1): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
-  return `${val.toFixed(decimals)}%`;
-}
-
-function formatLocalAmount(amount: number, currencyCode: string, decimals = 0): string {
-  const code = (currencyCode || 'USD').toUpperCase();
-  if (code === 'USD' || code === 'EUR') {
-    return formatSignedCurrency(amount, code, decimals);
-  }
-  const absFormatted = Math.abs(amount).toLocaleString('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  });
-  const sign = amount < 0 ? '-' : '';
-  if (code === 'GBP') return `${sign}£${absFormatted}`;
-  return `${sign}${absFormatted} ${code}`;
-}
 
 function formatBasisLabel(basis: string): string {
   switch (basis.toLowerCase()) {
@@ -785,7 +767,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
     );
   }
 
-  const fx = realEstate.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(realEstate.fx_usd_per_eur);
   const s = realEstate.summary;
   const activePeriod = (period || realEstate.period || 'TTM').toUpperCase();
   const availableYears = realEstate.available_years ?? [];
@@ -801,7 +783,6 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
     ...realEstate.primary_residences.map((p) => ({ id: String(p.id), name: p.name, role: p.property_role })),
   ];
 
-  const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const applyToolRefresh = (res: Record<string, unknown>) => {
     if (!onDataUpdated) return;

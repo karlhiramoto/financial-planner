@@ -969,6 +969,41 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
+  it('guards AnalystTab non-finite/rounded-zero percentages and invalid EUR FX rates', () => {
+    const analystWithEdgeValues: PortfolioPerformance = {
+      ...SAMPLE_ANALYST,
+      currency: 'EUR',
+      fx_usd_per_eur: Number.POSITIVE_INFINITY,
+      metrics: {
+        ...SAMPLE_ANALYST.metrics,
+        twr_pct: Number.POSITIVE_INFINITY,
+        xirr_pct: -0.001,
+      },
+      xray: {
+        ...SAMPLE_ANALYST.xray,
+        estimated_annual_fee_usd: 1100,
+      },
+    };
+
+    render(
+      <App
+        testBridge={makeBridge()}
+        initialState={{ active_tab: 'analyst', currency: 'EUR', analyst: analystWithEdgeValues }}
+      />,
+    );
+
+    const twrCard = screen.getByText('Time-Weighted Return (TWR)').closest('.fp-card') as HTMLElement;
+    expect(within(twrCard).getByText('—')).toBeInTheDocument();
+    expect(screen.queryByText(/Infinity%/i)).not.toBeInTheDocument();
+
+    const xirrCard = screen.getByText('Money-Weighted (XIRR)').closest('.fp-card') as HTMLElement;
+    expect(within(xirrCard).getByText('0.00%')).toBeInTheDocument();
+    expect(within(xirrCard).queryByText('-0.00%')).not.toBeInTheDocument();
+
+    // Infinite FX rate falls back to 1.1: $1,100 / 1.1 = €1,000 (not €0)
+    expect(screen.getByText(/Fees ~€1,000\/yr/)).toBeInTheDocument();
+  });
+
   it('renders TaxTab on tax tab, syncs residency pack, and preserves user filters across currency toggles', async () => {
     const bridge = makeBridge();
     render(

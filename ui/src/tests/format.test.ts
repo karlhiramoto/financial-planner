@@ -8,6 +8,7 @@ import {
   formatPct,
   resolveFx,
 } from '../lib/format';
+import { formatMoney } from '../types';
 
 describe('resolveFx', () => {
   it('keeps finite positive rates', () => {
@@ -146,4 +147,19 @@ describe('CONTROL_CHAR_RE', () => {
     expect(CONTROL_CHAR_RE.test('VTI Ñandú 123')).toBe(false);
     expect(CONTROL_CHAR_RE.test(' ~ \xa0')).toBe(false);
   });
+});
+
+describe('formatMoney', () => {
+  it('converts USD to EUR with finite positive FX rates and leaves USD amounts unchanged', () => {
+    expect(formatMoney(110_000, 'EUR', 1.25)).toBe('€88,000');
+    expect(formatMoney(-110_000, 'EUR', 1.25)).toBe('-€88,000');
+    expect(formatMoney(110_000, 'USD', 1.25)).toBe('$110,000');
+  });
+
+  it.each([0, -0, -2, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'falls back to 1.1 USD/EUR in EUR mode when FX rate is %s',
+    (badFx) => {
+      expect(formatMoney(110_000, 'EUR', badFx)).toBe('€100,000');
+    },
+  );
 });

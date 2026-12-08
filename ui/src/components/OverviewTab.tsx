@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import { MessageSquare, AlertTriangle, Database, ChevronRight } from 'lucide-react';
 import { CurrencyCode, HostBridge, NetWorthSummary, formatMoney, formatSignedCurrency } from '../types';
+import { resolveFx } from '../lib/format';
 
 interface Props {
   netWorth: NetWorthSummary | null;
@@ -23,6 +24,23 @@ interface Props {
 }
 
 const PIE_COLORS = ['#0d9488', '#3b82f6', '#8b5cf6', '#f59e0b'];
+
+export function buildOverviewChartHistory(
+  history: NetWorthSummary['history'],
+  currency: CurrencyCode,
+  fallbackFx: number,
+) {
+  return history.map((snap) => {
+    const scale = currency === 'EUR' ? 1 / resolveFx(snap.fx_usd_per_eur, fallbackFx) : 1;
+    return {
+      date: snap.as_of_date,
+      Brokers: Math.round(snap.brokers_usd * scale),
+      Cash: Math.round(snap.cash_usd * scale),
+      PrimaryRE: Math.round(snap.primary_residence_net_usd * scale),
+      RentalRE: Math.round(snap.rental_real_estate_net_usd * scale),
+    };
+  });
+}
 
 export const OverviewTab: React.FC<Props> = ({
   netWorth,
@@ -39,7 +57,7 @@ export const OverviewTab: React.FC<Props> = ({
     );
   }
 
-  const fx = netWorth.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(netWorth.fx_usd_per_eur);
   const t = netWorth.totals;
   const isEmpty =
     t.total_usd === 0 &&
@@ -55,16 +73,7 @@ export const OverviewTab: React.FC<Props> = ({
     { name: 'Rental RE Equity', value: Math.max(0, t.rental_real_estate_net_usd) },
   ].filter((d) => d.value > 0);
 
-  const chartHistory = netWorth.history.map((snap) => {
-    const scale = currency === 'EUR' && snap.fx_usd_per_eur > 0 ? 1 / snap.fx_usd_per_eur : 1;
-    return {
-      date: snap.as_of_date,
-      Brokers: Math.round(snap.brokers_usd * scale),
-      Cash: Math.round(snap.cash_usd * scale),
-      PrimaryRE: Math.round(snap.primary_residence_net_usd * scale),
-      RentalRE: Math.round(snap.rental_real_estate_net_usd * scale),
-    };
-  });
+  const chartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
 
   const handleDiscuss = async () => {
     const summary = `Net Worth (${currency}): ${formatMoney(t.total_usd, currency, fx)} (FX EUR/USD ${fx.toFixed(4)}). Brokers: ${formatMoney(t.brokers_usd, currency, fx)}, Cash: ${formatMoney(t.cash_usd, currency, fx)}, Primary Residence Equity: ${formatMoney(t.primary_residence_net_usd, currency, fx)}, Rental RE Equity: ${formatMoney(t.rental_real_estate_net_usd, currency, fx)}, Total Debt: ${formatMoney(t.total_debt_usd, currency, fx)}.`;

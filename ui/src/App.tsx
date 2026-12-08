@@ -29,6 +29,7 @@ import { RealEstateTab } from './components/RealEstateTab';
 import { SpendingTab } from './components/SpendingTab';
 import { SyncStatusDrawer, parseSyncResponse } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
+import { errMsg } from './lib/format';
 import {
   AccountUpdateRequest,
   AccountsOverviewReport,
@@ -917,7 +918,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       } catch (err) {
         if (!mountedRef.current || reqId !== requestSeqRef.current) return;
         setErrorBanner({
-          message: `Unable to load ${TAB_LABELS[tab]} data: ${err instanceof Error ? err.message : String(err)}`,
+          message: `Unable to load ${TAB_LABELS[tab]} data: ${errMsg(err)}`,
           source: 'payload',
           tab,
           retryAction: options?.onRetry ?? (() => fetchTabStateRef.current(tab, ccy, filters)),
@@ -1010,7 +1011,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         receivedToolResultRef.current = true;
         const targetTab = activeTabRef.current;
         setErrorBanner({
-          message: err instanceof Error ? err.message : String(err),
+          message: errMsg(err),
           source: 'payload',
           tab: targetTab,
           retryAction: () => fetchTabStateRef.current(targetTab, currencyRef.current),
@@ -1104,7 +1105,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       .catch((err) => {
         if (!disposed) {
           setErrorBanner({
-            message: `Host connection failed: ${err instanceof Error ? err.message : String(err)}`,
+            message: `Host connection failed: ${errMsg(err)}`,
             source: 'connection',
           });
         }
@@ -1468,7 +1469,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       );
     } catch (err) {
       setErrorBanner({
-        message: `Could not load demo dataset: ${err instanceof Error ? err.message : String(err)}`,
+        message: `Could not load demo dataset: ${errMsg(err)}`,
         source: 'action',
         retryAction: handleLoadDemo,
         retryLabel: 'Retry loading demo dataset',
@@ -1513,7 +1514,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       );
     } catch (err) {
       setErrorBanner({
-        message: `Could not switch to live ledger: ${err instanceof Error ? err.message : String(err)}`,
+        message: `Could not switch to live ledger: ${errMsg(err)}`,
         source: 'action',
         retryAction: handleSwitchToLive,
         retryLabel: 'Retry switching to live ledger',
@@ -1681,7 +1682,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                 ...prev,
                 phase: 'error',
                 finishedAtMs,
-                errorMessage: err instanceof Error ? err.message : String(err),
+                errorMessage: errMsg(err),
               }
             : prev,
         );
@@ -1840,7 +1841,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         return {
           ok: false,
           name: inst.name,
-          error: err instanceof Error ? err.message : String(err),
+          error: errMsg(err),
         };
       } finally {
         if (browserSyncSeqRef.current === seq) {

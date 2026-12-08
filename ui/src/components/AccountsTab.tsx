@@ -38,6 +38,7 @@ import {
   formatMoney,
   formatSignedCurrency,
 } from '../types';
+import { CONTROL_CHAR_RE, errMsg, formatPct, resolveFx } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -75,7 +76,6 @@ const TAX_BUCKET_LABELS: Record<string, string> = Object.fromEntries(
   TAX_BUCKET_OPTIONS.map((opt) => [opt.value, opt.label]),
 );
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 const SYMBOL_CURRENCIES = new Set(['USD', 'EUR', 'GBP']);
 
 function formatAccountTypeLabel(accountType: string): string {
@@ -111,7 +111,7 @@ function formatDisplayMoney(
     return formatSignedCurrency(eur, 'EUR', decimals);
   }
   const safeUsd = Number.isFinite(usd) ? usd : 0;
-  const rate = fx > 0 ? fx : 1.1;
+  const rate = resolveFx(fx);
   const val = currency === 'EUR' ? safeUsd / rate : safeUsd;
   return formatSignedCurrency(val, currency, decimals);
 }
@@ -122,11 +122,6 @@ function formatQty(qty: number): string {
     return Math.round(qty).toLocaleString('en-US');
   }
   return qty.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 4 });
-}
-
-function formatPct(val: number | null | undefined, decimals = 1, signed = false): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
-  return `${signed && val > 0 ? '+' : ''}${val.toFixed(decimals)}%`;
 }
 
 function isZeroBalanceAccount(acct: AccountDetailItem): boolean {
@@ -367,7 +362,7 @@ const InlineAccountEditForm: React.FC<InlineEditFormProps> = ({
       await onSave(req);
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(errMsg(err));
       }
     } finally {
       savingRef.current = false;
@@ -390,7 +385,7 @@ const InlineAccountEditForm: React.FC<InlineEditFormProps> = ({
       });
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(errMsg(err));
       }
     } finally {
       savingRef.current = false;
@@ -808,7 +803,7 @@ export const AccountsTab: React.FC<Props> = ({
     );
   }
 
-  const fx = overview.fx_usd_per_eur > 0 ? overview.fx_usd_per_eur : 1.1;
+  const fx = resolveFx(overview.fx_usd_per_eur);
   const totals = overview.totals;
   const totalDebtUsd = (totals.credit_card_debt_usd || 0) + (totals.standalone_loan_debt_usd || 0);
   const isSearching = trimmedQuery.length > 0;
@@ -898,7 +893,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current && editingAccountIdRef.current !== acct.id) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not save account settings for '${acct.effective_name}': ${msg}`);
       }
       throw err;
@@ -942,7 +937,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not update category for '${ticker}': ${msg}`);
       }
       throw err;
@@ -976,7 +971,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not reset category for '${ticker}': ${msg}`);
       }
       throw err;
@@ -1015,7 +1010,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not auto-categorize holdings: ${msg}`);
       }
     } finally {
@@ -1059,7 +1054,7 @@ export const AccountsTab: React.FC<Props> = ({
         );
       }
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : String(err));
+      setChatError(errMsg(err));
     }
   };
 

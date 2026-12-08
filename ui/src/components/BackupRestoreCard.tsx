@@ -26,6 +26,7 @@ import {
   CredentialChecklistSummary,
   HostBridge,
 } from '../types';
+import { errMsg, formatBytes } from '../lib/format';
 
 const MAX_UPLOAD_ARCHIVE_BYTES = 5 * 1024 * 1024; // 5 MiB direct upload limit (matches server)
 const MIN_PASSPHRASE_LEN = 12;
@@ -48,16 +49,6 @@ interface ExportFeedbackState {
   encrypted_credentials_count: number;
   summary: Record<string, number>;
   required_credentials_summary?: CredentialChecklistSummary;
-}
-
-function errMsg(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -410,7 +401,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
     }
     if (file.size > MAX_UPLOAD_ARCHIVE_BYTES) {
       setInspectError(
-        `File '${file.name}' is ${formatByteSize(file.size)}, which exceeds the 5 MB direct upload limit. ` +
+        `File '${file.name}' is ${formatBytes(file.size)}, which exceeds the 5 MB direct upload limit. ` +
           `Copy it into ${backupsDir || '${PLUGIN_DATA}/backups/'} and click Refresh List to inspect & import directly from disk (supports up to 100 MB).`,
       );
       return;
@@ -421,7 +412,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
       if (!mountedRef.current || inspectSeqRef.current !== pickSeq) return;
       if (bytes.byteLength > MAX_UPLOAD_ARCHIVE_BYTES) {
         setInspectError(
-          `File '${file.name}' is ${formatByteSize(bytes.byteLength)}, which exceeds the 5 MB direct upload limit. ` +
+          `File '${file.name}' is ${formatBytes(bytes.byteLength)}, which exceeds the 5 MB direct upload limit. ` +
             `Copy it into ${backupsDir || '${PLUGIN_DATA}/backups/'} and click Refresh List to inspect & import directly from disk (supports up to 100 MB).`,
         );
         return;
@@ -913,7 +904,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
             <div role="status" aria-atomic="true" className="fp-alert" style={{ marginTop: 8 }}>
               <div style={{ fontWeight: 600 }}>
                 <CheckCircle2 size={13} aria-hidden="true" /> Saved <code>{lastExport.filename}</code> (
-                {formatByteSize(lastExport.size_bytes)}, Schema v{lastExport.schema_version})
+                {formatBytes(lastExport.size_bytes)}, Schema v{lastExport.schema_version})
               </div>
               <div className="fp-muted" style={{ fontSize: 11, marginTop: 3 }}>
                 {summarizeRecordCounts(lastExport.summary)} ·{' '}
@@ -985,7 +976,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
                     <div style={{ fontSize: 12, fontWeight: 600, wordBreak: 'break-all' }}>{b.filename}</div>
                     <div className="fp-muted" style={{ fontSize: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       <span>{b.modified_at.slice(0, 16).replace('T', ' ')} UTC</span>
-                      <span>{formatByteSize(b.size_bytes)}</span>
+                      <span>{formatBytes(b.size_bytes)}</span>
                       {b.export_scope && (
                         <span>{b.export_scope === 'full' ? 'Full' : 'Connections'}</span>
                       )}
@@ -1077,7 +1068,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
 
           <div className="fp-kpi-sub" style={{ marginBottom: 6 }}>
             {inspection.source_kind === 'raw_sqlite' ? 'Raw Legacy SQLite .db' : `Backup (${inspection.export_scope})`} ·{' '}
-            {formatByteSize(inspection.size_bytes)} · {summarizeRecordCounts(inspection.summary)}
+            {formatBytes(inspection.size_bytes)} · {summarizeRecordCounts(inspection.summary)}
             {inspection.exported_at && ` · Exported ${inspection.exported_at.slice(0, 16).replace('T', ' ')} UTC`}
           </div>
 

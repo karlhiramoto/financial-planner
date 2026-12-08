@@ -27,6 +27,7 @@ import {
   TickerCategoryMapping,
   formatMoney,
 } from '../types';
+import { CONTROL_CHAR_RE, errMsg, resolveFx } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -57,7 +58,6 @@ interface TargetDraftRow {
   preferredTicker: string;
 }
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 const MAX_PREFERRED_TICKER_LEN = 32;
 const DEFAULT_DRIFT_BAND_ABS_PCT = 2;
 const DEFAULT_DRIFT_BAND_REL_PCT = 20;
@@ -284,7 +284,7 @@ export const AllocationTab: React.FC<Props> = ({
     );
   }
 
-  const fx = rebalancing.fx_usd_per_eur || 1.1;
+  const fx = resolveFx(rebalancing.fx_usd_per_eur);
   const chartData = buildAllocationChartData(rebalancing.categories);
   const isDenseChart = chartData.length > 6;
 
@@ -517,7 +517,7 @@ export const AllocationTab: React.FC<Props> = ({
       setStatusMessage(`Saved ${payload.length} allocation target${payload.length === 1 ? '' : 's'}.`);
     } catch (err) {
       if (mountedRef.current) {
-        setTargetEditorError(err instanceof Error ? err.message : String(err));
+        setTargetEditorError(errMsg(err));
       }
     } finally {
       busySaveTargetsRef.current = false;
@@ -548,7 +548,7 @@ export const AllocationTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        setActionError(`Could not auto-categorize holdings: ${err instanceof Error ? err.message : String(err)}`);
+        setActionError(`Could not auto-categorize holdings: ${errMsg(err)}`);
       }
     } finally {
       busyReclassifyRef.current = false;
@@ -582,7 +582,7 @@ export const AllocationTab: React.FC<Props> = ({
     } catch (err) {
       if (mountedRef.current) {
         setActionError(
-          `Could not update category for '${ticker}': ${err instanceof Error ? err.message : String(err)}`,
+          `Could not update category for '${ticker}': ${errMsg(err)}`,
         );
       }
       throw err;
@@ -623,7 +623,7 @@ export const AllocationTab: React.FC<Props> = ({
     } catch (err) {
       if (mountedRef.current) {
         setActionError(
-          `Could not reset category for '${ticker}': ${err instanceof Error ? err.message : String(err)}`,
+          `Could not reset category for '${ticker}': ${errMsg(err)}`,
         );
       }
       throw err;

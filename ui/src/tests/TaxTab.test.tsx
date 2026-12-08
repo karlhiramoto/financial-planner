@@ -574,4 +574,44 @@ describe('TaxTab', () => {
     // $185,000 / 1.14 = €162,281
     expect(screen.getByText('€162,281')).toBeInTheDocument();
   });
+
+  it.each([
+    ['negative', -2],
+    ['zero', 0],
+    ['infinite', Number.POSITIVE_INFINITY],
+    ['NaN', Number.NaN],
+  ])(
+    'falls back to taxPlan FX when tlh FX is %s, and to 1.1 when both are invalid',
+    (_label, badFx) => {
+      const { unmount } = render(
+        <TaxTab
+          tlh={{ ...SAMPLE_TLH, fx_usd_per_eur: badFx }}
+          taxPlan={{ ...SAMPLE_TAX_PLAN, fx_usd_per_eur: 1.25 }}
+          currency="EUR"
+          filters={DEFAULT_FILTERS}
+          bridge={makeBridge()}
+          onRecalculate={vi.fn(async () => {})}
+        />,
+      );
+
+      // Falls through invalid tlh FX to taxPlan FX (1.25): $3,400 / 1.25 = €2,720; $185,000 / 1.25 = €148,000
+      expect(screen.getByText('€2,720')).toBeInTheDocument();
+      expect(screen.getByText('€148,000')).toBeInTheDocument();
+      unmount();
+
+      render(
+        <TaxTab
+          tlh={{ ...SAMPLE_TLH, fx_usd_per_eur: badFx }}
+          taxPlan={{ ...SAMPLE_TAX_PLAN, fx_usd_per_eur: Number.POSITIVE_INFINITY }}
+          currency="EUR"
+          filters={DEFAULT_FILTERS}
+          bridge={makeBridge()}
+          onRecalculate={vi.fn(async () => {})}
+        />,
+      );
+
+      // Both invalid -> falls back to 1.1: $3,400 / 1.1 = €3,091
+      expect(screen.getByText('€3,091')).toBeInTheDocument();
+    },
+  );
 });

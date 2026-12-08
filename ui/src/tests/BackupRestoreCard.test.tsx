@@ -1002,4 +1002,33 @@ describe('BackupRestoreCard', () => {
       expect(screen.queryByRole('region', { name: 'Enable Banking AIS Authorization' })).not.toBeInTheDocument();
     });
   });
+
+  it('formats saved backup sizes just under 1 MiB as 1.00 MB via shared formatBytes', () => {
+    const backup = {
+      filename: 'near-1mib-backup.zip',
+      location: 'backups' as const,
+      path: '/tmp/fp/backups/near-1mib-backup.zip',
+      size_bytes: 1024 * 1024 - 1,
+      modified_at: '2026-12-07T10:00:00Z',
+      kind: 'zip_backup' as const,
+      export_scope: 'full' as const,
+      schema_version: 6,
+      source_data_mode: 'live' as const,
+      has_encrypted_credentials: false,
+      is_pre_import_backup: false,
+    };
+
+    render(
+      <BackupRestoreCard
+        connections={makeConnections({ backups: [backup] })}
+        bridge={makeBridge(vi.fn(async () => ({ backups_dir: '/tmp/fp/backups', backups: [backup] })))}
+        onRefresh={vi.fn(async () => undefined)}
+        onChecklistAction={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('near-1mib-backup.zip')).toBeInTheDocument();
+    expect(screen.getByText('1.00 MB')).toBeInTheDocument();
+    expect(screen.queryByText('1024.0 KB')).not.toBeInTheDocument();
+  });
 });

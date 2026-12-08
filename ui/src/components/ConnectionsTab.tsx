@@ -30,6 +30,7 @@ import {
   InstitutionItem,
   isSafeHttpUrl,
 } from '../types';
+import { errMsg, formatBytes } from '../lib/format';
 import { BackupRestoreCard } from './BackupRestoreCard';
 import {
   CONNECTOR_TYPE_OPTIONS,
@@ -106,10 +107,6 @@ function isPemCredentialField(field: string): boolean {
 
 function normalizePemText(raw: string): string {
   return raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-}
-
-function formatByteSize(bytes: number): string {
-  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 /** O(n) linear PEM block inspector (zero regex backtracking) with encrypted-key detection. */
@@ -598,7 +595,6 @@ export const ConnectionsTab: React.FC<Props> = ({
     );
   }
 
-  const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const runCountrySync = async (country: string, triggerEl: HTMLButtonElement | null) => {
     setFeedback(null);
@@ -1704,8 +1700,8 @@ export const ConnectionsTab: React.FC<Props> = ({
         setCredFeedback({
           kind: 'status',
           text: replacedPrior
-            ? `Replaced previous PEM text with '${file.name}' (${formatByteSize(file.size)}) locally. Click Save to Keyring to store it, or Undo to restore.`
-            : `Loaded '${file.name}' (${formatByteSize(file.size)}) locally. Click Save to Keyring to store it securely.`,
+            ? `Replaced previous PEM text with '${file.name}' (${formatBytes(file.size)}) locally. Click Save to Keyring to store it, or Undo to restore.`
+            : `Loaded '${file.name}' (${formatBytes(file.size)}) locally. Click Save to Keyring to store it securely.`,
         });
       }
     } catch (err) {
@@ -3548,7 +3544,7 @@ export const ConnectionsTab: React.FC<Props> = ({
                 </label>
                 {pemFileMeta ? (
                   <span className="fp-badge fp-badge--ok">
-                    <FileText size={12} aria-hidden="true" /> {pemFileMeta.name} ({formatByteSize(pemFileMeta.bytes)})
+                    <FileText size={12} aria-hidden="true" /> {pemFileMeta.name} ({formatBytes(pemFileMeta.bytes)})
                   </span>
                 ) : (
                   <span className="fp-kpi-sub">
