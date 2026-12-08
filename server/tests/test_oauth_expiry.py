@@ -2,7 +2,7 @@
 
 Schwab used `float(expires_at or 0)` and `float(expires_in or 1800)`: a malformed stored expiry
 crashed the sync, and a garbage, non-positive or non-finite `expires_in` from the token endpoint
-was persisted as an already-expired, `NaN` or never-expiring token. Both brokers and `main.py`
+was persisted as an already-expired, `NaN` or never-expiring token. Both brokers and `tools/auth_flows.py`
 now share the finite-number and timestamp-overflow guards in `connectors/oauth.py`.
 """
 
@@ -285,7 +285,7 @@ def test_oauth_leaf_ast_guard_catches_forbidden_imports(bad_source: str) -> None
         pytest.param(robinhood, "token_needs_refresh", oauth.token_needs_refresh, id="robinhood-token_needs_refresh"),
         pytest.param(robinhood, "_compute_expires_at", oauth.compute_expires_at, id="robinhood-_compute_expires_at"),
         pytest.param(robinhood, "_expires_at_to_iso", oauth.expires_at_to_iso, id="robinhood-_expires_at_to_iso"),
-        pytest.param(auth_flows_tools, "expires_at_to_iso", oauth.expires_at_to_iso, id="auth-flows-tools-expires_at_to_iso"),
+        pytest.param(auth_flows_tools, "expires_at_to_iso", oauth.expires_at_to_iso, id="auth_flows-expires_at_to_iso"),
     ],
 )
 def test_consumers_use_shared_oauth_helpers(module: ModuleType, attr_name: str, expected_obj: Any) -> None:
@@ -539,7 +539,7 @@ async def test_schwab_refresh_with_non_finite_expires_in_defaults_to_30_minutes(
     assert before + 1800 - 5 <= saved["expires_at"] <= time.time() + 1800 + 5
 
 
-# ── Robinhood & main.py overflow / out-of-range expiry guards ─────────────
+# ── Robinhood & tools/auth_flows.py overflow / out-of-range expiry guards ──
 
 
 @pytest.mark.parametrize(

@@ -91,6 +91,7 @@ from .constants import MAX_UPLOAD_ARCHIVE_B64_CHARS as MAX_UPLOAD_ARCHIVE_B64_CH
 from .constants import MAX_UPLOAD_ARCHIVE_BYTES as MAX_UPLOAD_ARCHIVE_BYTES
 # Secret-field list is used by `tools/institutions.py`; read-only re-export for existing importers.
 from .constants import KNOWN_INSTITUTION_SECRET_FIELDS as KNOWN_INSTITUTION_SECRET_FIELDS
+# Non-ASPSP country groups are used by `tools/auth_flows.py`; read-only re-export for existing importers.
 from .constants import NON_ASPSP_COUNTRY_GROUPS as NON_ASPSP_COUNTRY_GROUPS
 from .constants import SQLITE_MAX_INT64 as SQLITE_MAX_INT64
 from .constants import SQLITE_MAX_INT64 as _SQLITE_MAX_INT64
@@ -134,8 +135,8 @@ from .tool_args import parse_signed_float as _parse_signed_float  # noqa: F401  
 from .tool_args import parse_strict_bool as _parse_strict_bool
 from .tool_args import resolve_spending_window as _resolve_spending_window
 from .tools import ToolContext
-from .tools import auth_flows as auth_flows_tools
 from .tools import analytics as analytics_tools
+from .tools import auth_flows as auth_flows_tools
 from .tools import backup as backup_tools
 from .tools import categories as categories_tools
 from .tools import institutions as institutions_tools
