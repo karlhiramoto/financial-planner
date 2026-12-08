@@ -37,12 +37,9 @@ from ..util.numbers import safe_float as _safe_float
 from ..util.text import CONTROL_CHAR_RE
 from .asset_classification import extract_explicit_source_category, extract_generic_raw_asset_class
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
-from .ibkr import (
-    _extract_list,
-    _map_ibkr_asset_category,
-    _normalize_ibkr_date,
-    _persist_broker_snapshot,
-)
+from .broker_snapshot import extract_list as _extract_list
+from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
+from .ibkr import _map_ibkr_asset_category, _normalize_ibkr_date
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
 

@@ -1,0 +1,248 @@
+"""Shared broker snapshot persistence for read-only broker connectors.
+
+`persist_broker_snapshot` writes a normalized `{accounts, holdings, tax_lots, transactions}` snapshot
+(as produced by `ibkr.parse_ibkr_flex_xml`, `ibkr.normalize_generic_broker_mcp_payload`, the Schwab
+API mapper or the Robinhood MCP mapper) in one transaction, converting values to USD/EUR and pruning
+holdings sold since the last snapshot of the same day. `extract_list` pulls a list of dict rows out
+of a loosely shaped MCP/REST payload. Both used to live in `ibkr.py` as private helpers imported by
+`schwab.py` and `robinhood.py`; `ibkr.py` keeps the old private names as aliases.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..db.repository import LedgerRepository, utc_now_iso
+from .base import SyncResult
+
+
+def extract_list(payload: Any, *keys: str) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if isinstance(payload, dict):
+        for k in keys:
+            val = payload.get(k)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def persist_broker_snapshot(
+    repo: LedgerRepository,
+    *,
+    inst_id: str,
+    source_tag: str,
+    parsed: dict[str, Any],
+    extra_warnings: list[str] | None = None,
+) -> SyncResult:
+    """Persist normalized accounts, holdings, tax lots, and transactions atomically."""
+    fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
+    warnings: list[str] = list(extra_warnings or [])
+    ext_to_id: dict[str, str] = {}
+
+    with repo.connect() as conn:
+        acct_count = 0
+        synced_acct_dates: dict[str, str] = {}
+        for acc in parsed.get("accounts", []):
+            ext = str(acc["external_id"])
+            local_id = f"{inst_id}_{ext}".lower().replace(" ", "_")
+            ext_to_id[ext] = local_id
+            as_of_d = acc.get("balance_as_of") or utc_now_iso()[:10]
+            synced_acct_dates[local_id] = as_of_d
+            if acc.get("_cash_warning"):
+                warnings.append(str(acc["_cash_warning"]))
+            repo.upsert_account(
+                {
+                    "id": local_id,
+                    "institution_id": inst_id,
+                    "external_id": ext,
+                    "name": acc["name"],
+                    "account_type": acc["account_type"],
+                    "tax_bucket": acc["tax_bucket"],
+                    "currency": acc["currency"],
+                    "balance_local": float(acc.get("balance_local", 0.0)),
+                    "balance_as_of": as_of_d,
+                },
+                conn=conn,
+            )
+            acct_count += 1
+
+        def _resolve_acct(ext_id: str) -> str:
+            if ext_id in ext_to_id:
+                return ext_to_id[ext_id]
+            fallback = f"{inst_id}_{ext_id}".lower().replace(" ", "_")
+            ext_to_id[ext_id] = fallback
+            today_d = utc_now_iso()[:10]
+            synced_acct_dates[fallback] = today_d
+            repo.upsert_account(
+                {
+                    "id": fallback,
+                    "institution_id": inst_id,
+                    "external_id": ext_id,
+                    "name": f"{inst_id} {ext_id}",
+                    "account_type": "taxable",
+                    "tax_bucket": "taxable",
+                    "currency": "USD",
+                    "balance_local": 0.0,
+                    "balance_as_of": today_d,
+                },
+                conn=conn,
+            )
+            return fallback
+
+        holdings_count = 0
+        synced_tickers_by_acct_date: dict[tuple[str, str], set[str]] = {}
+        accounts_with_holdings: set[str] = set()
+        for h in parsed.get("holdings", []):
+            acc_id = _resolve_acct(str(h["account_external_id"]))
+            ccy = str(h.get("currency") or "USD").upper()
+            mv_local = float(h.get("market_value_local") or 0.0)
+            mv_usd, warn = repo.convert_to_usd(mv_local, ccy)
+            if warn and warn not in warnings:
+                warnings.append(warn)
+            mv_eur = mv_usd / fx_rate if fx_rate > 0 else mv_usd
+            repo.upsert_holding(
+                {
+                    "account_id": acc_id,
+                    "as_of_date": h["as_of_date"],
+                    "ticker": h["ticker"],
+                    "normalized_ticker": h["normalized_ticker"],
+                    "name": h.get("name"),
+                    "asset_category": h.get("asset_category", "Uncategorized"),
+                    "raw_asset_class": h.get("raw_asset_class"),
+                    "source_category": h.get("source_category"),
+                    "currency": ccy,
+                    "quantity": float(h["quantity"]),
+                    "cost_basis_local": float(h.get("cost_basis_local", 0.0)),
+                    "market_price_local": float(h.get("market_price_local", 0.0)),
+                    "market_value_local": round(mv_local, 2),
+                    "market_value_usd": round(mv_usd, 2),
+                    "market_value_eur": round(mv_eur, 2),
+                    "source": source_tag,
+                },
+                conn=conn,
+            )
+            synced_tickers_by_acct_date.setdefault((acc_id, h["as_of_date"]), set()).add(h["normalized_ticker"])
+            accounts_with_holdings.add(acc_id)
+            holdings_count += 1
+
+        # Remove stale/sold holdings from the same (account_id, as_of_date) snapshot (including rows
+        # re-tagged with 'market_data' by daily or auto-unblock price refreshes)
+        for (acc_id, as_of_d), active_tickers in synced_tickers_by_acct_date.items():
+            placeholders = ",".join("?" for _ in active_tickers)
+            conn.execute(
+                f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data') "  # noqa: S608
+                f"AND normalized_ticker NOT IN ({placeholders})",
+                [acc_id, as_of_d, source_tag, *sorted(active_tickers)],
+            )
+
+        # If a synced broker account previously held positions and now reports 0 open holdings,
+        # advance its latest holdings date with a zero-quantity marker so sold positions are not double-counted.
+        for acc_id, as_of_d in synced_acct_dates.items():
+            if acc_id in accounts_with_holdings:
+                continue
+            prior_row = conn.execute(
+                "SELECT 1 FROM holdings WHERE account_id = ? AND ABS(quantity) > 1e-9 LIMIT 1",
+                (acc_id,),
+            ).fetchone()
+            if prior_row:
+                conn.execute(
+                    "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data')",
+                    (acc_id, as_of_d, source_tag),
+                )
+                repo.upsert_holding(
+                    {
+                        "account_id": acc_id,
+                        "as_of_date": as_of_d,
+                        "ticker": "CASH:ZERO",
+                        "normalized_ticker": "CASH:ZERO",
+                        "name": "No Open Positions",
+                        "asset_category": "Cash",
+                        "raw_asset_class": "CASH",
+                        "source_category": None,
+                        "currency": "USD",
+                        "quantity": 0.0,
+                        "cost_basis_local": 0.0,
+                        "market_price_local": 0.0,
+                        "market_value_local": 0.0,
+                        "market_value_usd": 0.0,
+                        "market_value_eur": 0.0,
+                        "source": source_tag,
+                    },
+                    conn=conn,
+                )
+
+        # Refresh open tax lots for accounts that supplied lot-level data (avoid duplicate inserts on re-sync)
+        lot_rows = parsed.get("tax_lots") or []
+        if lot_rows:
+            lot_acct_ids = {_resolve_acct(str(lot["account_external_id"])) for lot in lot_rows}
+            for acc_id in lot_acct_ids:
+                conn.execute(
+                    "DELETE FROM tax_lots WHERE account_id = ? AND source = ? AND is_open = 1",
+                    (acc_id, source_tag),
+                )
+            for lot in lot_rows:
+                acc_id = _resolve_acct(str(lot["account_external_id"]))
+                ccy = str(lot.get("currency") or "USD").upper()
+                cb_local = float(lot["cost_basis_local"])
+                cb_usd, warn = repo.convert_to_usd(cb_local, ccy)
+                if warn and warn not in warnings:
+                    warnings.append(warn)
+                conn.execute(
+                    """
+                    INSERT INTO tax_lots (
+                        account_id, normalized_ticker, acquired_date, quantity,
+                        cost_basis_local, currency, fx_rate_at_acquisition,
+                        cost_basis_usd, is_open, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        acc_id,
+                        lot["normalized_ticker"],
+                        lot["acquired_date"],
+                        float(lot["quantity"]),
+                        round(cb_local, 2),
+                        ccy,
+                        lot.get("fx_rate_at_acquisition"),
+                        round(cb_usd, 2),
+                        source_tag,
+                    ),
+                )
+
+        tx_count = 0
+        for tx in parsed.get("transactions", []):
+            acc_id = _resolve_acct(str(tx["account_external_id"]))
+            ccy = str(tx.get("currency") or "USD").upper()
+            amt_local = float(tx["amount_local"])
+            amt_usd, warn = repo.convert_to_usd(amt_local, ccy)
+            if warn and warn not in warnings:
+                warnings.append(warn)
+            amt_eur = amt_usd / fx_rate if fx_rate > 0 else amt_usd
+            repo.upsert_transaction(
+                {
+                    "account_id": acc_id,
+                    "external_tx_id": tx["external_tx_id"],
+                    "booking_date": tx["booking_date"],
+                    "amount_local": amt_local,
+                    "currency": ccy,
+                    "amount_usd": round(amt_usd, 2),
+                    "amount_eur": round(amt_eur, 2),
+                    "merchant": tx.get("merchant"),
+                    "description": tx.get("description"),
+                    "category": tx.get("category", "Investment"),
+                    "tx_type": tx.get("tx_type", "trade"),
+                    "source": source_tag,
+                },
+                conn=conn,
+            )
+            tx_count += 1
+
+    return SyncResult(
+        institution_id=inst_id,
+        status="ok",
+        accounts_updated=acct_count,
+        holdings_updated=holdings_count,
+        transactions_added=tx_count,
+        warnings=warnings,
+        synced_at=utc_now_iso(),
+    )

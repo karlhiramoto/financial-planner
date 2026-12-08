@@ -23,9 +23,11 @@ from ..secrets import SecretStore
 from ..util.numbers import safe_float as _safe_float
 from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
-from .ibkr import _persist_broker_snapshot, normalize_generic_broker_mcp_payload
+from .broker_mcp import ReadOnlyBrokerMcpConnector
+from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
+from .ibkr import normalize_generic_broker_mcp_payload
 from .market_data import normalize_ticker_for_yahoo
-from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
+from .mcp_readonly_client import load_oauth_token_json
 
 SCHWAB_API_BASE = "https://api.schwabapi.com"
 SCHWAB_OAUTH_TOKEN_URL = f"{SCHWAB_API_BASE}/v1/oauth/token"
@@ -406,85 +408,23 @@ class SchwabApiConnector:
             )
 
 
-class SchwabMcpConnector:
+class SchwabMcpConnector(ReadOnlyBrokerMcpConnector):
     """Strictly read-only Charles Schwab Official MCP connector (pluggable endpoint)."""
 
     connector_type = "schwab_mcp"
-
-    def __init__(
-        self,
-        secrets: SecretStore,
-        *,
-        session_factory: SessionFactory | None = None,
-    ) -> None:
-        self.secrets = secrets
-        self._session_factory = session_factory
-
-    async def check_health(self, institution: dict[str, Any]) -> HealthStatus:
-        inst_id = institution["id"]
-        has_tok = self.secrets.has_secret(inst_id, "oauth_token_json")
-        mcp_url = str((institution.get("config") or {}).get("mcp_url") or "").strip()
-        ok = has_tok and bool(mcp_url)
-        msg = (
-            "Schwab Official MCP ready (strict read-only allowlist)."
-            if ok
-            else "Configure config.mcp_url (Schwab MCP pilot endpoint) and store 'oauth_token_json' in OS Keyring, or use 'schwab_api'."
-        )
-        return HealthStatus(institution_id=inst_id, ok=ok, has_credentials=has_tok, message=msg)
-
-    async def sync(
-        self,
-        institution: dict[str, Any],
-        repo: LedgerRepository,
-        force: bool = False,
-    ) -> SyncResult:
-        del force
-        inst_id = institution["id"]
-        cfg = institution.get("config") or {}
-        endpoint = str(cfg.get("mcp_url") or "").strip()
-        token_data = load_oauth_token_json(self.secrets, inst_id)
-        access_token = str((token_data or {}).get("access_token") or "").strip()
-
-        if not endpoint or not access_token:
-            return SyncResult(
-                institution_id=inst_id,
-                status="needs_consent",
-                warnings=[
-                    "Schwab Official MCP requires config.mcp_url and 'oauth_token_json' in OS Keyring. "
-                    "Use 'schwab_api' (Schwab Individual Developer API) if you do not yet have Schwab MCP pilot access."
-                ],
-            )
-
-        try:
-            async with ReadOnlyMcpClient(
-                endpoint_url=endpoint,
-                allowed_tools=SCHWAB_READONLY_ALLOWLIST,
-                access_token=access_token,
-                session_factory=self._session_factory,
-            ) as client:
-                await client.discover_readonly_tools()
-                available = client.discovered_normalized_tools
-                acct_tool = next((t for t in ("get_accounts",) if t in available), None)
-                pos_tool = next((t for t in ("get_positions", "get_portfolio_positions") if t in available), None)
-                bal_tool = next((t for t in ("get_account_balances",) if t in available), None)
-                tx_tool = next((t for t in ("get_transactions", "get_order_history") if t in available), None)
-
-                raw_accounts = await client.call_readonly_tool(acct_tool) if acct_tool else []
-                raw_positions = await client.call_readonly_tool(pos_tool) if pos_tool else []
-                raw_balances = await client.call_readonly_tool(bal_tool) if bal_tool else {}
-                raw_txs = await client.call_readonly_tool(tx_tool) if tx_tool else []
-
-            parsed = normalize_generic_broker_mcp_payload(
-                broker_prefix="Schwab",
-                raw_accounts=raw_accounts,
-                raw_positions=raw_positions,
-                raw_balances=raw_balances,
-                raw_transactions=raw_txs,
-            )
-            return _persist_broker_snapshot(repo, inst_id=inst_id, source_tag="schwab_mcp", parsed=parsed)
-        except Exception as exc:  # noqa: BLE001
-            return SyncResult(
-                institution_id=inst_id,
-                status="error",
-                error=redact_secrets(f"{type(exc).__name__}: {exc}"),
-            )
+    broker_prefix = "Schwab"
+    allowed_tools = SCHWAB_READONLY_ALLOWLIST
+    default_mcp_url = None  # Pilot endpoint: `config.mcp_url` is required.
+    account_tools = ("get_accounts",)
+    position_tools = ("get_positions", "get_portfolio_positions")
+    balance_tools = ("get_account_balances",)
+    transaction_tools = ("get_transactions", "get_order_history")
+    ready_message = "Schwab Official MCP ready (strict read-only allowlist)."
+    not_ready_message = (
+        "Configure config.mcp_url (Schwab MCP pilot endpoint) and store 'oauth_token_json' in OS Keyring, or use 'schwab_api'."
+    )
+    needs_consent_warning = (
+        "Schwab Official MCP requires config.mcp_url and 'oauth_token_json' in OS Keyring. "
+        "Use 'schwab_api' (Schwab Individual Developer API) if you do not yet have Schwab MCP pilot access."
+    )
+    normalize_payload = staticmethod(normalize_generic_broker_mcp_payload)

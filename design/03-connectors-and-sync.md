@@ -47,6 +47,13 @@ Used to sync official remote broker MCP servers **only when triggered** (never a
   1. Discovers remote tools (and optional `inputSchema` parameter definitions via `list_tool_definitions` when supported) via `list_tools()`.
   2. Intersects discovered tools against a per-broker **explicit read-only allowlist** AND rejects any tool matching the write/order regex from `design/01-security-and-readonly.md`.
   3. Calls only account/balance/position/lot/transaction read tools, normalizes outputs into `accounts`, `holdings`, `tax_lots`, and `transactions`, and closes the session immediately.
+- **Shared broker MCP connector (`connectors/broker_mcp.py`):**
+  - `ReadOnlyBrokerMcpConnector` holds the common `check_health`/`sync` flow for `ibkr_mcp` and `schwab_mcp`: load `oauth_token_json`, resolve `config.mcp_url` (or the class `default_mcp_url`), return `needs_consent` when either is missing, call the first discovered tool from each candidate list (accounts, positions, balances, transactions), normalize, persist, and redact any error.
+  - `IbkrMcpConnector` and `SchwabMcpConnector` only declare class attributes: allowlist, tool candidates in preference order, default endpoint, user-facing messages, and `normalize_payload`.
+- **Shared broker snapshot persistence (`connectors/broker_snapshot.py`):**
+  - `persist_broker_snapshot(repo, *, inst_id, source_tag, parsed, extra_warnings=None)` writes normalized accounts, holdings, tax lots and transactions in one transaction and prunes sold holdings from the same-day snapshot. It is used by IBKR Flex/MCP, Schwab API/MCP and Robinhood MCP.
+  - `extract_list(payload, *keys)` returns the dict rows of a list payload or of the first list-valued key.
+  - `ibkr.py` keeps `_persist_broker_snapshot` and `_extract_list` as aliases.
 
 ### 3.2 Interactive Brokers (`connectors/ibkr.py`)
 - **Mode A — `ibkr_flex` (Primary, Zero Order Endpoints):**
