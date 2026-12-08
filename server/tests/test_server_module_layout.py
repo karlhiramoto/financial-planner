@@ -5,6 +5,8 @@
 third-party packages or other `financial_planner` modules, or the split reintroduces import cycles.
 `main.py` keeps re-exporting every moved name (parsers under their old `_parse_*` /
 `_resolve_spending_window` names), and `backup.py` re-exports `MAX_UPLOAD_ARCHIVE_BYTES`.
+`runtime.py` (`AppRuntime` and the data-dir helpers) may import connectors and storage layers but never
+`main`, `tools` or `harness`; `main.py` re-exports its public names.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from financial_planner import backup, constants, main, tool_args
+from financial_planner import backup, constants, main, runtime, tool_args
 
 PKG_DIR = Path(main.__file__).resolve().parent
 ALLOWED_STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__"}
@@ -216,6 +218,63 @@ def test_tool_arg_alias_inventory_matches_tool_args_module() -> None:
 @pytest.mark.parametrize(("old_name", "new_name"), TOOL_ARG_ALIASES)
 def test_main_keeps_private_aliases_for_tool_args(old_name: str, new_name: str) -> None:
     assert getattr(main, old_name) is getattr(tool_args, new_name)
+
+
+RUNTIME_FORBIDDEN_MODULES = frozenset({"main", "tools", "harness"})
+
+
+def _forbidden_runtime_imports(source: str) -> list[str]:
+    """Imports of `main`/`tools`/`harness` anywhere in `source` (relative, bare-dot or absolute)."""
+    violations: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            if node.level == 1 and node.module is None:
+                targets = [alias.name for alias in node.names]
+            elif node.level == 1:
+                targets = [node.module.split(".", 1)[0]]
+            elif node.level == 0 and (node.module or "").startswith("financial_planner"):
+                rest = (node.module or "").removeprefix("financial_planner").lstrip(".")
+                targets = [rest.split(".", 1)[0]] if rest else [alias.name for alias in node.names]
+            else:
+                continue
+            violations.extend(f"from {'.' * node.level}{node.module or ''} import {name}" for name in targets if name in RUNTIME_FORBIDDEN_MODULES)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] == "financial_planner" and len(parts) > 1 and parts[1] in RUNTIME_FORBIDDEN_MODULES:
+                    violations.append(f"import {alias.name}")
+    return violations
+
+
+def test_runtime_never_imports_main_tools_or_harness() -> None:
+    assert _forbidden_runtime_imports((PKG_DIR / "runtime.py").read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(
+    "bad_source",
+    [
+        pytest.param("from .main import create_server\n", id="relative-main"),
+        pytest.param("from . import tools\n", id="bare-dot-tools"),
+        pytest.param("from .tools.sync import register\n", id="relative-tools-submodule"),
+        pytest.param("from financial_planner.harness import cli\n", id="absolute-harness"),
+        pytest.param("from financial_planner import main\n", id="absolute-package-from"),
+        pytest.param("import financial_planner.main\n", id="absolute-import"),
+        pytest.param("def lazy():\n    from . import main\n    return main\n", id="local-scope"),
+    ],
+)
+def test_runtime_import_guard_catches_forbidden_imports(bad_source: str) -> None:
+    assert _forbidden_runtime_imports(bad_source), f"Guard missed forbidden import: {bad_source!r}"
+
+
+@pytest.mark.parametrize("name", ["AppRuntime", "default_data_dir", "resolve_data_dir_arg"])
+def test_main_reexports_runtime_names(name: str) -> None:
+    assert getattr(main, name) is getattr(runtime, name)
+
+
+def test_resolve_data_dir_arg_still_rejects_the_plugin_checkout() -> None:
+    plugin_root = PKG_DIR.parents[2]
+    assert (plugin_root / "AGENTS.md").is_file()
+    assert runtime.resolve_data_dir_arg(plugin_root / "server") == runtime.default_data_dir()
 
 
 @pytest.mark.parametrize(
