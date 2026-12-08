@@ -20,18 +20,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import os
 import re
 import secrets as py_secrets
-import time
-from datetime import datetime, timezone
-from typing import Any, TypeGuard
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
-from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
+from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
 from ..util.numbers import safe_float as _safe_float
 from ..util.text import CONTROL_CHAR_RE
@@ -42,6 +39,9 @@ from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
 from .ibkr import _map_ibkr_asset_category, _normalize_ibkr_date
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
+from .oauth import compute_expires_at as _compute_expires_at
+from .oauth import expires_at_to_iso as _expires_at_to_iso
+from .oauth import token_needs_refresh
 
 
 def _parse_bool_flag(raw: Any) -> bool:
@@ -50,10 +50,6 @@ def _parse_bool_flag(raw: Any) -> bool:
     if isinstance(raw, (int, float)):
         return raw == 1
     return str(raw or "").strip().lower() in {"true", "1", "yes"}
-
-
-def _is_finite_number(val: Any) -> TypeGuard[int | float]:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
 WRITE_SCOPE_RE = re.compile(r"(?:^|[:._-])(write|trade|trading|order|orders|execute|admin|transfer|payment|pis)(?:$|[:._-])", re.IGNORECASE)
@@ -496,24 +492,6 @@ def parse_robinhood_callback(callback_url: str) -> tuple[str, str, str | None]:
         raise ValueError("Redirect URL contains duplicate 'iss' parameters.")
     iss = iss_vals[0].strip() if iss_vals and iss_vals[0].strip() else None
     return code_vals[0].strip(), state_vals[0].strip(), iss
-
-
-def _compute_expires_at(raw_expires_in: Any) -> float | None:
-    if raw_expires_in is None or isinstance(raw_expires_in, bool):
-        return None
-    try:
-        secs = float(raw_expires_in)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(secs) or secs <= 0:
-        return None
-    return round(time.time() + secs, 3)
-
-
-def _expires_at_to_iso(expires_at: float | None) -> str | None:
-    if expires_at is None or not math.isfinite(expires_at) or expires_at <= 0:
-        return None
-    return datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 async def exchange_robinhood_oauth_code(
@@ -1427,12 +1405,7 @@ class RobinhoodMcpConnector:
         has_access = bool(str((token_data or {}).get("access_token") or "").strip())
         has_refresh = bool(str((token_data or {}).get("refresh_token") or "").strip())
         has_tok = has_access or has_refresh
-        exp_val = (token_data or {}).get("expires_at")
-        exp_iso = (
-            None
-            if has_refresh
-            else (_expires_at_to_iso(float(exp_val)) if _is_finite_number(exp_val) else None)
-        )
+        exp_iso = None if has_refresh else _expires_at_to_iso((token_data or {}).get("expires_at"))
         return HealthStatus(
             institution_id=inst_id,
             ok=has_tok,
@@ -1456,11 +1429,7 @@ class RobinhoodMcpConnector:
     ) -> tuple[str, dict[str, Any]]:
         access_token = str(token_data.get("access_token") or "").strip()
         refresh_token = str(token_data.get("refresh_token") or "").strip()
-        raw_exp = token_data.get("expires_at")
-        expires_at = float(raw_exp) if _is_finite_number(raw_exp) else 0.0
-
-        needs_refresh = force_refresh or (not access_token) or (expires_at > 0 and time.time() >= expires_at - 60)
-        if not needs_refresh:
+        if not token_needs_refresh(token_data, force_refresh=force_refresh):
             return access_token, token_data
 
         if not refresh_token:
@@ -2041,16 +2010,7 @@ class RobinhoodMcpConnector:
             # Only set consent_expires_at when no refresh_token exists; short-lived access tokens
             # with a refresh_token renew automatically and should not show false "Consent Expired" warnings.
             has_refresh = bool(str(active_bundle.get("refresh_token") or "").strip())
-            exp_val = active_bundle.get("expires_at")
-            exp_iso = (
-                None
-                if has_refresh
-                else (
-                    normalize_iso_utc(_expires_at_to_iso(float(exp_val)))
-                    if _is_finite_number(exp_val)
-                    else None
-                )
-            )
+            exp_iso = None if has_refresh else _expires_at_to_iso(active_bundle.get("expires_at"))
             with repo.connect() as conn:
                 conn.execute(
                     "UPDATE institutions SET consent_expires_at = ? WHERE id = ?",

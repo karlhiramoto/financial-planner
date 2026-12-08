@@ -28,9 +28,12 @@ from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
 from .ibkr import normalize_generic_broker_mcp_payload
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import load_oauth_token_json
+from .oauth import compute_expires_at, token_needs_refresh
 
 SCHWAB_API_BASE = "https://api.schwabapi.com"
 SCHWAB_OAUTH_TOKEN_URL = f"{SCHWAB_API_BASE}/v1/oauth/token"
+# Schwab access tokens last 30 minutes; used when a refresh response omits or garbles `expires_in`.
+SCHWAB_DEFAULT_TOKEN_LIFETIME_S = 1800.0
 
 SCHWAB_READONLY_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -144,11 +147,9 @@ class SchwabApiConnector:
         force_refresh: bool = False,
     ) -> str:
         access_token = str(token_data.get("access_token") or "").strip()
-        expires_at = float(token_data.get("expires_at") or 0.0)
         refresh_token = str(token_data.get("refresh_token") or "").strip()
 
-        needs_refresh = force_refresh or (not access_token) or (expires_at > 0 and time.time() >= expires_at - 60)
-        if not needs_refresh:
+        if not token_needs_refresh(token_data, force_refresh=force_refresh):
             return access_token
 
         if not refresh_token:
@@ -190,11 +191,14 @@ class SchwabApiConnector:
         if not new_access:
             raise RuntimeError("Schwab OAuth refresh response missing access_token.")
 
+        expires_at = compute_expires_at(refreshed.get("expires_in"))
+        if expires_at is None:
+            expires_at = round(time.time() + SCHWAB_DEFAULT_TOKEN_LIFETIME_S, 3)
         updated_bundle = {
             **token_data,
             "access_token": new_access,
             "refresh_token": str(refreshed.get("refresh_token") or refresh_token),
-            "expires_at": time.time() + float(refreshed.get("expires_in") or 1800),
+            "expires_at": expires_at,
             "token_type": refreshed.get("token_type") or "Bearer",
         }
         updated_bundle.pop("client_secret", None)
