@@ -13,6 +13,8 @@ third-party packages or other `financial_planner` modules, or the split reintrod
 from __future__ import annotations
 
 import ast
+import importlib
+import importlib.util
 import json
 import subprocess
 import sys
@@ -353,7 +355,7 @@ def _forbidden_tool_imports(source: str, module_name: str, tool_modules: frozens
 
 
 def test_tools_package_has_tool_groups() -> None:
-    assert {"analytics", "backup", "categories", "real_estate"} <= TOOL_GROUP_MODULES
+    assert {"analytics", "backup", "categories", "institutions", "real_estate"} <= TOOL_GROUP_MODULES
     subdirs = [p.name for p in TOOLS_DIR.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert subdirs == [], f"Unexpected subpackages under tools/: {subdirs}"
 
@@ -400,6 +402,74 @@ def test_tool_import_guard_catches_forbidden_imports(bad_source: str) -> None:
 )
 def test_tool_import_guard_allows_shared_layers(ok_source: str) -> None:
     assert _forbidden_tool_imports(ok_source, "real_estate", frozenset({"real_estate", "backup", "sync"})) == []
+
+
+def _unresolvable_tool_imports(source: str) -> list[str]:
+    """Relative imports in a `financial_planner.tools.*` module (including function-local ones) that fail to resolve.
+
+    Code moved out of `main.py` keeps `from .x import y` lines; inside `tools/` they must become `from ..x import y`.
+    Checks both the target module spec and every imported name (submodule or module attribute).
+    """
+    package = ["financial_planner", "tools"]
+    missing: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.ImportFrom) or not node.level:
+            continue
+        shown = f"from {'.' * node.level}{node.module or ''} import {', '.join(a.name for a in node.names)}"
+        if node.level > len(package):
+            missing.append(shown)
+            continue
+        mod = ".".join(package[: len(package) - node.level + 1] + ([node.module] if node.module else []))
+        try:
+            spec = importlib.util.find_spec(mod)
+        except (ModuleNotFoundError, ValueError):
+            spec = None
+        if spec is None:
+            missing.append(shown)
+            continue
+        imported_mod: Any | None = None
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            try:
+                sub_spec = importlib.util.find_spec(f"{mod}.{alias.name}")
+            except (ModuleNotFoundError, ValueError):
+                sub_spec = None
+            if sub_spec is not None:
+                continue
+            if imported_mod is None:
+                try:
+                    imported_mod = importlib.import_module(mod)
+                except Exception:  # noqa: BLE001
+                    missing.append(shown)
+                    break
+            if not hasattr(imported_mod, alias.name):
+                missing.append(shown)
+                break
+    return missing
+
+
+@pytest.mark.parametrize("module_name", sorted(TOOL_GROUP_MODULES | {"__init__"}))
+def test_tool_module_relative_imports_resolve(module_name: str) -> None:
+    source = (TOOLS_DIR / f"{module_name}.py").read_text(encoding="utf-8")
+    assert _unresolvable_tool_imports(source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expect_missing"),
+    [
+        pytest.param("def lazy():\n    from .connectors.base import BaseConnector\n", True, id="local-single-dot"),
+        pytest.param("from .runtime import AppRuntime\n", True, id="module-single-dot"),
+        pytest.param("def lazy():\n    from . import runtime\n", True, id="local-single-dot-bare-name"),
+        pytest.param("from . import NotAName\n", True, id="unknown-package-attr"),
+        pytest.param("from ..constants import NO_SUCH_CONSTANT\n", True, id="unknown-module-attr"),
+        pytest.param("def lazy():\n    from ..connectors.base import BaseConnector\n", False, id="local-double-dot"),
+        pytest.param("from . import ToolContext\n", False, id="tool-context"),
+        pytest.param("from .. import runtime\n", False, id="parent-bare-submodule"),
+    ],
+)
+def test_unresolvable_tool_import_guard(source: str, expect_missing: bool) -> None:
+    assert bool(_unresolvable_tool_imports(source)) is expect_missing
 
 
 def test_main_registers_every_tool_group() -> None:
