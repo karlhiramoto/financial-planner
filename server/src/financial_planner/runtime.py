@@ -4,7 +4,7 @@
 Keyring secret store, the sync orchestrator, lifecycle locks and restore epochs, and the
 short-lived pending OAuth/PSD2 authorization sessions (Enable Banking, Robinhood, Plaid).
 `default_data_dir` / `resolve_data_dir_arg` pick `${PLUGIN_DATA}` safely. Moved out of `main.py`
-(which re-exports these names); must never import `main` or `tools`.
+(which re-exports these names); must never import `main`, `tools` or `harness`.
 """
 
 from __future__ import annotations

@@ -224,20 +224,31 @@ RUNTIME_FORBIDDEN_MODULES = frozenset({"main", "tools", "harness"})
 
 
 def _forbidden_runtime_imports(source: str) -> list[str]:
-    """Imports of `main`/`tools`/`harness` anywhere in `source` (relative, bare-dot or absolute)."""
+    """Imports of `main`/`tools`/`harness` (or escaping/star relative imports) anywhere in `source`."""
     violations: list[str] = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ImportFrom):
-            if node.level == 1 and node.module is None:
-                targets = [alias.name for alias in node.names]
-            elif node.level == 1:
-                targets = [node.module.split(".", 1)[0]]
-            elif node.level == 0 and (node.module or "").startswith("financial_planner"):
-                rest = (node.module or "").removeprefix("financial_planner").lstrip(".")
-                targets = [rest.split(".", 1)[0]] if rest else [alias.name for alias in node.names]
-            else:
+            mod = node.module or ""
+            imported_names = [alias.name for alias in node.names]
+            imported = ", ".join(imported_names)
+            if node.level >= 2:
+                violations.append(f"from {'.' * node.level}{mod} import {imported}")
                 continue
-            violations.extend(f"from {'.' * node.level}{node.module or ''} import {name}" for name in targets if name in RUNTIME_FORBIDDEN_MODULES)
+            if node.level == 1 and node.module is None:
+                if "*" in imported_names or any(name in RUNTIME_FORBIDDEN_MODULES for name in imported_names):
+                    violations.append(f"from . import {imported}")
+                continue
+            if node.level == 1:
+                if mod.split(".", 1)[0] in RUNTIME_FORBIDDEN_MODULES:
+                    violations.append(f"from .{mod} import {imported}")
+                continue
+            if mod == "financial_planner":
+                if "*" in imported_names or any(name in RUNTIME_FORBIDDEN_MODULES for name in imported_names):
+                    violations.append(f"from {mod} import {imported}")
+            elif mod.startswith("financial_planner."):
+                rest = mod.removeprefix("financial_planner.")
+                if rest.split(".", 1)[0] in RUNTIME_FORBIDDEN_MODULES:
+                    violations.append(f"from {mod} import {imported}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 parts = alias.name.split(".")
@@ -255,9 +266,12 @@ def test_runtime_never_imports_main_tools_or_harness() -> None:
     [
         pytest.param("from .main import create_server\n", id="relative-main"),
         pytest.param("from . import tools\n", id="bare-dot-tools"),
+        pytest.param("from . import *\n", id="bare-dot-star"),
         pytest.param("from .tools.sync import register\n", id="relative-tools-submodule"),
+        pytest.param("from ..financial_planner.main import create_server\n", id="parent-relative"),
         pytest.param("from financial_planner.harness import cli\n", id="absolute-harness"),
         pytest.param("from financial_planner import main\n", id="absolute-package-from"),
+        pytest.param("from financial_planner import *\n", id="absolute-package-star"),
         pytest.param("import financial_planner.main\n", id="absolute-import"),
         pytest.param("def lazy():\n    from . import main\n    return main\n", id="local-scope"),
     ],
@@ -266,15 +280,39 @@ def test_runtime_import_guard_catches_forbidden_imports(bad_source: str) -> None
     assert _forbidden_runtime_imports(bad_source), f"Guard missed forbidden import: {bad_source!r}"
 
 
+def test_runtime_has_no_transitive_main_tools_or_harness_import() -> None:
+    """Fresh isolated interpreter check: importing `runtime` never loads `main`, `tools`, or `harness`."""
+    probe = (
+        "import json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import financial_planner.runtime; "
+        "forbidden = {'main', 'tools', 'harness'}; "
+        "found = sorted(m for m in sys.modules if m.startswith('financial_planner.') and m.split('.')[1] in forbidden); "
+        "print(json.dumps(found))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(PKG_DIR.parent)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert res.returncode == 0, f"Isolated runtime import probe failed: {res.stderr}"
+    assert json.loads(res.stdout) == []
+
+
 @pytest.mark.parametrize("name", ["AppRuntime", "default_data_dir", "resolve_data_dir_arg"])
 def test_main_reexports_runtime_names(name: str) -> None:
     assert getattr(main, name) is getattr(runtime, name)
 
 
-def test_resolve_data_dir_arg_still_rejects_the_plugin_checkout() -> None:
+def test_resolve_data_dir_arg_still_rejects_the_plugin_checkout(tmp_path: Path) -> None:
     plugin_root = PKG_DIR.parents[2]
     assert (plugin_root / "AGENTS.md").is_file()
-    assert runtime.resolve_data_dir_arg(plugin_root / "server") == runtime.default_data_dir()
+    expected_default = runtime.default_data_dir()
+    for inside in (plugin_root, plugin_root / "server", plugin_root / "ui", plugin_root / "hooks"):
+        assert runtime.resolve_data_dir_arg(inside) == expected_default
+    assert runtime.resolve_data_dir_arg(tmp_path) == tmp_path.resolve()
 
 
 @pytest.mark.parametrize(

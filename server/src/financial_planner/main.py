@@ -127,7 +127,8 @@ from .constants import (
     UI_EDITABLE_CONFIG_KEYS,
 )
 from .constants import SPENDING_WINDOW_DAYS as SPENDING_WINDOW_DAYS
-# Pending-auth limits are used by `runtime.AppRuntime`; re-exported for existing importers.
+# Pending-auth limits are used by `runtime.AppRuntime`; read-only re-exports for existing importers
+# (tests patching these values must target `financial_planner.runtime`, not `main`).
 from .constants import MAX_PENDING_EB_AUTH_ENTRIES as MAX_PENDING_EB_AUTH_ENTRIES
 from .constants import MAX_PENDING_PLAID_AUTH_ENTRIES as MAX_PENDING_PLAID_AUTH_ENTRIES
 from .constants import MAX_PENDING_RH_AUTH_ENTRIES as MAX_PENDING_RH_AUTH_ENTRIES
