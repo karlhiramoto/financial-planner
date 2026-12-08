@@ -1183,7 +1183,8 @@ async def test_gdrive_cursor_stripping_plaid_env_switch_export_scrubbing_and_sec
     dst_zip.write_bytes(Path(cfg_exp["backup_path"]).read_bytes())
 
     # Also seed a pending auth entry to verify clear_all_pending_auth() runs on import
-    dst_rt._pending_eb_auth[(False, "dummy")] = ("st", None, 9999999999.0, None)
+    dst_rt._pending_eb_auth.put((False, "dummy"), ("st", None))
+    assert len(dst_rt._pending_eb_auth) == 1
 
     await dst_mcp.call_tool("import_database_backup", {"backup_path": dst_zip.name, "import_mode": "connections_only"})
     assert len(dst_rt._pending_eb_auth) == 0
