@@ -3,6 +3,7 @@
 ## 1. MCP Server Registration (`server/src/financial_planner/main.py`)
 
 - Server name: `"financial-planner"` (`FastMCP("financial-planner")`).
+- `create_server` in `main.py` registers every tool and the UI resource. Shared constants (`APP_URI`, `SERVER_API_VERSION`, `DASHBOARD_META`, `APP_ONLY_META`, `HOST_MODES`) live in `constants.py`; strict argument parsers live in `tool_args.py`.
 - UI Resource URI: `APP_URI = "ui://financial-planner/dashboard.html"`, `mime_type="text/html;profile=mcp-app"`, `meta={"ui": {"prefersBorder": False}}`.
 - Entrypoint Metadata on `open_financial_dashboard`:
   ```python

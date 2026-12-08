@@ -81,6 +81,7 @@ from .connectors.robinhood import (
     validate_robinhood_oauth_url,
     validate_robinhood_redirect_uri,
 )
+from .constants import MAX_UPLOAD_ARCHIVE_BYTES as MAX_UPLOAD_ARCHIVE_BYTES
 from .db.migrations import (
     CANONICAL_COLUMNS_BY_TABLE,
     CANONICAL_TABLES,
@@ -109,7 +110,6 @@ ENCRYPTED_CREDS_FORMAT = "financial-planner-credentials"
 ENCRYPTED_CREDS_VERSION = 1
 
 MAX_DISK_ARCHIVE_BYTES = 100 * 1024 * 1024  # 100 MiB on-disk cap
-MAX_UPLOAD_ARCHIVE_BYTES = 5 * 1024 * 1024  # 5 MiB raw (~6.7 MiB base64) for MCP App IPC upload
 MAX_ZIP_ENTRIES = 16
 MAX_TOTAL_UNCOMPRESSED_BYTES = 260 * 1024 * 1024  # 260 MiB cap
 MAX_LISTED_BACKUPS = 50
