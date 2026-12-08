@@ -1319,14 +1319,9 @@ def create_server(
         skip_vpn_check: bool = False,
     ) -> dict[str, Any]:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
-        with runtime._lifecycle_lock:
-            runtime.reload_live_profile_if_changed()
-            runtime._active_sync_count += 1
-            mode_demo = runtime.demo
-            start_epoch = runtime._restore_epoch[mode_demo]
-            target_repo = runtime.repo
-            orch = runtime.orchestrator
-        try:
+        with runtime.sync_lease(reload_profile=True) as lease:
+            target_repo = lease.repo
+            orch = lease.orchestrator
             result = await orch.run_sync(
                 country=country,
                 institution_ids=institution_ids,
@@ -1334,13 +1329,8 @@ def create_server(
                 skip_vpn_check=skip_vpn_check,
             )
             if any(r["status"] == "ok" for r in result.get("results", [])):
-                with runtime._lifecycle_lock:
-                    if runtime._restore_epoch[mode_demo] == start_epoch:
-                        compute_net_worth_summary(target_repo, persist_snapshot=True)
+                lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
             return result
-        finally:
-            with runtime._lifecycle_lock:
-                runtime._active_sync_count = max(0, runtime._active_sync_count - 1)
 
     @mcp.tool(name="import_sheets_bootstrap", title="Import Google Sheets Bootstrap (Read-Only)")
     async def import_sheets_bootstrap(
@@ -1400,13 +1390,9 @@ def create_server(
         setup_resolved = _precheck_json(setup_path, "setup_json_path")
         tmoap_resolved = _precheck_json(tmoap_path, "tmoap_json_path")
 
-        with runtime._lifecycle_lock:
-            runtime._active_sync_count += 1
-            mode_demo = runtime.demo
-            start_epoch = runtime._restore_epoch[mode_demo]
-            target_repo = runtime.repo
-            orch = runtime.orchestrator
-        try:
+        with runtime.sync_lease() as lease:
+            target_repo = lease.repo
+            orch = lease.orchestrator
             # Parse & validate rebalancing targets upfront (without mutating SQLite or profile.yaml yet)
             # and fail fast if live profile.yaml on disk is corrupt before running any SQLite imports.
             validated_targets: list[AllocationTargetConfig] = []
@@ -1500,7 +1486,7 @@ def create_server(
                 price_res = await runtime.resolve_unpriced_holdings_after_write(
                     repo=target_repo,
                     orchestrator=orch,
-                    is_demo=mode_demo,
+                    is_demo=lease.demo,
                     pre_snapshot=pre_prices,
                     pre_unpriced_keys=pre_unpriced_keys,
                     explicit_sources={"sheets_bootstrap"},
@@ -1512,13 +1498,8 @@ def create_server(
                         summary["warnings"] = combined_warnings
 
             if nw_resolved is not None or tmoap_resolved is not None:
-                with runtime._lifecycle_lock:
-                    if runtime._restore_epoch[mode_demo] == start_epoch:
-                        compute_net_worth_summary(target_repo, persist_snapshot=True)
+                lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
             return summary
-        finally:
-            with runtime._lifecycle_lock:
-                runtime._active_sync_count = max(0, runtime._active_sync_count - 1)
 
     @mcp.tool(name="ingest_documents", title="Ingest Financial Statements")
     async def ingest_documents(
@@ -1557,13 +1538,9 @@ def create_server(
                 entry["property_id"] = property_id
             if parser_hint and "parser_hint" not in entry:
                 entry["parser_hint"] = parser_hint
-        with runtime._lifecycle_lock:
-            runtime._active_sync_count += 1
-            mode_demo = runtime.demo
-            start_epoch = runtime._restore_epoch[mode_demo]
-            target_repo = runtime.repo
-            orch = runtime.orchestrator
-        try:
+        with runtime.sync_lease() as lease:
+            target_repo = lease.repo
+            orch = lease.orchestrator
             pre_prices = target_repo.snapshot_known_holding_prices()
             pre_unpriced_keys = {
                 (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
@@ -1597,7 +1574,7 @@ def create_server(
                     price_res = await runtime.resolve_unpriced_holdings_after_write(
                         repo=target_repo,
                         orchestrator=orch,
-                        is_demo=mode_demo,
+                        is_demo=lease.demo,
                         pre_snapshot=pre_prices,
                         pre_unpriced_keys=pre_unpriced_keys,
                         explicit_keys=touched_holding_keys,
@@ -1605,13 +1582,8 @@ def create_server(
                     )
                     if price_res is not None:
                         result["price_resolution"] = price_res
-                with runtime._lifecycle_lock:
-                    if runtime._restore_epoch[mode_demo] == start_epoch:
-                        compute_net_worth_summary(target_repo, persist_snapshot=True)
+                lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
             return result
-        finally:
-            with runtime._lifecycle_lock:
-                runtime._active_sync_count = max(0, runtime._active_sync_count - 1)
 
     @mcp.tool(name="record_parsed_statement", title="Commit Verified Statement Data")
     async def record_parsed_statement(
@@ -1628,13 +1600,9 @@ def create_server(
         """Commit user-verified structured fields extracted from a `needs_review` document."""
         if isinstance(document_id, bool) or not isinstance(document_id, int) or not (1 <= document_id <= _SQLITE_MAX_INT64):
             raise ValueError("document_id must be a positive 64-bit integer.")
-        with runtime._lifecycle_lock:
-            runtime._active_sync_count += 1
-            mode_demo = runtime.demo
-            start_epoch = runtime._restore_epoch[mode_demo]
-            target_repo = runtime.repo
-            orch = runtime.orchestrator
-        try:
+        with runtime.sync_lease() as lease:
+            target_repo = lease.repo
+            orch = lease.orchestrator
             pre_prices: KnownPriceSnapshot = {}
             pre_unpriced_keys: set[tuple[str, str, str]] = set()
             if record_type == "holding_snapshot":
@@ -1664,7 +1632,7 @@ def create_server(
                 price_res = await runtime.resolve_unpriced_holdings_after_write(
                     repo=target_repo,
                     orchestrator=orch,
-                    is_demo=mode_demo,
+                    is_demo=lease.demo,
                     pre_snapshot=pre_prices,
                     pre_unpriced_keys=pre_unpriced_keys,
                     explicit_keys=explicit_snap_keys,
@@ -1685,21 +1653,16 @@ def create_server(
                         if refreshed_row is not None and isinstance(res.get("summary"), dict):
                             res["summary"]["market_price_local"] = float(refreshed_row["market_price_local"])
                             res["summary"]["market_value_local"] = float(refreshed_row["market_value_local"])
-                            with runtime._lifecycle_lock:
-                                if runtime._restore_epoch[mode_demo] == start_epoch:
-                                    target_repo.update_ingested_document_status(
-                                        document_id,
-                                        status="parsed",
-                                        parser_used=f"verified_{record_type}",
-                                        extracted_summary=res["summary"],
-                                    )
-            with runtime._lifecycle_lock:
-                if runtime._restore_epoch[mode_demo] == start_epoch:
-                    compute_net_worth_summary(target_repo, persist_snapshot=True)
+                            lease.run_if_current(
+                                lambda: target_repo.update_ingested_document_status(
+                                    document_id,
+                                    status="parsed",
+                                    parser_used=f"verified_{record_type}",
+                                    extracted_summary=res["summary"],
+                                )
+                            )
+            lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
             return res
-        finally:
-            with runtime._lifecycle_lock:
-                runtime._active_sync_count = max(0, runtime._active_sync_count - 1)
 
     @mcp.tool(name="load_demo_data", title="Load Isolated Demo Dataset")
     def load_demo_data(reset: bool = True) -> dict[str, Any]:
