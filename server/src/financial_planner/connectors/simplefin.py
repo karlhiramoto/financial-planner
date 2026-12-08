@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -24,13 +23,14 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from ..util.numbers import safe_float as _safe_float
+from ..util.text import mask_digits as _mask_digits
 from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import normalize_ticker_for_yahoo
 from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_LOOKBACK_DAYS = 90
-LONG_DIGITS_RE = re.compile(r"\b\d{6,}\b")
 
 EXPLICIT_CREDIT_CARD_TERMS = (
     "credit card",
@@ -45,18 +45,6 @@ EXPLICIT_CREDIT_CARD_TERMS = (
 )
 
 
-def _safe_float(raw: Any, default: float = 0.0) -> float:
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        val = float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return default
-    if not math.isfinite(val):
-        return default
-    return val
-
-
 def _epoch_to_iso_date(raw: Any) -> str:
     if raw is None or isinstance(raw, bool):
         return utc_now_iso()[:10]
@@ -67,10 +55,6 @@ def _epoch_to_iso_date(raw: Any) -> str:
         return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
     except (ValueError, OSError, OverflowError):
         return utc_now_iso()[:10]
-
-
-def _mask_digits(text: str) -> str:
-    return LONG_DIGITS_RE.sub(lambda m: f"****{m.group(0)[-4:]}", text).strip()
 
 
 def _scrub_simplefin_error(

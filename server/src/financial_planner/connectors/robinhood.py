@@ -33,6 +33,8 @@ import httpx
 
 from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
 from ..secrets import SecretStore
+from ..util.numbers import safe_float as _safe_float
+from ..util.text import CONTROL_CHAR_RE
 from .asset_classification import extract_explicit_source_category, extract_generic_raw_asset_class
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .ibkr import (
@@ -43,19 +45,6 @@ from .ibkr import (
 )
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
-
-
-def _safe_float(raw: Any, default: float = 0.0) -> float:
-    """Parse finite numeric values safely, rejecting booleans, NaN, and Infinity."""
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        val = float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return default
-    if not math.isfinite(val):
-        return default
-    return val
 
 
 def _parse_bool_flag(raw: Any) -> bool:
@@ -101,7 +90,6 @@ ROBINHOOD_OAUTH_ALLOWED_HOSTS: tuple[str, ...] = (
     "api.robinhood.com",
 )
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MAX_TAX_LOT_SYMBOL_QUERIES = 50
 MAX_PER_ACCOUNT_QUERIES = 20
 # inputSchema parameter names that scope a Robinhood MCP tool to one account, in preference order

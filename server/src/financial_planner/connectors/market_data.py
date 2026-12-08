@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
+from ..util.currency import norm_currency as _norm_currency
 from .base import HealthStatus, SyncResult, redact_secrets
 
 DEFAULT_BENCHMARKS = ["^GSPC", "^NDX", "VT", "VGK", "AGG"]
@@ -141,12 +142,6 @@ HISTORICAL_SPOT_MAX_AGE_DAYS = 7
 
 
 KnownPriceSnapshot = dict[tuple[str | None, str, str], tuple[float, str, str]]
-
-
-def _norm_currency(raw: Any, default: str = "USD") -> str:
-    """Normalize a currency value safely, falling back to `default` on blank/whitespace strings."""
-    cleaned = str(raw or "").strip().upper()
-    return cleaned or default
 
 
 def _append_capped_warning(warnings: list[str], msg: str, *, cap: int = MAX_MARKET_DATA_WARNINGS) -> None:

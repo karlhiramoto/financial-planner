@@ -27,6 +27,8 @@ import jwt
 
 from ..db.repository import LedgerRepository, normalize_iso_utc, parse_iso_utc, utc_now_iso
 from ..secrets import SecretStore
+from ..util.numbers import safe_float as _safe_float
+from ..util.text import CONTROL_CHAR_RE
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
@@ -45,7 +47,6 @@ LONG_DIGIT_OR_IBAN_RE = re.compile(
     r"\b(?:[A-Za-z]{2}\d{2}[A-Za-z0-9]{10,30}|(?!(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\b)\d{6,})\b"
 )
 APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{3,128}\Z")
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 EBIH_PREFIX = "ebih:"
 
 
@@ -149,18 +150,6 @@ def has_shared_enable_banking_credentials(secrets: SecretStore) -> dict[str, boo
         "has_app_id": has_app,
         "ready": has_key and has_app,
     }
-
-
-def _safe_float(raw: Any, default: float = 0.0) -> float:
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        val = float(str(raw).replace(",", "").strip())
-    except ValueError:
-        return default
-    if not math.isfinite(val):
-        return default
-    return val
 
 
 def _mask_text_account_numbers(text: str) -> str:

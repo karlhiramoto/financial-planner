@@ -10,18 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import math
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
 from typing import Any
-
 from urllib.parse import urlparse
 
 import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from ..util.numbers import safe_float as _safe_float
 from .asset_classification import (
     extract_explicit_source_category,
     extract_generic_raw_asset_class,
@@ -51,18 +50,6 @@ IBKR_READONLY_ALLOWLIST: frozenset[str] = frozenset(
         "get_contract_details",
     }
 )
-
-
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        out = float(str(val).replace(",", "").strip())
-    except ValueError:
-        return default
-    if not math.isfinite(out):
-        return default
-    return out
 
 
 def _normalize_ibkr_date(raw: str | None) -> str:
