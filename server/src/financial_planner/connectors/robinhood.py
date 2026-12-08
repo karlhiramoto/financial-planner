@@ -24,7 +24,6 @@ import math
 import os
 import re
 import secrets as py_secrets
-import time
 from datetime import datetime, timezone
 from typing import Any, TypeGuard
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -42,6 +41,8 @@ from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
 from .ibkr import _map_ibkr_asset_category, _normalize_ibkr_date
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
+from .oauth import compute_expires_at as _compute_expires_at
+from .oauth import token_needs_refresh
 
 
 def _parse_bool_flag(raw: Any) -> bool:
@@ -496,18 +497,6 @@ def parse_robinhood_callback(callback_url: str) -> tuple[str, str, str | None]:
         raise ValueError("Redirect URL contains duplicate 'iss' parameters.")
     iss = iss_vals[0].strip() if iss_vals and iss_vals[0].strip() else None
     return code_vals[0].strip(), state_vals[0].strip(), iss
-
-
-def _compute_expires_at(raw_expires_in: Any) -> float | None:
-    if raw_expires_in is None or isinstance(raw_expires_in, bool):
-        return None
-    try:
-        secs = float(raw_expires_in)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(secs) or secs <= 0:
-        return None
-    return round(time.time() + secs, 3)
 
 
 def _expires_at_to_iso(expires_at: float | None) -> str | None:
@@ -1456,11 +1445,7 @@ class RobinhoodMcpConnector:
     ) -> tuple[str, dict[str, Any]]:
         access_token = str(token_data.get("access_token") or "").strip()
         refresh_token = str(token_data.get("refresh_token") or "").strip()
-        raw_exp = token_data.get("expires_at")
-        expires_at = float(raw_exp) if _is_finite_number(raw_exp) else 0.0
-
-        needs_refresh = force_refresh or (not access_token) or (expires_at > 0 and time.time() >= expires_at - 60)
-        if not needs_refresh:
+        if not token_needs_refresh(token_data, force_refresh=force_refresh):
             return access_token, token_data
 
         if not refresh_token:
