@@ -8,7 +8,9 @@ import { describe, expect, it } from 'vitest';
  * `react-is` dependency must match the installed React major: a stale `react-is`
  * (e.g. 18.x under React 19) does not recognize React 19's element symbol, so
  * series wrapped in a Fragment are silently dropped from the chart.
- * `ui/package.json` `overrides.recharts["react-is"] = "$react"` keeps them in lockstep.
+ * `ui/package.json` `overrides.recharts["react-is@18"] = "$react"` keeps them in
+ * lockstep (the `@18` qualifier avoids npm 10 vs. npm 11 lockfile divergence on
+ * hoisted `prop-types/node_modules/react-is`).
  */
 const DATA = [
   { x: 'a', y: 1, z: 2 },

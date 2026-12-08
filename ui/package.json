@@ -33,7 +33,7 @@
   },
   "overrides": {
     "recharts": {
-      "react-is": "$react"
+      "react-is@18": "$react"
     }
   }
 }
