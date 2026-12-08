@@ -1,0 +1,857 @@
+"""Process-wide runtime state for the Financial Planner MCP server.
+
+`AppRuntime` owns the live and isolated demo SQLite repositories, the active `profile.yaml`, the OS
+Keyring secret store, the sync orchestrator, lifecycle locks and restore epochs, and the
+short-lived pending OAuth/PSD2 authorization sessions (Enable Banking, Robinhood, Plaid).
+`default_data_dir` / `resolve_data_dir_arg` pick `${PLUGIN_DATA}` safely. Moved out of `main.py`
+(which re-exports these names); must never import `main`, `tools` or `harness`.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import secrets as py_secrets
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, redact_secrets
+from .connectors.enable_banking import EnableBankingConnector
+from .connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector
+from .connectors.market_data import (
+    KnownPriceSnapshot,
+    MarketDataConnector,
+    apply_last_known_price_fallback,
+    is_market_quoteable_holding,
+    is_unpriced_holding,
+)
+from .connectors.plaid import PlaidConnector
+from .connectors.robinhood import RobinhoodMcpConnector
+from .connectors.schwab import SchwabApiConnector, SchwabMcpConnector
+from .connectors.simplefin import SimpleFinConnector
+from .connectors.teller import TellerConnector
+from .constants import (
+    MAX_PENDING_EB_AUTH_ENTRIES,
+    MAX_PENDING_PLAID_AUTH_ENTRIES,
+    MAX_PENDING_RH_AUTH_ENTRIES,
+    PENDING_EB_AUTH_TTL_SECONDS,
+    PENDING_PLAID_AUTH_TTL_SECONDS,
+    PENDING_RH_AUTH_TTL_SECONDS,
+)
+from .db.repository import LedgerRepository
+from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
+from .profile import (
+    UserProfile,
+    ensure_private_dir,
+    load_profile,
+    parse_profile_bytes,
+    save_profile_with_bytes,
+)
+from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
+
+
+def default_data_dir() -> Path:
+    env_dir = (os.environ.get("FINANCIAL_PLANNER_DATA_DIR") or os.environ.get("PLUGIN_DATA") or "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return base / "financial-planner"
+    return Path.home() / ".local" / "share" / "financial-planner"
+
+
+def resolve_data_dir_arg(raw: str | Path | None) -> Path:
+    """Resolve `--data-dir` safely, falling back to `default_data_dir()` if blank or inside the plugin repo.
+
+    Guards against host environments where `${PLUGIN_DATA}` expands to `""`, unexpanded
+    `"${PLUGIN_DATA}"`, or `"."` (which resolves to `plugin_root/server` via `uv --directory`).
+    """
+    if raw is None:
+        return default_data_dir()
+    cleaned = str(raw).strip()
+    if cleaned in {"", ".", "./", ".\\", "${PLUGIN_DATA}", "$PLUGIN_DATA"}:
+        return default_data_dir()
+    candidate = Path(cleaned).resolve()
+    plugin_root = Path(__file__).resolve().parents[3]
+    if candidate == plugin_root or candidate.is_relative_to(plugin_root):
+        return default_data_dir()
+    return candidate
+
+
+def _read_profile_bytes(data_dir: Path) -> bytes | None:
+    path = data_dir / "profile.yaml"
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+class AppRuntime:
+    """Holds live + isolated demo SQLite repos, profile, and OS Keyring secret store."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        demo: bool = False,
+        secret_store: SecretStore | None = None,
+        ip_checker: IpCountryChecker | None = None,
+        connector_overrides: Sequence[BaseConnector] | None = None,
+    ) -> None:
+        self.data_dir = ensure_private_dir(Path(data_dir))
+        self.imports_dir = ensure_private_dir(self.data_dir / "imports")
+        self.backups_dir = ensure_private_dir(self.data_dir / "backups")
+        self.live_secrets: SecretStore = secret_store or KeyringSecretStore()
+        # Demo mode uses an isolated in-memory SecretStore so demo actions NEVER mutate live OS Keyring.
+        # When tests explicitly instantiate demo=True with a MemorySecretStore, reuse that injected store.
+        self._demo_secrets: SecretStore = (
+            secret_store if (demo and isinstance(secret_store, MemorySecretStore)) else MemorySecretStore()
+        )
+        self._ip_checker = ip_checker
+        self._connector_overrides = list(connector_overrides or [])
+        self._pending_eb_auth_lock = threading.Lock()
+        self._pending_rh_auth_lock = threading.Lock()
+        self._pending_plaid_auth_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._profile_lock = threading.Lock()
+        # Mode-scoped DB restore/reset epoch (False=live, True=demo): incremented on DB restore or Demo reset
+        # so in-flight async auth/sync tasks abort stale writes if their target DB was replaced underneath them,
+        # without breaking Demo <-> Live mode-switch isolation.
+        self._restore_epoch: dict[bool, int] = {False: 0, True: 0}
+        self._active_sync_count = 0
+        # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
+        self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
+        # Maps (demo_mode, institution_id) -> pending Robinhood OAuth PKCE/DCR state dict
+        self._pending_rh_auth: dict[tuple[bool, str], dict[str, Any]] = {}
+        # Maps (demo_mode, institution_id) -> pending Plaid Hosted Link state dict
+        self._pending_plaid_auth: dict[tuple[bool, str], dict[str, Any]] = {}
+
+        # Live storage (never wiped by demo mode!)
+        self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
+        self.live_profile: UserProfile = load_profile(self.data_dir)
+        self._live_profile_bytes: bytes | None = _read_profile_bytes(self.data_dir)
+        self._last_profile_reload_warning: str | None = None
+        if not self.live_repo.list_allocation_targets() and self.live_profile.allocation_targets:
+            self.live_repo.replace_allocation_targets([t.model_dump() for t in self.live_profile.allocation_targets])
+
+        # Isolated demo storage (created lazily when demo mode is entered)
+        self._demo_repo: LedgerRepository | None = None
+        self._demo_profile: UserProfile | None = None
+        self._live_sessions_migrated = False
+        self.demo = False
+
+        self.ensure_default_global_sources(self.live_repo)
+
+        if demo:
+            self.activate_demo_mode(reset=False)
+        else:
+            self._migrate_legacy_eb_sessions(self.live_repo, self.live_secrets)
+            self._live_sessions_migrated = True
+
+    @property
+    def secrets(self) -> SecretStore:
+        if self.demo:
+            return self._demo_secrets
+        return self.live_secrets
+
+    @property
+    def repo(self) -> LedgerRepository:
+        if self.demo and self._demo_repo is not None:
+            return self._demo_repo
+        return self.live_repo
+
+    @property
+    def profile(self) -> UserProfile:
+        if self.demo and self._demo_profile is not None:
+            return self._demo_profile
+        return self.live_profile
+
+    @property
+    def orchestrator(self) -> SyncOrchestrator:
+        orch = SyncOrchestrator(
+            self.repo,
+            self.profile,
+            ip_checker=self._ip_checker,
+            is_demo=self.demo,
+        )
+        orch.register(MarketDataConnector())
+        orch.register(IbkrFlexConnector(self.secrets))
+        orch.register(IbkrMcpConnector(self.secrets))
+        orch.register(RobinhoodMcpConnector(self.secrets))
+        orch.register(SchwabApiConnector(self.secrets))
+        orch.register(SchwabMcpConnector(self.secrets))
+        orch.register(EnableBankingConnector(self.secrets))
+        orch.register(SimpleFinConnector(self.secrets))
+        orch.register(PlaidConnector(self.secrets))
+        orch.register(TellerConnector(self.secrets))
+        for custom_conn in self._connector_overrides:
+            orch.register(custom_conn)
+        return orch
+
+    async def resolve_unpriced_holdings_after_write(
+        self,
+        *,
+        repo: LedgerRepository,
+        orchestrator: SyncOrchestrator,
+        is_demo: bool,
+        pre_snapshot: KnownPriceSnapshot,
+        pre_unpriced_keys: set[tuple[str, str, str]],
+        explicit_keys: set[tuple[str, str, str]] | None = None,
+        explicit_account_ids: set[str] | None = None,
+        explicit_sources: set[str] | None = None,
+        strict_explicit: bool = False,
+    ) -> dict[str, Any] | None:
+        """Unblock newly or explicitly written unpriced holdings via `market_data_global` or offline fallback.
+
+        Uses the caller-pinned `repo`, `orchestrator`, and `is_demo` throughout async execution so
+        concurrent mode switches or restores can never contaminate the wrong ledger. Never invokes
+        the live Yahoo Finance network fetcher while in Demo Mode.
+        """
+        current_unpriced = [
+            h
+            for h in repo.list_latest_holdings(primary_only=False)
+            if is_unpriced_holding(h)
+        ]
+
+        def _is_in_scope(h: dict[str, Any]) -> bool:
+            key = (str(h["account_id"]), str(h["as_of_date"]), str(h["normalized_ticker"]))
+            if strict_explicit:
+                return bool(explicit_keys and key in explicit_keys)
+            if explicit_keys and key in explicit_keys:
+                return True
+            if explicit_account_ids and str(h["account_id"]) in explicit_account_ids:
+                return True
+            if explicit_sources and str(h.get("source") or "") in explicit_sources:
+                return True
+            return key not in pre_unpriced_keys
+
+        target_unpriced = [h for h in current_unpriced if _is_in_scope(h)]
+        if not target_unpriced:
+            return None
+
+        has_quoteable = any(is_market_quoteable_holding(h) for h in target_unpriced)
+        all_insts = repo.list_institutions(enabled_only=False)
+        md_inst = next(
+            (i for i in all_insts if i["id"] == "market_data_global"),
+            next((i for i in all_insts if i["connector_type"] == "market_data"), None),
+        )
+        md_connector = orchestrator.connectors.get("market_data")
+        demo_blocks_live_network = bool(is_demo and getattr(md_connector, "uses_live_network", False))
+        if (
+            has_quoteable
+            and md_inst
+            and bool(md_inst.get("enabled", True))
+            and md_connector is not None
+            and not demo_blocks_live_network
+        ):
+            md_id = str(md_inst["id"])
+            try:
+                if hasattr(md_connector, "resolve_unpriced_holdings"):
+                    md_res = await md_connector.resolve_unpriced_holdings(
+                        md_inst,
+                        repo,
+                        unpriced_holdings=target_unpriced,
+                        fallback_prices=pre_snapshot,
+                    )
+                else:
+                    md_res = await md_connector.sync(md_inst, repo, force=True)
+                    still_unpriced_keys = {
+                        (str(h["account_id"]), str(h["normalized_ticker"]))
+                        for h in target_unpriced
+                    }
+                    still_unpriced = [
+                        h
+                        for h in repo.list_latest_holdings(primary_only=False)
+                        if is_unpriced_holding(h)
+                        and (str(h["account_id"]), str(h["normalized_ticker"])) in still_unpriced_keys
+                    ]
+                    if still_unpriced:
+                        fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+                            repo,
+                            still_unpriced,
+                            pre_snapshot=pre_snapshot,
+                            reason="market_data_global returned no quote",
+                        )
+                        merged_warnings = list(md_res.warnings)
+                        for w in fb_warnings:
+                            if w not in merged_warnings:
+                                merged_warnings.append(w)
+                        md_res = md_res.model_copy(
+                            update={
+                                "holdings_updated": md_res.holdings_updated + fb_updated,
+                                "warnings": merged_warnings,
+                            }
+                        )
+                payload: dict[str, Any] = {
+                    "source": md_id,
+                    "status": md_res.status,
+                    "holdings_updated": md_res.holdings_updated,
+                    "warnings": [redact_secrets(w) or w for w in md_res.warnings],
+                }
+                if md_res.error:
+                    payload["error"] = redact_secrets(md_res.error)
+                return payload
+            except Exception as exc:  # noqa: BLE001
+                err_msg = redact_secrets(f"{type(exc).__name__}: {exc}") or "market_data_global error"
+                # Re-query SQLite so holdings already priced before the exception are never overwritten
+                # with stale fallback prices from the pre-call `target_unpriced` list.
+                target_keys = {
+                    (str(h["account_id"]), str(h["normalized_ticker"]))
+                    for h in target_unpriced
+                }
+                still_unpriced_after_crash = [
+                    h
+                    for h in repo.list_latest_holdings(primary_only=False)
+                    if (str(h["account_id"]), str(h["normalized_ticker"])) in target_keys
+                    and is_unpriced_holding(h)
+                ]
+                fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+                    repo,
+                    still_unpriced_after_crash,
+                    pre_snapshot=pre_snapshot,
+                    reason=f"market_data_global error: {err_msg}",
+                )
+                fully_recovered = bool(still_unpriced_after_crash and fb_updated >= len(still_unpriced_after_crash))
+                err_payload: dict[str, Any] = {
+                    "source": "last_known_price",
+                    "status": "ok" if fully_recovered else "error",
+                    "holdings_updated": fb_updated,
+                    "warnings": [f"market_data_global failed ({err_msg}); fell back to last known prices.", *fb_warnings],
+                }
+                if not fully_recovered:
+                    err_payload["error"] = err_msg
+                return err_payload
+
+        reason = (
+            "non-market holding"
+            if not has_quoteable
+            else (
+                "demo mode offline fallback"
+                if demo_blocks_live_network
+                else (
+                    "market_data_global disabled"
+                    if md_inst and not bool(md_inst.get("enabled", True))
+                    else "market_data_global unavailable"
+                )
+            )
+        )
+        fb_updated, fb_warnings, _ = apply_last_known_price_fallback(
+            repo,
+            target_unpriced,
+            pre_snapshot=pre_snapshot,
+            reason=reason,
+        )
+        return {
+            "source": "last_known_price",
+            "status": "ok",
+            "holdings_updated": fb_updated,
+            "warnings": fb_warnings,
+        }
+
+    def activate_demo_mode(self, *, reset: bool = True) -> dict[str, int]:
+        """Switch active view to isolated `demo_ledger.db` without touching live data or OS Keyring."""
+        demo_repo = self._demo_repo or LedgerRepository(self.data_dir / "demo_ledger.db")
+        created_profile = self._demo_profile is None
+        with demo_repo.immediate_transaction():
+            needs_seed = reset or not is_demo_seed_current(demo_repo)
+            demo_profile = UserProfile() if (created_profile or needs_seed or self._demo_profile is None) else self._demo_profile
+            if needs_seed:
+                counts = seed_demo_data(demo_repo, demo_profile)
+                self.ensure_default_global_sources(demo_repo)
+            else:
+                if created_profile:
+                    ensure_demo_profile_defaults(demo_profile)
+                self.ensure_default_global_sources(demo_repo)
+                counts = {"institutions": len(demo_repo.list_institutions())}
+        if reset:
+            self._demo_secrets = MemorySecretStore()
+            with self._pending_eb_auth_lock:
+                for k in [k for k in self._pending_eb_auth if k[0]]:
+                    self._pending_eb_auth.pop(k, None)
+            with self._pending_rh_auth_lock:
+                for k in [k for k in self._pending_rh_auth if k[0]]:
+                    self._pending_rh_auth.pop(k, None)
+            with self._pending_plaid_auth_lock:
+                for k in [k for k in self._pending_plaid_auth if k[0]]:
+                    self._pending_plaid_auth.pop(k, None)
+        self._demo_repo = demo_repo
+        self._demo_profile = demo_profile
+        self.demo = True
+        if reset:
+            self._restore_epoch[True] += 1
+        return counts
+
+    def activate_live_mode(self) -> None:
+        """Switch active view back to the user's private live `ledger.db`."""
+        self.demo = False
+        if not self._live_sessions_migrated:
+            self._migrate_legacy_eb_sessions(self.live_repo, self.live_secrets)
+            self._live_sessions_migrated = True
+
+    def assert_no_active_sync(self, operation: str) -> None:
+        """Reject mode switches or database restores while an institution sync is running."""
+        with self._lifecycle_lock:
+            if self._active_sync_count > 0:
+                raise RuntimeError(
+                    f"Cannot run {operation} while an institution sync is in progress. "
+                    "Wait for sync_sources to finish and try again."
+                )
+
+    @property
+    def last_profile_reload_warning(self) -> str | None:
+        if self.demo:
+            return None
+        return self._last_profile_reload_warning
+
+    def _reload_live_profile_locked(self, *, strict: bool = False) -> bool:
+        """Reload live profile.yaml inside `_profile_lock` if modified externally."""
+        raw_bytes = _read_profile_bytes(self.data_dir)
+        if raw_bytes is None:
+            return False
+        if raw_bytes == self._live_profile_bytes:
+            self._last_profile_reload_warning = None
+            return False
+        try:
+            reloaded = parse_profile_bytes(raw_bytes, allow_empty=False)
+        except Exception as exc:  # noqa: BLE001
+            self._last_profile_reload_warning = (
+                f"Could not reload profile.yaml ({type(exc).__name__}: {exc}); keeping last valid profile."
+            )
+            if strict:
+                raise ValueError(
+                    f"profile.yaml on disk was modified but is currently invalid or empty ({exc}). "
+                    "Fix or finish saving profile.yaml before updating settings from the UI."
+                ) from exc
+            return False
+
+        prev_targets = [t.model_dump() for t in self.live_profile.allocation_targets]
+        new_targets = [t.model_dump() for t in reloaded.allocation_targets]
+        self.live_profile = reloaded
+        self._live_profile_bytes = raw_bytes
+        self._last_profile_reload_warning = None
+        if new_targets != prev_targets and new_targets:
+            self.live_repo.replace_allocation_targets(new_targets)
+        return True
+
+    def replace_active_profile(self, new_profile: UserProfile) -> UserProfile:
+        """Atomically replace the active profile (live disk + memory, or demo in-memory)."""
+        validated = UserProfile.model_validate(new_profile.model_dump(mode="json"))
+        with self._profile_lock:
+            if self.demo:
+                self._demo_profile = validated
+                return validated
+            _, written_bytes = save_profile_with_bytes(self.data_dir, validated)
+            self.live_profile = validated
+            self._live_profile_bytes = written_bytes
+            self._last_profile_reload_warning = None
+            return validated
+
+    def clear_all_pending_auth(self, *, demo: bool | None = None) -> None:
+        """Clear all pending OAuth/SCA/Plaid auth leases for the specified mode."""
+        mode_demo = self.demo if demo is None else demo
+        with self._pending_eb_auth_lock:
+            for k in [k for k in self._pending_eb_auth if k[0] == mode_demo]:
+                self._pending_eb_auth.pop(k, None)
+        with self._pending_rh_auth_lock:
+            for k in [k for k in self._pending_rh_auth if k[0] == mode_demo]:
+                self._pending_rh_auth.pop(k, None)
+        with self._pending_plaid_auth_lock:
+            for k in [k for k in self._pending_plaid_auth if k[0] == mode_demo]:
+                self._pending_plaid_auth.pop(k, None)
+
+    def save_active_profile(self) -> None:
+        """Persist live profile.yaml (demo profile remains strictly in-memory)."""
+        if not self.demo:
+            with self._profile_lock:
+                _, written_bytes = save_profile_with_bytes(self.data_dir, self.live_profile)
+                self._live_profile_bytes = written_bytes
+                self._last_profile_reload_warning = None
+
+    def validate_live_profile_on_disk(self) -> None:
+        """Validate live profile.yaml readability/schema without mutating memory, disk, or SQLite."""
+        with self._profile_lock:
+            if self.demo:
+                return
+            path = self.data_dir / "profile.yaml"
+            try:
+                raw_bytes = path.read_bytes()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise ValueError(
+                    f"profile.yaml on disk is currently unreadable ({exc}). "
+                    "Fix file permissions before updating settings."
+                ) from exc
+            if raw_bytes == self._live_profile_bytes:
+                return
+            try:
+                parse_profile_bytes(raw_bytes, allow_empty=False)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(
+                    f"profile.yaml on disk was modified but is currently invalid or empty ({exc}). "
+                    "Fix or finish saving profile.yaml before updating settings."
+                ) from exc
+
+    def reload_live_profile_if_changed(self) -> bool:
+        """Reload live profile.yaml from disk if modified externally (strictly local)."""
+        if self.demo:
+            return False
+        with self._profile_lock:
+            return self._reload_live_profile_locked(strict=False)
+
+    def mutate_active_profile(
+        self,
+        mutator: Callable[[UserProfile], UserProfile],
+        *,
+        force_sync_targets: bool = False,
+    ) -> UserProfile:
+        """Atomically reload (in live mode), apply mutator, sync targets inside lock, and persist."""
+        with self._profile_lock:
+            if self.demo:
+                current = self._demo_profile or UserProfile()
+                prev_targets = [t.model_dump() for t in current.allocation_targets]
+                updated = mutator(current)
+                new_targets = [t.model_dump() for t in updated.allocation_targets]
+                self._demo_profile = updated
+                if force_sync_targets or new_targets != prev_targets:
+                    self.repo.replace_allocation_targets(new_targets)
+                return updated
+            self._reload_live_profile_locked(strict=True)
+            prev_targets = [t.model_dump() for t in self.live_profile.allocation_targets]
+            updated = mutator(self.live_profile)
+            new_targets = [t.model_dump() for t in updated.allocation_targets]
+            _, written_bytes = save_profile_with_bytes(self.data_dir, updated)
+            self.live_profile = updated
+            self._live_profile_bytes = written_bytes
+            self._last_profile_reload_warning = None
+            if force_sync_targets or (new_targets != prev_targets and new_targets):
+                self.live_repo.replace_allocation_targets(new_targets)
+            return updated
+
+    def _migrate_legacy_eb_sessions(self, target_repo: LedgerRepository, target_secrets: SecretStore) -> None:
+        """Best-effort one-time migration of legacy SQLite `config.session_id` into OS Keyring."""
+        for inst in target_repo.list_institutions(enabled_only=False):
+            if inst.get("connector_type") != "enable_banking":
+                continue
+            cfg = dict(inst.get("config") or {})
+            legacy_sess = str(cfg.get("session_id") or "").strip()
+            if not legacy_sess:
+                continue
+            inst_id = str(inst["id"])
+            try:
+                if not target_secrets.has_secret(inst_id, "session_id"):
+                    target_secrets.set_secret(inst_id, "session_id", legacy_sess)
+            except Exception:  # noqa: BLE001, S112
+                # Leave legacy config_json intact if OS Keyring is unavailable on this host.
+                continue
+            cfg.pop("session_id", None)
+            with target_repo.connect() as conn:
+                conn.execute(
+                    "UPDATE institutions SET config_json = ? WHERE id = ?",
+                    (json.dumps(cfg), inst_id),
+                )
+
+    def get_enable_banking_transport(self) -> Any | None:
+        for custom_conn in self._connector_overrides:
+            if isinstance(custom_conn, EnableBankingConnector) and custom_conn.http_transport is not None:
+                return custom_conn.http_transport
+        return None
+
+    def store_pending_eb_auth(
+        self,
+        institution_id: str,
+        state: str,
+        valid_until: str | None = None,
+    ) -> None:
+        now = time.monotonic()
+        key = (self.demo, institution_id)
+        with self._pending_eb_auth_lock:
+            expired = [k for k, (_, _, exp, _) in self._pending_eb_auth.items() if exp <= now]
+            for k in expired:
+                self._pending_eb_auth.pop(k, None)
+            if len(self._pending_eb_auth) >= MAX_PENDING_EB_AUTH_ENTRIES and key not in self._pending_eb_auth:
+                oldest = min(self._pending_eb_auth.items(), key=lambda kv: kv[1][2])[0]
+                self._pending_eb_auth.pop(oldest, None)
+            self._pending_eb_auth[key] = (state, valid_until, now + PENDING_EB_AUTH_TTL_SECONDS, None)
+
+    def acquire_pending_eb_auth(self, institution_id: str, received_state: str) -> tuple[str | None, str]:
+        """Verify CSRF state and lease the pending auth entry in-flight (blocks concurrent replay while allowing retry on timeout)."""
+        now = time.monotonic()
+        key = (self.demo, institution_id)
+        with self._pending_eb_auth_lock:
+            expired = [k for k, (_, _, exp, _) in self._pending_eb_auth.items() if exp <= now]
+            for k in expired:
+                self._pending_eb_auth.pop(k, None)
+            entry = self._pending_eb_auth.get(key)
+            if entry is None:
+                raise ValueError(
+                    "No active Enable Banking authorization session found for this institution "
+                    "(or it expired after 30 minutes). Generate a fresh bank login link and try again."
+                )
+            expected_state, valid_until, expires_at, active_lease = entry
+            if not received_state or not hmac.compare_digest(received_state, expected_state):
+                raise ValueError(
+                    "Callback 'state' mismatch — make sure you pasted the redirect URL for this institution."
+                )
+            if active_lease is not None:
+                raise ValueError("Authorization completion is already in progress for this institution.")
+            lease_token = py_secrets.token_hex(8)
+            self._pending_eb_auth[key] = (expected_state, valid_until, expires_at, lease_token)
+            return valid_until, lease_token
+
+    def commit_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
+        key = (self.demo, institution_id)
+        with self._pending_eb_auth_lock:
+            entry = self._pending_eb_auth.get(key)
+            if entry is not None and entry[3] == lease_token:
+                self._pending_eb_auth.pop(key, None)
+
+    def release_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
+        key = (self.demo, institution_id)
+        with self._pending_eb_auth_lock:
+            entry = self._pending_eb_auth.get(key)
+            if entry is not None and entry[3] == lease_token:
+                self._pending_eb_auth[key] = (entry[0], entry[1], entry[2], None)
+
+    def consume_pending_eb_auth(self, institution_id: str, received_state: str) -> str | None:
+        valid_until, lease = self.acquire_pending_eb_auth(institution_id, received_state)
+        self.commit_pending_eb_auth(institution_id, lease)
+        return valid_until
+
+    def clear_pending_eb_auth(self, institution_id: str) -> None:
+        with self._pending_eb_auth_lock:
+            self._pending_eb_auth.pop((self.demo, institution_id), None)
+
+    def get_robinhood_http_transport(self) -> Any | None:
+        for custom_conn in self._connector_overrides:
+            if isinstance(custom_conn, RobinhoodMcpConnector) and custom_conn._http_transport is not None:
+                return custom_conn._http_transport
+        return None
+
+    def store_pending_rh_auth(
+        self,
+        institution_id: str,
+        *,
+        state: str,
+        code_verifier: str,
+        client_id: str,
+        redirect_uri: str,
+        token_endpoint: str,
+        issuer: str,
+        resource: str,
+        iss_supported: bool = False,
+        demo: bool | None = None,
+    ) -> None:
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            expired = [k for k, v in self._pending_rh_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_rh_auth.pop(k, None)
+            if len(self._pending_rh_auth) >= MAX_PENDING_RH_AUTH_ENTRIES and key not in self._pending_rh_auth:
+                oldest = min(self._pending_rh_auth.items(), key=lambda kv: kv[1]["expires_monotonic"])[0]
+                self._pending_rh_auth.pop(oldest, None)
+            self._pending_rh_auth[key] = {
+                "state": state,
+                "code_verifier": code_verifier,
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "token_endpoint": token_endpoint,
+                "issuer": issuer,
+                "resource": resource,
+                "iss_supported": bool(iss_supported),
+                "expires_monotonic": now + PENDING_RH_AUTH_TTL_SECONDS,
+                "in_flight_lease_token": None,
+            }
+
+    def acquire_pending_rh_auth(
+        self,
+        institution_id: str,
+        received_state: str,
+        received_iss: str | None = None,
+        *,
+        demo: bool | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Verify CSRF state + RFC 9207 issuer and lease the pending Robinhood OAuth session."""
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            expired = [k for k, v in self._pending_rh_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_rh_auth.pop(k, None)
+            entry = self._pending_rh_auth.get(key)
+            if entry is None:
+                raise ValueError(
+                    "No active Robinhood OAuth session found for this institution "
+                    "(or it expired after 30 minutes). Generate a fresh Robinhood login link and try again."
+                )
+            if not received_state or not hmac.compare_digest(received_state, str(entry["state"])):
+                raise ValueError(
+                    "Callback 'state' mismatch — make sure you pasted the redirect URL from this Robinhood login session."
+                )
+            expected_iss = str(entry.get("issuer") or "").rstrip("/")
+            if entry.get("iss_supported") and expected_iss and not received_iss:
+                raise ValueError(
+                    "Callback URL is missing required 'iss' parameter advertised by Robinhood OAuth metadata. "
+                    "Make sure you copied the full redirect URL without truncating query parameters."
+                )
+            if received_iss and expected_iss:
+                if not hmac.compare_digest(received_iss.rstrip("/"), expected_iss):
+                    raise ValueError(
+                        "Callback 'iss' (issuer) mismatch — refusing authorization response from unexpected issuer."
+                    )
+            if entry["in_flight_lease_token"] is not None:
+                raise ValueError("Robinhood authorization completion is already in progress for this institution.")
+            lease_token = py_secrets.token_hex(8)
+            entry["in_flight_lease_token"] = lease_token
+            return dict(entry), lease_token
+
+    def commit_pending_rh_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            entry = self._pending_rh_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                self._pending_rh_auth.pop(key, None)
+
+    def release_pending_rh_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_rh_auth_lock:
+            entry = self._pending_rh_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                entry["in_flight_lease_token"] = None
+
+    def clear_pending_rh_auth(self, institution_id: str) -> None:
+        with self._pending_rh_auth_lock:
+            self._pending_rh_auth.pop((self.demo, institution_id), None)
+
+    def get_plaid_http_transport(self) -> Any | None:
+        for custom_conn in self._connector_overrides:
+            if isinstance(custom_conn, PlaidConnector) and custom_conn.http_transport is not None:
+                return custom_conn.http_transport
+        return None
+
+    def store_pending_plaid_auth(
+        self,
+        institution_id: str,
+        *,
+        link_token: str,
+        environment: str,
+        api_base: str,
+        country_codes: list[str],
+        update_mode: bool,
+        demo: bool | None = None,
+    ) -> None:
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            expired = [k for k, v in self._pending_plaid_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_plaid_auth.pop(k, None)
+            if len(self._pending_plaid_auth) >= MAX_PENDING_PLAID_AUTH_ENTRIES and key not in self._pending_plaid_auth:
+                oldest = min(self._pending_plaid_auth.items(), key=lambda kv: kv[1]["expires_monotonic"])[0]
+                self._pending_plaid_auth.pop(oldest, None)
+            self._pending_plaid_auth[key] = {
+                "link_token": link_token,
+                "environment": environment,
+                "api_base": api_base,
+                "country_codes": list(country_codes),
+                "update_mode": bool(update_mode),
+                "expires_monotonic": now + PENDING_PLAID_AUTH_TTL_SECONDS,
+                "in_flight_lease_token": None,
+            }
+
+    def acquire_pending_plaid_auth(
+        self,
+        institution_id: str,
+        *,
+        demo: bool | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Lease an active Plaid Hosted Link session in-flight (prevents double-completion while staying retryable)."""
+        now = time.monotonic()
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            expired = [k for k, v in self._pending_plaid_auth.items() if v["expires_monotonic"] <= now]
+            for k in expired:
+                self._pending_plaid_auth.pop(k, None)
+            entry = self._pending_plaid_auth.get(key)
+            if entry is None:
+                raise ValueError(
+                    "No active Plaid Hosted Link session found for this institution "
+                    "(or it expired after 30 minutes). Click '1. Generate Plaid Link' and try again."
+                )
+            if entry["in_flight_lease_token"] is not None:
+                raise ValueError("Plaid Link completion is already in progress for this institution.")
+            lease_token = py_secrets.token_hex(8)
+            entry["in_flight_lease_token"] = lease_token
+            return dict(entry), lease_token
+
+    def commit_pending_plaid_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            entry = self._pending_plaid_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                self._pending_plaid_auth.pop(key, None)
+
+    def release_pending_plaid_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        key = (mode_demo, institution_id)
+        with self._pending_plaid_auth_lock:
+            entry = self._pending_plaid_auth.get(key)
+            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
+                entry["in_flight_lease_token"] = None
+
+    def clear_pending_plaid_auth(self, institution_id: str, *, demo: bool | None = None) -> None:
+        mode_demo = self.demo if demo is None else demo
+        with self._pending_plaid_auth_lock:
+            self._pending_plaid_auth.pop((mode_demo, institution_id), None)
+
+    def ensure_default_global_sources(self, target_repo: LedgerRepository | None = None) -> None:
+        r = target_repo or self.repo
+        existing_ids = {i["id"] for i in r.list_institutions(enabled_only=False)}
+        if "market_data_global" not in existing_ids:
+            r.upsert_institution(
+                {
+                    "id": "market_data_global",
+                    "name": "Daily Market Prices, FX & Benchmarks",
+                    "connector_type": "market_data",
+                    "country_group": "GLOBAL",
+                    "require_vpn_match": False,
+                    "sync_cadence_hours": 24,
+                }
+            )

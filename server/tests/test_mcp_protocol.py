@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 import financial_planner.main as main_mod
+import financial_planner.runtime as runtime_mod
 from factories import build_minimal_pdf, generate_ephemeral_rsa_keypair
 
 from financial_planner.connectors.enable_banking import EnableBankingConnector
@@ -719,7 +720,7 @@ def test_demo_seed_immediate_transaction_rollback_and_concurrent_activation(
         }
     )
 
-    real_seed = main_mod.seed_demo_data
+    real_seed = runtime_mod.seed_demo_data
 
     def _failing_seed(repo: LedgerRepository, profile: object | None = None) -> dict[str, int]:
         with repo.immediate_transaction():
@@ -730,10 +731,10 @@ def test_demo_seed_immediate_transaction_rollback_and_concurrent_activation(
             repo.set_user_version(DEMO_SEED_VERSION)
             raise RuntimeError("simulated mid-seed crash")
 
-    monkeypatch.setattr(main_mod, "seed_demo_data", _failing_seed)
+    monkeypatch.setattr(runtime_mod, "seed_demo_data", _failing_seed)
     with pytest.raises(RuntimeError, match="simulated mid-seed crash"):
         rb_runtime.activate_demo_mode(reset=False)
-    monkeypatch.setattr(main_mod, "seed_demo_data", real_seed)
+    monkeypatch.setattr(runtime_mod, "seed_demo_data", real_seed)
 
     assert rb_runtime.demo is False
     assert rb_runtime._demo_repo is None
@@ -770,7 +771,7 @@ def test_demo_seed_immediate_transaction_rollback_and_concurrent_activation(
             seed_calls += 1
         return real_seed(repo, profile)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(main_mod, "seed_demo_data", _counting_seed)
+    monkeypatch.setattr(runtime_mod, "seed_demo_data", _counting_seed)
 
     runtimes = [create_server(data_dir=legacy_dir, demo=False, secret_store=MemorySecretStore())[1] for _ in range(4)]
     barrier = threading.Barrier(len(runtimes))
@@ -1075,7 +1076,7 @@ async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path
 
     # 5. consume_pending_eb_auth TTL expiry, mode scoping (live vs demo), and 64-entry bounded eviction
     fake_now = {"t": 1000.0}
-    monkeypatch.setattr(main_mod.time, "monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr(runtime_mod.time, "monotonic", lambda: fake_now["t"])
     runtime.store_pending_eb_auth("mode_scoped_bank", "live_st_1", "2027-01-01T00:00:00Z")
     runtime.demo = True
     with pytest.raises(ValueError, match="No active Enable Banking authorization session"):
