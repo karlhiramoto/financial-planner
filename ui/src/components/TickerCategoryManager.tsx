@@ -22,7 +22,7 @@ import {
   SetTickerCategoryResult,
   TickerCategoryMapping,
 } from '../types';
-import { CONTROL_CHAR_RE } from '../lib/format';
+import { CONTROL_CHAR_RE, errMsg } from '../lib/format';
 
 export const CUSTOM_CATEGORY_SENTINEL = '__custom__';
 const RESERVED_CATEGORIES = new Set(['__custom__', '__auto__', 'uncategorized']);
@@ -196,7 +196,7 @@ export const InlineHoldingCategoryCell: React.FC<InlineHoldingCategoryCellProps>
       }
     } catch (err) {
       if (mountedRef.current && !suppressServerErrorAlert) {
-        setInlineError(err instanceof Error ? err.message : String(err));
+        setInlineError(errMsg(err));
       }
     } finally {
       submittingRef.current = false;
@@ -215,7 +215,7 @@ export const InlineHoldingCategoryCell: React.FC<InlineHoldingCategoryCellProps>
       await onResetToAuto(effectiveTicker);
     } catch (err) {
       if (mountedRef.current && !suppressServerErrorAlert) {
-        setInlineError(err instanceof Error ? err.message : String(err));
+        setInlineError(errMsg(err));
       }
     } finally {
       submittingRef.current = false;
@@ -489,7 +489,7 @@ export const TickerCategoryManager: React.FC<TickerCategoryManagerProps> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        setErrorMessage(errMsg(err));
       }
     } finally {
       anyBusyRef.current = false;
@@ -538,7 +538,7 @@ export const TickerCategoryManager: React.FC<TickerCategoryManagerProps> = ({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        setErrorMessage(errMsg(err));
       }
     } finally {
       anyBusyRef.current = false;
@@ -562,7 +562,7 @@ export const TickerCategoryManager: React.FC<TickerCategoryManagerProps> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        setErrorMessage(errMsg(err));
       }
     } finally {
       anyBusyRef.current = false;
@@ -587,7 +587,7 @@ export const TickerCategoryManager: React.FC<TickerCategoryManagerProps> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        setErrorMessage(errMsg(err));
       }
     } finally {
       anyBusyRef.current = false;

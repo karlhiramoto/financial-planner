@@ -21,7 +21,7 @@ import {
   formatMoney,
   formatSignedCurrency,
 } from '../types';
-import { formatPct, resolveFx } from '../lib/format';
+import { errMsg, formatPct, resolveFx } from '../lib/format';
 
 interface Props {
   performance: PortfolioPerformance | null;
@@ -123,7 +123,7 @@ export const AnalystTab: React.FC<Props> = ({
     try {
       await onChangeFilters(nextTf, nextBench);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(errMsg(err));
     } finally {
       setBusyFilters(false);
     }
@@ -159,7 +159,7 @@ export const AnalystTab: React.FC<Props> = ({
         );
       }
     } catch (err) {
-      setActionError(`Could not send analysis to chat: ${err instanceof Error ? err.message : String(err)}`);
+      setActionError(`Could not send analysis to chat: ${errMsg(err)}`);
     }
   };
 

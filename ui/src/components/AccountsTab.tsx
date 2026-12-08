@@ -38,7 +38,7 @@ import {
   formatMoney,
   formatSignedCurrency,
 } from '../types';
-import { CONTROL_CHAR_RE, formatPct, resolveFx } from '../lib/format';
+import { CONTROL_CHAR_RE, errMsg, formatPct, resolveFx } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -362,7 +362,7 @@ const InlineAccountEditForm: React.FC<InlineEditFormProps> = ({
       await onSave(req);
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(errMsg(err));
       }
     } finally {
       savingRef.current = false;
@@ -385,7 +385,7 @@ const InlineAccountEditForm: React.FC<InlineEditFormProps> = ({
       });
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(errMsg(err));
       }
     } finally {
       savingRef.current = false;
@@ -893,7 +893,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current && editingAccountIdRef.current !== acct.id) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not save account settings for '${acct.effective_name}': ${msg}`);
       }
       throw err;
@@ -937,7 +937,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not update category for '${ticker}': ${msg}`);
       }
       throw err;
@@ -971,7 +971,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not reset category for '${ticker}': ${msg}`);
       }
       throw err;
@@ -1010,7 +1010,7 @@ export const AccountsTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errMsg(err);
         setSaveError(`Could not auto-categorize holdings: ${msg}`);
       }
     } finally {
@@ -1054,7 +1054,7 @@ export const AccountsTab: React.FC<Props> = ({
         );
       }
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : String(err));
+      setChatError(errMsg(err));
     }
   };
 

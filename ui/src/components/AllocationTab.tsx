@@ -27,7 +27,7 @@ import {
   TickerCategoryMapping,
   formatMoney,
 } from '../types';
-import { CONTROL_CHAR_RE, resolveFx } from '../lib/format';
+import { CONTROL_CHAR_RE, errMsg, resolveFx } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -517,7 +517,7 @@ export const AllocationTab: React.FC<Props> = ({
       setStatusMessage(`Saved ${payload.length} allocation target${payload.length === 1 ? '' : 's'}.`);
     } catch (err) {
       if (mountedRef.current) {
-        setTargetEditorError(err instanceof Error ? err.message : String(err));
+        setTargetEditorError(errMsg(err));
       }
     } finally {
       busySaveTargetsRef.current = false;
@@ -548,7 +548,7 @@ export const AllocationTab: React.FC<Props> = ({
       );
     } catch (err) {
       if (mountedRef.current) {
-        setActionError(`Could not auto-categorize holdings: ${err instanceof Error ? err.message : String(err)}`);
+        setActionError(`Could not auto-categorize holdings: ${errMsg(err)}`);
       }
     } finally {
       busyReclassifyRef.current = false;
@@ -582,7 +582,7 @@ export const AllocationTab: React.FC<Props> = ({
     } catch (err) {
       if (mountedRef.current) {
         setActionError(
-          `Could not update category for '${ticker}': ${err instanceof Error ? err.message : String(err)}`,
+          `Could not update category for '${ticker}': ${errMsg(err)}`,
         );
       }
       throw err;
@@ -623,7 +623,7 @@ export const AllocationTab: React.FC<Props> = ({
     } catch (err) {
       if (mountedRef.current) {
         setActionError(
-          `Could not reset category for '${ticker}': ${err instanceof Error ? err.message : String(err)}`,
+          `Could not reset category for '${ticker}': ${errMsg(err)}`,
         );
       }
       throw err;
