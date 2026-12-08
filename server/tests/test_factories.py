@@ -130,12 +130,16 @@ async def test_fake_mcp_sessions_record_calls_and_headers() -> None:
 
     plain = FakeMcpSession(["get_positions"], {"get_positions": {"positions": []}})
     seen: list[dict[str, str]] = []
-    async with make_mcp_factory(plain, seen_headers=seen)("https://mcp.example.invalid", {"X-Test": "1"}) as session:
+    seen_urls: list[str] = []
+    async with make_mcp_factory(plain, seen_headers=seen, seen_urls=seen_urls)(
+        "https://mcp.example.invalid", {"X-Test": "1"}
+    ) as session:
         assert await session.list_tools() == ["get_positions"]
         assert await session.call_tool("get_positions", {"a": 1}) == {"positions": []}
         assert await session.call_tool("unknown") == {}
     assert plain.calls == [("get_positions", {"a": 1}), ("unknown", {})]
     assert seen == [{"X-Test": "1"}]
+    assert seen_urls == ["https://mcp.example.invalid"]
     assert not hasattr(plain, "list_tool_definitions")
 
     schema = FakeSchemaMcpSession([("get_accounts", {"type": "object"})], lambda name, args: {"tool": name, **args})

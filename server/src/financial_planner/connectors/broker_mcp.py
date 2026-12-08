@@ -11,8 +11,7 @@ default endpoint, user-facing messages) and the payload normalizer. This module 
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 from ..db.repository import LedgerRepository
 from ..secrets import SecretStore
@@ -20,7 +19,19 @@ from .base import HealthStatus, SyncResult, redact_secrets
 from .broker_snapshot import persist_broker_snapshot
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
 
-BrokerMcpNormalizer = Callable[..., dict[str, Any]]
+
+class BrokerMcpNormalizer(Protocol):
+    """Static contract for broker MCP payload normalizers."""
+
+    def __call__(
+        self,
+        *,
+        broker_prefix: str,
+        raw_accounts: Any,
+        raw_positions: Any,
+        raw_balances: Any = None,
+        raw_transactions: Any = None,
+    ) -> dict[str, Any]: ...
 
 
 class ReadOnlyBrokerMcpConnector:
@@ -51,7 +62,8 @@ class ReadOnlyBrokerMcpConnector:
 
     def _endpoint(self, institution: dict[str, Any]) -> str:
         cfg = institution.get("config") or {}
-        return str(cfg.get("mcp_url") or self.default_mcp_url or "").strip()
+        configured = str(cfg.get("mcp_url") or "").strip()
+        return configured or (self.default_mcp_url or "").strip()
 
     async def check_health(self, institution: dict[str, Any]) -> HealthStatus:
         inst_id = institution["id"]
