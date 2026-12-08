@@ -191,11 +191,14 @@ class SchwabApiConnector:
         if not new_access:
             raise RuntimeError("Schwab OAuth refresh response missing access_token.")
 
+        expires_at = compute_expires_at(refreshed.get("expires_in"))
+        if expires_at is None:
+            expires_at = round(time.time() + SCHWAB_DEFAULT_TOKEN_LIFETIME_S, 3)
         updated_bundle = {
             **token_data,
             "access_token": new_access,
             "refresh_token": str(refreshed.get("refresh_token") or refresh_token),
-            "expires_at": compute_expires_at(refreshed.get("expires_in")) or time.time() + SCHWAB_DEFAULT_TOKEN_LIFETIME_S,
+            "expires_at": expires_at,
             "token_type": refreshed.get("token_type") or "Bearer",
         }
         updated_bundle.pop("client_secret", None)

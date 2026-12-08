@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 # Refresh this many seconds before the recorded expiry to absorb clock skew and request latency.
@@ -22,10 +23,24 @@ def parse_expires_at(raw: Any) -> float:
     """
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return 0.0
-    value = float(raw)
+    try:
+        value = float(raw)
+    except OverflowError:
+        return 0.0
     if not math.isfinite(value) or value <= 0:
         return 0.0
     return value
+
+
+def expires_at_to_iso(raw: Any) -> str | None:
+    """Format a stored `expires_at` epoch as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`), or `None` if invalid/out of range."""
+    expires_at = parse_expires_at(raw)
+    if expires_at <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def token_needs_refresh(
@@ -51,16 +66,33 @@ def token_needs_refresh(
 def compute_expires_at(raw_expires_in: Any, *, now: float | None = None) -> float | None:
     """Convert a token response's `expires_in` seconds to an absolute epoch, or `None` if it is invalid.
 
-    Accepts finite positive numbers and numeric strings; rejects booleans, `NaN`, infinities, zero and
-    negatives.
+    Accepts finite positive numbers and numeric strings; rejects booleans, `NaN`, infinities, zero,
+    negatives, and values that overflow to a non-finite epoch.
     """
     if raw_expires_in is None or isinstance(raw_expires_in, bool):
         return None
     try:
         secs = float(raw_expires_in)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(secs) or secs <= 0:
         return None
-    current = time.time() if now is None else now
-    return round(current + secs, 3)
+    raw_now: Any = time.time() if now is None else now
+    if isinstance(raw_now, bool) or not isinstance(raw_now, (int, float)):
+        return None
+    try:
+        current = float(raw_now)
+    except OverflowError:
+        return None
+    if not math.isfinite(current):
+        return None
+    total = current + secs
+    if not math.isfinite(total) or total <= 0:
+        return None
+    try:
+        expires_at = round(total, 3)
+    except OverflowError:
+        return None
+    if not math.isfinite(expires_at) or expires_at <= 0:
+        return None
+    return expires_at

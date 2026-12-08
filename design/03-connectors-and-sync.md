@@ -91,8 +91,9 @@ Used to sync official remote broker MCP servers **only when triggered** (never a
 - **Mode A — `schwab_api` (Individual Developer API, GA):**
   - OAuth 2.0 PKCE against `https://api.schwabapi.com/v1/oauth/authorize` and `/token` (user's own `developer.schwab.com` app; secrets in OS Keyring).
   - Refreshes the access token 60 s before `expires_at` (Basic-auth `refresh_token` grant, one forced retry on HTTP 401) using the shared expiry helpers in `connectors/oauth.py`:
-    - `token_needs_refresh(...)` treats a malformed, non-positive or non-finite stored `expires_at` as unknown and keeps using the stored token.
-    - `compute_expires_at(expires_in)` rejects garbage, non-positive and non-finite lifetimes; Schwab then falls back to 30 minutes (`SCHWAB_DEFAULT_TOKEN_LIFETIME_S`).
+    - `parse_expires_at(raw)` and `token_needs_refresh(...)` treat malformed, non-positive, non-finite, or overflowing (`OverflowError`) stored `expires_at` values as unknown and keep using the stored token.
+    - `compute_expires_at(expires_in)` rejects garbage, non-positive, non-finite, and overflowing lifetimes (including non-finite post-addition sums); Schwab then falls back to 30 minutes (`SCHWAB_DEFAULT_TOKEN_LIFETIME_S`, rounded consistently to 3 decimals).
+    - `expires_at_to_iso(raw)` formats finite positive epochs to UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) and returns `None` for invalid or out-of-range timestamps (`OverflowError`/`OSError`/`ValueError`), shared by Robinhood (`check_health`, `sync`, alias `_expires_at_to_iso`) and `main.py` (`app_robinhood_complete_auth`).
     - Robinhood (`robinhood_mcp`) uses the same helpers and drops `expires_at` when the lifetime is invalid.
   - Strictly HTTP `GET` calls only: `/trader/v1/accounts?fields=positions`, `/trader/v1/accounts/{hash}/transactions`, `/marketdata/v1/quotes`. Zero `POST`/`PUT`/`DELETE` code exists.
   - `_map_schwab_asset_category(asset_type, *, ticker=None, description=None, currency="USD")` delegates directly to `infer_asset_category(...)` in `connectors/asset_classification.py` (eliminating the legacy hardcoded `"S&P 500"` fallback for `EQUITY`, `ETF`, `COLLECTIVE_INVESTMENT`, and `MUTUAL_FUND`).

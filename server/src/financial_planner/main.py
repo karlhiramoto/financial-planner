@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -86,6 +86,7 @@ from .connectors.market_data import (
     normalize_ticker_for_yahoo,
 )
 from .connectors.mcp_readonly_client import load_oauth_token_json
+from .connectors.oauth import expires_at_to_iso
 from .connectors.plaid import (
     DEFAULT_PLAID_ENVIRONMENT,
     SHARED_PLAID_SECRET_ID,
@@ -4264,15 +4265,7 @@ def create_server(
         runtime.commit_pending_rh_auth(clean_id, lease_token, demo=mode_demo)
 
         has_refresh = bool(str(token_bundle.get("refresh_token") or "").strip())
-        raw_exp = token_bundle.get("expires_at")
-        exp_iso = (
-            datetime.fromtimestamp(float(raw_exp), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            if isinstance(raw_exp, (int, float))
-            and not isinstance(raw_exp, bool)
-            and math.isfinite(float(raw_exp))
-            and float(raw_exp) > 0
-            else None
-        )
+        exp_iso = expires_at_to_iso(token_bundle.get("expires_at"))
         # Only track consent_expires_at in DB when no refresh_token is available
         consent_exp_for_db = None if has_refresh else exp_iso
 
