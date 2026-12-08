@@ -20,11 +20,12 @@ from datetime import date, timedelta
 from typing import Any, Literal
 
 from ..db.repository import LedgerRepository
+from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
 from .net_worth import BROKER_ACCOUNT_TYPES, compute_net_worth_summary
 from .rebalancer import BROAD_FUND_TICKERS
 
 VALID_TIMEFRAMES = {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"}
-VALID_CURRENCIES = frozenset({"USD", "EUR"})
+VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 
 BENCHMARK_LABELS: dict[str, str] = {
     "^GSPC": "S&P 500",
@@ -364,7 +365,7 @@ def _lookup_nearest_fx(fx_dates: list[str], fx_vals: list[float], target_date: s
         return val
     if fx_vals and fx_vals[0] > 0:
         return fx_vals[0]
-    return fallback if fallback > 0 else 1.1
+    return fallback if fallback > 0 else DEFAULT_FX_USD_PER_EUR
 
 
 def _load_benchmark_series_on_dates(
@@ -662,9 +663,7 @@ def analyze_portfolio_performance(
     if tf not in VALID_TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Expected one of {sorted(VALID_TIMEFRAMES)}.")
 
-    display_ccy = str(currency or "").strip().upper() or "USD"
-    if display_ccy not in VALID_CURRENCIES:
-        raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
+    display_ccy = resolve_display_currency(currency)
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     fx_rows = repo.list_fx_rates("EUR", "USD")
     fx_dates = [str(r["as_of_date"]) for r in fx_rows]

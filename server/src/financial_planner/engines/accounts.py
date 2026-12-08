@@ -22,10 +22,12 @@ from ..db.enums import (
     parse_tax_bucket,
 )
 from ..db.repository import LedgerRepository
+from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.numbers import round2 as _round2
 from .net_worth import _holding_value_usd, infer_empty_institution_kind
 
 VALID_GROUPS = frozenset({"all", "brokers", "banks", "debt"})
-VALID_CURRENCIES = frozenset({"USD", "EUR"})
+VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _IBAN_PREFIX_RE = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{8,30}$")
@@ -47,11 +49,6 @@ _CALENDAR_DATE_RE = re.compile(
     r"|^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$"
 )
 _LONG_DIGIT_RUN_RE = re.compile(r"(?<!\d)\d+(?:[-\s]+\d+)+(?!\d)|(?<!\d)\d{5,}(?!\d)")
-
-
-def _round2(value: float) -> float:
-    rounded = round(float(value), 2)
-    return 0.0 if rounded == 0.0 else rounded
 
 
 def _is_hash_like_external_id(ext: str) -> bool:
@@ -205,9 +202,7 @@ def compute_accounts_overview(
     holdings_limit_per_account: int | None = None,
 ) -> dict[str, Any]:
     """Compute per-broker (with holdings) and per-bank (cash & debt) overview reconciling with Net Worth."""
-    display_ccy = str(currency or "").strip().upper() or "USD"
-    if display_ccy not in VALID_CURRENCIES:
-        raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
+    display_ccy = resolve_display_currency(currency)
 
     clean_group = str(group or "all").strip().lower()
     if clean_group not in VALID_GROUPS:

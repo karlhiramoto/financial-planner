@@ -16,6 +16,8 @@ from ..db.enums import (
     STANDALONE_DEBT_TYPES,
 )
 from ..db.repository import LedgerRepository
+from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.numbers import round2 as _round2
 
 BROKER_CONNECTOR_TYPES: frozenset[str] = frozenset(
     {"ibkr_flex", "ibkr_mcp", "schwab_api", "schwab_mcp", "robinhood_mcp"}
@@ -25,17 +27,12 @@ EXCLUDED_EMPTY_CONNECTOR_TYPES: frozenset[str] = frozenset({"market_data", "gdri
 REAL_ESTATE_PARSER_HINTS: frozenset[str] = frozenset(
     {"appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement"}
 )
-VALID_CURRENCIES = frozenset({"USD", "EUR"})
+VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 _BANK_NAME_HINT_RE = re.compile(
     r"\b(?:bank|banco|credit\s+union|checking|savings|card|amex|chase|ally|citi|bofa|"
     r"wells\s*fargo|bbva|santander|kutxabank|openbank|revolut|n26|caixa|sabadell|unicaja)\b",
     re.IGNORECASE,
 )
-
-
-def _round2(value: float) -> float:
-    rounded = round(float(value), 2)
-    return 0.0 if rounded == 0.0 else rounded
 
 
 def infer_empty_institution_kind(inst: dict[str, Any]) -> str | None:
@@ -109,9 +106,7 @@ def compute_net_worth_summary(
     persist_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Compute current deduplicated Net Worth + historical snapshots + FX attribution."""
-    display_ccy = str(currency or "").strip().upper() or "USD"
-    if display_ccy not in VALID_CURRENCIES:
-        raise ValueError(f"Unsupported currency '{display_ccy}'. Expected one of {sorted(VALID_CURRENCIES)}.")
+    display_ccy = resolve_display_currency(currency)
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     accounts = repo.list_accounts(active_only=True)
     holdings = repo.list_latest_holdings(primary_only=True)
