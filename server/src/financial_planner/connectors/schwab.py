@@ -20,9 +20,10 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from ..util.numbers import safe_float as _safe_float
 from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
-from .ibkr import _persist_broker_snapshot, _safe_float, normalize_generic_broker_mcp_payload
+from .ibkr import _persist_broker_snapshot, normalize_generic_broker_mcp_payload
 from .market_data import normalize_ticker_for_yahoo
 from .mcp_readonly_client import ReadOnlyMcpClient, SessionFactory, load_oauth_token_json
 

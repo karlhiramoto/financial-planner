@@ -12,16 +12,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from financial_planner import backup
-from financial_planner.connectors import (
-    asset_classification,
-    enable_banking,
-    gdrive_statements,
-    plaid,
-    robinhood,
-    sheets_bootstrap,
-    simplefin,
-    teller,
-)
 from financial_planner.connectors.statement_parsers import broker_csv_ofx, property_statements
 from financial_planner.db import repository
 from financial_planner.util.text import (
@@ -39,23 +29,39 @@ PROP_SETTINGS = settings(max_examples=150, deadline=None)
 HEX_RE = re.compile(r"\A[0-9a-f]+\Z")
 
 
-def test_shared_patterns_match_existing_copies() -> None:
-    """The shared regexes are byte-identical to every module copy they will replace."""
-    for copy_re in (
-        backup.BACKUP_CONTROL_CHAR_RE,
-        asset_classification._CONTROL_CHAR_RE,
-        enable_banking.CONTROL_CHAR_RE,
-        plaid.CONTROL_CHAR_RE,
-        robinhood.CONTROL_CHAR_RE,
-        sheets_bootstrap._CONTROL_CHAR_RE,
-        broker_csv_ofx._CONTROL_CHAR_RE,
-        repository._CONTROL_CHAR_RE,
-    ):
-        assert CONTROL_CHAR_RE.pattern == copy_re.pattern
-    assert LONG_DIGITS_RE.pattern == r"\b\d{6,}\b"
-    assert SSN_RE.pattern == property_statements._PII_SSN_RE.pattern == gdrive_statements._SSN_RE.pattern
-    assert EIN_RE.pattern == property_statements._PII_EIN_RE.pattern == gdrive_statements._EIN_RE.pattern
-    assert PII_LONG_DIGITS_RE.pattern == property_statements._PII_LONG_DIGITS_RE.pattern
+@pytest.mark.parametrize(
+    ("pattern_re", "expected_pattern"),
+    [
+        pytest.param(CONTROL_CHAR_RE, r"[\x00-\x1f\x7f-\x9f]", id="CONTROL_CHAR_RE"),
+        pytest.param(LONG_DIGITS_RE, r"\b\d{6,}\b", id="LONG_DIGITS_RE"),
+        pytest.param(SSN_RE, r"\b\d{3}-\d{2}-\d{4}\b", id="SSN_RE"),
+        pytest.param(EIN_RE, r"\b\d{2}-\d{7}\b", id="EIN_RE"),
+        pytest.param(PII_LONG_DIGITS_RE, r"\b\d{7,}\b", id="PII_LONG_DIGITS_RE"),
+    ],
+)
+def test_shared_pattern_literals(pattern_re: re.Pattern[str], expected_pattern: str) -> None:
+    """Shared regex constants keep their exact pinned patterns (guards against self-comparison drift)."""
+    assert pattern_re.pattern == expected_pattern
+
+
+@pytest.mark.parametrize(
+    ("shared_re", "copy_re"),
+    [
+        pytest.param(CONTROL_CHAR_RE, backup.BACKUP_CONTROL_CHAR_RE, id="backup.BACKUP_CONTROL_CHAR_RE"),
+        pytest.param(CONTROL_CHAR_RE, broker_csv_ofx._CONTROL_CHAR_RE, id="broker_csv_ofx._CONTROL_CHAR_RE"),
+        pytest.param(CONTROL_CHAR_RE, repository._CONTROL_CHAR_RE, id="repository._CONTROL_CHAR_RE"),
+        pytest.param(SSN_RE, property_statements._PII_SSN_RE, id="property_statements._PII_SSN_RE"),
+        pytest.param(EIN_RE, property_statements._PII_EIN_RE, id="property_statements._PII_EIN_RE"),
+        pytest.param(
+            PII_LONG_DIGITS_RE,
+            property_statements._PII_LONG_DIGITS_RE,
+            id="property_statements._PII_LONG_DIGITS_RE",
+        ),
+    ],
+)
+def test_shared_patterns_match_unmigrated_copies(shared_re: re.Pattern[str], copy_re: re.Pattern[str]) -> None:
+    """The shared regexes remain byte-identical to module copies not yet migrated to `util.text`."""
+    assert shared_re.pattern == copy_re.pattern
 
 
 def test_control_char_re_covers_c0_del_and_c1() -> None:
@@ -66,27 +72,29 @@ def test_control_char_re_covers_c0_del_and_c1() -> None:
 
 
 @pytest.mark.parametrize(
-    "text",
-    ["Account 12345678 failed", "short 12345 stays", " 1234567890 and 99999999 ", "no digits", ""],
+    ("text", "expected"),
+    [
+        pytest.param("Account 12345678 failed", "Account ****5678 failed", id="embedded-8-digits"),
+        pytest.param("acct 123456", "acct ****3456", id="boundary-6-digits"),
+        pytest.param("short 12345 stays", "short 12345 stays", id="boundary-5-digits-unchanged"),
+        pytest.param(" 1234567890 and 99999999 ", "****7890 and ****9999", id="multiple-runs-and-strip"),
+        pytest.param("no digits", "no digits", id="no-digits"),
+        pytest.param("", "", id="empty"),
+    ],
 )
-def test_mask_digits_matches_connector_copies(text: str) -> None:
-    """`mask_digits` keeps only the last four digits of 6+ digit runs across all connector copies."""
-    actual = mask_digits(text)
-    assert actual == plaid._mask_digits(text)
-    assert actual == simplefin._mask_digits(text)
-    assert actual == teller._mask_digits(text)
-    assert mask_digits("acct 12345678") == "acct ****5678"
+def test_mask_digits_masks_6plus_digit_runs(text: str, expected: str) -> None:
+    """`mask_digits` masks 6+ digit runs to `****` + last 4 digits, preserves <=5 digit runs, and strips."""
+    assert mask_digits(text) == expected
 
 
 def test_sha256_file_matches_source_copies_and_hashlib(tmp_path: Path) -> None:
-    """Streaming SHA-256 equals one-shot hashlib, gdrive and backup copies, including across chunk boundaries."""
+    """Streaming SHA-256 equals one-shot hashlib and the unmigrated backup copy across chunk boundaries."""
     payload = b"synthetic statement bytes\n" * 10_000
     target = tmp_path / "sample.bin"
     target.write_bytes(payload)
     expected = hashlib.sha256(payload).hexdigest()
     assert sha256_file(target) == expected
     assert sha256_file(target, chunk_size=7) == expected
-    assert sha256_file(target) == gdrive_statements.sha256_file(target)
     assert sha256_file(target) == backup._sha256_file(target)
 
 

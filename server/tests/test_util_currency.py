@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-from financial_planner.connectors.market_data import _norm_currency as market_norm_currency
 from financial_planner.engines import accounts, analyst, net_worth, real_estate, spending
 from financial_planner.util.currency import (
     DEFAULT_FX_USD_PER_EUR,
@@ -25,11 +24,26 @@ ENGINE_CURRENCY_ENTRYPOINTS: dict[str, Callable[[Any], Any]] = {
 }
 
 
-@pytest.mark.parametrize("raw", [None, "", "  ", "usd", " eur ", "GBP", 0, False, "Usd"])
-def test_norm_currency_matches_market_data_copy(raw: Any) -> None:
-    """`norm_currency` matches the market-data copy, including the default fallback."""
-    assert norm_currency(raw) == market_norm_currency(raw)
-    assert norm_currency(raw, default="EUR") == market_norm_currency(raw, "EUR")
+@pytest.mark.parametrize(
+    ("raw", "expected_usd", "expected_eur"),
+    [
+        pytest.param(None, "USD", "EUR", id="none"),
+        pytest.param("", "USD", "EUR", id="empty"),
+        pytest.param("  ", "USD", "EUR", id="whitespace"),
+        pytest.param("usd", "USD", "USD", id="lowercase-usd"),
+        pytest.param(" eur ", "EUR", "EUR", id="padded-lowercase-eur"),
+        pytest.param("GBP", "GBP", "GBP", id="uppercase-gbp"),
+        pytest.param(0, "USD", "EUR", id="falsy-zero"),
+        pytest.param(False, "USD", "EUR", id="falsy-false"),
+        pytest.param("Usd", "USD", "USD", id="mixed-case-usd"),
+    ],
+)
+def test_norm_currency_normalises_and_falls_back_to_default(
+    raw: Any, expected_usd: str, expected_eur: str
+) -> None:
+    """`norm_currency` strips/upper-cases codes and falls back to `default` for blank/falsy inputs."""
+    assert norm_currency(raw) == expected_usd
+    assert norm_currency(raw, default="EUR") == expected_eur
 
 
 def test_supported_display_currencies_match_every_engine() -> None:

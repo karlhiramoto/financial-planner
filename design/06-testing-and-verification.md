@@ -49,7 +49,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_connector_safe_float.py`**
   - Cross-connector parity for `_safe_float` and `plaid._safe_optional_float` (non-finite/overflow/`Decimal`, boolean, `NaN`-sentinel default, and thousands-separator inputs).
 - **`tests/test_util_connector_adoption.py`**
-  - Identity checks that connector helper names (`_safe_float`, `_safe_optional_float`, `_mask_digits`, `CONTROL_CHAR_RE`, `_norm_currency`, the `gdrive_statements` PII patterns and `sha256_file`) are the shared `util/` helpers, not private copies.
+  - Parametrized identity checks that connector helper names (`_safe_float`, `_safe_optional_float`, `_mask_digits`, `CONTROL_CHAR_RE`, `_norm_currency`, `DEFAULT_FX_USD_PER_EUR`, the `gdrive_statements` PII patterns, and `sha256_file` in `gdrive_statements`/`sheets_bootstrap`) are the shared `util/` helpers, not private copies.
 - **`tests/test_robinhood_oauth_sync.py`**
   - Robinhood Official MCP OAuth 2.1 PKCE + DCR, host pinning, `{"data": ..., "guide": ...}` envelope unwrapping, `rhs_account_number` crypto scoping, read-only allowlist enforcement, and mode-switch isolation.
 - **`tests/test_sheets_number_parsing.py`**

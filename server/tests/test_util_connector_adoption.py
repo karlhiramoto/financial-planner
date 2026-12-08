@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from types import ModuleType
+from typing import Any
+
+import pytest
+
 from financial_planner.connectors import (
     asset_classification,
     enable_banking,
@@ -15,31 +20,70 @@ from financial_planner.connectors import (
     simplefin,
     teller,
 )
-from financial_planner.util.currency import norm_currency
+from financial_planner.util.currency import DEFAULT_FX_USD_PER_EUR, norm_currency
 from financial_planner.util.numbers import safe_float, safe_optional_float
-from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, SSN_RE, mask_digits, sha256_file
+from financial_planner.util.text import (
+    CONTROL_CHAR_RE,
+    EIN_RE,
+    PII_LONG_DIGITS_RE,
+    SSN_RE,
+    mask_digits,
+    sha256_file,
+)
 
 
-def test_connector_number_helpers_are_shared() -> None:
-    """Every connector's `_safe_float` is the shared NaN/inf/bool-rejecting helper."""
-    for module in (enable_banking, ibkr, plaid, robinhood, schwab, simplefin, teller):
-        assert module._safe_float is safe_float, module.__name__
-    assert plaid._safe_optional_float is safe_optional_float
+def _helper_case(module: ModuleType, attr: str, expected: Any) -> Any:
+    return pytest.param(module, attr, expected, id=f"{module.__name__.rsplit('.', 1)[-1]}.{attr}")
 
 
-def test_connector_text_helpers_are_shared() -> None:
-    """Control-character, digit-masking and PII patterns come from `util.text`."""
-    for module in (enable_banking, plaid, robinhood):
-        assert module.CONTROL_CHAR_RE is CONTROL_CHAR_RE, module.__name__
-    for module in (asset_classification, sheets_bootstrap):
-        assert module._CONTROL_CHAR_RE is CONTROL_CHAR_RE, module.__name__
-    for module in (plaid, simplefin, teller):
-        assert module._mask_digits is mask_digits, module.__name__
-    assert gdrive_statements._SSN_RE is SSN_RE
-    assert gdrive_statements._EIN_RE is EIN_RE
-    assert gdrive_statements.sha256_file is sha256_file
+@pytest.mark.parametrize(
+    ("module", "attr", "expected"),
+    [
+        _helper_case(enable_banking, "_safe_float", safe_float),
+        _helper_case(ibkr, "_safe_float", safe_float),
+        _helper_case(plaid, "_safe_float", safe_float),
+        _helper_case(robinhood, "_safe_float", safe_float),
+        _helper_case(schwab, "_safe_float", safe_float),
+        _helper_case(simplefin, "_safe_float", safe_float),
+        _helper_case(teller, "_safe_float", safe_float),
+        _helper_case(plaid, "_safe_optional_float", safe_optional_float),
+    ],
+)
+def test_connector_number_helpers_are_shared(module: ModuleType, attr: str, expected: Any) -> None:
+    """Every connector's `_safe_float` / `_safe_optional_float` is the shared NaN/inf/bool-rejecting helper."""
+    assert getattr(module, attr) is expected
 
 
-def test_market_data_currency_helper_is_shared() -> None:
-    """`market_data._norm_currency` is the shared currency normaliser."""
-    assert market_data._norm_currency is norm_currency
+@pytest.mark.parametrize(
+    ("module", "attr", "expected"),
+    [
+        _helper_case(enable_banking, "CONTROL_CHAR_RE", CONTROL_CHAR_RE),
+        _helper_case(plaid, "CONTROL_CHAR_RE", CONTROL_CHAR_RE),
+        _helper_case(robinhood, "CONTROL_CHAR_RE", CONTROL_CHAR_RE),
+        _helper_case(asset_classification, "_CONTROL_CHAR_RE", CONTROL_CHAR_RE),
+        _helper_case(sheets_bootstrap, "_CONTROL_CHAR_RE", CONTROL_CHAR_RE),
+        _helper_case(plaid, "_mask_digits", mask_digits),
+        _helper_case(simplefin, "_mask_digits", mask_digits),
+        _helper_case(teller, "_mask_digits", mask_digits),
+        _helper_case(gdrive_statements, "_SSN_RE", SSN_RE),
+        _helper_case(gdrive_statements, "_EIN_RE", EIN_RE),
+        _helper_case(gdrive_statements, "_LONG_DIGIT_RE", PII_LONG_DIGITS_RE),
+        _helper_case(gdrive_statements, "sha256_file", sha256_file),
+        _helper_case(sheets_bootstrap, "sha256_file", sha256_file),
+    ],
+)
+def test_connector_text_helpers_are_shared(module: ModuleType, attr: str, expected: Any) -> None:
+    """Control-character, digit-masking, PII patterns, and file hashing come from `util.text`."""
+    assert getattr(module, attr) is expected
+
+
+@pytest.mark.parametrize(
+    ("module", "attr", "expected"),
+    [
+        _helper_case(market_data, "_norm_currency", norm_currency),
+        _helper_case(sheets_bootstrap, "DEFAULT_FX_USD_PER_EUR", DEFAULT_FX_USD_PER_EUR),
+    ],
+)
+def test_connector_currency_helpers_are_shared(module: ModuleType, attr: str, expected: Any) -> None:
+    """Connector currency normalisation and FX fallback constants come from `util.currency`."""
+    assert getattr(module, attr) is expected

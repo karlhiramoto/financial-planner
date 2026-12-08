@@ -10,7 +10,6 @@ IDs or account names.
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import json
 import math
@@ -21,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
+from ..util.currency import DEFAULT_FX_USD_PER_EUR
 from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
+from ..util.text import sha256_file
 from .asset_classification import (
     extract_explicit_source_category,
     extract_generic_raw_asset_class,
@@ -616,7 +617,7 @@ def import_tmoap_setup_json(
 ) -> dict[str, Any]:
     """Import TMOAP `Setup` tab ticker -> category mappings atomically into `ticker_categories`."""
     resolved, rows = _load_rows(setup_json_path, allowed_root=allowed_root)
-    file_hash = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    file_hash = sha256_file(resolved)
 
     with repo.immediate_transaction() as conn:
         known_categories = repo.list_available_investment_categories(conn=conn)
@@ -857,7 +858,7 @@ def import_net_worth_totals_json(
     brokers_i = col_map.get("stock brokers")
     cash_i = col_map.get("cash")
 
-    file_hash = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    file_hash = sha256_file(resolved)
     existing_doc = repo.find_existing_document(
         source_type="sheets_bootstrap",
         external_id=spreadsheet_id,
@@ -891,9 +892,13 @@ def import_net_worth_totals_json(
         )
         if total_usd == 0.0:
             continue
-        fx = _clean_number(row[fx_i], eu_locale=eu_locale) if fx_i is not None and len(row) > fx_i else 1.10
+        fx = (
+            _clean_number(row[fx_i], eu_locale=eu_locale)
+            if fx_i is not None and len(row) > fx_i
+            else DEFAULT_FX_USD_PER_EUR
+        )
         if fx <= 0:
-            fx = 1.10
+            fx = DEFAULT_FX_USD_PER_EUR
         raw_eur = row[eur_i] if eur_i is not None and len(row) > eur_i else None
         total_eur = (
             _clean_number(raw_eur, eu_locale=eu_locale)

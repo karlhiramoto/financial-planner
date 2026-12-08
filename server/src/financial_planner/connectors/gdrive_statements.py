@@ -35,6 +35,7 @@ from ..db.repository import (
 from ..profile import GDriveFolderConfig
 from ..secrets import SecretStore
 from ..util.text import EIN_RE as _EIN_RE
+from ..util.text import PII_LONG_DIGITS_RE as _LONG_DIGIT_RE
 from ..util.text import SSN_RE as _SSN_RE
 from ..util.text import sha256_file
 from .market_data import normalize_ticker_for_yahoo
@@ -63,7 +64,6 @@ _LABELED_ACCT_RE = re.compile(
     r"([A-Za-z0-9*•.\-]{2,24}(?:[ \t][0-9]{2,6}){0,6})"
 )
 _EXPLICIT_ID_PREFIX_RE = re.compile(r"(?i)\b(?:number|no\.?|#|id|routing|iban)\b")
-_LONG_DIGIT_RE = re.compile(r"\b\d{7,}\b")
 
 
 def _validate_source_url(raw_url: Any) -> str | None:
