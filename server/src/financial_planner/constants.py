@@ -1,18 +1,19 @@
 """Shared constants for the MCP server: app identity, tool metas, host modes and config-key sets.
 
-Leaf module: it must never import `main`, `runtime` or `tools`, so every server module can use it.
-`main.py` re-exports these names for existing importers.
+Stdlib-only leaf module: it must never import third-party packages or other `financial_planner`
+modules, so every server module (including `backup`, `runtime`, `tools`, and `main`) can use it
+without cycles. `main.py` re-exports these names for existing importers, and `backup.py` re-exports
+`MAX_UPLOAD_ARCHIVE_BYTES`.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .backup import MAX_UPLOAD_ARCHIVE_BYTES
-
 APP_URI = "ui://financial-planner/dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
 SERVER_API_VERSION = 9
+MAX_UPLOAD_ARCHIVE_BYTES = 5 * 1024 * 1024  # 5 MiB raw (~6.7 MiB base64) for MCP App IPC upload
 MAX_UPLOAD_ARCHIVE_B64_CHARS = ((MAX_UPLOAD_ARCHIVE_BYTES + 2) // 3) * 4 + 64
 MAX_TICKER_CATEGORY_IMPORT_ROWS = 1000
 MAX_TICKER_CATEGORY_TEXT_BYTES = 256 * 1024

@@ -34,7 +34,6 @@ from mcp.types import TextContent
 from pydantic import StrictBool, StrictInt
 
 from .backup import (
-    MAX_UPLOAD_ARCHIVE_BYTES,
     build_credential_setup_checklist,
     create_backup_archive,
     import_backup_source,
@@ -51,34 +50,6 @@ from .connector_config import (
     SLUG_RE,
 )
 from .connector_config import validate_portal_url as _validate_portal_url
-from .constants import (
-    APP_ONLY_META,
-    APP_URI,
-    DASHBOARD_META,
-    FALLBACK_HTML,
-    HOST_MODES,
-    KNOWN_INSTITUTION_SECRET_FIELDS,
-    MAX_PENDING_EB_AUTH_ENTRIES,
-    MAX_PENDING_PLAID_AUTH_ENTRIES,
-    MAX_PENDING_RH_AUTH_ENTRIES,
-    MAX_TICKER_CATEGORY_IMPORT_ROWS,
-    MAX_TICKER_CATEGORY_TEXT_BYTES,
-    MAX_UPLOAD_ARCHIVE_B64_CHARS,
-    MODEL_PUBLIC_CONFIG_KEYS,
-    NON_ASPSP_COUNTRY_GROUPS,
-    PENDING_EB_AUTH_TTL_SECONDS,
-    PENDING_PLAID_AUTH_TTL_SECONDS,
-    PENDING_RH_AUTH_TTL_SECONDS,
-    SERVER_API_VERSION,
-    UI_EDITABLE_CONFIG_KEYS,
-)
-from .tool_args import parse_finite_float as _parse_finite_float
-from .tool_args import parse_int_range as _parse_int_range
-from .tool_args import parse_non_negative_float as _parse_non_negative_float
-from .tool_args import parse_optional_tax_year as _parse_optional_tax_year
-from .tool_args import parse_signed_float as _parse_signed_float
-from .tool_args import parse_strict_bool as _parse_strict_bool
-from .tool_args import resolve_spending_window as _resolve_spending_window
 from .connectors.asset_classification import (
     canonicalize_investment_category,
     validate_investment_category_label,
@@ -154,6 +125,29 @@ from .connectors.sheets_bootstrap import (
 )
 from .connectors.simplefin import SimpleFinConnector
 from .connectors.teller import TellerConnector
+from .constants import (
+    APP_ONLY_META,
+    APP_URI,
+    DASHBOARD_META,
+    FALLBACK_HTML,
+    HOST_MODES,
+    KNOWN_INSTITUTION_SECRET_FIELDS,
+    MAX_PENDING_EB_AUTH_ENTRIES,
+    MAX_PENDING_PLAID_AUTH_ENTRIES,
+    MAX_PENDING_RH_AUTH_ENTRIES,
+    MAX_TICKER_CATEGORY_IMPORT_ROWS,
+    MAX_TICKER_CATEGORY_TEXT_BYTES,
+    MAX_UPLOAD_ARCHIVE_B64_CHARS,
+    MAX_UPLOAD_ARCHIVE_BYTES,
+    MODEL_PUBLIC_CONFIG_KEYS,
+    NON_ASPSP_COUNTRY_GROUPS,
+    PENDING_EB_AUTH_TTL_SECONDS,
+    PENDING_PLAID_AUTH_TTL_SECONDS,
+    PENDING_RH_AUTH_TTL_SECONDS,
+    SERVER_API_VERSION,
+    UI_EDITABLE_CONFIG_KEYS,
+)
+from .constants import SPENDING_WINDOW_DAYS as SPENDING_WINDOW_DAYS
 from .db.enums import AccountType, TaxBucket
 from .db.migrations import CURRENT_SCHEMA_VERSION
 from .db.repository import (
@@ -203,6 +197,13 @@ from .profile import (
     save_profile_with_bytes,
 )
 from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
+from .tool_args import parse_finite_float as _parse_finite_float
+from .tool_args import parse_int_range as _parse_int_range
+from .tool_args import parse_non_negative_float as _parse_non_negative_float
+from .tool_args import parse_optional_tax_year as _parse_optional_tax_year
+from .tool_args import parse_signed_float as _parse_signed_float
+from .tool_args import parse_strict_bool as _parse_strict_bool
+from .tool_args import resolve_spending_window as _resolve_spending_window
 from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
 from .util.dates import ISO_DATE_RE
 from .util.text import CONTROL_CHAR_RE

@@ -71,9 +71,9 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_util_engine_adoption.py`**
   - Identity and delegation checks that engine display-currency (`VALID_CURRENCIES`, `resolve_display_currency`), FX fallback (`DEFAULT_FX_USD_PER_EUR` and warning formatting), and bounded-integer (`validate_int_range`) guards use the shared `util/` helpers rather than private copies.
 - **`tests/test_server_module_layout.py`**
-  - AST check that `constants.py` and `tool_args.py` never import `main`/`runtime`/`tools`, identity checks that `main.py` re-exports their names, and exact `tool_args` parser error messages.
+  - Allowlist AST leaf-module guard (with anti-tautology cases and fresh-interpreter transitive-import check) confirming `constants.py` is stdlib-only and `tool_args.py` imports only stdlib + `.constants`, dynamic re-export identity checks (`main.py` + `backup.MAX_UPLOAD_ARCHIVE_BYTES`), and parametrized valid/exact-error tests for all `tool_args` parsers and `resolve_spending_window`.
 - **`tests/test_tool_registry_snapshot.py`** (temporary, removed at the end of the Phase 5 `main.py` split)
-  - Compares every registered tool (name, title, description, input schema, annotations, meta) and resource in both host modes with `tests/golden/mcp_tool_registry.json`; regenerate with `FP_UPDATE_TOOL_SNAPSHOT=1` after an intentional tool change.
+  - Compares every registered tool (name, title, description, input/output schema, annotations, meta) and resource across `HOST_MODES` (live and demo modes) with `tests/golden/mcp_tool_registry.json`; regenerate with `FP_UPDATE_TOOL_SNAPSHOT=1` after an intentional tool change.
 - **`tests/test_tax_planner.py`**
   - Golden Vector #4 (US IRS §1091 ±30d + IRA/Roth permanent wash-sale risk, Spain ±2-month rule), swap-pair category parity, `simulate_tax_plan` (Roth ladder, gain harvesting, FBAR/PFIC/Modelo 720), and `1099`/`1098`/mortgage PDF parsing.
 - **`tests/test_banking_and_spending.py`**

@@ -1,8 +1,9 @@
 """Strict MCP tool-argument parsers shared by tool modules.
 
 Each parser rejects booleans, non-finite numbers and out-of-range values with a `ValueError` that
-names the field. Leaf module: it must never import `main`, `runtime` or `tools`. `main.py` keeps the
-old `_parse_*` / `_resolve_spending_window` names as aliases.
+names the field. Leaf module: imports only the Python standard library and `.constants`, never
+third-party packages or other `financial_planner` modules. `main.py` keeps the old `_parse_*` /
+`_resolve_spending_window` names as aliases.
 """
 
 from __future__ import annotations
