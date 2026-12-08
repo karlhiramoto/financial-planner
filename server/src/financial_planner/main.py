@@ -120,7 +120,8 @@ from .constants import (
     UI_EDITABLE_CONFIG_KEYS,
 )
 from .constants import SPENDING_WINDOW_DAYS as SPENDING_WINDOW_DAYS
-# Upload caps are used by `tools/backup.py`; re-exported as part of the shared-constants contract.
+# Upload caps are used by `tools/backup.py`; read-only re-exports for existing importers
+# (tests patching these values must target `financial_planner.tools.backup` and `financial_planner.backup`, not `main`).
 from .constants import MAX_UPLOAD_ARCHIVE_B64_CHARS as MAX_UPLOAD_ARCHIVE_B64_CHARS
 from .constants import MAX_UPLOAD_ARCHIVE_BYTES as MAX_UPLOAD_ARCHIVE_BYTES
 from .constants import SQLITE_MAX_INT64 as SQLITE_MAX_INT64
@@ -1133,6 +1134,8 @@ def create_server(
             else:
                 runtime.activate_live_mode()
         return {"status": "switched", "data_mode": "demo" if runtime.demo else "live"}
+
+    # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
     def _resolve_strict_currency(currency: str | None) -> str:
         if currency is not None and not isinstance(currency, str):

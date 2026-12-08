@@ -353,7 +353,7 @@ def _forbidden_tool_imports(source: str, module_name: str, tool_modules: frozens
 
 
 def test_tools_package_has_tool_groups() -> None:
-    assert "real_estate" in TOOL_GROUP_MODULES
+    assert {"backup", "real_estate"} <= TOOL_GROUP_MODULES
     subdirs = [p.name for p in TOOLS_DIR.iterdir() if p.is_dir() and p.name != "__pycache__"]
     assert subdirs == [], f"Unexpected subpackages under tools/: {subdirs}"
 
@@ -373,6 +373,7 @@ def test_tool_modules_never_import_main_harness_or_sibling_groups(module_name: s
         pytest.param("from ...financial_planner.main import create_server\n", id="escaping-relative"),
         pytest.param("from .sync import register\n", id="sibling-group"),
         pytest.param("from . import sync\n", id="sibling-group-bare-dot"),
+        pytest.param("from .backup import register\n", id="sibling-group-same-stem-as-top-level"),
         pytest.param("from financial_planner.tools import sync\n", id="absolute-sibling"),
         pytest.param("from financial_planner import main\n", id="absolute-package-from"),
         pytest.param("import financial_planner.main\n", id="absolute-import"),
@@ -381,7 +382,7 @@ def test_tool_modules_never_import_main_harness_or_sibling_groups(module_name: s
     ],
 )
 def test_tool_import_guard_catches_forbidden_imports(bad_source: str) -> None:
-    assert _forbidden_tool_imports(bad_source, "real_estate", frozenset({"real_estate", "sync"})), (
+    assert _forbidden_tool_imports(bad_source, "real_estate", frozenset({"real_estate", "backup", "sync"})), (
         f"Guard missed forbidden import: {bad_source!r}"
     )
 
@@ -391,13 +392,14 @@ def test_tool_import_guard_catches_forbidden_imports(bad_source: str) -> None:
     [
         pytest.param("from . import ToolContext\n", id="tool-context"),
         pytest.param("from ..runtime import AppRuntime\n", id="runtime"),
+        pytest.param("from ..backup import create_backup_archive\n", id="top-level-module-matching-tool-group-stem"),
         pytest.param("from ..engines.real_estate import get_real_estate_summary\n", id="engine"),
         pytest.param("from .real_estate import register\n", id="own-module"),
         pytest.param("from financial_planner_extra import *\n", id="non-package-prefix-star"),
     ],
 )
 def test_tool_import_guard_allows_shared_layers(ok_source: str) -> None:
-    assert _forbidden_tool_imports(ok_source, "real_estate", frozenset({"real_estate", "sync"})) == []
+    assert _forbidden_tool_imports(ok_source, "real_estate", frozenset({"real_estate", "backup", "sync"})) == []
 
 
 def test_main_registers_every_tool_group() -> None:
