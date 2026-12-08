@@ -1,8 +1,8 @@
 """Single source of truth for the institution / connector configuration contract.
 
-`main.py` (MCP tools) and `backup.py` (import/export) previously kept identical hand-synced copies
-of these constants, so every new connector config key had to be added twice. Both now re-export
-the objects defined in `financial_planner.connector_config`.
+`main.py` (compatibility re-exports), `tools/institutions.py`, `tools/real_estate.py`, and
+`backup.py` (import/export) all bind the shared objects defined in `financial_planner.connector_config`
+instead of keeping private hand-synced copies.
 """
 
 from __future__ import annotations
@@ -10,6 +10,8 @@ from __future__ import annotations
 import pytest
 
 from financial_planner import backup, connector_config, main
+from financial_planner.tools import institutions as institutions_tools
+from financial_planner.tools import real_estate as real_estate_tools
 
 SHARED_NAMES = (
     "ALLOWED_CONFIG_KEYS_BY_CONNECTOR",
@@ -27,7 +29,27 @@ def test_modules_reexport_shared_objects(module: object, name: str) -> None:
     assert getattr(module, name) is getattr(connector_config, name)
 
 
-@pytest.mark.parametrize("module", [main, backup], ids=["main", "backup"])
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [
+        pytest.param(institutions_tools, "ALLOWED_CONFIG_KEYS_BY_CONNECTOR", id="institutions-allowed-config-keys"),
+        pytest.param(institutions_tools, "ALLOWED_CONNECTOR_TYPES", id="institutions-allowed-connector-types"),
+        pytest.param(institutions_tools, "RESERVED_SHARED_CREDENTIAL_SLUGS", id="institutions-reserved-slugs"),
+        pytest.param(institutions_tools, "SLUG_RE", id="institutions-slug-re"),
+        pytest.param(real_estate_tools, "ALLOWED_PORTAL_PARSER_HINTS", id="real-estate-portal-parser-hints"),
+        pytest.param(real_estate_tools, "PORTAL_COUNTRY_GROUP_RE", id="real-estate-portal-country-group-re"),
+        pytest.param(real_estate_tools, "SLUG_RE", id="real-estate-slug-re"),
+    ],
+)
+def test_tool_modules_use_shared_connector_config_objects(module: object, name: str) -> None:
+    assert getattr(module, name) is getattr(connector_config, name)
+
+
+@pytest.mark.parametrize(
+    "module",
+    [main, backup, institutions_tools, real_estate_tools],
+    ids=["main", "backup", "institutions_tools", "real_estate_tools"],
+)
 def test_modules_share_portal_url_validator(module: object) -> None:
     assert module._validate_portal_url is connector_config.validate_portal_url  # type: ignore[attr-defined]
 

@@ -25,6 +25,7 @@ from financial_planner.connectors.statement_parsers import (
 from financial_planner.db import repository
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.main import AppRuntime
+from financial_planner.tools import institutions as institutions_tools
 from financial_planner.tools import real_estate as real_estate_tools
 from financial_planner.util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES
 from financial_planner.util.dates import ISO_DATE_RE
@@ -58,6 +59,13 @@ from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, PII_LONG_DIGITS
             "SUPPORTED_DISPLAY_CURRENCIES",
             SUPPORTED_DISPLAY_CURRENCIES,
             id="real-estate-tools-display-currencies",
+        ),
+        pytest.param(institutions_tools, "CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="institutions-tools-control-char"),
+        pytest.param(
+            institutions_tools,
+            "SUPPORTED_DISPLAY_CURRENCIES",
+            SUPPORTED_DISPLAY_CURRENCIES,
+            id="institutions-tools-display-currencies",
         ),
         pytest.param(repository, "DEFAULT_FX_USD_PER_EUR", DEFAULT_FX_USD_PER_EUR, id="repository-default-fx"),
         pytest.param(main, "SUPPORTED_DISPLAY_CURRENCIES", SUPPORTED_DISPLAY_CURRENCIES, id="main-display-currencies"),
@@ -285,7 +293,7 @@ def test_repository_property_ledger_entry_rejects_unicode_digits_via_iso_date_re
                 }
             },
             "query_id must be a non-empty string (<= 64 chars, no control characters).",
-            id="main-query-id-control-char",
+            id="institutions-query-id-control-char",
         ),
     ],
 )
