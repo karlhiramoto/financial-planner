@@ -16,6 +16,7 @@ import ast
 import json
 import subprocess
 import sys
+from collections import Counter
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,7 @@ SHARED_CONSTANTS: tuple[str, ...] = (
     "UI_EDITABLE_CONFIG_KEYS",
     "KNOWN_INSTITUTION_SECRET_FIELDS",
     "SPENDING_WINDOW_DAYS",
+    "SQLITE_MAX_INT64",
 )
 
 TOOL_ARG_ALIASES: tuple[tuple[str, str], ...] = (
@@ -305,6 +307,158 @@ def test_runtime_has_no_transitive_main_tools_or_harness_import() -> None:
         check=False,
     )
     assert res.returncode == 0, f"Isolated runtime import probe failed: {res.stderr}"
+    assert json.loads(res.stdout) == []
+
+
+TOOLS_DIR = PKG_DIR / "tools"
+TOOL_GROUP_MODULES = frozenset(p.stem for p in TOOLS_DIR.glob("*.py") if p.stem != "__init__")
+TOOLS_FORBIDDEN_MODULES = frozenset({"main", "harness"})
+
+
+def _forbidden_tool_imports(source: str, module_name: str, tool_modules: frozenset[str] = TOOL_GROUP_MODULES) -> list[str]:
+    """Imports in `financial_planner.tools.<module_name>` of `main`/`harness`, a sibling tool group, or `*`.
+
+    Relative imports are resolved against `financial_planner.tools`; `from . import ToolContext` is allowed.
+    """
+    package = ["financial_planner", "tools"]
+    violations: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            names = [alias.name for alias in node.names]
+            shown = f"from {'.' * node.level}{node.module or ''} import {', '.join(names)}"
+            if node.level > len(package):
+                violations.append(shown)
+                continue
+            base = package[: len(package) - node.level + 1] if node.level else []
+            mod = ".".join(base + ([node.module] if node.module else []))
+            targets = [mod, *(f"{mod}.{name}" for name in names)]
+            if "*" in names and (mod == "financial_planner" or mod.startswith("financial_planner.")):
+                violations.append(shown)
+                continue
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+            shown = f"import {', '.join(names)}"
+            targets = names
+        else:
+            continue
+        for target in targets:
+            parts = target.split(".")
+            if parts[0] != "financial_planner" or len(parts) < 2:
+                continue
+            sibling = parts[1] == "tools" and len(parts) > 2 and parts[2] in tool_modules and parts[2] != module_name
+            if parts[1] in TOOLS_FORBIDDEN_MODULES or sibling:
+                violations.append(shown)
+                break
+    return violations
+
+
+def test_tools_package_has_tool_groups() -> None:
+    assert "real_estate" in TOOL_GROUP_MODULES
+    subdirs = [p.name for p in TOOLS_DIR.iterdir() if p.is_dir() and p.name != "__pycache__"]
+    assert subdirs == [], f"Unexpected subpackages under tools/: {subdirs}"
+
+
+@pytest.mark.parametrize("module_name", sorted(TOOL_GROUP_MODULES | {"__init__"}))
+def test_tool_modules_never_import_main_harness_or_sibling_groups(module_name: str) -> None:
+    source = (TOOLS_DIR / f"{module_name}.py").read_text(encoding="utf-8")
+    assert _forbidden_tool_imports(source, module_name) == []
+
+
+@pytest.mark.parametrize(
+    "bad_source",
+    [
+        pytest.param("from ..main import create_server\n", id="parent-main"),
+        pytest.param("from .. import main\n", id="parent-bare-main"),
+        pytest.param("from ..harness import cli\n", id="parent-harness"),
+        pytest.param("from ...financial_planner.main import create_server\n", id="escaping-relative"),
+        pytest.param("from .sync import register\n", id="sibling-group"),
+        pytest.param("from . import sync\n", id="sibling-group-bare-dot"),
+        pytest.param("from financial_planner.tools import sync\n", id="absolute-sibling"),
+        pytest.param("from financial_planner import main\n", id="absolute-package-from"),
+        pytest.param("import financial_planner.main\n", id="absolute-import"),
+        pytest.param("from .. import *\n", id="parent-star"),
+        pytest.param("def lazy():\n    from ..main import create_server\n    return create_server\n", id="local-scope"),
+    ],
+)
+def test_tool_import_guard_catches_forbidden_imports(bad_source: str) -> None:
+    assert _forbidden_tool_imports(bad_source, "real_estate", frozenset({"real_estate", "sync"})), (
+        f"Guard missed forbidden import: {bad_source!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "ok_source",
+    [
+        pytest.param("from . import ToolContext\n", id="tool-context"),
+        pytest.param("from ..runtime import AppRuntime\n", id="runtime"),
+        pytest.param("from ..engines.real_estate import get_real_estate_summary\n", id="engine"),
+        pytest.param("from .real_estate import register\n", id="own-module"),
+        pytest.param("from financial_planner_extra import *\n", id="non-package-prefix-star"),
+    ],
+)
+def test_tool_import_guard_allows_shared_layers(ok_source: str) -> None:
+    assert _forbidden_tool_imports(ok_source, "real_estate", frozenset({"real_estate", "sync"})) == []
+
+
+def test_main_registers_every_tool_group() -> None:
+    """`main.create_server` imports each `tools/<group>.py` (as `<group>_tools`) and calls its `register` once."""
+    tree = ast.parse((PKG_DIR / "main.py").read_text(encoding="utf-8"))
+    imported = {
+        alias.name: alias.asname or alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module == "tools"
+        for alias in node.names
+        if alias.name != "ToolContext"
+    }
+    assert set(imported) == TOOL_GROUP_MODULES
+    create_server_fn = next(
+        (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "create_server"),
+        None,
+    )
+    assert create_server_fn is not None, "main.py must define create_server"
+    register_counts = Counter(
+        node.func.value.id
+        for node in ast.walk(create_server_fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "register"
+        and isinstance(node.func.value, ast.Name)
+    )
+    for group_name, alias_name in sorted(imported.items()):
+        assert register_counts[alias_name] == 1, (
+            f"create_server must call {alias_name}.register(...) exactly once for tools/{group_name}.py "
+            f"(found {register_counts[alias_name]})"
+        )
+
+
+@pytest.mark.parametrize("module_name", sorted(TOOL_GROUP_MODULES))
+def test_tool_groups_have_no_transitive_main_harness_or_sibling_import(module_name: str) -> None:
+    """Fresh isolated interpreter check: importing one tool group never loads `main`, `harness`, or a sibling group."""
+    probe = (
+        "import importlib, json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "target = sys.argv[2]; "
+        "groups = set(json.loads(sys.argv[3])); "
+        "importlib.import_module('financial_planner.tools.' + target); "
+        "forbidden = {'main', 'harness'}; "
+        "found = sorted("
+        "m for m in sys.modules "
+        "if m.startswith('financial_planner.') and ("
+        "(len(m.split('.')) >= 2 and m.split('.')[1] in forbidden) or "
+        "(len(m.split('.')) >= 3 and m.split('.')[1] == 'tools' "
+        "and m.split('.')[2] in groups and m.split('.')[2] != target)"
+        ")"
+        "); "
+        "print(json.dumps(found))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(PKG_DIR.parent), module_name, json.dumps(sorted(TOOL_GROUP_MODULES))],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert res.returncode == 0, f"Isolated tools.{module_name} import probe failed: {res.stderr}"
     assert json.loads(res.stdout) == []
 
 

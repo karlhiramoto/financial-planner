@@ -78,3 +78,6 @@ SPENDING_WINDOW_DAYS: dict[str, int | None] = {
     "12M": 365,
     "ALL": None,
 }
+
+# Largest SQLite INTEGER (signed 64-bit); MCP tools reject row ids outside 1..SQLITE_MAX_INT64.
+SQLITE_MAX_INT64 = (1 << 63) - 1

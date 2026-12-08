@@ -1,4 +1,4 @@
-"""Adoption and anti-tautology checks for shared `util` helpers in parsers, backup, repository, and main."""
+"""Adoption and anti-tautology checks for shared `util` helpers in parsers, backup, repository, main and `tools/`."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from financial_planner.connectors.statement_parsers import (
 from financial_planner.db import repository
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.main import AppRuntime
+from financial_planner.tools import real_estate as real_estate_tools
 from financial_planner.util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES
 from financial_planner.util.dates import ISO_DATE_RE
 from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, PII_LONG_DIGITS_RE, SSN_RE, sha256_file
@@ -50,13 +51,20 @@ from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, PII_LONG_DIGITS
         pytest.param(property_statements, "ISO_DATE_RE", ISO_DATE_RE, id="property_statements-iso-date"),
         pytest.param(mortgage_tax_pdf, "ISO_DATE_RE", ISO_DATE_RE, id="mortgage_tax_pdf-iso-date"),
         pytest.param(repository, "ISO_DATE_RE", ISO_DATE_RE, id="repository-iso-date"),
-        pytest.param(main, "ISO_DATE_RE", ISO_DATE_RE, id="main-iso-date"),
+        pytest.param(real_estate_tools, "ISO_DATE_RE", ISO_DATE_RE, id="real-estate-tools-iso-date"),
+        pytest.param(real_estate_tools, "CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="real-estate-tools-control-char"),
+        pytest.param(
+            real_estate_tools,
+            "SUPPORTED_DISPLAY_CURRENCIES",
+            SUPPORTED_DISPLAY_CURRENCIES,
+            id="real-estate-tools-display-currencies",
+        ),
         pytest.param(repository, "DEFAULT_FX_USD_PER_EUR", DEFAULT_FX_USD_PER_EUR, id="repository-default-fx"),
         pytest.param(main, "SUPPORTED_DISPLAY_CURRENCIES", SUPPORTED_DISPLAY_CURRENCIES, id="main-display-currencies"),
     ],
 )
 def test_core_modules_use_shared_util_helpers(module: object, attr: str, expected: object) -> None:
-    """Parsers, backup, repository, and main bind the shared `util` helpers rather than private copies."""
+    """Parsers, backup, repository, main, and `tools/` bind the shared `util` helpers rather than private copies."""
     assert getattr(module, attr) is expected
 
 
@@ -235,13 +243,13 @@ def test_repository_property_ledger_entry_rejects_unicode_digits_via_iso_date_re
             "app_upsert_property",
             {"payload": {"id": "prop_ctrl", "name": "Demo\x07Home"}},
             "Property name cannot contain control characters.",
-            id="main-opt-text-control-char",
+            id="real-estate-opt-text-control-char",
         ),
         pytest.param(
             "app_upsert_property",
             {"payload": {"id": "prop_date", "name": "Demo Home", "valuation_as_of": "٢٠٢٦-٠٢-٢٨"}},
             "valuation_as_of must be YYYY-MM-DD.",
-            id="main-opt-iso-date-unicode-digits",
+            id="real-estate-opt-iso-date-unicode-digits",
         ),
         pytest.param(
             "app_set_ticker_category",
@@ -287,7 +295,7 @@ async def test_main_validation_guards_use_shared_patterns(
     args: dict[str, Any],
     expected_err: str,
 ) -> None:
-    """`main.py` app-tool validators enforce `CONTROL_CHAR_RE` (C0/DEL/C1) and strict ASCII `ISO_DATE_RE`."""
+    """`main.py` and `tools/` app-tool validators enforce `CONTROL_CHAR_RE` (C0/DEL/C1) and strict ASCII `ISO_DATE_RE`."""
     mcp, _ = live_app
     with pytest.raises(Exception, match=re.escape(expected_err)):
         await mcp.call_tool(tool_name, args)
