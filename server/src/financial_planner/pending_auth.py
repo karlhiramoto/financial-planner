@@ -6,11 +6,14 @@ redirect, Robinhood OAuth PKCE, Plaid Hosted Link). Each entry is keyed by
 lease: `acquire` validates the callback and marks the entry in flight (blocking a concurrent
 replay), then the caller either `commit`s (entry removed) or `release`s (entry retryable again).
 
-Stdlib-only leaf module: it must never import `main`, `runtime`, `tools` or `harness`.
+Stdlib-only leaf module: it must never import third-party packages or other `financial_planner`
+modules (`main`, `runtime`, `tools`, `harness`, etc.).
 """
 
 from __future__ import annotations
 
+import hmac
+import math
 import secrets
 import threading
 import time
@@ -33,7 +36,16 @@ class PendingAuthStore(Generic[_P]):
     """Thread-safe `(demo_mode, institution_id) -> payload` map with TTL purge, size cap and leases."""
 
     def __init__(self, *, ttl_seconds: float, max_entries: int) -> None:
-        self._ttl_seconds = ttl_seconds
+        if (
+            isinstance(ttl_seconds, bool)
+            or not isinstance(ttl_seconds, (int, float))
+            or not math.isfinite(ttl_seconds)
+            or ttl_seconds <= 0
+        ):
+            raise ValueError("ttl_seconds must be a finite number > 0.")
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError("max_entries must be an integer >= 1.")
+        self._ttl_seconds = float(ttl_seconds)
         self._max_entries = max_entries
         self._lock = threading.Lock()
         self._entries: dict[PendingAuthKey, _PendingEntry[_P]] = {}
@@ -45,8 +57,8 @@ class PendingAuthStore(Generic[_P]):
 
     def put(self, key: PendingAuthKey, payload: _P) -> None:
         """Store (or replace) `key`, evicting the entry closest to expiry when the store is full."""
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             self._purge_expired(now)
             if len(self._entries) >= self._max_entries and key not in self._entries:
                 oldest = min(self._entries.items(), key=lambda kv: kv[1].expires_at)[0]
@@ -65,10 +77,11 @@ class PendingAuthStore(Generic[_P]):
 
         Raises `ValueError(missing_message)` if absent or expired, whatever `validate(payload)` raises
         (checked before the in-flight test, so a wrong callback never learns a completion is running),
-        and `ValueError(busy_message)` if another completion already holds the lease.
+        and `ValueError(busy_message)` if another completion already holds the lease. `validate` runs
+        while the store's non-reentrant lock is held and must not call back into this store.
         """
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             self._purge_expired(now)
             entry = self._entries.get(key)
             if entry is None:
@@ -85,14 +98,24 @@ class PendingAuthStore(Generic[_P]):
         """Remove `key` if `lease_token` still holds its lease (successful completion)."""
         with self._lock:
             entry = self._entries.get(key)
-            if entry is not None and entry.lease_token == lease_token:
+            if (
+                entry is not None
+                and entry.lease_token is not None
+                and isinstance(lease_token, str)
+                and hmac.compare_digest(entry.lease_token.encode("utf-8"), lease_token.encode("utf-8"))
+            ):
                 self._entries.pop(key, None)
 
     def release(self, key: PendingAuthKey, lease_token: str) -> None:
         """Drop the lease (keeping the entry retryable) if `lease_token` still holds it."""
         with self._lock:
             entry = self._entries.get(key)
-            if entry is not None and entry.lease_token == lease_token:
+            if (
+                entry is not None
+                and entry.lease_token is not None
+                and isinstance(lease_token, str)
+                and hmac.compare_digest(entry.lease_token.encode("utf-8"), lease_token.encode("utf-8"))
+            ):
                 entry.lease_token = None
 
     def discard(self, key: PendingAuthKey) -> None:

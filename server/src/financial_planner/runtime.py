@@ -796,7 +796,7 @@ class AppRuntime:
             ),
             busy_message="Plaid Link completion is already in progress for this institution.",
         )
-        return dict(entry), lease_token
+        return {**entry, "country_codes": list(entry["country_codes"])}, lease_token
 
     def commit_pending_plaid_auth(
         self,
