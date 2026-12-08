@@ -174,8 +174,6 @@ from .runtime import AppRuntime as AppRuntime
 from .runtime import default_data_dir as default_data_dir
 from .runtime import resolve_data_dir_arg as resolve_data_dir_arg
 from .secrets import SecretStore
-from .tools import ToolContext
-from .tools import real_estate as real_estate_tools
 from .tool_args import parse_finite_float as _parse_finite_float
 from .tool_args import parse_int_range as _parse_int_range
 from .tool_args import parse_non_negative_float as _parse_non_negative_float
@@ -183,6 +181,8 @@ from .tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from .tool_args import parse_signed_float as _parse_signed_float  # noqa: F401  # compat alias (tools moved to tools/)
 from .tool_args import parse_strict_bool as _parse_strict_bool
 from .tool_args import resolve_spending_window as _resolve_spending_window
+from .tools import ToolContext
+from .tools import real_estate as real_estate_tools
 from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
 from .util.text import CONTROL_CHAR_RE
 
