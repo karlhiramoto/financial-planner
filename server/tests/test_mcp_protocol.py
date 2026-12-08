@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 import financial_planner.main as main_mod
+import financial_planner.pending_auth as pending_auth_mod
 import financial_planner.runtime as runtime_mod
 from factories import build_minimal_pdf, generate_ephemeral_rsa_keypair
 
@@ -1076,7 +1077,7 @@ async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path
 
     # 5. consume_pending_eb_auth TTL expiry, mode scoping (live vs demo), and 64-entry bounded eviction
     fake_now = {"t": 1000.0}
-    monkeypatch.setattr(runtime_mod.time, "monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr(pending_auth_mod.time, "monotonic", lambda: fake_now["t"])
     runtime.store_pending_eb_auth("mode_scoped_bank", "live_st_1", "2027-01-01T00:00:00Z")
     runtime.demo = True
     with pytest.raises(ValueError, match="No active Enable Banking authorization session"):

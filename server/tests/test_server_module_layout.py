@@ -6,7 +6,8 @@ third-party packages or other `financial_planner` modules, or the split reintrod
 `main.py` keeps re-exporting every moved name (parsers under their old `_parse_*` /
 `_resolve_spending_window` names), and `backup.py` re-exports `MAX_UPLOAD_ARCHIVE_BYTES`.
 `runtime.py` (`AppRuntime` and the data-dir helpers) may import connectors and storage layers but never
-`main`, `tools` or `harness`; `main.py` re-exports its public names.
+`main`, `tools` or `harness`; `main.py` re-exports its public names. `pending_auth.py` (the generic
+`PendingAuthStore` behind `runtime.py`'s Enable Banking/Robinhood/Plaid sessions) is stdlib-only.
 """
 
 from __future__ import annotations
@@ -130,6 +131,7 @@ def _top_level_public_functions(path: Path) -> set[str]:
     [
         pytest.param("constants.py", frozenset(), id="constants-stdlib-only"),
         pytest.param("tool_args.py", frozenset({"constants"}), id="tool-args-stdlib-and-constants"),
+        pytest.param("pending_auth.py", frozenset(), id="pending-auth-stdlib-only"),
     ],
 )
 def test_leaf_modules_only_import_allowed_dependencies(
@@ -176,11 +178,11 @@ def test_leaf_ast_guard_catches_forbidden_imports(
 
 
 def test_leaf_modules_have_no_transitive_non_leaf_imports() -> None:
-    """Fresh isolated interpreter check: importing both leaf modules pulls no heavy or sibling layers."""
+    """Fresh isolated interpreter check: importing the leaf modules pulls no heavy or sibling layers."""
     probe = (
         "import json, sys; "
         "sys.path.insert(0, sys.argv[1]); "
-        "import financial_planner.constants, financial_planner.tool_args; "
+        "import financial_planner.constants, financial_planner.pending_auth, financial_planner.tool_args; "
         "fp = sorted(m for m in sys.modules if m == 'financial_planner' or m.startswith('financial_planner.')); "
         "heavy = sorted(m for m in ('fastmcp', 'pydantic', 'cryptography', 'yaml', 'httpx', 'keyring', 'numpy') if m in sys.modules); "
         "print(json.dumps({'fp': fp, 'heavy': heavy}))"
@@ -194,7 +196,12 @@ def test_leaf_modules_have_no_transitive_non_leaf_imports() -> None:
     )
     assert res.returncode == 0, f"Isolated import probe failed: {res.stderr}"
     payload = json.loads(res.stdout)
-    assert payload["fp"] == ["financial_planner", "financial_planner.constants", "financial_planner.tool_args"]
+    assert payload["fp"] == [
+        "financial_planner",
+        "financial_planner.constants",
+        "financial_planner.pending_auth",
+        "financial_planner.tool_args",
+    ]
     assert payload["heavy"] == []
 
 

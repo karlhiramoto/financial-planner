@@ -12,10 +12,8 @@ from __future__ import annotations
 import hmac
 import json
 import os
-import secrets as py_secrets
 import sys
 import threading
-import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -47,6 +45,7 @@ from .constants import (
 )
 from .db.repository import LedgerRepository
 from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
+from .pending_auth import PendingAuthStore
 from .profile import (
     UserProfile,
     ensure_private_dir,
@@ -144,9 +143,6 @@ class AppRuntime:
         )
         self._ip_checker = ip_checker
         self._connector_overrides = list(connector_overrides or [])
-        self._pending_eb_auth_lock = threading.Lock()
-        self._pending_rh_auth_lock = threading.Lock()
-        self._pending_plaid_auth_lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
         self._profile_lock = threading.Lock()
         # Mode-scoped DB restore/reset epoch (False=live, True=demo): incremented on DB restore or Demo reset
@@ -154,12 +150,18 @@ class AppRuntime:
         # without breaking Demo <-> Live mode-switch isolation.
         self._restore_epoch: dict[bool, int] = {False: 0, True: 0}
         self._active_sync_count = 0
-        # Maps (demo_mode, institution_id) -> (state, valid_until, expires_monotonic, in_flight_lease_token)
-        self._pending_eb_auth: dict[tuple[bool, str], tuple[str, str | None, float, str | None]] = {}
-        # Maps (demo_mode, institution_id) -> pending Robinhood OAuth PKCE/DCR state dict
-        self._pending_rh_auth: dict[tuple[bool, str], dict[str, Any]] = {}
-        # Maps (demo_mode, institution_id) -> pending Plaid Hosted Link state dict
-        self._pending_plaid_auth: dict[tuple[bool, str], dict[str, Any]] = {}
+        # (demo_mode, institution_id) -> (state, valid_until) of a pending Enable Banking PSD2 redirect
+        self._pending_eb_auth: PendingAuthStore[tuple[str, str | None]] = PendingAuthStore(
+            ttl_seconds=PENDING_EB_AUTH_TTL_SECONDS, max_entries=MAX_PENDING_EB_AUTH_ENTRIES
+        )
+        # (demo_mode, institution_id) -> pending Robinhood OAuth PKCE/DCR state dict
+        self._pending_rh_auth: PendingAuthStore[dict[str, Any]] = PendingAuthStore(
+            ttl_seconds=PENDING_RH_AUTH_TTL_SECONDS, max_entries=MAX_PENDING_RH_AUTH_ENTRIES
+        )
+        # (demo_mode, institution_id) -> pending Plaid Hosted Link state dict
+        self._pending_plaid_auth: PendingAuthStore[dict[str, Any]] = PendingAuthStore(
+            ttl_seconds=PENDING_PLAID_AUTH_TTL_SECONDS, max_entries=MAX_PENDING_PLAID_AUTH_ENTRIES
+        )
 
         # Live storage (never wiped by demo mode!)
         self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
@@ -400,15 +402,9 @@ class AppRuntime:
                 counts = {"institutions": len(demo_repo.list_institutions())}
         if reset:
             self._demo_secrets = MemorySecretStore()
-            with self._pending_eb_auth_lock:
-                for k in [k for k in self._pending_eb_auth if k[0]]:
-                    self._pending_eb_auth.pop(k, None)
-            with self._pending_rh_auth_lock:
-                for k in [k for k in self._pending_rh_auth if k[0]]:
-                    self._pending_rh_auth.pop(k, None)
-            with self._pending_plaid_auth_lock:
-                for k in [k for k in self._pending_plaid_auth if k[0]]:
-                    self._pending_plaid_auth.pop(k, None)
+            self._pending_eb_auth.clear_mode(True)
+            self._pending_rh_auth.clear_mode(True)
+            self._pending_plaid_auth.clear_mode(True)
         self._demo_repo = demo_repo
         self._demo_profile = demo_profile
         self.demo = True
@@ -514,15 +510,9 @@ class AppRuntime:
     def clear_all_pending_auth(self, *, demo: bool | None = None) -> None:
         """Clear all pending OAuth/SCA/Plaid auth leases for the specified mode."""
         mode_demo = self.demo if demo is None else demo
-        with self._pending_eb_auth_lock:
-            for k in [k for k in self._pending_eb_auth if k[0] == mode_demo]:
-                self._pending_eb_auth.pop(k, None)
-        with self._pending_rh_auth_lock:
-            for k in [k for k in self._pending_rh_auth if k[0] == mode_demo]:
-                self._pending_rh_auth.pop(k, None)
-        with self._pending_plaid_auth_lock:
-            for k in [k for k in self._pending_plaid_auth if k[0] == mode_demo]:
-                self._pending_plaid_auth.pop(k, None)
+        self._pending_eb_auth.clear_mode(mode_demo)
+        self._pending_rh_auth.clear_mode(mode_demo)
+        self._pending_plaid_auth.clear_mode(mode_demo)
 
     def save_active_profile(self) -> None:
         """Persist live profile.yaml (demo profile remains strictly in-memory)."""
@@ -628,55 +618,33 @@ class AppRuntime:
         state: str,
         valid_until: str | None = None,
     ) -> None:
-        now = time.monotonic()
-        key = (self.demo, institution_id)
-        with self._pending_eb_auth_lock:
-            expired = [k for k, (_, _, exp, _) in self._pending_eb_auth.items() if exp <= now]
-            for k in expired:
-                self._pending_eb_auth.pop(k, None)
-            if len(self._pending_eb_auth) >= MAX_PENDING_EB_AUTH_ENTRIES and key not in self._pending_eb_auth:
-                oldest = min(self._pending_eb_auth.items(), key=lambda kv: kv[1][2])[0]
-                self._pending_eb_auth.pop(oldest, None)
-            self._pending_eb_auth[key] = (state, valid_until, now + PENDING_EB_AUTH_TTL_SECONDS, None)
+        self._pending_eb_auth.put((self.demo, institution_id), (state, valid_until))
 
     def acquire_pending_eb_auth(self, institution_id: str, received_state: str) -> tuple[str | None, str]:
         """Verify CSRF state and lease the pending auth entry in-flight (blocks concurrent replay while allowing retry on timeout)."""
-        now = time.monotonic()
-        key = (self.demo, institution_id)
-        with self._pending_eb_auth_lock:
-            expired = [k for k, (_, _, exp, _) in self._pending_eb_auth.items() if exp <= now]
-            for k in expired:
-                self._pending_eb_auth.pop(k, None)
-            entry = self._pending_eb_auth.get(key)
-            if entry is None:
-                raise ValueError(
-                    "No active Enable Banking authorization session found for this institution "
-                    "(or it expired after 30 minutes). Generate a fresh bank login link and try again."
-                )
-            expected_state, valid_until, expires_at, active_lease = entry
-            if not received_state or not hmac.compare_digest(received_state, expected_state):
+
+        def _check_state(payload: tuple[str, str | None]) -> None:
+            if not received_state or not hmac.compare_digest(received_state, payload[0]):
                 raise ValueError(
                     "Callback 'state' mismatch — make sure you pasted the redirect URL for this institution."
                 )
-            if active_lease is not None:
-                raise ValueError("Authorization completion is already in progress for this institution.")
-            lease_token = py_secrets.token_hex(8)
-            self._pending_eb_auth[key] = (expected_state, valid_until, expires_at, lease_token)
-            return valid_until, lease_token
+
+        (_, valid_until), lease_token = self._pending_eb_auth.acquire(
+            (self.demo, institution_id),
+            missing_message=(
+                "No active Enable Banking authorization session found for this institution "
+                "(or it expired after 30 minutes). Generate a fresh bank login link and try again."
+            ),
+            busy_message="Authorization completion is already in progress for this institution.",
+            validate=_check_state,
+        )
+        return valid_until, lease_token
 
     def commit_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
-        key = (self.demo, institution_id)
-        with self._pending_eb_auth_lock:
-            entry = self._pending_eb_auth.get(key)
-            if entry is not None and entry[3] == lease_token:
-                self._pending_eb_auth.pop(key, None)
+        self._pending_eb_auth.commit((self.demo, institution_id), lease_token)
 
     def release_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
-        key = (self.demo, institution_id)
-        with self._pending_eb_auth_lock:
-            entry = self._pending_eb_auth.get(key)
-            if entry is not None and entry[3] == lease_token:
-                self._pending_eb_auth[key] = (entry[0], entry[1], entry[2], None)
+        self._pending_eb_auth.release((self.demo, institution_id), lease_token)
 
     def consume_pending_eb_auth(self, institution_id: str, received_state: str) -> str | None:
         valid_until, lease = self.acquire_pending_eb_auth(institution_id, received_state)
@@ -684,8 +652,7 @@ class AppRuntime:
         return valid_until
 
     def clear_pending_eb_auth(self, institution_id: str) -> None:
-        with self._pending_eb_auth_lock:
-            self._pending_eb_auth.pop((self.demo, institution_id), None)
+        self._pending_eb_auth.discard((self.demo, institution_id))
 
     def get_robinhood_http_transport(self) -> Any | None:
         for custom_conn in self._connector_overrides:
@@ -707,17 +674,10 @@ class AppRuntime:
         iss_supported: bool = False,
         demo: bool | None = None,
     ) -> None:
-        now = time.monotonic()
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_rh_auth_lock:
-            expired = [k for k, v in self._pending_rh_auth.items() if v["expires_monotonic"] <= now]
-            for k in expired:
-                self._pending_rh_auth.pop(k, None)
-            if len(self._pending_rh_auth) >= MAX_PENDING_RH_AUTH_ENTRIES and key not in self._pending_rh_auth:
-                oldest = min(self._pending_rh_auth.items(), key=lambda kv: kv[1]["expires_monotonic"])[0]
-                self._pending_rh_auth.pop(oldest, None)
-            self._pending_rh_auth[key] = {
+        self._pending_rh_auth.put(
+            (mode_demo, institution_id),
+            {
                 "state": state,
                 "code_verifier": code_verifier,
                 "client_id": client_id,
@@ -726,9 +686,8 @@ class AppRuntime:
                 "issuer": issuer,
                 "resource": resource,
                 "iss_supported": bool(iss_supported),
-                "expires_monotonic": now + PENDING_RH_AUTH_TTL_SECONDS,
-                "in_flight_lease_token": None,
-            }
+            },
+        )
 
     def acquire_pending_rh_auth(
         self,
@@ -739,19 +698,9 @@ class AppRuntime:
         demo: bool | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Verify CSRF state + RFC 9207 issuer and lease the pending Robinhood OAuth session."""
-        now = time.monotonic()
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_rh_auth_lock:
-            expired = [k for k, v in self._pending_rh_auth.items() if v["expires_monotonic"] <= now]
-            for k in expired:
-                self._pending_rh_auth.pop(k, None)
-            entry = self._pending_rh_auth.get(key)
-            if entry is None:
-                raise ValueError(
-                    "No active Robinhood OAuth session found for this institution "
-                    "(or it expired after 30 minutes). Generate a fresh Robinhood login link and try again."
-                )
+
+        def _check_state_and_issuer(entry: dict[str, Any]) -> None:
             if not received_state or not hmac.compare_digest(received_state, str(entry["state"])):
                 raise ValueError(
                     "Callback 'state' mismatch — make sure you pasted the redirect URL from this Robinhood login session."
@@ -767,11 +716,17 @@ class AppRuntime:
                     raise ValueError(
                         "Callback 'iss' (issuer) mismatch — refusing authorization response from unexpected issuer."
                     )
-            if entry["in_flight_lease_token"] is not None:
-                raise ValueError("Robinhood authorization completion is already in progress for this institution.")
-            lease_token = py_secrets.token_hex(8)
-            entry["in_flight_lease_token"] = lease_token
-            return dict(entry), lease_token
+
+        entry, lease_token = self._pending_rh_auth.acquire(
+            (mode_demo, institution_id),
+            missing_message=(
+                "No active Robinhood OAuth session found for this institution "
+                "(or it expired after 30 minutes). Generate a fresh Robinhood login link and try again."
+            ),
+            busy_message="Robinhood authorization completion is already in progress for this institution.",
+            validate=_check_state_and_issuer,
+        )
+        return dict(entry), lease_token
 
     def commit_pending_rh_auth(
         self,
@@ -781,11 +736,7 @@ class AppRuntime:
         demo: bool | None = None,
     ) -> None:
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_rh_auth_lock:
-            entry = self._pending_rh_auth.get(key)
-            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
-                self._pending_rh_auth.pop(key, None)
+        self._pending_rh_auth.commit((mode_demo, institution_id), lease_token)
 
     def release_pending_rh_auth(
         self,
@@ -795,15 +746,10 @@ class AppRuntime:
         demo: bool | None = None,
     ) -> None:
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_rh_auth_lock:
-            entry = self._pending_rh_auth.get(key)
-            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
-                entry["in_flight_lease_token"] = None
+        self._pending_rh_auth.release((mode_demo, institution_id), lease_token)
 
     def clear_pending_rh_auth(self, institution_id: str) -> None:
-        with self._pending_rh_auth_lock:
-            self._pending_rh_auth.pop((self.demo, institution_id), None)
+        self._pending_rh_auth.discard((self.demo, institution_id))
 
     def get_plaid_http_transport(self) -> Any | None:
         for custom_conn in self._connector_overrides:
@@ -822,25 +768,17 @@ class AppRuntime:
         update_mode: bool,
         demo: bool | None = None,
     ) -> None:
-        now = time.monotonic()
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_plaid_auth_lock:
-            expired = [k for k, v in self._pending_plaid_auth.items() if v["expires_monotonic"] <= now]
-            for k in expired:
-                self._pending_plaid_auth.pop(k, None)
-            if len(self._pending_plaid_auth) >= MAX_PENDING_PLAID_AUTH_ENTRIES and key not in self._pending_plaid_auth:
-                oldest = min(self._pending_plaid_auth.items(), key=lambda kv: kv[1]["expires_monotonic"])[0]
-                self._pending_plaid_auth.pop(oldest, None)
-            self._pending_plaid_auth[key] = {
+        self._pending_plaid_auth.put(
+            (mode_demo, institution_id),
+            {
                 "link_token": link_token,
                 "environment": environment,
                 "api_base": api_base,
                 "country_codes": list(country_codes),
                 "update_mode": bool(update_mode),
-                "expires_monotonic": now + PENDING_PLAID_AUTH_TTL_SECONDS,
-                "in_flight_lease_token": None,
-            }
+            },
+        )
 
     def acquire_pending_plaid_auth(
         self,
@@ -849,24 +787,16 @@ class AppRuntime:
         demo: bool | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Lease an active Plaid Hosted Link session in-flight (prevents double-completion while staying retryable)."""
-        now = time.monotonic()
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_plaid_auth_lock:
-            expired = [k for k, v in self._pending_plaid_auth.items() if v["expires_monotonic"] <= now]
-            for k in expired:
-                self._pending_plaid_auth.pop(k, None)
-            entry = self._pending_plaid_auth.get(key)
-            if entry is None:
-                raise ValueError(
-                    "No active Plaid Hosted Link session found for this institution "
-                    "(or it expired after 30 minutes). Click '1. Generate Plaid Link' and try again."
-                )
-            if entry["in_flight_lease_token"] is not None:
-                raise ValueError("Plaid Link completion is already in progress for this institution.")
-            lease_token = py_secrets.token_hex(8)
-            entry["in_flight_lease_token"] = lease_token
-            return dict(entry), lease_token
+        entry, lease_token = self._pending_plaid_auth.acquire(
+            (mode_demo, institution_id),
+            missing_message=(
+                "No active Plaid Hosted Link session found for this institution "
+                "(or it expired after 30 minutes). Click '1. Generate Plaid Link' and try again."
+            ),
+            busy_message="Plaid Link completion is already in progress for this institution.",
+        )
+        return {**entry, "country_codes": list(entry["country_codes"])}, lease_token
 
     def commit_pending_plaid_auth(
         self,
@@ -876,11 +806,7 @@ class AppRuntime:
         demo: bool | None = None,
     ) -> None:
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_plaid_auth_lock:
-            entry = self._pending_plaid_auth.get(key)
-            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
-                self._pending_plaid_auth.pop(key, None)
+        self._pending_plaid_auth.commit((mode_demo, institution_id), lease_token)
 
     def release_pending_plaid_auth(
         self,
@@ -890,16 +816,11 @@ class AppRuntime:
         demo: bool | None = None,
     ) -> None:
         mode_demo = self.demo if demo is None else demo
-        key = (mode_demo, institution_id)
-        with self._pending_plaid_auth_lock:
-            entry = self._pending_plaid_auth.get(key)
-            if entry is not None and entry.get("in_flight_lease_token") == lease_token:
-                entry["in_flight_lease_token"] = None
+        self._pending_plaid_auth.release((mode_demo, institution_id), lease_token)
 
     def clear_pending_plaid_auth(self, institution_id: str, *, demo: bool | None = None) -> None:
         mode_demo = self.demo if demo is None else demo
-        with self._pending_plaid_auth_lock:
-            self._pending_plaid_auth.pop((mode_demo, institution_id), None)
+        self._pending_plaid_auth.discard((mode_demo, institution_id))
 
     def ensure_default_global_sources(self, target_repo: LedgerRepository | None = None) -> None:
         r = target_repo or self.repo
