@@ -8,10 +8,13 @@ now share the finite-number and timestamp-overflow guards in `connectors/oauth.p
 
 from __future__ import annotations
 
+import ast
 import json
 import math
+import sys
 import time
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -20,7 +23,7 @@ import pytest
 from factories import FakeSchemaMcpSession, make_mcp_factory
 
 from financial_planner import main as main_mod
-from financial_planner.connectors import oauth, robinhood
+from financial_planner.connectors import oauth, robinhood, schwab
 from financial_planner.connectors.robinhood import (
     ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT,
     ROBINHOOD_DEFAULT_ISSUER,
@@ -33,6 +36,10 @@ from financial_planner.connectors.schwab import SchwabApiConnector
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.main import create_server
 from financial_planner.secrets import MemorySecretStore
+
+assert oauth.__file__ is not None
+OAUTH_MODULE_PATH = Path(oauth.__file__).resolve()
+ALLOWED_STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__"}
 
 SCHWAB_INST: dict[str, Any] = {
     "id": "sw_api",
@@ -111,6 +118,28 @@ def test_parse_expires_at_accepts_only_finite_positive_numbers(raw: Any, expecte
 )
 def test_expires_at_to_iso_formats_valid_epochs_and_guards_overflow(raw: Any, expected: str | None) -> None:
     assert oauth.expires_at_to_iso(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(OSError(22, "Invalid argument"), id="oserror-windows-gmtime"),
+        pytest.param(OverflowError("timestamp out of range"), id="overflow-error"),
+        pytest.param(ValueError("year is out of range"), id="value-error"),
+    ],
+)
+def test_expires_at_to_iso_handles_platform_fromtimestamp_errors(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    """Exercises all platform `datetime.fromtimestamp` failure types (incl. Windows `OSError`) on any OS."""
+
+    class _FailingDatetime:
+        @staticmethod
+        def fromtimestamp(_ts: float, *, tz: Any = None) -> Any:
+            raise exc
+
+    monkeypatch.setattr(oauth, "datetime", _FailingDatetime)
+    assert oauth.expires_at_to_iso(1_900_000_000) is None
 
 
 @pytest.mark.parametrize(
@@ -200,11 +229,71 @@ def test_compute_expires_at_adds_lifetime_to_now(raw: Any, expected: float) -> N
     assert oauth.compute_expires_at(raw, now=1_000.0) == expected
 
 
-def test_robinhood_and_main_use_shared_oauth_helpers() -> None:
-    assert robinhood._compute_expires_at is oauth.compute_expires_at
-    assert robinhood._expires_at_to_iso is oauth.expires_at_to_iso
+def _find_non_stdlib_imports(source: str) -> list[str]:
+    """Return any non-stdlib or relative imports anywhere in `source` (including local scopes)."""
+    tree = ast.parse(source)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_level = alias.name.split(".", 1)[0]
+                if top_level not in ALLOWED_STDLIB_MODULES:
+                    violations.append(f"import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            imported = ", ".join(alias.name for alias in node.names)
+            if node.level > 0:
+                dots = "." * node.level
+                violations.append(f"from {dots}{mod} import {imported}")
+                continue
+            top_level = mod.split(".", 1)[0]
+            if top_level not in ALLOWED_STDLIB_MODULES:
+                violations.append(f"from {mod} import {imported}")
+    return violations
+
+
+def test_oauth_module_only_imports_stdlib() -> None:
+    """`connectors/oauth.py` stays a dependency-free stdlib-only leaf module."""
+    violations = _find_non_stdlib_imports(OAUTH_MODULE_PATH.read_text(encoding="utf-8"))
+    assert violations == [], f"connectors/oauth.py must stay a stdlib-only leaf module, found: {violations}"
+
+
+@pytest.mark.parametrize(
+    "bad_source",
+    [
+        pytest.param("import httpx\n", id="third-party-import"),
+        pytest.param("from pydantic import BaseModel\n", id="third-party-from"),
+        pytest.param("import financial_planner.connectors.schwab\n", id="internal-absolute-import"),
+        pytest.param("from financial_planner.util.numbers import safe_float\n", id="internal-util-from"),
+        pytest.param("from .base import redact_secrets\n", id="sibling-connector-from"),
+        pytest.param("from . import robinhood\n", id="sibling-connector-bare-dot"),
+        pytest.param("from ..db import repository\n", id="parent-package-from"),
+        pytest.param("def lazy():\n    import httpx\n    return httpx\n", id="local-scope-third-party"),
+        pytest.param("def lazy_rel():\n    from . import schwab\n    return schwab\n", id="local-scope-relative"),
+    ],
+)
+def test_oauth_leaf_ast_guard_catches_forbidden_imports(bad_source: str) -> None:
+    """Anti-tautology guard: every forbidden import shape is caught by `_find_non_stdlib_imports`."""
+    assert _find_non_stdlib_imports(bad_source), f"Guard missed forbidden import: {bad_source!r}"
+
+
+@pytest.mark.parametrize(
+    ("module", "attr_name", "expected_obj"),
+    [
+        pytest.param(schwab, "token_needs_refresh", oauth.token_needs_refresh, id="schwab-token_needs_refresh"),
+        pytest.param(schwab, "compute_expires_at", oauth.compute_expires_at, id="schwab-compute_expires_at"),
+        pytest.param(robinhood, "token_needs_refresh", oauth.token_needs_refresh, id="robinhood-token_needs_refresh"),
+        pytest.param(robinhood, "_compute_expires_at", oauth.compute_expires_at, id="robinhood-_compute_expires_at"),
+        pytest.param(robinhood, "_expires_at_to_iso", oauth.expires_at_to_iso, id="robinhood-_expires_at_to_iso"),
+        pytest.param(main_mod, "expires_at_to_iso", oauth.expires_at_to_iso, id="main-expires_at_to_iso"),
+    ],
+)
+def test_consumers_use_shared_oauth_helpers(module: ModuleType, attr_name: str, expected_obj: Any) -> None:
+    assert getattr(module, attr_name) is expected_obj
+
+
+def test_robinhood_removed_private_finite_number_helper() -> None:
     assert not hasattr(robinhood, "_is_finite_number")
-    assert main_mod.expires_at_to_iso is oauth.expires_at_to_iso
 
 
 # ── Schwab Individual Developer API adoption ──────────────────────────────
@@ -304,7 +393,7 @@ async def test_schwab_malformed_stored_expiry_recovers_on_401_retry(
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append((request.url.path, request.headers.get("Authorization") or ""))
         if request.url.path == "/v1/oauth/token":
-            return httpx.Response(200, json={"access_token": "fresh", "refresh_token": "ref-2", "expires_in": 1800})
+            return httpx.Response(200, json={"access_token": "fresh", "refresh_token": "ref-2", "expires_in": 3600})
         if request.url.path == "/trader/v1/accounts":
             if request.headers.get("Authorization") == "Bearer stale":
                 return httpx.Response(401, json={"error": "invalid_token"})
@@ -339,7 +428,42 @@ async def test_schwab_malformed_stored_expiry_recovers_on_401_retry(
     assert saved["access_token"] == "fresh"
     assert isinstance(saved["expires_at"], float)
     assert math.isfinite(saved["expires_at"])
-    assert before + 1800 - 5 <= saved["expires_at"] <= time.time() + 1800 + 5
+    assert before + 3600 - 5 <= saved["expires_at"] <= time.time() + 3600 + 5
+
+
+@pytest.mark.parametrize(
+    ("raw_expires_in", "expected_lifetime_s"),
+    [
+        pytest.param(3600, 3600.0, id="int-3600"),
+        pytest.param("900", 900.0, id="numeric-string-900"),
+        pytest.param(2700.5, 2700.5, id="float-2700-5"),
+    ],
+)
+async def test_schwab_refresh_honors_valid_non_default_expires_in(
+    ledger_repo: LedgerRepository, raw_expires_in: Any, expected_lifetime_s: float
+) -> None:
+    """Anti-tautology guard: valid `expires_in` values != 1800 s are honored instead of falling back to 30 minutes."""
+    assert expected_lifetime_s != schwab.SCHWAB_DEFAULT_TOKEN_LIFETIME_S
+    ledger_repo.upsert_institution(SCHWAB_INST)
+    secrets = _schwab_secrets({"access_token": "expired", "refresh_token": "ref", "expires_at": time.time() - 100})
+    seen: list[str] = []
+    before = time.time()
+    token_response = {"access_token": "fresh", "refresh_token": "ref-2", "expires_in": raw_expires_in}
+
+    res = await SchwabApiConnector(
+        secrets, http_transport=httpx.MockTransport(_schwab_handler(token_response, seen))
+    ).sync(SCHWAB_INST, ledger_repo)
+
+    assert res.status == "ok", res.error
+    assert "/v1/oauth/token" in seen
+    saved_raw = secrets.get_secret("sw_api", "oauth_token_json")
+    assert saved_raw is not None
+    saved = json.loads(saved_raw)
+    assert saved["access_token"] == "fresh"
+    assert isinstance(saved["expires_at"], float)
+    assert math.isfinite(saved["expires_at"])
+    assert saved["expires_at"] == round(saved["expires_at"], 3)
+    assert before + expected_lifetime_s - 5 <= saved["expires_at"] <= time.time() + expected_lifetime_s + 5
 
 
 @pytest.mark.parametrize(
