@@ -16,9 +16,11 @@ import secrets as py_secrets
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, redact_secrets
 from .connectors.enable_banking import EnableBankingConnector
@@ -88,6 +90,30 @@ def _read_profile_bytes(data_dir: Path) -> bytes | None:
     try:
         return path.read_bytes()
     except OSError:
+        return None
+
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class SyncLease:
+    """Mode, restore epoch, repository and orchestrator pinned when a sync lease was taken."""
+
+    runtime: AppRuntime
+    demo: bool
+    start_epoch: int
+    repo: LedgerRepository
+    orchestrator: SyncOrchestrator
+
+    def run_if_current(self, action: Callable[[], _T]) -> _T | None:
+        """Run `action` under the lifecycle lock only if no restore/reset bumped this mode's epoch.
+
+        Returns `action()`'s result, or `None` (without calling it) when the lease is stale.
+        """
+        with self.runtime._lifecycle_lock:
+            if self.runtime._restore_epoch[self.demo] == self.start_epoch:
+                return action()
         return None
 
 
@@ -401,6 +427,35 @@ class AppRuntime:
                     f"Cannot run {operation} while an institution sync is in progress. "
                     "Wait for sync_sources to finish and try again."
                 )
+
+    @contextmanager
+    def sync_lease(self, *, reload_profile: bool = False) -> Iterator[SyncLease]:
+        """Hold a sync lease for a write-heavy tool (sync, Sheets bootstrap, document ingest/commit).
+
+        Under the lifecycle lock: optionally reload a changed live `profile.yaml`, count the sync as
+        active (so `assert_no_active_sync` blocks mode switches and restores), and pin the current
+        mode, restore epoch, repository and orchestrator. The count is released in `finally`, even
+        on error or cancellation. Late writes go through `SyncLease.run_if_current` so they are
+        dropped if a restore or mode reset bumped the epoch meanwhile.
+        """
+        with self._lifecycle_lock:
+            if reload_profile:
+                self.reload_live_profile_if_changed()
+            mode_demo = self.demo
+            lease = SyncLease(
+                runtime=self,
+                demo=mode_demo,
+                start_epoch=self._restore_epoch[mode_demo],
+                repo=self.repo,
+                orchestrator=self.orchestrator,
+            )
+            # Count the sync only once the lease is fully built, so a failure above leaks no count.
+            self._active_sync_count += 1
+        try:
+            yield lease
+        finally:
+            with self._lifecycle_lock:
+                self._active_sync_count = max(0, self._active_sync_count - 1)
 
     @property
     def last_profile_reload_warning(self) -> str | None:
