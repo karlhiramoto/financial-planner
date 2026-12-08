@@ -53,7 +53,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_robinhood_oauth_sync.py`**
   - Robinhood Official MCP OAuth 2.1 PKCE + DCR, host pinning, `{"data": ..., "guide": ...}` envelope unwrapping, `rhs_account_number` crypto scoping, read-only allowlist enforcement, and mode-switch isolation.
 - **`tests/test_residual_cash_watch.py`**
-  - `ResidualCashWatch` seed (pending Plaid `config_json` entries only), per-sync record/evict, and reconcile (lowers inferred residual cash by the newly priced value and clears or narrows `pending_residual_cash_reconcile`).
+  - `ResidualCashWatch` seed (`only_inst_id`, Plaid-only, exclusion & malformed-config guards), per-sync record/evict (institution-scoped eviction and persisted-ticker dedup), and reconcile (lowers inferred residual cash with `$0.00` floor, cross-currency FX conversion & missing-FX warnings, cross-day `as_of_date` advancement, sibling-account preservation, post-commit idempotency vs. rollback state retention, and dirty-only `config_json` writeback).
 - **`tests/test_sheets_number_parsing.py`**
   - Google Sheets bootstrap `_clean_number` & `_infer_sheet_eu_locale` unit tests (EU/US/accounting/percentage/scientific/`US$`/NBSP/NNBSP formats, multi-dot & Euro-tagged EU thousands, `-0.0`/overflow/conflicting-sign/sentinel guards) plus end-to-end EU and US sheet import regressions for Net Worth totals, TMOAP holdings, and rebalancing targets.
 - **`tests/test_statement_parsers.py`**

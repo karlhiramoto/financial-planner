@@ -16,6 +16,7 @@ import math
 from typing import Any
 
 from ..db.repository import LedgerRepository
+from ..util.currency import norm_currency
 
 
 class ResidualCashWatch:
@@ -55,7 +56,10 @@ class ResidualCashWatch:
                 if not isinstance(entry, dict):
                     continue
                 tracked_date = str(entry.get("as_of_date") or "").strip()
-                tracked_tickers = {str(t) for t in (entry.get("tickers") or []) if isinstance(t, str) and t}
+                raw_tickers = entry.get("tickers")
+                if not isinstance(raw_tickers, list):
+                    continue
+                tracked_tickers = {t for t in raw_tickers if isinstance(t, str) and t}
                 if not tracked_tickers:
                     continue
                 acct_row = self.repo.get_account(str(aid))
@@ -78,7 +82,7 @@ class ResidualCashWatch:
                     self.entries[str(aid)] = {
                         "institution_id": str(inst_row["id"]),
                         "prev_balance": float(acct_row.get("balance_local") or 0.0),
-                        "currency": (str(acct_row.get("currency") or "").strip().upper() or "USD"),
+                        "currency": norm_currency(acct_row.get("currency")),
                         "unpriced_tickers": still_unp,
                     }
 
@@ -113,7 +117,7 @@ class ResidualCashWatch:
                     self.entries[aid] = {
                         "institution_id": inst_id,
                         "prev_balance": float(acct_row.get("balance_local") or 0.0),
-                        "currency": (str(acct_row.get("currency") or "").strip().upper() or "USD"),
+                        "currency": norm_currency(acct_row.get("currency")),
                         "unpriced_tickers": unp_tickers,
                     }
 
@@ -122,7 +126,9 @@ class ResidualCashWatch:
 
         Computes every delta and FX warning before opening the write transaction (no nested
         connections), then updates `accounts.balance_local` and clears reconciled tickers from
-        `config_json.pending_residual_cash_reconcile` atomically.
+        `config_json.pending_residual_cash_reconcile` atomically. Clears `self.entries` only after
+        the transaction commits (retaining state if a write error rolls it back) so repeat calls on
+        the same instance are a safe no-op.
         """
         if not self.entries:
             return {}
@@ -148,7 +154,7 @@ class ResidualCashWatch:
                     if dt and (remaining_max_date is None or dt > remaining_max_date):
                         remaining_max_date = dt
                     continue
-                h_ccy = (str(h.get("currency") or "").strip().upper() or "USD")
+                h_ccy = norm_currency(h.get("currency"))
                 if h_ccy == acct_ccy:
                     priced_delta += mv_local
                     reconciled_tickers.add(norm_tk)
@@ -172,7 +178,8 @@ class ResidualCashWatch:
 
         if pending_updates:
             with self.repo.immediate_transaction() as conn:
-                cfg_cache: dict[str, dict[str, Any]] = {}
+                cfg_cache: dict[str, dict[str, Any] | None] = {}
+                dirty_insts: set[str] = set()
                 for aid, inst_owner, new_bal, reconciled_tickers, remaining_max_date in pending_updates:
                     conn.execute(
                         "UPDATE accounts SET balance_local = ? WHERE id = ?",
@@ -184,28 +191,45 @@ class ResidualCashWatch:
                                 "SELECT config_json FROM institutions WHERE id = ?",
                                 (inst_owner,),
                             ).fetchone()
-                            cfg_cache[inst_owner] = json.loads(row["config_json"] or "{}") if row else {}
+                            raw_cfg: Any = None
+                            if row:
+                                try:
+                                    raw_cfg = json.loads(row["config_json"] or "{}")
+                                except (TypeError, ValueError):
+                                    raw_cfg = None
+                            cfg_cache[inst_owner] = raw_cfg if isinstance(raw_cfg, dict) else None
                         cfg_obj = cfg_cache[inst_owner]
-                        pending_map = cfg_obj.get("pending_residual_cash_reconcile")
+                        pending_map = (
+                            cfg_obj.get("pending_residual_cash_reconcile")
+                            if isinstance(cfg_obj, dict)
+                            else None
+                        )
                         if isinstance(pending_map, dict) and aid in pending_map:
                             entry = pending_map.get(aid)
+                            raw_tickers = entry.get("tickers") if isinstance(entry, dict) else None
                             remaining = [
                                 t
-                                for t in (entry.get("tickers") or [] if isinstance(entry, dict) else [])
-                                if str(t) not in reconciled_tickers
+                                for t in (raw_tickers if isinstance(raw_tickers, list) else [])
+                                if isinstance(t, str) and t and t not in reconciled_tickers
                             ]
                             if remaining and isinstance(entry, dict):
                                 updated_entry = {**entry, "tickers": remaining}
                                 if remaining_max_date:
                                     updated_entry["as_of_date"] = remaining_max_date
-                                pending_map[aid] = updated_entry
+                                if updated_entry != entry:
+                                    pending_map[aid] = updated_entry
+                                    dirty_insts.add(inst_owner)
                             else:
                                 pending_map.pop(aid, None)
-                            if not pending_map:
-                                cfg_obj.pop("pending_residual_cash_reconcile", None)
-                for inst_owner, cfg_obj in cfg_cache.items():
-                    conn.execute(
-                        "UPDATE institutions SET config_json = ? WHERE id = ?",
-                        (json.dumps(cfg_obj), inst_owner),
-                    )
+                                if not pending_map and isinstance(cfg_obj, dict):
+                                    cfg_obj.pop("pending_residual_cash_reconcile", None)
+                                dirty_insts.add(inst_owner)
+                for inst_owner in sorted(dirty_insts):
+                    cfg_obj = cfg_cache[inst_owner]
+                    if isinstance(cfg_obj, dict):
+                        conn.execute(
+                            "UPDATE institutions SET config_json = ? WHERE id = ?",
+                            (json.dumps(cfg_obj), inst_owner),
+                        )
+        self.entries.clear()
         return reconcile_warns_by_inst
