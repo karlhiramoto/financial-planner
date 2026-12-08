@@ -70,6 +70,10 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Display-currency validation parity across all 5 display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`: exact `ValueError` message on unsupported values, padded/lowercase normalization, `""`/`"   "`/`None` → `USD`, pre-snapshot rejection on `persist_snapshot=True`) and MCP-level strict vs. dashboard/real-estate clamping & `profile.base_currency` preservation.
 - **`tests/test_util_engine_adoption.py`**
   - Identity and delegation checks that engine display-currency (`VALID_CURRENCIES`, `resolve_display_currency`), FX fallback (`DEFAULT_FX_USD_PER_EUR` and warning formatting), and bounded-integer (`validate_int_range`) guards use the shared `util/` helpers rather than private copies.
+- **`tests/test_server_module_layout.py`**
+  - AST check that `constants.py` and `tool_args.py` never import `main`/`runtime`/`tools`, identity checks that `main.py` re-exports their names, and exact `tool_args` parser error messages.
+- **`tests/test_tool_registry_snapshot.py`** (temporary, removed at the end of the Phase 5 `main.py` split)
+  - Compares every registered tool (name, title, description, input schema, annotations, meta) and resource in both host modes with `tests/golden/mcp_tool_registry.json`; regenerate with `FP_UPDATE_TOOL_SNAPSHOT=1` after an intentional tool change.
 - **`tests/test_tax_planner.py`**
   - Golden Vector #4 (US IRS §1091 ±30d + IRA/Roth permanent wash-sale risk, Spain ±2-month rule), swap-pair category parity, `simulate_tax_plan` (Roth ladder, gain harvesting, FBAR/PFIC/Modelo 720), and `1099`/`1098`/mortgage PDF parsing.
 - **`tests/test_banking_and_spending.py`**

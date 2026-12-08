@@ -16,7 +16,6 @@ import argparse
 import base64
 import hmac
 import json
-import math
 import os
 import re
 import secrets as py_secrets
@@ -24,7 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -52,6 +51,34 @@ from .connector_config import (
     SLUG_RE,
 )
 from .connector_config import validate_portal_url as _validate_portal_url
+from .constants import (
+    APP_ONLY_META,
+    APP_URI,
+    DASHBOARD_META,
+    FALLBACK_HTML,
+    HOST_MODES,
+    KNOWN_INSTITUTION_SECRET_FIELDS,
+    MAX_PENDING_EB_AUTH_ENTRIES,
+    MAX_PENDING_PLAID_AUTH_ENTRIES,
+    MAX_PENDING_RH_AUTH_ENTRIES,
+    MAX_TICKER_CATEGORY_IMPORT_ROWS,
+    MAX_TICKER_CATEGORY_TEXT_BYTES,
+    MAX_UPLOAD_ARCHIVE_B64_CHARS,
+    MODEL_PUBLIC_CONFIG_KEYS,
+    NON_ASPSP_COUNTRY_GROUPS,
+    PENDING_EB_AUTH_TTL_SECONDS,
+    PENDING_PLAID_AUTH_TTL_SECONDS,
+    PENDING_RH_AUTH_TTL_SECONDS,
+    SERVER_API_VERSION,
+    UI_EDITABLE_CONFIG_KEYS,
+)
+from .tool_args import parse_finite_float as _parse_finite_float
+from .tool_args import parse_int_range as _parse_int_range
+from .tool_args import parse_non_negative_float as _parse_non_negative_float
+from .tool_args import parse_optional_tax_year as _parse_optional_tax_year
+from .tool_args import parse_signed_float as _parse_signed_float
+from .tool_args import parse_strict_bool as _parse_strict_bool
+from .tool_args import resolve_spending_window as _resolve_spending_window
 from .connectors.asset_classification import (
     canonicalize_investment_category,
     validate_investment_category_label,
@@ -180,66 +207,7 @@ from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
 from .util.dates import ISO_DATE_RE
 from .util.text import CONTROL_CHAR_RE
 
-APP_URI = "ui://financial-planner/dashboard.html"
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
-# Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 9
-MAX_UPLOAD_ARCHIVE_B64_CHARS = ((MAX_UPLOAD_ARCHIVE_BYTES + 2) // 3) * 4 + 64
-MAX_TICKER_CATEGORY_IMPORT_ROWS = 1000
-MAX_TICKER_CATEGORY_TEXT_BYTES = 256 * 1024
-
-DASHBOARD_META: dict[str, Any] = {
-    "ui": {"resourceUri": APP_URI},
-    "com.google.antigravity/ui": {
-        "entrypoints": [
-            {"type": "aux_pane", "title": "Financial Planner"},
-            {"type": "global", "title": "Financial Planner"},
-        ]
-    },
-}
-
-APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
-HOST_MODES = frozenset({"antigravity", "claude-code"})
-PENDING_EB_AUTH_TTL_SECONDS = 1800.0
-MAX_PENDING_EB_AUTH_ENTRIES = 64
-PENDING_RH_AUTH_TTL_SECONDS = 1800.0
-MAX_PENDING_RH_AUTH_ENTRIES = 64
-PENDING_PLAID_AUTH_TTL_SECONDS = 1800.0
-MAX_PENDING_PLAID_AUTH_ENTRIES = 64
-NON_ASPSP_COUNTRY_GROUPS = frozenset({"EU", "US", "GLOBAL"})
-MODEL_PUBLIC_CONFIG_KEYS = frozenset(
-    {"aspsp_name", "aspsp_country", "query_id", "tx_lookback_days", "environment", "plaid_institution_name"}
-)
-UI_EDITABLE_CONFIG_KEYS = MODEL_PUBLIC_CONFIG_KEYS | frozenset(
-    {"application_id", "app_id", "redirect_url", "mcp_url", "country_codes"}
-)
-KNOWN_INSTITUTION_SECRET_FIELDS: tuple[str, ...] = (
-    "token",
-    "private_key_pem",
-    "app_id",
-    "session_id",
-    "cert_pem",
-    "key_pem",
-    "access_token",
-    "access_url",
-    "setup_token",
-    "client_id",
-    "client_secret",
-    "secret",
-    "sandbox_secret",
-    "oauth_token_json",
-    "redirect_url",
-)
-
-FALLBACK_HTML = """<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Financial Planner</title></head>
-<body style="font-family:system-ui,sans-serif;padding:24px;">
-  <h2>Financial Planner UI Not Built Yet</h2>
-  <p>Run <code>cd ui &amp;&amp; npm install &amp;&amp; npm run build</code> to generate the single-file MCP App bundle.</p>
-</body>
-</html>
-"""
 
 
 def default_data_dir() -> Path:
@@ -268,124 +236,6 @@ def resolve_data_dir_arg(raw: str | Path | None) -> Path:
     if candidate == plugin_root or candidate.is_relative_to(plugin_root):
         return default_data_dir()
     return candidate
-
-
-def _parse_non_negative_float(
-    raw: Any,
-    *,
-    field: str,
-    default: float,
-    max_value: float | None = None,
-) -> float:
-    if raw is None:
-        val = default
-    else:
-        if isinstance(raw, bool):
-            raise ValueError(f"{field} must be a finite number, not a boolean.")
-        try:
-            val = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field} must be a valid number.") from exc
-    if not math.isfinite(val) or val < 0.0:
-        raise ValueError(f"{field} must be a finite number >= 0.")
-    if max_value is not None and val > max_value:
-        raise ValueError(f"{field} must be <= {max_value}.")
-    return val
-
-
-def _parse_signed_float(
-    raw: Any,
-    *,
-    field: str,
-    min_value: float = -1e12,
-    max_value: float = 1e12,
-) -> float:
-    if isinstance(raw, bool):
-        raise ValueError(f"{field} must be a finite number, not a boolean.")
-    try:
-        val = float(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field} must be a valid number.") from exc
-    if not math.isfinite(val) or val < min_value or val > max_value:
-        raise ValueError(f"{field} must be a finite number between {min_value} and {max_value}.")
-    return val
-
-
-def _parse_optional_tax_year(raw: Any) -> int | None:
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        raise ValueError("tax_year must be an integer between 1900 and 2100.")
-    if isinstance(raw, str) and not raw.strip():
-        return None
-    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
-        raise ValueError("tax_year must be an integer between 1900 and 2100.")
-    try:
-        year = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("tax_year must be an integer between 1900 and 2100.") from exc
-    if year < 1900 or year > 2100:
-        raise ValueError("tax_year must be between 1900 and 2100.")
-    return year
-
-
-def _parse_finite_float(
-    raw: Any,
-    *,
-    field: str,
-    default: float,
-    min_val: float | None = None,
-    max_val: float | None = None,
-) -> float:
-    if raw is None:
-        val = default
-    else:
-        if isinstance(raw, bool):
-            raise ValueError(f"{field} must be a finite number, not a boolean.")
-        try:
-            val = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field} must be a valid number.") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"{field} must be a finite number.")
-    if min_val is not None and val < min_val:
-        raise ValueError(f"{field} must be >= {min_val}.")
-    if max_val is not None and val > max_val:
-        raise ValueError(f"{field} must be <= {max_val}.")
-    return val
-
-
-def _parse_int_range(
-    raw: Any,
-    *,
-    field: str,
-    default: int,
-    min_val: int,
-    max_val: int,
-) -> int:
-    if raw is None:
-        val = default
-    else:
-        if isinstance(raw, bool):
-            raise ValueError(f"{field} must be an integer between {min_val} and {max_val}.")
-        if isinstance(raw, str) and not raw.strip():
-            val = default
-        else:
-            if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
-                raise ValueError(f"{field} must be an integer between {min_val} and {max_val}.")
-            try:
-                val = int(raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{field} must be an integer between {min_val} and {max_val}.") from exc
-    if val < min_val or val > max_val:
-        raise ValueError(f"{field} must be between {min_val} and {max_val}.")
-    return val
-
-
-def _parse_strict_bool(raw: Any, *, field: str) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    raise ValueError(f"{field} must be a boolean (true or false).")
 
 
 def _read_profile_bytes(data_dir: Path) -> bytes | None:
@@ -1169,38 +1019,6 @@ def _load_dashboard_html() -> str:
     if UI_DIST_HTML.is_file():
         return UI_DIST_HTML.read_text(encoding="utf-8")
     return FALLBACK_HTML
-
-
-SPENDING_WINDOW_DAYS: dict[str, int | None] = {
-    "30D": 30,
-    "90D": 90,
-    "6M": 183,
-    "12M": 365,
-    "ALL": None,
-}
-
-
-def _resolve_spending_window(
-    window: str | None = None,
-    *,
-    start_date: str | None = None,
-    end_date: str | None = None,
-) -> tuple[str | None, str | None]:
-    """Translate UI spending window ('30D','90D','6M','12M','ALL') or explicit ISO dates."""
-    s_clean = str(start_date).strip() if isinstance(start_date, str) and start_date.strip() else None
-    e_clean = str(end_date).strip() if isinstance(end_date, str) and end_date.strip() else None
-    if s_clean is not None or e_clean is not None:
-        return s_clean, e_clean
-    win = ((str(window).strip() if window is not None else "") or "90D").upper()
-    if win not in SPENDING_WINDOW_DAYS:
-        raise ValueError(
-            f"Unsupported spending window '{win}'. Expected one of {list(SPENDING_WINDOW_DAYS.keys())}."
-        )
-    days = SPENDING_WINDOW_DAYS[win]
-    if days is None:
-        return None, None
-    today = date.today()
-    return (today - timedelta(days=days)).isoformat(), today.isoformat()
 
 
 def _credentials_present(
