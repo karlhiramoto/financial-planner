@@ -1,10 +1,11 @@
 """Dashboard MCP tools: `open_financial_dashboard` (MCP App entrypoint, or a text/structured summary in
 chat-only hosts), the App-only `app_get_dashboard_state` / `app_save_profile_settings`, and the
-allocation-filter and ticker-category tools, plus the connections payload builder they share with
-`tools/sync.py` and `tools/backup.py`.
+allocation-filter and ticker-category tools.
 
 These moved verbatim from `main` (Phase 5.12). The `ui://` dashboard resource stays in `main`
-because `_load_dashboard_html` reads `main.UI_DIST_HTML`.
+because `_load_dashboard_html` reads `main.UI_DIST_HTML`; the connections payload builder shared
+with `tools/sync.py` and `tools/backup.py` lives in `connections_payload.py` and arrives via
+`ToolContext.build_connections_payload`.
 """
 
 from __future__ import annotations

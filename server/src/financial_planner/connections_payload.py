@@ -8,7 +8,7 @@ and hands it to every tool group as `ToolContext.build_connections_payload`.
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from .backup import (
     build_credential_setup_checklist,
@@ -33,8 +33,14 @@ from .db.migrations import CURRENT_SCHEMA_VERSION
 from .runtime import AppRuntime
 from .secrets import SecretStore
 
-if TYPE_CHECKING:  # type-only: importing `.tools` at runtime would invert the layering
-    from .tools import ConnectionsPayloadBuilder
+
+class ConnectionsPayloadBuilder(Protocol):
+    def __call__(
+        self,
+        country: str | None = None,
+        *,
+        include_ui_config: bool = False,
+    ) -> dict[str, Any]: ...
 
 
 def _credentials_present(

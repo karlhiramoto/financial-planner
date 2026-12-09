@@ -11,20 +11,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from fastmcp import FastMCP
 
+from ..connections_payload import ConnectionsPayloadBuilder as ConnectionsPayloadBuilder
 from ..runtime import AppRuntime
-
-
-class ConnectionsPayloadBuilder(Protocol):
-    def __call__(
-        self,
-        country: str | None = None,
-        *,
-        include_ui_config: bool = False,
-    ) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True, eq=False, slots=True)

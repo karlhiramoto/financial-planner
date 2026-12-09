@@ -41,10 +41,12 @@ from .constants import (
 from .constants import DASHBOARD_META as DASHBOARD_META
 from .constants import MAX_TICKER_CATEGORY_IMPORT_ROWS as MAX_TICKER_CATEGORY_IMPORT_ROWS
 from .constants import MAX_TICKER_CATEGORY_TEXT_BYTES as MAX_TICKER_CATEGORY_TEXT_BYTES
-from .constants import MODEL_PUBLIC_CONFIG_KEYS as MODEL_PUBLIC_CONFIG_KEYS
 from .constants import SERVER_API_VERSION as SERVER_API_VERSION
-from .constants import SPENDING_WINDOW_DAYS as SPENDING_WINDOW_DAYS
+# Connections-payload allowlists are used by `connections_payload.py`; read-only re-exports for existing importers.
+from .constants import MODEL_PUBLIC_CONFIG_KEYS as MODEL_PUBLIC_CONFIG_KEYS
 from .constants import UI_EDITABLE_CONFIG_KEYS as UI_EDITABLE_CONFIG_KEYS
+# Spending window map is used by `tool_args.py`; read-only re-export for existing importers.
+from .constants import SPENDING_WINDOW_DAYS as SPENDING_WINDOW_DAYS
 # Upload caps are used by `tools/backup.py`; read-only re-exports for existing importers
 # (tests patching these values must target `financial_planner.tools.backup` and `financial_planner.backup`, not `main`).
 from .constants import MAX_UPLOAD_ARCHIVE_B64_CHARS as MAX_UPLOAD_ARCHIVE_B64_CHARS

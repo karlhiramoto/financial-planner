@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from financial_planner import backup, constants, main, runtime, tool_args
+from financial_planner import backup, connections_payload, constants, main, runtime, tool_args
 
 PKG_DIR = Path(main.__file__).resolve().parent
 ALLOWED_STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__"}
@@ -270,14 +270,9 @@ def _forbidden_runtime_imports(source: str) -> list[str]:
     return violations
 
 
-def test_runtime_never_imports_main_tools_or_harness() -> None:
-    assert _forbidden_runtime_imports((PKG_DIR / "runtime.py").read_text(encoding="utf-8")) == []
-
-
-def test_connections_payload_never_imports_main_or_harness() -> None:
-    """Its only `.tools` import is type-only (`TYPE_CHECKING`); the isolated probe below covers runtime loading."""
-    source = (PKG_DIR / "connections_payload.py").read_text(encoding="utf-8")
-    assert [v for v in _forbidden_runtime_imports(source) if v != "from .tools import ConnectionsPayloadBuilder"] == []
+@pytest.mark.parametrize("module_name", ["runtime", "connections_payload"])
+def test_runtime_never_imports_main_tools_or_harness(module_name: str) -> None:
+    assert _forbidden_runtime_imports((PKG_DIR / f"{module_name}.py").read_text(encoding="utf-8")) == []
 
 
 @pytest.mark.parametrize(
@@ -369,6 +364,7 @@ def test_tools_package_has_tool_groups() -> None:
         "auth_flows",
         "backup",
         "categories",
+        "dashboard",
         "institutions",
         "real_estate",
         "sync",
@@ -554,6 +550,10 @@ def test_tool_groups_have_no_transitive_main_harness_or_sibling_import(module_na
 @pytest.mark.parametrize("name", ["AppRuntime", "default_data_dir", "resolve_data_dir_arg"])
 def test_main_reexports_runtime_names(name: str) -> None:
     assert getattr(main, name) is getattr(runtime, name)
+
+
+def test_main_reexports_credentials_present() -> None:
+    assert main._credentials_present is connections_payload._credentials_present
 
 
 def test_resolve_data_dir_arg_still_rejects_the_plugin_checkout(tmp_path: Path) -> None:
