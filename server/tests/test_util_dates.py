@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import calendar
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+import financial_planner.util.dates as dates_mod
 from financial_planner.connectors.statement_parsers._common import ISO_DATE_RE as common_iso_date_re
 from financial_planner.engines import real_estate, spending, tax_planner
 from financial_planner.util.dates import (
@@ -18,9 +19,37 @@ from financial_planner.util.dates import (
     month_shift,
     parse_iso_date_lenient,
     parse_iso_date_strict,
+    utc_today,
 )
 
 PROP_SETTINGS = settings(max_examples=150, deadline=None)
+
+
+@pytest.mark.parametrize(
+    ("fixed_utc", "expected"),
+    [
+        pytest.param(datetime(2026, 2, 28, 23, 30, tzinfo=timezone.utc), date(2026, 2, 28), id="late-utc-month-end"),
+        pytest.param(datetime(2026, 3, 1, 0, 30, tzinfo=timezone.utc), date(2026, 3, 1), id="early-utc-next-month"),
+    ],
+)
+def test_utc_today_returns_utc_calendar_day(
+    monkeypatch: pytest.MonkeyPatch, fixed_utc: datetime, expected: date
+) -> None:
+    """`utc_today` queries `datetime.now(timezone.utc)` and returns a plain `date`."""
+    seen_tz: list[Any] = []
+
+    class _FixedUtcDatetime:
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            seen_tz.append(tz)
+            return fixed_utc
+
+    monkeypatch.setattr(dates_mod, "datetime", _FixedUtcDatetime)
+
+    result = utc_today()
+    assert seen_tz == [timezone.utc]
+    assert type(result) is date
+    assert result == expected
 
 
 @pytest.mark.parametrize(

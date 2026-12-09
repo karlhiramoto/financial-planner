@@ -362,30 +362,50 @@ def test_demo_seed_dates_snapshots_on_utc_day_when_local_date_is_ahead(
     """The demo seed dates its snapshots on the UTC calendar day, the same day connectors and
     statement parsers use (``utc_now_iso()[:10]``), not the local day.
 
-    Pins the local date one day ahead of UTC (e.g. 00:30 local at UTC+1). Before the fix the seed
-    used ``date.today()``, so its snapshots were a day newer than a statement recorded "today" and
-    post-write price resolution skipped it.
+    Pins UTC to a fixed instant (``2026-02-28T23:30:00Z``) and the local date one day ahead
+    (``2026-03-01``, e.g. 00:30 local at UTC+1) so the test is deterministic even across UTC
+    midnight. Before the fix the seed used ``date.today()``, so its snapshots were a day newer
+    than a statement recorded "today" and post-write price resolution skipped it.
     """
-    import financial_planner.demo_seed as demo_seed_mod
-    from financial_planner.db.repository import utc_now_iso
+    from datetime import datetime, timezone
 
-    utc_day = date.fromisoformat(utc_now_iso()[:10])
+    import financial_planner.demo_seed as demo_seed_mod
+    import financial_planner.util.dates as dates_mod
+
+    fixed_utc_now = datetime(2026, 2, 28, 23, 30, tzinfo=timezone.utc)
+    expected_utc_str = "2026-02-28"
+
+    class _FixedUtcDatetime:
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            assert tz is timezone.utc
+            return fixed_utc_now
 
     class _LocalAheadOfUtcDate(date):
         @classmethod
         def today(cls) -> _LocalAheadOfUtcDate:
-            return cls.fromordinal(utc_day.toordinal() + 1)
+            return cls(2026, 3, 1)
 
+    monkeypatch.setattr(dates_mod, "datetime", _FixedUtcDatetime)
     monkeypatch.setattr(demo_seed_mod, "date", _LocalAheadOfUtcDate)
 
     repo = LedgerRepository(tmp_path / "demo.db")
     seed_demo_data(repo, load_profile(tmp_path))
 
-    utc_str = utc_day.isoformat()
     holdings = repo.list_latest_holdings(primary_only=True)
     assert holdings
-    assert {h["as_of_date"] for h in holdings} == {utc_str}
-    assert {a["balance_as_of"] for a in repo.list_accounts()} == {utc_str}
+    assert {h["as_of_date"] for h in holdings} == {expected_utc_str}
+    accounts = repo.list_accounts()
+    assert accounts
+    assert {a["balance_as_of"] for a in accounts} == {expected_utc_str}
+    _, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
+    assert fx_as_of == expected_utc_str
+    props = repo.list_properties_with_mortgages()
+    assert props
+    assert {p["valuation_as_of"] for p in props} == {expected_utc_str}
+    mortgages = [m for p in props for m in p.get("mortgages", [])]
+    assert mortgages
+    assert {m["balance_as_of"] for m in mortgages} == {expected_utc_str}
 
 
 def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: Path) -> None:
