@@ -1,4 +1,4 @@
-"""Adoption and anti-tautology checks for shared `util` helpers in parsers, backup, repository, main and `tools/`."""
+"""Adoption and anti-tautology checks for shared `util` helpers in parsers, backup, repository, and `tools/`."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from fastmcp import FastMCP
 
-from financial_planner import backup, main
+from financial_planner import backup
 from financial_planner.connectors.statement_parsers import (
     _common,
     appfolio_pdf,
@@ -25,6 +25,7 @@ from financial_planner.connectors.statement_parsers import (
 from financial_planner.db import repository
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.main import AppRuntime
+from financial_planner.tools import dashboard as dashboard_tools
 from financial_planner.tools import institutions as institutions_tools
 from financial_planner.tools import real_estate as real_estate_tools
 from financial_planner.util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES
@@ -38,7 +39,7 @@ from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, PII_LONG_DIGITS
         pytest.param(broker_csv_ofx, "_CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="broker_csv_ofx-control-char"),
         pytest.param(backup, "BACKUP_CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="backup-control-char"),
         pytest.param(repository, "_CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="repository-control-char"),
-        pytest.param(main, "CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="main-control-char"),
+        pytest.param(dashboard_tools, "CONTROL_CHAR_RE", CONTROL_CHAR_RE, id="dashboard-tools-control-char"),
         pytest.param(property_statements, "_PII_SSN_RE", SSN_RE, id="property_statements-ssn"),
         pytest.param(property_statements, "_PII_EIN_RE", EIN_RE, id="property_statements-ein"),
         pytest.param(property_statements, "_PII_LONG_DIGITS_RE", PII_LONG_DIGITS_RE, id="property_statements-long-digits"),
@@ -68,11 +69,16 @@ from financial_planner.util.text import CONTROL_CHAR_RE, EIN_RE, PII_LONG_DIGITS
             id="institutions-tools-display-currencies",
         ),
         pytest.param(repository, "DEFAULT_FX_USD_PER_EUR", DEFAULT_FX_USD_PER_EUR, id="repository-default-fx"),
-        pytest.param(main, "SUPPORTED_DISPLAY_CURRENCIES", SUPPORTED_DISPLAY_CURRENCIES, id="main-display-currencies"),
+        pytest.param(
+            dashboard_tools,
+            "SUPPORTED_DISPLAY_CURRENCIES",
+            SUPPORTED_DISPLAY_CURRENCIES,
+            id="dashboard-tools-display-currencies",
+        ),
     ],
 )
 def test_core_modules_use_shared_util_helpers(module: object, attr: str, expected: object) -> None:
-    """Parsers, backup, repository, main, and `tools/` bind the shared `util` helpers rather than private copies."""
+    """Parsers, backup, repository, and `tools/` bind the shared `util` helpers rather than private copies."""
     assert getattr(module, attr) is expected
 
 
@@ -263,7 +269,7 @@ def test_repository_property_ledger_entry_rejects_unicode_digits_via_iso_date_re
             "app_set_ticker_category",
             {"ticker": "VTI\x85", "category": "US Equity"},
             "ticker cannot contain control characters.",
-            id="main-ticker-control-char",
+            id="dashboard-ticker-control-char",
         ),
         pytest.param(
             "app_save_profile_settings",
@@ -280,7 +286,7 @@ def test_repository_property_ledger_entry_rejects_unicode_digits_via_iso_date_re
                 },
             },
             "preferred_ticker cannot contain control characters.",
-            id="main-preferred-ticker-control-char",
+            id="dashboard-preferred-ticker-control-char",
         ),
         pytest.param(
             "app_add_institution",
@@ -303,7 +309,7 @@ async def test_main_validation_guards_use_shared_patterns(
     args: dict[str, Any],
     expected_err: str,
 ) -> None:
-    """`main.py` and `tools/` app-tool validators enforce `CONTROL_CHAR_RE` (C0/DEL/C1) and strict ASCII `ISO_DATE_RE`."""
+    """`tools/` app-tool validators enforce `CONTROL_CHAR_RE` (C0/DEL/C1) and strict ASCII `ISO_DATE_RE`."""
     mcp, _ = live_app
     with pytest.raises(Exception, match=re.escape(expected_err)):
         await mcp.call_tool(tool_name, args)

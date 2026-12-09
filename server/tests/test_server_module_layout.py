@@ -8,6 +8,8 @@ third-party packages or other `financial_planner` modules, or the split reintrod
 `runtime.py` (`AppRuntime` and the data-dir helpers) may import connectors and storage layers but never
 `main`, `tools` or `harness`; `main.py` re-exports its public names. `pending_auth.py` (the generic
 `PendingAuthStore` behind `runtime.py`'s Enable Banking/Robinhood/Plaid sessions) is stdlib-only.
+`connections_payload.py` (the connections status builder shared via `ToolContext`) sits at the
+same layer as `runtime.py`: importing it never loads `main`, `tools` or `harness`.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from financial_planner import backup, constants, main, runtime, tool_args
+from financial_planner import backup, connections_payload, constants, main, runtime, tool_args
 
 PKG_DIR = Path(main.__file__).resolve().parent
 ALLOWED_STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__"}
@@ -268,8 +270,9 @@ def _forbidden_runtime_imports(source: str) -> list[str]:
     return violations
 
 
-def test_runtime_never_imports_main_tools_or_harness() -> None:
-    assert _forbidden_runtime_imports((PKG_DIR / "runtime.py").read_text(encoding="utf-8")) == []
+@pytest.mark.parametrize("module_name", ["runtime", "connections_payload"])
+def test_runtime_never_imports_main_tools_or_harness(module_name: str) -> None:
+    assert _forbidden_runtime_imports((PKG_DIR / f"{module_name}.py").read_text(encoding="utf-8")) == []
 
 
 @pytest.mark.parametrize(
@@ -291,12 +294,13 @@ def test_runtime_import_guard_catches_forbidden_imports(bad_source: str) -> None
     assert _forbidden_runtime_imports(bad_source), f"Guard missed forbidden import: {bad_source!r}"
 
 
-def test_runtime_has_no_transitive_main_tools_or_harness_import() -> None:
-    """Fresh isolated interpreter check: importing `runtime` never loads `main`, `tools`, or `harness`."""
+@pytest.mark.parametrize("module_name", ["runtime", "connections_payload"])
+def test_runtime_has_no_transitive_main_tools_or_harness_import(module_name: str) -> None:
+    """Fresh isolated interpreter check: importing `runtime` / `connections_payload` never loads `main`, `tools`, or `harness`."""
     probe = (
         "import json, sys; "
         "sys.path.insert(0, sys.argv[1]); "
-        "import financial_planner.runtime; "
+        f"import financial_planner.{module_name}; "
         "forbidden = {'main', 'tools', 'harness'}; "
         "found = sorted(m for m in sys.modules if m.startswith('financial_planner.') and m.split('.')[1] in forbidden); "
         "print(json.dumps(found))"
@@ -360,6 +364,7 @@ def test_tools_package_has_tool_groups() -> None:
         "auth_flows",
         "backup",
         "categories",
+        "dashboard",
         "institutions",
         "real_estate",
         "sync",
@@ -545,6 +550,10 @@ def test_tool_groups_have_no_transitive_main_harness_or_sibling_import(module_na
 @pytest.mark.parametrize("name", ["AppRuntime", "default_data_dir", "resolve_data_dir_arg"])
 def test_main_reexports_runtime_names(name: str) -> None:
     assert getattr(main, name) is getattr(runtime, name)
+
+
+def test_main_reexports_credentials_present() -> None:
+    assert main._credentials_present is connections_payload._credentials_present
 
 
 def test_resolve_data_dir_arg_still_rejects_the_plugin_checkout(tmp_path: Path) -> None:
