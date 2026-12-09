@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 import financial_planner.main as main_mod
+from financial_planner.constants import HOST_MODES
 from financial_planner.main import create_server
 from financial_planner.secrets import MemorySecretStore
 
@@ -53,6 +54,23 @@ async def test_claude_code_host_mode_lists_no_app_only_tools_or_ui_resource(tmp_
     dashboard_tool = next(t for t in claude_tools if t.name == "open_financial_dashboard")
     assert dashboard_tool.meta is None
     assert "Antigravity-only" in (dashboard_tool.description or "")
+
+
+@pytest.mark.parametrize("host_mode", sorted(HOST_MODES))
+async def test_demo_and_live_modes_register_identical_tools_and_resources(
+    tmp_path: Path, host_mode: str
+) -> None:
+    """Demo and live servers expose the exact same tool names and resource URIs for every host mode."""
+    demo_mcp, _ = create_server(
+        data_dir=tmp_path / "demo", demo=True, secret_store=MemorySecretStore(), host_mode=host_mode
+    )
+    live_mcp, _ = create_server(
+        data_dir=tmp_path / "live", demo=False, secret_store=MemorySecretStore(), host_mode=host_mode
+    )
+    assert {t.name for t in await demo_mcp.list_tools()} == {t.name for t in await live_mcp.list_tools()}
+    assert {str(r.uri) for r in await demo_mcp.list_resources()} == {
+        str(r.uri) for r in await live_mcp.list_resources()
+    }
 
 
 async def test_claude_code_host_mode_rejects_valid_calls_to_app_only_tools(tmp_path: Path) -> None:
