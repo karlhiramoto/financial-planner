@@ -52,10 +52,21 @@ from ..constants import (
     NON_ASPSP_COUNTRY_GROUPS,
 )
 from ..db.repository import (
+    LedgerRepository,
     normalize_iso_utc,
 )
 from ..tool_args import parse_int_range as _parse_int_range
 from . import ToolContext
+
+
+def _require_institution(repo: LedgerRepository, clean_id: str, connector_type: str) -> dict[str, Any]:
+    """Return institution `clean_id`, or raise if it is missing or uses a different connector."""
+    inst = repo.get_institution(clean_id)
+    if not inst:
+        raise ValueError(f"Institution '{clean_id}' not found.")
+    if inst["connector_type"] != connector_type:
+        raise ValueError(f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not '{connector_type}'.")
+    return inst
 
 
 def register(ctx: ToolContext) -> None:
@@ -100,11 +111,7 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Start a strictly read-only Enable Banking AIS bank authorization (POST /auth)."""
         clean_id = str(institution_id or "").strip()
-        inst = runtime.repo.get_institution(clean_id)
-        if not inst:
-            raise ValueError(f"Institution '{clean_id}' not found.")
-        if inst["connector_type"] != "enable_banking":
-            raise ValueError(f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'enable_banking'.")
+        inst = _require_institution(runtime.repo, clean_id, "enable_banking")
 
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
@@ -187,11 +194,7 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Complete an Enable Banking AIS consent handshake (POST /sessions) and store session_id in OS Keyring."""
         clean_id = str(institution_id or "").strip()
-        inst = runtime.repo.get_institution(clean_id)
-        if not inst:
-            raise ValueError(f"Institution '{clean_id}' not found.")
-        if inst["connector_type"] != "enable_banking":
-            raise ValueError(f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'enable_banking'.")
+        inst = _require_institution(runtime.repo, clean_id, "enable_banking")
 
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
@@ -278,13 +281,7 @@ def register(ctx: ToolContext) -> None:
         target_repo = runtime.repo
         target_secrets = runtime.secrets
 
-        inst = target_repo.get_institution(clean_id)
-        if not inst:
-            raise ValueError(f"Institution '{clean_id}' not found.")
-        if inst["connector_type"] != "robinhood_mcp":
-            raise ValueError(
-                f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'robinhood_mcp'."
-            )
+        inst = _require_institution(target_repo, clean_id, "robinhood_mcp")
 
         cfg = dict(inst.get("config") or {})
         mcp_url = validate_robinhood_mcp_url(cfg.get("mcp_url"))
@@ -358,13 +355,7 @@ def register(ctx: ToolContext) -> None:
         target_repo = runtime.repo
         target_secrets = runtime.secrets
 
-        inst = target_repo.get_institution(clean_id)
-        if not inst:
-            raise ValueError(f"Institution '{clean_id}' not found.")
-        if inst["connector_type"] != "robinhood_mcp":
-            raise ValueError(
-                f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'robinhood_mcp'."
-            )
+        _require_institution(target_repo, clean_id, "robinhood_mcp")
 
         code, received_state, received_iss = parse_robinhood_callback(callback_url)
         start_epoch = runtime._restore_epoch[mode_demo]
@@ -444,11 +435,7 @@ def register(ctx: ToolContext) -> None:
         target_repo = runtime.repo
         target_secrets = runtime.secrets
 
-        inst = target_repo.get_institution(clean_id)
-        if not inst:
-            raise ValueError(f"Institution '{clean_id}' not found.")
-        if inst["connector_type"] != "plaid":
-            raise ValueError(f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'plaid'.")
+        inst = _require_institution(target_repo, clean_id, "plaid")
 
         cfg = dict(inst.get("config") or {})
         env = validate_plaid_environment(environment or cfg.get("environment"))
@@ -538,11 +525,7 @@ def register(ctx: ToolContext) -> None:
             target_secrets = runtime.secrets
             start_epoch = runtime._restore_epoch[mode_demo]
 
-        inst = target_repo.get_institution(clean_id)
-        if not inst:
-            raise ValueError(f"Institution '{clean_id}' not found.")
-        if inst["connector_type"] != "plaid":
-            raise ValueError(f"Institution '{clean_id}' uses connector '{inst['connector_type']}', not 'plaid'.")
+        inst = _require_institution(target_repo, clean_id, "plaid")
 
         cfg = dict(inst.get("config") or {})
         manual_pub = str(public_token or "").strip()
