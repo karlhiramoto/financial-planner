@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -353,6 +354,38 @@ def test_demo_seed_populates_expected_entities(tmp_path: Path) -> None:
     assert counts["properties"] == 3
     assert len(repo.list_latest_holdings(primary_only=True)) == 14
     assert len(repo.list_properties_with_mortgages()) == 3
+
+
+def test_demo_seed_dates_snapshots_on_utc_day_when_local_date_is_ahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The demo seed dates its snapshots on the UTC calendar day, the same day connectors and
+    statement parsers use (``utc_now_iso()[:10]``), not the local day.
+
+    Pins the local date one day ahead of UTC (e.g. 00:30 local at UTC+1). Before the fix the seed
+    used ``date.today()``, so its snapshots were a day newer than a statement recorded "today" and
+    post-write price resolution skipped it.
+    """
+    import financial_planner.demo_seed as demo_seed_mod
+    from financial_planner.db.repository import utc_now_iso
+
+    utc_day = date.fromisoformat(utc_now_iso()[:10])
+
+    class _LocalAheadOfUtcDate(date):
+        @classmethod
+        def today(cls) -> _LocalAheadOfUtcDate:
+            return cls.fromordinal(utc_day.toordinal() + 1)
+
+    monkeypatch.setattr(demo_seed_mod, "date", _LocalAheadOfUtcDate)
+
+    repo = LedgerRepository(tmp_path / "demo.db")
+    seed_demo_data(repo, load_profile(tmp_path))
+
+    utc_str = utc_day.isoformat()
+    holdings = repo.list_latest_holdings(primary_only=True)
+    assert holdings
+    assert {h["as_of_date"] for h in holdings} == {utc_str}
+    assert {a["balance_as_of"] for a in repo.list_accounts()} == {utc_str}
 
 
 def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: Path) -> None:
