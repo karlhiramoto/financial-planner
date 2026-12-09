@@ -14,8 +14,10 @@ from typing import Any
 
 import pytest
 
+from factories import make_institution
 from financial_planner.connectors.plaid import DEFAULT_PLAID_ENVIRONMENT, is_canonical_plaid_origin
-from financial_planner.tools.auth_flows import _apply_plaid_link_to_config
+from financial_planner.db.repository import LedgerRepository
+from financial_planner.tools.auth_flows import _PLAID_LINK_UPDATE_SQL, _apply_plaid_link_to_config
 
 
 def _reference_manual(latest_cfg: dict[str, Any], exchanged: dict[str, Any], inferred_env: str) -> bool:
@@ -88,6 +90,7 @@ STARTING_CONFIGS: tuple[dict[str, Any], ...] = (
     {"environment": " Production ", "plaid_item_id": " item-a ", **_ITEM_STATE, "country_codes": ["GB"]},
     {"plaid_item_id": "item-a", "api_base_url": "https://proxy.example.test", **_ITEM_STATE},
     {"environment": "", "plaid_item_id": "", "transactions_cursor": "c"},
+    {"environment": "   ", "plaid_item_id": "item-a", **_ITEM_STATE},
 )
 EXCHANGED_ITEM_IDS: tuple[Any, ...] = ("item-a", " item-a ", "item-b", "", None)
 ENVIRONMENTS: tuple[str, ...] = ("sandbox", "production")
@@ -153,6 +156,13 @@ def test_environment_change_drops_only_canonical_api_base() -> None:
     canonical = {"environment": "sandbox", "plaid_item_id": "item-a", "api_base_url": "https://sandbox.plaid.com"}
     assert _apply_plaid_link_to_config(canonical, exchanged_item_id="item-a", environment="production") is True
     assert "api_base_url" not in canonical
+    same_env_new_item = {
+        "environment": "sandbox",
+        "plaid_item_id": "item-a",
+        "api_base_url": "https://sandbox.plaid.com",
+    }
+    assert _apply_plaid_link_to_config(same_env_new_item, exchanged_item_id="item-b", environment="sandbox") is True
+    assert same_env_new_item["api_base_url"] == "https://sandbox.plaid.com"
     custom = {"environment": "sandbox", "plaid_item_id": "item-a", "api_base_url": "https://proxy.example.test"}
     _apply_plaid_link_to_config(custom, exchanged_item_id="item-a", environment="production")
     assert custom["api_base_url"] == "https://proxy.example.test"
@@ -175,3 +185,50 @@ def test_reported_bank_name_and_country_codes_are_stored() -> None:
         "plaid_institution_name": "Synthetic Credit Union",
     }
     assert cfg["country_codes"] is not codes
+
+
+@pytest.mark.parametrize(
+    ("item_changed", "initial_status", "initial_error", "expected_synced_at", "expected_status", "expected_error"),
+    [
+        pytest.param(False, "ok", None, "2026-12-01T00:00:00Z", "ok", None, id="same-item-ok"),
+        pytest.param(
+            False, "error", "transient timeout", "2026-12-01T00:00:00Z", "error", "transient timeout", id="same-item-error"
+        ),
+        pytest.param(
+            False, "needs_consent", "ITEM_LOGIN_REQUIRED", "2026-12-01T00:00:00Z", None, None, id="same-item-needs-consent"
+        ),
+        pytest.param(True, "ok", None, None, None, None, id="changed-item-ok"),
+        pytest.param(True, "error", "transient timeout", None, None, None, id="changed-item-error"),
+        pytest.param(True, "needs_consent", "ITEM_LOGIN_REQUIRED", None, None, None, id="changed-item-needs-consent"),
+    ],
+)
+def test_plaid_link_update_sql_clears_sync_state_selectively(
+    ledger_repo: LedgerRepository,
+    item_changed: bool,
+    initial_status: str,
+    initial_error: str | None,
+    expected_synced_at: str | None,
+    expected_status: str | None,
+    expected_error: str | None,
+) -> None:
+    """`_PLAID_LINK_UPDATE_SQL` clears all sync state on item change, or only stale `needs_consent` otherwise."""
+    make_institution(
+        ledger_repo,
+        "plaid_inst",
+        connector_type="plaid",
+        last_synced_at="2026-12-01T00:00:00Z",
+        last_sync_status=initial_status,
+        last_sync_error=initial_error,
+    )
+    updated_cfg = {"environment": "production", "plaid_item_id": "item-b"}
+    with ledger_repo.immediate_transaction() as conn:
+        conn.execute(
+            _PLAID_LINK_UPDATE_SQL,
+            (json.dumps(updated_cfg), int(item_changed), int(item_changed), int(item_changed), "plaid_inst"),
+        )
+    row = ledger_repo.get_institution("plaid_inst")
+    assert row is not None
+    assert row["config"] == updated_cfg
+    assert row["last_synced_at"] == expected_synced_at
+    assert row["last_sync_status"] == expected_status
+    assert row["last_sync_error"] == expected_error
