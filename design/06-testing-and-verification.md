@@ -29,7 +29,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_docs_integrity.py`**
   - Rebuildability invariants: `AGENTS.md` (< 24 KB) and `rules/AGENTS.md` (< 6 KB) size caps, link resolution, SQLite table coverage in `design/02`, MCP tool coverage in `design/05`, `SERVER_API_VERSION` / `REQUIRED_APP_TOOLS` / `KNOWN_LOCAL_TOOL_RE` parity with `ui/src/App.tsx`, `readonly_guard.py` allowlist/force-ask parity, and `.github/dependabot.yml` / `claude-code-review.yml` CI invariants.
 - **`tests/test_db_and_profile.py`**
-  - SQLite schema creation and idempotent `v1`..`v6` migrations, `ticker_categories` & `raw_asset_class`/`source_category` overrides, Hybrid enum validation, `dedup_group` invariants, `profile.yaml` Pydantic validation, and `MemorySecretStore` / `KeyringSecretStore` chunked persistence.
+  - SQLite schema creation and idempotent `v1`..`v6` migrations, `ticker_categories` & `raw_asset_class`/`source_category` overrides, Hybrid enum validation, `dedup_group` invariants, UTC-day demo seed snapshot dating, `profile.yaml` Pydantic validation, and `MemorySecretStore` / `KeyringSecretStore` chunked persistence.
 - **`tests/test_net_worth_and_rebalancer.py`**
   - Golden math for Net Worth FX attribution, `dedup_group` exclusion, primary vs. rental equity, all 3 rebalancing modes (`cash_only`, `tax_advantaged_first`, `full_tax_aware`), untargeted categories, concentration alerts, and TMOAP Setup/Rebalancing parsers.
 - **`tests/test_accounts_overview.py`**

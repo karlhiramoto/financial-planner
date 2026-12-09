@@ -12,6 +12,7 @@ from datetime import date, timedelta
 
 from .db.repository import LedgerRepository, utc_now_iso
 from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
+from .util.dates import utc_today
 
 DEMO_FX_USD_PER_EUR = 1.14
 # Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG,
@@ -96,7 +97,7 @@ def _seed_demo_data_locked(
 ) -> dict[str, int]:
     """Inner seeding implementation expected to run under `repo.immediate_transaction()`."""
     repo.clear_all_data()
-    today = reference_date or date.today()
+    today = reference_date or utc_today()
     as_of_str = today.isoformat()
 
     # 1. FX Rates (23 quarterly historical dates + current date)

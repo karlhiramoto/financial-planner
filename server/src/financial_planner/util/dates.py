@@ -1,15 +1,25 @@
-"""Calendar-month arithmetic and ISO-8601 date parsing helpers."""
+"""Calendar-month arithmetic, UTC "today", and ISO-8601 date parsing helpers."""
 
 from __future__ import annotations
 
 import calendar
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 
 ISO_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 """Strict ASCII ``YYYY-MM-DD`` shape (no time component, no trailing newline)."""
 
 _YEAR_MONTH_RE = re.compile(r"\A[0-9]{4}-(?:0[1-9]|1[0-2])\Z")
+
+
+def utc_today() -> date:
+    """Return today's UTC calendar date.
+
+    Ledger snapshots (holdings, balances, FX) are dated on the UTC day: connectors and statement
+    parsers default ``as_of_date`` to ``utc_now_iso()[:10]``. Use this instead of ``date.today()``
+    (the local day) wherever a date is written to or compared with those snapshots.
+    """
+    return datetime.now(timezone.utc).date()
 
 
 def add_months(d: date, months: int) -> date:
