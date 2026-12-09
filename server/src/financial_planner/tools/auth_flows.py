@@ -69,6 +69,59 @@ def _require_institution(repo: LedgerRepository, clean_id: str, connector_type: 
     return inst
 
 
+# One UPDATE for both Plaid link completions (manual `public_token` and Hosted Link). A changed item
+# also clears `last_synced_at` and any sync error; otherwise only a stale `needs_consent` is cleared.
+_PLAID_LINK_UPDATE_SQL = """
+    UPDATE institutions
+    SET config_json = ?,
+        last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
+        last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
+        last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
+    WHERE id = ?
+    """
+
+
+def _apply_plaid_link_to_config(
+    cfg: dict[str, Any],
+    *,
+    exchanged_item_id: Any,
+    environment: str,
+    country_codes: list[str] | None = None,
+    linked_bank_name: str | None = None,
+) -> bool:
+    """Apply a completed Plaid link to `cfg` in place and return whether the linked item changed.
+
+    The item counts as changed when Plaid returned no `item_id`, a different one, or the environment
+    changed. A changed item drops item-scoped state (`transactions_cursor`, the residual-cash reconcile
+    marker, and the bank name unless Plaid just reported one); an environment change also drops a
+    canonical Plaid `api_base_url` so the new environment's default host applies.
+    """
+    prev_item_id = str(cfg.get("plaid_item_id") or "").strip()
+    prev_env = (
+        str(cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
+        or DEFAULT_PLAID_ENVIRONMENT
+    )
+    new_item_id = str(exchanged_item_id or "").strip()
+    item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (environment != prev_env)
+    cfg["environment"] = environment
+    if country_codes:
+        cfg["country_codes"] = list(country_codes)
+    if new_item_id:
+        cfg["plaid_item_id"] = new_item_id
+    elif item_changed:
+        cfg.pop("plaid_item_id", None)
+    if linked_bank_name:
+        cfg["plaid_institution_name"] = linked_bank_name
+    elif item_changed:
+        cfg.pop("plaid_institution_name", None)
+    if item_changed:
+        cfg.pop("transactions_cursor", None)
+        cfg.pop("pending_residual_cash_reconcile", None)
+    if environment != prev_env and is_canonical_plaid_origin(cfg.get("api_base_url")):
+        cfg.pop("api_base_url", None)
+    return item_changed
+
+
 def register(ctx: ToolContext) -> None:
     runtime = ctx.runtime
     _app_tool = ctx.app_tool
@@ -572,33 +625,13 @@ def register(ctx: ToolContext) -> None:
                         raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
                     target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
                     latest_cfg = json.loads(row["config_json"] or "{}")
-                    prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-                    prev_env = (
-                        str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
-                        or DEFAULT_PLAID_ENVIRONMENT
+                    item_changed = _apply_plaid_link_to_config(
+                        latest_cfg,
+                        exchanged_item_id=exchanged.get("item_id"),
+                        environment=inferred_env,
                     )
-                    new_item_id = str(exchanged.get("item_id") or "").strip()
-                    item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (inferred_env != prev_env)
-                    latest_cfg["environment"] = inferred_env
-                    if new_item_id:
-                        latest_cfg["plaid_item_id"] = new_item_id
-                    elif item_changed:
-                        latest_cfg.pop("plaid_item_id", None)
-                    if item_changed:
-                        latest_cfg.pop("transactions_cursor", None)
-                        latest_cfg.pop("plaid_institution_name", None)
-                        latest_cfg.pop("pending_residual_cash_reconcile", None)
-                    if inferred_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
-                        latest_cfg.pop("api_base_url", None)
                     conn.execute(
-                        """
-                        UPDATE institutions
-                        SET config_json = ?,
-                            last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
-                            last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                            last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                        WHERE id = ?
-                        """,
+                        _PLAID_LINK_UPDATE_SQL,
                         (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
                     )
             return {
@@ -692,38 +725,15 @@ def register(ctx: ToolContext) -> None:
                     raise ValueError(f"Institution '{clean_id}' was deleted while completing Plaid Link.")
                 target_secrets.set_secret(clean_id, "access_token", exchanged["access_token"])
                 latest_cfg = json.loads(row["config_json"] or "{}")
-                prev_item_id = str(latest_cfg.get("plaid_item_id") or "").strip()
-                prev_env = (
-                    str(latest_cfg.get("environment") or DEFAULT_PLAID_ENVIRONMENT).strip().lower()
-                    or DEFAULT_PLAID_ENVIRONMENT
+                item_changed = _apply_plaid_link_to_config(
+                    latest_cfg,
+                    exchanged_item_id=exchanged.get("item_id"),
+                    environment=pending_env,
+                    country_codes=pending.get("country_codes"),
+                    linked_bank_name=linked_bank_name,
                 )
-                new_item_id = str(exchanged.get("item_id") or "").strip()
-                item_changed = (not new_item_id) or (new_item_id != prev_item_id) or (pending_env != prev_env)
-                latest_cfg["environment"] = pending_env
-                if pending.get("country_codes"):
-                    latest_cfg["country_codes"] = list(pending["country_codes"])
-                if new_item_id:
-                    latest_cfg["plaid_item_id"] = new_item_id
-                elif item_changed:
-                    latest_cfg.pop("plaid_item_id", None)
-                if linked_bank_name:
-                    latest_cfg["plaid_institution_name"] = linked_bank_name
-                elif item_changed:
-                    latest_cfg.pop("plaid_institution_name", None)
-                if item_changed:
-                    latest_cfg.pop("transactions_cursor", None)
-                    latest_cfg.pop("pending_residual_cash_reconcile", None)
-                if pending_env != prev_env and is_canonical_plaid_origin(latest_cfg.get("api_base_url")):
-                    latest_cfg.pop("api_base_url", None)
                 conn.execute(
-                    """
-                    UPDATE institutions
-                    SET config_json = ?,
-                        last_synced_at = CASE WHEN ? = 1 THEN NULL ELSE last_synced_at END,
-                        last_sync_error = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_error END,
-                        last_sync_status = CASE WHEN ? = 1 OR last_sync_status = 'needs_consent' THEN NULL ELSE last_sync_status END
-                    WHERE id = ?
-                    """,
+                    _PLAID_LINK_UPDATE_SQL,
                     (json.dumps(latest_cfg), int(item_changed), int(item_changed), int(item_changed), clean_id),
                 )
 
