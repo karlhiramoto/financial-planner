@@ -255,6 +255,33 @@ def register(ctx: ToolContext) -> None:
             raise ValueError(f"Invalid ticker '{clean}'.")
         return clean
 
+    def _allocation_refresh_bundle(
+        req_ccy: str,
+        alloc_contrib: float,
+        alloc_mode: Literal["cash_only", "tax_advantaged_first", "full_tax_aware"],
+        alloc_max_drift: float | None,
+    ) -> dict[str, Any]:
+        """Accounts overview, rebalancing plan and ticker categories returned after a classification change."""
+        overview = compute_accounts_overview(
+            runtime.repo,
+            currency=req_ccy,
+            include_holdings=True,
+            include_zero_balance=True,
+            holdings_limit_per_account=None,
+        )
+        rebal = compute_rebalancing_plan(
+            runtime.repo,
+            contribution_usd=alloc_contrib,
+            mode=alloc_mode,
+            max_drift_pct=alloc_max_drift,
+        )
+        return {
+            "accounts_overview": overview,
+            "rebalancing": rebal,
+            "ticker_categories": runtime.repo.list_ticker_categories(),
+            "available_categories": runtime.repo.list_available_investment_categories(),
+        }
+
     @_app_tool("app_get_dashboard_state")
     def app_get_dashboard_state(
         tab: str = "overview",
@@ -643,26 +670,11 @@ def register(ctx: ToolContext) -> None:
                 raise ValueError("category is required when reset_to_auto is false.")
             res = runtime.repo.set_ticker_category(clean_ticker, category, source="user")
 
-        overview = compute_accounts_overview(
-            runtime.repo,
-            currency=req_ccy,
-            include_holdings=True,
-            include_zero_balance=True,
-            holdings_limit_per_account=None,
-        )
-        rebal = compute_rebalancing_plan(
-            runtime.repo,
-            contribution_usd=alloc_contrib,
-            mode=alloc_mode,
-            max_drift_pct=alloc_max_drift,
-        )
+        refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
         return {
             "status": "ok",
             "mapping": res,
-            "accounts_overview": overview,
-            "rebalancing": rebal,
-            "ticker_categories": runtime.repo.list_ticker_categories(),
-            "available_categories": runtime.repo.list_available_investment_categories(),
+            **refreshed,
         }
 
     @_app_tool("app_import_ticker_categories")
@@ -776,19 +788,7 @@ def register(ctx: ToolContext) -> None:
                 reclass_res = runtime.repo.reclassify_unlocked_holdings(conn=conn)
                 reclassified_count = int(reclass_res.get("updated_count", 0))
 
-        overview = compute_accounts_overview(
-            runtime.repo,
-            currency=req_ccy,
-            include_holdings=True,
-            include_zero_balance=True,
-            holdings_limit_per_account=None,
-        )
-        rebal = compute_rebalancing_plan(
-            runtime.repo,
-            contribution_usd=alloc_contrib,
-            mode=alloc_mode,
-            max_drift_pct=alloc_max_drift,
-        )
+        refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
         return {
             "status": "ok",
             "imported_count": int(bulk_res["imported_count"]),
@@ -796,10 +796,7 @@ def register(ctx: ToolContext) -> None:
             "skipped_rows": skipped_rows,
             "warnings": warnings,
             "reclassified_count": reclassified_count,
-            "accounts_overview": overview,
-            "rebalancing": rebal,
-            "ticker_categories": runtime.repo.list_ticker_categories(),
-            "available_categories": runtime.repo.list_available_investment_categories(),
+            **refreshed,
         }
 
     @_app_tool("app_reclassify_holdings")
@@ -813,27 +810,12 @@ def register(ctx: ToolContext) -> None:
         alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
 
         res = runtime.repo.reclassify_unlocked_holdings()
-        overview = compute_accounts_overview(
-            runtime.repo,
-            currency=req_ccy,
-            include_holdings=True,
-            include_zero_balance=True,
-            holdings_limit_per_account=None,
-        )
-        rebal = compute_rebalancing_plan(
-            runtime.repo,
-            contribution_usd=alloc_contrib,
-            mode=alloc_mode,
-            max_drift_pct=alloc_max_drift,
-        )
+        refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
         return {
             "status": "ok",
             "updated_count": int(res["updated_count"]),
             "unchanged_count": int(res["unchanged_count"]),
             "locked_count": int(res["locked_count"]),
             "changes": list(res["changes"]),
-            "accounts_overview": overview,
-            "rebalancing": rebal,
-            "ticker_categories": runtime.repo.list_ticker_categories(),
-            "available_categories": runtime.repo.list_available_investment_categories(),
+            **refreshed,
         }
