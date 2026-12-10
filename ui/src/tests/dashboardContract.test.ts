@@ -34,10 +34,28 @@ describe('App re-exports', () => {
 });
 
 describe('tab metadata', () => {
-  it('labels exactly the tabs that have expected payload keys', () => {
-    expect(Object.keys(TAB_LABELS).sort()).toEqual(Object.keys(EXPECTED_TAB_KEYS).sort());
-    expect(TAB_LABELS.tax).toBe('Tax & TLH');
-    expect(TAB_LABELS.real_estate).toBe('Real Estate');
+  it('labels exactly the tabs that have expected payload keys in matching order', () => {
+    expect(Object.keys(TAB_LABELS)).toEqual(Object.keys(EXPECTED_TAB_KEYS));
+    expect(TAB_LABELS).toEqual({
+      overview: 'Overview',
+      accounts: 'Accounts',
+      allocation: 'Allocation',
+      connections: 'Connections',
+      analyst: 'Analyst',
+      tax: 'Tax & TLH',
+      spending: 'Spending',
+      real_estate: 'Real Estate',
+      planning: 'Planning',
+    });
+  });
+
+  it('validates tab ids strictly with own-property lookup', () => {
+    for (const id of Object.keys(EXPECTED_TAB_KEYS)) {
+      expect(isTabId(id)).toBe(true);
+    }
+    for (const bad of ['unknown', '', 'toString', 'constructor', '__proto__', null, undefined, 123, {}]) {
+      expect(isTabId(bad)).toBe(false);
+    }
   });
 
   it('names the tab and the missing keys in the incomplete-payload message', () => {
@@ -85,6 +103,10 @@ describe('filter argument builders', () => {
       window: '30D',
       include_pending: true,
     });
+    expect(buildSpendingFiltersArg({ window: '30D', include_pending: false })).toEqual({
+      window: '30D',
+      include_pending: false,
+    });
   });
 });
 
@@ -94,16 +116,23 @@ describe('extractStructured', () => {
       extractStructured({ isError: true, content: [{ type: 'text', text: 'boom' }, { type: 'text', text: 'again' }] }),
     ).toThrow('boom again');
     expect(() => extractStructured({ isError: true })).toThrow('Tool execution failed.');
+    expect(() => extractStructured({ isError: true, content: [{ type: 'image' }] })).toThrow('Tool execution failed.');
   });
 
   it('prefers structuredContent, then JSON text, then the raw object', () => {
     expect(extractStructured({ structuredContent: { a: 1 }, content: [{ type: 'text', text: '{"b":2}' }] })).toEqual({
       a: 1,
     });
-    expect(extractStructured({ content: [{ type: 'text', text: '{"b":2}' }] })).toEqual({ b: 2 });
+    expect(
+      extractStructured({ content: [{ type: 'image' }, { type: 'text', text: '{"b":2}' }] }),
+    ).toEqual({ b: 2 });
     expect(extractStructured({ content: [{ type: 'text', text: 'not json' }] })).toEqual({});
+    expect(extractStructured({ content: [{ type: 'text', text: '[1, 2]' }] })).toEqual({});
+    expect(extractStructured({ content: [{ type: 'text', text: 'null' }] })).toEqual({});
     expect(extractStructured({ net_worth: {} })).toEqual({ net_worth: {} });
     expect(extractStructured('text')).toEqual({});
+    expect(extractStructured(null)).toEqual({});
+    expect(extractStructured([])).toEqual({});
   });
 });
 
@@ -126,17 +155,32 @@ describe('extractMissingServerTool', () => {
 describe('detectStaleServerPayload', () => {
   const allTools = [...REQUIRED_APP_TOOLS];
 
-  it('accepts a current server with every required tool', () => {
+  it('formats stale-server restart guidance consistently', () => {
+    expect(buildStaleServerMessage('Server too old.')).toBe(
+      `MCP Server Restart Required: Server too old. ${RESTART_SERVER_GUIDANCE}`,
+    );
+  });
+
+  it('accepts a current or newer server with or without server_app_tools', () => {
     expect(
       detectStaleServerPayload(
         { server_api_version: EXPECTED_SERVER_API_VERSION, server_app_tools: allTools },
         'dashboard_state',
       ),
     ).toBe('current');
+    expect(
+      detectStaleServerPayload({ server_api_version: EXPECTED_SERVER_API_VERSION }, 'tool_result'),
+    ).toBe('current');
+    expect(
+      detectStaleServerPayload(
+        { server_api_version: EXPECTED_SERVER_API_VERSION + 1, server_app_tools: allTools },
+        'dashboard_state',
+      ),
+    ).toBe('current');
   });
 
   it('flags an older or malformed API version', () => {
-    for (const ver of [EXPECTED_SERVER_API_VERSION - 1, Number.NaN, '9']) {
+    for (const ver of [EXPECTED_SERVER_API_VERSION - 1, Number.NaN, Number.POSITIVE_INFINITY, null, '9']) {
       const res = detectStaleServerPayload({ server_api_version: ver, server_app_tools: allTools }, 'tool_result');
       expect(res).toContain('MCP Server Restart Required');
       expect(res).toContain(RESTART_SERVER_GUIDANCE);
