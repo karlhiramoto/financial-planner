@@ -358,7 +358,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     }
   }, []);
 
-  /** Drops Spending filter edits for a mode change, keeping the window and pending toggle. */
+  /** Drops the Spending category filter for a mode change, keeping the window and pending toggle. */
   const resetSpendingFilters = useCallback(
     (windowOverride?: SpendingTabFilters['window']): SpendingTabFilters => {
       const clearedSpending: SpendingTabFilters = {
@@ -1281,21 +1281,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         activeTabRef.current === 'spending' ? buildSpendingFiltersArg(clearedSpending) : undefined,
       );
     } catch (err) {
-      setErrorBanner(
-        target === 'demo'
-          ? {
-              message: `Could not load demo dataset: ${errMsg(err)}`,
-              source: 'action',
-              retryAction: handleLoadDemo,
-              retryLabel: 'Retry loading demo dataset',
-            }
-          : {
-              message: `Could not switch to live ledger: ${errMsg(err)}`,
-              source: 'action',
-              retryAction: handleSwitchToLive,
-              retryLabel: 'Retry switching to live ledger',
-            },
-      );
+      setErrorBanner({
+        message:
+          target === 'demo'
+            ? `Could not load demo dataset: ${errMsg(err)}`
+            : `Could not switch to live ledger: ${errMsg(err)}`,
+        source: 'action',
+        retryAction: () => switchDataMode(target),
+        retryLabel:
+          target === 'demo' ? 'Retry loading demo dataset' : 'Retry switching to live ledger',
+      });
     }
   };
 

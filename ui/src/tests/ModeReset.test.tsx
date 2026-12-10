@@ -1,11 +1,13 @@
 /**
  * Characterization tests for App's data-mode reset paths: Load Demo, Switch to Live, and
  * backup import (full vs. connections_only). Each path must drop a non-default Real Estate
- * period back to TTM (or keep it, for connections_only) before the next Real Estate fetch.
+ * period back to TTM and clear the Spending category filter while preserving a non-default
+ * Spending window (or keep all filters unchanged for connections_only and failed switches).
  */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import type { SpendingAnalysisReport } from '../components/SpendingTab';
 import type { BackupFileSummary, ConnectionsPayload } from '../types';
 import { currentServerFields, makeBridge, makeConnections } from './fixtures';
 
@@ -78,6 +80,59 @@ function makeRealEstate(period: string) {
   };
 }
 
+function makeSpending(): SpendingAnalysisReport {
+  return {
+    start_date: '2026-08-29',
+    end_date: '2026-11-27',
+    months_covered: 3.0,
+    display_currency: 'USD',
+    fx_usd_per_eur: 1.1,
+    fx_as_of: '2026-11-27',
+    include_pending: false,
+    summary: {
+      total_spend_usd: 1800,
+      total_spend_eur: 1636,
+      total_income_usd: 5000,
+      total_income_eur: 4545,
+      net_savings_usd: 3200,
+      monthly_burn_usd: 600,
+      monthly_burn_eur: 545,
+      monthly_income_usd: 1667,
+      savings_rate_pct: 64.0,
+      internal_transfers_excluded_count: 0,
+      internal_transfers_excluded_usd: 0,
+      recurring_monthly_usd: 0,
+    },
+    by_category: [
+      {
+        category: 'Dining',
+        total_usd: 1800,
+        total_eur: 1636,
+        monthly_avg_usd: 600,
+        share_pct: 100.0,
+        tx_count: 6,
+      },
+    ],
+    by_currency: [{ currency: 'USD', spend_local: 1800, spend_usd: 1800, share_pct: 100.0 }],
+    monthly_trend: [
+      {
+        month: '2026-11',
+        spend_usd: 600,
+        income_usd: 1667,
+        net_usd: 1067,
+        spend_eur: 545,
+        income_eur: 1515,
+      },
+    ],
+    recurring_charges: [],
+    transactions: [],
+    transactions_total_count: 0,
+    category_rules: [],
+    warnings: [],
+    advisory_disclaimer: 'Disclaimer',
+  };
+}
+
 const INSPECTION = {
   status: 'ok',
   source_kind: 'zip_backup',
@@ -116,16 +171,21 @@ const INSPECTION = {
   warnings: [],
 };
 
+interface SpendingFetch {
+  window?: string;
+  category?: string;
+}
+
 interface Harness {
   callServerTool: ReturnType<typeof vi.fn>;
-  realEstatePeriods: string[];
-  spendingWindows: Array<string | undefined>;
+  realEstatePeriods: Array<string | undefined>;
+  spendingFetches: SpendingFetch[];
   failSwitchToLive: { remaining: number };
 }
 
 function renderOnRealEstate(dataMode: 'demo' | 'live'): Harness {
-  const realEstatePeriods: string[] = [];
-  const spendingWindows: Array<string | undefined> = [];
+  const realEstatePeriods: Array<string | undefined> = [];
+  const spendingFetches: SpendingFetch[] = [];
   const failSwitchToLive = { remaining: 0 };
   let connectionsMode: 'demo' | 'live' = dataMode;
   const connections = (): ConnectionsPayload =>
@@ -164,21 +224,30 @@ function renderOnRealEstate(dataMode: 'demo' | 'live'): Harness {
       };
     }
     if (name === 'app_get_dashboard_state') {
-      const filters = args.filters as { period?: string; window?: string } | undefined;
+      const filters = args.filters as
+        | { period?: string; window?: string; category?: string }
+        | undefined;
       if (args.tab === 'real_estate') {
-        const period = filters?.period || 'TTM';
-        realEstatePeriods.push(period);
+        realEstatePeriods.push(filters?.period);
         return {
           tab: 'real_estate',
           currency: 'USD',
           ...currentServerFields(),
-          real_estate: makeRealEstate(period),
+          real_estate: makeRealEstate(filters?.period || 'TTM'),
         };
       }
       if (args.tab === 'connections') {
         return { tab: 'connections', ...currentServerFields(), connections: connections() };
       }
-      if (args.tab === 'spending') spendingWindows.push(filters?.window);
+      if (args.tab === 'spending') {
+        spendingFetches.push({ window: filters?.window, category: filters?.category });
+        return {
+          tab: 'spending',
+          currency: 'USD',
+          ...currentServerFields(),
+          spending: makeSpending(),
+        };
+      }
       return { tab: args.tab, ...currentServerFields() };
     }
     return {};
@@ -196,13 +265,30 @@ function renderOnRealEstate(dataMode: 'demo' | 'live'): Harness {
       }}
     />,
   );
-  return { callServerTool, realEstatePeriods, spendingWindows, failSwitchToLive };
+  return { callServerTool, realEstatePeriods, spendingFetches, failSwitchToLive };
 }
 
 async function selectPeriod2025(): Promise<void> {
   fireEvent.click(screen.getByRole('button', { name: '2025' }));
   await waitFor(() => {
     expect(screen.getByRole('button', { name: '2025' })).toHaveAttribute('aria-pressed', 'true');
+  });
+}
+
+async function selectSpending12MAndDining(h: Harness): Promise<void> {
+  fireEvent.click(screen.getByRole('tab', { name: /Spending/i }));
+  const btn12M = await screen.findByRole('button', { name: '12M' });
+  fireEvent.click(btn12M);
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: '12M' })).toHaveAttribute('aria-pressed', 'true');
+  });
+  const catSelect = screen.getByLabelText('Filter by Category');
+  fireEvent.change(catSelect, { target: { value: 'Dining' } });
+  await waitFor(() => {
+    expect(h.spendingFetches[h.spendingFetches.length - 1]).toEqual({
+      window: '12M',
+      category: 'Dining',
+    });
   });
 }
 
@@ -223,6 +309,15 @@ async function expectNextRealEstateFetch(h: Harness, period: string): Promise<vo
   });
 }
 
+async function expectNextSpendingFetch(h: Harness, expected: SpendingFetch): Promise<void> {
+  const before = h.spendingFetches.length;
+  fireEvent.click(screen.getByRole('tab', { name: /Spending/i }));
+  await waitFor(() => {
+    expect(h.spendingFetches.length).toBeGreaterThan(before);
+  });
+  expect(h.spendingFetches[h.spendingFetches.length - 1]).toEqual(expected);
+}
+
 async function restoreBackup(mode: 'full' | 'connections_only'): Promise<void> {
   fireEvent.click(await screen.findByRole('button', { name: 'Inspect' }));
   await screen.findByLabelText('Backup Inspection Preview');
@@ -239,9 +334,10 @@ async function restoreBackup(mode: 'full' | 'connections_only'): Promise<void> {
 }
 
 describe('App data-mode reset paths', () => {
-  it('Load Demo resets the Real Estate period to TTM and keeps the Spending window', async () => {
+  it('Load Demo resets the Real Estate period to TTM, keeps a non-default Spending window, and drops the category filter', async () => {
     const h = renderOnRealEstate('live');
     await selectPeriod2025();
+    await selectSpending12MAndDining(h);
     await openConnections();
 
     fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
@@ -251,11 +347,7 @@ describe('App data-mode reset paths', () => {
     });
 
     await expectNextRealEstateFetch(h, 'TTM');
-    fireEvent.click(screen.getByRole('tab', { name: /Spending/i }));
-    await waitFor(() => {
-      expect(h.spendingWindows.length).toBeGreaterThan(0);
-    });
-    expect(h.spendingWindows[h.spendingWindows.length - 1]).toBe('90D');
+    await expectNextSpendingFetch(h, { window: '12M', category: undefined });
   });
 
   it('Switch to Live resets the Real Estate period to TTM', async () => {
@@ -272,7 +364,7 @@ describe('App data-mode reset paths', () => {
     await expectNextRealEstateFetch(h, 'TTM');
   });
 
-  it('a failed Switch to Live keeps the period, shows the error, and Retry switches again', async () => {
+  it('a failed Switch to Live keeps the period across navigation, shows the Retry banner, and Retry resets to TTM', async () => {
     const h = renderOnRealEstate('demo');
     h.failSwitchToLive.remaining = 1;
     await selectPeriod2025();
@@ -286,20 +378,28 @@ describe('App data-mode reset paths', () => {
     });
     expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
 
+    // Verify failure did not reset the period before Retry runs; action banner stays mounted.
+    await expectNextRealEstateFetch(h, '2025');
+
+    const periodsBeforeRetry = h.realEstatePeriods.length;
     fireEvent.click(screen.getByRole('button', { name: /Retry switching to live ledger/i }));
     await waitFor(() => {
       expect(
         h.callServerTool.mock.calls.filter(([name]) => name === 'switch_data_mode'),
       ).toHaveLength(2);
       expect(screen.queryByText('Demo Mode (Isolated)')).not.toBeInTheDocument();
+      expect(h.realEstatePeriods.length).toBeGreaterThan(periodsBeforeRetry);
     });
-
-    await expectNextRealEstateFetch(h, 'TTM');
+    expect(h.realEstatePeriods[h.realEstatePeriods.length - 1]).toBe('TTM');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'TTM' })).toHaveAttribute('aria-pressed', 'true');
+    });
   });
 
-  it('a full backup restore resets the Real Estate period to TTM', async () => {
+  it('a full backup restore resets the Real Estate period to TTM and drops the Spending category while keeping the window', async () => {
     const h = renderOnRealEstate('live');
     await selectPeriod2025();
+    await selectSpending12MAndDining(h);
     await openConnections();
 
     await restoreBackup('full');
@@ -309,11 +409,13 @@ describe('App data-mode reset paths', () => {
     );
 
     await expectNextRealEstateFetch(h, 'TTM');
+    await expectNextSpendingFetch(h, { window: '12M', category: undefined });
   });
 
-  it('a connections-only backup import keeps the selected Real Estate period', async () => {
+  it('a connections-only backup import keeps both the Real Estate period and Spending filters', async () => {
     const h = renderOnRealEstate('live');
     await selectPeriod2025();
+    await selectSpending12MAndDining(h);
     await openConnections();
 
     await restoreBackup('connections_only');
@@ -323,5 +425,6 @@ describe('App data-mode reset paths', () => {
     );
 
     await expectNextRealEstateFetch(h, '2025');
+    await expectNextSpendingFetch(h, { window: '12M', category: 'Dining' });
   });
 });
