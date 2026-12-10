@@ -22,7 +22,7 @@ export function normalizePemText(raw: string): string {
   return raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
 }
 
-/** O(n) linear PEM block inspector (zero regex backtracking) with encrypted-key detection. */
+/** O(n) linear-time PEM block inspector (bounded anchored regexes) with encrypted-key detection. */
 export function inspectPemBlocks(text: string): { hasValidBlock: boolean; isEncrypted: boolean } {
   const lines = text.split('\n');
   let openLabel: string | null = null;
