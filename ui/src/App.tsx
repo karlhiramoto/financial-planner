@@ -358,6 +358,54 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     }
   }, []);
 
+  /** Drops Spending filter edits for a mode change, keeping the window and pending toggle. */
+  const resetSpendingFilters = useCallback(
+    (windowOverride?: SpendingTabFilters['window']): SpendingTabFilters => {
+      const clearedSpending: SpendingTabFilters = {
+        window: windowOverride ?? spendingFiltersRef.current.window,
+        include_pending: spendingFiltersRef.current.include_pending,
+      };
+      spendingFilterSeqRef.current += 1;
+      spendingFiltersRef.current = clearedSpending;
+      setSpendingFilters(clearedSpending);
+      return clearedSpending;
+    },
+    [],
+  );
+
+  /** Returns Real Estate to the default TTM period and drops the loaded summary. */
+  const resetRealEstate = useCallback(() => {
+    realEstatePeriodSeqRef.current += 1;
+    realEstatePeriodRef.current = 'TTM';
+    setRealEstatePeriod('TTM');
+    setRealEstate(null);
+  }, []);
+
+  /** Returns the Allocation simulator to a zero cash-only contribution. */
+  const resetAllocationFilters = useCallback(() => {
+    const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
+      contribution_usd: 0,
+      mode: 'cash_only',
+    };
+    allocationFiltersRef.current = clearedAllocation;
+    setAllocationFilters(clearedAllocation);
+  }, []);
+
+  /** Drops state tied to the previous data mode: sync drawer, accounts, categories, allocation. */
+  const clearModeScopedState = useCallback(
+    (nextMode: 'demo' | 'live') => {
+      dataModeRef.current = nextMode;
+      clearSyncSession();
+      setAccountsOverview(null);
+      setAccountsFocusInstitutionId(null);
+      setRebalancing(null);
+      setTickerCategories([]);
+      setAvailableCategories([]);
+      resetAllocationFilters();
+    },
+    [clearSyncSession, resetAllocationFilters],
+  );
+
   const clearManualRefresh = useCallback(() => {
     refreshReqIdRef.current = null;
     isRefreshingRef.current = false;
@@ -441,30 +489,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
       if (data.data_mode === 'demo' || data.data_mode === 'live') {
         if (data.data_mode !== dataModeRef.current) {
-          dataModeRef.current = data.data_mode;
-          clearSyncSession();
-          setAccountsOverview(null);
-          setAccountsFocusInstitutionId(null);
-          setRebalancing(null);
-          setTickerCategories([]);
-          setAvailableCategories([]);
-          const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
-            contribution_usd: 0,
-            mode: 'cash_only',
-          };
-          allocationFiltersRef.current = clearedAllocation;
-          setAllocationFilters(clearedAllocation);
-          const clearedSpending: SpendingTabFilters = {
-            window: source === 'tool_result' ? '90D' : spendingFiltersRef.current.window,
-            include_pending: spendingFiltersRef.current.include_pending,
-          };
-          spendingFilterSeqRef.current += 1;
-          spendingFiltersRef.current = clearedSpending;
-          setSpendingFilters(clearedSpending);
-          realEstatePeriodSeqRef.current += 1;
-          realEstatePeriodRef.current = 'TTM';
-          setRealEstatePeriod('TTM');
-          setRealEstate(null);
+          clearModeScopedState(data.data_mode);
+          resetSpendingFilters(source === 'tool_result' ? '90D' : undefined);
+          resetRealEstate();
         }
         setDataMode(data.data_mode);
       }
@@ -594,7 +621,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }
       }
     },
-    [clearSyncSession],
+    [clearModeScopedState, resetSpendingFilters, resetRealEstate],
   );
 
   const bridge: HostBridge = useMemo(() => {
@@ -1235,95 +1262,46 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     }
   };
 
-  const handleLoadDemo = async () => {
+  const switchDataMode = async (target: 'demo' | 'live') => {
     try {
       setErrorBanner(null);
-      await bridge.callServerTool('load_demo_data', { reset: true });
+      if (target === 'demo') {
+        await bridge.callServerTool('load_demo_data', { reset: true });
+      } else {
+        await bridge.callServerTool('switch_data_mode', { mode: 'live' });
+      }
       planningUserEditedRef.current = false;
-      const clearedSpending: SpendingTabFilters = {
-        window: spendingFiltersRef.current.window,
-        include_pending: spendingFiltersRef.current.include_pending,
-      };
-      spendingFilterSeqRef.current += 1;
-      spendingFiltersRef.current = clearedSpending;
-      setSpendingFilters(clearedSpending);
-      realEstatePeriodSeqRef.current += 1;
-      realEstatePeriodRef.current = 'TTM';
-      setRealEstatePeriod('TTM');
-      setRealEstate(null);
-      dataModeRef.current = 'demo';
-      clearSyncSession();
-      setAccountsOverview(null);
-      setAccountsFocusInstitutionId(null);
-      setRebalancing(null);
-      setTickerCategories([]);
-      setAvailableCategories([]);
-      const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
-        contribution_usd: 0,
-        mode: 'cash_only',
-      };
-      allocationFiltersRef.current = clearedAllocation;
-      setAllocationFilters(clearedAllocation);
-      setDataMode('demo');
+      const clearedSpending = resetSpendingFilters();
+      resetRealEstate();
+      clearModeScopedState(target);
+      setDataMode(target);
       await fetchTabStateRef.current(
         activeTabRef.current,
         currencyRef.current,
         activeTabRef.current === 'spending' ? buildSpendingFiltersArg(clearedSpending) : undefined,
       );
     } catch (err) {
-      setErrorBanner({
-        message: `Could not load demo dataset: ${errMsg(err)}`,
-        source: 'action',
-        retryAction: handleLoadDemo,
-        retryLabel: 'Retry loading demo dataset',
-      });
+      setErrorBanner(
+        target === 'demo'
+          ? {
+              message: `Could not load demo dataset: ${errMsg(err)}`,
+              source: 'action',
+              retryAction: handleLoadDemo,
+              retryLabel: 'Retry loading demo dataset',
+            }
+          : {
+              message: `Could not switch to live ledger: ${errMsg(err)}`,
+              source: 'action',
+              retryAction: handleSwitchToLive,
+              retryLabel: 'Retry switching to live ledger',
+            },
+      );
     }
   };
 
-  const handleSwitchToLive = async () => {
-    try {
-      setErrorBanner(null);
-      await bridge.callServerTool('switch_data_mode', { mode: 'live' });
-      planningUserEditedRef.current = false;
-      const clearedSpending: SpendingTabFilters = {
-        window: spendingFiltersRef.current.window,
-        include_pending: spendingFiltersRef.current.include_pending,
-      };
-      spendingFilterSeqRef.current += 1;
-      spendingFiltersRef.current = clearedSpending;
-      setSpendingFilters(clearedSpending);
-      realEstatePeriodSeqRef.current += 1;
-      realEstatePeriodRef.current = 'TTM';
-      setRealEstatePeriod('TTM');
-      setRealEstate(null);
-      dataModeRef.current = 'live';
-      clearSyncSession();
-      setAccountsOverview(null);
-      setAccountsFocusInstitutionId(null);
-      setRebalancing(null);
-      setTickerCategories([]);
-      setAvailableCategories([]);
-      const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
-        contribution_usd: 0,
-        mode: 'cash_only',
-      };
-      allocationFiltersRef.current = clearedAllocation;
-      setAllocationFilters(clearedAllocation);
-      setDataMode('live');
-      await fetchTabStateRef.current(
-        activeTabRef.current,
-        currencyRef.current,
-        activeTabRef.current === 'spending' ? buildSpendingFiltersArg(clearedSpending) : undefined,
-      );
-    } catch (err) {
-      setErrorBanner({
-        message: `Could not switch to live ledger: ${errMsg(err)}`,
-        source: 'action',
-        retryAction: handleSwitchToLive,
-        retryLabel: 'Retry switching to live ledger',
-      });
-    }
-  };
+  const handleLoadDemo = () => switchDataMode('demo');
+
+  const handleSwitchToLive = () => switchDataMode('live');
 
   const handleBackupImported = async (mode: 'full' | 'connections_only' | 'credentials_only') => {
     if (mode === 'full' || mode === 'connections_only') {
@@ -1339,28 +1317,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setTaxFilters((prev) => ({ ...prev, tax_residency_pack: '' }));
     }
     if (mode === 'full') {
-      const clearedSpending: SpendingTabFilters = {
-        window: spendingFiltersRef.current.window,
-        include_pending: spendingFiltersRef.current.include_pending,
-      };
-      spendingFilterSeqRef.current += 1;
-      spendingFiltersRef.current = clearedSpending;
-      setSpendingFilters(clearedSpending);
+      resetSpendingFilters();
       clearSyncSession();
       setNetWorth(null);
       setAnalyst(null);
       setSpending(null);
-      realEstatePeriodSeqRef.current += 1;
-      realEstatePeriodRef.current = 'TTM';
-      setRealEstatePeriod('TTM');
-      setRealEstate(null);
+      resetRealEstate();
       setTickerCategories([]);
-      const clearedAllocation: { contribution_usd: number; mode: RebalancingPlan['mode'] } = {
-        contribution_usd: 0,
-        mode: 'cash_only',
-      };
-      allocationFiltersRef.current = clearedAllocation;
-      setAllocationFilters(clearedAllocation);
+      resetAllocationFilters();
     }
     await fetchTabStateRef.current('connections', currencyRef.current);
   };
