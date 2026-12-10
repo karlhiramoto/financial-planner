@@ -27,7 +27,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_zero_leak.py`**
   - Working-tree & `git ls-files` scanner rejecting private keys, tokens, credential URLs, `.db`/`.env` leaks, and tracked build/cache directories.
 - **`tests/test_docs_integrity.py`**
-  - Rebuildability invariants: `AGENTS.md` (< 24 KB) and `rules/AGENTS.md` (< 6 KB) size caps, link resolution, SQLite table coverage in `design/02`, MCP tool coverage in `design/05`, `SERVER_API_VERSION` / `REQUIRED_APP_TOOLS` / `KNOWN_LOCAL_TOOL_RE` parity with `ui/src/App.tsx`, `readonly_guard.py` allowlist/force-ask parity, and `.github/dependabot.yml` / `claude-code-review.yml` CI invariants.
+  - Rebuildability invariants: `AGENTS.md` (< 24 KB) and `rules/AGENTS.md` (< 6 KB) size caps, link resolution, SQLite table coverage in `design/02`, MCP tool coverage in `design/05`, `SERVER_API_VERSION` / `REQUIRED_APP_TOOLS` / `KNOWN_LOCAL_TOOL_RE` parity with `ui/src/lib/dashboardContract.ts`, `readonly_guard.py` allowlist/force-ask parity, and `.github/dependabot.yml` / `claude-code-review.yml` CI invariants.
 - **`tests/test_db_and_profile.py`**
   - SQLite schema creation and idempotent `v1`..`v6` migrations, `ticker_categories` & `raw_asset_class`/`source_category` overrides, Hybrid enum validation, `dedup_group` invariants, UTC-day demo seed snapshot dating, `profile.yaml` Pydantic validation, and `MemorySecretStore` / `KeyringSecretStore` chunked persistence.
 - **`tests/test_net_worth_and_rebalancer.py`**
@@ -134,6 +134,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - `RechartsReactCompat.test.tsx`: Recharts 2.x + React 19 `react-is` compatibility guard ensuring Fragment-wrapped `LineChart` and keyed-`React.Fragment` `BarChart` series render.
   - `TaxTab.test.tsx`, `SpendingTab.test.tsx`, & `RealEstateAndPlanning.test.tsx`: TLH wash-sale badges, spending triage & rule editor, real estate CRUD/period pills, and Monte Carlo planning controls.
   - `format.test.ts`: shared `ui/src/lib/format.ts` helpers (`resolveFx` single and multi-candidate fallback for zero/negative/non-finite rates, `formatPct` non-finite/rounded-zero/decimals guards, `formatLocalAmount` currency-trimming/non-finite/rounded-zero cases, `formatBytes` boundary and invalid-size guards, error-message, and stateless control-character cases) plus `types.ts` `formatMoney` finite-positive FX fallback.
+  - `dashboardContract.test.ts`: shared `ui/src/lib/dashboardContract.ts` helpers (`App.tsx` re-export identity, `TAB_LABELS`/`EXPECTED_TAB_KEYS` parity, incomplete-payload message, tax/spending filter argument builders, `extractStructured` error/structured/JSON-text/raw fallbacks, `extractMissingServerTool` named and method-not-found cases, and `detectStaleServerPayload` current/old-version/missing-tool/legacy-shape/unknown outcomes).
   - `OverviewTab.test.tsx`: Overview FX fallback for EUR subtitle, converted EUR KPIs, and historical chart snapshots (`buildOverviewChartHistory`) across zero, negative, `NaN`, infinite, and valid payload/snapshot rates.
 - **Single-File Bundle Check (`server/src/financial_planner/ui_dist/dashboard.html`):**
   - Exists and is `< 2 MiB`.

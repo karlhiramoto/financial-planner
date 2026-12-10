@@ -57,26 +57,26 @@ def test_ui_server_api_version_and_required_app_tools_match_server(tmp_path: Pat
     tools = asyncio.run(mcp.list_tools())
     registered_app_tools = sorted(t.name for t in tools if t.name.startswith("app_"))
 
-    app_tsx = (REPO_ROOT / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
-    ver_match = re.search(r"export const EXPECTED_SERVER_API_VERSION\s*=\s*(\d+)\s*;", app_tsx)
-    assert ver_match is not None, "EXPECTED_SERVER_API_VERSION missing from ui/src/App.tsx"
+    contract_ts = (REPO_ROOT / "ui" / "src" / "lib" / "dashboardContract.ts").read_text(encoding="utf-8")
+    ver_match = re.search(r"export const EXPECTED_SERVER_API_VERSION\s*=\s*(\d+)\s*;", contract_ts)
+    assert ver_match is not None, "EXPECTED_SERVER_API_VERSION missing from ui/src/lib/dashboardContract.ts"
     assert int(ver_match.group(1)) == SERVER_API_VERSION
 
     tools_block = re.search(
         r"export const REQUIRED_APP_TOOLS\s*:\s*readonly string\[\]\s*=\s*\[([^\]]+)\];",
-        app_tsx,
+        contract_ts,
         re.DOTALL,
     )
-    assert tools_block is not None, "REQUIRED_APP_TOOLS missing from ui/src/App.tsx"
+    assert tools_block is not None, "REQUIRED_APP_TOOLS missing from ui/src/lib/dashboardContract.ts"
     ui_tools = sorted(re.findall(r"['\"](app_[a-z0-9_]+)['\"]", tools_block.group(1)))
     assert ui_tools == registered_app_tools
 
     # Also verify KNOWN_LOCAL_TOOL_RE stays synchronized with every non-app_* MCP tool
-    local_re_match = re.search(r"const KNOWN_LOCAL_TOOL_RE\s*=\s*/([^/]+)/;", app_tsx)
-    assert local_re_match is not None, "KNOWN_LOCAL_TOOL_RE missing from ui/src/App.tsx"
+    local_re_match = re.search(r"const KNOWN_LOCAL_TOOL_RE\s*=\s*/([^/]+)/;", contract_ts)
+    assert local_re_match is not None, "KNOWN_LOCAL_TOOL_RE missing from ui/src/lib/dashboardContract.ts"
     local_re = re.compile(local_re_match.group(1))
     unmatched = sorted(t.name for t in tools if not local_re.match(t.name))
-    assert not unmatched, f"MCP tools missing from KNOWN_LOCAL_TOOL_RE in ui/src/App.tsx: {unmatched}"
+    assert not unmatched, f"MCP tools missing from KNOWN_LOCAL_TOOL_RE in ui/src/lib/dashboardContract.ts: {unmatched}"
 
 
 def test_readonly_guard_local_safe_tools_matches_server(tmp_path: Path) -> None:

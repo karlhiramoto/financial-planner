@@ -29,6 +29,20 @@ import { RealEstateTab } from './components/RealEstateTab';
 import { SpendingTab } from './components/SpendingTab';
 import { SyncStatusDrawer, parseSyncResponse } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
+import {
+  buildTaxFiltersArg,
+  buildSpendingFiltersArg,
+  EXPECTED_TAB_KEYS,
+  TAB_LABELS,
+  isPlainObject,
+  isTabId,
+  getMissingTabKeys,
+  buildIncompletePayloadMessage,
+  extractStructured,
+  extractMissingServerTool,
+  buildStaleServerMessage,
+  detectStaleServerPayload,
+} from './lib/dashboardContract';
 import { errMsg } from './lib/format';
 import {
   AccountUpdateRequest,
@@ -62,6 +76,18 @@ import {
   isSafeHttpUrl,
 } from './types';
 export { isSafeHttpUrl } from './types';
+export {
+  isTabId,
+  getMissingTabKeys,
+  buildIncompletePayloadMessage,
+  extractStructured,
+  EXPECTED_SERVER_API_VERSION,
+  REQUIRED_APP_TOOLS,
+  RESTART_SERVER_GUIDANCE,
+  extractMissingServerTool,
+  buildStaleServerMessage,
+  detectStaleServerPayload,
+} from './lib/dashboardContract';
 
 interface AppProps {
   /** Optional injected bridge for unit testing without an iframe host. */
@@ -86,240 +112,17 @@ interface AppProps {
   };
 }
 
-function buildTaxFiltersArg(f: TaxTabFilters): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    min_loss_usd: f.min_loss_usd,
-    min_loss_pct: f.min_loss_pct,
-    roth_conversion_usd: f.roth_conversion_usd,
-    gain_harvest_target_usd: f.gain_harvest_target_usd,
-  };
-  if (f.tax_residency_pack) {
-    out.tax_residency_pack = f.tax_residency_pack;
-  }
-  return out;
-}
-
-function buildSpendingFiltersArg(f: SpendingTabFilters): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    window: f.window,
-    include_pending: f.include_pending,
-  };
-  if (f.category && f.category.trim()) {
-    out.category = f.category.trim();
-  }
-  return out;
-}
-
 const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
-  { id: 'overview', label: 'Overview', icon: <Landmark size={13} aria-hidden="true" /> },
-  { id: 'accounts', label: 'Accounts', icon: <Wallet size={13} aria-hidden="true" /> },
-  { id: 'allocation', label: 'Allocation', icon: <PieChart size={13} aria-hidden="true" /> },
-  { id: 'connections', label: 'Connections', icon: <Plug size={13} aria-hidden="true" /> },
-  { id: 'analyst', label: 'Analyst', icon: <LineChart size={13} aria-hidden="true" /> },
-  { id: 'tax', label: 'Tax & TLH', icon: <Scale size={13} aria-hidden="true" /> },
-  { id: 'spending', label: 'Spending', icon: <Receipt size={13} aria-hidden="true" /> },
-  { id: 'real_estate', label: 'Real Estate', icon: <Building2 size={13} aria-hidden="true" /> },
-  { id: 'planning', label: 'Planning', icon: <Compass size={13} aria-hidden="true" /> },
+  { id: 'overview', label: TAB_LABELS.overview, icon: <Landmark size={13} aria-hidden="true" /> },
+  { id: 'accounts', label: TAB_LABELS.accounts, icon: <Wallet size={13} aria-hidden="true" /> },
+  { id: 'allocation', label: TAB_LABELS.allocation, icon: <PieChart size={13} aria-hidden="true" /> },
+  { id: 'connections', label: TAB_LABELS.connections, icon: <Plug size={13} aria-hidden="true" /> },
+  { id: 'analyst', label: TAB_LABELS.analyst, icon: <LineChart size={13} aria-hidden="true" /> },
+  { id: 'tax', label: TAB_LABELS.tax, icon: <Scale size={13} aria-hidden="true" /> },
+  { id: 'spending', label: TAB_LABELS.spending, icon: <Receipt size={13} aria-hidden="true" /> },
+  { id: 'real_estate', label: TAB_LABELS.real_estate, icon: <Building2 size={13} aria-hidden="true" /> },
+  { id: 'planning', label: TAB_LABELS.planning, icon: <Compass size={13} aria-hidden="true" /> },
 ];
-
-const EXPECTED_TAB_KEYS: Record<TabId, readonly string[]> = {
-  overview: ['net_worth'],
-  accounts: ['accounts_overview'],
-  allocation: ['rebalancing'],
-  connections: ['connections'],
-  analyst: ['analyst'],
-  tax: ['tlh', 'tax_plan'],
-  spending: ['spending'],
-  real_estate: ['real_estate'],
-  planning: ['accumulation', 'drawdown'],
-};
-
-const TAB_LABELS: Record<TabId, string> = Object.fromEntries(
-  TABS.map((t) => [t.id, t.label]),
-) as Record<TabId, string>;
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-export function isTabId(value: unknown): value is TabId {
-  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(EXPECTED_TAB_KEYS, value);
-}
-
-export function getMissingTabKeys(tab: TabId, data: Record<string, unknown>): string[] {
-  return EXPECTED_TAB_KEYS[tab].filter((key) => !isPlainObject(data[key]));
-}
-
-export function buildIncompletePayloadMessage(tab: TabId, missingKeys: string[]): string {
-  return (
-    `Unable to load ${TAB_LABELS[tab]} data: the MCP server returned an incomplete response ` +
-    `(missing ${missingKeys.join(', ')}). If the plugin was recently updated, refresh or restart ` +
-    `the Financial Planner MCP server and reopen this pane.`
-  );
-}
-
-function extractErrorText(res: Record<string, unknown>): string {
-  if (Array.isArray(res.content)) {
-    const texts = res.content
-      .filter((c): c is { type: string; text: string } => Boolean(c && typeof c === 'object' && 'text' in c))
-      .map((c) => String(c.text));
-    if (texts.length > 0) return texts.join(' ');
-  }
-  return 'Tool execution failed.';
-}
-
-export function extractStructured(result: unknown): Record<string, unknown> {
-  if (!isPlainObject(result)) return {};
-  const r = result;
-  if (r.isError === true) {
-    throw new Error(extractErrorText(r));
-  }
-  if (isPlainObject(r.structuredContent)) {
-    return r.structuredContent;
-  }
-  if (Array.isArray(r.content)) {
-    const firstText = r.content.find(
-      (c): c is { type: string; text: string } =>
-        Boolean(c && typeof c === 'object' && (c as { type?: string }).type === 'text'),
-    );
-    if (firstText?.text) {
-      try {
-        const parsed: unknown = JSON.parse(firstText.text);
-        return isPlainObject(parsed) ? parsed : {};
-      } catch {
-        return {};
-      }
-    }
-  }
-  return r;
-}
-
-export const EXPECTED_SERVER_API_VERSION = 9;
-
-export const REQUIRED_APP_TOOLS: readonly string[] = [
-  'app_get_dashboard_state',
-  'app_save_profile_settings',
-  'app_add_gdrive_folder',
-  'app_remove_gdrive_folder',
-  'app_add_institution',
-  'app_toggle_institution',
-  'app_delete_institution',
-  'app_update_account',
-  'app_set_ticker_category',
-  'app_import_ticker_categories',
-  'app_reclassify_holdings',
-  'app_enable_banking_list_aspsps',
-  'app_enable_banking_start_auth',
-  'app_enable_banking_complete_auth',
-  'app_robinhood_start_auth',
-  'app_robinhood_complete_auth',
-  'app_plaid_start_link',
-  'app_plaid_complete_link',
-  'app_store_credential',
-  'app_update_category_rule',
-  'app_delete_category_rule',
-  'app_categorize_transactions',
-  'app_preview_category_rule',
-  'app_list_backups',
-  'app_export_backup',
-  'app_inspect_backup',
-  'app_import_backup',
-  'app_upsert_property',
-  'app_delete_property',
-  'app_upsert_mortgage',
-  'app_delete_mortgage',
-  'app_upsert_property_portal',
-  'app_delete_property_portal',
-  'app_upsert_property_ledger_entry',
-  'app_delete_property_ledger_entry',
-];
-
-export const RESTART_SERVER_GUIDANCE =
-  'Restart "financial-planner_planner" in Antigravity MCP Servers settings (or reload the Antigravity window), then reopen this pane.';
-
-const MISSING_TOOL_NAMED_RE =
-  /(?:tool\s+["'`]?([a-z0-9_.-]+)["'`]?\s+not\s+found|unknown\s+tool(?:\s*:\s*|\s+)["'`]?([a-z0-9_.-]+)["'`]?|no\s+tool\s+named\s+["'`]?([a-z0-9_.-]+)["'`]?)/i;
-const METHOD_NOT_FOUND_RE = /\bmethod\s+not\s+found\b/i;
-const KNOWN_LOCAL_TOOL_RE =
-  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|manage_real_estate_asset|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|record_parsed_statement|load_demo_data|switch_data_mode|export_database_backup|inspect_database_backup|import_database_backup)$/;
-
-function isLocalServerTool(name: string, attemptedTool?: string): boolean {
-  return Boolean(name) && (KNOWN_LOCAL_TOOL_RE.test(name) || (Boolean(attemptedTool) && name === attemptedTool));
-}
-
-export function extractMissingServerTool(err: unknown, fallbackToolName?: string): string | null {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  const named = MISSING_TOOL_NAMED_RE.exec(msg);
-  if (named) {
-    const candidate = named[1] || named[2] || named[3] || '';
-    if (candidate && isLocalServerTool(candidate, fallbackToolName)) {
-      return candidate;
-    }
-    return null;
-  }
-  if (METHOD_NOT_FOUND_RE.test(msg)) {
-    if (fallbackToolName && KNOWN_LOCAL_TOOL_RE.test(fallbackToolName)) {
-      return fallbackToolName;
-    }
-    return null;
-  }
-  return null;
-}
-
-export function buildStaleServerMessage(reason: string): string {
-  return `MCP Server Restart Required: ${reason} ${RESTART_SERVER_GUIDANCE}`;
-}
-
-function findMissingRequiredTools(rawTools: unknown): string[] | null {
-  if (!Array.isArray(rawTools)) return null;
-  const available = new Set(rawTools.filter((t): t is string => typeof t === 'string'));
-  return REQUIRED_APP_TOOLS.filter((t) => !available.has(t));
-}
-
-export function detectStaleServerPayload(
-  data: Record<string, unknown>,
-  source: 'dashboard_state' | 'tool_result',
-): 'current' | 'unknown' | string {
-  const rawVer = data.server_api_version;
-  const missingTools = findMissingRequiredTools(data.server_app_tools);
-
-  if (rawVer !== undefined) {
-    if (typeof rawVer !== 'number' || !Number.isFinite(rawVer) || rawVer < EXPECTED_SERVER_API_VERSION) {
-      return buildStaleServerMessage(
-        `The running MCP server API (v${String(rawVer)}) is older than this dashboard UI (requires v${EXPECTED_SERVER_API_VERSION}).`,
-      );
-    }
-    if (missingTools && missingTools.length > 0) {
-      return buildStaleServerMessage(
-        `The running MCP server is missing required dashboard tool(s): ${missingTools.join(', ')}.`,
-      );
-    }
-    return 'current';
-  }
-
-  if (missingTools && missingTools.length > 0) {
-    return buildStaleServerMessage(
-      `The running MCP server is missing required dashboard tool(s): ${missingTools.join(', ')}.`,
-    );
-  }
-
-  // Real pre-v2 server responses always include `profile` on `app_get_dashboard_state`
-  // or all three core sections (`net_worth`, `rebalancing`, `connections`) on `open_financial_dashboard`.
-  const looksLikeLegacyDashboardState = source === 'dashboard_state' && isPlainObject(data.profile);
-  const looksLikeLegacyToolResult =
-    source === 'tool_result' &&
-    isPlainObject(data.net_worth) &&
-    isPlainObject(data.rebalancing) &&
-    isPlainObject(data.connections);
-
-  if (looksLikeLegacyDashboardState || looksLikeLegacyToolResult) {
-    return buildStaleServerMessage(
-      `The running MCP server predates dashboard API v${EXPECTED_SERVER_API_VERSION} and may be missing recently added tools.`,
-    );
-  }
-
-  return 'unknown';
-}
 
 function formatClockTime(d: Date): string {
   const hh = String(d.getHours()).padStart(2, '0');
