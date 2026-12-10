@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
 import { errMsg, resolveFx } from '../lib/format';
+import { LoadingCard } from './LoadingCard';
 
 export interface TlhConflict {
   tx_id: number | string;
@@ -314,11 +315,7 @@ export const TaxTab: React.FC<TaxTabProps> = ({
   ]);
 
   if (!tlh && !taxPlan) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Tax Planning & Tax-Loss Harvesting analysis...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Tax Planning & Tax-Loss Harvesting analysis..." />;
   }
 
   const fx = resolveFx(tlh?.fx_usd_per_eur, taxPlan?.fx_usd_per_eur);

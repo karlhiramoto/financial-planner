@@ -44,6 +44,7 @@ import {
   TickerCategoryManager,
   mergeInvestmentCategories,
 } from './TickerCategoryManager';
+import { LoadingCard } from './LoadingCard';
 
 type GroupFilter = 'all' | 'brokers' | 'banks' | 'debt';
 
@@ -796,11 +797,7 @@ export const AccountsTab: React.FC<Props> = ({
   }, [bankInstitutions, groupFilter, selectedInstitutionId, trimmedQuery, hideZeroAccounts]);
 
   if (!overview) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Accounts &amp; Holdings overview...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Accounts & Holdings overview..." />;
   }
 
   const fx = resolveFx(overview.fx_usd_per_eur);

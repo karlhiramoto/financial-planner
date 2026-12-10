@@ -35,6 +35,7 @@ import {
   isSafeHttpUrl,
 } from '../types';
 import { errMsg, formatLocalAmount, formatPct as fmtPct, resolveFx } from '../lib/format';
+import { LoadingCard } from './LoadingCard';
 
 export interface MortgageSummary {
   id: number | string;
@@ -760,11 +761,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
   }, [portalFormOpenNonce]);
 
   if (!realEstate) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Real Estate & Mortgage analytics...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Real Estate & Mortgage analytics..." />;
   }
 
   const fx = resolveFx(realEstate.fx_usd_per_eur);

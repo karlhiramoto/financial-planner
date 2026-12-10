@@ -64,6 +64,7 @@ import {
   normalizeInstitutionStatus,
   sortInstitutions,
 } from './institutionTableSort';
+import { LoadingCard } from './LoadingCard';
 
 const CUSTOM_FIELD_OPTION = '__custom__';
 const NON_ASPSP_COUNTRY_GROUPS = new Set(['EU', 'US', 'GLOBAL']);
@@ -477,11 +478,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   }, [connections?.institutions, instSort]);
 
   if (!connections) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading connections & sync status...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading connections & sync status..." />;
   }
 
 

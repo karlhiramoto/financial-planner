@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
 import { errMsg, resolveFx as resolveFxRate } from '../lib/format';
+import { LoadingCard } from './LoadingCard';
 
 export interface AccumulationPlanReport {
   inputs: Record<string, unknown>;
@@ -267,11 +268,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   ]);
 
   if (!accumulation && !drawdown) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Accumulation & Retirement Drawdown Planning models...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Accumulation & Retirement Drawdown Planning models..." />;
   }
 
   const fx = resolveFx(accumulation, drawdown);

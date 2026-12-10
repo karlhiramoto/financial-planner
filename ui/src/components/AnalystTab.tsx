@@ -22,6 +22,7 @@ import {
   formatSignedCurrency,
 } from '../types';
 import { errMsg, formatPct, resolveFx } from '../lib/format';
+import { LoadingCard } from './LoadingCard';
 
 interface Props {
   performance: PortfolioPerformance | null;
@@ -103,11 +104,7 @@ export const AnalystTab: React.FC<Props> = ({
   const [actionError, setActionError] = useState<string | null>(null);
 
   if (!performance) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Portfolio Analyst & benchmark comparisons...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Portfolio Analyst & benchmark comparisons..." />;
   }
 
   const fx = resolveFx(performance.fx_usd_per_eur);
