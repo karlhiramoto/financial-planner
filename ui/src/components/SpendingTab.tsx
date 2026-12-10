@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
 import { errMsg, formatLocalAmount, resolveFx } from '../lib/format';
+import { LoadingCard } from './LoadingCard';
 
 export interface SpendingCategorySlice {
   category: string;
@@ -677,11 +678,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   }, [filteredTransactions]);
 
   if (!spending) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Banking & Multi-Currency Spending analysis...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Banking & Multi-Currency Spending analysis..." />;
   }
 
   const fx = resolveFx(spending.fx_usd_per_eur);

@@ -14,6 +14,7 @@ import {
 import { MessageSquare, AlertTriangle, Database, ChevronRight } from 'lucide-react';
 import { CurrencyCode, HostBridge, NetWorthSummary, formatMoney, formatSignedCurrency } from '../types';
 import { resolveFx } from '../lib/format';
+import { LoadingCard } from './LoadingCard';
 
 interface Props {
   netWorth: NetWorthSummary | null;
@@ -50,11 +51,7 @@ export const OverviewTab: React.FC<Props> = ({
   onSelectInstitution,
 }) => {
   if (!netWorth) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Net Worth overview...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Net Worth overview..." />;
   }
 
   const fx = resolveFx(netWorth.fx_usd_per_eur);

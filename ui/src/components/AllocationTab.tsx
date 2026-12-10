@@ -34,6 +34,7 @@ import {
   mergeInvestmentCategories,
   validateInvestmentCategoryInput,
 } from './TickerCategoryManager';
+import { LoadingCard } from './LoadingCard';
 
 interface Props {
   rebalancing: RebalancingPlan | null;
@@ -277,11 +278,7 @@ export const AllocationTab: React.FC<Props> = ({
   }, [rebalancing, targetRows]);
 
   if (!rebalancing) {
-    return (
-      <div className="fp-card">
-        <p className="fp-muted">Loading Allocation &amp; Rebalancing analysis...</p>
-      </div>
-    );
+    return <LoadingCard message="Loading Allocation & Rebalancing analysis..." />;
   }
 
   const fx = resolveFx(rebalancing.fx_usd_per_eur);

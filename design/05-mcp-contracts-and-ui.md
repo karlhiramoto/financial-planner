@@ -399,6 +399,7 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
   - Tab payload contract: `EXPECTED_TAB_KEYS`, `TAB_LABELS`, `isTabId`, `getMissingTabKeys`, `buildIncompletePayloadMessage`, `isPlainObject`, and `extractStructured`.
   - Tab filter arguments: `buildTaxFiltersArg` and `buildSpendingFiltersArg`.
   - Stale-server detection: `EXPECTED_SERVER_API_VERSION`, `REQUIRED_APP_TOOLS`, `KNOWN_LOCAL_TOOL_RE`, `RESTART_SERVER_GUIDANCE`, `extractMissingServerTool`, `buildStaleServerMessage`, and `detectStaleServerPayload`. `server/tests/test_docs_integrity.py` reads the first three from this file's source text.
+- `ui/src/components/LoadingCard.tsx` (`<LoadingCard message="…" />`) is the shared `fp-card` + `fp-muted` placeholder that each of the 9 tabs returns while its first payload is still `null`; each tab keeps its own message text.
 - `ui/src/lib/pem.ts` holds the client-side credential payload guards used by the `ConnectionsTab` keyring form (pure, no network or storage):
   - Limits: `MAX_SECRET_UTF8_BYTES` (256 KiB, also applied to non-PEM secrets on save) and `DISALLOWED_CONTROL_RE` (C0/C1 controls except tab, LF, and CR).
   - Field and text handling: `isPemCredentialField` (`*_pem`) and `normalizePemText` (leading BOM strip, CRLF/CR to LF).
