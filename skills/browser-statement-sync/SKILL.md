@@ -20,6 +20,7 @@ Use this workflow when a financial institution has no read-only API or official 
 2. **Human Login & MFA Hand-Off:**
    - Open `portal_url` in the browser (or, in Antigravity, let the user open it via the **Portal** button in the Connections tab).
    - Pause and let the user sign in, complete 2FA/MFA, and solve any bot verification manually.
+   - If the user is already authenticated in their external browser (e.g., Chrome with a password manager), attach to that authenticated tab rather than forcing a second login in the built-in webview.
 3. **Export Read-Only Statements:**
    - Once the user confirms they are logged in, guide or navigate strictly to the **Statements / Positions / Export** page.
    - Prefer machine-readable formats in priority order: **OFX / QFX** → **CSV** (Holdings & Transactions) → **PDF** (Monthly Statement).
@@ -79,12 +80,12 @@ Use this workflow when a financial institution has no read-only API or official 
 - **Save & Ingest:** Move `Posiciones_*.csv`, `AuditRequest_*.xlsx`, and `Transactions_*.xlsx` into `<imports_dir>/manual/clicktrade/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/clicktrade")`.
 
 ### AppFolio Owner Portal (`https://<manager>.appfolio.com/oportal/users/log_in`)
-- **Portal & VPN:** Configure a `property_manager` portal with `platform: "appfolio"`, `parser_hint: "appfolio_pdf"`, `country_group: "US"` in the Real Estate tab (or via `manage_real_estate_asset(action="upsert_portal", ...)`). Confirm US VPN before opening the portal, then pause for manual owner sign-in and 2FA/MFA.
+- **Portal & VPN:** Configure a `property_manager` portal with `platform: "appfolio"`, `parser_hint: "appfolio_pdf"`, `country_group: "US"` in the Real Estate tab (or via `manage_real_estate_asset(action="upsert_portal", ...)`), and ensure the managed property is linked to it (`pm_portal_id` and `property_manager` via `manage_real_estate_asset(action="upsert_property", ...)`). Confirm US VPN before opening the portal, then pause for manual owner sign-in and 2FA/MFA.
 - **Read-Only Export:**
-  1. Navigate strictly read-only to **Statements** / **Owner Statements** and **Reports** (never click Contribute Funds, Pay, or Bank Account Settings).
-  2. Download monthly **Owner Statement** PDFs across the desired multi-year history (plus any annual **Income Statement / Cash Flow** CSV export if available).
-  3. Rename/save files cleanly with month prefixes (e.g. `YYYY-MM_owner_statement.pdf`) inside `<imports_dir>/manual/<portal_id>/`.
-- **Save & Ingest:** Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. The parser verifies the reserve balance equation (`beginning + owner_contribution + rent - expenses - draw == ending`), flags any checksum discrepancy as a warning (`checksum_verified=False`), and queues any unmatched property into `needs_review`.
+  1. Navigate strictly read-only to **Packets** (`/oportal/statements`, paginated 5 per page) and **Reports** (`/oportal/reports`) (never click **Contribution**, **Approvals**, Pay, or Bank Account Settings).
+  2. For each monthly Owner Packet, prefer the **View in Browser** link (`...?owner_id=...&disposition=inline`), which always serves the direct `.pdf` — whereas the **Download** button serves a `.zip` (`Owner%20Packet.zip?...&all=all`) whenever attachments are present.
+  3. Because AppFolio names recent packets `Owner Packet.pdf` (colliding in `Downloads`) and Chrome blocks rapid multi-file downloads, save each PDF cleanly with month and packet-ID prefixes (`YYYY-MM_owner_statement_<id>.pdf`) inside `<imports_dir>/manual/<portal_id>/`.
+- **Save & Ingest:** Call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", portal_id="<portal_id>")`. The parser verifies the reserve balance equation (`beginning + owner_contribution + rent - expenses - draw == ending`), flags any checksum discrepancy as a warning (`checksum_verified=False`), and queues any unmatched property into `needs_review`. After ingestion, verify `get_connections_status()` shows the portal fresh (`is_fresh_24h: true`) and `get_real_estate_summary()` shows `pm_portal_id` linked to the property.
 
 ### Propertyware Owner Portal (`https://app.propertyware.com/pw/index.html#/login/owner/<manager>`)
 - **Portal & VPN (1-to-Many Properties):** One Propertyware login often manages **2 or more properties** under the same property manager. Save ONE `property_manager` portal (`platform: "propertyware"`, `parser_hint: "propertyware_pdf"`) and link ALL properties under that manager to it, adding each home's street address / unit name to `statement_match_aliases` so multi-property PDFs split accurately.

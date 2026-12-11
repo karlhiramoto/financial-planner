@@ -475,6 +475,19 @@ def ingest_document_manifest(
                                         error=None,
                                         conn=conn,
                                     )
+                            if resolved_portal_id:
+                                portal_inst_row = conn.execute(
+                                    "SELECT id FROM institutions WHERE id = ? AND connector_type = 'browser_fallback'",
+                                    (resolved_portal_id,),
+                                ).fetchone()
+                                if portal_inst_row is not None:
+                                    repo.update_institution_sync_state(
+                                        resolved_portal_id,
+                                        status="ok",
+                                        synced_at=synced_now,
+                                        error=None,
+                                        conn=conn,
+                                    )
                         if resolved_portal_id and portal_row is not None:
                             repo.update_property_portal_sync_state(
                                 resolved_portal_id,
