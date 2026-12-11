@@ -18,10 +18,16 @@ const REGION = 'Plaid Hosted Link Authorization';
 interface PayloadOptions {
   dataMode?: 'demo' | 'live';
   linkedHasCreds?: boolean;
+  linkedEnv?: 'production' | 'sandbox';
   dropLinked?: boolean;
 }
 
-function connectionsFor({ dataMode = 'live', linkedHasCreds = true, dropLinked = false }: PayloadOptions = {}): ConnectionsPayload {
+function connectionsFor({
+  dataMode = 'live',
+  linkedHasCreds = true,
+  linkedEnv = 'production',
+  dropLinked = false,
+}: PayloadOptions = {}): ConnectionsPayload {
   const institutions: InstitutionItem[] = [
     makeInstitution({
       id: 'synthetic_plaid_new',
@@ -42,7 +48,7 @@ function connectionsFor({ dataMode = 'live', linkedHasCreds = true, dropLinked =
         name: 'Synthetic Linked Bank',
         connector_type: 'plaid',
         has_credentials: linkedHasCreds,
-        config: { environment: 'production' },
+        config: { environment: linkedEnv },
       }),
     );
   }
@@ -58,7 +64,11 @@ interface Harness {
   unmount: () => void;
 }
 
-function renderTab(handler: ToolHandler, bridgeOverrides: Partial<HostBridge> = {}): Harness {
+function renderTab(
+  handler: ToolHandler,
+  bridgeOverrides: Partial<HostBridge> = {},
+  initialPayload: PayloadOptions = {},
+): Harness {
   const callServerTool = vi.fn(async (name: string, args: Record<string, unknown> = {}) => handler(name, args));
   const bridge = makeBridge({ callServerTool, ...bridgeOverrides });
   const onRefresh = vi.fn(async () => {});
@@ -75,7 +85,7 @@ function renderTab(handler: ToolHandler, bridgeOverrides: Partial<HostBridge> = 
       onSwitchToLive={vi.fn(async () => {})}
     />
   );
-  const { rerender, unmount } = render(tab(connectionsFor()));
+  const { rerender, unmount } = render(tab(connectionsFor(initialPayload)));
   return { callServerTool, onRefresh, setPayload: (opts) => rerender(tab(connectionsFor(opts))), unmount };
 }
 
@@ -263,24 +273,60 @@ describe('ConnectionsTab Plaid Hosted Link panel', () => {
     expect(repairBox(panel)).not.toBeChecked();
   });
 
-  it('turning Update Mode on restores the linked environment and clears the manual token; off keeps the environment', () => {
-    renderTab(async () => ({}));
+  it('turning Update Mode on restores the linked environment and clears an existing link, feedback and manual token; off keeps the environment', async () => {
+    renderTab(
+      async (name) => (name === 'app_plaid_start_link' ? { ...LINK, environment: 'production' } : {}),
+      {},
+      { linkedEnv: 'sandbox' },
+    );
     const panel = openLinked();
+    expect(envSelect(panel)).toHaveValue('sandbox');
+    expect(repairBox(panel)).toBeChecked();
+
+    // Selecting the already-linked environment keeps Update Mode on
+    fireEvent.change(envSelect(panel), { target: { value: 'sandbox' } });
+    expect(repairBox(panel)).toBeChecked();
+
+    // Turning Update Mode off preserves the non-default linked environment ('sandbox')
     fireEvent.click(repairBox(panel));
     expect(repairBox(panel)).not.toBeChecked();
-    fireEvent.change(envSelect(panel), { target: { value: 'sandbox' } });
-    fireEvent.change(tokenInput(panel), { target: { value: 'public-sandbox-manual' } });
+    expect(envSelect(panel)).toHaveValue('sandbox');
+
+    // Generate a link in production and enter a manual token, then re-enable Update Mode
+    fireEvent.change(envSelect(panel), { target: { value: 'production' } });
+    await act(async () => {
+      fireEvent.submit(startForm(panel));
+    });
+    expect(within(panel).getByLabelText('Plaid Hosted Link URL')).toHaveValue(LINK.hosted_link_url);
+    expect(within(panel).getByText(/^Plaid Hosted Link ready \(production\)/)).toBeInTheDocument();
+    fireEvent.change(tokenInput(panel), { target: { value: 'public-production-manual' } });
 
     fireEvent.click(repairBox(panel));
     expect(repairBox(panel)).toBeChecked();
-    expect(envSelect(panel)).toHaveValue('production');
+    expect(envSelect(panel)).toHaveValue('sandbox');
     expect(tokenInput(panel)).toHaveValue('');
     expect(tokenInput(panel)).toBeDisabled();
+    expect(within(panel).queryByLabelText('Plaid Hosted Link URL')).not.toBeInTheDocument();
+    expect(within(panel).queryByRole('status')).toBeEmptyDOMElement();
+  });
+
+  it('ignores Environment and Update Mode change events while Step 1 is pending so the in-flight request settles cleanly', async () => {
+    const start = deferred<Record<string, unknown>>();
+    renderTab(async (name) => (name === 'app_plaid_start_link' ? start.promise : {}));
+    const panel = openLinked();
+    fireEvent.submit(startForm(panel));
+    expect(within(panel).getByRole('button', { name: 'Creating Link...' })).toBeDisabled();
 
     fireEvent.change(envSelect(panel), { target: { value: 'sandbox' } });
     fireEvent.click(repairBox(panel));
-    fireEvent.click(repairBox(panel));
     expect(envSelect(panel)).toHaveValue('production');
+    expect(repairBox(panel)).toBeChecked();
+
+    await act(async () => {
+      start.resolve({ ...LINK, environment: 'production', update_mode: true });
+    });
+    expect(within(panel).getByLabelText('Plaid Hosted Link URL')).toHaveValue(LINK.hosted_link_url);
+    expect(within(panel).getByRole('button', { name: '1. Generate Repair Link' })).not.toBeDisabled();
   });
 
   it('Step 2 without a link asks for Step 1 first, with the message matching the mode', () => {
@@ -379,35 +425,75 @@ describe('ConnectionsTab Plaid Hosted Link panel', () => {
 
   it('Step 2 failure keeps the panel, the token and the link, shows an alert, and does not refresh', async () => {
     const h = renderTab(async (name) => {
+      if (name === 'app_plaid_start_link') return LINK;
       if (name === 'app_plaid_complete_link') throw new Error('ITEM_LOGIN_REQUIRED');
       return {};
     });
     const panel = openNew();
+    await act(async () => {
+      fireEvent.submit(startForm(panel));
+    });
+    expect(within(panel).getByLabelText('Plaid Hosted Link URL')).toHaveValue(LINK.hosted_link_url);
+
     fireEvent.change(tokenInput(panel), { target: { value: 'public-sandbox-bad' } });
     await act(async () => {
       fireEvent.submit(completeForm(panel));
     });
     expect(within(panel).getByRole('alert')).toHaveTextContent('Could not complete Plaid Link: ITEM_LOGIN_REQUIRED');
+    expect(within(panel).getByLabelText('Plaid Hosted Link URL')).toHaveValue(LINK.hosted_link_url);
     expect(tokenInput(panel)).toHaveValue('public-sandbox-bad');
     expect(within(panel).getByRole('button', { name: '2. Complete Link' })).not.toBeDisabled();
     expect(h.onRefresh).not.toHaveBeenCalled();
   });
 
-  it('drops a Step 1 response that resolves after the panel is closed, and restores focus to the trigger', async () => {
-    const start = deferred<Record<string, unknown>>();
-    renderTab(async (name) => (name === 'app_plaid_start_link' ? start.promise : {}));
+  it('drops a pending Step 2 completion when closed, restores focus, and keeps a newer Step 1 locked when a closed Step 1 settles', async () => {
+    const complete = deferred<Record<string, unknown>>();
+    const firstStart = deferred<Record<string, unknown>>();
+    const secondStart = deferred<Record<string, unknown>>();
+    let startCalls = 0;
+    const h = renderTab(async (name) => {
+      if (name === 'app_plaid_complete_link') return complete.promise;
+      if (name === 'app_plaid_start_link') {
+        startCalls += 1;
+        return startCalls === 1 ? firstStart.promise : secondStart.promise;
+      }
+      return {};
+    });
     const trigger = screen.getByRole('button', { name: 'Connect Plaid Link for Synthetic New Bank' });
-    const panel = openNew();
-    fireEvent.submit(startForm(panel));
+    let panel = openNew();
+    fireEvent.change(tokenInput(panel), { target: { value: 'public-sandbox-close' } });
+    fireEvent.submit(completeForm(panel));
     fireEvent.click(within(panel).getByRole('button', { name: 'Close Plaid Link panel' }));
     expect(queryPanel()).not.toBeInTheDocument();
     await waitFor(() => expect(document.activeElement).toBe(trigger));
 
     await act(async () => {
-      start.resolve(LINK);
+      complete.resolve({ update_mode: false, accounts_linked: 1 });
     });
     expect(queryPanel()).not.toBeInTheDocument();
-    expect(screen.queryByText(/Plaid Hosted Link ready/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Linked 'Synthetic New Bank'/)).not.toBeInTheDocument();
+    expect(h.onRefresh).not.toHaveBeenCalled();
+
+    // Closing while Step 1 is pending, reopening, and starting a new Step 1: stale Step 1 must not clobber or unlock it
+    panel = openNew();
+    fireEvent.submit(startForm(panel));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close Plaid Link panel' }));
+    panel = openNew();
+    fireEvent.submit(startForm(panel));
+    expect(within(panel).getByRole('button', { name: 'Creating Link...' })).toBeDisabled();
+
+    await act(async () => {
+      firstStart.reject(new Error('stale link error'));
+    });
+    expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'Creating Link...' })).toBeDisabled();
+    expect(envSelect(panel).closest('[aria-busy]')).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => {
+      secondStart.resolve(LINK);
+    });
+    expect(within(panel).getByLabelText('Plaid Hosted Link URL')).toHaveValue(LINK.hosted_link_url);
+    expect(within(panel).getByRole('button', { name: '1. Generate Plaid Link' })).not.toBeDisabled();
   });
 
   it('drops a Step 1 response for another institution after switching rows', async () => {
