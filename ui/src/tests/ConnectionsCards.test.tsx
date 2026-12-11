@@ -8,7 +8,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { describe, expect, it, vi } from 'vitest';
 import { ConnectionsTab } from '../components/ConnectionsTab';
 import type { ConnectionsPayload, GDriveFolderItem, HostBridge, IngestedDocItem } from '../types';
-import { deferred, makeBridge, makeConnections } from './fixtures';
+import { deferred, makeBridge, makeConnections, makeInstitution } from './fixtures';
 
 const FOLDERS: GDriveFolderItem[] = [
   {
@@ -98,7 +98,18 @@ describe('Linked Google Drive Statement Folders card', () => {
       'No Google Drive folders linked yet. Linked folder IDs stay privately in profile.yaml (never committed to git).',
     );
     expect(within(card).queryByRole('table')).not.toBeInTheDocument();
-    expect(within(card).getByLabelText('Statement Parser Hint')).toHaveValue('auto');
+    const parserSelect = within(card).getByLabelText('Statement Parser Hint') as HTMLSelectElement;
+    expect(parserSelect).toHaveValue('auto');
+    expect(Array.from(parserSelect.options).map((o) => o.value)).toEqual([
+      'auto',
+      'appfolio_pdf',
+      'propertyware_pdf',
+      'broker_csv_ofx',
+      'bank_csv_ofx',
+      'mortgage_pdf',
+      'hoa_statement',
+      'tax_doc_pdf',
+    ]);
   });
 
   it('lists linked folders with label, ID, parser, and a minute-precision last sync or Never', () => {
@@ -131,7 +142,9 @@ describe('Linked Google Drive Statement Folders card', () => {
       parser_hint: 'tax_doc_pdf',
       recursive: true,
     });
-    await screen.findByText('Google Drive statement folder linked privately in profile.yaml.');
+    const statusBanner = await screen.findByText('Google Drive statement folder linked privately in profile.yaml.');
+    expect(statusBanner).toHaveAttribute('role', 'status');
+    expect(statusBanner).not.toHaveClass('fp-alert--warn');
     expect(h.onRefresh).toHaveBeenCalledTimes(1);
     expect(within(card).getByLabelText('Google Drive folder URL or ID')).toHaveValue('');
     expect(within(card).getByLabelText('Folder Label')).toHaveValue('');
@@ -170,10 +183,12 @@ describe('Linked Google Drive Statement Folders card', () => {
     expect(input).toHaveValue('   ');
   });
 
-  it('keeps the inputs and skips the refresh when linking fails', async () => {
-    const callServerTool = vi.fn(async () => {
-      throw new Error('Folder not shared with the service account');
-    });
+  it('keeps the inputs, skips the refresh when linking fails, and clears the prior error while a retry is pending', async () => {
+    const retryDeferred = deferred<Record<string, unknown>>();
+    const callServerTool = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Folder not shared with the service account'))
+      .mockImplementationOnce(() => retryDeferred.promise);
     const h = renderTab(makeConnections(), { callServerTool });
     const card = driveCard();
     fireEvent.change(within(card).getByLabelText('Google Drive folder URL or ID'), {
@@ -190,6 +205,19 @@ describe('Linked Google Drive Statement Folders card', () => {
     expect(h.onRefresh).not.toHaveBeenCalled();
     expect(within(card).getByLabelText('Google Drive folder URL or ID')).toHaveValue('DEMO_FOLDER_PRIVATE');
     expect(within(card).getByLabelText('Folder Label')).toHaveValue('Private');
+
+    // Re-submitting clears the prior error immediately while the request is in flight.
+    act(() => {
+      fireEvent.click(within(card).getByRole('button', { name: /Link Folder/i }));
+    });
+    await waitFor(() => expect(callServerTool).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      retryDeferred.resolve({});
+    });
+    const statusBanner = await screen.findByText('Google Drive statement folder linked privately in profile.yaml.');
+    expect(statusBanner).toHaveAttribute('role', 'status');
   });
 
   it('unlinks a folder by ID, reports it, and refreshes', async () => {
@@ -200,14 +228,18 @@ describe('Linked Google Drive Statement Folders card', () => {
       fireEvent.click(within(row).getByRole('button', { name: /Unlink/i }));
     });
     expect(callServerTool).toHaveBeenCalledWith('app_remove_gdrive_folder', { folder_id: 'DEMO_FOLDER_TAX' });
-    await screen.findByText("Unlinked Google Drive folder 'DEMO_FOLDER_TAX'.");
+    const statusBanner = await screen.findByText("Unlinked Google Drive folder 'DEMO_FOLDER_TAX'.");
+    expect(statusBanner).toHaveAttribute('role', 'status');
+    expect(statusBanner).not.toHaveClass('fp-alert--warn');
     expect(h.onRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it('reports an unlink failure without refreshing', async () => {
-    const callServerTool = vi.fn(async () => {
-      throw new Error('profile.yaml is read-only');
-    });
+  it('reports an unlink failure without refreshing and clears the prior error while a retry is pending', async () => {
+    const retryDeferred = deferred<Record<string, unknown>>();
+    const callServerTool = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('profile.yaml is read-only'))
+      .mockImplementationOnce(() => retryDeferred.promise);
     const h = renderTab(makeConnections({ gdrive_folders: FOLDERS }), { callServerTool });
     const row = within(driveCard()).getByRole('row', { name: /Rental Statements/ });
     await act(async () => {
@@ -215,6 +247,18 @@ describe('Linked Google Drive Statement Folders card', () => {
     });
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not unlink Drive folder: profile.yaml is read-only');
     expect(h.onRefresh).not.toHaveBeenCalled();
+
+    act(() => {
+      fireEvent.click(within(row).getByRole('button', { name: /Unlink/i }));
+    });
+    await waitFor(() => expect(callServerTool).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      retryDeferred.resolve({});
+    });
+    const statusBanner = await screen.findByText("Unlinked Google Drive folder 'DEMO_FOLDER_RENTALS'.");
+    expect(statusBanner).toHaveAttribute('role', 'status');
   });
 
   it('shows the header Drive sync button only when the host can message chat', () => {
@@ -222,26 +266,45 @@ describe('Linked Google Drive Statement Folders card', () => {
     expect(within(driveCard()).queryByRole('button', { name: /Sync Drive Statements/i })).not.toBeInTheDocument();
   });
 
-  it('marks the header Drive sync button busy while the chat request is in flight, then confirms', async () => {
+  it('shares Drive sync busy state and re-entrancy lock across the header button and gdrive_folder row, then confirms', async () => {
     const pending = deferred<void>();
     const sendMessage = vi.fn(() => pending.promise);
-    renderTab(makeConnections(), { sendMessage });
+    const gdriveRowInst = makeInstitution({
+      id: 'gdrive_sync',
+      name: 'Google Drive Statements',
+      connector_type: 'gdrive_folder',
+      country_group: 'GLOBAL',
+    });
+    renderTab(makeConnections({ institutions: [gdriveRowInst] }), { sendMessage });
     const btn = within(driveCard()).getByRole('button', { name: /Sync Drive Statements/i });
+    const instRow = screen.getByRole('row', { name: /Google Drive Statements/i });
     expect(btn).not.toHaveAttribute('aria-busy');
 
     await act(async () => {
       fireEvent.click(btn);
     });
     expect(sendMessage).toHaveBeenCalledTimes(1);
-    const busy = within(driveCard()).getByRole('button', { name: /Sending/ });
-    expect(busy).toHaveAttribute('aria-busy', 'true');
-    expect(busy).toHaveAttribute('aria-disabled', 'true');
+    const busyHeader = within(driveCard()).getByRole('button', { name: /Sending/ });
+    expect(busyHeader).toHaveAttribute('aria-busy', 'true');
+    expect(busyHeader).toHaveAttribute('aria-disabled', 'true');
+    const busyRow = within(instRow).getByRole('button', { name: 'Sync Google Drive Statements' });
+    expect(busyRow).toHaveTextContent(/Sending/);
+    expect(busyRow).toHaveAttribute('aria-busy', 'true');
+    expect(busyRow).toHaveAttribute('aria-disabled', 'true');
+
+    // Clicking either control while the shared chat handoff is in flight is a no-op.
+    fireEvent.click(busyHeader);
+    fireEvent.click(busyRow);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       pending.resolve();
     });
-    await screen.findByText('Requested Google Drive statement sync in chat.');
+    const statusBanner = await screen.findByText('Requested Google Drive statement sync in chat.');
+    expect(statusBanner).toHaveAttribute('role', 'status');
+    expect(statusBanner).not.toHaveClass('fp-alert--warn');
     expect(within(driveCard()).getByRole('button', { name: /Sync Drive Statements/i })).not.toHaveAttribute('aria-busy');
+    expect(within(instRow).getByRole('button', { name: /Sync/i })).not.toHaveAttribute('aria-busy');
   });
 });
 
