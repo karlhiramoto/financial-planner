@@ -139,14 +139,14 @@ def _extract_tax_year(text: str, filename: str) -> int | None:
         r"(?:Tax\s+Year|For\s+calendar\s+year|Calendar\s+Year)[:\s]+(20\d{2})\b",
         r"\b(20\d{2})\s+(?:Consolidated\s+)?Form\s+109[89]",
         r"\bForm\s+109[89](?:-[A-Z]+)?\s+(?:for\s+)?(20\d{2})\b",
-        r"(?:\(Rev\.[^\r\n]{1,40}\)|Form\s+109[89])[^\r\n]*\r?\n[ \t]*(20\d{2})\b",
+        r"(?:\(Rev\.[^\r\n]{1,40}\)|Form\s+109[89])[^\r\n]*\r?\n[ \t]*(20\d{2})[ \t]*(?:\r?\n|$)",
         r"\b(20\d{2})\s+Tax\s+(?:Statement|Reporting|Summary)\b",
     ]
     for pat in year_patterns:
         m = re.search(pat, text, re.IGNORECASE)
         if m:
             return int(m.group(1))
-    m_fn = re.search(r"(?<!\d)(20\d{2})(?!\d)", filename)
+    m_fn = re.search(r"(?<![A-Za-z0-9])(20\d{2})(?!\d)", filename)
     if m_fn:
         return int(m_fn.group(1))
     return None
@@ -196,9 +196,42 @@ def _extract_payer_or_servicer(text: str) -> str | None:
                 re.IGNORECASE,
             ):
                 return candidate
-    if re.search(r"\bnewrez", text, re.IGNORECASE):
-        return "NewRez"
     return None
+
+
+# Servicer letterhead/remit-to lines (line start only, so inline transfer-notice mentions never match)
+_ROCKET_LETTERHEAD_RE = re.compile(r"^[ \t]*Rocket[ \t]+Mortgage\b", re.IGNORECASE | re.MULTILINE)
+# NewRez legal-entity letterhead line only (e.g. `NEWREZ LLC`, `NEWREZLLCDBA ...`); a wrapped transfer sentence such as
+# "NewRez LLC on 01/01/2027." never matches because the rest of the line must be empty or a `DBA` clause.
+_NEWREZ_LETTERHEAD_RE = re.compile(
+    r"^[ \t]*New[ \t]?Rez(?:[ \t]*LLC)?(?:[ \t]*,?[ \t]*(?:DBA|D/B/A)\b[^\r\n]*)?[ \t]*\r?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NEWREZ_DOMAIN_RE = re.compile(r"\bwww\.newrez\.com\b", re.IGNORECASE)
+
+
+def _infer_mortgage_servicer(text: str) -> str | None:
+    """Infer a mortgage statement's servicer from a letterhead line (or NewRez's statement domain) in the header.
+
+    Returns `None` when no brand or more than one brand matches, so a statement from one servicer that
+    references another (e.g. a servicing-transfer notice) is never attributed to either.
+    """
+    header = text[:5000]
+    brands = set()
+    if _ROCKET_LETTERHEAD_RE.search(header):
+        brands.add("Rocket Mortgage")
+    if _NEWREZ_LETTERHEAD_RE.search(header) or _NEWREZ_DOMAIN_RE.search(header):
+        brands.add("NewRez")
+    return brands.pop() if len(brands) == 1 else None
+
+
+def _infer_tax_payer(text: str) -> str | None:
+    """Fallback 1098 payer from a NewRez legal-entity line at the start of a line (e.g. `NEWREZ LLC DBA ...`).
+
+    Inline mentions (e.g. "servicing transferred to NewRez") never match, and Rocket Mortgage is never inferred
+    for tax forms. Payer is display-only metadata on `tax_document_summary`.
+    """
+    return "NewRez" if _NEWREZ_LETTERHEAD_RE.search(text[:5000]) else None
 
 
 _LABELED_LOAN_SUFFIX_RE = re.compile(
@@ -496,7 +529,6 @@ def _merge_tax_totals(target: dict[str, float], additions: dict[str, float]) -> 
             target[key] = value
 
 
-_ROCKET_LETTERHEAD_RE = re.compile(r"^[ \t]*Rocket[ \t]+Mortgage\b", re.IGNORECASE | re.MULTILINE)
 
 
 def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | None:
@@ -505,7 +537,7 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
         [
             rf"(?:Unpaid|Outstanding|Remaining|Current)\s*Principal\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
             rf"Outstanding\s*Principal{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            rf"(?<!Total )(?<!Total)(?<!Deferred )(?<!Deferred)\bPrincipal\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"(?<!Total\s)(?<!Deferred\s)\bPrincipal\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
     if principal is None or principal <= 0.0:
@@ -537,7 +569,7 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
         regular_monthly = _extract_first_amount(
             text,
             [
-                rf"(?<!New )(?<!Revised )Regular\s+Monthly\s+Payment{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"(?<!New )(?<!Revised )\bRegular\s*Monthly\s*Payment{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
             ],
         )
         if regular_monthly is not None and regular_monthly > monthly_escrow:
@@ -546,12 +578,13 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     escrow_balance = _extract_first_amount(
         text,
         [
-            rf"(?:Current\s*)?Escrow\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"Escrow\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
 
     maturity_m = re.search(
-        r"Maturity\s*Date\s*[:\-\s]\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        r"Maturity\s{0,16}Date(?:[ \t]{0,16}[:\-][ \t]{0,16}(?:\r?\n[ \t]{0,16})?|[ \t]{0,16}\r?\n[ \t]{0,16}|[ \t]{1,16})"
+        r"([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
         text,
         re.IGNORECASE,
     )
@@ -599,15 +632,14 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     last_total_payment = _extract_first_amount(
         text,
         [
-            rf"(?:Last\s+Payment\s+Amount|Total\s+Payment\s+Received|Total\s+Monthly\s+Payment|Regular\s*Monthly\s*Payment){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"(?:Last\s+Payment\s+Amount|Total\s+Payment\s+Received|Total\s+Monthly\s+Payment|(?<!New )(?<!Revised )\bRegular\s*Monthly\s*Payment){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
-    if monthly_pi is None and last_total_payment is not None:
-        monthly_pi = round(max(0.0, last_total_payment - (monthly_escrow or 0.0)), 2)
 
     if last_payment_date is None:
         tx_m = re.search(
-            r"Transaction\s*Activity[^\r\n]*\r?\n[^\r\n]*\r?\n\s*(\d{1,2}/\d{1,2}/\d{4})\s+Regular\s*Payment[^\r\n]*?(\$\s*[\d,]+\.\d{2})\s+(\$\s*[\d,]+\.\d{2})",
+            r"Transaction[ \t]*Activity[^\r\n]*\r?\n[^\r\n]*\r?\n[ \t]*(\d{1,2}/\d{1,2}/\d{4})[ \t]+Regular[ \t]*Payment"
+            r"[^\r\n]*?(\$[ \t]*[\d,]+\.\d{2})[ \t]+(\$[ \t]*[\d,]+\.\d{2})",
             text,
             re.IGNORECASE,
         )
@@ -616,18 +648,26 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
             if last_total_payment is None:
                 last_total_payment = round(parse_number(tx_m.group(3)), 2)
 
+    # Two-column `Past Payments Breakdown` rows (`Label <paid last month> <paid year to date>`): anchor to the two
+    # trailing amounts at the end of the line so an interleaved `Explanation of Amount Due` column is never read.
     past_m = re.search(r"Past\s*Payments\s*Breakdown([\s\S]{0,500})", text, re.IGNORECASE)
     if past_m:
         past_block = past_m.group(1)
-        _col_amt = rf"((?:[$€£][ \t]{{0,4}})?{_NUM_CORE})"
+        _col_amt = rf"(?:[$€£][ \t]{{0,4}})?{_NUM_CORE}(?![/-]\d)"
+
+        def _past_row(label: str) -> float | None:
+            return _extract_first_amount(
+                past_block, [rf"(?m)\b{label}[ \t]+({_col_amt})[ \t]+{_col_amt}[ \t]*\r?$"]
+            )
+
         if last_principal_paid is None:
-            last_principal_paid = _extract_first_amount(past_block, [rf"\bPrincipal{_VAL_SEP}{_col_amt}"])
+            last_principal_paid = _past_row("Principal")
         if last_interest_paid is None:
-            last_interest_paid = _extract_first_amount(past_block, [rf"\bInterest{_VAL_SEP}{_col_amt}"])
+            last_interest_paid = _past_row("Interest")
         if last_escrow_paid is None:
-            last_escrow_paid = _extract_first_amount(past_block, [rf"\bEscrow{_VAL_SEP}{_col_amt}"])
+            last_escrow_paid = _past_row("Escrow")
         if last_total_payment is None:
-            last_total_payment = _extract_first_amount(past_block, [rf"\bTotal{_VAL_SEP}{_col_amt}"])
+            last_total_payment = _past_row("Total")
 
     # Require at least one secondary mortgage attribute alongside principal balance for high confidence
     if all(v is None for v in (interest_rate_pct, monthly_pi, monthly_escrow, escrow_balance, maturity_date)):
@@ -638,13 +678,14 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     currency = "EUR" if eur_hits > usd_hits else "USD"
 
     servicer = _extract_payer_or_servicer(text)
-    # Letterhead/remit-to fallback: only a line that starts with the name counts, so another servicer's
-    # transfer notice mentioning Rocket Mortgage mid-sentence is never attributed (or matched) to Rocket.
-    # An inferred servicer is non-authoritative: `parse_mortgage_or_tax_pdf` keeps a matched mortgage's servicer.
+    # Letterhead/remit-to fallback (`_infer_mortgage_servicer`): only a line that starts with a known servicer name
+    # (or NewRez's statement domain) counts, and two different brands cancel out, so another servicer's transfer
+    # notice is never attributed (or matched) to Rocket or NewRez. An inferred servicer is non-authoritative:
+    # `parse_mortgage_or_tax_pdf` keeps a matched mortgage's servicer.
     servicer_inferred = False
-    if servicer is None and _ROCKET_LETTERHEAD_RE.search(text[:5000]):
-        servicer = "Rocket Mortgage"
-        servicer_inferred = True
+    if servicer is None:
+        servicer = _infer_mortgage_servicer(text)
+        servicer_inferred = servicer is not None
 
     return (
         "mortgage_pdf",
@@ -731,7 +772,7 @@ def parse_tax_or_mortgage_text(
                 "record_type": "tax_document_summary",
                 "form_type": form_type,
                 "tax_year": _extract_tax_year(bounded_text, filename),
-                "payer": _extract_payer_or_servicer(bounded_text),
+                "payer": _extract_payer_or_servicer(bounded_text) or _infer_tax_payer(bounded_text),
                 "totals": totals,
             },
         )

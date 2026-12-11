@@ -1025,7 +1025,8 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     assert res_eu_mtg[1]["monthly_pi"] == pytest.approx(920.0)
 
     # 6. NewRez-style Form 1098 grid layout (kerning-split label, next-line $ amount, bare box numbers rejected,
-    #    NEWREZLLCDBA payer fallback, (Rev. ...)\nYYYY year without filename year, and Box 10 next-line $ amount)
+    #    line-start NEWREZLLCDBA payer fallback, (Rev. ...)\nYYYY year without filename year, and Box 10 next-line $)
+    #    All amounts are synthetic round values.
     newrez_1098_text = """
     NEWREZLLCDBA
     RECIPIENT’S/LENDER’S name, street address, city or town, state or province, country, ZIP or
@@ -1033,13 +1034,13 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     Form 1098 (Rev. April 2025)
     2025
     1 M ortgage interest received from payer(s)/borrower(s)* Copy B
-    $ 5,440.96 For Payer/
+    $ 4,000.00 For Payer/
     2 Outstanding mortgage principal 3 Mortgage origination date Borrower
-    $ 133,296.19 02/14/2020
+    $ 105,000.00 01/01/2020
     6 Points paid on purchase 7 If address of property securing mortgage is the
     $ entered in box 8.
     10 Real estate taxes paid
-    $ 1,250.00
+    $ 1,000.00
     """
     res_nr_1098 = parse_tax_or_mortgage_text(newrez_1098_text, filename="newrez_yearly_statement.pdf")
     assert res_nr_1098 is not None
@@ -1047,53 +1048,81 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     assert res_nr_1098[1]["form_type"] == "1098"
     assert res_nr_1098[1]["tax_year"] == 2025
     assert res_nr_1098[1]["payer"] == "NewRez"
-    assert res_nr_1098[1]["totals"]["mortgage_interest_received_usd"] == pytest.approx(5440.96)
-    assert res_nr_1098[1]["totals"]["outstanding_mortgage_principal_usd"] == pytest.approx(133296.19)
-    assert res_nr_1098[1]["totals"]["property_taxes_paid_usd"] == pytest.approx(1250.00)
+    assert res_nr_1098[1]["totals"]["mortgage_interest_received_usd"] == pytest.approx(4000.0)
+    assert res_nr_1098[1]["totals"]["outstanding_mortgage_principal_usd"] == pytest.approx(105000.0)
+    assert res_nr_1098[1]["totals"]["property_taxes_paid_usd"] == pytest.approx(1000.0)
     assert "points_paid_usd" not in res_nr_1098[1]["totals"]
 
-    # 7. NewRez-style Monthly Mortgage Statement (spaceless labels, TotalPrincipalBalance $0.00 ignored, 2-col Past Payments)
+    # A prior servicer's 1098 that only mentions NewRez inline is never attributed to NewRez
+    transfer_1098 = parse_tax_or_mortgage_text(
+        "Form 1098 Mortgage Interest Statement\nTax Year: 2025\n"
+        "Box 1 Mortgage interest received from payer(s)/borrower(s): $1,000.00\n"
+        "Servicing of your loan transferred to NewRez LLC on 08/01/2025.\n",
+        filename="prior_servicer_1098.pdf",
+    )
+    assert transfer_1098 is not None
+    assert transfer_1098[1]["payer"] is None
+
+    # Tax year never comes from a street number on the line after `Form 1098`, nor from masked digits in a filename
+    street_1098 = parse_tax_or_mortgage_text(
+        "Form 1098 Mortgage Interest Statement\n2001 Example Ave\n"
+        "Box 1 Mortgage interest received from payer(s)/borrower(s): $1,000.00\n",
+        filename="loan_XXXX2049_form_1098.pdf",
+    )
+    assert street_1098 is not None
+    assert street_1098[1]["tax_year"] is None
+    named_year_1098 = parse_tax_or_mortgage_text(
+        "Form 1098 Mortgage Interest Statement\nBox 1 Mortgage interest received from payer(s)/borrower(s): $1,000.00\n",
+        filename="newrez_2025_form_1098.pdf",
+    )
+    assert named_year_1098 is not None
+    assert named_year_1098[1]["tax_year"] == 2025
+
+    # 7. NewRez-style Monthly Mortgage Statement (spaceless labels, TotalPrincipalBalance $0.00 ignored, 2-col Past
+    #    Payments). P&I derives from RegularMonthlyPayment minus a $0.00 escrow and is flagged as derived.
     newrez_mtg_text = """
     MORTGAGE STATEMENT
     StatementDate: 12/05/2026
     AccountNumber ****9999
     Website: www.newrez.com
     Escrow(TaxesandInsurance) $0.00
-    RegularMonthlyPayment $708.80
+    RegularMonthlyPayment $500.00
     Account Information
-    OutstandingPrincipal $127,038.06 Past Payments Breakdown
-    InterestRate 4.1250%
+    OutstandingPrincipal $100,000.00 Past Payments Breakdown
+    InterestRate 4.0000%
     PropertyAddress: 100DEMOSTREET
-    Principal $271.17 $3,193.49
-    Interest $437.63 $5,312.11
+    Principal $166.67 $2,000.00
+    Interest $333.33 $4,000.00
     CurrentEscrowBalance $0.00 Escrow $0.00 $0.00
-    Total $708.80 $8,505.60
-    MaturityDate 03/01/2050
+    Total $500.00 $6,000.00
+    MaturityDate 01/01/2050
     Transaction Activity (11/03/2026 - 12/04/2026)
     Date Description Charges Payments
-    12/01/2026 RegularPayment-(Due12/1/2026) $0.00 $708.80
+    12/01/2026 RegularPayment-(Due12/1/2026) $0.00 $500.00
     TotalPrincipalBalance $0.00 TotalDeferredPrincipalBalance $0.00
     """
     res_nr_mtg = parse_tax_or_mortgage_text(newrez_mtg_text, parser_hint="mortgage_pdf")
     assert res_nr_mtg is not None
     assert res_nr_mtg[0] == "mortgage_pdf"
     assert res_nr_mtg[1]["servicer"] == "NewRez"
+    assert res_nr_mtg[1]["servicer_inferred"] is True
     assert res_nr_mtg[1]["loan_suffix"] == "...9999"
-    assert res_nr_mtg[1]["principal_balance"] == pytest.approx(127038.06)
-    assert res_nr_mtg[1]["interest_rate_pct"] == pytest.approx(4.125)
-    assert res_nr_mtg[1]["monthly_pi"] == pytest.approx(708.80)
+    assert res_nr_mtg[1]["principal_balance"] == pytest.approx(100000.0)
+    assert res_nr_mtg[1]["interest_rate_pct"] == pytest.approx(4.0)
+    assert res_nr_mtg[1]["monthly_pi"] == pytest.approx(500.0)
+    assert res_nr_mtg[1]["monthly_pi_derived"] is True
     assert res_nr_mtg[1]["monthly_escrow"] == pytest.approx(0.0)
     assert res_nr_mtg[1]["escrow_balance"] == pytest.approx(0.0)
-    assert res_nr_mtg[1]["maturity_date"] == "2050-03-01"
+    assert res_nr_mtg[1]["maturity_date"] == "2050-01-01"
     assert res_nr_mtg[1]["statement_date"] == "2026-12-05"
     assert res_nr_mtg[1]["last_payment_date"] == "2026-12-01"
-    assert res_nr_mtg[1]["last_principal_paid"] == pytest.approx(271.17)
-    assert res_nr_mtg[1]["last_interest_paid"] == pytest.approx(437.63)
+    assert res_nr_mtg[1]["last_principal_paid"] == pytest.approx(166.67)
+    assert res_nr_mtg[1]["last_interest_paid"] == pytest.approx(333.33)
     assert res_nr_mtg[1]["last_escrow_paid"] == pytest.approx(0.0)
-    assert res_nr_mtg[1]["last_total_payment"] == pytest.approx(708.80)
+    assert res_nr_mtg[1]["last_total_payment"] == pytest.approx(500.0)
 
-    # 7b. Negative-match & fallback isolation: Total Principal Balance $0.00 must be skipped before real Principal Balance,
-    #     and Past Payments Breakdown Total must populate last_total_payment when RegularMonthlyPayment is absent
+    # 7b. Negative-match & fallback isolation: Total/Deferred Principal Balance $0.00 must be skipped before the real
+    #     Principal Balance, and Past Payments Breakdown Total populates last_total_payment with no payment label
     total_bal_guard_text = """
     Mortgage Statement
     Servicer: Demo Servicer LLC
@@ -1113,10 +1142,59 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     assert res_guard[1]["last_principal_paid"] == pytest.approx(250.0)
     assert res_guard[1]["last_interest_paid"] == pytest.approx(500.0)
     assert res_guard[1]["last_total_payment"] == pytest.approx(750.0)
-    assert parse_tax_or_mortgage_text(
-        "Mortgage Statement\nTotal Principal Balance: $0.00\nTotalPrincipalBalance $0.00\nInterest Rate: 4.0%",
+    # No Regular Monthly Payment / P&I line: monthly_pi is never derived from Past Payments totals
+    assert res_guard[1]["monthly_pi"] is None
+
+    # 7c. Interleaved `Explanation of Amount Due` column: only the trailing two Past Payments columns are read
+    interleaved = parse_tax_or_mortgage_text(
+        "Mortgage Statement\nServicer: Demo Servicer LLC\nPrincipal Balance: $90,000.00\nInterest Rate: 4.00%\n"
+        "Explanation of Amount Due Past Payments Breakdown\n"
+        "Principal $201.00 Principal $200.00 $2,400.00\n"
+        "Interest $299.00 Interest $300.00 $3,600.00\n"
+        "Total $500.00 Total $500.00 $6,000.00\n",
         parser_hint="mortgage_pdf",
-    ) is None
+    )
+    assert interleaved is not None
+    assert interleaved[1]["last_principal_paid"] == pytest.approx(200.0)
+    assert interleaved[1]["last_interest_paid"] == pytest.approx(300.0)
+
+    # 7d. Transaction Activity supplies the payment date and amount when no payment label exists
+    tx_only = parse_tax_or_mortgage_text(
+        "Mortgage Statement\nServicer: Demo Servicer LLC\nPrincipal Balance: $90,000.00\nInterest Rate: 4.00%\n"
+        "Transaction Activity (11/03/2026 - 12/04/2026)\nDate Description Charges Payments\n"
+        "12/01/2026 RegularPayment-(Due12/1/2026) $0.00 $612.34\n"
+        "12/02/2026 Late Charge $25.00 $0.00\n",
+        parser_hint="mortgage_pdf",
+    )
+    assert tx_only is not None
+    assert tx_only[1]["last_payment_date"] == "2026-12-01"
+    assert tx_only[1]["last_total_payment"] == pytest.approx(612.34)
+    assert tx_only[1]["monthly_pi"] is None
+
+    # 7e. Servicer inference: NewRez letterhead/domain only, never inline mentions; two brands cancel out
+    for text, expected, inferred in (
+        ("NEWREZ LLC\nPO Box 0000\n", "NewRez", True),
+        ("Rocket Mortgage, LLC\nYour loan servicing transfers to NewRez LLC on 01/01/2027.\n", "Rocket Mortgage", True),
+        ("Rocket Mortgage, LLC\nNew servicer website: www.newrez.com\n", None, False),
+        ("Demo Loan Servicer\nYour loan servicing transfers to NewRez LLC on 01/01/2027.\n", None, False),
+        # A transfer sentence wrapped so the next line starts with NewRez is still not letterhead
+        ("Demo Loan Servicer\nYour loan servicing transfers to\nNewRez LLC on 01/01/2027.\n", None, False),
+    ):
+        parsed_srv = parse_tax_or_mortgage_text(
+            text + "Loan Number: 123459999\nPrincipal Balance: $90,000.00\nInterest Rate: 4.00%\n",
+            parser_hint="mortgage_pdf",
+        )
+        assert parsed_srv is not None
+        assert parsed_srv[1]["servicer"] == expected
+        assert parsed_srv[1]["servicer_inferred"] is inferred
+
+    # 7f. Maturity Date layouts: colon, colon + newline, same-line space (NewRez), and wrapped label
+    for label in ("Maturity Date: 01/01/2050", "Maturity Date:\n01/01/2050", "MaturityDate 01/01/2050", "Maturity\nDate: 01/01/2050"):
+        parsed_mat = parse_tax_or_mortgage_text(
+            f"Servicer: Demo Servicer LLC\nPrincipal Balance: $90,000.00\n{label}\n", parser_hint="mortgage_pdf"
+        )
+        assert parsed_mat is not None
+        assert parsed_mat[1]["maturity_date"] == "2050-01-01"
 
     # 8. Malformed PDF, unrecognized PDF, and oversized PDF (> MAX_PDF_BYTES) safely return None
     corrupt_pdf = tmp_path / "corrupt.pdf"
