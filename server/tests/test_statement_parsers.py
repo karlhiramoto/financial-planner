@@ -5355,6 +5355,214 @@ def test_troweprice_tx_csv_cash_legs_wash_sale_and_missing_account_type(tmp_path
     assert len(repo.list_transactions()) == before
 
 
+def test_browser_download_updates_portal_institution_sync_state(tmp_path: Path) -> None:
+    """browser_download ingestion with portal_id marks matching browser_fallback institutions and portals fresh."""
+    repo = LedgerRepository(tmp_path / "portal_sync_state.db")
+    imports = tmp_path / "imports"
+    pm_dir = imports / "manual" / "appfolio_synth"
+    pm_dir.mkdir(parents=True)
+
+    repo.upsert_institution(
+        {
+            "id": "appfolio_synth",
+            "name": "AppFolio Synthetic PM",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "enabled": True,
+            "portal_url": "https://example.appfolio.com/oportal/users/log_in",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "schwab_api",
+            "name": "Schwab API",
+            "connector_type": "schwab_api",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "enabled": True,
+        }
+    )
+    repo.upsert_property_portal(
+        {
+            "id": "appfolio_synth",
+            "name": "AppFolio Synthetic PM",
+            "portal_kind": "property_manager",
+            "platform": "appfolio",
+            "portal_url": "https://example.appfolio.com/oportal/users/log_in",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "parser_hint": "appfolio_pdf",
+            "active": True,
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "prop_maple",
+            "name": "456 Maple Ave",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 200000.0,
+            "property_manager": "Synthetic PM",
+            "pm_portal_id": "appfolio_synth",
+            "statement_match_aliases": ["456 Maple Ave"],
+        }
+    )
+
+    pm_csv = pm_dir / "2026-11_owner_statement_101.csv"
+    pm_csv.write_text(
+        "Month,Property,Gross Rent,Management Fee,Repairs,Owner Draw\n"
+        "2026-11,456 Maple Ave,$1800.00,$144.00,$0.00,$1656.00\n",
+        encoding="utf-8",
+    )
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(pm_csv), "filename": pm_csv.name, "portal_id": "appfolio_synth"}],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 1
+
+    inst = repo.get_institution("appfolio_synth")
+    assert inst is not None
+    assert inst["last_synced_at"] is not None
+    assert inst["last_sync_status"] == "ok"
+
+    portal = repo.get_property_portal("appfolio_synth")
+    assert portal is not None
+    assert portal["last_synced_at"] is not None
+    assert portal["last_sync_status"] == "ok"
+
+    # Non-browser_fallback institution must NOT have its sync state mutated when passed as portal_id.
+    # A same-id `property_portals` row exists so the explicit `schwab_api` id resolves to a configured
+    # portal and reaches the `connector_type` guard (not just the configured-portal gate).
+    repo.upsert_property_portal(
+        {
+            "id": "schwab_api",
+            "name": "Synthetic Same-Id Portal",
+            "portal_kind": "property_manager",
+            "platform": "appfolio",
+            "portal_url": "https://example.appfolio.com/oportal/users/log_in",
+            "country_group": "US",
+            "parser_hint": "appfolio_pdf",
+            "active": True,
+        }
+    )
+    other_dir = imports / "manual" / "schwab_api"
+    other_dir.mkdir(parents=True)
+    pm_csv2 = other_dir / "2026-10_owner_statement_100.csv"
+    pm_csv2.write_text(
+        "Month,Property,Gross Rent,Management Fee,Repairs,Owner Draw\n"
+        "2026-10,456 Maple Ave,$1800.00,$144.00,$0.00,$1656.00\n",
+        encoding="utf-8",
+    )
+    res2 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(pm_csv2), "filename": pm_csv2.name, "portal_id": "schwab_api"}],
+        allowed_root=imports,
+    )
+    assert res2["parsed"] == 1
+    schwab = repo.get_institution("schwab_api")
+    assert schwab is not None
+    assert schwab["last_synced_at"] is None
+    assert schwab["last_sync_status"] is None
+
+
+def _seed_browser_fallback_portal(repo: LedgerRepository, portal_id: str, *, with_portal_row: bool) -> None:
+    repo.upsert_institution(
+        {
+            "id": portal_id,
+            "name": f"Synthetic {portal_id}",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": True,
+            "enabled": True,
+            "portal_url": "https://example.appfolio.com/oportal/users/log_in",
+        }
+    )
+    if with_portal_row:
+        repo.upsert_property_portal(
+            {
+                "id": portal_id,
+                "name": f"Synthetic {portal_id}",
+                "portal_kind": "property_manager",
+                "platform": "appfolio",
+                "portal_url": "https://example.appfolio.com/oportal/users/log_in",
+                "country_group": "US",
+                "parser_hint": "appfolio_pdf",
+                "active": True,
+            }
+        )
+    repo.upsert_property(
+        {
+            "id": f"prop_{portal_id}",
+            "name": "456 Maple Ave",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 200000.0,
+            "property_manager": "Synthetic PM",
+            "pm_portal_id": portal_id if with_portal_row else None,
+            "statement_match_aliases": ["456 Maple Ave"],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "source", "with_portal_row", "property_name", "expect_portal_status"),
+    [
+        # Unmatched property queues needs_review: portal shows needs_review, institution is never marked fresh
+        ("needs_review", "browser_download", True, "999 Unknown St", "needs_review"),
+        # Non-browser_download sources still refresh the portal row but never the institution
+        ("local_import", "local_import", True, "456 Maple Ave", "ok"),
+        # A raw manifest portal_id with no configured property_portals row never marks an institution fresh
+        ("raw_portal_id", "browser_download", False, "456 Maple Ave", None),
+    ],
+)
+def test_browser_fallback_institution_freshness_requires_clean_browser_download_on_configured_portal(
+    tmp_path: Path,
+    case: str,
+    source: str,
+    with_portal_row: bool,
+    property_name: str,
+    expect_portal_status: str | None,
+) -> None:
+    """Only a clean browser_download parse on a configured portal marks the same-id browser_fallback institution fresh."""
+    repo = LedgerRepository(tmp_path / f"portal_guard_{case}.db")
+    imports = tmp_path / "imports"
+    drop_dir = imports / "manual" / "unrelated_folder"
+    drop_dir.mkdir(parents=True)
+    portal_id = "appfolio_guard"
+    _seed_browser_fallback_portal(repo, portal_id, with_portal_row=with_portal_row)
+
+    pm_csv = drop_dir / "2026-11_owner_statement_200.csv"
+    pm_csv.write_text(
+        "Month,Property,Gross Rent,Management Fee,Repairs,Owner Draw\n"
+        f"2026-11,{property_name},$1800.00,$144.00,$0.00,$1656.00\n",
+        encoding="utf-8",
+    )
+    res = ingest_document_manifest(
+        repo,
+        source=source,
+        manifest=[{"local_path": str(pm_csv), "filename": pm_csv.name, "portal_id": portal_id}],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == (0 if case == "needs_review" else 1)
+
+    inst = repo.get_institution(portal_id)
+    assert inst is not None
+    assert inst["last_synced_at"] is None
+    assert inst["last_sync_status"] is None
+    portal = repo.get_property_portal(portal_id)
+    if expect_portal_status is None:
+        assert portal is None
+    else:
+        assert portal is not None
+        assert portal["last_sync_status"] == expect_portal_status
+
+
 def test_rocket_mortgage_statement_text_parsing() -> None:
     """Rocket Mortgage letterhead fallback, newline-separated Statement Date, and Regular Monthly Payment - Escrow P&I derivation."""
     from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import parse_tax_or_mortgage_text
