@@ -474,6 +474,9 @@ def _merge_tax_totals(target: dict[str, float], additions: dict[str, float]) -> 
             target[key] = value
 
 
+_ROCKET_LETTERHEAD_RE = re.compile(r"^[ \t]*Rocket[ \t]+Mortgage\b", re.IGNORECASE | re.MULTILINE)
+
+
 def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | None:
     principal = _extract_first_amount(
         text,
@@ -502,6 +505,21 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
             rf"Escrow\s*\(Taxes\s*(?:&|and)\s*Insurance\){_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
+    # Derive P&I from `Regular Monthly Payment - Escrow` only when no explicit P&I line exists. `Total Monthly
+    # Payment` is never used because it can include fees, optional insurance, or past-due amounts, and `New`/`Revised`
+    # regular payments (escrow analyses) are never paired with the current escrow. A derived value is flagged so
+    # `parse_mortgage_or_tax_pdf` never overwrites a configured `mortgages.monthly_pi` with it.
+    monthly_pi_derived = False
+    if monthly_pi is None and monthly_escrow is not None and monthly_escrow >= 0.0:
+        regular_monthly = _extract_first_amount(
+            text,
+            [
+                rf"(?<!New )(?<!Revised )Regular\s+Monthly\s+Payment{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            ],
+        )
+        if regular_monthly is not None and regular_monthly > monthly_escrow:
+            monthly_pi = round(regular_monthly - monthly_escrow, 2)
+            monthly_pi_derived = True
     escrow_balance = _extract_first_amount(
         text,
         [
@@ -517,7 +535,8 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     maturity_date = _parse_human_date(maturity_m.group(1)) if maturity_m else None
 
     stmt_m = re.search(
-        r"Statement\s+Date\s*[:\-]\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        r"Statement\s{1,16}Date[ \t]{0,16}(?:[:\-][ \t]{0,16}(?:\r?\n[ \t]{0,16})?|\r?\n[ \t]{0,16})"
+        r"([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
         text,
         re.IGNORECASE,
     )
@@ -569,17 +588,28 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     usd_hits = len(re.findall(r"\$|\bUSD\b", text))
     currency = "EUR" if eur_hits > usd_hits else "USD"
 
+    servicer = _extract_payer_or_servicer(text)
+    # Letterhead/remit-to fallback: only a line that starts with the name counts, so another servicer's
+    # transfer notice mentioning Rocket Mortgage mid-sentence is never attributed (or matched) to Rocket.
+    # An inferred servicer is non-authoritative: `parse_mortgage_or_tax_pdf` keeps a matched mortgage's servicer.
+    servicer_inferred = False
+    if servicer is None and _ROCKET_LETTERHEAD_RE.search(text[:5000]):
+        servicer = "Rocket Mortgage"
+        servicer_inferred = True
+
     return (
         "mortgage_pdf",
         {
             "record_type": "mortgage_statement",
-            "servicer": _extract_payer_or_servicer(text),
+            "servicer": servicer,
+            "servicer_inferred": servicer_inferred,
             "loan_suffix": loan_suffix,
             "property_address": property_address,
             "currency": currency,
             "principal_balance": principal,
             "interest_rate_pct": interest_rate_pct,
             "monthly_pi": monthly_pi,
+            "monthly_pi_derived": monthly_pi_derived,
             "monthly_escrow": monthly_escrow,
             "escrow_balance": escrow_balance,
             "maturity_date": maturity_date,
@@ -869,10 +899,16 @@ def parse_mortgage_or_tax_pdf(
         if matched_mtg is not None:
             stmt_date = summary.get("statement_date")
             balance_as_of = stmt_date or summary.get("last_payment_date")
+            stored_pi = float(matched_mtg.get("monthly_pi") or 0.0)
+            keep_stored_pi = bool(summary.get("monthly_pi_derived")) and stored_pi > 0.0
+            stored_servicer = matched_mtg.get("servicer")
+            parsed_servicer = summary.get("servicer")
+            if summary.get("servicer_inferred") and stored_servicer:
+                parsed_servicer = None
             update_payload: dict[str, Any] = {
                 "id": matched_mtg["id"],
                 "property_id": matched_mtg["property_id"],
-                "servicer": summary.get("servicer") or matched_mtg.get("servicer"),
+                "servicer": parsed_servicer or stored_servicer,
                 "currency": matched_mtg.get("currency") or summary.get("currency") or "USD",
                 "principal_balance": float(summary["principal_balance"]),
                 "interest_rate_pct": (
@@ -882,8 +918,8 @@ def parse_mortgage_or_tax_pdf(
                 ),
                 "monthly_pi": (
                     float(summary["monthly_pi"])
-                    if summary.get("monthly_pi") is not None
-                    else float(matched_mtg.get("monthly_pi") or 0.0)
+                    if summary.get("monthly_pi") is not None and not keep_stored_pi
+                    else stored_pi
                 ),
                 "monthly_escrow": (
                     float(summary["monthly_escrow"])
