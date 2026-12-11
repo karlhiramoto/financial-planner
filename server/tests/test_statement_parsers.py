@@ -5381,11 +5381,13 @@ def test_rocket_mortgage_statement_text_parsing() -> None:
     assert parsed_rocket[1]["interest_rate_pct"] == 5.5
     assert parsed_rocket[1]["monthly_escrow"] == 300.0
     assert parsed_rocket[1]["monthly_pi"] == 700.0
+    assert parsed_rocket[1]["monthly_pi_derived"] is True
+    assert parsed_rocket[1]["servicer_inferred"] is True
     assert parsed_rocket[1]["escrow_balance"] == 2500.0
 
     # Negative-match & precedence edge cases for Rocket/mortgage_pdf derivation:
     # - Explicit Principal & Interest takes precedence over Regular - Escrow
-    # - Regular Monthly Payment takes precedence over fee-inflated Total Monthly Payment
+    # - Regular Monthly Payment is used; a fee-inflated Total Monthly Payment never is
     # - Negative escrow or regular <= escrow does not derive bogus monthly_pi
     # - 1099 mentioning Rocket Mortgage without Payer: is not attributed to Rocket Mortgage
     parsed_explicit_pi = parse_tax_or_mortgage_text(
@@ -5394,12 +5396,13 @@ def test_rocket_mortgage_statement_text_parsing() -> None:
         "Principal Balance: $100,000.00\n"
         "Principal & Interest: $650.00\n"
         "Total Monthly Payment: $1,200.00\n"
-        "Regular Monthly Payment: $950.00\n"
+        "Regular Monthly Payment: $1,000.00\n"
         "Escrow Payment: $300.00\n",
         parser_hint="mortgage_pdf",
     )
     assert parsed_explicit_pi is not None
     assert parsed_explicit_pi[1]["monthly_pi"] == 650.0
+    assert parsed_explicit_pi[1]["monthly_pi_derived"] is False
 
     parsed_regular_wins = parse_tax_or_mortgage_text(
         "Loan Number: 123459999\n"
@@ -5471,3 +5474,137 @@ def test_rocket_mortgage_statement_text_parsing() -> None:
     assert parsed_neg_escrow is not None
     assert parsed_neg_escrow[1]["monthly_escrow"] == -300.0
     assert parsed_neg_escrow[1]["monthly_pi"] is None
+
+
+_MTG_BASE = "Loan Number: 123459999\nPrincipal Balance: $100,000.00\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_pi", "expected_derived"),
+    [
+        # Total Monthly Payment alone never derives P&I (it can include fees / past-due amounts)
+        ("Total Monthly Payment: $1,250.00\nEscrow Payment: $300.00\n", None, False),
+        # Zero escrow (>= boundary) derives the full regular payment as P&I
+        ("Regular Monthly Payment: $1,000.00\nEscrow Payment: $0.00\n", 1000.0, True),
+        # Missing escrow never derives P&I
+        ("Regular Monthly Payment: $1,000.00\nInterest Rate: 5.00%\n", None, False),
+        # New/Revised Regular Monthly Payment from an escrow analysis is never paired with current escrow
+        ("New Regular Monthly Payment: $1,100.00\nEscrow Payment: $300.00\n", None, False),
+        ("Revised Regular Monthly Payment: $1,100.00\nEscrow Payment: $300.00\n", None, False),
+    ],
+)
+def test_mortgage_pdf_monthly_pi_derivation_guards(body: str, expected_pi: float | None, expected_derived: bool) -> None:
+    """`monthly_pi` derives only from Regular Monthly Payment minus a non-negative escrow, and is flagged as derived."""
+    from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import parse_tax_or_mortgage_text
+
+    parsed = parse_tax_or_mortgage_text(_MTG_BASE + body, parser_hint="mortgage_pdf")
+    assert parsed is not None
+    assert parsed[0] == "mortgage_pdf"
+    assert parsed[1]["monthly_pi"] == expected_pi
+    assert parsed[1]["monthly_pi_derived"] is expected_derived
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("Statement Date: 12/18/2026", "2026-12-18"),
+        ("Statement Date\n12/18/2026", "2026-12-18"),
+        ("Statement\nDate: 12/18/2026", "2026-12-18"),
+        ("Statement Date - 2026-12-18", "2026-12-18"),
+        ("Statement Date 12/18/2026", None),
+    ],
+)
+def test_mortgage_pdf_statement_date_layouts(label: str, expected: str | None) -> None:
+    """Statement Date accepts colon/dash separators, label-then-newline, and a label wrapped across lines."""
+    from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import parse_tax_or_mortgage_text
+
+    parsed = parse_tax_or_mortgage_text(f"{label}\n{_MTG_BASE}Interest Rate: 5.00%\n", parser_hint="mortgage_pdf")
+    assert parsed is not None
+    assert parsed[1]["statement_date"] == expected
+
+
+def test_parse_mortgage_pdf_keeps_stored_pi_and_servicer_over_inferred_values(tmp_path: Path) -> None:
+    """A derived P&I never overwrites a configured monthly_pi, and an inferred servicer never renames a mortgage."""
+    repo = LedgerRepository(tmp_path / "rocket_guard.db")
+    imports = tmp_path / "imports"
+    mtg_dir = imports / "manual" / "rocket_synth"
+    mtg_dir.mkdir(parents=True)
+    repo.upsert_property(
+        {
+            "id": "prop_synth",
+            "name": "100 Example Way",
+            "property_role": "self_managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 250000.0,
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_configured",
+            "property_id": "prop_synth",
+            "servicer": "Example Home Servicing",
+            "loan_suffix": "...9999",
+            "currency": "USD",
+            "principal_balance": 190000.0,
+            "interest_rate_pct": 5.5,
+            "monthly_pi": 950.0,
+            "monthly_escrow": 280.0,
+            "balance_as_of": "2026-01-01",
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_unset_pi",
+            "property_id": "prop_synth",
+            "servicer": "Example Second Servicing",
+            "loan_suffix": "...8888",
+            "currency": "USD",
+            "principal_balance": 90000.0,
+            "interest_rate_pct": 6.0,
+            "monthly_pi": 0.0,
+            "monthly_escrow": 0.0,
+            "balance_as_of": "2026-01-01",
+        }
+    )
+
+    def _statement(suffix: str, balance: str) -> list[str]:
+        return [
+            "Rocket Mortgage, LLC",
+            "Statement Date:",
+            "December 18, 2026",
+            f"Loan Number: XXXXX{suffix}",
+            f"Unpaid Principal Balance: ${balance}",
+            "Interest Rate: 5.50%",
+            "Escrow Payment: $300.00",
+            "Regular Monthly Payment: $1,000.00",
+        ]
+
+    pdf_a = mtg_dir / "2026-12_rocket_a.pdf"
+    pdf_a.write_bytes(build_minimal_pdf(_statement("9999", "180,000.00")))
+    pdf_b = mtg_dir / "2026-12_rocket_b.pdf"
+    pdf_b.write_bytes(build_minimal_pdf(_statement("8888", "85,000.00")))
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(pdf_a), "filename": pdf_a.name, "parser_hint": "mortgage_pdf"},
+            {"local_path": str(pdf_b), "filename": pdf_b.name, "parser_hint": "mortgage_pdf"},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 2
+
+    configured = repo.get_mortgage("mtg_configured")
+    assert configured is not None
+    assert configured["principal_balance"] == pytest.approx(180000.0)
+    assert configured["balance_as_of"] == "2026-12-18"
+    assert configured["monthly_pi"] == pytest.approx(950.0)
+    assert configured["monthly_escrow"] == pytest.approx(300.0)
+    assert configured["servicer"] == "Example Home Servicing"
+
+    unset_pi = repo.get_mortgage("mtg_unset_pi")
+    assert unset_pi is not None
+    assert unset_pi["principal_balance"] == pytest.approx(85000.0)
+    assert unset_pi["monthly_pi"] == pytest.approx(700.0)
+    assert unset_pi["servicer"] == "Example Second Servicing"
