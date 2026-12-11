@@ -49,6 +49,7 @@ interface Harness {
   callServerTool: ReturnType<typeof vi.fn>;
   onRefresh: ReturnType<typeof vi.fn>;
   setMode: (mode: 'demo' | 'live') => void;
+  unmount: () => void;
 }
 
 function renderTab(handler: ToolHandler, bridgeOverrides: Partial<HostBridge> = {}): Harness {
@@ -68,8 +69,14 @@ function renderTab(handler: ToolHandler, bridgeOverrides: Partial<HostBridge> = 
       onSwitchToLive={vi.fn(async () => {})}
     />
   );
-  const { rerender } = render(tab(connectionsFor()));
-  return { bridge, callServerTool, onRefresh, setMode: (mode) => rerender(tab(connectionsFor(mode))) };
+  const { rerender, unmount } = render(tab(connectionsFor()));
+  return {
+    bridge,
+    callServerTool,
+    onRefresh,
+    setMode: (mode) => rerender(tab(connectionsFor(mode))),
+    unmount,
+  };
 }
 
 function rhCalls(h: Harness, tool: string): unknown[][] {
@@ -102,26 +109,40 @@ const LINK = {
 };
 
 describe('ConnectionsTab Robinhood OAuth panel', () => {
-  it('opens with the trimmed configured redirect or the default, names the institution, and focuses the heading', async () => {
-    renderTab(async () => ({}));
+  it('opens with the trimmed configured redirect or the default, clears prior link/callback on switch, and focuses the heading', async () => {
+    renderTab(async (name) => (name === 'app_robinhood_start_auth' ? LINK : {}));
     let panel = openPanel('Configured Robinhood');
     expect(within(panel).getByLabelText('Robinhood OAuth Redirect URL')).toHaveValue('http://127.0.0.1:9900/cb');
     const heading = within(panel).getByRole('heading', { level: 4 });
     expect(heading).toHaveTextContent('Robinhood Official MCP OAuth (Read-Only): Configured Robinhood (synthetic_rh_cfg)');
     await waitFor(() => expect(document.activeElement).toBe(heading));
 
+    // Populate Step 1 link data and a callback draft before switching directly to another institution
+    await act(async () => {
+      fireEvent.submit(startForm(panel));
+    });
+    expect(within(panel).getByLabelText('Robinhood Authorization URL')).toHaveValue(LINK.auth_url);
+    fireEvent.change(within(panel).getByLabelText('Robinhood OAuth Callback URL'), {
+      target: { value: 'http://127.0.0.1:9900/cb?code=stale&state=s1' },
+    });
+
     panel = openPanel('Synthetic Robinhood');
     expect(within(panel).getByLabelText('Robinhood OAuth Redirect URL')).toHaveValue(DEFAULT_REDIRECT);
     expect(within(panel).getByRole('heading', { level: 4 })).toHaveTextContent('Synthetic Robinhood (synthetic_rh)');
     expect(within(panel).queryByLabelText('Robinhood Authorization URL')).not.toBeInTheDocument();
+    expect(within(panel).getByLabelText('Robinhood OAuth Callback URL')).toHaveValue('');
+    expect(within(panel).queryByText(/link ready/)).not.toBeInTheDocument();
   });
 
-  it('Step 1 sends the trimmed redirect, shows busy state, ignores a second submit, then shows the link', async () => {
+  it('Step 1 sends the trimmed redirect, shows busy state, ignores a second submit, then shows the link and clears a pasted callback', async () => {
     const start = deferred<Record<string, unknown>>();
     const h = renderTab(async (name) => (name === 'app_robinhood_start_auth' ? start.promise : {}));
     const panel = openPanel();
     fireEvent.change(within(panel).getByLabelText('Robinhood OAuth Redirect URL'), {
       target: { value: '  http://localhost:9000/cb  ' },
+    });
+    fireEvent.change(within(panel).getByLabelText('Robinhood OAuth Callback URL'), {
+      target: { value: 'http://localhost:8766/callback?code=old&state=old' },
     });
 
     fireEvent.click(within(panel).getByRole('button', { name: '1. Generate Robinhood Login Link' }));
@@ -143,6 +164,7 @@ describe('ConnectionsTab Robinhood OAuth panel', () => {
     expect(status.closest('[role="status"]')).not.toBeNull();
     expect(within(panel).getByLabelText('Robinhood OAuth Redirect URL')).toHaveValue('http://localhost:9001/cb');
     expect(within(panel).getByLabelText('Robinhood Authorization URL')).toHaveValue(LINK.auth_url);
+    expect(within(panel).getByLabelText('Robinhood OAuth Callback URL')).toHaveValue('');
     expect(panel).toHaveTextContent('http://localhost:9001/cb?code=...&state=...');
     expect(within(panel).getByRole('button', { name: '1. Generate Robinhood Login Link' })).not.toBeDisabled();
     expect(panel).not.toHaveAttribute('aria-busy');
@@ -315,20 +337,121 @@ describe('ConnectionsTab Robinhood OAuth panel', () => {
     expect(h.onRefresh).not.toHaveBeenCalled();
   });
 
-  it('a data-mode change closes the panel and drops a pending Step 1', async () => {
-    const start = deferred<Record<string, unknown>>();
-    const h = renderTab(async (name) => (name === 'app_robinhood_start_auth' ? start.promise : {}));
+  it('a data-mode change closes the panel and drops a pending Step 2 without refreshing or posting feedback', async () => {
+    const complete = deferred<Record<string, unknown>>();
+    const h = renderTab(async (name) => (name === 'app_robinhood_complete_auth' ? complete.promise : {}));
     const panel = openPanel();
-    fireEvent.submit(startForm(panel));
+    fireEvent.change(within(panel).getByLabelText('Robinhood OAuth Callback URL'), {
+      target: { value: 'http://localhost:8766/callback?code=c5&state=s5' },
+    });
+    fireEvent.submit(completeForm(panel));
 
     act(() => h.setMode('demo'));
     expect(queryPanel()).not.toBeInTheDocument();
     await act(async () => {
-      start.resolve(LINK);
+      complete.resolve({ status: 'authorized', has_refresh_token: true });
     });
-    const reopened = openPanel();
-    expect(within(reopened).queryByLabelText('Robinhood Authorization URL')).not.toBeInTheDocument();
-    expect(within(reopened).getByRole('button', { name: '1. Generate Robinhood Login Link' })).not.toBeDisabled();
+    expect(queryPanel()).not.toBeInTheDocument();
+    expect(screen.queryByText(/Authorized 'Synthetic Robinhood'/)).not.toBeInTheDocument();
+    expect(h.onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('drops a pending Step 2 completion if ConnectionsTab unmounts before it settles', async () => {
+    const complete = deferred<Record<string, unknown>>();
+    const h = renderTab(async (name) => (name === 'app_robinhood_complete_auth' ? complete.promise : {}));
+    const panel = openPanel();
+    fireEvent.change(within(panel).getByLabelText('Robinhood OAuth Callback URL'), {
+      target: { value: 'http://localhost:8766/callback?code=c6&state=s6' },
+    });
+    fireEvent.submit(completeForm(panel));
+
+    h.unmount();
+    await act(async () => {
+      complete.resolve({ status: 'authorized', has_refresh_token: true });
+    });
+    expect(h.onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('Step 2 clears a prior error while pending, and a stale Step 1 rejection does not clear a newer Step 1 busy state', async () => {
+    const firstStart = deferred<Record<string, unknown>>();
+    const secondStart = deferred<Record<string, unknown>>();
+    const secondComplete = deferred<Record<string, unknown>>();
+    let startCalls = 0;
+    let completeCalls = 0;
+    renderTab(async (name) => {
+      if (name === 'app_robinhood_start_auth') {
+        startCalls += 1;
+        return startCalls === 1 ? firstStart.promise : secondStart.promise;
+      }
+      if (name === 'app_robinhood_complete_auth') {
+        completeCalls += 1;
+        if (completeCalls === 1) throw new Error('temporary exchange failure');
+        return secondComplete.promise;
+      }
+      return {};
+    });
+
+    // Stale Step 1 rejection + finally must not surface an alert or clear a newer in-flight Step 1
+    let panel = openPanel();
+    fireEvent.submit(startForm(panel));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close Robinhood authorization panel' }));
+    panel = openPanel();
+    fireEvent.submit(startForm(panel));
+    expect(within(panel).getByRole('button', { name: 'Registering & Generating...' })).toBeDisabled();
+
+    await act(async () => {
+      firstStart.reject(new Error('stale DCR error'));
+    });
+    expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'Registering & Generating...' })).toBeDisabled();
+    expect(panel).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => {
+      secondStart.resolve(LINK);
+    });
+    expect(within(panel).getByRole('button', { name: '1. Generate Robinhood Login Link' })).not.toBeDisabled();
+
+    // A new Step 2 submission clears an earlier Step 2 error while in flight
+    fireEvent.change(within(panel).getByLabelText('Robinhood OAuth Callback URL'), {
+      target: { value: 'http://localhost:8766/callback?code=c7&state=s7' },
+    });
+    await act(async () => {
+      fireEvent.submit(completeForm(panel));
+    });
+    expect(within(panel).getByRole('alert')).toHaveTextContent(
+      'Could not complete Robinhood authorization: temporary exchange failure',
+    );
+    fireEvent.submit(completeForm(panel));
+    expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'Exchanging Tokens...' })).toBeDisabled();
+
+    await act(async () => {
+      secondComplete.resolve({ status: 'authorized', has_refresh_token: false });
+    });
+    expect(queryPanel()).not.toBeInTheDocument();
+  });
+
+  it('closes the panel when editing an institution or when an in-flight delete removes its target institution', async () => {
+    const del = deferred<Record<string, unknown>>();
+    renderTab(async (name) => (name === 'app_delete_institution' ? del.promise : {}));
+
+    // Clicking Edit closes an open Robinhood panel
+    openPanel();
+    expect(queryPanel()).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Synthetic Robinhood' }));
+    expect(queryPanel()).not.toBeInTheDocument();
+
+    // Start deleting Synthetic Robinhood, reopen Robinhood OAuth while delete is in flight, then resolve delete
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Synthetic Robinhood' }));
+    const deleteRegion = screen.getByRole('region', { name: 'Confirm Institution Deletion' });
+    fireEvent.click(within(deleteRegion).getByRole('button', { name: 'Confirm Delete' }));
+    openPanel('Synthetic Robinhood');
+    expect(queryPanel()).toBeInTheDocument();
+
+    await act(async () => {
+      del.resolve({ status: 'deleted', deleted_accounts: 0, warnings: [] });
+    });
+    expect(queryPanel()).not.toBeInTheDocument();
   });
 
   it.each([

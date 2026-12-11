@@ -4,12 +4,12 @@
  * when this one opens (and resets this one when they open), so `openRobinhoodAuthPanel` only
  * sets Robinhood's own state.
  */
-import React, { useRef, useState, type RefObject } from 'react';
+import React, { useCallback, useRef, useState, type RefObject } from 'react';
 import { errMsg } from '../../lib/format';
 import type { HostBridge, InstitutionItem } from '../../types';
 import type { ConnectionsFeedback } from './types';
 
-interface UseRobinhoodAuthOptions {
+export interface UseRobinhoodAuthOptions {
   bridge: HostBridge;
   mountedRef: RefObject<boolean>;
   /** ConnectionsTab's top-level feedback banner, used for the final success message. */
@@ -38,11 +38,11 @@ export function useRobinhoodAuth({ bridge, mountedRef, setFeedback, feedbackRef,
     safety_reminder: string;
   } | null>(null);
   const [rhCallbackInput, setRhCallbackInput] = useState('');
-  const [rhAuthFeedback, setRhAuthFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
+  const [rhAuthFeedback, setRhAuthFeedback] = useState<ConnectionsFeedback | null>(null);
   const rhAuthPanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const rhAuthTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const resetRobinhoodAuthState = () => {
+  const resetRobinhoodAuthState = useCallback(() => {
     rhAuthTargetIdRef.current = null;
     rhAuthStartSeqRef.current += 1;
     rhAuthCompleteSeqRef.current += 1;
@@ -56,10 +56,10 @@ export function useRobinhoodAuth({ bridge, mountedRef, setFeedback, feedbackRef,
     setRhCallbackInput('');
     setRhAuthFeedback(null);
     rhAuthTriggerRef.current = null;
-  };
+  }, []);
 
   /** Robinhood's half of opening the panel; ConnectionsTab closes the other panels and focuses the heading. */
-  const openRobinhoodAuthPanel = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
+  const openRobinhoodAuthPanel = useCallback((inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
     const cfg = inst.config || {};
     const defaultRedirect = String(cfg.redirect_url || '').trim() || 'http://localhost:8766/callback';
     rhAuthTriggerRef.current = triggerEl;
@@ -76,15 +76,15 @@ export function useRobinhoodAuth({ bridge, mountedRef, setFeedback, feedbackRef,
     setRhAuthLinkData(null);
     setRhCallbackInput('');
     setRhAuthFeedback(null);
-  };
+  }, []);
 
-  const closeRobinhoodAuth = () => {
+  const closeRobinhoodAuth = useCallback(() => {
     const triggerToRestore = rhAuthTriggerRef.current;
     resetRobinhoodAuthState();
     queueMicrotask(() => {
       triggerToRestore?.focus();
     });
-  };
+  }, [resetRobinhoodAuthState]);
 
   const handleStartRobinhoodAuth = async (e: React.FormEvent) => {
     e.preventDefault();

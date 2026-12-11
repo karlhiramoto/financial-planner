@@ -356,7 +356,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     driveSyncSeqRef.current += 1;
     driveSyncPendingRef.current = false;
     setDriveSyncPending(false);
-  }, [connections?.data_mode]);
+  }, [connections?.data_mode, resetRobinhoodAuthState]);
 
   const activeSyncHelperInst = useMemo(() => {
     if (!syncHelperTarget || !connections) return null;
