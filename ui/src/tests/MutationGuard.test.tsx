@@ -165,16 +165,39 @@ interface Harness {
   callServerTool: ReturnType<typeof vi.fn>;
   fetches: DashboardFetch[];
   pending: Array<ReturnType<typeof deferred<Record<string, unknown>>>>;
+  pendingFetches: Array<ReturnType<typeof deferred<Record<string, unknown>>>>;
+  unmount: () => void;
 }
 
 function fetchCount(h: Harness, tab: string, currency?: string): number {
   return h.fetches.filter((f) => f.tab === tab && (currency === undefined || f.currency === currency)).length;
 }
 
-function renderOn(c: MutationCase): Harness {
+function assertHandlerReturn(c: MutationCase, resolved: unknown, rawResponse: Record<string, unknown>): void {
+  if (c.label === 'handleRealEstateMutation') {
+    expect(resolved).toBe(rawResponse);
+  } else if (c.label === 'handleSetTickerCategory') {
+    expect(resolved).toMatchObject({ normalized_ticker: 'VTI', category: 'US Equity', holdings_updated: 0 });
+  } else if (c.label === 'handleImportTickerCategories') {
+    expect(resolved).toMatchObject({
+      imported_count: 0,
+      holdings_updated: 0,
+      skipped_rows: 0,
+      warnings: [],
+      reclassified_count: 0,
+    });
+  } else if (c.label === 'handleReclassifyHoldings') {
+    expect(resolved).toMatchObject({ updated_count: 0, unchanged_count: 0, locked_count: 0, changes: [] });
+  } else {
+    expect(resolved).toBeUndefined();
+  }
+}
+
+function renderOn(c: MutationCase, options: { deferFetches?: boolean } = {}): Harness {
   stubs.props = {};
   const fetches: DashboardFetch[] = [];
   const pending: Harness['pending'] = [];
+  const pendingFetches: Harness['pendingFetches'] = [];
   let mode: 'demo' | 'live' = 'live';
   const callServerTool = vi.fn(async (name: string, args: Record<string, unknown> = {}) => {
     if (name === c.tool) {
@@ -190,6 +213,11 @@ function renderOn(c: MutationCase): Harness {
       const tab = String(args.tab);
       const filters = args.filters as { period?: string } | undefined;
       fetches.push({ tab, currency: args.currency, period: filters?.period });
+      if (options.deferFetches) {
+        const d = deferred<Record<string, unknown>>();
+        pendingFetches.push(d);
+        return d.promise;
+      }
       const marker = `fetch:${tab}:${String(args.currency)}:${fetches.length}`;
       const base = { tab, currency: args.currency, data_mode: mode, ...currentServerFields() };
       if (tab === 'connections') return { ...base, connections: makeConnections({ data_mode: mode }) };
@@ -201,7 +229,7 @@ function renderOn(c: MutationCase): Harness {
     return {};
   });
 
-  render(
+  const { unmount } = render(
     <App
       testBridge={makeBridge({ callServerTool })}
       initialState={{
@@ -213,7 +241,7 @@ function renderOn(c: MutationCase): Harness {
       }}
     />,
   );
-  return { callServerTool, fetches, pending };
+  return { callServerTool, fetches, pending, pendingFetches, unmount };
 }
 
 /** Calls the handler and waits for its server call; `done` settles when the handler returns. */
@@ -242,35 +270,75 @@ async function selectTab(name: RegExp): Promise<void> {
 }
 
 describe.each(MUTATION_CASES)('App mutation guard: $label', (c) => {
-  it('sends the display currency and applies a current response without refetching', async () => {
+  it('sends the expected request arguments and applies a current response without refetching', async () => {
     const h = renderOn(c);
     const { done: result } = await startMutation(c, h);
     const args = h.callServerTool.mock.calls.find(([n]) => n === c.tool)?.[1] as Record<string, unknown>;
     if (c.tool === 'app_save_profile_settings') {
       expect(args.section).toBe('allocation_targets');
+      expect(args.payload).toMatchObject({
+        targets: expect.any(Array),
+        allocation_filters: { contribution_usd: 0, mode: 'cash_only' },
+      });
     } else {
       expect(args.currency).toBe('USD');
     }
     if (c.tab === 'real_estate') expect(args.period).toBe('TTM');
 
     const fetchesBefore = h.fetches.length;
+    const rawResponse = { [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'mutation') };
+    let resolved: unknown;
     await act(async () => {
-      h.pending[0].resolve({ [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'mutation') });
+      h.pending[0].resolve(rawResponse);
+      resolved = await result;
+    });
+    await settle();
+    assertHandlerReturn(c, resolved, rawResponse);
+    expect(shownMarker(c.tab)).toBe('mutation');
+    expect(h.fetches.length).toBe(fetchesBefore);
+  });
+
+  it('cancels an in-flight manual refresh before starting the mutation', async () => {
+    const h = renderOn(c, { deferFetches: true });
+    fireEvent.click(screen.getByRole('button', { name: /^Refresh .* data$/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Refreshing .* data$/ })).toHaveAttribute('aria-busy', 'true');
+      expect(h.pendingFetches).toHaveLength(1);
+    });
+
+    const { done: result } = await startMutation(c, h);
+    expect(screen.getByRole('button', { name: /^Refresh .* data$/ })).toHaveAttribute('aria-busy', 'false');
+
+    const rawResponse = { [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'mutation') };
+    await act(async () => {
+      h.pending[0].resolve(rawResponse);
       await result;
+    });
+    await act(async () => {
+      h.pendingFetches[0].resolve({
+        tab: c.tab,
+        currency: 'USD',
+        data_mode: 'live',
+        ...currentServerFields(),
+        [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'superseded-refresh'),
+      });
     });
     await settle();
     expect(shownMarker(c.tab)).toBe('mutation');
-    expect(h.fetches.length).toBe(fetchesBefore);
+    expect(screen.getByRole('button', { name: /^Refresh .* data$/ })).toHaveAttribute('aria-busy', 'false');
   });
 
   it('refetches the active tab when a current response omits its payload', async () => {
     const h = renderOn(c);
     const { done: result } = await startMutation(c, h);
     const before = fetchCount(h, c.tab, 'USD');
+    const rawResponse: Record<string, unknown> = {};
+    let resolved: unknown;
     await act(async () => {
-      h.pending[0].resolve({});
-      await result;
+      h.pending[0].resolve(rawResponse);
+      resolved = await result;
     });
+    assertHandlerReturn(c, resolved, rawResponse);
     await waitFor(() => expect(fetchCount(h, c.tab, 'USD')).toBe(before + 1));
     expect(shownMarker(c.tab)).toMatch(/^fetch:/);
   });
@@ -281,10 +349,13 @@ describe.each(MUTATION_CASES)('App mutation guard: $label', (c) => {
     fireEvent.click(screen.getByRole('button', { name: /^EUR/ }));
     await waitFor(() => expect(fetchCount(h, c.tab, 'EUR')).toBe(1));
 
+    const rawResponse = { [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'stale') };
+    let resolved: unknown;
     await act(async () => {
-      h.pending[0].resolve({ [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'stale') });
-      await result;
+      h.pending[0].resolve(rawResponse);
+      resolved = await result;
     });
+    assertHandlerReturn(c, resolved, rawResponse);
     await waitFor(() => expect(fetchCount(h, c.tab, 'EUR')).toBe(2));
     expect(shownMarker(c.tab)).toMatch(/^fetch:.*:EUR:/);
   });
@@ -301,10 +372,13 @@ describe.each(MUTATION_CASES)('App mutation guard: $label', (c) => {
     expect(shownMarker(c.tab)).toBe('second');
 
     const before = fetchCount(h, c.tab, 'USD');
+    const rawResponse = { [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'first') };
+    let resolved: unknown;
     await act(async () => {
-      h.pending[0].resolve({ [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'first') });
-      await first;
+      h.pending[0].resolve(rawResponse);
+      resolved = await first;
     });
+    assertHandlerReturn(c, resolved, rawResponse);
     await waitFor(() => expect(fetchCount(h, c.tab, 'USD')).toBe(before + 1));
     expect(shownMarker(c.tab)).toMatch(/^fetch:/);
   });
@@ -320,12 +394,33 @@ describe.each(MUTATION_CASES)('App mutation guard: $label', (c) => {
     const shown = shownMarker(c.tab);
     const before = h.fetches.length;
 
+    const rawResponse = { [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'dropped') };
+    let resolved: unknown;
     await act(async () => {
-      h.pending[0].resolve({ [TAB_DATA[c.tab].key]: tabPayload(c.tab, 'dropped') });
-      await result;
+      h.pending[0].resolve(rawResponse);
+      resolved = await result;
     });
     await settle();
+    assertHandlerReturn(c, resolved, rawResponse);
     expect(shownMarker(c.tab)).toBe(shown);
+    expect(h.fetches.length).toBe(before);
+  });
+
+  it('drops a response that resolves after unmount without refetching', async () => {
+    const h = renderOn(c);
+    const { done: result } = await startMutation(c, h);
+    const before = h.fetches.length;
+    h.unmount();
+
+    // Missing payload would trigger a fallback refetch if !mountedRef.current were omitted.
+    const rawResponse: Record<string, unknown> = {};
+    let resolved: unknown;
+    await act(async () => {
+      h.pending[0].resolve(rawResponse);
+      resolved = await result;
+    });
+    await settle();
+    assertHandlerReturn(c, resolved, rawResponse);
     expect(h.fetches.length).toBe(before);
   });
 });
