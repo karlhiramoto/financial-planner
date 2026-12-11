@@ -144,6 +144,20 @@ interface StaleServerNoticeState {
   missingTool?: string;
 }
 
+/** What a mutation handler captured before its server call; see `beginMutation`. */
+interface MutationToken {
+  startMode: 'demo' | 'live';
+  reqCurrency: CurrencyCode;
+  seq: number;
+}
+
+/**
+ * How to treat a mutation response: `dropped` (unmounted or the data mode changed: ignore it),
+ * `stale` (a newer request, currency or extra condition superseded it: refetch instead), or
+ * `current` (apply it).
+ */
+type MutationOutcome = 'dropped' | 'stale' | 'current';
+
 export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [activeTab, setActiveTab] = useState<TabId>(initialState?.active_tab || 'overview');
   const [currency, setCurrency] = useState<CurrencyCode>(initialState?.currency || 'USD');
@@ -411,6 +425,40 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     isRefreshingRef.current = false;
     if (mountedRef.current) {
       setIsRefreshing(false);
+    }
+  }, []);
+
+  /**
+   * Shared start of every dashboard mutation handler: throws `unavailableMessage` unless the host
+   * is connected with server tools, then claims a new request sequence, cancels any manual
+   * refresh, and returns the mode/currency/sequence snapshot `mutationOutcome` checks later.
+   */
+  const beginMutation = useCallback(
+    (unavailableMessage: string, currencyOverride?: CurrencyCode): MutationToken => {
+      if (!connectedRef.current || !serverToolsAvailableRef.current) {
+        throw new Error(unavailableMessage);
+      }
+      const startMode = dataModeRef.current;
+      const reqCurrency = currencyOverride ?? currencyRef.current;
+      const seq = ++requestSeqRef.current;
+      clearManualRefresh();
+      return { startMode, reqCurrency, seq };
+    },
+    [clearManualRefresh],
+  );
+
+  const mutationOutcome = useCallback((token: MutationToken, extraStale = false): MutationOutcome => {
+    if (!mountedRef.current || dataModeRef.current !== token.startMode) return 'dropped';
+    if (token.seq !== requestSeqRef.current || currencyRef.current !== token.reqCurrency || extraStale) {
+      return 'stale';
+    }
+    return 'current';
+  }, []);
+
+  /** After a stale mutation response, reload the active tab if it shows data the mutation touched. */
+  const refetchActiveTabIf = useCallback((tabs: readonly TabId[]) => {
+    if (tabs.includes(activeTabRef.current)) {
+      void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
     }
   }, []);
 
@@ -980,17 +1028,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const handleUpdateAccount = useCallback(
     async (req: AccountUpdateRequest) => {
-      if (!connectedRef.current || !serverToolsAvailableRef.current) {
-        throw new Error('Account editing is unavailable because host server tools are disabled.');
-      }
-      const startMode = dataModeRef.current;
-      const reqCurrency = req.currency ?? currencyRef.current;
-      const seq = ++requestSeqRef.current;
-      clearManualRefresh();
+      const token = beginMutation(
+        'Account editing is unavailable because host server tools are disabled.',
+        req.currency,
+      );
 
       const args: Record<string, unknown> = {
         account_id: req.account_id,
-        currency: reqCurrency,
+        currency: token.reqCurrency,
       };
       if (req.display_name !== undefined) args.display_name = req.display_name;
       if (req.account_type !== undefined) args.account_type = req.account_type;
@@ -1000,11 +1045,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (req.reset_overrides !== undefined) args.reset_overrides = req.reset_overrides;
 
       const res = await bridge.callServerTool('app_update_account', args);
-      if (!mountedRef.current || dataModeRef.current !== startMode) return;
-      if (seq !== requestSeqRef.current || currencyRef.current !== reqCurrency) {
-        if (activeTabRef.current === 'accounts' || activeTabRef.current === 'overview') {
-          void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
-        }
+      const outcome = mutationOutcome(token);
+      if (outcome === 'dropped') return;
+      if (outcome === 'stale') {
+        refetchActiveTabIf(['accounts', 'overview']);
         return;
       }
 
@@ -1020,34 +1064,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         await fetchTabStateRef.current('accounts', currencyRef.current);
       }
     },
-    [bridge, clearManualRefresh],
+    [bridge, beginMutation, mutationOutcome, refetchActiveTabIf],
   );
 
   const handleRealEstateMutation = useCallback(
     async (toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      if (!connectedRef.current || !serverToolsAvailableRef.current) {
-        throw new Error('Real estate editing is unavailable because host server tools are disabled.');
-      }
-      const startMode = dataModeRef.current;
-      const reqCurrency = currencyRef.current;
+      const token = beginMutation('Real estate editing is unavailable because host server tools are disabled.');
       const reqPeriod = realEstatePeriodRef.current;
-      const seq = ++requestSeqRef.current;
-      clearManualRefresh();
 
       const res = await bridge.callServerTool(toolName, {
         ...args,
-        currency: reqCurrency,
+        currency: token.reqCurrency,
         period: reqPeriod,
       });
-      if (!mountedRef.current || dataModeRef.current !== startMode) return res;
-      if (
-        seq !== requestSeqRef.current ||
-        currencyRef.current !== reqCurrency ||
-        realEstatePeriodRef.current !== reqPeriod
-      ) {
-        if (activeTabRef.current === 'real_estate' || activeTabRef.current === 'overview') {
-          void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
-        }
+      const outcome = mutationOutcome(token, realEstatePeriodRef.current !== reqPeriod);
+      if (outcome === 'dropped') return res;
+      if (outcome === 'stale') {
+        refetchActiveTabIf(['real_estate', 'overview']);
         return res;
       }
 
@@ -1069,21 +1102,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
       return res;
     },
-    [bridge, clearManualRefresh],
+    [bridge, beginMutation, mutationOutcome, refetchActiveTabIf],
   );
 
   const applyCategoryMutationResponse = useCallback(
-    async (
-      res: Record<string, unknown>,
-      startMode: 'demo' | 'live',
-      seq: number,
-      reqCurrency: CurrencyCode,
-    ) => {
-      if (!mountedRef.current || dataModeRef.current !== startMode) return;
-      if (seq !== requestSeqRef.current || currencyRef.current !== reqCurrency) {
-        if (activeTabRef.current === 'accounts' || activeTabRef.current === 'allocation') {
-          void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
-        }
+    async (res: Record<string, unknown>, token: MutationToken) => {
+      const outcome = mutationOutcome(token);
+      if (outcome === 'dropped') return;
+      if (outcome === 'stale') {
+        refetchActiveTabIf(['accounts', 'allocation']);
         return;
       }
 
@@ -1123,29 +1150,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         await fetchTabStateRef.current('allocation', currencyRef.current);
       }
     },
-    [],
+    [mutationOutcome, refetchActiveTabIf],
   );
 
   const handleSetTickerCategory = useCallback(
     async (req: SetTickerCategoryRequest): Promise<SetTickerCategoryResult> => {
-      if (!connectedRef.current || !serverToolsAvailableRef.current) {
-        throw new Error('Category editing is unavailable because host server tools are disabled.');
-      }
-      const startMode = dataModeRef.current;
-      const reqCurrency = currencyRef.current;
-      const seq = ++requestSeqRef.current;
-      clearManualRefresh();
+      const token = beginMutation('Category editing is unavailable because host server tools are disabled.');
 
       const args: Record<string, unknown> = {
         ticker: req.ticker,
-        currency: reqCurrency,
+        currency: token.reqCurrency,
         allocation_filters: { ...allocationFiltersRef.current },
       };
       if (req.category !== undefined) args.category = req.category;
       if (req.reset_to_auto !== undefined) args.reset_to_auto = req.reset_to_auto;
 
       const res = await bridge.callServerTool('app_set_ticker_category', args);
-      await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+      await applyCategoryMutationResponse(res, token);
 
       const mapping = isPlainObject(res.mapping) ? res.mapping : {};
       return {
@@ -1159,29 +1180,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         holdings_updated: typeof mapping.holdings_updated === 'number' ? mapping.holdings_updated : 0,
       };
     },
-    [bridge, clearManualRefresh, applyCategoryMutationResponse],
+    [bridge, beginMutation, applyCategoryMutationResponse],
   );
 
   const handleImportTickerCategories = useCallback(
     async (req: ImportTickerCategoriesRequest): Promise<ImportTickerCategoriesResult> => {
-      if (!connectedRef.current || !serverToolsAvailableRef.current) {
-        throw new Error('Category import is unavailable because host server tools are disabled.');
-      }
-      const startMode = dataModeRef.current;
-      const reqCurrency = currencyRef.current;
-      const seq = ++requestSeqRef.current;
-      clearManualRefresh();
+      const token = beginMutation('Category import is unavailable because host server tools are disabled.');
 
       const args: Record<string, unknown> = {
         apply_auto_reclassify: Boolean(req.apply_auto_reclassify),
-        currency: reqCurrency,
+        currency: token.reqCurrency,
         allocation_filters: { ...allocationFiltersRef.current },
       };
       if (req.mappings !== undefined) args.mappings = req.mappings;
       if (req.raw_text !== undefined) args.raw_text = req.raw_text;
 
       const res = await bridge.callServerTool('app_import_ticker_categories', args);
-      await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+      await applyCategoryMutationResponse(res, token);
 
       return {
         imported_count: typeof res.imported_count === 'number' ? res.imported_count : 0,
@@ -1191,23 +1206,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         reclassified_count: typeof res.reclassified_count === 'number' ? res.reclassified_count : 0,
       };
     },
-    [bridge, clearManualRefresh, applyCategoryMutationResponse],
+    [bridge, beginMutation, applyCategoryMutationResponse],
   );
 
   const handleReclassifyHoldings = useCallback(async (): Promise<ReclassifyHoldingsResult> => {
-    if (!connectedRef.current || !serverToolsAvailableRef.current) {
-      throw new Error('Auto-categorize is unavailable because host server tools are disabled.');
-    }
-    const startMode = dataModeRef.current;
-    const reqCurrency = currencyRef.current;
-    const seq = ++requestSeqRef.current;
-    clearManualRefresh();
+    const token = beginMutation('Auto-categorize is unavailable because host server tools are disabled.');
 
     const res = await bridge.callServerTool('app_reclassify_holdings', {
-      currency: reqCurrency,
+      currency: token.reqCurrency,
       allocation_filters: { ...allocationFiltersRef.current },
     });
-    await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+    await applyCategoryMutationResponse(res, token);
 
     return {
       updated_count: typeof res.updated_count === 'number' ? res.updated_count : 0,
@@ -1217,17 +1226,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         ? res.changes.filter((c): c is Record<string, unknown> => isPlainObject(c))
         : [],
     };
-  }, [bridge, clearManualRefresh, applyCategoryMutationResponse]);
+  }, [bridge, beginMutation, applyCategoryMutationResponse]);
 
   const handleSaveAllocationTargets = useCallback(
     async (targets: AllocationTargetInput[]): Promise<void> => {
-      if (!connectedRef.current || !serverToolsAvailableRef.current) {
-        throw new Error('Saving allocation targets is unavailable because host server tools are disabled.');
-      }
-      const startMode = dataModeRef.current;
-      const reqCurrency = currencyRef.current;
-      const seq = ++requestSeqRef.current;
-      clearManualRefresh();
+      const token = beginMutation('Saving allocation targets is unavailable because host server tools are disabled.');
 
       const res = await bridge.callServerTool('app_save_profile_settings', {
         section: 'allocation_targets',
@@ -1236,9 +1239,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           allocation_filters: { ...allocationFiltersRef.current },
         },
       });
-      await applyCategoryMutationResponse(res, startMode, seq, reqCurrency);
+      await applyCategoryMutationResponse(res, token);
     },
-    [bridge, clearManualRefresh, applyCategoryMutationResponse],
+    [bridge, beginMutation, applyCategoryMutationResponse],
   );
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
