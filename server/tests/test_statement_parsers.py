@@ -5434,8 +5434,12 @@ def test_browser_download_updates_portal_institution_sync_state(tmp_path: Path) 
     assert portal["last_synced_at"] is not None
     assert portal["last_sync_status"] == "ok"
 
-    # Non-browser_fallback institution must NOT have last_synced_at mutated even if passed as portal_id
-    pm_csv2 = pm_dir / "2026-10_owner_statement_100.csv"
+    # Non-browser_fallback institution must NOT have its sync state mutated when passed as portal_id.
+    # The file lives outside any portal folder so `_infer_portal_from_path` cannot fall back to
+    # `appfolio_synth`; the explicit `schwab_api` id must reach the `connector_type` guard.
+    other_dir = imports / "manual" / "schwab_api"
+    other_dir.mkdir(parents=True)
+    pm_csv2 = other_dir / "2026-10_owner_statement_100.csv"
     pm_csv2.write_text(
         "Month,Property,Gross Rent,Management Fee,Repairs,Owner Draw\n"
         "2026-10,456 Maple Ave,$1800.00,$144.00,$0.00,$1656.00\n",
@@ -5451,3 +5455,4 @@ def test_browser_download_updates_portal_institution_sync_state(tmp_path: Path) 
     schwab = repo.get_institution("schwab_api")
     assert schwab is not None
     assert schwab["last_synced_at"] is None
+    assert schwab["last_sync_status"] is None
