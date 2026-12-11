@@ -115,8 +115,18 @@ export function deferred<T = void>(): {
   return { promise, resolve, reject };
 }
 
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    Object.freeze(value);
+    for (const nested of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(nested);
+    }
+  }
+  return value;
+}
+
 /** Synthetic full-scope ZIP backup listed in the Connections tab's Backup & Restore card. */
-export const BACKUP_FILE: BackupFileSummary = {
+export const BACKUP_FILE: BackupFileSummary = deepFreeze({
   filename: 'synthetic_backup.zip',
   location: 'backups',
   path: '/tmp/fp/backups/synthetic_backup.zip',
@@ -128,10 +138,10 @@ export const BACKUP_FILE: BackupFileSummary = {
   source_data_mode: 'live',
   has_encrypted_credentials: false,
   is_pre_import_backup: false,
-};
+});
 
 /** `app_inspect_backup` result for `BACKUP_FILE`: compatible, no migrations, no credentials. */
-export const INSPECTION = {
+export const INSPECTION = deepFreeze({
   status: 'ok',
   source_kind: 'zip_backup',
   filename: BACKUP_FILE.filename,
@@ -167,4 +177,4 @@ export const INSPECTION = {
     action_required: 0,
   },
   warnings: [],
-};
+});

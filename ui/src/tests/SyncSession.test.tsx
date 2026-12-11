@@ -1,12 +1,15 @@
 /**
- * Characterization tests for App's sync session paths that SyncStatusDrawer.test.tsx does not
- * reach: a backup restore clearing (or keeping) the sync drawer, a full restore dropping a
- * still-running sync's late completion, and Dismiss falling back to the header Refresh button
- * once the Sync trigger has left the page.
+ * Characterization and unit tests for App's sync session and `useSyncSession`: backup restore
+ * interactions (clearing or keeping the sync drawer and dropping late completions), Dismiss
+ * falling back to the header Refresh button, and direct hook guards (disconnected / disabled
+ * server tools, unmount during in-flight sync, disabled/missing institutions, dismiss-while-
+ * running, and updated `setErrorBanner` callbacks).
  */
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { useSyncSession, type UseSyncSessionOptions } from '../hooks/useSyncSession';
+import type { ConnectionsPayload, CurrencyCode, TabId } from '../types';
 import {
   BACKUP_FILE,
   INSPECTION,
@@ -134,6 +137,7 @@ describe('App sync session', () => {
   it('a connections-only backup import keeps a completed sync drawer', async () => {
     const h = renderOnConnections();
     await runCompletedSync();
+    const fetchesBefore = h.fetchedTabs.length;
 
     await restoreBackup('connections_only');
     await waitFor(() => {
@@ -141,6 +145,7 @@ describe('App sync session', () => {
         'app_import_backup',
         expect.objectContaining({ import_mode: 'connections_only' }),
       );
+      expect(h.fetchedTabs.length).toBeGreaterThan(fetchesBefore);
     });
     expect(screen.getByTestId('sync-status-drawer')).toHaveAttribute('data-sync-phase', 'completed');
   });
@@ -156,6 +161,8 @@ describe('App sync session', () => {
     await restoreBackup('full');
     await waitFor(() => expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument());
     await waitFor(() => expect(h.fetchedTabs).toContain('connections'));
+    // Pending-request gate stays active while the superseded server call is still in flight.
+    expect(syncUsButton()).toBeDisabled();
     const fetchesBefore = h.fetchedTabs.length;
 
     await act(async () => {
@@ -181,6 +188,156 @@ describe('App sync session', () => {
     await waitFor(() => expect(screen.queryByTestId('sync-status-drawer')).not.toBeInTheDocument());
     await waitFor(() => {
       expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Refresh Overview data' }));
+    });
+  });
+});
+
+function makeHookOptions(
+  overrides: Partial<UseSyncSessionOptions> = {},
+): {
+  options: UseSyncSessionOptions;
+  callServerTool: ReturnType<typeof vi.fn>;
+  fetchTabState: ReturnType<typeof vi.fn>;
+  setErrorBanner: ReturnType<typeof vi.fn>;
+} {
+  const callServerTool = vi.fn(async () => SYNC_RESULT);
+  const fetchTabState = vi.fn(async () => {});
+  const setErrorBanner = vi.fn();
+  const conn: ConnectionsPayload = makeConnections({
+    institutions: [
+      makeInstitution({ id: 'syn_enabled', enabled: true, has_credentials: true }),
+      makeInstitution({ id: 'syn_disabled', enabled: false, has_credentials: true }),
+    ],
+  });
+  const options: UseSyncSessionOptions = {
+    bridge: makeBridge({ callServerTool }),
+    connections: conn,
+    mountedRef: { current: true },
+    connectedRef: { current: true },
+    serverToolsAvailableRef: { current: true },
+    dataModeRef: { current: 'live' },
+    currencyRef: { current: 'USD' as CurrencyCode },
+    currencyInitializedRef: { current: true },
+    activeTabRef: { current: 'connections' as TabId },
+    connectionsRef: { current: conn },
+    fetchTabStateRef: { current: fetchTabState },
+    refreshButtonRef: { current: null },
+    setErrorBanner,
+    ...overrides,
+  };
+  return { options, callServerTool, fetchTabState, setErrorBanner };
+}
+
+describe('useSyncSession hook guards', () => {
+  it('surfaces distinct unavailable error states when disconnected or server tools are disabled', async () => {
+    const disconnected = makeHookOptions({ connectedRef: { current: false } });
+    const h1 = renderHook((props: UseSyncSessionOptions) => useSyncSession(props), {
+      initialProps: disconnected.options,
+    });
+    await act(async () => {
+      await h1.result.current.handleRunCountrySync('US', false);
+    });
+    expect(disconnected.callServerTool).not.toHaveBeenCalled();
+    expect(h1.result.current.syncSession?.phase).toBe('error');
+    expect(h1.result.current.syncSession?.errorMessage).toBe(
+      'Sync unavailable: dashboard is not connected to the MCP host.',
+    );
+
+    const noTools = makeHookOptions({ serverToolsAvailableRef: { current: false } });
+    const h2 = renderHook((props: UseSyncSessionOptions) => useSyncSession(props), {
+      initialProps: noTools.options,
+    });
+    await act(async () => {
+      await h2.result.current.handleRunCountrySync('US', false);
+    });
+    expect(noTools.callServerTool).not.toHaveBeenCalled();
+    expect(h2.result.current.syncSession?.phase).toBe('error');
+    expect(h2.result.current.syncSession?.errorMessage).toBe(
+      'Sync unavailable: host server tools are disabled.',
+    );
+  });
+
+  it('ignores disabled or missing institutions in handleRunInstitutionSync and ignores Dismiss while running', async () => {
+    const syncDeferred = deferred<Record<string, unknown>>();
+    const setup = makeHookOptions({
+      bridge: makeBridge({ callServerTool: vi.fn(() => syncDeferred.promise) }),
+    });
+    const { result } = renderHook((props: UseSyncSessionOptions) => useSyncSession(props), {
+      initialProps: setup.options,
+    });
+
+    await act(async () => {
+      await result.current.handleRunInstitutionSync('syn_disabled', false);
+      await result.current.handleRunInstitutionSync('does_not_exist', false);
+    });
+    expect(result.current.syncSession).toBeNull();
+
+    let runPromise!: Promise<void>;
+    act(() => {
+      runPromise = result.current.handleRunInstitutionSync('syn_enabled', false);
+    });
+    expect(result.current.syncSession?.phase).toBe('running');
+
+    act(() => {
+      result.current.handleDismissSyncDrawer();
+    });
+    expect(result.current.syncSession?.phase).toBe('running');
+
+    await act(async () => {
+      syncDeferred.resolve(SYNC_RESULT);
+      await runPromise;
+    });
+    expect(result.current.syncSession?.phase).toBe('completed');
+  });
+
+  it('drops in-flight sync completion and rejection after unmount without refreshing', async () => {
+    for (const outcome of ['resolve', 'reject'] as const) {
+      const syncDeferred = deferred<Record<string, unknown>>();
+      const mountedRef = { current: true };
+      const setup = makeHookOptions({
+        mountedRef,
+        bridge: makeBridge({ callServerTool: vi.fn(() => syncDeferred.promise) }),
+      });
+      const { result, unmount } = renderHook((props: UseSyncSessionOptions) => useSyncSession(props), {
+        initialProps: setup.options,
+      });
+
+      let runPromise!: Promise<void>;
+      act(() => {
+        runPromise = result.current.handleRunCountrySync('US', false);
+      });
+      mountedRef.current = false;
+      unmount();
+
+      await act(async () => {
+        if (outcome === 'resolve') {
+          syncDeferred.resolve(SYNC_RESULT);
+        } else {
+          syncDeferred.reject(new Error('network lost'));
+        }
+        await runPromise;
+      });
+      expect(setup.fetchTabState).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reports invalid Browser Sync targets through the latest setErrorBanner callback across rerenders', async () => {
+    const firstBanner = vi.fn();
+    const secondBanner = vi.fn();
+    const setup = makeHookOptions({ setErrorBanner: firstBanner });
+    const { result, rerender } = renderHook((props: UseSyncSessionOptions) => useSyncSession(props), {
+      initialProps: setup.options,
+    });
+
+    rerender({ ...setup.options, setErrorBanner: secondBanner });
+
+    await act(async () => {
+      await result.current.handleDrawerBrowserSync('missing_inst');
+    });
+    expect(firstBanner).not.toHaveBeenCalled();
+    expect(secondBanner).toHaveBeenCalledWith({
+      message: 'Could not trigger browser sync: Institution is disabled or no longer configured for Browser Sync.',
+      source: 'action',
     });
   });
 });

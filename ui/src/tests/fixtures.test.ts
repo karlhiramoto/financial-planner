@@ -5,6 +5,8 @@ import {
   detectStaleServerPayload,
 } from '../App';
 import {
+  BACKUP_FILE,
+  INSPECTION,
   currentServerFields,
   dashboardStateResult,
   deferred,
@@ -97,5 +99,17 @@ describe('shared UI test fixtures', () => {
     const bad = deferred();
     bad.reject(new Error('nope'));
     await expect(bad.promise).rejects.toThrow('nope');
+  });
+
+  it('BACKUP_FILE and INSPECTION are deeply frozen synthetic backup fixtures', () => {
+    expect(Object.isFrozen(BACKUP_FILE)).toBe(true);
+    expect(Object.isFrozen(INSPECTION)).toBe(true);
+    expect(Object.isFrozen(INSPECTION.pending_migrations)).toBe(true);
+    expect(Object.isFrozen(INSPECTION.connections_preview)).toBe(true);
+    expect(Object.isFrozen(INSPECTION.connections_preview.institutions)).toBe(true);
+    expect(Object.isFrozen(INSPECTION.credential_setup_summary)).toBe(true);
+    expect(Object.isFrozen(INSPECTION.warnings)).toBe(true);
+    expect(BACKUP_FILE.filename).toBe('synthetic_backup.zip');
+    expect(INSPECTION.filename).toBe(BACKUP_FILE.filename);
   });
 });

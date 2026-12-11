@@ -74,7 +74,7 @@ export function useSyncSession({
       setBrowserSyncPendingId(null);
       setDrawerBrowserSyncNotice(null);
     }
-  }, []);
+  }, [mountedRef]);
 
   const executeSyncRequest = useCallback(
     async ({
@@ -220,7 +220,17 @@ export function useSyncSession({
         await fetchTabStateRef.current(activeTabRef.current, effectiveCcy);
       }
     },
-    [bridge],
+    [
+      bridge,
+      mountedRef,
+      connectedRef,
+      serverToolsAvailableRef,
+      dataModeRef,
+      currencyRef,
+      currencyInitializedRef,
+      activeTabRef,
+      fetchTabStateRef,
+    ],
   );
 
   const handleRunCountrySync = useCallback(
@@ -260,7 +270,7 @@ export function useSyncSession({
         triggerEl,
       });
     },
-    [executeSyncRequest],
+    [connectionsRef, executeSyncRequest],
   );
 
   const handleRunInstitutionSync = useCallback(
@@ -304,7 +314,7 @@ export function useSyncSession({
         triggerEl,
       });
     },
-    [executeSyncRequest],
+    [connectionsRef, executeSyncRequest],
   );
 
   const handleDismissSyncDrawer = useCallback(() => {
@@ -320,7 +330,7 @@ export function useSyncSession({
         refreshButtonRef.current?.focus();
       }
     });
-  }, []);
+  }, [refreshButtonRef]);
 
   const handleStartBrowserSync = useCallback(
     async (
@@ -366,7 +376,7 @@ export function useSyncSession({
         }
       }
     },
-    [bridge],
+    [bridge, connectionsRef, dataModeRef, mountedRef],
   );
 
   const handleDrawerBrowserSync = useCallback(
@@ -384,7 +394,7 @@ export function useSyncSession({
         });
       }
     },
-    [handleStartBrowserSync],
+    [handleStartBrowserSync, setErrorBanner],
   );
 
   const browserSyncEligibleIds = useMemo<ReadonlySet<string>>(() => {
