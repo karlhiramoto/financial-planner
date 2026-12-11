@@ -4217,79 +4217,6 @@ async def test_loop2_statement_parser_and_commit_hardening(tmp_path: Path) -> No
     assert parsed_mtg_text is not None
     assert parsed_mtg_text[1]["loan_suffix"] == "...4821"
 
-    parsed_rocket = parse_tax_or_mortgage_text(
-        "Rocket Mortgage, LLC\n"
-        "Statement date\n"
-        "12/02/2026\n"
-        "Loan Number: 123459999\n"
-        "Interest bearing principal balance: $100,000.00\n"
-        "Interest rate 5.500%\n"
-        "Escrow balance: $2,500.00\n"
-        "Escrow amount (taxes & insurance): $300.00\n"
-        "Regular monthly payment: $1,000.00\n",
-        filename="rocket_mortgage_stmt.pdf",
-        parser_hint="mortgage_pdf",
-    )
-    assert parsed_rocket is not None
-    assert parsed_rocket[0] == "mortgage_pdf"
-    assert parsed_rocket[1]["servicer"] == "Rocket Mortgage"
-    assert parsed_rocket[1]["statement_date"] == "2026-12-02"
-    assert parsed_rocket[1]["loan_suffix"] == "...9999"
-    assert parsed_rocket[1]["principal_balance"] == 100000.0
-    assert parsed_rocket[1]["interest_rate_pct"] == 5.5
-    assert parsed_rocket[1]["monthly_escrow"] == 300.0
-    assert parsed_rocket[1]["monthly_pi"] == 700.0
-    assert parsed_rocket[1]["escrow_balance"] == 2500.0
-
-    # Negative-match & precedence edge cases for Rocket/mortgage_pdf derivation:
-    # - Explicit Principal & Interest takes precedence over Regular - Escrow
-    # - Regular Monthly Payment takes precedence over fee-inflated Total Monthly Payment
-    # - Negative escrow or regular <= escrow does not derive bogus monthly_pi
-    # - 1099 mentioning Rocket Mortgage without Payer: is not attributed to Rocket Mortgage
-    parsed_explicit_pi = parse_tax_or_mortgage_text(
-        "Rocket Mortgage, LLC\n"
-        "Loan Number: 123459999\n"
-        "Principal Balance: $100,000.00\n"
-        "Principal & Interest: $650.00\n"
-        "Total Monthly Payment: $1,200.00\n"
-        "Regular Monthly Payment: $950.00\n"
-        "Escrow Payment: $300.00\n",
-        parser_hint="mortgage_pdf",
-    )
-    assert parsed_explicit_pi is not None
-    assert parsed_explicit_pi[1]["monthly_pi"] == 650.0
-
-    parsed_regular_wins = parse_tax_or_mortgage_text(
-        "Loan Number: 123459999\n"
-        "Principal Balance: $100,000.00\n"
-        "Total Monthly Payment: $1,250.00\n"
-        "Regular Monthly Payment: $1,000.00\n"
-        "Escrow Payment: $300.00\n",
-        parser_hint="mortgage_pdf",
-    )
-    assert parsed_regular_wins is not None
-    assert parsed_regular_wins[1]["monthly_pi"] == 700.0
-
-    parsed_bad_escrow = parse_tax_or_mortgage_text(
-        "Loan Number: 123459999\n"
-        "Principal Balance: $100,000.00\n"
-        "Regular Monthly Payment: $300.00\n"
-        "Escrow Payment: $300.00\n",
-        parser_hint="mortgage_pdf",
-    )
-    assert parsed_bad_escrow is not None
-    assert parsed_bad_escrow[1]["monthly_pi"] is None
-
-    parsed_1099_rocket_mention = parse_tax_or_mortgage_text(
-        "Form 1099-DIV\n"
-        "1a Total ordinary dividends $120.00\n"
-        "Includes distribution from Rocket Mortgage (RKT) holdings.\n",
-        filename="2026_1099_div.pdf",
-    )
-    assert parsed_1099_rocket_mention is not None
-    assert parsed_1099_rocket_mention[0] == "tax_doc_pdf"
-    assert parsed_1099_rocket_mention[1]["payer"] is None
-
     # Setup isolated MCP server & repo for ingestion + commit tests
     data_dir = tmp_path / "data"
     mcp, runtime = create_server(data_dir=data_dir, secret_store=MemorySecretStore())
@@ -5426,3 +5353,121 @@ def test_troweprice_tx_csv_cash_legs_wash_sale_and_missing_account_type(tmp_path
     assert res_nt2["parsed"] == 0
     assert res_nt2["needs_review_count"] == 1
     assert len(repo.list_transactions()) == before
+
+
+def test_rocket_mortgage_statement_text_parsing() -> None:
+    """Rocket Mortgage letterhead fallback, newline-separated Statement Date, and Regular Monthly Payment - Escrow P&I derivation."""
+    from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import parse_tax_or_mortgage_text
+
+    parsed_rocket = parse_tax_or_mortgage_text(
+        "Rocket Mortgage, LLC\n"
+        "Statement date\n"
+        "12/02/2026\n"
+        "Loan Number: 123459999\n"
+        "Interest bearing principal balance: $100,000.00\n"
+        "Interest rate 5.500%\n"
+        "Escrow balance: $2,500.00\n"
+        "Escrow amount (taxes & insurance): $300.00\n"
+        "Regular monthly payment: $1,000.00\n",
+        filename="rocket_mortgage_stmt.pdf",
+        parser_hint="mortgage_pdf",
+    )
+    assert parsed_rocket is not None
+    assert parsed_rocket[0] == "mortgage_pdf"
+    assert parsed_rocket[1]["servicer"] == "Rocket Mortgage"
+    assert parsed_rocket[1]["statement_date"] == "2026-12-02"
+    assert parsed_rocket[1]["loan_suffix"] == "...9999"
+    assert parsed_rocket[1]["principal_balance"] == 100000.0
+    assert parsed_rocket[1]["interest_rate_pct"] == 5.5
+    assert parsed_rocket[1]["monthly_escrow"] == 300.0
+    assert parsed_rocket[1]["monthly_pi"] == 700.0
+    assert parsed_rocket[1]["escrow_balance"] == 2500.0
+
+    # Negative-match & precedence edge cases for Rocket/mortgage_pdf derivation:
+    # - Explicit Principal & Interest takes precedence over Regular - Escrow
+    # - Regular Monthly Payment takes precedence over fee-inflated Total Monthly Payment
+    # - Negative escrow or regular <= escrow does not derive bogus monthly_pi
+    # - 1099 mentioning Rocket Mortgage without Payer: is not attributed to Rocket Mortgage
+    parsed_explicit_pi = parse_tax_or_mortgage_text(
+        "Rocket Mortgage, LLC\n"
+        "Loan Number: 123459999\n"
+        "Principal Balance: $100,000.00\n"
+        "Principal & Interest: $650.00\n"
+        "Total Monthly Payment: $1,200.00\n"
+        "Regular Monthly Payment: $950.00\n"
+        "Escrow Payment: $300.00\n",
+        parser_hint="mortgage_pdf",
+    )
+    assert parsed_explicit_pi is not None
+    assert parsed_explicit_pi[1]["monthly_pi"] == 650.0
+
+    parsed_regular_wins = parse_tax_or_mortgage_text(
+        "Loan Number: 123459999\n"
+        "Principal Balance: $100,000.00\n"
+        "Total Monthly Payment: $1,250.00\n"
+        "Regular Monthly Payment: $1,000.00\n"
+        "Escrow Payment: $300.00\n",
+        parser_hint="mortgage_pdf",
+    )
+    assert parsed_regular_wins is not None
+    assert parsed_regular_wins[1]["monthly_pi"] == 700.0
+
+    parsed_bad_escrow = parse_tax_or_mortgage_text(
+        "Loan Number: 123459999\n"
+        "Principal Balance: $100,000.00\n"
+        "Regular Monthly Payment: $300.00\n"
+        "Escrow Payment: $300.00\n",
+        parser_hint="mortgage_pdf",
+    )
+    assert parsed_bad_escrow is not None
+    assert parsed_bad_escrow[1]["monthly_pi"] is None
+
+    parsed_1099_rocket_mention = parse_tax_or_mortgage_text(
+        "Form 1099-DIV\n"
+        "1a Total ordinary dividends $120.00\n"
+        "Includes distribution from Rocket Mortgage (RKT) holdings.\n",
+        filename="2026_1099_div.pdf",
+    )
+    assert parsed_1099_rocket_mention is not None
+    assert parsed_1099_rocket_mention[0] == "tax_doc_pdf"
+    assert parsed_1099_rocket_mention[1]["payer"] is None
+
+    # A colon followed by a line break before the date still parses (pre-existing behavior)
+    for header in ("Statement Date:\n12/02/2026\n", "Statement Date -\nDecember 2, 2026\n"):
+        parsed_colon_nl = parse_tax_or_mortgage_text(
+            header + "Loan Number: 123459999\nPrincipal Balance: $100,000.00\nInterest Rate: 5.5%\n",
+            parser_hint="mortgage_pdf",
+        )
+        assert parsed_colon_nl is not None
+        assert parsed_colon_nl[1]["statement_date"] == "2026-12-02"
+
+    # Another servicer's statement that only mentions Rocket Mortgage inline (servicing transfer) is not attributed to Rocket
+    for transfer_text in (
+        "Demo Loan Servicer\nYour loan was transferred from Rocket Mortgage on 11/01/2026.\n",
+        "Welcome! Your prior servicer Rocket\nMortgage, LLC transferred servicing to us.\n",
+    ):
+        parsed_transfer = parse_tax_or_mortgage_text(
+            transfer_text + "Loan Number: 123459999\nPrincipal Balance: $100,000.00\nEscrow Payment: $300.00\n",
+            parser_hint="mortgage_pdf",
+        )
+        assert parsed_transfer is not None
+        assert parsed_transfer[1]["servicer"] is None
+
+    # An explicit Servicer: label wins over the Rocket letterhead fallback
+    parsed_labeled = parse_tax_or_mortgage_text(
+        "Rocket Mortgage, LLC\nServicer: Demo Loan Servicer\nLoan Number: 123459999\n"
+        "Principal Balance: $100,000.00\nEscrow Payment: $300.00\n",
+        parser_hint="mortgage_pdf",
+    )
+    assert parsed_labeled is not None
+    assert parsed_labeled[1]["servicer"] == "Demo Loan Servicer"
+
+    # Negative (credit) escrow never derives monthly_pi from Regular Monthly Payment
+    parsed_neg_escrow = parse_tax_or_mortgage_text(
+        "Loan Number: 123459999\nPrincipal Balance: $100,000.00\n"
+        "Escrow Payment: ($300.00)\nRegular Monthly Payment: $1,000.00\n",
+        parser_hint="mortgage_pdf",
+    )
+    assert parsed_neg_escrow is not None
+    assert parsed_neg_escrow[1]["monthly_escrow"] == -300.0
+    assert parsed_neg_escrow[1]["monthly_pi"] is None

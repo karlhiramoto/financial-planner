@@ -474,6 +474,9 @@ def _merge_tax_totals(target: dict[str, float], additions: dict[str, float]) -> 
             target[key] = value
 
 
+_ROCKET_LETTERHEAD_RE = re.compile(r"^[ \t]*Rocket[ \t]+Mortgage\b", re.IGNORECASE | re.MULTILINE)
+
+
 def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | None:
     principal = _extract_first_amount(
         text,
@@ -527,7 +530,7 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     maturity_date = _parse_human_date(maturity_m.group(1)) if maturity_m else None
 
     stmt_m = re.search(
-        r"Statement[ \t]+Date[ \t]{0,16}(?:[:\-][ \t]{0,16}|\r?\n[ \t]{0,16})"
+        r"Statement[ \t]+Date[ \t]{0,16}(?:[:\-][ \t]{0,16}(?:\r?\n[ \t]{0,16})?|\r?\n[ \t]{0,16})"
         r"([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
         text,
         re.IGNORECASE,
@@ -581,7 +584,9 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     currency = "EUR" if eur_hits > usd_hits else "USD"
 
     servicer = _extract_payer_or_servicer(text)
-    if servicer is None and re.search(r"\bRocket\s+Mortgage\b", text[:5000], re.IGNORECASE):
+    # Letterhead/remit-to fallback: only a line that starts with the name counts, so another servicer's
+    # transfer notice mentioning Rocket Mortgage mid-sentence is never attributed (or matched) to Rocket.
+    if servicer is None and _ROCKET_LETTERHEAD_RE.search(text[:5000]):
         servicer = "Rocket Mortgage"
 
     return (
