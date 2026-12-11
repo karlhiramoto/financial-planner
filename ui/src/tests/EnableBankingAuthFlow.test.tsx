@@ -531,6 +531,36 @@ describe('ConnectionsTab Enable Banking SCA panel', () => {
     expect(field(panel, 'Bank Authorization URL')).toHaveValue(LINK.auth_url);
   });
 
+  it('a stale Step 2 settling after Close and reopen neither reports success nor unlocks the newer Step 2', async () => {
+    const completes = [0, 1].map(() => deferred<Record<string, unknown>>());
+    let nc = 0;
+    const h = renderTab(async (name) =>
+      name === 'app_enable_banking_complete_auth' ? completes[nc++].promise : {},
+    );
+    let panel = openPanel();
+    pasteCallback(panel);
+    fireEvent.submit(completeForm(panel));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close authorization panel' }));
+    panel = openPanel();
+    pasteCallback(panel);
+    fireEvent.submit(completeForm(panel));
+    expect(within(panel).getByRole('button', { name: 'Saving Session...' })).toBeDisabled();
+
+    await act(async () => {
+      completes[0].reject(new Error('stale complete'));
+    });
+    expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'Saving Session...' })).toBeDisabled();
+    fireEvent.submit(completeForm(panel));
+    expect(calls(h, 'app_enable_banking_complete_auth')).toHaveLength(2);
+
+    await act(async () => {
+      completes[1].resolve({ accounts_authorized: 1 });
+    });
+    expect(queryPanel()).not.toBeInTheDocument();
+    expect(h.onRefresh).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { by: 'opening Robinhood OAuth', act: () => fireEvent.click(screen.getByRole('button', { name: 'Authorize Robinhood OAuth for Synthetic Robinhood' })) },
     { by: 'opening Plaid Link', act: () => fireEvent.click(screen.getByRole('button', { name: 'Connect Plaid Link for Synthetic Plaid Bank' })) },

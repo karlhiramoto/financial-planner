@@ -109,25 +109,12 @@ export function useEnableBankingAuth({
   }, []);
 
   const closeEnableBankingAuth = useCallback(() => {
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
-    setAuthLinkData(null);
-    setAuthFeedback(null);
-    setAuthAvailableAspsps([]);
+    const triggerToRestore = authTriggerRef.current;
+    resetEnableBankingAuthState();
     queueMicrotask(() => {
-      authTriggerRef.current?.focus();
-      authTriggerRef.current = null;
+      triggerToRestore?.focus();
     });
-  }, []);
+  }, [resetEnableBankingAuthState]);
 
   const handleLoadAspsps = async () => {
     if (!authTargetInst || loadingAspspsRef.current) return;
