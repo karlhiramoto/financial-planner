@@ -19,7 +19,7 @@ import {
 } from '../../lib/pem';
 import type { CredentialChecklistItem, HostBridge } from '../../types';
 import {
-  KeyringShortcut,
+  type KeyringShortcut,
   RESERVED_SHARED_SLUGS,
   normalizeInstitutionSlugPreview,
   resolveKeyringShortcutSlug,

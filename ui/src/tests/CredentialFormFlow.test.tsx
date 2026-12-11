@@ -276,6 +276,19 @@ describe('ConnectionsTab credential form: secret input and feedback', () => {
 });
 
 describe('ConnectionsTab credential form: saving', () => {
+  it('drops a save that settles after ConnectionsTab unmounts (shared mountedRef) without refreshing', async () => {
+    const { h, save } = renderWithPendingSave();
+    typeSlug('synthetic_slug');
+    typeSecret('tok-unmount');
+    await submit();
+    expect(storeCalls(h)).toHaveLength(1);
+    h.unmount();
+    await act(async () => {
+      save.resolve({});
+    });
+    expect(h.onRefresh).not.toHaveBeenCalled();
+  });
+
   it('saves the trimmed slug and value, clears the tab banner, locks the form while saving, and reports the trimmed slug', async () => {
     const { h, save } = renderWithPendingSave();
     await showTabBanner();
@@ -620,6 +633,7 @@ describe('ConnectionsTab credential form: PEM files', () => {
   });
 
   it('a newer file aborts the older read and ignores its late result or error', async () => {
+    // Defence in depth: the file input is disabled while a read is in flight, so only fireEvent reaches this path.
     renderTab();
     chooseField('private_key_pem');
     pick(fakeFile('old.pem'));
