@@ -42,9 +42,11 @@ import {
 } from '../lib/pem';
 import { BackupRestoreCard } from './BackupRestoreCard';
 import { DriveFoldersCard } from './connections/DriveFoldersCard';
+import { EnableBankingAuthPanel } from './connections/EnableBankingAuthPanel';
 import { IngestedDocumentsCard } from './connections/IngestedDocumentsCard';
 import { PlaidLinkPanel } from './connections/PlaidLinkPanel';
 import { RobinhoodAuthPanel } from './connections/RobinhoodAuthPanel';
+import { useEnableBankingAuth } from './connections/useEnableBankingAuth';
 import { usePlaidLink } from './connections/usePlaidLink';
 import { useRobinhoodAuth } from './connections/useRobinhoodAuth';
 import type { ConnectionsFeedback } from './connections/types';
@@ -73,7 +75,6 @@ import {
 import { LoadingCard } from './LoadingCard';
 
 const CUSTOM_FIELD_OPTION = '__custom__';
-const NON_ASPSP_COUNTRY_GROUPS = new Set(['EU', 'US', 'GLOBAL']);
 const NON_SYNCABLE_CONNECTOR_TYPES = new Set(['manual', 'sheets_bootstrap', 'teller']);
 
 export type RowSyncMode = 'automated' | 'browser' | 'gdrive' | 'none';
@@ -210,38 +211,6 @@ export const ConnectionsTab: React.FC<Props> = ({
   const deletePanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  // Inline Enable Banking AIS SCA Authorization panel state
-  const [authTargetInst, setAuthTargetInst] = useState<InstitutionItem | null>(null);
-  const authTargetIdRef = useRef<string | null>(null);
-  const authLoadSeqRef = useRef(0);
-  const authStartSeqRef = useRef(0);
-  const authCompleteSeqRef = useRef(0);
-  const [authAspspName, setAuthAspspName] = useState('');
-  const [authAspspCountry, setAuthAspspCountry] = useState('ES');
-  const [authRedirectUrl, setAuthRedirectUrl] = useState('');
-  const [authValidDays, setAuthValidDays] = useState('180');
-  const [authAvailableAspsps, setAuthAvailableAspsps] = useState<
-    Array<{ name: string; country: string; maximum_consent_validity_days: number | null }>
-  >([]);
-  const [loadingAspsps, setLoadingAspsps] = useState(false);
-  const loadingAspspsRef = useRef(false);
-  const [startingAuth, setStartingAuth] = useState(false);
-  const startingAuthRef = useRef(false);
-  const [completingAuth, setCompletingAuth] = useState(false);
-  const completingAuthRef = useRef(false);
-  const [authLinkData, setAuthLinkData] = useState<{
-    auth_url: string;
-    aspsp_name: string;
-    valid_until: string;
-    effective_valid_days: number;
-    max_consent_days: number | null;
-  } | null>(null);
-  const [authCallbackInput, setAuthCallbackInput] = useState('');
-  const [authFeedback, setAuthFeedback] = useState<{ kind: 'status' | 'warn' | 'error'; text: string } | null>(null);
-  const authPanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
-  const authTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const ebAspspListId = useId();
-
   // Inline /browser & Drive sync command helper state (used in global view when canMessage is false)
   const [syncHelperTarget, setSyncHelperTarget] = useState<{
     inst: InstitutionItem;
@@ -286,6 +255,9 @@ export const ConnectionsTab: React.FC<Props> = ({
   const credStatusId = useId();
   const credErrorId = useId();
 
+  const enableBankingAuth = useEnableBankingAuth({ bridge, mountedRef, setFeedback, feedbackRef, onRefresh });
+  const { authTargetIdRef, authPanelHeadingRef, resetEnableBankingAuthState, openEnableBankingAuthPanel } =
+    enableBankingAuth;
   const robinhoodAuth = useRobinhoodAuth({ bridge, mountedRef, setFeedback, feedbackRef, onRefresh });
   const { rhAuthTargetIdRef, rhAuthPanelHeadingRef, resetRobinhoodAuthState, openRobinhoodAuthPanel } =
     robinhoodAuth;
@@ -304,27 +276,14 @@ export const ConnectionsTab: React.FC<Props> = ({
     guideLinkSeqRef.current += 1;
     setGuideLinkError(null);
     // Reset mode-scoped OAuth panels when switching Live <-> Demo mode
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
-    setAuthLinkData(null);
-    setAuthFeedback(null);
-    setAuthAvailableAspsps([]);
+    resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetPlaidLinkState();
     resetSyncHelperState();
     driveSyncSeqRef.current += 1;
     driveSyncPendingRef.current = false;
     setDriveSyncPending(false);
-  }, [connections?.data_mode, resetRobinhoodAuthState, resetPlaidLinkState]);
+  }, [connections?.data_mode, resetEnableBankingAuthState, resetRobinhoodAuthState, resetPlaidLinkState]);
 
   const activeSyncHelperInst = useMemo(() => {
     if (!syncHelperTarget || !connections) return null;
@@ -465,20 +424,7 @@ export const ConnectionsTab: React.FC<Props> = ({
       }
     }
     setConfirmDeleteInst(null);
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
-    setAuthLinkData(null);
-    setAuthFeedback(null);
-    setAuthAvailableAspsps([]);
+    resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetPlaidLinkState();
     resetSyncHelperState();
@@ -586,34 +532,11 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
-  const resetEnableBankingAuthState = () => {
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
-    setAuthLinkData(null);
-    setAuthCallbackInput('');
-    setAuthFeedback(null);
-    setAuthAvailableAspsps([]);
-    authTriggerRef.current = null;
-  };
-
   const openDeleteConfirm = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
     deleteTriggerRef.current = triggerEl;
     setConfirmDeleteInst(inst);
     setDeleteCredsToo(false);
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    setAuthTargetInst(null);
+    resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetPlaidLinkState();
     resetSyncHelperState();
@@ -643,14 +566,7 @@ export const ConnectionsTab: React.FC<Props> = ({
       if (!mountedRef.current) return;
       if (editingInstIdRef.current === target.id) resetInstitutionForm();
       if (authTargetIdRef.current === target.id) {
-        authTargetIdRef.current = null;
-        authLoadSeqRef.current += 1;
-        authStartSeqRef.current += 1;
-        authCompleteSeqRef.current += 1;
-        setAuthTargetInst(null);
-        setAuthLinkData(null);
-        setAuthFeedback(null);
-        setAuthAvailableAspsps([]);
+        resetEnableBankingAuthState();
       }
       if (rhAuthTargetIdRef.current === target.id) {
         resetRobinhoodAuthState();
@@ -707,32 +623,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const openEnableBankingAuth = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
-    const cfg = inst.config || {};
-    const cg = inst.country_group.trim().toUpperCase();
-    const defaultCc =
-      String(cfg.aspsp_country || '').trim().toUpperCase() ||
-      (cg.length === 2 && /^[A-Z]{2}$/.test(cg) && !NON_ASPSP_COUNTRY_GROUPS.has(cg) ? cg : 'ES');
-    authTriggerRef.current = triggerEl;
-    authTargetIdRef.current = inst.id;
-    // Invalidate any in-flight auth requests belonging to a previous institution
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(inst);
-    setAuthAspspName(String(cfg.aspsp_name || ''));
-    setAuthAspspCountry(defaultCc);
-    setAuthRedirectUrl(String(cfg.redirect_url || ''));
-    setAuthValidDays('180');
-    setAuthAvailableAspsps([]);
-    setAuthLinkData(null);
-    setAuthCallbackInput('');
-    setAuthFeedback(null);
+    openEnableBankingAuthPanel(inst, triggerEl);
     setConfirmDeleteInst(null);
     resetRobinhoodAuthState();
     resetPlaidLinkState();
@@ -740,164 +631,10 @@ export const ConnectionsTab: React.FC<Props> = ({
     queueMicrotask(() => authPanelHeadingRef.current?.focus());
   };
 
-  const closeEnableBankingAuth = () => {
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
-    setAuthLinkData(null);
-    setAuthFeedback(null);
-    setAuthAvailableAspsps([]);
-    queueMicrotask(() => {
-      authTriggerRef.current?.focus();
-      authTriggerRef.current = null;
-    });
-  };
-
-  const handleLoadAspsps = async () => {
-    if (!authTargetInst || loadingAspspsRef.current) return;
-    const reqInstId = authTargetInst.id;
-    const reqCountry = authAspspCountry.trim().toUpperCase() || 'ES';
-    const seq = ++authLoadSeqRef.current;
-    loadingAspspsRef.current = true;
-    setLoadingAspsps(true);
-    setAuthFeedback(null);
-    try {
-      const res = await bridge.callServerTool('app_enable_banking_list_aspsps', {
-        country: reqCountry,
-        institution_id: reqInstId,
-      });
-      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authLoadSeqRef.current !== seq) return;
-      const list = Array.isArray(res.aspsps)
-        ? (res.aspsps as Array<{ name: string; country: string; maximum_consent_validity_days: number | null }>)
-        : [];
-      setAuthAvailableAspsps(list);
-      setAuthFeedback({
-        kind: 'status',
-        text: `Loaded ${list.length} bank(s) for ${String(res.country || reqCountry).toUpperCase()}. Pick or type the bank name below.`,
-      });
-    } catch (err) {
-      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authLoadSeqRef.current !== seq) return;
-      setAuthFeedback({ kind: 'error', text: `Could not load banks: ${errMsg(err)}` });
-    } finally {
-      if (authLoadSeqRef.current === seq) {
-        loadingAspspsRef.current = false;
-        if (mountedRef.current) setLoadingAspsps(false);
-      }
-    }
-  };
-
-  const handleStartEnableBankingAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!authTargetInst || startingAuthRef.current) return;
-    const daysNum = Number.parseInt(authValidDays, 10);
-    if (!Number.isFinite(daysNum) || daysNum < 1 || daysNum > 180) {
-      setAuthFeedback({ kind: 'error', text: 'Consent days must be an integer between 1 and 180.' });
-      return;
-    }
-    const reqInstId = authTargetInst.id;
-    const reqAspsp = authAspspName.trim();
-    const seq = ++authStartSeqRef.current;
-    startingAuthRef.current = true;
-    setStartingAuth(true);
-    setAuthFeedback(null);
-    try {
-      const res = await bridge.callServerTool('app_enable_banking_start_auth', {
-        institution_id: reqInstId,
-        aspsp_name: reqAspsp,
-        aspsp_country: authAspspCountry.trim().toUpperCase(),
-        redirect_url: authRedirectUrl.trim() || null,
-        valid_days: daysNum,
-      });
-      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authStartSeqRef.current !== seq) return;
-      const linkInfo = {
-        auth_url: String(res.auth_url || ''),
-        aspsp_name: String(res.aspsp_name || reqAspsp),
-        valid_until: String(res.valid_until || ''),
-        effective_valid_days: Number(res.effective_valid_days || daysNum),
-        max_consent_days:
-          typeof res.max_consent_days === 'number' ? res.max_consent_days : null,
-      };
-      setAuthLinkData(linkInfo);
-      setAuthAspspName(linkInfo.aspsp_name);
-      setAuthFeedback({
-        kind: 'status',
-        text:
-          `Bank login link ready for ${linkInfo.aspsp_name} (${linkInfo.effective_valid_days}d consent until ${linkInfo.valid_until.slice(0, 10)}). ` +
-          `Complete SCA in your browser, then paste the final redirect URL below.`,
-      });
-    } catch (err) {
-      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authStartSeqRef.current !== seq) return;
-      setAuthFeedback({ kind: 'error', text: `Could not start bank authorization: ${errMsg(err)}` });
-    } finally {
-      if (authStartSeqRef.current === seq) {
-        startingAuthRef.current = false;
-        if (mountedRef.current) setStartingAuth(false);
-      }
-    }
-  };
-
-  const handleCompleteEnableBankingAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!authTargetInst || completingAuthRef.current || !authCallbackInput.trim()) return;
-    const reqInstId = authTargetInst.id;
-    const reqInstName = authTargetInst.name;
-    const seq = ++authCompleteSeqRef.current;
-    completingAuthRef.current = true;
-    setCompletingAuth(true);
-    setAuthFeedback(null);
-    try {
-      const res = await bridge.callServerTool('app_enable_banking_complete_auth', {
-        institution_id: reqInstId,
-        callback_url_or_code: authCallbackInput.trim(),
-      });
-      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authCompleteSeqRef.current !== seq) return;
-      const acctCount = Number(res.accounts_authorized || 0);
-      const exp = res.consent_expires_at ? String(res.consent_expires_at).slice(0, 10) : 'up to 180d';
-      authTargetIdRef.current = null;
-      setAuthCallbackInput('');
-      setAuthLinkData(null);
-      setAuthAvailableAspsps([]);
-      authTriggerRef.current = null;
-      setFeedback({
-        kind: 'status',
-        text: `Authorized '${reqInstName}' (${acctCount} account(s); consent valid until ${exp}). Session saved securely in OS Keyring.`,
-      });
-      setAuthTargetInst(null);
-      queueMicrotask(() => feedbackRef.current?.focus());
-      await onRefresh();
-    } catch (err) {
-      if (!mountedRef.current || authTargetIdRef.current !== reqInstId || authCompleteSeqRef.current !== seq) return;
-      setAuthFeedback({ kind: 'error', text: `Could not complete authorization: ${errMsg(err)}` });
-    } finally {
-      if (authCompleteSeqRef.current === seq) {
-        completingAuthRef.current = false;
-        if (mountedRef.current) setCompletingAuth(false);
-      }
-    }
-  };
-
   const openRobinhoodAuth = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
     openRobinhoodAuthPanel(inst, triggerEl);
     setConfirmDeleteInst(null);
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
+    resetEnableBankingAuthState();
     resetPlaidLinkState();
     resetSyncHelperState();
     queueMicrotask(() => rhAuthPanelHeadingRef.current?.focus());
@@ -906,17 +643,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const openPlaidLink = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
     openPlaidLinkPanel(inst, triggerEl);
     setConfirmDeleteInst(null);
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
+    resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetSyncHelperState();
     queueMicrotask(() => plaidPanelHeadingRef.current?.focus());
@@ -1402,17 +1129,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setSyncHelperCopyNotice(null);
     setSyncHelperTarget({ inst, mode });
     setConfirmDeleteInst(null);
-    authTargetIdRef.current = null;
-    authLoadSeqRef.current += 1;
-    authStartSeqRef.current += 1;
-    authCompleteSeqRef.current += 1;
-    loadingAspspsRef.current = false;
-    startingAuthRef.current = false;
-    completingAuthRef.current = false;
-    setLoadingAspsps(false);
-    setStartingAuth(false);
-    setCompletingAuth(false);
-    setAuthTargetInst(null);
+    resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetPlaidLinkState();
     queueMicrotask(() => syncHelperHeadingRef.current?.focus());
@@ -1982,160 +1699,11 @@ export const ConnectionsTab: React.FC<Props> = ({
           </div>
         )}
 
-        {authTargetInst && (
-          <div
-            role="region"
-            aria-label="Enable Banking AIS Authorization"
-            aria-busy={(loadingAspsps || startingAuth || completingAuth) || undefined}
-            className="fp-subpanel"
-          >
-            <div className="fp-card-header">
-              <h4
-                ref={authPanelHeadingRef}
-                tabIndex={-1}
-                className="fp-card-title"
-                style={{ margin: 0 }}
-              >
-                Enable Banking AIS Consent (Read-Only): {authTargetInst.name} (<code>{authTargetInst.id}</code>)
-              </h4>
-              <button
-                type="button"
-                className="fp-btn"
-                aria-label="Close authorization panel"
-                onClick={closeEnableBankingAuth}
-              >
-                <X size={12} aria-hidden="true" /> Close
-              </button>
-            </div>
-            <p className="fp-kpi-sub" style={{ margin: 0 }}>
-              Strictly Account Information Services (balances + transactions only — zero payments). Uses{' '}
-              <code>{authTargetInst.id}</code> credentials or falls back automatically to shared{' '}
-              <code>enable_banking</code> OS Keyring credentials.
-            </p>
-            <form className="fp-form-row" onSubmit={handleStartEnableBankingAuth}>
-              <input
-                aria-label="ASPSP Country"
-                required
-                maxLength={2}
-                className="fp-input"
-                style={{ width: 70 }}
-                placeholder="ES"
-                value={authAspspCountry}
-                onChange={(e) => {
-                  const nextCc = e.target.value.toUpperCase();
-                  setAuthAspspCountry(nextCc);
-                  setAuthAvailableAspsps([]);
-                }}
-              />
-              <button
-                type="button"
-                className="fp-btn"
-                disabled={loadingAspsps}
-                onClick={handleLoadAspsps}
-              >
-                {loadingAspsps ? 'Loading...' : 'Load Banks'}
-              </button>
-              <input
-                aria-label="ASPSP Bank Name"
-                list={ebAspspListId}
-                required
-                className="fp-input"
-                style={{ flex: '1 1 160px' }}
-                placeholder="Bank name (e.g. Openbank, Kutxabank, Revolut, N26, ING)"
-                value={authAspspName}
-                onChange={(e) => setAuthAspspName(e.target.value)}
-              />
-              <datalist id={ebAspspListId}>
-                {authAvailableAspsps.map((b) => (
-                  <option key={`${b.country}:${b.name}`} value={b.name} />
-                ))}
-              </datalist>
-              <input
-                aria-label="Allowed Redirect URL"
-                className="fp-input"
-                style={{ flex: '1 1 200px' }}
-                placeholder="Allowed Redirect URL (https://...)"
-                value={authRedirectUrl}
-                onChange={(e) => setAuthRedirectUrl(e.target.value)}
-              />
-              <input
-                type="number"
-                aria-label="Consent Days"
-                min={1}
-                max={180}
-                className="fp-input"
-                style={{ width: 80 }}
-                value={authValidDays}
-                onChange={(e) => setAuthValidDays(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="fp-btn fp-btn--primary"
-                disabled={startingAuth}
-              >
-                <Link2 size={13} aria-hidden="true" />{' '}
-                {startingAuth ? 'Generating...' : '1. Generate Bank Login Link'}
-              </button>
-            </form>
-
-            {authLinkData && (
-              <div className="fp-form-row">
-                {bridge.canOpenLinks && (
-                  <button
-                    type="button"
-                    className="fp-btn fp-btn--primary"
-                    onClick={() => handleOpenExternal(authLinkData.auth_url)}
-                  >
-                    <ExternalLink size={13} aria-hidden="true" /> Open Bank Login
-                  </button>
-                )}
-                <input
-                  type="text"
-                  readOnly
-                  aria-label="Bank Authorization URL"
-                  className="fp-input"
-                  style={{ flex: 1, fontFamily: 'monospace' }}
-                  value={authLinkData.auth_url}
-                />
-              </div>
-            )}
-
-            <form className="fp-form-row" onSubmit={handleCompleteEnableBankingAuth}>
-              <input
-                type="text"
-                aria-label="Enable Banking Callback URL"
-                required
-                autoComplete="off"
-                className="fp-input"
-                style={{ flex: 1 }}
-                placeholder="2. After approving at your bank, paste the full redirect URL (https://.../?code=...&state=...)"
-                value={authCallbackInput}
-                onChange={(e) => setAuthCallbackInput(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="fp-btn fp-btn--primary"
-                disabled={completingAuth}
-              >
-                <KeyRound size={13} aria-hidden="true" />{' '}
-                {completingAuth ? 'Saving Session...' : '2. Complete Authorization'}
-              </button>
-            </form>
-
-            <div role="status" aria-atomic="true">
-              {authFeedback && authFeedback.kind !== 'error' && (
-                <div className={`fp-alert ${authFeedback.kind === 'warn' ? 'fp-alert--warn' : ''}`}>
-                  {authFeedback.text}
-                </div>
-              )}
-            </div>
-            {authFeedback && authFeedback.kind === 'error' && (
-              <div role="alert" className="fp-alert fp-alert--danger">
-                {authFeedback.text}
-              </div>
-            )}
-          </div>
-        )}
+        <EnableBankingAuthPanel
+          auth={enableBankingAuth}
+          canOpenLinks={bridge.canOpenLinks}
+          onOpenExternal={handleOpenExternal}
+        />
 
         <RobinhoodAuthPanel auth={robinhoodAuth} canOpenLinks={bridge.canOpenLinks} />
 
