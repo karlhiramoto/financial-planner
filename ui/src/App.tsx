@@ -22,12 +22,11 @@ import { AccountsTab } from './components/AccountsTab';
 import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
-import { buildBrowserSyncPrompt } from './components/institutionGuides';
 import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
 import { SpendingTab } from './components/SpendingTab';
-import { SyncStatusDrawer, parseSyncResponse } from './components/SyncStatusDrawer';
+import { SyncStatusDrawer } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
 import {
   buildTaxFiltersArg,
@@ -43,6 +42,7 @@ import {
   buildStaleServerMessage,
   detectStaleServerPayload,
 } from './lib/dashboardContract';
+import { useSyncSession } from './hooks/useSyncSession';
 import { errMsg } from './lib/format';
 import {
   AccountUpdateRequest,
@@ -65,8 +65,6 @@ import {
   SetTickerCategoryResult,
   SpendingAnalysisReport,
   SpendingTabFilters,
-  SyncSessionState,
-  SyncTargetPreview,
   TabId,
   TaxLossHarvestingReport,
   TaxPlanSimulation,
@@ -286,13 +284,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [profileReloadWarning, setProfileReloadWarning] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [lastRefreshedAtByTab, setLastRefreshedAtByTab] = useState<Partial<Record<TabId, string>>>({});
-  const [syncSession, setSyncSession] = useState<SyncSessionState | null>(null);
-  const [syncDrawerExpanded, setSyncDrawerExpanded] = useState<boolean>(true);
-  const [isSyncRequestPending, setIsSyncRequestPending] = useState<boolean>(false);
-  const [browserSyncPendingId, setBrowserSyncPendingId] = useState<string | null>(null);
-  const [drawerBrowserSyncNotice, setDrawerBrowserSyncNotice] = useState<string | null>(null);
-  const browserSyncPendingRef = useRef<string | null>(null);
-  const browserSyncSeqRef = useRef<number>(0);
 
   const refreshDescId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -307,10 +298,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const currencyRef = useRef<CurrencyCode>(currency);
   const dataModeRef = useRef<'demo' | 'live'>(dataMode);
   const connectionsRef = useRef<ConnectionsPayload | null>(connections);
-  const syncSeqRef = useRef<number>(0);
-  const syncSessionRunningRef = useRef<boolean>(false);
-  const pendingSyncCountRef = useRef<number>(0);
-  const syncTriggerRef = useRef<HTMLButtonElement | null>(null);
   const currencyInitializedRef = useRef<boolean>(Boolean(initialState?.currency));
   const connectedRef = useRef<boolean>(Boolean(testBridge));
   const serverToolsAvailableRef = useRef<boolean>(Boolean(testBridge));
@@ -359,19 +346,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     };
   }, []);
 
-  const clearSyncSession = useCallback(() => {
-    syncSeqRef.current += 1;
-    syncSessionRunningRef.current = false;
-    syncTriggerRef.current = null;
-    browserSyncSeqRef.current += 1;
-    browserSyncPendingRef.current = null;
-    if (mountedRef.current) {
-      setSyncSession(null);
-      setBrowserSyncPendingId(null);
-      setDrawerBrowserSyncNotice(null);
-    }
-  }, []);
-
   /** Drops the Spending category filter for a mode change, keeping the window and pending toggle. */
   const resetSpendingFilters = useCallback(
     (windowOverride?: SpendingTabFilters['window']): SpendingTabFilters => {
@@ -404,21 +378,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     allocationFiltersRef.current = clearedAllocation;
     setAllocationFilters(clearedAllocation);
   }, []);
-
-  /** Drops state tied to the previous data mode: sync drawer, accounts, categories, allocation. */
-  const clearModeScopedState = useCallback(
-    (nextMode: 'demo' | 'live') => {
-      dataModeRef.current = nextMode;
-      clearSyncSession();
-      setAccountsOverview(null);
-      setAccountsFocusInstitutionId(null);
-      setRebalancing(null);
-      setTickerCategories([]);
-      setAvailableCategories([]);
-      resetAllocationFilters();
-    },
-    [clearSyncSession, resetAllocationFilters],
-  );
 
   const clearManualRefresh = useCallback(() => {
     refreshReqIdRef.current = null;
@@ -518,6 +477,111 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       return baseErr;
     },
     [updateStaleServerNotice],
+  );
+
+  const bridge: HostBridge = useMemo(() => {
+    if (testBridge) {
+      return {
+        ...testBridge,
+        callServerTool: async (name, args) => {
+          try {
+            return await testBridge.callServerTool(name, args);
+          } catch (err) {
+            throw reportMissingToolIfDetected(err, name);
+          }
+        },
+        openLink: async (url) => {
+          if (!isSafeHttpUrl(url)) {
+            throw new Error(
+              'Blocked unsafe external URL: only http:// and https:// URLs without credentials are allowed.',
+            );
+          }
+          await testBridge.openLink(url);
+        },
+      };
+    }
+    return {
+      canMessage,
+      canUpdateContext,
+      canOpenLinks,
+      callServerTool: async (name, args) => {
+        if (!appRef.current) throw new Error('Host not connected');
+        try {
+          const res = await appRef.current.callServerTool({ name, arguments: args });
+          return extractStructured(res);
+        } catch (err) {
+          throw reportMissingToolIfDetected(err, name);
+        }
+      },
+      sendMessage: async (text) => {
+        if (!appRef.current || !canMessage) return;
+        const res = await appRef.current.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
+        if (res && typeof res === 'object' && (res as { isError?: boolean }).isError) {
+          throw new Error('Could not send message to conversation.');
+        }
+      },
+      updateModelContext: async (text) => {
+        if (!appRef.current || !canUpdateContext) return;
+        await appRef.current.updateModelContext({ content: [{ type: 'text', text }] });
+      },
+      openLink: async (url) => {
+        if (!appRef.current || !canOpenLinks) return;
+        if (!isSafeHttpUrl(url)) {
+          throw new Error('Blocked unsafe external URL: only http:// and https:// URLs without credentials are allowed.');
+        }
+        const res = await appRef.current.openLink({ url });
+        if (res && typeof res === 'object' && (res as { isError?: boolean }).isError) {
+          throw new Error(`Could not open external URL: ${url}`);
+        }
+      },
+    };
+  }, [testBridge, canMessage, canUpdateContext, canOpenLinks, reportMissingToolIfDetected]);
+
+  const {
+    syncSession,
+    syncDrawerExpanded,
+    setSyncDrawerExpanded,
+    isSyncRequestPending,
+    browserSyncPendingId,
+    drawerBrowserSyncNotice,
+    clearSyncSession,
+    handleRunCountrySync,
+    handleRunInstitutionSync,
+    handleDismissSyncDrawer,
+    handleStartBrowserSync,
+    handleDrawerBrowserSync,
+    browserSyncEligibleIds,
+    institutionNames,
+    institutionConnectors,
+  } = useSyncSession({
+    bridge,
+    connections,
+    mountedRef,
+    connectedRef,
+    serverToolsAvailableRef,
+    dataModeRef,
+    currencyRef,
+    currencyInitializedRef,
+    activeTabRef,
+    connectionsRef,
+    fetchTabStateRef,
+    refreshButtonRef,
+    setErrorBanner,
+  });
+
+  /** Drops state tied to the previous data mode: sync drawer, accounts, categories, allocation. */
+  const clearModeScopedState = useCallback(
+    (nextMode: 'demo' | 'live') => {
+      dataModeRef.current = nextMode;
+      clearSyncSession();
+      setAccountsOverview(null);
+      setAccountsFocusInstitutionId(null);
+      setRebalancing(null);
+      setTickerCategories([]);
+      setAvailableCategories([]);
+      resetAllocationFilters();
+    },
+    [clearSyncSession, resetAllocationFilters],
   );
 
   const applyPayload = useCallback(
@@ -671,64 +735,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     },
     [clearModeScopedState, resetSpendingFilters, resetRealEstate],
   );
-
-  const bridge: HostBridge = useMemo(() => {
-    if (testBridge) {
-      return {
-        ...testBridge,
-        callServerTool: async (name, args) => {
-          try {
-            return await testBridge.callServerTool(name, args);
-          } catch (err) {
-            throw reportMissingToolIfDetected(err, name);
-          }
-        },
-        openLink: async (url) => {
-          if (!isSafeHttpUrl(url)) {
-            throw new Error(
-              'Blocked unsafe external URL: only http:// and https:// URLs without credentials are allowed.',
-            );
-          }
-          await testBridge.openLink(url);
-        },
-      };
-    }
-    return {
-      canMessage,
-      canUpdateContext,
-      canOpenLinks,
-      callServerTool: async (name, args) => {
-        if (!appRef.current) throw new Error('Host not connected');
-        try {
-          const res = await appRef.current.callServerTool({ name, arguments: args });
-          return extractStructured(res);
-        } catch (err) {
-          throw reportMissingToolIfDetected(err, name);
-        }
-      },
-      sendMessage: async (text) => {
-        if (!appRef.current || !canMessage) return;
-        const res = await appRef.current.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
-        if (res && typeof res === 'object' && (res as { isError?: boolean }).isError) {
-          throw new Error('Could not send message to conversation.');
-        }
-      },
-      updateModelContext: async (text) => {
-        if (!appRef.current || !canUpdateContext) return;
-        await appRef.current.updateModelContext({ content: [{ type: 'text', text }] });
-      },
-      openLink: async (url) => {
-        if (!appRef.current || !canOpenLinks) return;
-        if (!isSafeHttpUrl(url)) {
-          throw new Error('Blocked unsafe external URL: only http:// and https:// URLs without credentials are allowed.');
-        }
-        const res = await appRef.current.openLink({ url });
-        if (res && typeof res === 'object' && (res as { isError?: boolean }).isError) {
-          throw new Error(`Could not open external URL: ${url}`);
-        }
-      },
-    };
-  }, [testBridge, canMessage, canUpdateContext, canOpenLinks, reportMissingToolIfDetected]);
 
   const fetchTabState = useCallback(
     async (
@@ -1326,343 +1332,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     }
     await fetchTabStateRef.current('connections', currencyRef.current);
   };
-
-  const executeSyncRequest = useCallback(
-    async ({
-      scopeType,
-      country,
-      countryLabel,
-      institutionId,
-      institutionName,
-      force,
-      ipPreflightEnabled,
-      targets,
-      toolArgs,
-      triggerEl,
-    }: {
-      scopeType: 'country' | 'institution';
-      country: string;
-      countryLabel: string;
-      institutionId: string | null;
-      institutionName: string | null;
-      force: boolean;
-      ipPreflightEnabled: boolean;
-      targets: SyncTargetPreview[];
-      toolArgs: Record<string, unknown>;
-      triggerEl?: HTMLButtonElement | null;
-    }) => {
-      if (!connectedRef.current || !serverToolsAvailableRef.current) {
-        const now = Date.now();
-        const seq = ++syncSeqRef.current;
-        syncSessionRunningRef.current = false;
-        syncTriggerRef.current = triggerEl ?? null;
-        setSyncSession({
-          id: seq,
-          phase: 'error',
-          scopeType,
-          country,
-          countryLabel,
-          institutionId,
-          institutionName,
-          force,
-          ipPreflightEnabled,
-          startedAtMs: now,
-          finishedAtMs: now,
-          targets: [],
-          overallStatus: null,
-          detectedIpCountry: null,
-          results: [],
-          errorMessage: !connectedRef.current
-            ? 'Sync unavailable: dashboard is not connected to the MCP host.'
-            : 'Sync unavailable: host server tools are disabled.',
-        });
-        setSyncDrawerExpanded(true);
-        return;
-      }
-
-      const seq = ++syncSeqRef.current;
-      const startMode = dataModeRef.current;
-      const startedAtMs = Date.now();
-      let shouldRefresh = false;
-
-      pendingSyncCountRef.current += 1;
-      try {
-        setIsSyncRequestPending(true);
-        setDrawerBrowserSyncNotice(null);
-        syncSessionRunningRef.current = true;
-        syncTriggerRef.current = triggerEl ?? null;
-
-        setSyncSession({
-          id: seq,
-          phase: 'running',
-          scopeType,
-          country,
-          countryLabel,
-          institutionId,
-          institutionName,
-          force,
-          ipPreflightEnabled,
-          startedAtMs,
-          finishedAtMs: null,
-          targets,
-          overallStatus: null,
-          detectedIpCountry: null,
-          results: [],
-          errorMessage: null,
-        });
-        setSyncDrawerExpanded(true);
-
-        const res = await bridge.callServerTool('sync_sources', toolArgs);
-        if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
-          return;
-        }
-        // The server call resolved and may have already mutated the local ledger even if
-        // the response payload is incomplete/prose-only, so always refresh the active tab.
-        shouldRefresh = true;
-        const parsed = parseSyncResponse(res);
-        const finishedAtMs = Date.now();
-        syncSessionRunningRef.current = false;
-        setSyncSession((prev) =>
-          prev && prev.id === seq
-            ? {
-                ...prev,
-                phase: 'completed',
-                finishedAtMs,
-                overallStatus: parsed.overallStatus,
-                detectedIpCountry: parsed.detectedIpCountry,
-                results: parsed.results,
-                errorMessage: null,
-              }
-            : prev,
-        );
-      } catch (err) {
-        if (!mountedRef.current || syncSeqRef.current !== seq || dataModeRef.current !== startMode) {
-          return;
-        }
-        const finishedAtMs = Date.now();
-        syncSessionRunningRef.current = false;
-        setSyncSession((prev) =>
-          prev && prev.id === seq
-            ? {
-                ...prev,
-                phase: 'error',
-                finishedAtMs,
-                errorMessage: errMsg(err),
-              }
-            : prev,
-        );
-      } finally {
-        pendingSyncCountRef.current = Math.max(0, pendingSyncCountRef.current - 1);
-        if (pendingSyncCountRef.current === 0 && mountedRef.current) {
-          setIsSyncRequestPending(false);
-        }
-        if (syncSeqRef.current === seq) {
-          syncSessionRunningRef.current = false;
-        }
-      }
-
-      if (
-        shouldRefresh &&
-        mountedRef.current &&
-        syncSeqRef.current === seq &&
-        dataModeRef.current === startMode
-      ) {
-        const effectiveCcy = currencyInitializedRef.current ? currencyRef.current : null;
-        await fetchTabStateRef.current(activeTabRef.current, effectiveCcy);
-      }
-    },
-    [bridge],
-  );
-
-  const handleRunCountrySync = useCallback(
-    async (country: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
-      if (pendingSyncCountRef.current > 0) {
-        return;
-      }
-      const conn = connectionsRef.current;
-      const countryCode = country.trim();
-      const countryUpper = countryCode.toUpperCase();
-      const matchedGroupEntry = Object.entries(conn?.country_groups ?? {}).find(
-        ([code]) => code.trim().toUpperCase() === countryUpper,
-      );
-      const countryLabel = matchedGroupEntry?.[1]?.label ?? countryCode;
-      const ipPreflightEnabled = Boolean(conn?.ip_preflight_enabled);
-      const targets: SyncTargetPreview[] = (conn?.institutions ?? [])
-        .filter((inst) => inst.enabled && inst.country_group.trim().toUpperCase() === countryUpper)
-        .map((inst) => ({
-          institution_id: inst.id,
-          name: inst.name,
-          connector_type: inst.connector_type,
-          is_fresh_24h: inst.is_fresh_24h,
-          require_vpn_match: inst.require_vpn_match,
-          has_credentials: inst.has_credentials,
-        }));
-
-      await executeSyncRequest({
-        scopeType: 'country',
-        country: countryCode,
-        countryLabel,
-        institutionId: null,
-        institutionName: null,
-        force,
-        ipPreflightEnabled,
-        targets,
-        toolArgs: { country: countryCode, force },
-        triggerEl,
-      });
-    },
-    [executeSyncRequest],
-  );
-
-  const handleRunInstitutionSync = useCallback(
-    async (institutionId: string, force: boolean, triggerEl?: HTMLButtonElement | null) => {
-      if (pendingSyncCountRef.current > 0) {
-        return;
-      }
-      const conn = connectionsRef.current;
-      const inst = conn?.institutions.find((item) => item.id === institutionId);
-      if (!inst || !inst.enabled) {
-        return;
-      }
-      const countryCode = inst.country_group.trim();
-      const countryUpper = countryCode.toUpperCase();
-      const matchedGroupEntry = Object.entries(conn?.country_groups ?? {}).find(
-        ([code]) => code.trim().toUpperCase() === countryUpper,
-      );
-      const countryLabel = matchedGroupEntry?.[1]?.label ?? countryCode;
-      const ipPreflightEnabled = Boolean(conn?.ip_preflight_enabled);
-      const targets: SyncTargetPreview[] = [
-        {
-          institution_id: inst.id,
-          name: inst.name,
-          connector_type: inst.connector_type,
-          is_fresh_24h: inst.is_fresh_24h,
-          require_vpn_match: inst.require_vpn_match,
-          has_credentials: inst.has_credentials,
-        },
-      ];
-
-      await executeSyncRequest({
-        scopeType: 'institution',
-        country: countryCode,
-        countryLabel,
-        institutionId: inst.id,
-        institutionName: inst.name,
-        force,
-        ipPreflightEnabled,
-        targets,
-        toolArgs: { institution_ids: [inst.id], force },
-        triggerEl,
-      });
-    },
-    [executeSyncRequest],
-  );
-
-  const handleDismissSyncDrawer = useCallback(() => {
-    if (syncSessionRunningRef.current) return;
-    setSyncSession(null);
-    setDrawerBrowserSyncNotice(null);
-    const trigger = syncTriggerRef.current;
-    syncTriggerRef.current = null;
-    queueMicrotask(() => {
-      if (trigger && trigger.isConnected && !trigger.disabled) {
-        trigger.focus();
-      } else {
-        refreshButtonRef.current?.focus();
-      }
-    });
-  }, []);
-
-  const handleStartBrowserSync = useCallback(
-    async (
-      institutionId: string,
-    ): Promise<{ ok: boolean; name?: string; error?: string; ignored?: boolean }> => {
-      if (!bridge.canMessage) return { ok: false, ignored: true };
-      if (browserSyncPendingRef.current !== null) return { ok: false, ignored: true };
-      const conn = connectionsRef.current;
-      const inst = conn?.institutions.find((item) => item.id === institutionId);
-      if (!inst || !inst.enabled || inst.connector_type !== 'browser_fallback') {
-        return {
-          ok: false,
-          name: inst?.name,
-          error: 'Institution is disabled or no longer configured for Browser Sync.',
-        };
-      }
-      const seq = ++browserSyncSeqRef.current;
-      const startMode = dataModeRef.current;
-      browserSyncPendingRef.current = inst.id;
-      setBrowserSyncPendingId(inst.id);
-      setDrawerBrowserSyncNotice(null);
-      try {
-        await bridge.sendMessage(buildBrowserSyncPrompt(inst, conn?.imports_dir));
-        if (!mountedRef.current || browserSyncSeqRef.current !== seq || dataModeRef.current !== startMode) {
-          return { ok: false, ignored: true };
-        }
-        return { ok: true, name: inst.name };
-      } catch (err) {
-        if (!mountedRef.current || browserSyncSeqRef.current !== seq || dataModeRef.current !== startMode) {
-          return { ok: false, ignored: true };
-        }
-        return {
-          ok: false,
-          name: inst.name,
-          error: errMsg(err),
-        };
-      } finally {
-        if (browserSyncSeqRef.current === seq) {
-          browserSyncPendingRef.current = null;
-          if (mountedRef.current) {
-            setBrowserSyncPendingId(null);
-          }
-        }
-      }
-    },
-    [bridge],
-  );
-
-  const handleDrawerBrowserSync = useCallback(
-    async (institutionId: string) => {
-      const res = await handleStartBrowserSync(institutionId);
-      if (res.ignored) return;
-      if (res.ok) {
-        setDrawerBrowserSyncNotice(`Requested guided browser sync for ${res.name} in chat.`);
-      } else {
-        setErrorBanner({
-          message: res.name
-            ? `Could not trigger browser sync for ${res.name}: ${res.error}`
-            : `Could not trigger browser sync: ${res.error}`,
-          source: 'action',
-        });
-      }
-    },
-    [handleStartBrowserSync],
-  );
-
-  const browserSyncEligibleIds = useMemo<ReadonlySet<string>>(() => {
-    const ids = new Set<string>();
-    for (const inst of connections?.institutions ?? []) {
-      if (inst.enabled && inst.connector_type === 'browser_fallback') {
-        ids.add(inst.id);
-      }
-    }
-    return ids;
-  }, [connections]);
-
-  const institutionNames = useMemo<Record<string, string>>(() => {
-    const map: Record<string, string> = {};
-    for (const inst of connections?.institutions ?? []) {
-      map[inst.id] = inst.name;
-    }
-    return map;
-  }, [connections]);
-
-  const institutionConnectors = useMemo<Record<string, string>>(() => {
-    const map: Record<string, string> = {};
-    for (const inst of connections?.institutions ?? []) {
-      map[inst.id] = inst.connector_type;
-    }
-    return map;
-  }, [connections]);
 
   const activeTabHasData =
     (activeTab === 'overview' && Boolean(netWorth)) ||

@@ -4,7 +4,14 @@
  */
 import { vi } from 'vitest';
 import { EXPECTED_SERVER_API_VERSION, REQUIRED_APP_TOOLS } from '../App';
-import type { ConnectionsPayload, CurrencyCode, HostBridge, InstitutionItem, TabId } from '../types';
+import type {
+  BackupFileSummary,
+  ConnectionsPayload,
+  CurrencyCode,
+  HostBridge,
+  InstitutionItem,
+  TabId,
+} from '../types';
 
 /** Host bridge with every capability enabled and no-op async mocks; override any member. */
 export function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
@@ -107,3 +114,67 @@ export function deferred<T = void>(): {
   });
   return { promise, resolve, reject };
 }
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    Object.freeze(value);
+    for (const nested of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(nested);
+    }
+  }
+  return value;
+}
+
+/** Synthetic full-scope ZIP backup listed in the Connections tab's Backup & Restore card. */
+export const BACKUP_FILE: BackupFileSummary = deepFreeze({
+  filename: 'synthetic_backup.zip',
+  location: 'backups',
+  path: '/tmp/fp/backups/synthetic_backup.zip',
+  size_bytes: 4096,
+  modified_at: '2026-12-07T09:00:00Z',
+  kind: 'zip_backup',
+  export_scope: 'full',
+  schema_version: 6,
+  source_data_mode: 'live',
+  has_encrypted_credentials: false,
+  is_pre_import_backup: false,
+});
+
+/** `app_inspect_backup` result for `BACKUP_FILE`: compatible, no migrations, no credentials. */
+export const INSPECTION = deepFreeze({
+  status: 'ok',
+  source_kind: 'zip_backup',
+  filename: BACKUP_FILE.filename,
+  size_bytes: 4096,
+  export_scope: 'full',
+  exported_at: null,
+  app_version: null,
+  source_data_mode: 'live',
+  active_data_mode: 'live',
+  compatible: true,
+  needs_app_upgrade: false,
+  detected_schema_version: 6,
+  current_schema_version: 6,
+  migration_required: false,
+  pending_migrations: [],
+  can_full_restore: true,
+  can_connections_only: true,
+  has_encrypted_credentials: false,
+  encrypted_credentials_count: 0,
+  encrypted_credential_keys: [],
+  summary: { institutions: 0, accounts: 0 },
+  connections_preview: { institutions: [], gdrive_folders: [], country_groups: [] },
+  credential_setup_checklist: [],
+  credential_setup_summary: {
+    total: 0,
+    ready: 0,
+    missing: 0,
+    invalid: 0,
+    config_missing: 0,
+    info: 0,
+    optional: 0,
+    deprecated: 0,
+    action_required: 0,
+  },
+  warnings: [],
+});
