@@ -20,6 +20,7 @@ Use this workflow when a financial institution has no read-only API or official 
 2. **Human Login & MFA Hand-Off:**
    - Open `portal_url` in the browser (or, in Antigravity, let the user open it via the **Portal** button in the Connections tab).
    - Pause and let the user sign in, complete 2FA/MFA, and solve any bot verification manually.
+   - **External Browser Fallback:** If the embedded webview browser is blocked or returns a login/bot-protection error (e.g., Cloudflare Turnstile failure or `"Unable to Process Request"`), open `portal_url` in the user's external browser (or attach via Chrome DevTools MCP if available) and pause for manual sign-in, MFA, and verification there.
 3. **Export Read-Only Statements:**
    - Once the user confirms they are logged in, guide or navigate strictly to the **Statements / Positions / Export** page.
    - Prefer machine-readable formats in priority order: **OFX / QFX** → **CSV** (Holdings & Transactions) → **PDF** (Monthly Statement).
@@ -107,6 +108,13 @@ Use this workflow when a financial institution has no read-only API or official 
   1. Rosegate / ServiceMac portals do **not** expose CSV/OFX/QFX payment history exports; navigate strictly read-only to **`/mortgage`** (to inspect live principal/escrow balances and payment history), **`/escrow`** (disbursement status), and **`/documents`** (never click Make a Payment, AutoPay, Escrow Settings, or Account Settings).
   2. On **`/documents`**, download all available **Form 1098** PDFs (`*_707_*.pdf`) and recent **Monthly Billing Statement** PDFs (`*_96_*.pdf`).
 - **Save & Ingest:** Save downloaded PDFs into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", property_id="<property_id>")`. Form 1098 PDFs parse automatically; any Monthly Billing Statement PDFs queued in `needs_review` should be previewed for the user and committed only after explicit confirmation via `record_parsed_statement(record_type="mortgage_update", ...)` with `monotonic_balance_date: true` and `payment_entry` P/I/Escrow breakdown.
+
+#### Rocket Mortgage (`RKT-PaymentActivity-*.csv` & Monthly Billing Statement PDFs)
+- **Portal & VPN:** Set `country_group: "US"` (`https://rocket.com/mortgage/servicing`), `portal_kind: "mortgage_servicer"`, `parser_hint: "mortgage_pdf"`. Confirm a US VPN is active before opening the portal, then pause for manual Turnstile verification, sign-in, and MFA (using the **External Browser Fallback** above if the embedded webview returns `"Unable to Process Request"`).
+- **Read-Only Export:**
+  1. Navigate strictly read-only to **`/mortgage/servicing/<loan_id>/transactions`** (never click Pay Extra, Make a Payment, Edit, or Cancel payment) and click **Download CSV transaction history** (`RKT-PaymentActivity-MMDDYY.csv`).
+  2. Navigate strictly read-only to **`/mortgage/servicing/<loan_id>/documents`** and download recent **Monthly mortgage statement** PDFs (and **Form 1098** PDFs when available).
+- **Save & Ingest:** Move the CSV and PDFs into `<imports_dir>/manual/rocket_mortgage/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/rocket_mortgage", portal_id="rocket_mortgage", property_id="<property_id>")`. Both `RKT-PaymentActivity-*.csv` (`mortgage_csv`) and monthly statement PDFs (`mortgage_pdf`) parse automatically once the mortgage (`loan_suffix` / `portal_id`) is linked; if `ingest_documents` does not update `last_synced_at` for the `browser_fallback` portal, update `institutions` and `property_portals` for `id="rocket_mortgage"` in `ledger.db` to `last_synced_at=<UTC ISO>` and `last_sync_status="ok"`.
 
 #### Provident Funding (Loan Summary, Payment History DOM & PDFs)
 - **Portal & VPN:** Set `country_group: "US"` (`https://www.provident.com/`), `portal_kind: "mortgage_servicer"`, `parser_hint: "mortgage_pdf"`. Confirm a US VPN is active if `require_vpn_match` is enabled before opening the portal, then pause for manual sign-in (top-right customer login banner) and any MFA/security check until `Servicing/Account/LoanSummary.aspx` loads.

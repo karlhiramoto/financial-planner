@@ -502,6 +502,16 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
             rf"Escrow\s*\(Taxes\s*(?:&|and)\s*Insurance\){_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
+    if monthly_pi is None and monthly_escrow is not None and monthly_escrow >= 0.0:
+        regular_monthly = _extract_first_amount(
+            text,
+            [
+                rf"Regular\s+Monthly\s+Payment{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"Total\s+Monthly\s+Payment{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            ],
+        )
+        if regular_monthly is not None and regular_monthly > monthly_escrow:
+            monthly_pi = round(regular_monthly - monthly_escrow, 2)
     escrow_balance = _extract_first_amount(
         text,
         [
@@ -517,7 +527,8 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     maturity_date = _parse_human_date(maturity_m.group(1)) if maturity_m else None
 
     stmt_m = re.search(
-        r"Statement\s+Date\s*[:\-]\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        r"Statement[ \t]+Date[ \t]{0,16}(?:[:\-][ \t]{0,16}|\r?\n[ \t]{0,16})"
+        r"([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
         text,
         re.IGNORECASE,
     )
@@ -569,11 +580,15 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     usd_hits = len(re.findall(r"\$|\bUSD\b", text))
     currency = "EUR" if eur_hits > usd_hits else "USD"
 
+    servicer = _extract_payer_or_servicer(text)
+    if servicer is None and re.search(r"\bRocket\s+Mortgage\b", text[:5000], re.IGNORECASE):
+        servicer = "Rocket Mortgage"
+
     return (
         "mortgage_pdf",
         {
             "record_type": "mortgage_statement",
-            "servicer": _extract_payer_or_servicer(text),
+            "servicer": servicer,
             "loan_suffix": loan_suffix,
             "property_address": property_address,
             "currency": currency,
