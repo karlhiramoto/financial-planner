@@ -100,10 +100,16 @@ MORTGAGE_KEYWORDS_RE = re.compile(
 ADDITIVE_TAX_TOTAL_KEYS = {"federal_tax_withheld_usd", "foreign_tax_paid_usd"}
 
 
-def _extract_first_amount(text: str, patterns: list[str]) -> float | None:
+def _extract_first_amount(
+    text: str,
+    patterns: list[str],
+    *,
+    reject_bare_int_before_alpha: bool = False,
+) -> float | None:
     """Match ordered regex patterns and return the parsed numeric value of group 1.
 
     Skips false positives preceded by `OMB No.` / `Form ` / `Box ` / `Line ` or followed by `-####`.
+    When `reject_bare_int_before_alpha` is True, also skips bare integers (e.g. IRS box numbers `3 Mortgage...`).
     """
     for pat in patterns:
         for m in re.finditer(pat, text, re.IGNORECASE):
@@ -117,6 +123,12 @@ def _extract_first_amount(text: str, patterns: list[str]) -> float | None:
                 continue
             if _HYPHEN_ID_SUFFIX_RE.match(suffix):
                 continue
+            if (
+                reject_bare_int_before_alpha
+                and re.fullmatch(r"\d{1,2}", raw)
+                and re.match(r"^[ \t]+[A-Za-z]", suffix)
+            ):
+                continue
             val = parse_number(raw)
             return round(val, 2)
     return None
@@ -127,13 +139,14 @@ def _extract_tax_year(text: str, filename: str) -> int | None:
         r"(?:Tax\s+Year|For\s+calendar\s+year|Calendar\s+Year)[:\s]+(20\d{2})\b",
         r"\b(20\d{2})\s+(?:Consolidated\s+)?Form\s+109[89]",
         r"\bForm\s+109[89](?:-[A-Z]+)?\s+(?:for\s+)?(20\d{2})\b",
+        r"(?:\(Rev\.[^\r\n]{1,40}\)|Form\s+109[89])[^\r\n]*\r?\n[ \t]*(20\d{2})\b",
         r"\b(20\d{2})\s+Tax\s+(?:Statement|Reporting|Summary)\b",
     ]
     for pat in year_patterns:
         m = re.search(pat, text, re.IGNORECASE)
         if m:
             return int(m.group(1))
-    m_fn = re.search(r"\b(20\d{2})\b", filename)
+    m_fn = re.search(r"(?<!\d)(20\d{2})(?!\d)", filename)
     if m_fn:
         return int(m_fn.group(1))
     return None
@@ -169,22 +182,28 @@ def _sanitize_entity_name(raw: str | None) -> str | None:
 
 def _extract_payer_or_servicer(text: str) -> str | None:
     patterns = [
-        r"(?:Payer(?:'s)?|Recipient(?:'s)?[ \t]+Lender|Lender(?:'s)?|Mortgage[ \t]+Servicer|Servicer)(?:[ \t]+Name)?[ \t]{0,16}[:\-][ \t]{0,16}([^\r\n]+)",
-        r"PAYER'S[ \t]+name[^\r\n]*\r?\n[ \t]*([^\r\n]+)",
-        r"RECIPIENT'S/LENDER'S[ \t]+name[^\r\n]*\r?\n[ \t]*([^\r\n]+)",
+        r"(?:Payer(?:['’]s)?|Recipient(?:['’]s)?[ \t]+Lender|Lender(?:['’]s)?|Mortgage[ \t]+Servicer|Servicer)(?:[ \t]+Name)?[ \t]{0,16}[:\-][ \t]{0,16}([^\r\n]+)",
+        r"PAYER['’]S[ \t]+name[^\r\n]*\r?\n[ \t]*([^\r\n]+)",
+        r"RECIPIENT['’]S/LENDER['’]S[ \t]+name[^\r\n]*\r?\n[ \t]*([^\r\n]+)",
     ]
     for pat in patterns:
         m = re.search(pat, text, re.IGNORECASE)
         if m:
             candidate = _sanitize_entity_name(m.group(1))
-            if candidate:
+            if candidate and not re.match(
+                r"^(?:P\.?O\.?\s*BOX|OMB\s+No|foreign\s+postal\s+code|city\s+or\s+town|state\s+or\s+province)",
+                candidate,
+                re.IGNORECASE,
+            ):
                 return candidate
+    if re.search(r"\bnewrez", text, re.IGNORECASE):
+        return "NewRez"
     return None
 
 
 _LABELED_LOAN_SUFFIX_RE = re.compile(
     r"\b(?:Loan|Account|Acct\.?|Mortgage)"
-    r"(?:[ \t]{1,8}(?:Number|No\.?|#|ID)(?:[ \t]{0,8}[:\-_][ \t]{0,8}|[ \t]{1,8})"
+    r"(?:[ \t]{0,8}(?:Number|No\.?|#|ID)(?:[ \t]{0,8}[:\-_][ \t]{0,8}|[ \t]{1,8})"
     r"|[ \t]{0,8}:[ \t]{0,8})"
     r"([X*•.\-0-9]{3,28}(?:[ \t][X*•0-9]{2,6}(?![-/]\d)){0,5})",
     re.IGNORECASE,
@@ -402,8 +421,9 @@ def _extract_1098_totals(text: str) -> dict[str, float]:
         (
             "mortgage_interest_received_usd",
             [
-                rf"(?:Box\s*)?1\b\s+Mortgage\s+interest\s+received(?:\s+from\s+payer(?:\(s\))?/?borrower(?:\(s\))?)?{_VAL_SEP}{MONEY_TOKEN}",
-                rf"Mortgage\s+interest\s+received(?:\s+from\s+payer(?:\(s\))?/?borrower(?:\(s\))?)?{_VAL_SEP}{MONEY_TOKEN}",
+                rf"(?:Box\s*)?1\b\s+M\s*ortgage\s+interest\s+received(?:\s+from\s+payer(?:\(s\))?/?borrower(?:\(s\))?)?{_VAL_SEP}{MONEY_TOKEN}",
+                rf"M\s*ortgage\s+interest\s+received(?:\s+from\s+payer(?:\(s\))?/?borrower(?:\(s\))?)?{_VAL_SEP}{MONEY_TOKEN}",
+                rf"(?:Box\s*)?1\b\s+M\s*ortgage\s+interest\s+received[^\r\n]*\r?\n[ \t]*(\$\s*{_NUM_CORE}(?![/-]\d))",
             ],
         ),
         (
@@ -411,6 +431,7 @@ def _extract_1098_totals(text: str) -> dict[str, float]:
             [
                 rf"(?:Box\s*)?2\b\s+Outstanding\s+mortgage\s+principal{_VAL_SEP}{MONEY_TOKEN}",
                 rf"Outstanding\s+mortgage\s+principal{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"(?:Box\s*)?2\b\s+Outstanding\s+mortgage\s+principal[^\r\n]*\r?\n[ \t]*(\$\s*{_NUM_CORE}(?![/-]\d))",
             ],
         ),
         (
@@ -425,11 +446,12 @@ def _extract_1098_totals(text: str) -> dict[str, float]:
             [
                 rf"(?:Box\s*)?10\b\s+(?:Real\s+estate|Property)\s+taxes(?:\s+paid)?{_VAL_SEP}{MONEY_TOKEN}",
                 rf"(?:Real\s+estate|Property)\s+taxes(?:\s+paid)?{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                rf"(?:Box\s*)?10\b\s+(?:Real\s+estate|Property)\s+taxes[^\r\n]*\r?\n[ \t]*(\$\s*{_NUM_CORE}(?![/-]\d))",
             ],
         ),
     ]
     for key, pats in specs:
-        val = _extract_first_amount(text, pats)
+        val = _extract_first_amount(text, pats, reject_bare_int_before_alpha=True)
         if val is not None:
             totals[key] = val
     return totals
@@ -478,14 +500,15 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     principal = _extract_first_amount(
         text,
         [
-            rf"(?:Unpaid|Outstanding|Remaining|Current)\s+Principal\s+Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            rf"Principal\s+Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"(?:Unpaid|Outstanding|Remaining|Current)\s*Principal\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"Outstanding\s*Principal{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"(?<!Total )(?<!Total)(?<!Deferred )(?<!Deferred)\bPrincipal\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
     if principal is None or principal <= 0.0:
         return None
 
-    rate_m = re.search(r"Interest\s+Rate[:.\t ]+(\d{1,2}(?:[.,]\d{1,4})?)\s*%", text, re.IGNORECASE)
+    rate_m = re.search(r"Interest\s*Rate[:.\t ]+(\d{1,2}(?:[.,]\d{1,4})?)\s*%", text, re.IGNORECASE)
     interest_rate_pct = round(float(rate_m.group(1).replace(",", ".")), 4) if rate_m else None
 
     monthly_pi = _extract_first_amount(
@@ -498,26 +521,26 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     monthly_escrow = _extract_first_amount(
         text,
         [
-            rf"(?:Monthly\s+)?Escrow\s+(?:Payment|Amount|Deposit){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"(?:Monthly\s+)?Escrow\s*(?:Payment|Amount|Deposit){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
             rf"Escrow\s*\(Taxes\s*(?:&|and)\s*Insurance\){_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
     escrow_balance = _extract_first_amount(
         text,
         [
-            rf"Escrow\s+Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"(?:Current\s*)?Escrow\s*Balance{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
 
     maturity_m = re.search(
-        r"Maturity\s+Date\s*[:\-]\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        r"Maturity\s*Date\s*[:\-\s]\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
         text,
         re.IGNORECASE,
     )
     maturity_date = _parse_human_date(maturity_m.group(1)) if maturity_m else None
 
     stmt_m = re.search(
-        r"Statement\s+Date\s*[:\-]\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        r"Statement\s*Date\s*[:\-\s]\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})",
         text,
         re.IGNORECASE,
     )
@@ -526,7 +549,7 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     # Masked loan suffix (last 4 digits only — never persist full loan numbers!)
     loan_suffix = extract_loan_suffix_from_text(text)
 
-    prop_addr_m = re.search(r"Property\s+Address\s*[:\-]\s*([^\r\n]+)", text, re.IGNORECASE)
+    prop_addr_m = re.search(r"Property\s*Address\s*[:\-]\s*([^\r\n]+)", text, re.IGNORECASE)
     property_address = _sanitize_entity_name(prop_addr_m.group(1)) if prop_addr_m else None
 
     last_pay_date_m = re.search(
@@ -557,9 +580,35 @@ def _parse_mortgage_statement_text(text: str) -> tuple[str, dict[str, Any]] | No
     last_total_payment = _extract_first_amount(
         text,
         [
-            rf"(?:Last\s+Payment\s+Amount|Total\s+Payment\s+Received|Total\s+Monthly\s+Payment|Regular\s+Monthly\s+Payment){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"(?:Last\s+Payment\s+Amount|Total\s+Payment\s+Received|Total\s+Monthly\s+Payment|Regular\s*Monthly\s*Payment){_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
+    if monthly_pi is None and last_total_payment is not None:
+        monthly_pi = round(max(0.0, last_total_payment - (monthly_escrow or 0.0)), 2)
+
+    if last_payment_date is None:
+        tx_m = re.search(
+            r"Transaction\s*Activity[^\r\n]*\r?\n[^\r\n]*\r?\n\s*(\d{1,2}/\d{1,2}/\d{4})\s+Regular\s*Payment[^\r\n]*?(\$\s*[\d,]+\.\d{2})\s+(\$\s*[\d,]+\.\d{2})",
+            text,
+            re.IGNORECASE,
+        )
+        if tx_m:
+            last_payment_date = _parse_human_date(tx_m.group(1))
+            if last_total_payment is None:
+                last_total_payment = round(parse_number(tx_m.group(3)), 2)
+
+    past_m = re.search(r"Past\s*Payments\s*Breakdown([\s\S]{0,500})", text, re.IGNORECASE)
+    if past_m:
+        past_block = past_m.group(1)
+        _col_amt = rf"((?:[$€£][ \t]{{0,4}})?{_NUM_CORE})"
+        if last_principal_paid is None:
+            last_principal_paid = _extract_first_amount(past_block, [rf"\bPrincipal{_VAL_SEP}{_col_amt}"])
+        if last_interest_paid is None:
+            last_interest_paid = _extract_first_amount(past_block, [rf"\bInterest{_VAL_SEP}{_col_amt}"])
+        if last_escrow_paid is None:
+            last_escrow_paid = _extract_first_amount(past_block, [rf"\bEscrow{_VAL_SEP}{_col_amt}"])
+        if last_total_payment is None:
+            last_total_payment = _extract_first_amount(past_block, [rf"\bTotal{_VAL_SEP}{_col_amt}"])
 
     # Require at least one secondary mortgage attribute alongside principal balance for high confidence
     if all(v is None for v in (interest_rate_pct, monthly_pi, monthly_escrow, escrow_balance, maturity_date)):

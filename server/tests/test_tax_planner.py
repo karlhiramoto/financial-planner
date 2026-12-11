@@ -1024,7 +1024,101 @@ def test_parse_tax_forms_and_mortgage_from_text_and_real_pdfs(
     assert res_eu_mtg[1]["interest_rate_pct"] == pytest.approx(2.45)
     assert res_eu_mtg[1]["monthly_pi"] == pytest.approx(920.0)
 
-    # 6. Malformed PDF, unrecognized PDF, and oversized PDF (> MAX_PDF_BYTES) safely return None
+    # 6. NewRez-style Form 1098 grid layout (kerning-split label, next-line $ amount, bare box numbers rejected,
+    #    NEWREZLLCDBA payer fallback, (Rev. ...)\nYYYY year without filename year, and Box 10 next-line $ amount)
+    newrez_1098_text = """
+    NEWREZLLCDBA
+    RECIPIENT’S/LENDER’S name, street address, city or town, state or province, country, ZIP or
+    foreign postal code, and telephone no.
+    Form 1098 (Rev. April 2025)
+    2025
+    1 M ortgage interest received from payer(s)/borrower(s)* Copy B
+    $ 5,440.96 For Payer/
+    2 Outstanding mortgage principal 3 Mortgage origination date Borrower
+    $ 133,296.19 02/14/2020
+    6 Points paid on purchase 7 If address of property securing mortgage is the
+    $ entered in box 8.
+    10 Real estate taxes paid
+    $ 1,250.00
+    """
+    res_nr_1098 = parse_tax_or_mortgage_text(newrez_1098_text, filename="newrez_yearly_statement.pdf")
+    assert res_nr_1098 is not None
+    assert res_nr_1098[0] == "tax_doc_pdf"
+    assert res_nr_1098[1]["form_type"] == "1098"
+    assert res_nr_1098[1]["tax_year"] == 2025
+    assert res_nr_1098[1]["payer"] == "NewRez"
+    assert res_nr_1098[1]["totals"]["mortgage_interest_received_usd"] == pytest.approx(5440.96)
+    assert res_nr_1098[1]["totals"]["outstanding_mortgage_principal_usd"] == pytest.approx(133296.19)
+    assert res_nr_1098[1]["totals"]["property_taxes_paid_usd"] == pytest.approx(1250.00)
+    assert "points_paid_usd" not in res_nr_1098[1]["totals"]
+
+    # 7. NewRez-style Monthly Mortgage Statement (spaceless labels, TotalPrincipalBalance $0.00 ignored, 2-col Past Payments)
+    newrez_mtg_text = """
+    MORTGAGE STATEMENT
+    StatementDate: 12/05/2026
+    AccountNumber ****9999
+    Website: www.newrez.com
+    Escrow(TaxesandInsurance) $0.00
+    RegularMonthlyPayment $708.80
+    Account Information
+    OutstandingPrincipal $127,038.06 Past Payments Breakdown
+    InterestRate 4.1250%
+    PropertyAddress: 100DEMOSTREET
+    Principal $271.17 $3,193.49
+    Interest $437.63 $5,312.11
+    CurrentEscrowBalance $0.00 Escrow $0.00 $0.00
+    Total $708.80 $8,505.60
+    MaturityDate 03/01/2050
+    Transaction Activity (11/03/2026 - 12/04/2026)
+    Date Description Charges Payments
+    12/01/2026 RegularPayment-(Due12/1/2026) $0.00 $708.80
+    TotalPrincipalBalance $0.00 TotalDeferredPrincipalBalance $0.00
+    """
+    res_nr_mtg = parse_tax_or_mortgage_text(newrez_mtg_text, parser_hint="mortgage_pdf")
+    assert res_nr_mtg is not None
+    assert res_nr_mtg[0] == "mortgage_pdf"
+    assert res_nr_mtg[1]["servicer"] == "NewRez"
+    assert res_nr_mtg[1]["loan_suffix"] == "...9999"
+    assert res_nr_mtg[1]["principal_balance"] == pytest.approx(127038.06)
+    assert res_nr_mtg[1]["interest_rate_pct"] == pytest.approx(4.125)
+    assert res_nr_mtg[1]["monthly_pi"] == pytest.approx(708.80)
+    assert res_nr_mtg[1]["monthly_escrow"] == pytest.approx(0.0)
+    assert res_nr_mtg[1]["escrow_balance"] == pytest.approx(0.0)
+    assert res_nr_mtg[1]["maturity_date"] == "2050-03-01"
+    assert res_nr_mtg[1]["statement_date"] == "2026-12-05"
+    assert res_nr_mtg[1]["last_payment_date"] == "2026-12-01"
+    assert res_nr_mtg[1]["last_principal_paid"] == pytest.approx(271.17)
+    assert res_nr_mtg[1]["last_interest_paid"] == pytest.approx(437.63)
+    assert res_nr_mtg[1]["last_escrow_paid"] == pytest.approx(0.0)
+    assert res_nr_mtg[1]["last_total_payment"] == pytest.approx(708.80)
+
+    # 7b. Negative-match & fallback isolation: Total Principal Balance $0.00 must be skipped before real Principal Balance,
+    #     and Past Payments Breakdown Total must populate last_total_payment when RegularMonthlyPayment is absent
+    total_bal_guard_text = """
+    Mortgage Statement
+    Servicer: Demo Servicer LLC
+    Total Principal Balance: $0.00
+    Deferred Principal Balance: $0.00
+    Principal Balance: $150,000.00
+    Interest Rate: 4.00%
+    Past Payments Breakdown
+    Principal $250.00 $2,500.00
+    Interest $500.00 $5,000.00
+    Escrow $0.00 $0.00
+    Total $750.00 $7,500.00
+    """
+    res_guard = parse_tax_or_mortgage_text(total_bal_guard_text, parser_hint="mortgage_pdf")
+    assert res_guard is not None
+    assert res_guard[1]["principal_balance"] == pytest.approx(150000.0)
+    assert res_guard[1]["last_principal_paid"] == pytest.approx(250.0)
+    assert res_guard[1]["last_interest_paid"] == pytest.approx(500.0)
+    assert res_guard[1]["last_total_payment"] == pytest.approx(750.0)
+    assert parse_tax_or_mortgage_text(
+        "Mortgage Statement\nTotal Principal Balance: $0.00\nTotalPrincipalBalance $0.00\nInterest Rate: 4.0%",
+        parser_hint="mortgage_pdf",
+    ) is None
+
+    # 8. Malformed PDF, unrecognized PDF, and oversized PDF (> MAX_PDF_BYTES) safely return None
     corrupt_pdf = tmp_path / "corrupt.pdf"
     corrupt_pdf.write_bytes(b"%PDF-1.4\nnot valid pdf data\x00\xff")
     unrecognized_pdf = tmp_path / "random_memo.pdf"
