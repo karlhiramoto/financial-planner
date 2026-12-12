@@ -6474,3 +6474,379 @@ def test_prop_santander_pension_fuzzed_eu_amounts(eur_cents: int, units_x1e5: in
     assert parsed["market_value_local"] == pytest.approx(mv_eur, abs=1e-6)
     assert parsed["quantity"] == pytest.approx(units, abs=1e-6)
     assert parsed["market_price_local"] == pytest.approx(round(mv_eur / units, 5), abs=1e-6)
+
+
+def test_sold_property_statements_do_not_fall_back_onto_active_property(tmp_path: Path) -> None:
+    """Marking 1 of 2 properties sold must not collapse lender/portal/HOA fallbacks onto the remaining active property."""
+    from financial_planner.connectors.statement_parsers.appfolio_pdf import resolve_matching_property_id
+    from financial_planner.connectors.statement_parsers.mortgage_tax_pdf import resolve_matching_mortgage
+    from financial_planner.connectors.statement_parsers.property_statements import _resolve_hoa_property_id
+
+    repo = LedgerRepository(tmp_path / "sold_match.db")
+    repo.upsert_property_portal(
+        {"id": "pt_pm", "name": "Demo PM", "portal_kind": "property_manager", "portal_url": "https://pm.example/"}
+    )
+    repo.upsert_property_portal(
+        {"id": "pt_hoa", "name": "Demo HOA", "portal_kind": "hoa", "portal_url": "https://hoa.example/"}
+    )
+    repo.upsert_property_portal(
+        {"id": "pt_mtg", "name": "Demo Lender", "portal_kind": "mortgage_servicer", "portal_url": "https://lender.example/"}
+    )
+    repo.upsert_property(
+        {
+            "id": "prop_oak",
+            "name": "123 Oak St",
+            "property_role": "managed_rental",
+            "country": "US",
+            "pm_portal_id": "pt_pm",
+            "hoa_portal_id": "pt_hoa",
+            "hoa_name": "Shared Condos HOA",
+            "active": False,
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "prop_elm",
+            "name": "456 Elm Ave",
+            "property_role": "managed_rental",
+            "country": "US",
+            "pm_portal_id": "pt_pm",
+            "hoa_portal_id": "pt_hoa",
+            "hoa_name": "Shared Condos HOA",
+            "active": True,
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_oak",
+            "property_id": "prop_oak",
+            "portal_id": "pt_mtg",
+            "servicer": "Demo Servicing Co",
+            "loan_suffix": "1111",
+            "principal_balance": 100000.0,
+            "interest_rate_pct": 5.0,
+            "monthly_pi": 800.0,
+        }
+    )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_elm",
+            "property_id": "prop_elm",
+            "portal_id": "pt_mtg",
+            "servicer": "Demo Servicing Co",
+            "loan_suffix": None,
+            "principal_balance": 150000.0,
+            "interest_rate_pct": 5.5,
+            "monthly_pi": 1000.0,
+        }
+    )
+
+    with repo.connect() as conn:
+        # 1. Mortgage: sold property statement with suffix (masked or raw) & address must NOT fall through onto prop_elm
+        for sfx in ("...1111", "1111"):
+            assert (
+                resolve_matching_mortgage(
+                    conn,
+                    loan_suffix=sfx,
+                    servicer="Demo Servicing Co",
+                    property_address="123 Oak St",
+                )
+                is None
+            )
+            # Portal-scoped match on a sold mortgage also returns None
+            assert (
+                resolve_matching_mortgage(
+                    conn,
+                    portal_id="pt_mtg",
+                    loan_suffix=sfx,
+                    servicer="Demo Servicing Co",
+                    property_address="123 Oak St",
+                )
+                is None
+            )
+        # Conflicting/renumbered suffix on sold property must NOT drop mtg_oak and collapse servicer onto mtg_elm
+        assert (
+            resolve_matching_mortgage(
+                conn,
+                loan_suffix="...9999",
+                servicer="Demo Servicing Co",
+                property_address="123 Oak St",
+            )
+            is None
+        )
+        assert (
+            resolve_matching_mortgage(
+                conn,
+                loan_suffix="...9999",
+                servicer="Demo Servicing Co",
+            )
+            is None
+        )
+        # Servicer-only and portal-only fallbacks see 2 mortgages (sold + active) and refuse to guess
+        assert resolve_matching_mortgage(conn, servicer="Demo Servicing Co") is None
+        assert resolve_matching_mortgage(conn, portal_id="pt_mtg") is None
+        # Explicit sold property_id is rejected
+        assert resolve_matching_mortgage(conn, default_property_id="prop_oak") is None
+        # Active property still matches unambiguously by address (without leaking internal helper column)
+        matched_elm = resolve_matching_mortgage(
+            conn,
+            servicer="Demo Servicing Co",
+            property_address="456 Elm Ave",
+            portal_id="pt_mtg",
+        )
+        assert matched_elm is not None
+        assert matched_elm["id"] == "mtg_elm"
+        assert "property_active" not in matched_elm
+
+        # 1b. Deactivated mortgage (mortgages.active = 0) stays in disambiguation pool so servicer never collapses onto active
+        repo.upsert_property({"id": "prop_oak", "name": "123 Oak St", "property_role": "managed_rental", "country": "US", "active": True})
+        repo.upsert_mortgage({"id": "mtg_oak", "property_id": "prop_oak", "active": False})
+        assert (
+            resolve_matching_mortgage(
+                conn,
+                loan_suffix="...1111",
+                servicer="Demo Servicing Co",
+                property_address="123 Oak St",
+            )
+            is None
+        )
+        assert resolve_matching_mortgage(conn, servicer="Demo Servicing Co") is None
+        # Restore prop_oak=sold, mtg_oak=active for remaining checks
+        repo.upsert_property({"id": "prop_oak", "name": "123 Oak St", "property_role": "managed_rental", "country": "US", "active": False})
+        repo.upsert_mortgage({"id": "mtg_oak", "property_id": "prop_oak", "active": True})
+
+        # 1c. body_hits with 2 mortgages on sold prop_oak must NOT fall through to unrelated active mtg_elm via servicer,
+        # and active prop_elm with 1 inactive + 1 active mortgage of distinct servicers still narrows by servicer in raw_text
+        repo.upsert_mortgage(
+            {
+                "id": "mtg_oak_heloc",
+                "property_id": "prop_oak",
+                "servicer": "Legacy Bank",
+                "principal_balance": 20000.0,
+                "interest_rate_pct": 6.0,
+                "monthly_pi": 250.0,
+            }
+        )
+        repo.upsert_mortgage(
+            {
+                "id": "mtg_oak",
+                "property_id": "prop_oak",
+                "servicer": "Legacy Bank",
+            }
+        )
+        assert (
+            resolve_matching_mortgage(
+                conn,
+                servicer="Demo Servicing Co",
+                raw_text="Mortgage Statement for 123 Oak St. Servicer: Demo Servicing Co",
+            )
+            is None
+        )
+        repo.upsert_mortgage(
+            {
+                "id": "mtg_elm_old",
+                "property_id": "prop_elm",
+                "servicer": "Old Refi Bank",
+                "principal_balance": 0.0,
+                "interest_rate_pct": 4.0,
+                "monthly_pi": 0.0,
+                "active": False,
+            }
+        )
+        repo.upsert_property(
+            {
+                "id": "prop_cedar",
+                "name": "999 Cedar Ct",
+                "property_role": "managed_rental",
+                "country": "US",
+                "active": True,
+            }
+        )
+        repo.upsert_mortgage(
+            {
+                "id": "mtg_cedar",
+                "property_id": "prop_cedar",
+                "servicer": "Demo Servicing Co",
+                "principal_balance": 120000.0,
+                "interest_rate_pct": 5.25,
+                "monthly_pi": 850.0,
+            }
+        )
+        matched_refi_elm = resolve_matching_mortgage(
+            conn,
+            servicer="Demo Servicing Co",
+            raw_text="Mortgage Statement for 456 Elm Ave. Servicer: Demo Servicing Co",
+        )
+        assert matched_refi_elm is not None
+        assert matched_refi_elm["id"] == "mtg_elm"
+        assert "property_active" not in matched_refi_elm
+        # Clean up extra test rows so remaining portal/HOA checks stay focused
+        conn.execute("DELETE FROM mortgages WHERE id IN ('mtg_oak_heloc', 'mtg_elm_old', 'mtg_cedar')")
+        conn.execute("DELETE FROM properties WHERE id = 'prop_cedar'")
+        repo.upsert_mortgage({"id": "mtg_oak", "property_id": "prop_oak", "servicer": "Demo Servicing Co"}, conn=conn)
+        conn.commit()
+
+        # 2. PM / owner statements: portal linked to sold + active must NOT auto-attach nameless statement to active
+        assert resolve_matching_property_id(conn, default_property_id=None, property_name="123 Oak St", portal_id="pt_pm") is None
+        assert resolve_matching_property_id(conn, default_property_id=None, property_name="123 Oak St") is None
+        assert resolve_matching_property_id(conn, default_property_id=None, property_name=None, portal_id="pt_pm") is None
+        assert resolve_matching_property_id(conn, default_property_id="prop_oak", property_name=None) is None
+        assert (
+            resolve_matching_property_id(conn, default_property_id=None, property_name="456 Elm Ave", portal_id="pt_pm")
+            == "prop_elm"
+        )
+
+        # 2b. Single-property sold portal must NOT attach nameless statement OR escape to another active property/primary
+        repo.upsert_property_portal(
+            {"id": "pt_sold_only_pm", "name": "Sold PM", "portal_kind": "property_manager", "portal_url": "https://soldpm.example/"}
+        )
+        repo.upsert_property_portal(
+            {"id": "pt_sold_only_hoa", "name": "Sold HOA", "portal_kind": "hoa", "portal_url": "https://soldhoa.example/"}
+        )
+        repo.upsert_property_portal(
+            {"id": "pt_sold_only_mtg", "name": "Sold Lender", "portal_kind": "mortgage_servicer", "portal_url": "https://soldmtg.example/"}
+        )
+        repo.upsert_property(
+            {
+                "id": "prop_home",
+                "name": "100 Home Lane",
+                "property_role": "primary_residence",
+                "country": "US",
+                "active": True,
+            }
+        )
+        repo.upsert_property(
+            {
+                "id": "prop_pine",
+                "name": "789 Pine Rd",
+                "property_role": "managed_rental",
+                "country": "US",
+                "pm_portal_id": "pt_sold_only_pm",
+                "hoa_portal_id": "pt_sold_only_hoa",
+                "hoa_name": "Pine HOA",
+                "active": False,
+            }
+        )
+        repo.upsert_mortgage(
+            {
+                "id": "mtg_pine",
+                "property_id": "prop_pine",
+                "portal_id": "pt_sold_only_mtg",
+                "servicer": "Pine Bank Corp",
+                "principal_balance": 90000.0,
+                "interest_rate_pct": 4.5,
+                "monthly_pi": 600.0,
+            }
+        )
+        # Sole-sold-property portals reject nameless fallback AND never escape to global pool
+        assert resolve_matching_property_id(conn, default_property_id=None, property_name=None, portal_id="pt_sold_only_pm") is None
+        assert (
+            resolve_matching_property_id(
+                conn,
+                default_property_id=None,
+                property_name="Oak Meadows HOA",
+                raw_text="Bill To: 100 Home Lane",
+                portal_id="pt_sold_only_hoa",
+                exclude_primary=False,
+            )
+            is None
+        )
+        assert resolve_matching_mortgage(conn, portal_id="pt_sold_only_mtg") is None
+        assert (
+            resolve_matching_mortgage(
+                conn,
+                portal_id="pt_sold_only_mtg",
+                servicer="Demo Servicing Co",
+                property_address="456 Elm Ave",
+            )
+            is None
+        )
+        assert (
+            _resolve_hoa_property_id(
+                conn,
+                default_property_id=None,
+                portal_id="pt_sold_only_hoa",
+                hoa_name="Shared Condos HOA",
+                raw_text="Shared Condos HOA Monthly Dues",
+            )
+            is None
+        )
+
+        # 3. HOA statements: shared HOA name across sold + active stays ambiguous instead of mis-attaching to active
+        assert (
+            _resolve_hoa_property_id(
+                conn,
+                default_property_id=None,
+                portal_id="pt_hoa",
+                hoa_name="Shared Condos HOA",
+                raw_text="Shared Condos HOA Monthly Dues",
+            )
+            is None
+        )
+        assert (
+            _resolve_hoa_property_id(
+                conn,
+                default_property_id=None,
+                portal_id=None,
+                hoa_name="Shared Condos HOA",
+                raw_text="Shared Condos HOA Monthly Dues",
+            )
+            is None
+        )
+        # Distinct HOA name on active unit: sold property's HOA name still returns None (scoped & unscoped),
+        # AND a statement explicitly naming the sold address in raw_text must NOT fall through to active unit's hoa_name
+        repo.upsert_property(
+            {
+                "id": "prop_elm",
+                "name": "456 Elm Ave",
+                "property_role": "managed_rental",
+                "country": "US",
+                "pm_portal_id": "pt_pm",
+                "hoa_portal_id": "pt_hoa",
+                "hoa_name": "Elm Terrace HOA",
+                "active": True,
+            }
+        )
+        assert (
+            _resolve_hoa_property_id(
+                conn,
+                default_property_id=None,
+                portal_id="pt_hoa",
+                hoa_name="Shared Condos HOA",
+                raw_text="Shared Condos HOA Monthly Dues",
+            )
+            is None
+        )
+        assert (
+            _resolve_hoa_property_id(
+                conn,
+                default_property_id=None,
+                portal_id=None,
+                hoa_name="Shared Condos HOA",
+                raw_text="Shared Condos HOA Monthly Dues",
+            )
+            is None
+        )
+        # Sold address in raw_text + active property's hoa_name -> must NOT fall through to prop_elm!
+        for pt in ("pt_hoa", None):
+            assert (
+                _resolve_hoa_property_id(
+                    conn,
+                    default_property_id=None,
+                    portal_id=pt,
+                    hoa_name="Elm Terrace HOA",
+                    raw_text="Elm Terrace HOA Dues for 123 Oak St",
+                )
+                is None
+            )
+        assert (
+            _resolve_hoa_property_id(
+                conn,
+                default_property_id=None,
+                portal_id="pt_hoa",
+                hoa_name="Elm Terrace HOA",
+                raw_text="Elm Terrace HOA Monthly Dues",
+            )
+            == "prop_elm"
+        )
+

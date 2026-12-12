@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS properties (
     annual_property_tax REAL DEFAULT 0.0,
     annual_insurance REAL DEFAULT 0.0,
     monthly_hoa REAL DEFAULT 0.0,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1        -- 0 = sold: kept for history & links, left out of Net Worth & rental analytics
 );
 
 CREATE TABLE IF NOT EXISTS mortgages (

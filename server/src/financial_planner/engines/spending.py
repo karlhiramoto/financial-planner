@@ -2103,6 +2103,18 @@ def analyze_spending(
         for p in properties_list
         if p.get("active")
     ]
+    sold_properties = sorted(
+        (
+            {
+                "id": str(p["id"]),
+                "name": str(p["name"]),
+                "property_role": str(p["property_role"]),
+            }
+            for p in properties_list
+            if not p.get("active")
+        ),
+        key=lambda p: (p["name"], p["id"]),
+    )
 
     return {
         "start_date": eff_start_dt.isoformat(),
@@ -2142,6 +2154,7 @@ def analyze_spending(
         "uncategorized_groups": uncategorized_groups,
         "available_categories": available_categories,
         "available_properties": available_properties,
+        "sold_properties": sold_properties,
         "transactions": capped_transactions,
         "transactions_total_count": transactions_total_count,
         "transactions_filtered_count": transactions_filtered_count,

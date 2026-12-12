@@ -2226,4 +2226,126 @@ describe('SpendingTab', () => {
       );
     });
   });
+
+  it('keeps a sold rental linked when its rule is edited and offers sold rentals in every property picker', async () => {
+    const callServerTool = vi.fn(async () => ({ status: 'saved', updated_count: 1 }));
+    render(
+      <SpendingTab
+        spending={{
+          ...SAMPLE_SPENDING,
+          available_properties: [],
+          sold_properties: [
+            { id: 'prop_oak', name: 'Demo Oak Rental', property_role: 'managed_rental' },
+            { id: 'prop_home', name: 'Demo Old Home', property_role: 'primary_residence' },
+          ],
+          uncategorized_summary: {
+            total_usd: 150,
+            total_eur: 136.36,
+            share_pct: 10,
+            tx_count: 1,
+            group_count: 1,
+            total_spend_tx_count: 10,
+            categorized_tx_count: 9,
+            categorized_pct: 90,
+          },
+          uncategorized_groups: [
+            {
+              group_key: 'oak_triage',
+              display_name: 'Oak Utility',
+              sample_merchant: 'Oak Utility',
+              sample_description: 'Oak Utility Bill',
+              suggested_pattern: 'OAK UTILITY',
+              tx_count: 1,
+              tx_ids: [101],
+              total_usd: 150,
+              total_eur: 136.36,
+              share_of_uncategorized_pct: 100,
+              latest_date: '2026-04-05',
+              currencies: ['USD'],
+              accounts: ['Checking'],
+              connections: ['Demo Bank'],
+              sources: ['Demo Bank · Checking'],
+            },
+          ],
+          transactions: [
+            ...SAMPLE_SPENDING.transactions,
+            {
+              id: 777,
+              account_id: 'chk_1',
+              booking_date: '2026-04-06',
+              account_name: 'Checking',
+              merchant: 'OAKRIDGE HOA',
+              description: 'Final HOA bill',
+              category: 'HOA',
+              tx_type: 'property_expense',
+              property_id: 'prop_oak',
+              is_rental_excluded: true,
+              amount_local: -150,
+              currency: 'USD',
+              amount_usd: -150,
+              amount_eur: -136.36,
+              is_internal_transfer: false,
+              is_recurring: false,
+              category_locked: false,
+              can_categorize: true,
+            },
+          ],
+          category_rules: [
+            {
+              id: 99,
+              pattern: 'OAKRIDGE HOA',
+              category: 'HOA',
+              tx_type: 'property_expense',
+              property_id: 'prop_oak',
+              priority: 100,
+            },
+          ],
+        }}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    // Triage picker keeps Primary vs Rental clear on sold properties
+    fireEvent.change(screen.getByLabelText('Triage type for Oak Utility'), {
+      target: { value: 'property_expense' },
+    });
+    const triageProperty = screen.getByLabelText('Triage property for Oak Utility') as HTMLSelectElement;
+    expect(within(triageProperty).getByText('Demo Oak Rental (Rental, sold)')).toBeInTheDocument();
+    expect(within(triageProperty).getByText('Demo Old Home (Primary, sold)')).toBeInTheDocument();
+
+    // Both the rule chip and the linked transaction row badge show the sold property name, not the raw ID
+    expect(screen.getAllByText('Demo Oak Rental (sold)')).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit rule OAKRIDGE HOA/i }));
+    const ruleProperty = screen.getByLabelText('Rule Property') as HTMLSelectElement;
+    expect(ruleProperty.value).toBe('prop_oak');
+    expect(within(ruleProperty).getByText('Property: Demo Oak Rental (sold)')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Category$/i), { target: { value: 'HOA Dues' } });
+    fireEvent.click(screen.getByRole('button', { name: /Update Rule/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        rule_id: 99,
+        pattern: 'OAKRIDGE HOA',
+        category: 'HOA Dues',
+        tx_type: 'property_expense',
+        property_id: 'prop_oak',
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText(/Select Mercadona/i));
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Housing' } });
+    fireEvent.change(screen.getByLabelText('Bulk Transaction Type'), { target: { value: 'property_expense' } });
+    fireEvent.change(screen.getByLabelText('Bulk Property'), { target: { value: 'prop_oak' } });
+    fireEvent.click(screen.getByRole('button', { name: /Apply to 1/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_categorize_transactions',
+        expect.objectContaining({ tx_type: 'property_expense', property_id: 'prop_oak' }),
+      );
+    });
+  });
 });

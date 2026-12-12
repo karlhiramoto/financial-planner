@@ -1696,6 +1696,7 @@ def get_real_estate_summary(
         "portals": portals_out,
         "primary_residences": primary_residences,
         "rentals": rentals,
+        "sold_properties": repo.list_sold_properties(),
         "portfolio_annual_history": portfolio_annual_history,
         "warnings": warnings,
         "advisory_disclaimer": ADVISORY_DISCLAIMER,

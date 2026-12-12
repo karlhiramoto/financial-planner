@@ -26,6 +26,7 @@ from .appfolio_pdf import (
     OWNER_STATEMENT_RE,
     PROPERTYWARE_MARKER_RE,
     _extract_statement_month,
+    _resolve_matching_property_candidate,
     extract_pdf_text_bounded,
     resolve_matching_property_id,
     upsert_owner_statement_cashflow,
@@ -544,7 +545,7 @@ def _resolve_hoa_property_id(
     raw_text: str,
 ) -> str | None:
     """Resolve active property (rental OR primary) for an HOA document using portal_id, hoa_name, or aliases."""
-    prop_id = resolve_matching_property_id(
+    prop_id, prop_active = _resolve_matching_property_candidate(
         conn,
         default_property_id=default_property_id,
         property_name=hoa_name,
@@ -553,36 +554,38 @@ def _resolve_hoa_property_id(
         exclude_primary=False,
     )
     if prop_id is not None:
-        return prop_id
+        return prop_id if prop_active else None
     if default_property_id:
         return None
 
-    # Try matching against properties.hoa_name explicitly (scoped strictly to portal_id when provided!)
+    # Try matching against properties.hoa_name explicitly (scoped strictly to portal_id when provided!).
+    # Keep sold properties in the pool so a sold unit sharing an hoa_name/portal cannot collapse 2 -> 1
+    # and mis-attach its HOA statement onto a remaining active unit.
     norm_body = re.sub(r"[^a-z0-9]+", " ", f"{hoa_name or ''} {raw_text[:10_000]}".lower()).strip()
 
-    def _match_hoa_pool(pool: list[sqlite3.Row]) -> str | None:
+    def _match_hoa_pool(pool: list[sqlite3.Row]) -> sqlite3.Row | None:
         hits = []
         for r in pool:
             hn = re.sub(r"[^a-z0-9]+", " ", str(r["hoa_name"] or "").lower()).strip()
             if len(hn) >= 4 and f" {hn} " in f" {norm_body} ":
-                hits.append(str(r["id"]))
+                hits.append(r)
         return hits[0] if len(hits) == 1 else None
 
     if portal_id:
         clean_pt = str(portal_id).strip()
         pt_rows = conn.execute(
-            "SELECT id, hoa_name FROM properties WHERE active = 1 AND hoa_portal_id = ?",
+            "SELECT id, hoa_name, active FROM properties WHERE hoa_portal_id = ?",
             (clean_pt,),
         ).fetchall()
         if pt_rows:
             hit = _match_hoa_pool([r for r in pt_rows if r["hoa_name"]])
             if hit is not None:
-                return hit
-            if len(pt_rows) > 1:
-                return None
+                return str(hit["id"]) if hit["active"] else None
+            return None
 
-    rows = conn.execute("SELECT id, hoa_name FROM properties WHERE active = 1 AND hoa_name IS NOT NULL").fetchall()
-    return _match_hoa_pool(rows)
+    rows = conn.execute("SELECT id, hoa_name, active FROM properties WHERE hoa_name IS NOT NULL").fetchall()
+    hit = _match_hoa_pool(rows)
+    return str(hit["id"]) if (hit is not None and hit["active"]) else None
 
 
 def _reconcile_hoa_entry_type(

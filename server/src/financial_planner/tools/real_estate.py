@@ -209,7 +209,9 @@ def register(ctx: ToolContext) -> None:
                     if portal_kind == "property_manager" and str(prow["property_role"]).lower() == "primary_residence":
                         raise ValueError(f"Primary residence '{pid}' cannot be linked to a property manager portal.")
                 if portal_kind == "property_manager":
-                    conn.execute("UPDATE properties SET pm_portal_id = NULL WHERE pm_portal_id = ?", (portal_id,))
+                    conn.execute(
+                        "UPDATE properties SET pm_portal_id = NULL WHERE pm_portal_id = ? AND active = 1", (portal_id,)
+                    )
                     for pid in linked_prop_ids:
                         conn.execute("UPDATE properties SET pm_portal_id = ? WHERE id = ?", (portal_id, pid))
                         if platform:
@@ -218,7 +220,9 @@ def register(ctx: ToolContext) -> None:
                                 (platform, pid),
                             )
                 else:
-                    conn.execute("UPDATE properties SET hoa_portal_id = NULL WHERE hoa_portal_id = ?", (portal_id,))
+                    conn.execute(
+                        "UPDATE properties SET hoa_portal_id = NULL WHERE hoa_portal_id = ? AND active = 1", (portal_id,)
+                    )
                     for pid in linked_prop_ids:
                         conn.execute("UPDATE properties SET hoa_portal_id = ? WHERE id = ?", (portal_id, pid))
         return portal
@@ -260,12 +264,18 @@ def register(ctx: ToolContext) -> None:
             else:
                 country = str(existing["country"])
 
+            # `active=False` marks a property as sold; an edit that omits it never brings a sold property back
+            if payload.get("active") is not None:
+                active = _parse_strict_bool(payload["active"], field="active")
+            else:
+                active = bool(existing["active"]) if existing is not None else True
+
             data: dict[str, Any] = {
                 "id": prop_id,
                 "name": name,
                 "property_role": role,
                 "country": country,
-                "active": True,
+                "active": active,
             }
 
             if existing is None or payload.get("currency") is not None:
@@ -577,7 +587,10 @@ def register(ctx: ToolContext) -> None:
         action: Literal["upsert_property", "upsert_mortgage", "upsert_portal", "record_ledger_entries"],
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        """Strictly local SQLite upsert for properties, mortgages, real estate portals, and verified HOA/mortgage ledger entries."""
+        """Strictly local SQLite upsert for properties, mortgages, real estate portals, and verified HOA/mortgage ledger entries.
+
+        For `upsert_property`, `{"id": ..., "active": false}` marks a property as sold and `true` reactivates it.
+        """
         if action == "upsert_portal":
             portal = _validate_portal_upsert(payload)
             return {"status": "saved", "action": action, "portal": portal}
@@ -612,7 +625,7 @@ def register(ctx: ToolContext) -> None:
         currency: str | None = None,
         period: str = "TTM",
     ) -> dict[str, Any]:
-        """Create or update a property from the Real Estate tab and return refreshed real_estate + net_worth."""
+        """Create or update a property (`active=false` marks it sold) and return refreshed real_estate + net_worth."""
         period = normalize_real_estate_period(period)  # validate before mutating
         prop = _validate_property_upsert(payload, persist_net_worth=False)
         return {"status": "saved", "property": prop, **_real_estate_refresh_bundle(currency, period, persist_snapshot=True)}
