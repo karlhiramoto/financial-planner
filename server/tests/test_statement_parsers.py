@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from hypothesis import given, settings, strategies as st
 import pytest
 
 from factories import build_minimal_pdf
@@ -5816,6 +5819,661 @@ def test_parse_mortgage_pdf_keeps_stored_pi_and_servicer_over_inferred_values(tm
     assert unset_pi["principal_balance"] == pytest.approx(85000.0)
     assert unset_pi["monthly_pi"] == pytest.approx(700.0)
     assert unset_pi["servicer"] == "Example Second Servicing"
+
+
+def test_santander_pension_and_seguros_pdf_parsers_and_holding_snapshot_autocreate(tmp_path: Path) -> None:
+    """Santander Pensiones + Seguros PDFs parse into eu_pension accounts/holdings/txs, handle 0 EUR transfer-outs, isolate negative matches, and holding_snapshot auto-creates missing accounts when institution_id is provided."""
+    from financial_planner.connectors.gdrive_statements import commit_reviewed_statement, ingest_document_manifest
+    from financial_planner.connectors.statement_parsers.santander_pension_pdf import parse_santander_pension_text
+
+    # 1. Negative-match isolation on unrelated PDFs
+    assert parse_santander_pension_text("AppFolio Owner Statement\nEnding Balance: $1,200.00") is None
+    assert parse_santander_pension_text("EXTRACTO DE MOVIMIENTOS\nBanco Generico\nSaldo: 100,00") is None
+
+    imports = tmp_path / "imports"
+    san_dir = imports / "manual" / "santanderassetmanagement"
+    san_dir.mkdir(parents=True)
+
+    repo = LedgerRepository(tmp_path / "santander.db")
+    repo.upsert_fx_rate("2026-10-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "santanderassetmanagement",
+            "name": "Santander Pension",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+        }
+    )
+
+    plan_active_pdf = san_dir / "demo_pension_2026q3.pdf"
+    plan_active_pdf.write_bytes(
+        build_minimal_pdf(
+            [
+                "EXTRACTO DE MOVIMIENTOS 12/12/2026",
+                "FONDO 104 SANTANDER COLECTIVOS RV DEMO 2  DEMO HOLDER",
+                "PLAN 040 PPEPC EMPLEADOS DEMO  DEMO STREET 10",
+                "002 DEMO EMPLOYER S.L.  MADRID",
+                "OPERACIONES REALIZADAS DESDE 01.07.2026 HASTA 30.09.2026",
+                "01.07.2026 01.07.2026 SALDO ANTERIOR 20.000,00 10.000,00000 2,00000",
+                "31.07.2026 10.08.2026 AP. PROMOTOR SERV. CORRIENTES 500,00 250,00000 2,00000",
+                "20.08.2026 20.08.2026 TRASLADO ENTRADA 1.000,00 500,00000 2,00000",
+                "99.99.9999 99.99.9999 TOTALES PERIODO 1.500,00 10.750,00000 2,01000",
+                "DATOS ECONOMICOS AL 30.09.2026",
+                "Derecho consolidado al final del período 21.607,50",
+                "Unidades de Cuenta Totales 10.750,00000",
+                "Valor Unidad de Cuenta al final del período 2,01000",
+                "Aportaciones totales 5.000,00 1.500,00",
+                "Ingreso por Traspaso D.C. 15.000,00 1.000,00",
+            ]
+        )
+    )
+
+    plan_closed_pdf = san_dir / "demo_closed_2025q4.pdf"
+    plan_closed_pdf.write_bytes(
+        build_minimal_pdf(
+            [
+                "EXTRACTO DE MOVIMIENTOS 12/12/2026",
+                "FONDO 104 SANTANDER COLECTIVOS RV DEMO 2  DEMO HOLDER",
+                "PLAN 036 PPPC DEMO EMPRESAS  DEMO STREET 10",
+                "035 DEMO EMPLOYER S.L.  MADRID",
+                "OPERACIONES REALIZADAS DESDE 01.10.2025 HASTA 31.12.2025",
+                "20.10.2025 20.10.2025 SALIDA POR TRASPASO -15.000,00 -7.500,00000 2,00000",
+                "DATOS ECONOMICOS AL 31.12.2025",
+                "Derecho consolidado al final del período 0,00",
+                "Unidades de Cuenta Totales 0,00000",
+                "Valor Unidad de Cuenta al final del período 2,00000",
+            ]
+        )
+    )
+
+    seguros_pdf = san_dir / "demo_seguros_2026q3.pdf"
+    seguros_pdf.write_bytes(
+        build_minimal_pdf(
+            [
+                "DEMO HOLDER  Periodo de 01/07/2026 hasta 30/09/2026",
+                "Tomador: DEMO EMPLOYER, S.L",
+                "Nº Póliza: 9.001.234",
+                "SEGURO MIXTO DONDE EL TOMADOR ASUME EL RIESGO DE LA INVERSIÓN",
+                "EXTRACTO DE OPERACIONES",
+                "ENTIDAD ASEGURADORA: SANTANDER SEGUROS Y REASEGUROS, S.A.",
+                "Fondo individual acumulado a 30/09/2026: 425,50 €",
+            ]
+        )
+    )
+
+    res = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(plan_active_pdf), "filename": plan_active_pdf.name},
+            {"local_path": str(plan_closed_pdf), "filename": plan_closed_pdf.name},
+            {"local_path": str(seguros_pdf), "filename": seguros_pdf.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res["parsed"] == 3
+    assert res["needs_review_count"] == 0
+
+    accounts = {a["id"]: a for a in repo.list_accounts(active_only=False)}
+    assert "santander_pension_104_040_002" in accounts
+    assert accounts["santander_pension_104_040_002"]["account_type"] == "eu_pension"
+    assert accounts["santander_pension_104_040_002"]["tax_bucket"] == "eu_pension"
+    assert accounts["santander_pension_104_040_002"]["institution_id"] == "santanderassetmanagement"
+    assert "santander_seguros_1234" in accounts
+    assert accounts["santander_seguros_1234"]["name"] == "Santander Seguros (...1234)"
+
+    holdings = {h["account_id"]: h for h in repo.list_latest_holdings(primary_only=False)}
+    assert holdings["santander_pension_104_040_002"]["ticker"] == "MANUAL:SANTANDER_FP_104_040"
+    assert holdings["santander_pension_104_040_002"]["asset_category"] == "European Equity"
+    assert holdings["santander_pension_104_040_002"]["market_value_local"] == pytest.approx(21607.50)
+    assert holdings["santander_pension_104_040_002"]["market_value_usd"] == pytest.approx(21607.50 * 1.10)
+    assert holdings["santander_pension_104_040_002"]["market_price_local"] == pytest.approx(2.01)
+    assert holdings["santander_pension_104_040_002"]["quantity"] == pytest.approx(10750.0)
+    assert holdings["santander_pension_104_040_002"]["cost_basis_local"] == pytest.approx(20000.0)
+    assert "santander_pension_104_036_035" not in holdings
+    with repo.connect() as conn:
+        closed_row = conn.execute(
+            "SELECT market_value_local, quantity FROM holdings WHERE account_id = 'santander_pension_104_036_035'"
+        ).fetchone()
+    assert closed_row is not None
+    assert closed_row["market_value_local"] == pytest.approx(0.0)
+    assert closed_row["quantity"] == pytest.approx(0.0)
+    closed_txs = repo.list_transactions(account_ids=["santander_pension_104_036_035"])
+    assert len(closed_txs) == 1
+    assert closed_txs[0]["tx_type"] == "transfer"
+    assert closed_txs[0]["amount_local"] == pytest.approx(-15000.0)
+    assert holdings["santander_seguros_1234"]["ticker"] == "MANUAL:SANTANDER_SEG_1234"
+    assert holdings["santander_seguros_1234"]["market_value_local"] == pytest.approx(425.50)
+
+    txs = repo.list_transactions(account_ids=["santander_pension_104_040_002"])
+    assert {t["tx_type"] for t in txs} == {"deposit", "transfer"}
+
+    inst = repo.get_institution("santanderassetmanagement")
+    assert inst is not None and inst["last_sync_status"] == "ok"
+
+    # 2. Re-ingesting the same active PDF is idempotent (no duplicate transactions)
+    res_dup = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(plan_active_pdf), "filename": plan_active_pdf.name}],
+        allowed_root=imports,
+    )
+    assert res_dup["skipped_duplicate"] == 1
+    assert len(repo.list_transactions(account_ids=["santander_pension_104_040_002"])) == 2
+
+    # 3. record_parsed_statement(holding_snapshot) auto-creates account when institution_id is supplied
+    nr_doc_id = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "filename": "manual_pension_snapshot.pdf",
+            "file_hash_sha256": "b" * 64,
+            "status": "needs_review",
+        }
+    )
+    with pytest.raises(ValueError, match="Account 'missing_no_inst' not found"):
+        commit_reviewed_statement(
+            repo,
+            document_id=nr_doc_id,
+            record_type="holding_snapshot",
+            payload={
+                "account_id": "missing_no_inst",
+                "as_of_date": "2026-12-10",
+                "ticker": "DEMO_PENSION",
+                "quantity": 100.0,
+                "market_value_local": 500.0,
+                "currency": "EUR",
+            },
+        )
+    committed = commit_reviewed_statement(
+        repo,
+        document_id=nr_doc_id,
+        record_type="holding_snapshot",
+        payload={
+            "account_id": "santander_manual_snapshot",
+            "institution_id": "santanderassetmanagement",
+            "account_name": "Demo Manual Pension",
+            "account_type": "eu_pension",
+            "as_of_date": "2026-12-10",
+            "ticker": "DEMO_PENSION",
+            "quantity": 100.0,
+            "market_value_local": 500.0,
+            "currency": "EUR",
+        },
+    )
+    assert committed["status"] == "parsed"
+    auto_acct = repo.get_account("santander_manual_snapshot")
+    assert auto_acct is not None
+    assert auto_acct["account_type"] == "eu_pension"
+    assert auto_acct["tax_bucket"] == "eu_pension"
+
+
+def test_santander_pension_edge_cases_negative_isolation_out_of_order_and_institution_collision(
+    tmp_path: Path,
+) -> None:
+    """Exercise negative isolation, invalid calendar dates, fallback NAV, closed-plan clamps, same-day ops, registry hints, institution collision, and out-of-order ingestion."""
+    from financial_planner.connectors.gdrive_statements import ingest_document_manifest
+    from financial_planner.connectors.statement_parsers.registry import dispatch_statement_parser
+    from financial_planner.connectors.statement_parsers.santander_pension_pdf import (
+        MAX_SANTANDER_PDF_BYTES,
+        parse_santander_pension_pdf,
+        parse_santander_pension_text,
+    )
+
+    # 1. Negative-match isolation (non-Santander Spanish pension, empty, missing metrics/dates, Seguros without markers)
+    assert parse_santander_pension_text("") is None
+    assert parse_santander_pension_text("   \n  ") is None
+    assert (
+        parse_santander_pension_text(
+            "EXTRACTO DE MOVIMIENTOS 12/12/2026\n"
+            "FONDO 104 BANCO DEMO RV\n"
+            "DATOS ECONOMICOS AL 30.09.2026\n"
+            "Derecho consolidado al final del período 10.000,00\n"
+            "Unidades de Cuenta Totales 5.000,00000\n"
+        )
+        is None
+    )
+    assert (
+        parse_santander_pension_text(
+            "EXTRACTO DE MOVIMIENTOS 12/12/2026\n"
+            "FONDO 104 SANTANDER COLECTIVOS\n"
+            "DATOS ECONOMICOS AL 30.09.2026\n"
+            "Unidades de Cuenta Totales 5.000,00000\n"
+        )
+        is None
+    )
+    assert (
+        parse_santander_pension_text(
+            "EXTRACTO DE MOVIMIENTOS\n"
+            "FONDO 104 SANTANDER COLECTIVOS\n"
+            "Derecho consolidado al final del período 10.000,00\n"
+            "Unidades de Cuenta Totales 5.000,00000\n"
+        )
+        is None
+    )
+    assert (
+        parse_santander_pension_text(
+            "SANTANDER SEGUROS Y REASEGUROS, S.A.\n"
+            "Nº Póliza: 9.001.234\n"
+            "Saldo: 100,00\n"
+        )
+        is None
+    )
+    assert (
+        parse_santander_pension_text(
+            "SANTANDER SEGUROS Y REASEGUROS, S.A.\n"
+            "EXTRACTO DE OPERACIONES\n"
+            "Nº Póliza: ABC\n"
+            "Fondo individual acumulado a 30/09/2026: 425,50 €\n"
+        )
+        is None
+    )
+
+    # 2. Invalid calendar dates rejected in headers and skipped in operations
+    assert (
+        parse_santander_pension_text(
+            "EXTRACTO DE MOVIMIENTOS 31/02/2026\n"
+            "FONDO 104 SANTANDER COLECTIVOS\n"
+            "Derecho consolidado al final del período 1.000,00\n"
+            "Unidades de Cuenta Totales 500,00000\n"
+        )
+        is None
+    )
+    assert (
+        parse_santander_pension_text(
+            "SANTANDER SEGUROS Y REASEGUROS, S.A.\n"
+            "EXTRACTO DE OPERACIONES\n"
+            "Nº Póliza: 9 001 234\n"
+            "Fondo individual acumulado a 31/02/2026: 425,50 €\n"
+        )
+        is None
+    )
+
+    # 3. Fallback NAV calculation (omitted Valor Unidad), Multi-Asset, withdrawal, same-day identical ops, and invalid op date skip
+    parsed_fallback = parse_santander_pension_text(
+        "EXTRACTO DE MOVIMIENTOS 15/10/2026\n"
+        "FONDO 205 SANTANDER MIXTO ESPAÑA  DEMO HOLDER\n"
+        "PLAN 012 PP DEMO MIXTO  PASEO CASTELLANA 10\n"
+        "OPERACIONES REALIZADAS DESDE 01.07.2026 HASTA 30.09.2026\n"
+        "31.02.2026 31.02.2026 APORTACION INVALIDA 100,00 50,00000 2,00000\n"
+        "10.08.2026 10.08.2026 AP. VOLUNTARIA 250,00 100,00000 2,50000\n"
+        "10.08.2026 10.08.2026 AP. VOLUNTARIA 250,00 100,00000 2,50000\n"
+        "15.08.2026 15.08.2026 RESCATE PARCIAL -100,00 -40,00000 2,50000\n"
+        "Derecho consolidado al final del período 1.000,00\n"
+        "Unidades de Cuenta Totales 400,00000\n"
+    )
+    assert parsed_fallback is not None
+    assert parsed_fallback["as_of_date"] == "2026-09-30"
+    assert parsed_fallback["market_price_local"] == pytest.approx(2.5)
+    assert parsed_fallback["fund_name"] == "SANTANDER MIXTO ESPAÑA"
+    assert parsed_fallback["plan_name"] == "PP DEMO MIXTO"
+    assert len(parsed_fallback["operations"]) == 3
+    assert parsed_fallback["operations"][2]["tx_type"] == "withdrawal"
+
+    # Zero-unit fallback NAV guard
+    parsed_zero_units = parse_santander_pension_text(
+        "EXTRACTO DE MOVIMIENTOS 30/09/2026\n"
+        "FONDO 205 SANTANDER MIXTO\n"
+        "Derecho consolidado al final del período 0,00\n"
+        "Unidades de Cuenta Totales 0,00000\n"
+    )
+    assert parsed_zero_units is not None
+    assert parsed_zero_units["market_price_local"] == pytest.approx(0.0)
+
+    # Seguros with space-separated policy digits and 0,00 balance
+    parsed_seg_zero = parse_santander_pension_text(
+        "SANTANDER SEGUROS\n"
+        "EXTRACTO DE OPERACIONES\n"
+        "N.º Póliza: 9 005 678\n"
+        "Fondo individual acumulado a 30/09/2026: 0,00 €\n"
+    )
+    assert parsed_seg_zero is not None
+    assert parsed_seg_zero["policy_digits"] == "9005678"
+    assert parsed_seg_zero["market_value_local"] == pytest.approx(0.0)
+
+    # 4. File-level guards, registry hint fast-path, institution collision, and out-of-order ingestion
+    imports = tmp_path / "imports"
+    san_dir = imports / "manual" / "santanderassetmanagement"
+    san_dir.mkdir(parents=True)
+    repo = LedgerRepository(tmp_path / "san_edge.db")
+    repo.upsert_fx_rate("2026-10-01", "EUR", "USD", 1.10, "test")
+    # Configure BOTH `santander` (bank) and `santanderassetmanagement` (pension)
+    repo.upsert_institution(
+        {
+            "id": "santander",
+            "name": "Banco Santander",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "santanderassetmanagement",
+            "name": "Santander Pension",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+        }
+    )
+
+    with repo.connect() as conn:
+        assert (
+            parse_santander_pension_pdf(
+                tmp_path / "missing.pdf",
+                repo,
+                document_id=1,
+                conn=conn,
+            )
+            is None
+        )
+        corrupt_pdf = san_dir / "corrupt.pdf"
+        corrupt_pdf.write_bytes(b"not a real pdf")
+        assert parse_santander_pension_pdf(corrupt_pdf, repo, document_id=1, conn=conn) is None
+        non_san_pdf = san_dir / "other.pdf"
+        non_san_pdf.write_bytes(build_minimal_pdf(["Generic Statement", "Balance: 100.00"]))
+        assert (
+            dispatch_statement_parser(
+                non_san_pdf,
+                repo,
+                document_id=1,
+                parser_hint="santander_pension_pdf",
+                conn=conn,
+            )
+            is None
+        )
+        oversize_pdf = san_dir / "oversize.pdf"
+        oversize_pdf.write_bytes(b"%PDF-1.4\n")
+        with mock.patch.object(Path, "lstat", return_value=os.stat_result((0o100644, 0, 0, 1, 0, 0, MAX_SANTANDER_PDF_BYTES + 1, 0, 0, 0))):
+            assert parse_santander_pension_pdf(oversize_pdf, repo, document_id=1, conn=conn) is None
+
+    # Ingest Q3 2026 (newer) FIRST, then Q1 2026 (older) for the same plan (without subplan)
+    q3_pdf = san_dir / "mixto_2026q3.pdf"
+    q3_pdf.write_bytes(
+        build_minimal_pdf(
+            [
+                "EXTRACTO DE MOVIMIENTOS 10/10/2026",
+                "FONDO 205 SANTANDER MIXTO",
+                "PLAN 012 PP DEMO MIXTO",
+                "OPERACIONES REALIZADAS DESDE 01.07.2026 HASTA 30.09.2026",
+                "10.08.2026 10.08.2026 AP. VOLUNTARIA 250,00 100,00000 2,50000",
+                "10.08.2026 10.08.2026 AP. VOLUNTARIA 250,00 100,00000 2,50000",
+                "15.08.2026 15.08.2026 RESCATE PARCIAL -100,00 -40,00000 2,50000",
+                "DATOS ECONOMICOS AL 30.09.2026",
+                "Derecho consolidado al final del período 1.000,00",
+                "Unidades de Cuenta Totales 400,00000",
+                "Aportaciones totales 800,00 500,00",
+            ]
+        )
+    )
+    q1_pdf = san_dir / "mixto_2026q1.pdf"
+    q1_pdf.write_bytes(
+        build_minimal_pdf(
+            [
+                "EXTRACTO DE MOVIMIENTOS 10/04/2026",
+                "FONDO 205 SANTANDER MIXTO",
+                "PLAN 012 PP DEMO MIXTO",
+                "OPERACIONES REALIZADAS DESDE 01.01.2026 HASTA 31.03.2026",
+                "10.02.2026 10.02.2026 AP. VOLUNTARIA 300,00 150,00000 2,00000",
+                "DATOS ECONOMICOS AL 31.03.2026",
+                "Derecho consolidado al final del período 600,00",
+                "Unidades de Cuenta Totales 300,00000",
+                "Valor Unidad de Cuenta al final del período 2,00000",
+                "Aportaciones totales 500,00 300,00",
+            ]
+        )
+    )
+    # Closed plan with non-zero units & Aportaciones totales in text must clamp to 0.0
+    closed_clamp_pdf = san_dir / "closed_clamp.pdf"
+    closed_clamp_pdf.write_bytes(
+        build_minimal_pdf(
+            [
+                "EXTRACTO DE MOVIMIENTOS 10/04/2026",
+                "FONDO 205 SANTANDER MIXTO",
+                "PLAN 099 PP DEMO CLOSED",
+                "DATOS ECONOMICOS AL 31.03.2026",
+                "Derecho consolidado al final del período 0,00",
+                "Unidades de Cuenta Totales 10,00000",
+                "Aportaciones totales 500,00 0,00",
+            ]
+        )
+    )
+
+    res_q3 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[{"local_path": str(q3_pdf), "filename": q3_pdf.name}],
+        allowed_root=imports,
+    )
+    assert res_q3["parsed"] == 1
+    res_q1 = ingest_document_manifest(
+        repo,
+        source="browser_download",
+        manifest=[
+            {"local_path": str(q1_pdf), "filename": q1_pdf.name},
+            {"local_path": str(closed_clamp_pdf), "filename": closed_clamp_pdf.name},
+        ],
+        allowed_root=imports,
+    )
+    assert res_q1["parsed"] == 2
+
+    acct = repo.get_account("santander_pension_205_012")
+    assert acct is not None
+    assert acct["institution_id"] == "santanderassetmanagement"
+    assert acct["balance_as_of"] == "2026-09-30"
+
+    latest = {h["account_id"]: h for h in repo.list_latest_holdings(primary_only=False)}
+    assert latest["santander_pension_205_012"]["as_of_date"] == "2026-09-30"
+    assert latest["santander_pension_205_012"]["market_value_local"] == pytest.approx(1000.0)
+    assert latest["santander_pension_205_012"]["asset_category"] == "Multi-Asset"
+    assert "santander_pension_205_099" not in latest
+    with repo.connect() as conn:
+        clamp_row = conn.execute(
+            "SELECT quantity, cost_basis_local FROM holdings WHERE account_id = 'santander_pension_205_099'"
+        ).fetchone()
+    assert clamp_row is not None
+    assert clamp_row["quantity"] == pytest.approx(0.0)
+    assert clamp_row["cost_basis_local"] == pytest.approx(0.0)
+
+    all_txs = repo.list_transactions(account_ids=["santander_pension_205_012"])
+    # 2 identical AP. VOLUNTARIA on 2026-08-10 + 1 RESCATE PARCIAL + 1 Q1 AP. VOLUNTARIA = 4
+    assert len(all_txs) == 4
+    assert {t["tx_type"] for t in all_txs} == {"deposit", "withdrawal"}
+
+
+def test_commit_reviewed_statement_holding_snapshot_autocreate_and_sync_state(tmp_path: Path) -> None:
+    """Verify holding_snapshot auto-creation defaults, validation errors, and browser_fallback sync-state updates."""
+    from financial_planner.connectors.gdrive_statements import commit_reviewed_statement
+
+    repo = LedgerRepository(tmp_path / "commit_hs.db")
+    repo.upsert_fx_rate("2026-10-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {
+            "id": "fresh_browser_portal",
+            "name": "Fresh Browser Portal",
+            "connector_type": "browser_fallback",
+            "country_group": "ES",
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "market_data_global",
+            "name": "Market Data",
+            "connector_type": "market_data",
+            "country_group": "GLOBAL",
+        }
+    )
+
+    doc_browser_id = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "extracted_summary_json": {"portal_id": "fresh_browser_portal"},
+            "filename": "portal_snap.pdf",
+            "file_hash_sha256": "c" * 64,
+            "status": "needs_review",
+        }
+    )
+    doc_gdrive_id = repo.record_ingested_document(
+        {
+            "source_type": "gdrive",
+            "filename": "gdrive_snap.pdf",
+            "file_hash_sha256": "d" * 64,
+            "status": "needs_review",
+        }
+    )
+
+    # Error paths
+    with pytest.raises(ValueError, match="<= 80 chars"):
+        commit_reviewed_statement(
+            repo,
+            document_id=doc_browser_id,
+            record_type="holding_snapshot",
+            payload={
+                "account_id": "x" * 81,
+                "as_of_date": "2026-12-10",
+                "ticker": "T1",
+                "quantity": 1.0,
+                "market_value_local": 10.0,
+            },
+        )
+    with pytest.raises(ValueError, match="Institution 'no_such_inst' not found"):
+        commit_reviewed_statement(
+            repo,
+            document_id=doc_browser_id,
+            record_type="holding_snapshot",
+            payload={
+                "account_id": "acc_bad_inst",
+                "institution_id": "no_such_inst",
+                "as_of_date": "2026-12-10",
+                "ticker": "T1",
+                "quantity": 1.0,
+                "market_value_local": 10.0,
+            },
+        )
+    with pytest.raises(ValueError, match="market_data institution"):
+        commit_reviewed_statement(
+            repo,
+            document_id=doc_browser_id,
+            record_type="holding_snapshot",
+            payload={
+                "account_id": "acc_md_inst",
+                "institution_id": "market_data_global",
+                "as_of_date": "2026-12-10",
+                "ticker": "T1",
+                "quantity": 1.0,
+                "market_value_local": 10.0,
+            },
+        )
+    with pytest.raises(ValueError, match="Unsupported account_type"):
+        commit_reviewed_statement(
+            repo,
+            document_id=doc_browser_id,
+            record_type="holding_snapshot",
+            payload={
+                "account_id": "acc_bad_type",
+                "institution_id": "fresh_browser_portal",
+                "account_type": "magic_vault",
+                "as_of_date": "2026-12-10",
+                "ticker": "T1",
+                "quantity": 1.0,
+                "market_value_local": 10.0,
+            },
+        )
+    with pytest.raises(ValueError, match="Unsupported tax_bucket"):
+        commit_reviewed_statement(
+            repo,
+            document_id=doc_browser_id,
+            record_type="holding_snapshot",
+            payload={
+                "account_id": "acc_bad_bucket",
+                "institution_id": "fresh_browser_portal",
+                "account_type": "roth_ira",
+                "tax_bucket": "fantasy_bucket",
+                "as_of_date": "2026-12-10",
+                "ticker": "T1",
+                "quantity": 1.0,
+                "market_value_local": 10.0,
+            },
+        )
+
+    # Non-browser_download does NOT mark browser_fallback institution fresh
+    commit_reviewed_statement(
+        repo,
+        document_id=doc_gdrive_id,
+        record_type="holding_snapshot",
+        payload={
+            "account_id": "acc_roth_gdrive",
+            "institution_id": "fresh_browser_portal",
+            "account_type": "roth_ira",
+            "as_of_date": "2026-12-10",
+            "ticker": "VTI",
+            "quantity": 10.0,
+            "market_value_local": 2500.0,
+            "currency": "USD",
+        },
+    )
+    roth_acct = repo.get_account("acc_roth_gdrive")
+    assert roth_acct is not None
+    assert roth_acct["tax_bucket"] == "tax_free"
+    assert roth_acct["institution_locked"] is True
+    inst_before = repo.get_institution("fresh_browser_portal")
+    assert inst_before is not None and inst_before["last_sync_status"] is None
+
+    # browser_download with doc.portal_id fallback marks browser_fallback institution "ok"
+    commit_reviewed_statement(
+        repo,
+        document_id=doc_browser_id,
+        record_type="holding_snapshot",
+        payload={
+            "account_id": "acc_portal_fallback",
+            "as_of_date": "2026-12-10",
+            "ticker": "MANUAL:PENSION_1",
+            "quantity": 5.0,
+            "market_value_local": 500.0,
+            "currency": "EUR",
+        },
+    )
+    inst_after = repo.get_institution("fresh_browser_portal")
+    assert inst_after is not None
+    assert inst_after["last_sync_status"] == "ok"
+    assert inst_after["last_synced_at"] is not None
+
+
+@given(raw_text=st.text(max_size=400))
+@settings(max_examples=60, deadline=None)
+def test_prop_santander_pension_text_never_crashes(raw_text: str) -> None:
+    """Arbitrary text never raises unhandled exceptions in parse_santander_pension_text."""
+    from financial_planner.connectors.statement_parsers.santander_pension_pdf import parse_santander_pension_text
+
+    res = parse_santander_pension_text(raw_text)
+    assert res is None or isinstance(res, dict)
+
+
+@given(
+    eur_cents=st.integers(min_value=0, max_value=50_000_000),
+    units_x1e5=st.integers(min_value=1, max_value=10_000_000),
+)
+@settings(max_examples=40, deadline=None)
+def test_prop_santander_pension_fuzzed_eu_amounts(eur_cents: int, units_x1e5: int) -> None:
+    """Valid EU-formatted Derecho consolidado and Unidades parse deterministically with fallback NAV."""
+    from financial_planner.connectors.statement_parsers.santander_pension_pdf import parse_santander_pension_text
+
+    def _fmt_eu(val: float, dec: int) -> str:
+        s = f"{val:,.{dec}f}"
+        return s.replace(",", "_").replace(".", ",").replace("_", ".")
+
+    mv_eur = eur_cents / 100.0
+    units = units_x1e5 / 100_000.0
+    text = (
+        "EXTRACTO DE MOVIMIENTOS 12/12/2026\n"
+        "FONDO 104 SANTANDER COLECTIVOS RV\n"
+        "PLAN 040 PPEPC EMPLEADOS\n"
+        "DATOS ECONOMICOS AL 30.09.2026\n"
+        f"Derecho consolidado al final del período {_fmt_eu(mv_eur, 2)}\n"
+        f"Unidades de Cuenta Totales {_fmt_eu(units, 5)}\n"
+    )
+    parsed = parse_santander_pension_text(text)
+    assert parsed is not None
+    assert parsed["market_value_local"] == pytest.approx(mv_eur, abs=1e-6)
+    assert parsed["quantity"] == pytest.approx(units, abs=1e-6)
+    assert parsed["market_price_local"] == pytest.approx(round(mv_eur / units, 5), abs=1e-6)
 
 
 def test_sold_property_statements_do_not_fall_back_onto_active_property(tmp_path: Path) -> None:
