@@ -10,6 +10,8 @@ with `tools/sync.py` and `tools/backup.py` lives in `connections_payload.py` and
 
 from __future__ import annotations
 
+import math
+from datetime import date
 from typing import Any, Literal
 
 from fastmcp.tools import ToolResult
@@ -19,7 +21,9 @@ from pydantic import StrictBool
 from ..connectors.asset_classification import (
     validate_investment_category_label,
 )
+from ..connectors.base import redact_secrets
 from ..connectors.market_data import (
+    MarketDataConnector,
     normalize_ticker_for_yahoo,
 )
 from ..connectors.sheets_bootstrap import (
@@ -36,6 +40,10 @@ from ..engines.accumulation import simulate_working_years_plan as compute_workin
 from ..engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from ..engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
 from ..engines.net_worth import compute_net_worth_summary
+from ..engines.net_worth_history import (
+    maybe_refresh_reconstructed_history,
+    rebuild_net_worth_history as compute_rebuild_net_worth_history,
+)
 from ..engines.real_estate import get_real_estate_summary as compute_real_estate_summary
 from ..engines.rebalancer import compute_rebalancing_plan
 from ..engines.spending import (
@@ -59,6 +67,7 @@ from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from ..tool_args import parse_strict_bool as _parse_strict_bool
 from ..tool_args import resolve_spending_window as _resolve_spending_window
 from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES
+from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE
 from . import ToolContext
 
@@ -818,4 +827,122 @@ def register(ctx: ToolContext) -> None:
             "locked_count": int(res["locked_count"]),
             "changes": list(res["changes"]),
             **refreshed,
+        }
+
+    @_app_tool("app_rebuild_net_worth_history")
+    async def app_rebuild_net_worth_history(
+        start_date: str = "2020-01-01",
+        fetch_market_history: StrictBool = True,
+        overwrite_bootstrap: StrictBool = False,
+        currency: str | None = None,
+    ) -> dict[str, Any]:
+        """Rebuild historical Net Worth snapshots from the Overview tab (GLOBAL market history + local SQLite)."""
+        runtime.reload_live_profile_if_changed()
+        req_ccy = _resolve_strict_currency(currency)
+        if not isinstance(start_date, str):
+            raise ValueError("start_date must be a YYYY-MM-DD string.")
+        clean_start = start_date.strip()
+        if not ISO_DATE_RE.match(clean_start):
+            raise ValueError(f"start_date must be a valid YYYY-MM-DD date, got '{start_date}'.")
+        try:
+            parsed_start = date.fromisoformat(clean_start)
+        except ValueError as exc:
+            raise ValueError(f"start_date must be a valid YYYY-MM-DD date, got '{start_date}'.") from exc
+        if parsed_start < date(1970, 1, 1):
+            raise ValueError("start_date must be on or after 1970-01-01.")
+        if not isinstance(fetch_market_history, bool):
+            raise ValueError("fetch_market_history must be a boolean.")
+        if not isinstance(overwrite_bootstrap, bool):
+            raise ValueError("overwrite_bootstrap must be a boolean.")
+
+        extra_warnings: list[str] = []
+        with runtime.sync_lease(reload_profile=True) as lease:
+            target_repo = lease.repo
+            orch = lease.orchestrator
+            if fetch_market_history and not lease.demo:
+                md_inst = target_repo.get_institution("market_data_global")
+                if md_inst is not None and not md_inst.get("enabled", True):
+                    extra_warnings.append(
+                        "market_data_global is disabled; skipped historical market price fetch and rebuilt from local cache."
+                    )
+                else:
+                    md_connector = orch.connectors.get("market_data")
+                    if not isinstance(md_connector, MarketDataConnector):
+                        md_connector = MarketDataConnector()
+                    try:
+                        mh = await md_connector.sync_historical_prices(target_repo, start_date=clean_start)
+                        extra_warnings.extend(str(w) for w in (mh.get("warnings") or []))
+                    except Exception as exc:  # noqa: BLE001
+                        extra_warnings.append(
+                            f"Historical market data fetch failed ({type(exc).__name__}); "
+                            f"rebuilt using cached local prices: {redact_secrets(str(exc))}"
+                        )
+
+            report = lease.run_if_current(
+                lambda: compute_rebuild_net_worth_history(
+                    target_repo,
+                    start_date=clean_start,
+                    overwrite_bootstrap=overwrite_bootstrap,
+                )
+            )
+            if report is None:
+                return {"status": "stale_lease", "warnings": extra_warnings}
+            if extra_warnings:
+                report["warnings"] = [*list(report.get("warnings") or []), *extra_warnings]
+            nw = lease.run_if_current(lambda: compute_net_worth_summary(target_repo, currency=req_ccy))
+            if nw is None:
+                return {"status": "stale_lease", "warnings": extra_warnings}
+            return {
+                "status": "ok",
+                "rebuild_report": report,
+                "net_worth": nw,
+            }
+
+    @_app_tool("app_upsert_balance_checkpoint")
+    def app_upsert_balance_checkpoint(
+        account_id: str,
+        as_of_date: str,
+        total_local: float,
+        currency: str | None = None,
+        display_currency: str | None = None,
+        source: str = "manual_checkpoint",
+    ) -> dict[str, Any]:
+        """Record a historical account balance checkpoint from the Overview tab and refresh reconstructed history."""
+        runtime.reload_live_profile_if_changed()
+        req_ccy = _resolve_strict_currency(display_currency)
+        acct_id = str(account_id or "").strip()
+        accounts_by_id = {str(a["id"]): a for a in runtime.repo.list_accounts(active_only=True)}
+        if not acct_id or acct_id not in accounts_by_id:
+            raise ValueError(f"Active account '{acct_id}' not found.")
+        if not isinstance(as_of_date, str):
+            raise ValueError("as_of_date must be a YYYY-MM-DD string.")
+        clean_date = as_of_date.strip()
+        if not ISO_DATE_RE.match(clean_date):
+            raise ValueError(f"as_of_date must be a valid YYYY-MM-DD date, got '{as_of_date}'.")
+        try:
+            date.fromisoformat(clean_date)
+        except ValueError as exc:
+            raise ValueError(f"as_of_date must be a valid YYYY-MM-DD date, got '{as_of_date}'.") from exc
+        if isinstance(total_local, bool) or not math.isfinite(float(total_local)) or abs(float(total_local)) > 1e12:
+            raise ValueError("total_local must be a finite number within ±1e12.")
+        acct_ccy = str(accounts_by_id[acct_id].get("currency") or "USD").strip().upper()
+        ccy = (str(currency).strip().upper() if currency else acct_ccy)
+        if len(ccy) != 3 or not (ccy.isascii() and ccy.isalpha()):
+            raise ValueError("currency must be a 3-letter ASCII ISO-4217 code.")
+        if not isinstance(source, str) or CONTROL_CHAR_RE.search(source):
+            raise ValueError("source cannot contain control characters.")
+        clean_src = source.strip()[:64] or "manual_checkpoint"
+        runtime.repo.upsert_account_balance_history(
+            {
+                "account_id": acct_id,
+                "as_of_date": clean_date,
+                "currency": ccy,
+                "total_value_local": float(total_local),
+                "source": clean_src,
+            }
+        )
+        maybe_refresh_reconstructed_history(runtime.repo)
+        return {
+            "status": "saved",
+            "net_worth": compute_net_worth_summary(runtime.repo, currency=req_ccy),
         }

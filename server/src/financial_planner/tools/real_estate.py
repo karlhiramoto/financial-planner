@@ -30,6 +30,7 @@ from ..db.repository import (
     normalize_property_aliases,
 )
 from ..engines.net_worth import compute_net_worth_summary
+from ..engines.net_worth_history import maybe_refresh_reconstructed_history
 from ..engines.real_estate import _normalize_period as normalize_real_estate_period
 from ..engines.real_estate import get_real_estate_summary as compute_real_estate_summary
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
@@ -307,6 +308,17 @@ def register(ctx: ToolContext) -> None:
                 )
             if "valuation_as_of" in payload:
                 data["valuation_as_of"] = _validate_opt_iso_date(payload.get("valuation_as_of"), "valuation_as_of")
+            if "acquired_date" in payload:
+                data["acquired_date"] = _validate_opt_iso_date(payload.get("acquired_date"), "acquired_date")
+            if "disposed_date" in payload:
+                data["disposed_date"] = _validate_opt_iso_date(payload.get("disposed_date"), "disposed_date")
+            if "purchase_price_local" in payload:
+                raw_pp = payload.get("purchase_price_local")
+                data["purchase_price_local"] = (
+                    _parse_non_negative_float(raw_pp, field="purchase_price_local", default=0.0, max_value=1e12)
+                    if raw_pp not in (None, "")
+                    else None
+                )
             if "property_manager" in payload:
                 data["property_manager"] = _validate_opt_text(payload.get("property_manager"), "property_manager", max_len=80)
             if "hoa_name" in payload:
@@ -370,8 +382,40 @@ def register(ctx: ToolContext) -> None:
                 data["statement_match_aliases"] = normalize_property_aliases(payload.get("statement_match_aliases"))
 
             saved = runtime.repo.upsert_property(data, conn=conn)
+            raw_checkpoints = payload.get("valuation_checkpoints")
+            if raw_checkpoints is not None:
+                if not isinstance(raw_checkpoints, list) or len(raw_checkpoints) > 100:
+                    raise ValueError("valuation_checkpoints must be a list of at most 100 objects.")
+                prop_ccy_eff = str(saved.get("currency") or "USD").strip().upper()
+                for idx, cp in enumerate(raw_checkpoints):
+                    if not isinstance(cp, dict):
+                        raise ValueError(f"valuation_checkpoints[{idx}] must be an object.")
+                    cp_date = _validate_opt_iso_date(cp.get("as_of_date"), f"valuation_checkpoints[{idx}].as_of_date")
+                    if not cp_date:
+                        raise ValueError(f"valuation_checkpoints[{idx}].as_of_date is required.")
+                    cp_val = _parse_non_negative_float(
+                        cp.get("value_local"),
+                        field=f"valuation_checkpoints[{idx}].value_local",
+                        default=0.0,
+                        max_value=1e12,
+                    )
+                    cp_ccy = str(cp.get("currency") or prop_ccy_eff).strip().upper()
+                    if len(cp_ccy) != 3 or not (cp_ccy.isascii() and cp_ccy.isalpha()):
+                        raise ValueError(f"valuation_checkpoints[{idx}].currency must be a 3-letter ASCII ISO-4217 code.")
+                    cp_src = _validate_opt_text(cp.get("source"), "source", max_len=40) or "manual"
+                    runtime.repo.upsert_property_valuation(
+                        {
+                            "property_id": prop_id,
+                            "as_of_date": cp_date,
+                            "currency": cp_ccy,
+                            "value_local": cp_val,
+                            "source": cp_src,
+                        },
+                        conn=conn,
+                    )
         if persist_net_worth:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            maybe_refresh_reconstructed_history(runtime.repo)
         return saved
 
     def _validate_mortgage_upsert(
@@ -452,6 +496,15 @@ def register(ctx: ToolContext) -> None:
                 )
             if "maturity_date" in payload:
                 data["maturity_date"] = _validate_opt_iso_date(payload.get("maturity_date"), "maturity_date")
+            if "origination_date" in payload:
+                data["origination_date"] = _validate_opt_iso_date(payload.get("origination_date"), "origination_date")
+            if "original_principal" in payload:
+                raw_op = payload.get("original_principal")
+                data["original_principal"] = (
+                    _parse_non_negative_float(raw_op, field="original_principal", default=0.0, max_value=1e12)
+                    if raw_op not in (None, "")
+                    else None
+                )
             if "balance_as_of" in payload:
                 data["balance_as_of"] = _validate_opt_iso_date(payload.get("balance_as_of"), "balance_as_of")
             if "loan_suffix" in payload:
@@ -475,6 +528,7 @@ def register(ctx: ToolContext) -> None:
                 raise RuntimeError(f"Mortgage {mtg_id!r} missing after upsert.")
         if persist_net_worth:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            maybe_refresh_reconstructed_history(runtime.repo)
         return saved
 
     def _validate_ledger_entries_upsert(payload: dict[str, Any]) -> list[int]:
@@ -602,6 +656,7 @@ def register(ctx: ToolContext) -> None:
             return {"status": "saved", "action": action, "mortgage": mtg}
         if action == "record_ledger_entries":
             ids = _validate_ledger_entries_upsert(payload)
+            maybe_refresh_reconstructed_history(runtime.repo)
             return {"status": "saved", "action": action, "recorded_count": len(ids), "entry_ids": ids}
         raise ValueError(f"Unsupported action '{action}'.")
 
@@ -610,8 +665,11 @@ def register(ctx: ToolContext) -> None:
         period: str = "TTM",
         *,
         persist_snapshot: bool = False,
+        refresh_history: bool = False,
     ) -> dict[str, Any]:
         runtime.reload_live_profile_if_changed()
+        if refresh_history:
+            maybe_refresh_reconstructed_history(runtime.repo)
         req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in SUPPORTED_DISPLAY_CURRENCIES else "USD"
         return {
@@ -628,7 +686,11 @@ def register(ctx: ToolContext) -> None:
         """Create or update a property (`active=false` marks it sold) and return refreshed real_estate + net_worth."""
         period = normalize_real_estate_period(period)  # validate before mutating
         prop = _validate_property_upsert(payload, persist_net_worth=False)
-        return {"status": "saved", "property": prop, **_real_estate_refresh_bundle(currency, period, persist_snapshot=True)}
+        return {
+            "status": "saved",
+            "property": prop,
+            **_real_estate_refresh_bundle(currency, period, persist_snapshot=True, refresh_history=True),
+        }
 
     @_app_tool("app_delete_property")
     def app_delete_property(
@@ -645,7 +707,7 @@ def register(ctx: ToolContext) -> None:
         return {
             "status": "deleted" if deleted else "not_found",
             "property_id": clean_id,
-            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted),
+            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted, refresh_history=deleted),
         }
 
     @_app_tool("app_upsert_mortgage")
@@ -657,7 +719,11 @@ def register(ctx: ToolContext) -> None:
         """Create or update a mortgage linked to a property and return refreshed real_estate + net_worth."""
         period = normalize_real_estate_period(period)  # validate before mutating
         mtg = _validate_mortgage_upsert(payload, persist_net_worth=False)
-        return {"status": "saved", "mortgage": mtg, **_real_estate_refresh_bundle(currency, period, persist_snapshot=True)}
+        return {
+            "status": "saved",
+            "mortgage": mtg,
+            **_real_estate_refresh_bundle(currency, period, persist_snapshot=True, refresh_history=True),
+        }
 
     @_app_tool("app_delete_mortgage")
     def app_delete_mortgage(
@@ -674,7 +740,7 @@ def register(ctx: ToolContext) -> None:
         return {
             "status": "deleted" if deleted else "not_found",
             "mortgage_id": clean_id,
-            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted),
+            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted, refresh_history=deleted),
         }
 
     @_app_tool("app_upsert_property_portal")
@@ -719,7 +785,7 @@ def register(ctx: ToolContext) -> None:
             "status": "saved",
             "entry_id": ids[0],
             "recorded_count": len(ids),
-            **_real_estate_refresh_bundle(currency, period),
+            **_real_estate_refresh_bundle(currency, period, refresh_history=True),
         }
 
     @_app_tool("app_delete_property_ledger_entry")
@@ -736,5 +802,5 @@ def register(ctx: ToolContext) -> None:
         return {
             "status": "deleted" if deleted else "not_found",
             "entry_id": entry_id,
-            **_real_estate_refresh_bundle(currency, period),
+            **_real_estate_refresh_bundle(currency, period, refresh_history=deleted),
         }

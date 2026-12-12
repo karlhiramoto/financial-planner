@@ -713,6 +713,7 @@ def _parse_transactions_sheet(
         headers,
         ("id de acción corporativa", "id de accion corporativa", "corporate action id"),
     )
+    qty_col = _first_header(headers, ("cantidad", "quantity", "unidades", "shares"))
 
     target_inst_id = resolve_clicktrade_institution_id(repo, path, conn=conn)
 
@@ -854,6 +855,8 @@ def _parse_transactions_sheet(
         seen_sigs[sig] = occ
         ext_hash = hashlib.sha256(f"clicktrade_xlsx:{sig}:{occ}".encode("utf-8")).hexdigest()[:24]
 
+        raw_qty_val = _parse_xlsx_number(row.get(qty_col, "").strip()) if qty_col else None
+        tx_qty = abs(raw_qty_val) if (raw_qty_val is not None and abs(raw_qty_val) > 1e-9 and tx_type in {"buy", "sell"}) else None
         repo.upsert_transaction(
             {
                 "account_id": acc_id,
@@ -867,6 +870,8 @@ def _parse_transactions_sheet(
                 "description": description,
                 "category": category,
                 "tx_type": tx_type,
+                "normalized_ticker": norm_sym or None,
+                "quantity": tx_qty,
                 "source": "clicktrade_xlsx",
                 "source_document_id": document_id,
             },

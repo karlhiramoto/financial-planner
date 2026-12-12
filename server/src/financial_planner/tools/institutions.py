@@ -47,6 +47,7 @@ from ..constants import (
 from ..db.enums import AccountType, TaxBucket
 from ..engines.accounts import _mask_external_id, compute_accounts_overview
 from ..engines.net_worth import compute_net_worth_summary
+from ..engines.net_worth_history import maybe_refresh_reconstructed_history
 from ..profile import (
     GDriveFolderConfig,
     UserProfile,
@@ -445,6 +446,7 @@ def register(ctx: ToolContext) -> None:
                     )
         if deleted and deleted_accounts > 0:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            maybe_refresh_reconstructed_history(runtime.repo)
         return {
             "status": "deleted" if deleted else "not_found",
             "institution_id": clean_id,
@@ -489,6 +491,7 @@ def register(ctx: ToolContext) -> None:
             reset_overrides=reset_overrides,
         )
         updated_account["external_id"] = _mask_external_id(updated_account.get("external_id"))
+        maybe_refresh_reconstructed_history(runtime.repo)
         nw = compute_net_worth_summary(runtime.repo, currency=req_ccy, persist_snapshot=True)
         overview = compute_accounts_overview(
             runtime.repo,

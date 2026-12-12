@@ -5,6 +5,7 @@ Implements exact formulas specified in `design/04-financial-engines.md#1`.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -131,6 +132,7 @@ def compute_net_worth_summary(
     standalone_loan_debt_usd = 0.0
     dedup_excluded_accounts: list[str] = []
     tax_bucket_breakdown: dict[str, float] = {}
+    broker_values_by_acct: dict[str, float] = {}
     inst_stats: dict[str, dict[str, Any]] = {}
 
     for acc in accounts:
@@ -167,6 +169,7 @@ def compute_net_worth_summary(
         if acct_type in BROKER_ACCOUNT_TYPES:
             acct_total = pos_val_usd + cash_bal_usd
             brokers_usd += acct_total
+            broker_values_by_acct[str(acc["id"])] = _round2(acct_total)
             bucket = acc["tax_bucket"]
             tax_bucket_breakdown[bucket] = tax_bucket_breakdown.get(bucket, 0.0) + acct_total
             st["brokers_usd"] += acct_total
@@ -194,6 +197,7 @@ def compute_net_worth_summary(
         else:
             acct_total = pos_val_usd + cash_bal_usd
             brokers_usd += acct_total
+            broker_values_by_acct[str(acc["id"])] = _round2(acct_total)
             st["brokers_usd"] += acct_total
             st["has_broker"] = True
 
@@ -202,7 +206,14 @@ def compute_net_worth_summary(
     rental_value_usd = 0.0
     rental_debt_usd = 0.0
 
-    for prop in properties:
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    live_properties = [
+        p
+        for p in properties
+        if not (str(p.get("disposed_date") or "").strip()[:10] and str(p.get("disposed_date") or "").strip()[:10] <= today_str)
+    ]
+
+    for prop in live_properties:
         val_usd, warn = repo.convert_to_usd(float(prop["estimated_value"]), prop["currency"])
         if warn:
             fx_warnings.add(warn)
@@ -232,7 +243,19 @@ def compute_net_worth_summary(
     )
     total_eur = total_usd / fx_rate if fx_rate > 0 else total_usd
 
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    primary_nw_accounts_count = sum(
+        1 for a in accounts if a["include_in_net_worth"] and a["is_dedup_primary"]
+    )
+    live_coverage = {
+        "covered_accounts": primary_nw_accounts_count,
+        "total_accounts": primary_nw_accounts_count,
+        "covered_properties": len(live_properties),
+        "total_properties": len(live_properties),
+        "coverage_pct": 100.0,
+        "broker_coverage_pct": 100.0,
+        "missing_sources_count": 0,
+        "broker_values_by_account_usd": broker_values_by_acct,
+    }
     current_snapshot = {
         "as_of_date": today_str,
         "fx_usd_per_eur": round(fx_rate, 6),
@@ -244,14 +267,45 @@ def compute_net_worth_summary(
         "total_usd": _round2(total_usd),
         "total_eur": _round2(total_eur),
         "source": "computed",
+        "coverage_json": json.dumps(live_coverage, separators=(",", ":")),
     }
     if persist_snapshot and (accounts or properties):
         repo.upsert_net_worth_snapshot(current_snapshot)
 
-    history = repo.list_net_worth_snapshots(start_date=start_date, end_date=end_date)
+    raw_history = repo.list_net_worth_snapshots(start_date=start_date, end_date=end_date)
     in_date_window = (not start_date or today_str >= start_date) and (not end_date or today_str <= end_date)
-    if (accounts or properties) and in_date_window and (not history or history[-1]["as_of_date"] < today_str):
-        history = [*history, current_snapshot]
+    if (accounts or properties) and in_date_window and (not raw_history or raw_history[-1]["as_of_date"] < today_str):
+        raw_history = [*raw_history, current_snapshot]
+
+    # Project compact coverage metadata onto history rows (omitting per-account maps from UI/LLM payload)
+    history: list[dict[str, Any]] = []
+    reconstructed_count = 0
+    for row in raw_history:
+        item = {k: v for k, v in row.items() if k != "coverage_json"}
+        raw_cov = row.get("coverage_json")
+        if isinstance(raw_cov, str) and raw_cov.strip():
+            try:
+                parsed_cov = json.loads(raw_cov)
+                if isinstance(parsed_cov, dict):
+                    item["coverage"] = {
+                        k: v for k, v in parsed_cov.items() if k != "broker_values_by_account_usd"
+                    }
+            except json.JSONDecodeError:
+                pass
+        if str(item.get("source") or "") == "reconstructed":
+            reconstructed_count += 1
+        history.append(item)
+
+    earliest_cov_pct: float | None = None
+    if history and isinstance(history[0].get("coverage"), dict):
+        earliest_cov_pct = float(history[0]["coverage"].get("coverage_pct", 100.0))
+    history_coverage = {
+        "has_reconstructed": reconstructed_count > 0,
+        "reconstructed_count": reconstructed_count,
+        "earliest_date": history[0]["as_of_date"] if history else None,
+        "latest_date": history[-1]["as_of_date"] if history else None,
+        "earliest_coverage_pct": earliest_cov_pct,
+    }
 
     fx_attribution = None
     if len(history) >= 2:
@@ -350,5 +404,6 @@ def compute_net_worth_summary(
         "fx_warnings": sorted(fx_warnings),
         "fx_attribution_latest_period": fx_attribution,
         "institution_summary": institution_summary,
+        "history_coverage": history_coverage,
         "history": history,
     }

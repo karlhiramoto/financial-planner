@@ -334,6 +334,7 @@ class LedgerRepository:
         """Delete all rows across tables (used strictly for isolated demo DB resets or tests)."""
         tables = [
             "sync_runs",
+            "property_valuations",
             "property_ledger_entries",
             "property_cashflows",
             "mortgages",
@@ -341,6 +342,7 @@ class LedgerRepository:
             "category_rules",
             "tax_lots",
             "holdings",
+            "account_balance_history",
             "accounts",
             "properties",
             "property_portals",
@@ -348,6 +350,8 @@ class LedgerRepository:
             "net_worth_snapshots",
             "fx_rates",
             "benchmark_prices",
+            "security_prices",
+            "security_splits",
             "allocation_targets",
             "ticker_categories",
             "institutions",
@@ -1792,6 +1796,17 @@ class LedgerRepository:
     # ── Transactions & Category Rules ─────────────────────────────────────
 
     def upsert_transaction(self, data: dict[str, Any], *, conn: sqlite3.Connection | None = None) -> None:
+        raw_norm_ticker = data.get("normalized_ticker")
+        norm_ticker = str(raw_norm_ticker).strip() if isinstance(raw_norm_ticker, str) and raw_norm_ticker.strip() else None
+        raw_qty = data.get("quantity")
+        qty_val: float | None = None
+        if raw_qty is not None and not isinstance(raw_qty, bool):
+            try:
+                parsed_q = float(raw_qty)
+                if math.isfinite(parsed_q):
+                    qty_val = parsed_q
+            except (TypeError, ValueError):
+                qty_val = None
         params = (
             data["account_id"],
             data.get("external_tx_id"),
@@ -1809,6 +1824,8 @@ class LedgerRepository:
             data.get("transfer_pair_tx_id"),
             int(bool(data.get("is_recurring", False))),
             data.get("property_id"),
+            norm_ticker,
+            qty_val,
             data.get("source", "manual"),
             data.get("source_document_id"),
         )
@@ -1817,8 +1834,8 @@ class LedgerRepository:
                 account_id, external_tx_id, booking_date, amount_local, currency,
                 amount_usd, amount_eur, merchant, description, category, category_locked,
                 tx_type, is_internal_transfer, transfer_pair_tx_id, is_recurring,
-                property_id, source, source_document_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                property_id, normalized_ticker, quantity, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, external_tx_id) DO UPDATE SET
                 booking_date = excluded.booking_date,
                 amount_local = excluded.amount_local,
@@ -1838,6 +1855,8 @@ class LedgerRepository:
                     THEN transactions.tx_type
                     ELSE excluded.tx_type
                 END,
+                normalized_ticker = COALESCE(excluded.normalized_ticker, transactions.normalized_ticker),
+                quantity = COALESCE(excluded.quantity, transactions.quantity),
                 source_document_id = COALESCE(excluded.source_document_id, transactions.source_document_id)
         """
         if conn is not None:
@@ -2434,6 +2453,9 @@ class LedgerRepository:
         has_annual_tax = data.get("annual_property_tax") is not None
         has_annual_ins = data.get("annual_insurance") is not None
         has_monthly_hoa = data.get("monthly_hoa") is not None
+        has_acquired_date = "acquired_date" in data
+        has_purchase_price = "purchase_price_local" in data
+        has_disposed_date = "disposed_date" in data
         has_active = data.get("active") is not None
 
         hoa_freq = str(data.get("hoa_billing_frequency") or "monthly").strip().lower()
@@ -2461,6 +2483,27 @@ class LedgerRepository:
         hoa_portal_id = (str(data["hoa_portal_id"]).strip() or None) if data.get("hoa_portal_id") else None
         hoa_name = (str(data["hoa_name"]).strip() or None) if data.get("hoa_name") else None
 
+        def _parse_opt_iso_date(raw_val: Any, field: str) -> str | None:
+            if raw_val is None or str(raw_val).strip() == "":
+                return None
+            cleaned = str(raw_val).strip()[:10]
+            if not ISO_DATE_RE.match(cleaned):
+                raise ValueError(f"{field} must be YYYY-MM-DD (got {raw_val!r}).")
+            try:
+                date.fromisoformat(cleaned)
+            except ValueError as exc:
+                raise ValueError(f"{field} must be a valid YYYY-MM-DD calendar date (got {raw_val!r}).") from exc
+            return cleaned
+
+        acquired_date = _parse_opt_iso_date(data.get("acquired_date"), "acquired_date") if has_acquired_date else None
+        disposed_date = _parse_opt_iso_date(data.get("disposed_date"), "disposed_date") if has_disposed_date else None
+        raw_purchase_price = data.get("purchase_price_local")
+        purchase_price_local = (
+            _ensure_finite_float(raw_purchase_price, field="purchase_price_local", min_val=0.0, max_val=1e12)
+            if (has_purchase_price and raw_purchase_price is not None and str(raw_purchase_price).strip() != "")
+            else None
+        )
+
         est_val = _ensure_finite_float(data.get("estimated_value"), field="estimated_value", default=0.0, min_val=0.0, max_val=1e12)
         mo_rent = _ensure_finite_float(data.get("monthly_rent_target"), field="monthly_rent_target", default=0.0, min_val=0.0, max_val=1e12)
         ann_tax = _ensure_finite_float(data.get("annual_property_tax"), field="annual_property_tax", default=0.0, min_val=0.0, max_val=1e12)
@@ -2487,6 +2530,9 @@ class LedgerRepository:
             ann_tax,
             ann_ins,
             mo_hoa,
+            acquired_date,
+            purchase_price_local,
+            disposed_date,
             int(True if data.get("active") is None else bool(data["active"])),
             int(has_currency),
             int(has_estimated_value),
@@ -2503,6 +2549,9 @@ class LedgerRepository:
             int(has_annual_tax),
             int(has_annual_ins),
             int(has_monthly_hoa),
+            int(has_acquired_date),
+            int(has_purchase_price),
+            int(has_disposed_date),
             int(has_active),
         )
         sql = """
@@ -2511,8 +2560,9 @@ class LedgerRepository:
                 valuation_as_of, property_manager, pm_portal_id, hoa_portal_id,
                 hoa_name, hoa_billing_frequency, hoa_paid_by, tax_insurance_paid_by,
                 statement_match_aliases_json, monthly_rent_target,
-                annual_property_tax, annual_insurance, monthly_hoa, active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                annual_property_tax, annual_insurance, monthly_hoa,
+                acquired_date, purchase_price_local, disposed_date, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 property_role = excluded.property_role,
@@ -2532,6 +2582,9 @@ class LedgerRepository:
                 annual_property_tax = CASE WHEN ? = 1 THEN excluded.annual_property_tax ELSE properties.annual_property_tax END,
                 annual_insurance = CASE WHEN ? = 1 THEN excluded.annual_insurance ELSE properties.annual_insurance END,
                 monthly_hoa = CASE WHEN ? = 1 THEN excluded.monthly_hoa ELSE properties.monthly_hoa END,
+                acquired_date = CASE WHEN ? = 1 THEN excluded.acquired_date ELSE properties.acquired_date END,
+                purchase_price_local = CASE WHEN ? = 1 THEN excluded.purchase_price_local ELSE properties.purchase_price_local END,
+                disposed_date = CASE WHEN ? = 1 THEN excluded.disposed_date ELSE properties.disposed_date END,
                 active = CASE WHEN ? = 1 THEN excluded.active ELSE properties.active END
         """
 
@@ -2596,6 +2649,8 @@ class LedgerRepository:
         has_escrow_tax = data.get("escrow_includes_tax") is not None
         has_escrow_ins = data.get("escrow_includes_insurance") is not None
         has_maturity = "maturity_date" in data
+        has_origination = "origination_date" in data
+        has_original_principal = "original_principal" in data
         has_balance_as_of = "balance_as_of" in data
         has_active = data.get("active") is not None
 
@@ -2606,6 +2661,22 @@ class LedgerRepository:
         escrow_balance = (
             _ensure_finite_float(raw_esc_bal, field="escrow_balance", min_val=-1e12, max_val=1e12)
             if raw_esc_bal is not None
+            else None
+        )
+        origination_date: str | None = None
+        if has_origination and data.get("origination_date") is not None and str(data.get("origination_date")).strip():
+            cleaned_orig = str(data["origination_date"]).strip()[:10]
+            if not ISO_DATE_RE.match(cleaned_orig):
+                raise ValueError(f"origination_date must be YYYY-MM-DD (got {data.get('origination_date')!r}).")
+            try:
+                date.fromisoformat(cleaned_orig)
+            except ValueError as exc:
+                raise ValueError(f"origination_date must be a valid YYYY-MM-DD date (got {cleaned_orig!r}).") from exc
+            origination_date = cleaned_orig
+        raw_orig_prin = data.get("original_principal")
+        original_principal = (
+            _ensure_finite_float(raw_orig_prin, field="original_principal", min_val=0.0, max_val=1e12)
+            if (has_original_principal and raw_orig_prin is not None and str(raw_orig_prin).strip() != "")
             else None
         )
         principal_balance = _ensure_finite_float(data.get("principal_balance"), field="principal_balance", default=0.0, min_val=0.0, max_val=1e12)
@@ -2633,8 +2704,9 @@ class LedgerRepository:
                     id, property_id, servicer, portal_id, loan_suffix, currency,
                     principal_balance, interest_rate_pct, monthly_pi, monthly_escrow,
                     escrow_balance, escrow_includes_tax, escrow_includes_insurance,
-                    maturity_date, balance_as_of, source_document_id, active
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    maturity_date, origination_date, original_principal,
+                    balance_as_of, source_document_id, active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     property_id = excluded.property_id,
                     servicer = CASE WHEN ? = 1 THEN excluded.servicer ELSE mortgages.servicer END,
@@ -2649,6 +2721,8 @@ class LedgerRepository:
                     escrow_includes_tax = CASE WHEN ? = 1 THEN excluded.escrow_includes_tax ELSE mortgages.escrow_includes_tax END,
                     escrow_includes_insurance = CASE WHEN ? = 1 THEN excluded.escrow_includes_insurance ELSE mortgages.escrow_includes_insurance END,
                     maturity_date = CASE WHEN ? = 1 THEN excluded.maturity_date ELSE mortgages.maturity_date END,
+                    origination_date = CASE WHEN ? = 1 THEN excluded.origination_date ELSE mortgages.origination_date END,
+                    original_principal = CASE WHEN ? = 1 THEN excluded.original_principal ELSE mortgages.original_principal END,
                     balance_as_of = CASE WHEN ? = 1 THEN excluded.balance_as_of ELSE mortgages.balance_as_of END,
                     source_document_id = COALESCE(excluded.source_document_id, mortgages.source_document_id),
                     active = CASE WHEN ? = 1 THEN excluded.active ELSE mortgages.active END
@@ -2668,6 +2742,8 @@ class LedgerRepository:
                     int(True if data.get("escrow_includes_tax") is None else bool(data["escrow_includes_tax"])),
                     int(True if data.get("escrow_includes_insurance") is None else bool(data["escrow_includes_insurance"])),
                     data.get("maturity_date"),
+                    origination_date,
+                    original_principal,
                     incoming_as_of,
                     data.get("source_document_id"),
                     int(True if data.get("active") is None else bool(data["active"])),
@@ -2683,6 +2759,8 @@ class LedgerRepository:
                     int(has_escrow_tax),
                     int(has_escrow_ins),
                     int(has_maturity),
+                    int(has_origination),
+                    int(has_original_principal),
                     int(has_balance_as_of),
                     int(has_active),
                 ),
@@ -3294,39 +3372,390 @@ class LedgerRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def upsert_net_worth_snapshot(self, data: dict[str, Any]) -> None:
+    def upsert_net_worth_snapshot(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        cov_json = data.get("coverage_json")
+        if cov_json is None and isinstance(data.get("coverage"), dict):
+            cov_json = json.dumps(data["coverage"], separators=(",", ":"))
+        params = (
+            data["as_of_date"],
+            float(data["fx_usd_per_eur"]),
+            float(data.get("brokers_usd", 0.0)),
+            float(data.get("cash_usd", 0.0)),
+            float(data.get("primary_residence_net_usd", 0.0)),
+            float(data.get("rental_real_estate_net_usd", 0.0)),
+            float(data.get("total_debt_usd", 0.0)),
+            float(data.get("total_usd", 0.0)),
+            float(data.get("total_eur", 0.0)),
+            data.get("source", "computed"),
+            cov_json,
+        )
+        sql = """
+            INSERT INTO net_worth_snapshots (
+                as_of_date, fx_usd_per_eur, brokers_usd, cash_usd,
+                primary_residence_net_usd, rental_real_estate_net_usd,
+                total_debt_usd, total_usd, total_eur, source, coverage_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(as_of_date) DO UPDATE SET
+                fx_usd_per_eur = excluded.fx_usd_per_eur,
+                brokers_usd = excluded.brokers_usd,
+                cash_usd = excluded.cash_usd,
+                primary_residence_net_usd = excluded.primary_residence_net_usd,
+                rental_real_estate_net_usd = excluded.rental_real_estate_net_usd,
+                total_debt_usd = excluded.total_debt_usd,
+                total_usd = excluded.total_usd,
+                total_eur = excluded.total_eur,
+                source = excluded.source,
+                coverage_json = COALESCE(excluded.coverage_json, net_worth_snapshots.coverage_json)
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def has_reconstructed_snapshots(self) -> bool:
         with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO net_worth_snapshots (
-                    as_of_date, fx_usd_per_eur, brokers_usd, cash_usd,
-                    primary_residence_net_usd, rental_real_estate_net_usd,
-                    total_debt_usd, total_usd, total_eur, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(as_of_date) DO UPDATE SET
-                    fx_usd_per_eur = excluded.fx_usd_per_eur,
-                    brokers_usd = excluded.brokers_usd,
-                    cash_usd = excluded.cash_usd,
-                    primary_residence_net_usd = excluded.primary_residence_net_usd,
-                    rental_real_estate_net_usd = excluded.rental_real_estate_net_usd,
-                    total_debt_usd = excluded.total_debt_usd,
-                    total_usd = excluded.total_usd,
-                    total_eur = excluded.total_eur,
-                    source = excluded.source
-                """,
-                (
-                    data["as_of_date"],
-                    float(data["fx_usd_per_eur"]),
-                    float(data.get("brokers_usd", 0.0)),
-                    float(data.get("cash_usd", 0.0)),
-                    float(data.get("primary_residence_net_usd", 0.0)),
-                    float(data.get("rental_real_estate_net_usd", 0.0)),
-                    float(data.get("total_debt_usd", 0.0)),
-                    float(data.get("total_usd", 0.0)),
-                    float(data.get("total_eur", 0.0)),
-                    data.get("source", "computed"),
-                ),
-            )
+            row = conn.execute(
+                "SELECT 1 FROM net_worth_snapshots WHERE source = 'reconstructed' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def replace_reconstructed_snapshots(
+        self,
+        snapshots: list[dict[str, Any]],
+        *,
+        overwrite_bootstrap: bool = False,
+        today_str: str | None = None,
+    ) -> int:
+        """Atomically replace reconstructed/stale-onboarding snapshots while protecting bootstrap/demo rows."""
+        with self.immediate_transaction() as conn:
+            if overwrite_bootstrap:
+                if today_str:
+                    conn.execute(
+                        "DELETE FROM net_worth_snapshots WHERE as_of_date < ? AND source != 'demo'",
+                        (today_str,),
+                    )
+                else:
+                    conn.execute("DELETE FROM net_worth_snapshots WHERE source != 'demo'")
+            else:
+                if today_str:
+                    conn.execute(
+                        "DELETE FROM net_worth_snapshots WHERE as_of_date < ? AND source IN ('computed', 'reconstructed')",
+                        (today_str,),
+                    )
+                else:
+                    conn.execute("DELETE FROM net_worth_snapshots WHERE source IN ('computed', 'reconstructed')")
+
+            protected_sources = ("demo",) if overwrite_bootstrap else ("sheets_bootstrap", "demo")
+            placeholders = ",".join("?" for _ in protected_sources)
+            rows = conn.execute(
+                f"SELECT as_of_date FROM net_worth_snapshots WHERE source IN ({placeholders})",  # noqa: S608
+                protected_sources,
+            ).fetchall()
+            protected_dates = {str(r["as_of_date"]) for r in rows}
+
+            written = 0
+            for snap in snapshots:
+                dt = str(snap["as_of_date"])
+                if dt in protected_dates:
+                    continue
+                self.upsert_net_worth_snapshot(snap, conn=conn)
+                written += 1
+            return written
+
+    # ── Historical Net Worth Reconstruction Tables (Schema v7) ────────────
+
+    def upsert_fx_rates_bulk(
+        self,
+        rows: list[tuple[str, str, str, float, str]],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        if not rows:
+            return 0
+        sql = """
+            INSERT INTO fx_rates(as_of_date, base_currency, quote_currency, rate, source)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(as_of_date, base_currency, quote_currency) DO UPDATE SET
+                rate = excluded.rate,
+                source = excluded.source
+        """
+        cleaned = [
+            (str(d)[:10], str(b).upper(), str(q).upper(), float(r), str(s))
+            for d, b, q, r, s in rows
+            if math.isfinite(float(r)) and float(r) > 1e-9
+        ]
+        if not cleaned:
+            return 0
+        if conn is not None:
+            conn.executemany(sql, cleaned)
+            return len(cleaned)
+        with self.connect() as c:
+            c.executemany(sql, cleaned)
+            return len(cleaned)
+
+    def upsert_account_balance_history(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        raw_date = str(data.get("as_of_date") or "").strip()[:10]
+        if not ISO_DATE_RE.match(raw_date):
+            raise ValueError(f"as_of_date must be YYYY-MM-DD (got {data.get('as_of_date')!r}).")
+        date.fromisoformat(raw_date)
+        ccy = str(data.get("currency") or "USD").strip().upper()
+        raw_cash = data.get("cash_balance_local") if data.get("cash_balance_local") is not None else data.get("cash_local")
+        raw_hold = data.get("holdings_value_local") if data.get("holdings_value_local") is not None else data.get("holdings_local")
+        raw_total = data.get("total_value_local") if data.get("total_value_local") is not None else data.get("total_local")
+        cash_bal = _ensure_finite_float(raw_cash, field="cash_balance_local", default=0.0, min_val=-1e12, max_val=1e12)
+        hold_val = _ensure_finite_float(raw_hold, field="holdings_value_local", default=0.0, min_val=-1e12, max_val=1e12)
+        total_val = _ensure_finite_float(
+            raw_total,
+            field="total_value_local",
+            default=cash_bal + hold_val,
+            min_val=-1e12,
+            max_val=1e12,
+        )
+        params = (
+            str(data["account_id"]).strip(),
+            raw_date,
+            ccy,
+            round(cash_bal, 2),
+            round(hold_val, 2),
+            round(total_val, 2),
+            str(data.get("source") or "manual").strip(),
+            data.get("source_document_id"),
+        )
+        sql = """
+            INSERT INTO account_balance_history (
+                account_id, as_of_date, currency, cash_balance_local,
+                holdings_value_local, total_value_local, source, source_document_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, as_of_date, source) DO UPDATE SET
+                currency = excluded.currency,
+                cash_balance_local = excluded.cash_balance_local,
+                holdings_value_local = excluded.holdings_value_local,
+                total_value_local = excluded.total_value_local,
+                source_document_id = COALESCE(excluded.source_document_id, account_balance_history.source_document_id)
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def list_account_balance_history(
+        self,
+        *,
+        account_id: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+        if start_date:
+            clauses.append("as_of_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("as_of_date <= ?")
+            params.append(end_date)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM account_balance_history {where} ORDER BY account_id ASC, as_of_date ASC, id ASC"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_security_prices_bulk(
+        self,
+        rows: list[tuple[str, str, float, float | None, str, str]],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        if not rows:
+            return 0
+        sql = """
+            INSERT INTO security_prices(symbol, as_of_date, close_price, adj_close, currency, source)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, as_of_date) DO UPDATE SET
+                close_price = excluded.close_price,
+                adj_close = COALESCE(excluded.adj_close, security_prices.adj_close),
+                currency = excluded.currency,
+                source = excluded.source
+        """
+        cleaned: list[tuple[str, str, float, float | None, str, str]] = []
+        for sym, dt, close_px, adj_px, ccy, src in rows:
+            if not math.isfinite(float(close_px)) or float(close_px) <= 1e-9:
+                continue
+            adj_val = float(adj_px) if (adj_px is not None and math.isfinite(float(adj_px)) and float(adj_px) > 1e-9) else None
+            cleaned.append((str(sym).strip(), str(dt)[:10], float(close_px), adj_val, str(ccy or "USD").upper(), str(src)))
+        if not cleaned:
+            return 0
+        if conn is not None:
+            conn.executemany(sql, cleaned)
+            return len(cleaned)
+        with self.connect() as c:
+            c.executemany(sql, cleaned)
+            return len(cleaned)
+
+    def list_security_prices(
+        self,
+        symbol: str | None = None,
+        *,
+        start_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if start_date:
+            clauses.append("as_of_date >= ?")
+            params.append(start_date)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM security_prices {where} ORDER BY symbol ASC, as_of_date ASC",  # noqa: S608
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_security_splits_bulk(
+        self,
+        rows: list[tuple[str, str, float, str]],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        if not rows:
+            return 0
+        sql = """
+            INSERT INTO security_splits(symbol, split_date, ratio, source)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(symbol, split_date) DO UPDATE SET
+                ratio = excluded.ratio,
+                source = excluded.source
+        """
+        cleaned = [
+            (str(sym).strip(), str(dt)[:10], float(ratio), str(src or "yfinance"))
+            for sym, dt, ratio, src in rows
+            if math.isfinite(float(ratio)) and float(ratio) > 1e-9 and abs(float(ratio) - 1.0) > 1e-9
+        ]
+        if not cleaned:
+            return 0
+        if conn is not None:
+            conn.executemany(sql, cleaned)
+            return len(cleaned)
+        with self.connect() as c:
+            c.executemany(sql, cleaned)
+            return len(cleaned)
+
+    def list_security_splits(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        where = "WHERE symbol = ?" if symbol else ""
+        params: list[Any] = [symbol] if symbol else []
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM security_splits {where} ORDER BY symbol ASC, split_date ASC",  # noqa: S608
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_property_valuation(
+        self,
+        data: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        raw_date = str(data.get("as_of_date") or "").strip()[:10]
+        if not ISO_DATE_RE.match(raw_date):
+            raise ValueError(f"as_of_date must be YYYY-MM-DD (got {data.get('as_of_date')!r}).")
+        date.fromisoformat(raw_date)
+        val_local = _ensure_finite_float(data.get("value_local"), field="value_local", min_val=0.0, max_val=1e12)
+        params = (
+            str(data["property_id"]).strip(),
+            raw_date,
+            round(val_local, 2),
+            str(data.get("currency") or "USD").strip().upper(),
+            str(data.get("source") or "manual").strip(),
+            (str(data["notes"]).strip()[:240] or None) if data.get("notes") else None,
+        )
+        sql = """
+            INSERT INTO property_valuations (
+                property_id, as_of_date, value_local, currency, source, notes
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(property_id, as_of_date) DO UPDATE SET
+                value_local = excluded.value_local,
+                currency = excluded.currency,
+                source = excluded.source,
+                notes = COALESCE(excluded.notes, property_valuations.notes)
+        """
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        with self.connect() as c:
+            c.execute(sql, params)
+
+    def list_property_valuations(
+        self,
+        *,
+        property_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        where = "WHERE property_id = ?" if property_id else ""
+        params: list[Any] = [property_id] if property_id else []
+        sql = f"SELECT * FROM property_valuations {where} ORDER BY property_id ASC, as_of_date ASC"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_all_holdings_history(self, *, primary_only: bool = True) -> list[dict[str, Any]]:
+        dedup_clause = "AND a.is_dedup_primary = 1 AND a.include_in_net_worth = 1" if primary_only else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT h.*, a.account_type, a.tax_bucket, a.institution_id, a.currency AS account_currency
+                FROM holdings h
+                JOIN accounts a ON a.id = h.account_id
+                WHERE a.active = 1 {dedup_clause}
+                ORDER BY h.account_id ASC, h.as_of_date ASC, h.normalized_ticker ASC
+                """,  # noqa: S608
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_all_tax_lots(self, *, primary_only: bool = True) -> list[dict[str, Any]]:
+        dedup_clause = "AND a.is_dedup_primary = 1 AND a.include_in_net_worth = 1" if primary_only else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT tl.*, a.account_type, a.institution_id, a.currency AS account_currency
+                FROM tax_lots tl
+                JOIN accounts a ON a.id = tl.account_id
+                WHERE a.active = 1 {dedup_clause}
+                ORDER BY tl.account_id ASC, tl.acquired_date ASC, tl.id ASC
+                """,  # noqa: S608
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_all_property_cashflows(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM property_cashflows ORDER BY property_id ASC, month ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_net_worth_snapshots(
         self, start_date: str | None = None, end_date: str | None = None

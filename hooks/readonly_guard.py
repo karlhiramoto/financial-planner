@@ -98,6 +98,7 @@ FORBIDDEN_ACTION_VALUES = {
 LOCAL_SAFE_TOOLS = {
     "open_financial_dashboard",
     "get_net_worth_summary",
+    "rebuild_net_worth_history",
     "get_accounts_overview",
     "analyze_rebalancing",
     "get_connections_status",
@@ -105,6 +106,7 @@ LOCAL_SAFE_TOOLS = {
     "import_sheets_bootstrap",
     "ingest_documents",
     "record_parsed_statement",
+    "record_account_balance_checkpoints",
     "load_demo_data",
     "switch_data_mode",
     "export_database_backup",
@@ -151,6 +153,8 @@ LOCAL_SAFE_TOOLS = {
     "app_list_backups",
     "app_export_backup",
     "app_inspect_backup",
+    "app_rebuild_net_worth_history",
+    "app_upsert_balance_checkpoint",
 }
 
 # Verified local financial-planner tools that overwrite/merge local ledger.db / profile.yaml

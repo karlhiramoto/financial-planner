@@ -23,17 +23,19 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
 - **`tests/test_plugin_manifests.py`**
   - Parity between `plugin.json`, `.claude-plugin/plugin.json`, `marketplace.json`, `mcp_config.json`, `server/pyproject.toml`, `LICENSE`, `README.md`, and Claude Code hook launcher isolation.
 - **`tests/test_backup_and_migration.py`**
-  - Portable `.zip`/`.db` backup export, inspection, and import round-trips, `v0`..`v5` → `v6` auto-upgrades, `Scrypt + AES-256-GCM` credential encryption, chat-vs-app secret isolation, hostile archive/SQLite fuzzing, and SSRF URL validation.
+  - Portable `.zip`/`.db` backup export, inspection, and import round-trips, `v0`..`v6` → `v7` auto-upgrades, `Scrypt + AES-256-GCM` credential encryption, chat-vs-app secret isolation, hostile archive/SQLite fuzzing, and SSRF URL validation.
 - **`tests/test_zero_leak.py`**
   - Working-tree & `git ls-files` scanner rejecting private keys, tokens, credential URLs, `.db`/`.env` leaks, and tracked build/cache directories.
 - **`tests/test_docs_integrity.py`**
   - Rebuildability invariants: `AGENTS.md` (< 24 KB) and `rules/AGENTS.md` (< 6 KB) size caps, link resolution, SQLite table coverage in `design/02`, MCP tool coverage in `design/05`, `SERVER_API_VERSION` / `REQUIRED_APP_TOOLS` / `KNOWN_LOCAL_TOOL_RE` parity with `ui/src/lib/dashboardContract.ts`, `readonly_guard.py` allowlist/force-ask parity, and `.github/dependabot.yml` / `claude-code-review.yml` CI invariants.
 - **`tests/test_db_and_profile.py`**
-  - SQLite schema creation and idempotent `v1`..`v6` migrations, `ticker_categories` & `raw_asset_class`/`source_category` overrides, Hybrid enum validation, `dedup_group` invariants, UTC-day demo seed snapshot dating, `profile.yaml` Pydantic validation, and `MemorySecretStore` / `KeyringSecretStore` chunked persistence.
+  - SQLite schema creation and idempotent `v1`..`v7` migrations, `ticker_categories` & `raw_asset_class`/`source_category` overrides, Hybrid enum validation, `dedup_group` invariants, UTC-day demo seed snapshot dating, `profile.yaml` Pydantic validation, and `MemorySecretStore` / `KeyringSecretStore` chunked persistence.
 - **`tests/test_net_worth_and_rebalancer.py`**
   - Golden math for Net Worth FX attribution, `dedup_group` exclusion, primary vs. rental equity, all 3 rebalancing modes (`cash_only`, `tax_advantaged_first`, `full_tax_aware`), untargeted categories, concentration alerts, and TMOAP Setup/Rebalancing parsers.
+- **`tests/test_net_worth_history.py`**
+  - Deterministic historical Net Worth reconstruction tests: reverse mortgage amortization golden vectors (`0%` APR, fixed APR, observed overrides, `maturity_date - 30y` within ±24m, `0.0` before start), geometric property interpolation + primary/rental separation, 5-tier account waterfall (including split-aware Tier 3 with `security_splits`), historical FX conversion, onboarding cliff replacement while protecting `sheets_bootstrap`/`demo`, same-store sub-period returns in `analyst.py`, IBKR Flex NAV + chunked backfill + offline Flex XML/Activity CSV parsers, Robinhood pagination + `get_pnl_trade_history`, and `maybe_refresh_reconstructed_history`.
 - **`tests/test_accounts_overview.py`**
-  - Exact-cent reconciliation between `compute_accounts_overview()` and `compute_net_worth_summary()`, account nickname/type/institution lock & reset lifecycles, `v2` → `v6` migrations, and `get_accounts_overview` / `app_update_account` MCP round-trips.
+  - Exact-cent reconciliation between `compute_accounts_overview()` and `compute_net_worth_summary()`, account nickname/type/institution lock & reset lifecycles, `v2` → `v7` migrations, and `get_accounts_overview` / `app_update_account` MCP round-trips.
 - **`tests/test_gdrive_and_sync.py`**
   - Yahoo ticker normalization, Drive ingestion & path-traversal confinement, Sheets bootstrap, `MarketDataConnector` carry-forward, automatic `market_data_global` price unblocking & offline last-known-price fallback, VPN pre-flight (`vpn_mismatch`), and 24h freshness cache.
 - **`tests/test_mcp_protocol.py`**

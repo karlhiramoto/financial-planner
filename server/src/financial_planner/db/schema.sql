@@ -95,6 +95,9 @@ CREATE TABLE IF NOT EXISTS properties (
     annual_property_tax REAL DEFAULT 0.0,
     annual_insurance REAL DEFAULT 0.0,
     monthly_hoa REAL DEFAULT 0.0,
+    acquired_date TEXT,
+    purchase_price_local REAL,
+    disposed_date TEXT,
     active INTEGER NOT NULL DEFAULT 1
 );
 
@@ -159,6 +162,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     transfer_pair_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
     is_recurring INTEGER NOT NULL DEFAULT 0,
     property_id TEXT REFERENCES properties(id) ON DELETE SET NULL,
+    normalized_ticker TEXT,
+    quantity REAL,
     source TEXT NOT NULL,
     source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
     UNIQUE(account_id, external_tx_id)
@@ -189,6 +194,8 @@ CREATE TABLE IF NOT EXISTS mortgages (
     escrow_includes_tax INTEGER NOT NULL DEFAULT 1,
     escrow_includes_insurance INTEGER NOT NULL DEFAULT 1,
     maturity_date TEXT,
+    origination_date TEXT,
+    original_principal REAL,
     balance_as_of TEXT,
     source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
     active INTEGER NOT NULL DEFAULT 1
@@ -248,7 +255,50 @@ CREATE TABLE IF NOT EXISTS net_worth_snapshots (
     total_debt_usd REAL NOT NULL DEFAULT 0.0,
     total_usd REAL NOT NULL DEFAULT 0.0,
     total_eur REAL NOT NULL DEFAULT 0.0,
-    source TEXT NOT NULL DEFAULT 'computed'
+    source TEXT NOT NULL DEFAULT 'computed',
+    coverage_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS account_balance_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    as_of_date TEXT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    cash_balance_local REAL NOT NULL DEFAULT 0.0,
+    holdings_value_local REAL NOT NULL DEFAULT 0.0,
+    total_value_local REAL NOT NULL DEFAULT 0.0,
+    source TEXT NOT NULL,
+    source_document_id INTEGER REFERENCES ingested_documents(id) ON DELETE SET NULL,
+    UNIQUE(account_id, as_of_date, source)
+);
+
+CREATE TABLE IF NOT EXISTS security_prices (
+    symbol TEXT NOT NULL,
+    as_of_date TEXT NOT NULL,
+    close_price REAL NOT NULL,
+    adj_close REAL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    source TEXT NOT NULL,
+    PRIMARY KEY(symbol, as_of_date)
+);
+
+CREATE TABLE IF NOT EXISTS security_splits (
+    symbol TEXT NOT NULL,
+    split_date TEXT NOT NULL,
+    ratio REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'yfinance',
+    PRIMARY KEY(symbol, split_date)
+);
+
+CREATE TABLE IF NOT EXISTS property_valuations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    as_of_date TEXT NOT NULL,
+    value_local REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    source TEXT NOT NULL DEFAULT 'manual',
+    notes TEXT,
+    UNIQUE(property_id, as_of_date)
 );
 
 CREATE TABLE IF NOT EXISTS fx_rates (
@@ -304,6 +354,9 @@ CREATE INDEX IF NOT EXISTS idx_ingested_docs_hash ON ingested_documents(file_has
 CREATE INDEX IF NOT EXISTS idx_benchmark_symbol_date ON benchmark_prices(symbol, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_month ON property_ledger_entries(property_id, period_month);
 CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_date ON property_ledger_entries(property_id, entry_date);
+CREATE INDEX IF NOT EXISTS idx_acct_bal_hist_acct_date ON account_balance_history(account_id, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_sec_prices_sym_date ON security_prices(symbol, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_prop_val_prop_date ON property_valuations(property_id, as_of_date);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
     ON accounts(dedup_group)
     WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;

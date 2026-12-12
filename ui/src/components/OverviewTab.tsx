@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -11,26 +11,57 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { MessageSquare, AlertTriangle, Database, ChevronRight } from 'lucide-react';
-import { CurrencyCode, HostBridge, NetWorthSummary, formatMoney, formatSignedCurrency } from '../types';
-import { resolveFx } from '../lib/format';
+import { MessageSquare, AlertTriangle, Database, ChevronRight, RefreshCw } from 'lucide-react';
+import {
+  CurrencyCode,
+  HostBridge,
+  NetWorthSnapshotCoverage,
+  NetWorthSummary,
+  formatMoney,
+  formatSignedCurrency,
+} from '../types';
+import { errMsg, resolveFx } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
+
+export type OverviewHistoryWindow = '6M' | '1Y' | '3Y' | '5Y' | 'ALL';
+
+const HISTORY_WINDOWS: readonly OverviewHistoryWindow[] = ['6M', '1Y', '3Y', '5Y', 'ALL'];
 
 interface Props {
   netWorth: NetWorthSummary | null;
   currency: CurrencyCode;
   bridge: HostBridge;
+  dataModeResetSeq?: number;
   onLoadDemo: () => Promise<void>;
   onSelectInstitution?: (institutionId: string) => void;
+  canRebuildHistory?: boolean;
+  onRebuildHistory?: (startDate?: string) => Promise<Record<string, unknown> | void>;
+  onAddBalanceCheckpoint?: (payload: {
+    account_id: string;
+    as_of_date: string;
+    total_local: number;
+    currency?: string;
+  }) => Promise<boolean | void>;
 }
 
 const PIE_COLORS = ['#0d9488', '#3b82f6', '#8b5cf6', '#f59e0b'];
+
+export interface OverviewChartPoint {
+  date: string;
+  Brokers: number;
+  Cash: number;
+  PrimaryRE: number;
+  RentalRE: number;
+  Total: number;
+  source: string;
+  coverage?: NetWorthSnapshotCoverage | null;
+}
 
 export function buildOverviewChartHistory(
   history: NetWorthSummary['history'],
   currency: CurrencyCode,
   fallbackFx: number,
-) {
+): OverviewChartPoint[] {
   return history.map((snap) => {
     const scale = currency === 'EUR' ? 1 / resolveFx(snap.fx_usd_per_eur, fallbackFx) : 1;
     return {
@@ -39,17 +70,112 @@ export function buildOverviewChartHistory(
       Cash: Math.round(snap.cash_usd * scale),
       PrimaryRE: Math.round(snap.primary_residence_net_usd * scale),
       RentalRE: Math.round(snap.rental_real_estate_net_usd * scale),
+      Total: Math.round(snap.total_usd * scale),
+      source: snap.source,
+      coverage: snap.coverage ?? null,
     };
   });
 }
+
+export function filterOverviewHistoryByWindow(
+  points: OverviewChartPoint[],
+  windowId: OverviewHistoryWindow,
+): OverviewChartPoint[] {
+  if (windowId === 'ALL' || points.length <= 1) return points;
+  const lastDateStr = points[points.length - 1]?.date;
+  if (!lastDateStr) return points;
+  const lastDate = new Date(`${lastDateStr}T00:00:00Z`);
+  if (Number.isNaN(lastDate.getTime())) return points;
+  const cutoff = new Date(lastDate);
+  if (windowId === '6M') cutoff.setUTCMonth(cutoff.getUTCMonth() - 6);
+  else if (windowId === '1Y') cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
+  else if (windowId === '3Y') cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 3);
+  else if (windowId === '5Y') cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 5);
+  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  const filtered = points.filter((p) => p.date >= cutoffStr);
+  return filtered.length >= 2 ? filtered : points;
+}
+
+interface OverviewTooltipProps {
+  active?: boolean;
+  payload?: Array<{ payload?: OverviewChartPoint }>;
+  currency: CurrencyCode;
+}
+
+const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payload, currency }) => {
+  if (!active || !payload || payload.length === 0) return null;
+  const pt = payload[0]?.payload;
+  if (!pt) return null;
+  const cov = pt.coverage;
+  return (
+    <div
+      style={{
+        background: 'var(--fp-surface, #18181b)',
+        border: '1px solid var(--fp-border, #3f3f46)',
+        borderRadius: 6,
+        padding: '8px 10px',
+        fontSize: 12,
+        lineHeight: 1.45,
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginBottom: 4 }}>
+        <strong>{pt.date}</strong>
+        <span className="fp-badge" style={{ fontSize: 10 }}>
+          {pt.source}
+        </span>
+      </div>
+      <div>Brokers: {formatSignedCurrency(pt.Brokers, currency)}</div>
+      <div>Cash: {formatSignedCurrency(pt.Cash, currency)}</div>
+      <div>Primary RE: {formatSignedCurrency(pt.PrimaryRE, currency)}</div>
+      <div>Rental RE: {formatSignedCurrency(pt.RentalRE, currency)}</div>
+      <div style={{ borderTop: '1px solid var(--fp-border, #3f3f46)', marginTop: 4, paddingTop: 4 }}>
+        <strong>Total: {formatSignedCurrency(pt.Total, currency)}</strong>
+      </div>
+      {cov && (
+        <div className="fp-kpi-sub" style={{ marginTop: 4 }}>
+          Coverage: {cov.coverage_pct.toFixed(0)}% ({cov.covered_accounts}/{cov.total_accounts} accts
+          {cov.total_properties > 0 ? `, ${cov.covered_properties}/${cov.total_properties} props` : ''})
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const OverviewTab: React.FC<Props> = ({
   netWorth,
   currency,
   bridge,
+  dataModeResetSeq = 0,
   onLoadDemo,
   onSelectInstitution,
+  canRebuildHistory = false,
+  onRebuildHistory,
+  onAddBalanceCheckpoint,
 }) => {
+  const [historyWindow, setHistoryWindow] = useState<OverviewHistoryWindow>('ALL');
+  const [rebuilding, setRebuilding] = useState(false);
+  const [rebuildNotice, setRebuildNotice] = useState<string | null>(null);
+  const [rebuildError, setRebuildError] = useState<string | null>(null);
+  const [rebuildGaps, setRebuildGaps] = useState<string[]>([]);
+  const [cpAccountId, setCpAccountId] = useState('');
+  const [cpDate, setCpDate] = useState('2020-12-31');
+  const [cpTotal, setCpTotal] = useState('');
+  const [cpCurrency, setCpCurrency] = useState('');
+  const [savingCp, setSavingCp] = useState(false);
+  const modeSeqRef = useRef<number>(dataModeResetSeq);
+
+  useEffect(() => {
+    modeSeqRef.current = dataModeResetSeq;
+    setRebuilding(false);
+    setSavingCp(false);
+    setRebuildNotice(null);
+    setRebuildError(null);
+    setRebuildGaps([]);
+    setCpAccountId('');
+    setCpTotal('');
+    setCpCurrency('');
+  }, [dataModeResetSeq]);
+
   if (!netWorth) {
     return <LoadingCard message="Loading Net Worth overview..." />;
   }
@@ -70,7 +196,83 @@ export const OverviewTab: React.FC<Props> = ({
     { name: 'Rental RE Equity', value: Math.max(0, t.rental_real_estate_net_usd) },
   ].filter((d) => d.value > 0);
 
-  const chartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
+  const allChartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
+  const chartHistory = filterOverviewHistoryByWindow(allChartHistory, historyWindow);
+  const hc = netWorth.history_coverage;
+
+  const handleRebuildClick = async () => {
+    if (!onRebuildHistory || rebuilding) return;
+    const startSeq = modeSeqRef.current;
+    setRebuilding(true);
+    setRebuildError(null);
+    setRebuildNotice(null);
+    try {
+      const res = await onRebuildHistory('2020-01-01');
+      if (modeSeqRef.current !== startSeq) return;
+      if (res && typeof res === 'object') {
+        if ((res as { status?: unknown }).status === 'stale_lease') {
+          return;
+        }
+        const rep = (res as { rebuild_report?: Record<string, unknown> }).rebuild_report;
+        const written = typeof rep?.snapshots_written === 'number' ? rep.snapshots_written : null;
+        const start = typeof rep?.start_date === 'string' ? rep.start_date : null;
+        const covSum = rep?.coverage_summary as { gaps?: string[] } | undefined;
+        const repWarnings = Array.isArray(rep?.warnings) ? rep.warnings.map(String) : [];
+        const combinedGaps = [
+          ...(Array.isArray(covSum?.gaps) ? covSum.gaps.map(String) : []),
+          ...repWarnings,
+        ];
+        setRebuildGaps(combinedGaps);
+        setRebuildNotice(
+          written !== null && start
+            ? `Rebuilt ${written} snapshots starting ${start}.`
+            : 'Net worth history rebuilt.',
+        );
+      }
+    } catch (err) {
+      if (modeSeqRef.current !== startSeq) return;
+      setRebuildError(`Could not rebuild history: ${errMsg(err)}`);
+    } finally {
+      if (modeSeqRef.current === startSeq) {
+        setRebuilding(false);
+      }
+    }
+  };
+
+  const handleSaveCheckpoint = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddBalanceCheckpoint || savingCp) return;
+    const acct = cpAccountId.trim();
+    const dt = cpDate.trim();
+    const rawTotal = cpTotal.trim();
+    const num = Number(rawTotal);
+    if (!acct || !dt || rawTotal === '' || !Number.isFinite(num)) {
+      setRebuildError('Enter a valid account ID, date (YYYY-MM-DD), and balance.');
+      return;
+    }
+    const startSeq = modeSeqRef.current;
+    setSavingCp(true);
+    setRebuildError(null);
+    setRebuildNotice(null);
+    try {
+      const applied = await onAddBalanceCheckpoint({
+        account_id: acct,
+        as_of_date: dt,
+        total_local: num,
+        ...(cpCurrency.trim() ? { currency: cpCurrency.trim().toUpperCase() } : {}),
+      });
+      if (modeSeqRef.current !== startSeq || applied === false) return;
+      setCpTotal('');
+      setRebuildNotice(`Saved balance checkpoint for ${acct} on ${dt}.`);
+    } catch (err) {
+      if (modeSeqRef.current !== startSeq) return;
+      setRebuildError(`Could not save balance checkpoint: ${errMsg(err)}`);
+    } finally {
+      if (modeSeqRef.current === startSeq) {
+        setSavingCp(false);
+      }
+    }
+  };
 
   const handleDiscuss = async () => {
     const summary = `Net Worth (${currency}): ${formatMoney(t.total_usd, currency, fx)} (FX EUR/USD ${fx.toFixed(4)}). Brokers: ${formatMoney(t.brokers_usd, currency, fx)}, Cash: ${formatMoney(t.cash_usd, currency, fx)}, Primary Residence Equity: ${formatMoney(t.primary_residence_net_usd, currency, fx)}, Rental RE Equity: ${formatMoney(t.rental_real_estate_net_usd, currency, fx)}, Total Debt: ${formatMoney(t.total_debt_usd, currency, fx)}.`;
@@ -159,21 +361,58 @@ export const OverviewTab: React.FC<Props> = ({
 
       <div className="fp-grid-2">
         <div className="fp-card">
-          <div className="fp-card-header">
+          <div className="fp-card-header" style={{ flexWrap: 'wrap', gap: 6 }}>
             <h3 className="fp-card-title">Net Worth History ({currency})</h3>
-            {bridge.canMessage && (
-              <button type="button" className="fp-btn" onClick={handleDiscuss}>
-                <MessageSquare size={13} aria-hidden="true" /> Discuss in Chat
-              </button>
-            )}
+            <div className="fp-controls" style={{ flexWrap: 'wrap', gap: 4 }}>
+              <div className="fp-controls" role="group" aria-label="Net Worth History Timeframe">
+                {HISTORY_WINDOWS.map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    aria-pressed={historyWindow === w}
+                    className={`fp-btn fp-btn--xs ${historyWindow === w ? 'fp-btn--primary' : ''}`}
+                    onClick={() => setHistoryWindow(w)}
+                  >
+                    {w}
+                  </button>
+                ))}
+              </div>
+              {canRebuildHistory && onRebuildHistory && (
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--xs"
+                  disabled={rebuilding}
+                  aria-busy={rebuilding}
+                  onClick={() => void handleRebuildClick()}
+                >
+                  <RefreshCw size={12} aria-hidden="true" className={rebuilding ? 'fp-spin' : undefined} />{' '}
+                  {rebuilding ? 'Rebuilding…' : 'Rebuild History'}
+                </button>
+              )}
+              {bridge.canMessage && (
+                <button type="button" className="fp-btn fp-btn--xs" onClick={handleDiscuss}>
+                  <MessageSquare size={12} aria-hidden="true" /> Discuss in Chat
+                </button>
+              )}
+            </div>
           </div>
+          {rebuildNotice && (
+            <div role="status" aria-live="polite" className="fp-kpi-sub" style={{ marginBottom: 6 }}>
+              {rebuildNotice}
+            </div>
+          )}
+          {rebuildError && (
+            <div role="alert" className="fp-alert fp-alert--warn" style={{ marginBottom: 6 }}>
+              {rebuildError}
+            </div>
+          )}
           <div style={{ width: '100%', height: 240 }}>
             <ResponsiveContainer>
               <AreaChart data={chartHistory}>
                 <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
                 <XAxis dataKey="date" tick={{ fontSize: 10 }} />
                 <YAxis tick={{ fontSize: 10 }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
-                <Tooltip formatter={(val: number) => formatSignedCurrency(val, currency)} />
+                <Tooltip content={<OverviewHistoryTooltip currency={currency} />} />
                 <Area type="monotone" dataKey="Brokers" stackId="1" stroke="#0d9488" fill="#0d9488" fillOpacity={0.6} />
                 <Area type="monotone" dataKey="Cash" stackId="1" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.55} />
                 <Area type="monotone" dataKey="PrimaryRE" stackId="1" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.5} />
@@ -181,6 +420,87 @@ export const OverviewTab: React.FC<Props> = ({
               </AreaChart>
             </ResponsiveContainer>
           </div>
+          {(hc || rebuildGaps.length > 0 || onAddBalanceCheckpoint) && (
+            <details style={{ marginTop: 8 }}>
+              <summary className="fp-kpi-sub" style={{ cursor: 'pointer' }}>
+                History Coverage &amp; Gaps
+                {hc?.earliest_date
+                  ? ` — Earliest: ${hc.earliest_date}${
+                      typeof hc.earliest_coverage_pct === 'number'
+                        ? ` (${hc.earliest_coverage_pct.toFixed(0)}% coverage)`
+                        : ''
+                    }`
+                  : ''}
+              </summary>
+              <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {hc && (
+                  <div className="fp-kpi-sub">
+                    {hc.has_reconstructed
+                      ? `${hc.reconstructed_count} reconstructed monthly snapshots from ${hc.earliest_date ?? 'N/A'} to ${hc.latest_date ?? 'N/A'}. Accounts and properties without data before their earliest known date are recorded as ${currency === 'EUR' ? '€0' : '$0'} (zero fabrication).`
+                      : 'Click "Rebuild History" to reconstruct monthly snapshots back to 2020 from local statements, real estate history, and historical market prices.'}
+                  </div>
+                )}
+                {rebuildGaps.length > 0 && (
+                  <ul className="fp-kpi-sub" style={{ margin: 0, paddingLeft: 18 }}>
+                    {rebuildGaps.map((g) => (
+                      <li key={g}>{g}</li>
+                    ))}
+                  </ul>
+                )}
+                {onAddBalanceCheckpoint && (
+                  <form
+                    onSubmit={(e) => void handleSaveCheckpoint(e)}
+                    aria-label="Add Historical Balance Checkpoint"
+                    className="fp-form-row"
+                    style={{ alignItems: 'flex-end', flexWrap: 'wrap', gap: 6, marginTop: 4 }}
+                  >
+                    <input
+                      aria-label="Checkpoint Account ID"
+                      className="fp-input"
+                      placeholder="Account ID"
+                      value={cpAccountId}
+                      onChange={(e) => setCpAccountId(e.target.value)}
+                      style={{ width: 130 }}
+                    />
+                    <input
+                      aria-label="Checkpoint Date"
+                      type="date"
+                      className="fp-input"
+                      value={cpDate}
+                      onChange={(e) => setCpDate(e.target.value)}
+                    />
+                    <input
+                      aria-label="Checkpoint Total Balance"
+                      type="number"
+                      step="0.01"
+                      className="fp-input"
+                      placeholder="Total balance"
+                      value={cpTotal}
+                      onChange={(e) => setCpTotal(e.target.value)}
+                      style={{ width: 120 }}
+                    />
+                    <input
+                      aria-label="Checkpoint Currency"
+                      className="fp-input"
+                      placeholder="CCY (opt)"
+                      maxLength={3}
+                      value={cpCurrency}
+                      onChange={(e) => setCpCurrency(e.target.value.toUpperCase())}
+                      style={{ width: 72 }}
+                    />
+                    <button
+                      type="submit"
+                      className="fp-btn fp-btn--xs fp-btn--primary"
+                      disabled={savingCp}
+                      aria-busy={savingCp}
+                    >
+                      {savingCp ? 'Saving…' : 'Add Checkpoint'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            </details>
+          )}
         </div>
 
         <div className="fp-card">

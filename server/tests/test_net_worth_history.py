@@ -1,0 +1,1211 @@
+"""Offline unit and integration tests for historical Net Worth reconstruction,
+reverse mortgage amortization, same-store Portfolio Analyst returns, IBKR Flex
+NAV/backfill & offline statement parsers, Robinhood pagination, and MCP tools.
+
+Uses exclusively anonymized synthetic fixtures and mocked transports (zero network).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from financial_planner.connectors.ibkr import IbkrFlexConnector, parse_ibkr_flex_xml
+from financial_planner.connectors.market_data import MarketDataConnector
+from financial_planner.connectors.robinhood import RobinhoodMcpConnector
+from financial_planner.connectors.statement_parsers.ibkr_statement import (
+    parse_ibkr_activity_csv,
+    parse_ibkr_flex_xml_file,
+)
+from financial_planner.db.repository import LedgerRepository
+from financial_planner.engines.analyst import analyze_portfolio_performance
+from financial_planner.engines.net_worth import compute_net_worth_summary
+from financial_planner.engines.net_worth_history import (
+    maybe_refresh_reconstructed_history,
+    rebuild_net_worth_history,
+)
+from financial_planner.engines.real_estate import (
+    infer_mortgage_start_month,
+    reconstruct_mortgage_balance_history,
+)
+from financial_planner.secrets import MemorySecretStore
+from factories import FakeMcpSession, make_account, make_institution, make_mcp_factory
+
+
+def _seed_basic_fx(repo: LedgerRepository) -> None:
+    repo.upsert_fx_rates_bulk(
+        [
+            ("2020-01-31", "EUR", "USD", 1.10, "test"),
+            ("2021-01-31", "EUR", "USD", 1.20, "test"),
+            ("2022-01-31", "EUR", "USD", 1.12, "test"),
+            ("2024-01-31", "EUR", "USD", 1.08, "test"),
+            ("2026-01-31", "EUR", "USD", 1.10, "test"),
+        ]
+    )
+
+
+# ── 1. Reverse Mortgage Amortization Golden Vectors ─────────────────────────
+
+
+def test_reverse_mortgage_amortization_zero_apr_and_fixed_apr() -> None:
+    """Exact reverse amortization for 0% APR and fixed 6% APR, plus observed overrides and start cutoff."""
+    # 0% APR: $1,000/mo P&I, ending balance $10,000 at 2024-03 -> 2024-02 = $11,000, 2024-01 = $12,000
+    mtg_zero = {
+        "id": "mtg_zero",
+        "principal_balance": 10000.0,
+        "interest_rate_pct": 0.0,
+        "monthly_pi": 1000.0,
+        "balance_as_of": "2024-03-31",
+        "origination_date": "2024-01-01",
+    }
+    hist_zero, start_m, basis = reconstruct_mortgage_balance_history(
+        mtg_zero,
+        [],
+        months=["2023-12", "2024-01", "2024-02", "2024-03"],
+    )
+    assert start_m == "2024-01"
+    assert basis == "explicit_origination_date"
+    assert hist_zero["2023-12"] == 0.0
+    assert hist_zero["2024-01"] == pytest.approx(12000.0, abs=0.01)
+    assert hist_zero["2024-02"] == pytest.approx(11000.0, abs=0.01)
+    assert hist_zero["2024-03"] == pytest.approx(10000.0, abs=0.01)
+
+    # Fixed 6.0% APR (r_m = 0.005): forward from B_0 = 200,000 with PI = 1,500
+    # Month 1: interest = 1000, principal = 500 -> B_1 = 199,500
+    # Month 2: interest = 997.50, principal = 502.50 -> B_2 = 198,997.50
+    mtg_fixed = {
+        "id": "mtg_fixed",
+        "principal_balance": 198997.50,
+        "interest_rate_pct": 6.0,
+        "monthly_pi": 1500.0,
+        "balance_as_of": "2024-03-31",
+        "origination_date": "2024-01-01",
+        "original_principal": 200000.0,
+    }
+    hist_fixed, _, _ = reconstruct_mortgage_balance_history(
+        mtg_fixed,
+        [],
+        months=["2024-01", "2024-02", "2024-03"],
+    )
+    assert hist_fixed["2024-03"] == pytest.approx(198997.50, abs=0.01)
+    assert hist_fixed["2024-02"] == pytest.approx(199500.00, abs=0.01)
+    assert hist_fixed["2024-01"] == pytest.approx(200000.00, abs=0.01)
+
+    # Observed ledger ending_balance overrides reverse math on that month
+    observed = [
+        {
+            "mortgage_id": "mtg_fixed",
+            "entry_type": "mortgage_payment",
+            "period_month": "2024-02",
+            "entry_date": "2024-02-01",
+            "ending_balance": 195000.0,
+            "source": "mortgage_csv",
+        }
+    ]
+    hist_obs, _, _ = reconstruct_mortgage_balance_history(
+        mtg_fixed,
+        observed,
+        months=["2024-01", "2024-02", "2024-03"],
+    )
+    assert hist_obs["2024-02"] == pytest.approx(195000.0, abs=0.01)
+
+
+def test_infer_mortgage_start_month_maturity_minus_30y_guard() -> None:
+    """maturity_date - 30y is used only when within ±24 months of earliest observed property activity."""
+    # Maturity 2050-06-01 -> -30y = 2020-06; observed property activity 2021-01 (diff 7m <= 24m) -> inferred!
+    start_m, basis = infer_mortgage_start_month(
+        {"maturity_date": "2050-06-01"},
+        property_start_month="2021-01",
+    )
+    assert start_m == "2020-06"
+    assert basis == "maturity_minus_30y"
+
+    # Maturity 2035-06-01 -> -30y = 2005-06 (15y loan); observed activity 2021-01 (diff > 24m) -> falls back to observed!
+    start_m2, basis2 = infer_mortgage_start_month(
+        {"maturity_date": "2035-06-01"},
+        property_start_month="2021-01",
+    )
+    assert start_m2 == "2021-01"
+    assert basis2 == "observed_activity"
+
+
+# ── 2. Real Estate Geometric Interpolation & Primary/Rental Separation ──────
+
+
+def test_real_estate_geometric_interpolation_and_primary_separation(ledger_repo: LedgerRepository) -> None:
+    """Geometric interpolation when purchase_price is set; flat value when unset; primary vs rental separated."""
+    _seed_basic_fx(ledger_repo)
+    # Primary residence with acquired_date + purchase_price_local (4x growth over 4 years -> ~2x at midpoint)
+    ledger_repo.upsert_property(
+        {
+            "id": "home_primary",
+            "name": "Primary Home",
+            "property_role": "primary_residence",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 400000.0,
+            "valuation_as_of": "2024-01-31",
+            "acquired_date": "2020-01-31",
+            "purchase_price_local": 100000.0,
+        }
+    )
+    # Rental property without purchase_price_local (flat estimated_value back to earliest cashflow 2021-01)
+    ledger_repo.upsert_property(
+        {
+            "id": "rental_a",
+            "name": "Rental Unit A",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 250000.0,
+            "valuation_as_of": "2024-01-31",
+        }
+    )
+    ledger_repo.upsert_property_cashflow(
+        {
+            "property_id": "rental_a",
+            "month": "2021-01",
+            "currency": "USD",
+            "gross_rent": 2000.0,
+            "source": "appfolio",
+        }
+    )
+
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2020-01-01", today="2024-02-15")
+    assert rep["status"] == "ok"
+    snaps = {s["as_of_date"]: s for s in ledger_repo.list_net_worth_snapshots()}
+
+    # At 2020-01-31: primary = 100k, rental = 0 (not yet covered!)
+    assert snaps["2020-01-31"]["primary_residence_net_usd"] == pytest.approx(100000.0, abs=10.0)
+    assert snaps["2020-01-31"]["rental_real_estate_net_usd"] == 0.0
+
+    # At midpoint 2022-01-31 (~2 years of 4): geometric mean sqrt(100k * 400k) = 200k; rental = 250k flat
+    assert snaps["2022-01-31"]["primary_residence_net_usd"] == pytest.approx(200000.0, rel=0.01)
+    assert snaps["2022-01-31"]["rental_real_estate_net_usd"] == pytest.approx(250000.0, abs=1.0)
+
+
+# ── 3. Five-Tier Account Waterfall (incl. Split-Aware Tier 3) ───────────────
+
+
+def test_five_tier_account_waterfall_and_split_aware_trade_replay(ledger_repo: LedgerRepository) -> None:
+    """Verifies Tier 1 NAV, Tier 3 split-aware trade replay, Tier 5 bank back-calc, and zero fabrication."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="broker_a", name="Broker A", connector_type="ibkr_flex")
+    make_institution(ledger_repo, inst_id="bank_a", name="Bank A", connector_type="simplefin")
+
+    # Account 1 (Tier 1 NAV checkpoints)
+    make_account(
+        ledger_repo,
+        account_id="acct_t1",
+        institution_id="broker_a",
+        name="Broker NAV",
+        account_type="taxable",
+        tax_bucket="taxable",
+        balance_local=0.0,
+    )
+    ledger_repo.upsert_account_balance_history(
+        {
+            "account_id": "acct_t1",
+            "as_of_date": "2021-01-31",
+            "currency": "USD",
+            "total_local": 50000.0,
+            "source": "ibkr_flex_nav",
+        }
+    )
+    ledger_repo.upsert_account_balance_history(
+        {
+            "account_id": "acct_t1",
+            "as_of_date": "2022-01-31",
+            "currency": "USD",
+            "total_local": 75000.0,
+            "source": "ibkr_flex_nav",
+        }
+    )
+
+    # Account 2 (Tier 3 split-aware trade replay):
+    # Pre-split buy: 10 raw shares of AAPL on 2020-02-15; 4:1 split on 2020-08-31 -> 40 post-split shares.
+    # Earliest holding snapshot on 2022-01-31 shows 40 post-split shares.
+    # Split-adjusted Close prices: 2020-02-29 = $75, 2021-01-31 = $130, 2022-01-31 = $170.
+    make_account(
+        ledger_repo,
+        account_id="acct_t3",
+        institution_id="broker_a",
+        name="Split Replay Broker",
+        account_type="taxable",
+        tax_bucket="taxable",
+        balance_local=0.0,
+    )
+    ledger_repo.upsert_holding(
+        {
+            "account_id": "acct_t3",
+            "as_of_date": "2022-01-31",
+            "ticker": "AAPL",
+            "normalized_ticker": "AAPL",
+            "name": "Apple Inc.",
+            "asset_category": "Single Stock",
+            "currency": "USD",
+            "quantity": 40.0,
+            "market_price_local": 170.0,
+            "market_value_local": 6800.0,
+            "market_value_usd": 6800.0,
+            "source": "ibkr_flex",
+        }
+    )
+    ledger_repo.upsert_transaction(
+        {
+            "account_id": "acct_t3",
+            "external_tx_id": "buy_aapl_2020",
+            "booking_date": "2020-02-15",
+            "amount_local": -3000.0,
+            "currency": "USD",
+            "merchant": "AAPL",
+            "description": "BUY 10 AAPL",
+            "category": "Investment",
+            "tx_type": "buy",
+            "normalized_ticker": "AAPL",
+            "quantity": 10.0,
+        }
+    )
+    ledger_repo.upsert_security_splits_bulk(
+        [("AAPL", "2020-08-31", 4.0, "yfinance")]
+    )
+    ledger_repo.upsert_security_prices_bulk(
+        [
+            ("AAPL", "2020-01-31", 75.0, 75.0, "USD", "yfinance"),
+            ("AAPL", "2020-02-29", 75.0, 75.0, "USD", "yfinance"),
+            ("AAPL", "2021-01-31", 130.0, 130.0, "USD", "yfinance"),
+            ("AAPL", "2022-01-31", 170.0, 170.0, "USD", "yfinance"),
+        ]
+    )
+
+    # Account 3 (Tier 5 Bank running-balance back-calculation):
+    # Current balance = $10,000; deposit of +$2,000 on 2022-01-15 -> balance on 2021-12-31 = $8,000
+    make_account(
+        ledger_repo,
+        account_id="acct_bank",
+        institution_id="bank_a",
+        name="Checking",
+        account_type="checking",
+        tax_bucket="cash",
+        balance_local=10000.0,
+        balance_as_of="2022-02-15",
+    )
+    ledger_repo.upsert_transaction(
+        {
+            "account_id": "acct_bank",
+            "external_tx_id": "bank_tx_1",
+            "booking_date": "2021-12-01",
+            "amount_local": 500.0,
+            "currency": "USD",
+            "merchant": "Employer",
+            "description": "Payroll",
+            "category": "Income",
+            "tx_type": "income",
+        }
+    )
+    ledger_repo.upsert_transaction(
+        {
+            "account_id": "acct_bank",
+            "external_tx_id": "bank_tx_2",
+            "booking_date": "2022-01-15",
+            "amount_local": 2000.0,
+            "currency": "USD",
+            "merchant": "Employer",
+            "description": "Bonus",
+            "category": "Income",
+            "tx_type": "income",
+        }
+    )
+
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2020-01-01", today="2022-02-15")
+    assert rep["status"] == "ok"
+    snaps = {s["as_of_date"]: s for s in ledger_repo.list_net_worth_snapshots()}
+
+    # 2020-01-31: before all accounts' earliest dates -> omitted (zero fabrication before coverage!)
+    assert "2020-01-31" not in snaps
+
+    # 2020-02-29: acct_t3 bought 10 pre-split (= 40 post-split) shares * $75 = $3,000 (no 4x split jump!)
+    assert snaps["2020-02-29"]["brokers_usd"] == pytest.approx(3000.0, abs=1.0)
+
+    # 2021-01-31: acct_t1 = $50,000 + acct_t3 = 40 * $130 ($5,200) = $55,200
+    assert snaps["2021-01-31"]["brokers_usd"] == pytest.approx(55200.0, abs=1.0)
+
+    # 2021-12-31: acct_bank back-calculated = $10,000 - $2,000 = $8,000
+    assert snaps["2021-12-31"]["cash_usd"] == pytest.approx(8000.0, abs=1.0)
+
+
+# ── 4. Cliff Cleanup & Protecting sheets_bootstrap / demo ───────────────────
+
+
+def test_rebuild_replaces_computed_cliffs_but_protects_bootstrap(ledger_repo: LedgerRepository) -> None:
+    """Incomplete computed rows are replaced, while sheets_bootstrap is preserved unless overwrite_bootstrap=True."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_cliff", name="Broker Cliff", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_cliff", institution_id="b_cliff", name="Taxable", account_type="taxable", tax_bucket="taxable")
+    ledger_repo.upsert_account_balance_history(
+        {"account_id": "acct_cliff", "as_of_date": "2021-01-31", "currency": "USD", "total_local": 50000.0, "source": "manual"}
+    )
+    ledger_repo.upsert_account_balance_history(
+        {"account_id": "acct_cliff", "as_of_date": "2021-03-31", "currency": "USD", "total_local": 60000.0, "source": "manual"}
+    )
+    ledger_repo.upsert_net_worth_snapshot(
+        {
+            "as_of_date": "2021-01-31",
+            "fx_usd_per_eur": 1.20,
+            "brokers_usd": 99999.0,
+            "total_usd": 99999.0,
+            "total_eur": 83332.5,
+            "source": "sheets_bootstrap",
+        }
+    )
+    ledger_repo.upsert_net_worth_snapshot(
+        {
+            "as_of_date": "2021-02-28",
+            "fx_usd_per_eur": 1.20,
+            "brokers_usd": 12345.0,
+            "total_usd": 12345.0,
+            "total_eur": 10287.5,
+            "source": "computed",
+        }
+    )
+
+    rebuild_net_worth_history(ledger_repo, start_date="2021-01-01", today="2021-04-15", overwrite_bootstrap=False)
+    snaps = {s["as_of_date"]: s for s in ledger_repo.list_net_worth_snapshots()}
+    # Protected sheets_bootstrap kept intact
+    assert snaps["2021-01-31"]["source"] == "sheets_bootstrap"
+    assert snaps["2021-01-31"]["total_usd"] == pytest.approx(99999.0)
+    # Stale computed cliff overwritten with reconstructed interpolated value (~54,746 between 50k and 60k)
+    assert snaps["2021-02-28"]["source"] == "reconstructed"
+    assert 52000.0 <= snaps["2021-02-28"]["total_usd"] <= 57000.0
+
+    # Explicit overwrite_bootstrap=True replaces sheets_bootstrap too
+    rebuild_net_worth_history(ledger_repo, start_date="2021-01-01", today="2021-04-15", overwrite_bootstrap=True)
+    snaps2 = {s["as_of_date"]: s for s in ledger_repo.list_net_worth_snapshots()}
+    assert snaps2["2021-01-31"]["source"] == "reconstructed"
+    assert snaps2["2021-01-31"]["total_usd"] == pytest.approx(50000.0, abs=1.0)
+
+
+# ── 5. Same-Store Sub-Period Returns in Portfolio Analyst ───────────────────
+
+
+def test_analyst_same_store_returns_prevent_coverage_cliff_spike(ledger_repo: LedgerRepository) -> None:
+    """When Broker B enters coverage at month 2, same-store TWR reflects only Broker A's true +10% return."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b1", name="Broker 1", connector_type="ibkr_flex")
+    make_account(ledger_repo, account_id="acct_a", institution_id="b1", name="A", account_type="taxable", tax_bucket="taxable")
+    make_account(ledger_repo, account_id="acct_b", institution_id="b1", name="B", account_type="taxable", tax_bucket="taxable")
+
+    # Month 1: only acct_a ($100k). Month 2: acct_a grew +10% ($110k) AND acct_b entered coverage ($100k -> total $210k).
+    # Month 3: both acct_a ($121k, +10%) and acct_b ($110k, +10%) -> total $231k.
+    # True same-store TWR = (1.10 * 1.10) - 1 = +21.00% (naive would be > +130%!).
+    snaps = [
+        ("2024-01-31", 100000.0, {"acct_a": 100000.0}),
+        ("2024-02-29", 210000.0, {"acct_a": 110000.0, "acct_b": 100000.0}),
+        ("2024-03-31", 231000.0, {"acct_a": 121000.0, "acct_b": 110000.0}),
+    ]
+    for dt_s, tot, by_acct in snaps:
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s,
+                "fx_usd_per_eur": 1.10,
+                "brokers_usd": tot,
+                "total_usd": tot,
+                "total_eur": round(tot / 1.10, 2),
+                "source": "reconstructed",
+                "coverage_json": json.dumps({"broker_values_by_account_usd": by_acct}),
+            }
+        )
+
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf["metrics"]["twr_pct"] == pytest.approx(21.0, abs=0.1)
+
+
+# ── 6. IBKR Flex NAV, Chunked Backfill & Offline Parsers ────────────────────
+
+
+def test_ibkr_flex_nav_xml_and_activity_csv_parsers(ledger_repo: LedgerRepository, tmp_path: Path) -> None:
+    """Parses EquitySummaryByReportDateInBase NAV, offline Flex XML, and IBKR Activity CSV with negative-match isolation."""
+    flex_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <FlexQueryResponse queryName="Hist" type="AF">
+      <FlexStatements count="1">
+        <FlexStatement accountId="U1234567" fromDate="20210101" toDate="20211231" toDateTime="20211231;235959" currency="USD">
+          <EquitySummaryInBase>
+            <EquitySummaryByReportDateInBase accountId="U1234567" reportDate="20210131" currency="USD" cash="5000" stock="45000" total="50000" />
+            <EquitySummaryByReportDateInBase accountId="U1234567" reportDate="20211231" currency="USD" cash="6000" stock="54000" total="60000" />
+          </EquitySummaryInBase>
+          <Trades>
+            <Trade accountId="U1234567" symbol="VOO" currency="USD" buySell="BUY" quantity="10" tradePrice="350" netCash="-3500" tradeDate="20210315" tradeID="T9001" />
+          </Trades>
+        </FlexStatement>
+      </FlexStatements>
+    </FlexQueryResponse>"""
+
+    parsed = parse_ibkr_flex_xml(flex_xml)
+    assert len(parsed["balance_history"]) == 2
+    assert parsed["balance_history"][0]["as_of_date"] == "2021-01-31"
+    assert parsed["balance_history"][0]["total_value_local"] == 50000.0
+    assert parsed["transactions"][0]["normalized_ticker"] == "VOO"
+    assert parsed["transactions"][0]["quantity"] == 10.0
+
+    # Offline Flex XML file ingestion (historical_only preserves existing newer holdings)
+    xml_file = tmp_path / "ibkr_2021.xml"
+    xml_file.write_text(flex_xml, encoding="utf-8")
+    with ledger_repo.immediate_transaction() as conn:
+        res_xml = parse_ibkr_flex_xml_file(xml_file, ledger_repo, document_id=None, conn=conn)
+    assert res_xml is not None
+    assert res_xml[0] == "ibkr_flex_xml"
+    assert res_xml[1]["balance_history_ingested"] == 2
+    assert len(ledger_repo.list_account_balance_history()) == 2
+
+    # Offline IBKR Activity Statement CSV
+    activity_csv = (
+        "Statement,Header,Field Name,Field Value\n"
+        "Statement,Data,BrokerName,Interactive Brokers LLC\n"
+        'Statement,Data,Period,"January 1, 2020 - December 31, 2020"\n'
+        "Account Information,Header,Field Name,Field Value\n"
+        "Account Information,Data,Account,U1234567\n"
+        "Account Information,Data,Base Currency,USD\n"
+        "Net Asset Value,Header,Asset Class,Prior Total,Current Long,Current Short,Current Total,Change\n"
+        "Net Asset Value,Data,Cash,2000,3000,0,3000,1000\n"
+        "Net Asset Value,Data,Stock,38000,42000,0,42000,4000\n"
+        "Net Asset Value,Data,Total,40000,45000,0,45000,5000\n"
+    )
+    csv_file = tmp_path / "ibkr_2020_activity.csv"
+    csv_file.write_text(activity_csv, encoding="utf-8")
+    with ledger_repo.immediate_transaction() as conn:
+        res_csv = parse_ibkr_activity_csv(csv_file, ledger_repo, document_id=None, conn=conn)
+    assert res_csv is not None
+    assert res_csv[0] == "ibkr_activity_csv"
+    assert res_csv[1]["balance_history_ingested"] == 1
+
+    # Negative-match isolation: generic non-IBKR CSV returns None
+    other_csv = tmp_path / "other_broker.csv"
+    other_csv.write_text("Date,Action,Symbol,Quantity,Amount\n2020-01-01,Buy,VTI,5,-1000\n", encoding="utf-8")
+    with ledger_repo.immediate_transaction() as conn:
+        assert parse_ibkr_activity_csv(other_csv, ledger_repo, document_id=None, conn=conn) is None
+
+
+@pytest.mark.asyncio
+async def test_ibkr_flex_chunked_backfill_and_robinhood_pagination(ledger_repo: LedgerRepository) -> None:
+    """Verifies IbkrFlexConnector.backfill_history chunking and Robinhood cursor pagination + get_pnl_trade_history."""
+    # 1) IBKR Flex chunked backfill with mocked httpx transport
+    flex_body = """<?xml version="1.0" encoding="UTF-8"?>
+    <FlexQueryResponse queryName="Hist" type="AF">
+      <FlexStatements count="1">
+        <FlexStatement accountId="U7654321" toDate="20231231" currency="USD">
+          <EquitySummaryInBase>
+            <EquitySummaryByReportDateInBase accountId="U7654321" reportDate="20231231" currency="USD" total="80000" />
+          </EquitySummaryInBase>
+        </FlexStatement>
+      </FlexStatements>
+    </FlexQueryResponse>"""
+
+    seen_fd_td: list[tuple[str | None, str | None]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "SendRequest" in str(request.url):
+            seen_fd_td.append((request.url.params.get("fd"), request.url.params.get("td")))
+            return httpx.Response(
+                200,
+                text="<FlexStatementResponse><Status>Success</Status><ReferenceCode>REF1</ReferenceCode>"
+                "<Url>https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService/GetStatement</Url>"
+                "</FlexStatementResponse>",
+            )
+        return httpx.Response(200, text=flex_body)
+
+    secrets = MemorySecretStore()
+    secrets.set_secret("ibkr_main", "token", "synthetic-flex-token")
+    inst = make_institution(
+        ledger_repo,
+        inst_id="ibkr_main",
+        name="IBKR Flex",
+        connector_type="ibkr_flex",
+        config={"query_id": "999999"},
+    )
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    conn = IbkrFlexConnector(secrets, http_transport=httpx.MockTransport(_handler), sleep_fn=_no_sleep)
+    bf = await conn.backfill_history(inst, ledger_repo, start_date="2022-01-01", end_date="2023-12-31", max_chunks=3)
+    assert bf["status"] == "ok"
+    assert bf["chunks_succeeded"] == 2
+    assert len(seen_fd_td) == 2
+    assert all(fd and td for fd, td in seen_fd_td)
+
+    # 2) Robinhood MCP bounded cursor pagination + get_pnl_trade_history
+    rh_secrets = MemorySecretStore()
+    rh_secrets.set_secret("rh_main", "oauth_token_json", json.dumps({"access_token": "tok_rh"}))
+    rh_inst = make_institution(ledger_repo, inst_id="rh_main", name="Robinhood", connector_type="robinhood_mcp")
+
+    order_calls: list[dict[str, Any]] = []
+
+    def _fake_rh_call(tool_name: str, args: dict[str, Any]) -> Any:
+        if tool_name == "get_accounts":
+            return {"data": [{"account_number": "RH001", "cash": 500.0, "equity": 1500.0}]}
+        if tool_name == "get_equity_positions":
+            return {"data": [{"symbol": "VOO", "quantity": 2.0, "market_value": 1000.0}]}
+        if tool_name == "get_equity_orders":
+            order_calls.append(dict(args))
+            if not args.get("cursor"):
+                return {
+                    "data": {
+                        "results": [
+                            {"id": "ord1", "symbol": "VOO", "side": "buy", "quantity": 1, "price": 400, "state": "filled", "created_at": "2023-05-01"}
+                        ],
+                        "next_cursor": "page2",
+                    }
+                }
+            return {
+                "data": {
+                    "results": [
+                        {"id": "ord2", "symbol": "VOO", "side": "buy", "quantity": 1, "price": 450, "state": "filled", "created_at": "2024-05-01"}
+                    ],
+                    "next_cursor": None,
+                }
+            }
+        if tool_name == "get_pnl_trade_history":
+            return {
+                "data": [
+                    {"id": "pnl1", "symbol": "VTI", "side": "sell", "quantity": 3, "price": 250, "state": "filled", "date": "2022-06-01"}
+                ]
+            }
+        return {"data": []}
+
+    fake_session = FakeMcpSession(
+        tools=["get_accounts", "get_equity_positions", "get_equity_orders", "get_pnl_trade_history"],
+        handler=_fake_rh_call,
+    )
+    rh_conn = RobinhoodMcpConnector(rh_secrets, session_factory=make_mcp_factory(fake_session))
+    rh_res = await rh_conn.sync(rh_inst, ledger_repo)
+    assert rh_res.status == "ok"
+    assert len(order_calls) == 2
+    txs = ledger_repo.list_transactions()
+    rh_txs = [t for t in txs if str(t.get("external_tx_id") or "").startswith("robinhood_")]
+    assert len(rh_txs) >= 3
+    assert any(t.get("normalized_ticker") == "VOO" and t.get("quantity") == pytest.approx(1.0) for t in rh_txs)
+    assert any(t.get("normalized_ticker") == "VTI" and t.get("quantity") == pytest.approx(3.0) for t in rh_txs)
+
+
+# ── 7. MarketData Historical Fetcher & Offline Auto-Refresh ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_market_data_sync_historical_prices_and_auto_refresh(ledger_repo: LedgerRepository) -> None:
+    """Verifies MarketDataConnector.sync_historical_prices populates FX, prices, and splits offline."""
+    make_institution(ledger_repo, inst_id="b_md", name="Broker MD", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_md", institution_id="b_md", name="Taxable", account_type="taxable", tax_bucket="taxable")
+    ledger_repo.upsert_holding(
+        {
+            "account_id": "acct_md",
+            "as_of_date": "2024-01-31",
+            "ticker": "VOO",
+            "normalized_ticker": "VOO",
+            "name": "Vanguard S&P 500",
+            "asset_category": "S&P 500",
+            "currency": "USD",
+            "quantity": 10.0,
+            "market_price_local": 450.0,
+            "market_value_local": 4500.0,
+            "market_value_usd": 4500.0,
+            "source": "manual",
+        }
+    )
+
+    md = MarketDataConnector(
+        fx_history_fetcher=lambda _pair, _s: [("2020-01-31", 1.10), ("2024-01-31", 1.08)],
+        benchmark_fetcher=lambda sym: [("2020-01-31", 3200.0), ("2024-01-31", 4900.0)] if sym == "^GSPC" else [],
+        security_history_fetcher=lambda sym, _s: {
+            "currency": "USD",
+            "prices": [("2020-01-31", 300.0, 290.0)],
+            "splits": [("2021-06-01", 2.0)],
+        },
+    )
+    res = await md.sync_historical_prices(ledger_repo, start_date="2020-01-01")
+    assert res["fx_points_added"] == 2
+    assert res["security_price_points_added"] == 1
+    assert res["splits_added"] == 1
+    assert len(ledger_repo.list_security_prices("VOO")) == 1
+    assert len(ledger_repo.list_security_splits("VOO")) == 1
+
+    # Before any rebuild, maybe_refresh_reconstructed_history is a no-op
+    assert maybe_refresh_reconstructed_history(ledger_repo) is False
+
+    # After rebuild, maybe_refresh_reconstructed_history returns True and refreshes offline
+    rebuild_net_worth_history(ledger_repo, start_date="2023-01-01", today="2024-02-15")
+    assert maybe_refresh_reconstructed_history(ledger_repo) is True
+
+    # Net Worth summary projects compact coverage and history_coverage (never leaking broker_values_by_account_usd)
+    nw = compute_net_worth_summary(ledger_repo)
+    assert nw["history_coverage"]["has_reconstructed"] is True
+    for pt in nw["history"]:
+        if pt.get("coverage"):
+            assert "broker_values_by_account_usd" not in pt["coverage"]
+
+
+# ── 8. Loop-1 Hardening Regressions (Splits, Debt, Demo Protection, Empty Shared, V6->V7) ──
+
+
+def test_loop1_regressions_original_principal_cap_splits_credit_card_and_demo_protection(
+    ledger_repo: LedgerRepository,
+) -> None:
+    """Anti-tautology & regression checks for orig_cap, Tier 2 split adjustment, Tier 4 lots, Tier 5 credit card,
+    analyst empty-shared skip, and overwrite_bootstrap=True demo protection."""
+    _seed_basic_fx(ledger_repo)
+
+    # 1. Anti-tautology original_principal cap: uncapped 2-month reverse amortization > 199,200, must cap at 199,200
+    mtg_cap = {
+        "id": "mtg_cap",
+        "principal_balance": 198997.50,
+        "interest_rate_pct": 6.0,
+        "monthly_pi": 1500.0,
+        "balance_as_of": "2024-03-31",
+        "origination_date": "2024-01-01",
+        "original_principal": 199200.0,
+    }
+    hist_cap, _, _ = reconstruct_mortgage_balance_history(mtg_cap, [], months=["2024-01", "2024-02", "2024-03"])
+    assert hist_cap["2024-01"] == pytest.approx(199200.0, abs=0.01)
+
+    # 2. Tier 2 pre-split holdings snapshot + Tier 4 open tax lots + Tier 5 positive-stored credit card debt
+    make_institution(ledger_repo, inst_id="b_reg", name="Reg Broker", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_t2", institution_id="b_reg", name="T2", account_type="taxable", tax_bucket="taxable")
+    ledger_repo.upsert_holding(
+        {
+            "account_id": "acct_t2",
+            "as_of_date": "2020-06-30",
+            "ticker": "AAPL",
+            "normalized_ticker": "AAPL",
+            "name": "Apple",
+            "asset_category": "Single Stock",
+            "currency": "USD",
+            "quantity": 10.0,  # pre-split raw shares before 4:1 split on 2020-08-31
+            "market_price_local": 360.0,
+            "market_value_local": 3600.0,
+            "market_value_usd": 3600.0,
+            "source": "manual",
+        }
+    )
+    ledger_repo.upsert_security_splits_bulk([("AAPL", "2020-08-31", 4.0, "yfinance")])
+    ledger_repo.upsert_security_prices_bulk(
+        [
+            ("AAPL", "2020-06-30", 90.0, 90.0, "USD", "yfinance"),
+            ("AAPL", "2020-07-31", 100.0, 100.0, "USD", "yfinance"),
+            ("VTI", "2020-07-31", 160.0, 160.0, "USD", "yfinance"),
+        ]
+    )
+    make_account(ledger_repo, account_id="acct_t4", institution_id="b_reg", name="T4", account_type="taxable", tax_bucket="taxable")
+    ledger_repo.insert_tax_lot(
+        {
+            "account_id": "acct_t4",
+            "ticker": "VTI",
+            "normalized_ticker": "VTI",
+            "acquired_date": "2020-05-01",
+            "quantity": 5.0,
+            "cost_basis_local": 750.0,
+            "cost_basis_usd": 750.0,
+            "currency": "USD",
+            "source": "manual",
+        }
+    )
+    make_account(
+        ledger_repo,
+        account_id="acct_cc",
+        institution_id="b_reg",
+        name="Card",
+        account_type="credit_card",
+        tax_bucket="debt",
+        balance_local=1500.0,  # stored positive magnitude; $500 spend on 2020-08-15 -> 2020-07-31 debt was $1,000
+        balance_as_of="2020-08-31",
+    )
+    ledger_repo.upsert_transaction(
+        {
+            "account_id": "acct_cc",
+            "external_tx_id": "cc_tx_0",
+            "booking_date": "2020-07-01",
+            "amount_local": -100.0,
+            "currency": "USD",
+            "merchant": "Shop",
+            "description": "Shop",
+            "category": "Shopping",
+            "tx_type": "spend",
+        }
+    )
+    ledger_repo.upsert_transaction(
+        {
+            "account_id": "acct_cc",
+            "external_tx_id": "cc_tx_1",
+            "booking_date": "2020-08-15",
+            "amount_local": -500.0,
+            "currency": "USD",
+            "merchant": "Shop",
+            "description": "Shop",
+            "category": "Shopping",
+            "tx_type": "spend",
+        }
+    )
+
+    rebuild_net_worth_history(ledger_repo, start_date="2020-05-01", today="2020-09-15")
+    snaps = {s["as_of_date"]: s for s in ledger_repo.list_net_worth_snapshots()}
+    # 2020-07-31: acct_t2 = 10*4 * $100 = $4,000 + acct_t4 = 5 * $160 = $800 => $4,800
+    assert snaps["2020-07-31"]["brokers_usd"] == pytest.approx(4800.0, abs=1.0)
+    # 2020-07-31: acct_cc debt = $1,000 (NOT $2,000!) -> cash_usd = -1000
+    assert snaps["2020-07-31"]["cash_usd"] == pytest.approx(-1000.0, abs=1.0)
+
+    # 3. Demo snapshots remain protected even when overwrite_bootstrap=True
+    ledger_repo.upsert_net_worth_snapshot(
+        {
+            "as_of_date": "2020-06-30",
+            "fx_usd_per_eur": 1.10,
+            "brokers_usd": 77777.0,
+            "total_usd": 77777.0,
+            "total_eur": 70706.36,
+            "source": "demo",
+        }
+    )
+    rebuild_net_worth_history(ledger_repo, start_date="2020-05-01", today="2020-09-15", overwrite_bootstrap=True)
+    snaps_after = {s["as_of_date"]: s for s in ledger_repo.list_net_worth_snapshots()}
+    assert snaps_after["2020-06-30"]["source"] == "demo"
+    assert snaps_after["2020-06-30"]["total_usd"] == pytest.approx(77777.0)
+
+
+def test_analyst_same_store_skips_empty_shared_coverage_transition(ledger_repo: LedgerRepository) -> None:
+    """Transition from {} -> {'acct_a': 100k} with a $100 deposit must skip sub-period instead of +99,900% spike."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_e", name="B", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_a", institution_id="b_e", name="A", account_type="taxable", tax_bucket="taxable")
+    ledger_repo.upsert_transaction(
+        {
+            "account_id": "acct_a",
+            "external_tx_id": "dep_100",
+            "booking_date": "2024-02-15",
+            "amount_local": 100.0,
+            "currency": "USD",
+            "merchant": "Deposit",
+            "description": "Deposit",
+            "category": "Transfer",
+            "tx_type": "deposit",
+        }
+    )
+    for dt_s, tot, by_acct in [
+        ("2024-01-31", 0.0, {}),
+        ("2024-02-29", 100000.0, {"acct_a": 100000.0}),
+        ("2024-03-31", 110000.0, {"acct_a": 110000.0}),
+    ]:
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s,
+                "fx_usd_per_eur": 1.10,
+                "brokers_usd": tot,
+                "total_usd": tot,
+                "total_eur": round(tot / 1.10, 2),
+                "source": "reconstructed",
+                "coverage_json": json.dumps({"broker_values_by_account_usd": by_acct}),
+            }
+        )
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf["metrics"]["twr_pct"] == pytest.approx(10.0, abs=0.1)
+
+
+@pytest.mark.asyncio
+async def test_mcp_rebuild_rejects_pre_1970_and_malformed_dates(tmp_path: Path) -> None:
+    """MCP rebuild_net_worth_history rejects pre-1970 start_date and trailing-garbage dates."""
+    from financial_planner.main import create_server
+
+    mcp, _ = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    with pytest.raises(Exception, match="1970-01-01"):
+        await mcp.call_tool("rebuild_net_worth_history", {"start_date": "0001-01-15", "fetch_market_history": False})
+    with pytest.raises(Exception, match="YYYY-MM-DD"):
+        await mcp.call_tool("rebuild_net_worth_history", {"start_date": "2020-01-01garbage", "fetch_market_history": False})
+
+
+@pytest.mark.asyncio
+async def test_frozen_v6_to_v7_migration_and_v7_backup_roundtrip(tmp_path: Path) -> None:
+    """Frozen schema v6 DB upgrades cleanly to v7 and survives full .zip backup export/inspect/import."""
+    import sqlite3
+
+    from financial_planner.db.migrations import CURRENT_SCHEMA_VERSION, inspect_sqlite_database, run_schema_migrations
+    from financial_planner.main import create_server
+
+    # 1. Construct a minimal authentic schema v6 database (pre-v7: no v7 tables or columns).
+    v6_db = tmp_path / "legacy_v6.db"
+    conn = sqlite3.connect(str(v6_db))
+    conn.executescript(
+        """
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations(version, applied_at) VALUES (6, '2026-10-01T00:00:00Z');
+        CREATE TABLE institutions (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            connector_type TEXT NOT NULL,
+            country_group TEXT NOT NULL DEFAULT 'GLOBAL',
+            require_vpn_match INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            sync_cadence_hours INTEGER NOT NULL DEFAULT 24,
+            last_synced_at TEXT,
+            last_sync_status TEXT,
+            last_sync_error TEXT,
+            consent_expires_at TEXT,
+            portal_url TEXT,
+            config_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY,
+            institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+            external_id TEXT,
+            name TEXT NOT NULL,
+            account_type TEXT NOT NULL,
+            tax_bucket TEXT NOT NULL DEFAULT 'taxable',
+            currency TEXT NOT NULL DEFAULT 'USD',
+            balance_local REAL NOT NULL DEFAULT 0.0,
+            balance_as_of TEXT,
+            dedup_group TEXT,
+            is_dedup_primary INTEGER NOT NULL DEFAULT 1,
+            include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1,
+            notes TEXT,
+            reconciled_balance_local REAL,
+            reconciled_as_of TEXT
+        );
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            external_tx_id TEXT,
+            booking_date TEXT NOT NULL,
+            amount_local REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            amount_usd REAL,
+            amount_eur REAL,
+            merchant TEXT,
+            description TEXT,
+            category TEXT NOT NULL DEFAULT 'Uncategorized',
+            category_locked INTEGER NOT NULL DEFAULT 0,
+            tx_type TEXT NOT NULL DEFAULT 'spend',
+            is_internal_transfer INTEGER NOT NULL DEFAULT 0,
+            transfer_pair_tx_id INTEGER,
+            is_recurring INTEGER NOT NULL DEFAULT 0,
+            property_id TEXT,
+            source TEXT NOT NULL,
+            source_document_id INTEGER,
+            UNIQUE(account_id, external_tx_id)
+        );
+        CREATE TABLE properties (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            property_role TEXT NOT NULL,
+            country TEXT NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            estimated_value REAL NOT NULL DEFAULT 0.0,
+            valuation_as_of TEXT,
+            property_manager TEXT,
+            pm_portal_id TEXT,
+            hoa_portal_id TEXT,
+            hoa_name TEXT,
+            hoa_billing_frequency TEXT NOT NULL DEFAULT 'monthly',
+            hoa_paid_by TEXT NOT NULL DEFAULT 'auto',
+            tax_insurance_paid_by TEXT NOT NULL DEFAULT 'auto',
+            statement_match_aliases_json TEXT NOT NULL DEFAULT '[]',
+            monthly_rent_target REAL DEFAULT 0.0,
+            annual_property_tax REAL DEFAULT 0.0,
+            annual_insurance REAL DEFAULT 0.0,
+            monthly_hoa REAL DEFAULT 0.0,
+            active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE mortgages (
+            id TEXT PRIMARY KEY,
+            property_id TEXT NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+            servicer TEXT,
+            portal_id TEXT,
+            loan_suffix TEXT,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            principal_balance REAL NOT NULL DEFAULT 0.0,
+            interest_rate_pct REAL NOT NULL DEFAULT 0.0,
+            monthly_pi REAL NOT NULL DEFAULT 0.0,
+            monthly_escrow REAL NOT NULL DEFAULT 0.0,
+            escrow_balance REAL,
+            escrow_includes_tax INTEGER NOT NULL DEFAULT 1,
+            escrow_includes_insurance INTEGER NOT NULL DEFAULT 1,
+            maturity_date TEXT,
+            balance_as_of TEXT,
+            source_document_id INTEGER,
+            active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE net_worth_snapshots (
+            as_of_date TEXT PRIMARY KEY,
+            fx_usd_per_eur REAL NOT NULL,
+            brokers_usd REAL NOT NULL DEFAULT 0.0,
+            cash_usd REAL NOT NULL DEFAULT 0.0,
+            primary_residence_net_usd REAL NOT NULL DEFAULT 0.0,
+            rental_real_estate_net_usd REAL NOT NULL DEFAULT 0.0,
+            total_debt_usd REAL NOT NULL DEFAULT 0.0,
+            total_usd REAL NOT NULL DEFAULT 0.0,
+            total_eur REAL NOT NULL DEFAULT 0.0,
+            source TEXT NOT NULL DEFAULT 'computed'
+        );
+        INSERT INTO institutions(id, name, connector_type, country_group) VALUES ('ibkr_us', 'IBKR', 'ibkr_flex', 'US');
+        INSERT INTO accounts(id, institution_id, name, account_type, currency, balance_local)
+            VALUES ('acct_1', 'ibkr_us', 'IBKR Taxable', 'brokerage', 'USD', 50000.0);
+        INSERT INTO properties(id, name, property_role, country, currency, estimated_value)
+            VALUES ('prop_1', 'Rental A', 'rental', 'US', 'USD', 300000.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    pre = inspect_sqlite_database(v6_db)
+    assert pre["detected_schema_version"] == 6
+    assert any("v6 -> v7" in step for step in pre["pending_migrations"])
+    assert pre["needs_app_upgrade"] is False
+
+    # Run migration twice to verify idempotency.
+    mconn = sqlite3.connect(str(v6_db))
+    mconn.row_factory = sqlite3.Row
+    run_schema_migrations(mconn, now_iso="2026-12-12T00:00:00Z")
+    run_schema_migrations(mconn, now_iso="2026-12-12T00:00:00Z")
+    versions = [int(r[0]) for r in mconn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
+    assert 6 in versions and CURRENT_SCHEMA_VERSION in versions
+    # Verify v7 tables & columns exist.
+    tables = {r[0] for r in mconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert {"account_balance_history", "security_prices", "security_splits", "property_valuations"}.issubset(tables)
+    prop_cols = {r[1] for r in mconn.execute("PRAGMA table_info(properties)").fetchall()}
+    assert {"acquired_date", "purchase_price_local", "disposed_date"}.issubset(prop_cols)
+    mort_cols = {r[1] for r in mconn.execute("PRAGMA table_info(mortgages)").fetchall()}
+    assert {"origination_date", "original_principal"}.issubset(mort_cols)
+    tx_cols = {r[1] for r in mconn.execute("PRAGMA table_info(transactions)").fetchall()}
+    assert {"normalized_ticker", "quantity"}.issubset(tx_cols)
+    nw_cols = {r[1] for r in mconn.execute("PRAGMA table_info(net_worth_snapshots)").fetchall()}
+    assert "coverage_json" in nw_cols
+    mconn.close()
+
+    # 2. Full v7 backup export -> inspect -> import round-trip preserving v7 data.
+    src_dir = tmp_path / "src_data"
+    dst_dir = tmp_path / "dst_data"
+    mcp_src, _ = create_server(data_dir=src_dir, demo=False, secret_store=MemorySecretStore())
+    src_repo = LedgerRepository(src_dir / "ledger.db")
+    make_institution(src_repo, inst_id="ibkr_us", name="IBKR", connector_type="ibkr_flex", country_group="US")
+    src_repo.upsert_account(
+        {
+            "id": "acct_v7",
+            "institution_id": "ibkr_us",
+            "name": "IBKR V7",
+            "account_type": "taxable",
+            "currency": "USD",
+            "balance_local": 100000.0,
+            "balance_as_of": "2026-12-12",
+        }
+    )
+    src_repo.upsert_account_balance_history(
+        {
+            "account_id": "acct_v7",
+            "as_of_date": "2024-06-30",
+            "currency": "USD",
+            "total_value_local": 82000.0,
+            "source": "ibkr_flex_nav",
+        }
+    )
+    src_repo.upsert_security_prices_bulk([("VTI", "2024-06-28", 267.5, 267.5, "USD", "yfinance")])
+    src_repo.upsert_security_splits_bulk([("NVDA", "2024-06-10", 10.0, "yfinance")])
+    src_repo.upsert_property(
+        {
+            "id": "prop_v7",
+            "name": "Rental V7",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 400000.0,
+            "acquired_date": "2020-03-15",
+            "purchase_price_local": 310000.0,
+        }
+    )
+    src_repo.upsert_property_valuation(
+        {
+            "property_id": "prop_v7",
+            "as_of_date": "2023-01-01",
+            "value_local": 360000.0,
+            "currency": "USD",
+            "source": "appraisal",
+        }
+    )
+    src_repo.upsert_mortgage(
+        {
+            "id": "mort_v7",
+            "property_id": "prop_v7",
+            "servicer": "Lender",
+            "currency": "USD",
+            "principal_balance": 210000.0,
+            "interest_rate_pct": 3.5,
+            "monthly_pi": 1350.0,
+            "origination_date": "2020-03-15",
+            "original_principal": 248000.0,
+        }
+    )
+    src_repo.upsert_net_worth_snapshot(
+        {
+            "as_of_date": "2024-06-30",
+            "fx_usd_per_eur": 1.07,
+            "brokers_usd": 82000.0,
+            "total_usd": 82000.0,
+            "total_eur": 76635.51,
+            "source": "reconstructed",
+            "coverage_json": json.dumps({"coverage_pct": 100.0}),
+        }
+    )
+
+    import shutil
+
+    export_meta = (
+        await mcp_src.call_tool("export_database_backup", {"scope": "full", "label": "v7_roundtrip"})
+    ).structured_content
+    backup_file = Path(export_meta["backup_path"])
+    assert backup_file.is_file()
+
+    mcp_dst, dst_rt = create_server(data_dir=dst_dir, demo=False, secret_store=MemorySecretStore())
+    dst_backups_dir = dst_dir / "backups"
+    dst_backups_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(backup_file, dst_backups_dir / backup_file.name)
+
+    inspect_meta = (
+        await mcp_dst.call_tool("inspect_database_backup", {"backup_path": backup_file.name})
+    ).structured_content
+    assert inspect_meta["detected_schema_version"] == CURRENT_SCHEMA_VERSION
+    assert inspect_meta["needs_app_upgrade"] is False
+
+    import_meta = (
+        await mcp_dst.call_tool(
+            "import_database_backup",
+            {"backup_path": backup_file.name, "import_mode": "full", "confirm_replace": True},
+        )
+    ).structured_content
+    assert import_meta["status"] == "imported"
+
+    dst_repo = dst_rt.live_repo
+    assert len(dst_repo.list_account_balance_history(account_id="acct_v7")) == 1
+    assert len(dst_repo.list_security_prices(symbol="VTI")) == 1
+    assert len(dst_repo.list_security_splits(symbol="NVDA")) == 1
+    assert len(dst_repo.list_property_valuations(property_id="prop_v7")) == 1
+    prop_after = dst_repo.get_property("prop_v7")
+    assert prop_after is not None
+    assert prop_after["acquired_date"] == "2020-03-15"
+    assert prop_after["purchase_price_local"] == pytest.approx(310000.0)
+    mort_after = dst_repo.get_mortgage("mort_v7")
+    assert mort_after is not None
+    assert mort_after["origination_date"] == "2020-03-15"
+    assert mort_after["original_principal"] == pytest.approx(248000.0)
+    snaps_after = dst_repo.list_net_worth_snapshots()
+    assert snaps_after[0]["coverage_json"] is not None
+
+
+def test_loop2_regressions_multichunk_historical_only_paidoff_mortgage_and_disposed_date(
+    ledger_repo: LedgerRepository,
+) -> None:
+    """Loop 2 regressions:
+    1. Multi-chunk historical_only=True backfill for a closed account never promotes old holdings to live Net Worth.
+    2. Paid-off mortgage (0.0 balance_as_of) with earlier positive ledger anchor steps forward instead of stepping backward from 0.
+    3. Mid-month property disposal (disposed_date=2023-06-15) is included on 2023-05-31 and excluded on 2023-06-30.
+    """
+    from financial_planner.connectors.broker_snapshot import persist_broker_snapshot
+
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="ibkr_us", name="IBKR", connector_type="ibkr_flex", country_group="US")
+
+    # 1. Two consecutive historical_only=True chunks (2023 then 2022) for a closed account not in live sync
+    for yr in ("2023", "2022"):
+        parsed = {
+            "accounts": [
+                {
+                    "external_id": "UCLOSED99",
+                    "name": "Closed IBKR",
+                    "account_type": "taxable",
+                    "tax_bucket": "taxable",
+                    "currency": "USD",
+                    "balance_local": 5000.0,
+                    "balance_as_of": f"{yr}-12-31",
+                }
+            ],
+            "holdings": [
+                {
+                    "account_external_id": "UCLOSED99",
+                    "as_of_date": f"{yr}-12-31",
+                    "ticker": "VTI",
+                    "normalized_ticker": "VTI",
+                    "name": "VTI",
+                    "asset_category": "US Equity",
+                    "currency": "USD",
+                    "quantity": 100.0,
+                    "cost_basis_local": 20000.0,
+                    "market_price_local": 250.0,
+                    "market_value_local": 25000.0,
+                }
+            ],
+            "transactions": [],
+            "balance_history": [
+                {
+                    "account_external_id": "UCLOSED99",
+                    "as_of_date": f"{yr}-12-31",
+                    "currency": "USD",
+                    "total_value_local": 30000.0,
+                    "source": "ibkr_flex_nav",
+                }
+            ],
+        }
+        persist_broker_snapshot(
+            ledger_repo,
+            inst_id="ibkr_us",
+            source_tag="ibkr_flex",
+            parsed=parsed,
+            historical_only=True,
+        )
+
+    # Closed historical account must NOT have live holdings or non-zero live balance_local
+    live_holdings = [h for h in ledger_repo.list_latest_holdings(primary_only=False) if h["account_id"] == "ibkr_us_uclosed99"]
+    assert live_holdings == []
+    closed_acc = ledger_repo.get_account("ibkr_us_uclosed99")
+    assert closed_acc is not None and closed_acc["balance_local"] == pytest.approx(0.0)
+    assert len(ledger_repo.list_account_balance_history(account_id="ibkr_us_uclosed99")) == 2
+
+    # 2. Paid-off mortgage with earlier positive ledger anchor must step forward (not backward from 0.0)
+    mtg_paid = {
+        "id": "mtg_paid",
+        "principal_balance": 0.0,
+        "interest_rate_pct": 6.0,
+        "monthly_pi": 1500.0,
+        "balance_as_of": "2024-06-30",
+        "origination_date": "2022-01-01",
+    }
+    ledger_entries = [
+        {"mortgage_id": "mtg_paid", "entry_type": "mortgage_payment", "period_month": "2022-01", "ending_balance": 50000.0}
+    ]
+    hist_paid, _, _ = reconstruct_mortgage_balance_history(
+        mtg_paid,
+        ledger_entries,
+        months=["2022-01", "2022-02", "2024-05", "2024-06", "2024-07"],
+    )
+    # 2022-02 steps forward from 50,000: 50000 - (1500 - 250) = 48,750 (NOT stepping backward from 0.0!)
+    assert hist_paid["2022-02"] == pytest.approx(48750.0, abs=0.5)
+    assert hist_paid["2024-06"] == pytest.approx(0.0)
+    assert hist_paid["2024-07"] == pytest.approx(0.0)
+
+    # 3. Mid-month property disposal (disposed_date=2023-06-15): included on 2023-05-31, excluded on 2023-06-30
+    ledger_repo.upsert_property(
+        {
+            "id": "prop_sold",
+            "name": "Sold Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 250000.0,
+            "acquired_date": "2023-01-15",
+            "purchase_price_local": 250000.0,
+            "disposed_date": "2023-06-15",
+            "active": False,
+        }
+    )
+    rebuild_net_worth_history(ledger_repo, start_date="2023-01-01", today="2023-07-31")
+    snaps = {s["as_of_date"]: s for s in ledger_repo.list_net_worth_snapshots()}
+    assert snaps["2023-05-31"]["rental_real_estate_net_usd"] == pytest.approx(250000.0, abs=1.0)
+    assert snaps.get("2023-06-30", {}).get("rental_real_estate_net_usd", 0.0) == pytest.approx(0.0, abs=0.01)
+
+
+
