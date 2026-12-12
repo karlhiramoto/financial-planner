@@ -143,7 +143,9 @@ _EXPENSE_BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "management_fee",
         re.compile(
-            r"\b(?:management|mgmt)\s+fees?\b|\blease\s+renewal\b|\b(?:leasing|placement)\s+fees?\b",
+            r"\b(?:management|mgmt)\s+fees?\b|\blease\s+renewal\b|\b(?:leasing|placement)\s+fees?\b|"
+            r"\A(?=.*\binsurance\b).*\b(?:admin(?:\.|istration)?|convenience|(?:contract\s+)?renewal|"
+            r"coordination|processing|handling|service)\s+fees?\b",
             re.IGNORECASE,
         ),
     ),

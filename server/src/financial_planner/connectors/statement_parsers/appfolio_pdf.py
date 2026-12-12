@@ -484,7 +484,8 @@ _TX_EXPENSE_CATEGORY_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "management_fee",
         re.compile(
             r"\b(?:management\s+fees?|mgmt\.?\s+fees?|leasing(?:\s+fees?)?|lease\s+renewal|placement(?:\s+fees?)?|"
-            r"inspection(?:\s+fees?)?)\b",
+            r"inspection(?:\s+fees?)?)\b|\A(?=.*\binsurance\b).*\b(?:admin(?:\.|istration)?|convenience|"
+            r"(?:contract\s+)?renewal|coordination|processing|handling|service)\s+fees?\b",
             re.IGNORECASE,
         ),
     ),
