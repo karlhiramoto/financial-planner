@@ -482,13 +482,20 @@ def test_appfolio_ledger_parser_review_regressions() -> None:
     assert parsed_bw[1]["management_fee"] == pytest.approx(144.0)
     assert parsed_bw[1]["repairs_maintenance"] == pytest.approx(130.0)
 
-    # 7. An in-body date range (prepaid rent) never outranks the labeled statement period.
+    # 7. In-body or standalone unlabeled date ranges never outrank a labeled statement period.
     month_text = (
         "Owner Statement\n"
         "Statement Period: 11/30/2026\n"
         "Prepaid rent 01/01/2027 - 01/31/2027 1,200.00\n"
     )
     assert appfolio_pdf._extract_statement_month(month_text, "stmt.pdf") == "2026-11"
+
+    standalone_range_text = (
+        "Owner Statement\n"
+        "Period: May 2026\n"
+        "01/01/2027 - 12/31/2027\n"
+    )
+    assert appfolio_pdf._extract_statement_month(standalone_range_text, "stmt.pdf") == "2026-05"
 
 
 # ── Real Estate Amortization & Primary Residence Separation Tests ──────────

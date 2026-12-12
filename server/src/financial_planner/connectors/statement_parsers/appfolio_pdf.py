@@ -95,53 +95,80 @@ def _extract_statement_month(text: str, filename: str) -> str | None:
     if m_iso:
         return f"{m_iso.group(1)}-{m_iso.group(2)}"
 
-    # Date range with month names in header (e.g. `Nov 10, 2026 - Dec 09, 2026` or `12 Jul 2020-14 Aug 2020`): use end date.
-    # Only accept a range on a line of its own or after a period label, so lease terms, prepaid-rent rows, or
-    # transaction descriptions near the top of a section never hijack the statement month.
     header_text = text[:1500]
     _mo_names = (
         r"January|February|March|April|May|June|July|August|September|October|November|December|"
         r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec"
     )
-    # Bounded quantifiers keep these line-anchored searches linear on long whitespace runs (ReDoS guard).
-    _range_line_prefix = (
-        r"(?m)^[ \t]{0,16}(?:(?:(?:Statement[ \t]{1,4})?(?:Period|Dates?)|For[ \t]{1,4}(?:the[ \t]{1,4})?Period|"
-        r"Date[ \t]{1,4}Range)(?:[ \t]{0,16}[:\-][ \t]{0,16}|[ \t]{1,16}))?"
+    _period_lbl = (
+        r"(?:Statement[ \t]{1,4})?(?:Period|Dates?)|For[ \t]{1,4}(?:the[ \t]{1,4})?Period|"
+        r"Ending|Date[ \t]{1,4}Range"
     )
+    # Bounded quantifiers keep these line-anchored searches linear on long whitespace runs (ReDoS guard).
+    _labeled_range_prefix = (
+        rf"(?m)^[ \t]{{0,16}}(?:{_period_lbl})(?:[ \t]{{0,16}}[:\-][ \t]{{0,16}}|[ \t]{{1,16}})"
+    )
+    _unlabeled_range_prefix = r"(?m)^[ \t]{0,16}"
     _word_date = (
         rf"(?:({_mo_names})\.?[ \t]{{1,8}}\d{{1,2}},?[ \t]{{1,8}}(20\d{{2}})"
         rf"|\d{{1,2}}[ \t]{{1,8}}({_mo_names})\.?[ \t]{{1,8}}(20\d{{2}}))"
     )
-    m_word_range = re.search(
-        rf"{_range_line_prefix}{_word_date}[ \t]{{0,8}}(?:-|to|–|—)[ \t]{{0,8}}{_word_date}[ \t]{{0,16}}$",
-        header_text,
-        re.IGNORECASE,
-    )
-    if m_word_range:
-        end_mo_name = m_word_range.group(5) or m_word_range.group(7)
-        end_yr = m_word_range.group(6) or m_word_range.group(8)
-        if end_mo_name and end_yr:
-            mo = MONTH_NAME_MAP.get(end_mo_name.lower())
-            if mo:
-                return f"{end_yr}-{mo:02d}"
 
-    # Slash date range in header (e.g. `11/10/2026 - 12/09/2026`): use end date.
-    m_slash_range = re.search(
-        rf"{_range_line_prefix}(?:0?[1-9]|1[0-2])/\d{{1,2}}/20\d{{2}}[ \t]{{0,8}}(?:-|to|–|—)[ \t]{{0,8}}"
-        rf"(0?[1-9]|1[0-2])/\d{{1,2}}/(20\d{{2}})[ \t]{{0,16}}$",
-        header_text,
-        re.IGNORECASE,
-    )
-    if m_slash_range:
-        return f"{m_slash_range.group(2)}-{int(m_slash_range.group(1)):02d}"
+    def _match_word_range(prefix: str) -> str | None:
+        m = re.search(
+            rf"{prefix}{_word_date}[ \t]{{0,8}}(?:-|to|–|—)[ \t]{{0,8}}{_word_date}[ \t]{{0,16}}$",
+            header_text,
+            re.IGNORECASE,
+        )
+        if m:
+            end_mo_name = m.group(5) or m.group(7)
+            end_yr = m.group(6) or m.group(8)
+            if end_mo_name and end_yr:
+                mo = MONTH_NAME_MAP.get(end_mo_name.lower())
+                if mo:
+                    return f"{end_yr}-{mo:02d}"
+        return None
+
+    def _match_slash_range(prefix: str) -> str | None:
+        m = re.search(
+            rf"{prefix}(?:0?[1-9]|1[0-2])/\d{{1,2}}/20\d{{2}}[ \t]{{0,8}}(?:-|to|–|—)[ \t]{{0,8}}"
+            rf"(0?[1-9]|1[0-2])/\d{{1,2}}/(20\d{{2}})[ \t]{{0,16}}$",
+            header_text,
+            re.IGNORECASE,
+        )
+        if m:
+            return f"{m.group(2)}-{int(m.group(1)):02d}"
+        return None
+
+    # 1. Labeled date ranges and labeled single period dates take precedence over unlabeled header ranges.
+    if (hit := _match_word_range(_labeled_range_prefix)) is not None:
+        return hit
+    if (hit := _match_slash_range(_labeled_range_prefix)) is not None:
+        return hit
 
     m_slash = re.search(
-        r"(?:Statement[ \t]+Period|Period|For[ \t]+Period|Ending|Date[ \t]+Range)(?:[ \t]{0,16}[:\-][ \t]{0,16}|[ \t]{1,16})(0?[1-9]|1[0-2])/\d{1,2}/(20\d{2})",
+        rf"(?:{_period_lbl})(?:[ \t]{{0,16}}[:\-][ \t]{{0,16}}|[ \t]{{1,16}})(0?[1-9]|1[0-2])/\d{{1,2}}/(20\d{{2}})",
         text,
         re.IGNORECASE,
     )
     if m_slash:
         return f"{m_slash.group(2)}-{int(m_slash.group(1)):02d}"
+
+    m_labeled_word = re.search(
+        rf"(?:{_period_lbl})(?:[ \t]{{0,16}}[:\-][ \t]{{0,16}}|[ \t]{{1,16}})(?:(?:\d{{1,2}}[ \t]{{1,8}})?({_mo_names})\.?[ \t]{{1,8}}(?:\d{{1,2}},?[ \t]{{1,8}})?(20\d{{2}}))\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_labeled_word:
+        mo = MONTH_NAME_MAP.get(m_labeled_word.group(1).lower())
+        if mo:
+            return f"{m_labeled_word.group(2)}-{mo:02d}"
+
+    # 2. Unlabeled standalone header date range (e.g. `Nov 10, 2026 - Dec 09, 2026` on its own line).
+    if (hit := _match_word_range(_unlabeled_range_prefix)) is not None:
+        return hit
+    if (hit := _match_slash_range(_unlabeled_range_prefix)) is not None:
+        return hit
 
     m_word = re.search(
         rf"\b(?:(?:\d{{1,2}}\s+)?({_mo_names})\.?\s+(?:\d{{1,2}},?\s+)?(20\d{{2}}))\b",
