@@ -65,6 +65,17 @@ const SHARED_PLAID: Array<LinkingGuideContext['sharedPlaid']> = [
     sandbox_ready: true,
     ready: false,
   },
+  // Sandbox ready while the Production `secret` is not stored yet
+  {
+    has_client_id: true,
+    has_secret: false,
+    has_sandbox_secret: true,
+    client_id_valid: true,
+    sandbox_secret_valid: true,
+    production_ready: false,
+    sandbox_ready: true,
+    ready: false,
+  },
   {
     has_client_id: true,
     has_secret: true,
@@ -135,24 +146,24 @@ async function sha256(text: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** Captured from `institutionGuides.ts` before the split (main 73a568b). */
+/** Captured from `institutionGuides.ts` before the split (main 73a568b), including the Sandbox-only Plaid case. */
 const EXPECTED: Record<string, string> = {
-  ibkr_flex: '8b1a58a9e645a5d2bfbe1d62577567fc4dd23571dd5489fdf38116572e13382c',
-  ibkr_mcp: '0def6bd015448237d1e3245fe6f5faf515619885675b08020722aae4cbf889ad',
-  schwab_api: '50025089e619f2b7a4c75bac5a7969d8b2a5dca76711e6485cf455788beb382b',
-  schwab_mcp: '2bed39a761d632180b12da57578cc2ba97abb7e5bb86492f571935bfedf0100e',
-  robinhood_mcp: '7c7b8edd9773f46a728ce4d557a340d93f810d9788de162b96084f6ba9c08ae2',
-  enable_banking: '430bee6028f54a4d6836c66e04d740cdcabaa4bbeb6f5ccfd9b24897583b6913',
-  simplefin: 'c6065931b5df614e84f95fabcafed30d6600729bad8c3e312331e94de0b9136c',
-  plaid: 'a9d0f7e16b2b8d375451bad0654146e608b0cd7b3436f450979711aa4c193957',
-  teller: '9f077cf4f80b2ce6814f6594c8c53c04cb3f6404eef5d2229e6e71f7cac9b489',
-  browser_fallback: 'f7780eb0f689919adc4f8fe240268d342f306ce09a03ea418e038b08ea729934',
-  gdrive_folder: '8bc5cc266c09110a2d8a0eb3299d510e289a94608633efb9ee5338bb31c767e8',
-  sheets_bootstrap: '3b62189506f0f96e3514e5a629a9dd2a2827c029724c1a5b61ac8b6181da5412',
-  manual: '24b5264e49e89e1e57ffc14832fdee987e7fc646753a3849883958fdda6469bc',
-  market_data: '2475b286ad8f4ea5a25ee0a874718246e68abc8d96970aea327ea03f59f96e72',
-  synthetic_unknown: '22b4a6c54a91848300ce962adb7ae68e7de6102c879e80b89335a8316b3e7e9e',
-  '(empty)': '67038915b62fc675e7452ae0adbffaffb67bbef59d79c6c56f99bdb4ac4f6cd3',
+  ibkr_flex: '897278c9110b5e57233a44134bbb1aa7741f1ace7ecad30a275edfb45189f424',
+  ibkr_mcp: 'd4ce05ee3f6c37e2e069a81662adfbf3e39549c288cc0d0dbd59c8d1f5fb63e9',
+  schwab_api: '049b2e5da7c5bc980e6623dd3a1d1a3f8dd068c9587e999a237fb71de3488e8b',
+  schwab_mcp: 'a635796e5086d7d2f3a36d3116f8a549ec0d497cae8a5ad10271d39b430d7012',
+  robinhood_mcp: '336bbee0ce0b8219c4e91304682323393891a80b3c170d239bfe0307d708991c',
+  enable_banking: '6e1730abacf8837d2efad72542c0eb1a96855e78be01b418eed98c0b3818a142',
+  simplefin: '8cbaf01d49abcc8daa1dec1de36a3c021b5fc79f10e13b2d6bb6c5ff77c95263',
+  plaid: '2d64d4ca8aefee24039df27db980099a9ea3573d94679d293bff291d5490236e',
+  teller: 'ca77276a06ff4b9a4b3ccfd1b94b160bba86b7926fb1fec0468f4aae7c7f5104',
+  browser_fallback: 'ed49356d9d7d3c675eea70c05ae52b9706d7cae4df14bb3b43aa9bdbbd8618ae',
+  gdrive_folder: '7bbb806d5c9fb61b780d2e933939863dcda7c901c8dc63366b2ac36eb87de328',
+  sheets_bootstrap: 'b9b51284793dadaab3f2925e2fe472f3dd70f5baefc06579dbe5744f43924b32',
+  manual: '26d845ed2b97d7e57fc752de5b2986cc273f9a70e9f77be3464f37af562332b1',
+  market_data: '0c02dbc9ba737594a76879812619a87314f91e97fbb4d44cc62091bb23b539ee',
+  synthetic_unknown: '8edac140d6d14945ada17080deb647d27630422ac91ae21ca0b9fe182345ac58',
+  '(empty)': '82221bd261e1fd114bd1eadfc5f986add5259afce1f3108d645f5e3be4cf8808',
 };
 
 describe('institutionGuides differential snapshot (temporary, phase 6.12)', () => {
