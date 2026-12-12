@@ -1657,6 +1657,7 @@ def analyze_spending(
     latest_fx, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
 
     primary_accounts = _primary_accounts_map(repo)
+    institutions_by_id = {str(inst["id"]): inst for inst in repo.list_institutions()}
     properties_list = repo.list_properties_with_mortgages(active_only=False)
     rental_property_ids = {
         str(p["id"])
@@ -1848,12 +1849,28 @@ def analyze_spending(
                         "items": [],
                         "currencies": set(),
                         "accounts": set(),
+                        "connections": set(),
+                        "sources": set(),
                     },
+                )
+                acc_label = str(acc.get("display_name") or "").strip() or str(acc["name"])
+                inst_id = str(acc.get("institution_id") or "").strip()
+                inst = institutions_by_id.get(inst_id)
+                inst_name = str(inst.get("name") or "").strip() if inst else ""
+                if not inst_name and inst_id:
+                    inst_name = inst_id
+                source_label = (
+                    f"{inst_name} · {acc_label}"
+                    if inst_name and inst_name.lower() != acc_label.lower()
+                    else acc_label
                 )
                 g_entry["total_usd"] += spend_usd
                 g_entry["total_eur"] += spend_eur
                 g_entry["currencies"].add(ccy)
-                g_entry["accounts"].add(str(acc["name"]))
+                g_entry["accounts"].add(acc_label)
+                if inst_name:
+                    g_entry["connections"].add(inst_name)
+                g_entry["sources"].add(source_label)
                 g_entry["items"].append(
                     {
                         "id": int(tx["id"]),
@@ -1991,6 +2008,8 @@ def analyze_spending(
                 "latest_date": latest_item["booking_date"],
                 "currencies": sorted(g["currencies"]),
                 "accounts": sorted(g["accounts"]),
+                "connections": sorted(g["connections"]),
+                "sources": sorted(g["sources"]),
             }
         )
     uncat_groups_all.sort(key=lambda grp: (-grp["total_usd"], -grp["tx_count"], grp["display_name"].lower()))

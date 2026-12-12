@@ -2143,4 +2143,74 @@ describe('SpendingTab', () => {
       expect.not.stringContaining('Rental Cash Flows Excluded'),
     );
   });
+
+  it('displays connection and account sources in Uncategorized Spending Triage and truncates >2 sources with full title', () => {
+    const fixture: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      uncategorized_summary: {
+        total_usd: 500,
+        total_eur: 438.6,
+        share_pct: 25.0,
+        tx_count: 4,
+        group_count: 2,
+        total_spend_tx_count: 8,
+        categorized_tx_count: 4,
+        categorized_pct: 50.0,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'single source',
+          display_name: 'Single Source Vendor',
+          sample_merchant: 'Single Source Vendor',
+          sample_description: 'Single Source Vendor',
+          suggested_pattern: 'Single Source Vendor',
+          tx_count: 1,
+          tx_ids: [601],
+          tx_ids_truncated: false,
+          total_usd: 200,
+          total_eur: 175.44,
+          share_of_uncategorized_pct: 40.0,
+          latest_date: '2026-04-20',
+          currencies: ['USD'],
+          accounts: ['OFX Checking (...1111)'],
+          connections: ['Demo Alpha Bank'],
+          sources: ['Demo Alpha Bank · OFX Checking (...1111)'],
+        },
+        {
+          group_key: 'multi source',
+          display_name: 'Multi Source Vendor',
+          sample_merchant: 'Multi Source Vendor',
+          sample_description: 'Multi Source Vendor',
+          suggested_pattern: 'Multi Source Vendor',
+          tx_count: 3,
+          tx_ids: [602, 603, 604],
+          tx_ids_truncated: false,
+          total_usd: 300,
+          total_eur: 263.16,
+          share_of_uncategorized_pct: 60.0,
+          latest_date: '2026-04-21',
+          currencies: ['USD', 'EUR'],
+          accounts: ['Checking A', 'Checking B', 'Checking C'],
+          connections: ['Bank A', 'Bank B', 'Bank C'],
+          sources: ['Bank A · Checking A', 'Bank B · Checking B', 'Bank C · Checking C'],
+        },
+      ],
+    };
+
+    render(
+      <SpendingTab
+        spending={fixture}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge()}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    expect(screen.getByText('From: Demo Alpha Bank · OFX Checking (...1111)')).toBeInTheDocument();
+    const multiEl = screen.getByText('From: Bank A · Checking A, Bank B · Checking B (+1 more)');
+    expect(multiEl).toBeInTheDocument();
+    expect(multiEl).toHaveAttribute('title', 'Bank A · Checking A, Bank B · Checking B, Bank C · Checking C');
+  });
 });

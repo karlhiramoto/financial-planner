@@ -2864,3 +2864,65 @@ def test_fx_label_separators_get_suggested_pattern(label: str) -> None:
     assert pattern
     assert re.search(pattern, label, re.IGNORECASE)
     assert not re.search(pattern, "USDC EUROPE", re.IGNORECASE)
+
+
+def test_uncategorized_groups_include_connection_and_account_sources(tmp_path: Path) -> None:
+    """Uncategorized triage groups expose originating connection names, account display names, and combined sources."""
+    repo = LedgerRepository(tmp_path / "triage_sources.db")
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {"id": "bank_alpha", "name": "Demo Alpha Bank", "connector_type": "plaid", "country_group": "US"}
+    )
+    repo.upsert_institution(
+        {"id": "bank_beta", "name": "Demo Beta Bank", "connector_type": "enable_banking", "country_group": "ES"}
+    )
+    repo.upsert_account(
+        {
+            "id": "chk_alpha",
+            "institution_id": "bank_alpha",
+            "name": "OFX Checking (...1111)",
+            "account_type": "checking",
+            "currency": "USD",
+        }
+    )
+    repo.update_account_metadata("chk_alpha", display_name="Alpha Checking")
+    repo.upsert_account(
+        {
+            "id": "chk_beta",
+            "institution_id": "bank_beta",
+            "name": "Demo Beta Bank",
+            "account_type": "checking",
+            "currency": "EUR",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_alpha",
+            "external_tx_id": "u_1",
+            "booking_date": "2026-04-05",
+            "amount_local": -45.0,
+            "currency": "USD",
+            "merchant": "Unknown Local Vendor",
+            "description": "Unknown Local Vendor",
+            "source": "test",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_beta",
+            "external_tx_id": "u_2",
+            "booking_date": "2026-04-06",
+            "amount_local": -60.0,
+            "currency": "EUR",
+            "merchant": "Unknown Local Vendor",
+            "description": "Unknown Local Vendor",
+            "source": "test",
+        }
+    )
+
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30", currency="USD")
+    grp = report["uncategorized_groups"][0]
+    assert grp["accounts"] == ["Alpha Checking", "Demo Beta Bank"]
+    assert grp["connections"] == ["Demo Alpha Bank", "Demo Beta Bank"]
+    # When account name matches connection name ("Demo Beta Bank"), avoid redundant "Demo Beta Bank · Demo Beta Bank"
+    assert grp["sources"] == ["Demo Alpha Bank · Alpha Checking", "Demo Beta Bank"]

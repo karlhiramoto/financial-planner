@@ -126,6 +126,8 @@ export interface UncategorizedMerchantGroup {
   latest_date: string;
   currencies: string[];
   accounts: string[];
+  connections?: string[];
+  sources?: string[];
 }
 
 export interface CategoryRulePreview {
@@ -862,7 +864,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
           g.sample_description && g.sample_description !== g.sample_merchant
             ? `${g.sample_merchant} (${g.sample_description})`
             : g.sample_merchant || g.display_name;
-        return `- ${g.display_name}: ${g.tx_count} tx(s), ${formatGroupTotal(g)}, sample="${rawNote}", suggested_regex="${g.suggested_pattern || '(none)'}"`;
+        const sourceList = g.sources && g.sources.length > 0 ? g.sources : g.accounts;
+        const fromPart = sourceList.length > 0 ? `, from="${sourceList.join(', ')}"` : '';
+        return `- ${g.display_name}: ${g.tx_count} tx(s), ${formatGroupTotal(g)}${fromPart}, sample="${rawNote}", suggested_regex="${g.suggested_pattern || '(none)'}"`;
       });
       const ctx =
         `Uncategorized Spending Triage (${filters.window}, ${currency}): ${formatUncatTotal} across ${uncategorizedSummary.tx_count} transactions (${uncategorizedSummary.group_count} merchant groups, ${uncategorizedSummary.share_pct.toFixed(1)}% of spend).\n` +
@@ -1743,6 +1747,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                       : group.sample_merchant && group.sample_merchant !== group.display_name
                         ? group.sample_merchant
                         : '';
+                  const sourceList =
+                    group.sources && group.sources.length > 0 ? group.sources : (group.accounts ?? []);
+                  const sourceSummary =
+                    sourceList.length > 2
+                      ? `${sourceList.slice(0, 2).join(', ')} (+${sourceList.length - 2} more)`
+                      : sourceList.join(', ');
                   return (
                     <div key={group.group_key} className="fp-triage-row">
                       <div className="fp-triage-meta">
@@ -1755,6 +1765,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                             {group.share_of_uncategorized_pct.toFixed(0)}% of uncat • Latest {group.latest_date}
                           </span>
                         </div>
+                        {sourceSummary && (
+                          <div className="fp-kpi-sub" title={sourceList.join(', ')}>
+                            From: {sourceSummary}
+                          </div>
+                        )}
                         {sampleDetail && (
                           <div className="fp-kpi-sub" title={sampleDetail}>
                             Bank text: {sampleDetail}
