@@ -20,6 +20,7 @@ from typing import Any
 
 from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
+from ._common import parse_number
 from .mortgage_tax_pdf import (
     MAX_PDF_BYTES,
     MAX_PDF_PAGES,
@@ -94,17 +95,83 @@ def _extract_statement_month(text: str, filename: str) -> str | None:
     if m_iso:
         return f"{m_iso.group(1)}-{m_iso.group(2)}"
 
+    header_text = text[:1500]
+    _mo_names = (
+        r"January|February|March|April|May|June|July|August|September|October|November|December|"
+        r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec"
+    )
+    _period_lbl = (
+        r"(?:Statement[ \t]{1,4})?(?:Period|Dates?)|For[ \t]{1,4}(?:the[ \t]{1,4})?Period|"
+        r"Ending|Date[ \t]{1,4}Range"
+    )
+    # Bounded quantifiers keep these line-anchored searches linear on long whitespace runs (ReDoS guard).
+    _labeled_range_prefix = (
+        rf"(?m)^[ \t]{{0,16}}(?:{_period_lbl})(?:[ \t]{{0,16}}[:\-][ \t]{{0,16}}|[ \t]{{1,16}})"
+    )
+    _unlabeled_range_prefix = r"(?m)^[ \t]{0,16}"
+    _word_date = (
+        rf"(?:({_mo_names})\.?[ \t]{{1,8}}\d{{1,2}},?[ \t]{{1,8}}(20\d{{2}})"
+        rf"|\d{{1,2}}[ \t]{{1,8}}({_mo_names})\.?[ \t]{{1,8}}(20\d{{2}}))"
+    )
+
+    def _match_word_range(prefix: str) -> str | None:
+        m = re.search(
+            rf"{prefix}{_word_date}[ \t]{{0,8}}(?:-|to|–|—)[ \t]{{0,8}}{_word_date}[ \t]{{0,16}}$",
+            header_text,
+            re.IGNORECASE,
+        )
+        if m:
+            end_mo_name = m.group(5) or m.group(7)
+            end_yr = m.group(6) or m.group(8)
+            if end_mo_name and end_yr:
+                mo = MONTH_NAME_MAP.get(end_mo_name.lower())
+                if mo:
+                    return f"{end_yr}-{mo:02d}"
+        return None
+
+    def _match_slash_range(prefix: str) -> str | None:
+        m = re.search(
+            rf"{prefix}(?:0?[1-9]|1[0-2])/\d{{1,2}}/20\d{{2}}[ \t]{{0,8}}(?:-|to|–|—)[ \t]{{0,8}}"
+            rf"(0?[1-9]|1[0-2])/\d{{1,2}}/(20\d{{2}})[ \t]{{0,16}}$",
+            header_text,
+            re.IGNORECASE,
+        )
+        if m:
+            return f"{m.group(2)}-{int(m.group(1)):02d}"
+        return None
+
+    # 1. Labeled date ranges and labeled single period dates take precedence over unlabeled header ranges.
+    if (hit := _match_word_range(_labeled_range_prefix)) is not None:
+        return hit
+    if (hit := _match_slash_range(_labeled_range_prefix)) is not None:
+        return hit
+
     m_slash = re.search(
-        r"(?:Statement[ \t]+Period|Period|For[ \t]+Period|Ending|Date[ \t]+Range)(?:[ \t]{0,16}[:\-][ \t]{0,16}|[ \t]{1,16})(0?[1-9]|1[0-2])/\d{1,2}/(20\d{2})",
+        rf"(?:{_period_lbl})(?:[ \t]{{0,16}}[:\-][ \t]{{0,16}}|[ \t]{{1,16}})(0?[1-9]|1[0-2])/\d{{1,2}}/(20\d{{2}})",
         text,
         re.IGNORECASE,
     )
     if m_slash:
         return f"{m_slash.group(2)}-{int(m_slash.group(1)):02d}"
 
+    m_labeled_word = re.search(
+        rf"(?:{_period_lbl})(?:[ \t]{{0,16}}[:\-][ \t]{{0,16}}|[ \t]{{1,16}})(?:(?:\d{{1,2}}[ \t]{{1,8}})?({_mo_names})\.?[ \t]{{1,8}}(?:\d{{1,2}},?[ \t]{{1,8}})?(20\d{{2}}))\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_labeled_word:
+        mo = MONTH_NAME_MAP.get(m_labeled_word.group(1).lower())
+        if mo:
+            return f"{m_labeled_word.group(2)}-{mo:02d}"
+
+    # 2. Unlabeled standalone header date range (e.g. `Nov 10, 2026 - Dec 09, 2026` on its own line).
+    if (hit := _match_word_range(_unlabeled_range_prefix)) is not None:
+        return hit
+    if (hit := _match_slash_range(_unlabeled_range_prefix)) is not None:
+        return hit
+
     m_word = re.search(
-        r"\b(January|February|March|April|May|June|July|August|September|October|November|December|"
-        r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(?:\d{1,2},?\s+)?(20\d{2})\b",
+        rf"\b(?:(?:\d{{1,2}}\s+)?({_mo_names})\.?\s+(?:\d{{1,2}},?\s+)?(20\d{{2}}))\b",
         text,
         re.IGNORECASE,
     )
@@ -381,6 +448,261 @@ def _split_multi_property_sections(text: str) -> list[str]:
     return sections if len(sections) >= 2 else [text]
 
 
+_TX_DATE_LINE_RE = re.compile(r"^\s*(\d{1,2}/\d{1,2}/\d{4})\b(.*)$")
+_TX_NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}"
+# Ledger cash amounts: plain/`-`/`$`-prefixed decimals or accounting-style parenthesized negatives `(100.00)`.
+_TX_MONEY_TOKEN_RE = re.compile(rf"\([ \t]*\$?{_TX_NUM}[ \t]*\)|-?\$?-?{_TX_NUM}")
+_DECIMAL_MONEY_TOKEN = rf"(\([ \t]*\$?{_TX_NUM}[ \t]*\)|-?\$?-?{_TX_NUM})"
+
+# Ledger row classifiers: word-bounded so payee names (`Hoang`, `Block`) never collide with category keywords.
+_TX_OWNER_CONTRIB_RE = re.compile(r"\b(?:owner\s+contributions?|contributions?\s+from\s+owner)\b", re.IGNORECASE)
+_TX_SECURITY_DEPOSIT_RE = re.compile(r"\bsecurity\s+deposits?\b|\bdeposit\s+(?:received|held)\b", re.IGNORECASE)
+_TX_REFUND_RE = re.compile(r"\b(?:refunds?|reimburse(?:d|ment|ments)?|credit\s+memo|vendor\s+credit)\b", re.IGNORECASE)
+_TX_INFLOW_HINT_RE = re.compile(
+    r"\b(?:receipt|rent\s+income|owner\s+contributions?|contributions?\s+from\s+owner)\b", re.IGNORECASE
+)
+_TX_EXPENSE_CATEGORY_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("owner_draw", re.compile(r"\bowner\s+(?:distributions?|payments?|disbursements?|draws?)\b", re.IGNORECASE)),
+    (
+        "management_fee",
+        re.compile(
+            r"\b(?:management\s+fees?|mgmt\.?\s+fees?|leasing(?:\s+fees?)?|lease\s+renewal|placement(?:\s+fees?)?|"
+            r"inspection(?:\s+fees?)?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "debt_service",
+        re.compile(r"\b(?:mortgage|loan\s+payments?|debt\s+service|principal|interest)\b", re.IGNORECASE),
+    ),
+    (
+        "taxes_ins_hoa",
+        re.compile(
+            r"\b(?:property\s+tax(?:es)?|real\s+estate\s+tax(?:es)?|insurance|hoa|homeowners?\s+association|"
+            r"association\s+dues)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "capex",
+        re.compile(r"\b(?:capital\s+(?:expenditures?|improvements?|expenses?)|capex)\b", re.IGNORECASE),
+    ),
+    (
+        "utilities_other",
+        re.compile(
+            r"\b(?:utilit(?:y|ies)|water\s*(?:&|and|/)?\s*sewer|water\s+bill|sewer|trash|garbage|"
+            r"electric(?:ity)?\s+(?:service|bill)|gas\s+(?:service|bill)|energy|internet)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "repairs",
+        re.compile(
+            r"\b(?:repairs?|maintenance|hvac|plumb\w*|electrical|electrician|clean(?:ing|ers?)?|dispatch|"
+            r"carpet\w*|paint\w*|locks?|locksmith|re-?key|appliances?|handyman|landscap\w*|pest|roof\w*|"
+            r"tune-?up)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _classify_ledger_expense(row_text: str) -> str:
+    """Map a ledger outflow (or expense refund) row to its owner-statement bucket; defaults to `utilities_other`."""
+    for bucket, rx in _TX_EXPENSE_CATEGORY_RES:
+        if rx.search(row_text):
+            return bucket
+    return "utilities_other"
+_SUMMARY_CASH_IN_RE = re.compile(rf"(?m)^[ \t]*Cash[ \t]+In[ \t]+({MONEY_TOKEN})[ \t]*$", re.IGNORECASE)
+_SUMMARY_CASH_OUT_RE = re.compile(rf"(?m)^[ \t]*Cash[ \t]+Out[ \t]+({MONEY_TOKEN})[ \t]*$", re.IGNORECASE)
+_SUMMARY_OWNER_DISB_RE = re.compile(rf"(?m)^[ \t]*Owner[ \t]+Disbursements?[ \t]+({MONEY_TOKEN})[ \t]*$", re.IGNORECASE)
+_SUMMARY_BEG_BAL_RE = re.compile(rf"(?m)^[ \t]*Beginning[ \t]+Balance[ \t]+({MONEY_TOKEN})[ \t]*$", re.IGNORECASE)
+
+
+def _parse_money_str(raw: str) -> float:
+    return parse_number(raw)
+
+
+def _parse_appfolio_cash_summary_and_transactions(
+    bounded: str,
+    *,
+    beg_res: float | None,
+) -> dict[str, Any] | None:
+    """Parse AppFolio `Property Cash Summary` + `Transactions` ledger tables (single or multi-receipt).
+
+    Returns `None` (so callers fall back to the summary-line extractors) unless at least one ledger row with an
+    amount was parsed or a `Cash In`/`Cash Out` summary exists. Summary totals are a cross-check only: mismatches
+    are reported in `warnings` rather than silently plugged into category buckets.
+    """
+    m_in = _SUMMARY_CASH_IN_RE.search(bounded)
+    m_out = _SUMMARY_CASH_OUT_RE.search(bounded)
+    m_disb = _SUMMARY_OWNER_DISB_RE.search(bounded)
+    m_beg = _SUMMARY_BEG_BAL_RE.search(bounded)
+
+    # `Owner Disbursements 798.00` alone also appears in colon-less summary-line layouts, so it never opts in.
+    has_cash_summary = m_in is not None or m_out is not None
+    tx_lines_all = bounded.splitlines()
+    date_line_indices = [i for i, ln in enumerate(tx_lines_all) if _TX_DATE_LINE_RE.match(ln)]
+    if not has_cash_summary and len(date_line_indices) < 1:
+        return None
+    if not has_cash_summary and not re.search(r"\bBeginning\s+Cash\s+Balance\b|\bTransactions\b", bounded, re.IGNORECASE):
+        return None
+
+    # Isolate ledger block between Beginning Cash Balance / Transactions header and Ending Cash Balance / Total.
+    start_idx = 0
+    end_idx = len(tx_lines_all)
+    for i, ln in enumerate(tx_lines_all):
+        low = ln.strip().lower()
+        if low.startswith("beginning cash balance"):
+            start_idx = i + 1
+            break
+        if low.startswith("date ") and ("balance" in low or "cash in" in low or "income" in low):
+            start_idx = i + 1
+    for i in range(start_idx, len(tx_lines_all)):
+        low = tx_lines_all[i].strip().lower()
+        if low.startswith("ending cash balance") or re.match(r"^total\s+", low):
+            end_idx = i
+            break
+
+    ledger_lines = tx_lines_all[start_idx:end_idx]
+    ledger_date_idxs = [i for i, ln in enumerate(ledger_lines) if _TX_DATE_LINE_RE.match(ln)]
+    if not has_cash_summary and not ledger_date_idxs:
+        return None
+
+    prev_bal = beg_res if beg_res is not None else (_parse_money_str(m_beg.group(1)) if m_beg else None)
+    buckets: dict[str, float] = {
+        "gross_rent": 0.0,
+        "owner_contribution": 0.0,
+        "management_fee": 0.0,
+        "repairs": 0.0,
+        "capex": 0.0,
+        "taxes_ins_hoa": 0.0,
+        "utilities_other": 0.0,
+        "debt_service": 0.0,
+        "owner_draw": 0.0,
+    }
+    warnings: list[str] = []
+
+    # Group wrapped lines around each MM/DD/YYYY row by layout:
+    # - a row with wrapped lines above it (vertically centered) owns the first trailing non-date line;
+    # - a row with nothing above owns all trailing lines (below-only wrap), unless the next row is itself
+    #   centered (has its own trailing line), in which case the last trailing line is that row's top wrap.
+    def _trailing(k: int) -> list[str]:
+        start = ledger_date_idxs[k] + 1
+        stop = ledger_date_idxs[k + 1] if k + 1 < len(ledger_date_idxs) else len(ledger_lines)
+        return ledger_lines[start:stop]
+
+    consumed_above_end = 0
+    row_blocks: list[tuple[str, float, float | None, str]] = []
+    for k, idx in enumerate(ledger_date_idxs):
+        above_lines = ledger_lines[consumed_above_end:idx]
+        between_lines = _trailing(k)
+        if above_lines:
+            n_below = 1 if between_lines else 0
+        elif k + 1 < len(ledger_date_idxs) and _trailing(k + 1):
+            n_below = max(0, len(between_lines) - 1)
+        else:
+            n_below = len(between_lines)
+        below_lines = between_lines[:n_below]
+        consumed_above_end = idx + 1 + n_below
+
+        line = ledger_lines[idx]
+        money_hits = _TX_MONEY_TOKEN_RE.findall(line)
+        if len(money_hits) >= 2:
+            tx_amt = abs(_parse_money_str(money_hits[-2]))
+            new_bal: float | None = _parse_money_str(money_hits[-1])
+        elif len(money_hits) == 1:
+            tx_amt = abs(_parse_money_str(money_hits[-1]))
+            new_bal = None
+        else:
+            continue
+
+        row_text = " ".join([*above_lines, line, *below_lines])
+        row_blocks.append((line, tx_amt, new_bal, row_text))
+
+    if not row_blocks and not has_cash_summary:
+        return None
+
+    security_deposits = 0.0
+    refund_total = 0.0
+    for _, tx_amt, new_bal, row_text in row_blocks:
+        direction: str | None = None
+        if prev_bal is not None and new_bal is not None:
+            delta = new_bal - prev_bal
+            if abs(delta - tx_amt) <= 0.02:
+                direction = "in"
+            elif abs(delta + tx_amt) <= 0.02:
+                direction = "out"
+            prev_bal = new_bal
+        elif new_bal is not None:
+            prev_bal = new_bal
+
+        if direction is None:
+            direction = "in" if _TX_INFLOW_HINT_RE.search(row_text) else "out"
+
+        if direction == "in":
+            if _TX_OWNER_CONTRIB_RE.search(row_text):
+                buckets["owner_contribution"] += tx_amt
+            elif _TX_SECURITY_DEPOSIT_RE.search(row_text):
+                # Deposits are a liability, not income: keep them out of rent/NOI but in the cash reconciliation.
+                security_deposits += tx_amt
+                buckets["owner_contribution"] += tx_amt
+            elif _TX_REFUND_RE.search(row_text):
+                # Vendor refunds / reimbursements offset the expense they reverse instead of inflating rent.
+                refund_bucket = _classify_ledger_expense(row_text)
+                if refund_bucket == "owner_draw":
+                    refund_bucket = "utilities_other"
+                buckets[refund_bucket] -= tx_amt
+                refund_total += tx_amt
+            else:
+                buckets["gross_rent"] += tx_amt
+        else:
+            buckets[_classify_ledger_expense(row_text)] += tx_amt
+
+    if security_deposits:
+        warnings.append(
+            f"appfolio_pdf ledger security deposit receipts of {security_deposits:.2f} were excluded from rent and "
+            "recorded with owner_contribution as a non-operating inflow; review."
+        )
+
+    expense_keys = ("management_fee", "repairs", "taxes_ins_hoa", "capex", "utilities_other", "debt_service")
+    if not row_blocks:
+        # Summary present but no parseable ledger rows: fall back to coarse summary totals, flagged for review.
+        if m_in is not None:
+            buckets["gross_rent"] = abs(_parse_money_str(m_in.group(1)))
+        if m_out is not None:
+            buckets["utilities_other"] = abs(_parse_money_str(m_out.group(1)))
+        if m_disb is not None:
+            buckets["owner_draw"] = abs(_parse_money_str(m_disb.group(1)))
+        warnings.append(
+            "appfolio_pdf Property Cash Summary found but no Transactions rows were parsed; Cash In/Cash Out "
+            "totals were used without a category breakdown."
+        )
+        summary_fallback = True
+    else:
+        summary_fallback = False
+        # Cross-check against the authoritative Property Cash Summary totals; never plug silently.
+        checks: list[tuple[str, re.Match[str] | None, float]] = [
+            ("Cash In", m_in, buckets["gross_rent"] + buckets["owner_contribution"] + refund_total),
+            ("Cash Out", m_out, sum(buckets[key] for key in expense_keys) + refund_total),
+            ("Owner Disbursements", m_disb, buckets["owner_draw"]),
+        ]
+        for label, m_sum, parsed_total in checks:
+            if m_sum is None:
+                continue
+            summary_total = abs(_parse_money_str(m_sum.group(1)))
+            if abs(parsed_total - summary_total) > 0.02:
+                warnings.append(
+                    f"appfolio_pdf ledger rows total {parsed_total:.2f} but Property Cash Summary {label} is "
+                    f"{summary_total:.2f}; some transaction rows may be missing or misclassified."
+                )
+
+    result: dict[str, Any] = {key: round(val, 2) for key, val in buckets.items()}
+    result["warnings"] = warnings
+    result["summary_fallback"] = summary_fallback
+    return result
+
+
 def _parse_owner_statement_fields(
     text: str,
     *,
@@ -397,8 +719,11 @@ def _parse_owner_statement_fields(
     beg_res = _extract_first_amount(
         bounded,
         [
-            rf"\bBeginning\s+(?:Owner\s+)?(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            rf"\bOpening\s+(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            rf"\bBeginning\s+(?:Owner\s+)?(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)(?:\s+as\s+of\s+\d{{1,2}}/\d{{1,2}}/\s*\d{{2,4}})?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            # Wrapped `as of MM/DD/` header: skip an optional year token (same or next line) and require a decimal amount
+            # so the year itself (e.g. `2026`) is never captured as the balance.
+            rf"\bBeginning\s+Cash\s+Balance\s+as\s+of\s+\d{{1,2}}/\d{{1,2}}/(?:\s{{0,16}}\d{{2,4}}(?![\d.,]))?\s{{0,16}}{_DECIMAL_MONEY_TOKEN}",
+            rf"\bOpening\s+(?:Reserve(?:\s+Balance)?|Cash\s+Balance|Cash|Balance)(?:\s+as\s+of\s+\d{{1,2}}/\d{{1,2}}/\s*\d{{2,4}})?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
         ],
     )
     end_res = _extract_first_amount(
@@ -410,148 +735,169 @@ def _parse_owner_statement_fields(
         ],
     )
 
-    gross_rent = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Gross\s+Rent|Total\s+Rent(?:al)?\s+Income|Rent(?:al)?\s+Income|Total\s+Operating\s+Income|Total\s+Income|Rent\s+Collected)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-                rf"\bRent\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        or 0.0
+    ledger_parsed = (
+        _parse_appfolio_cash_summary_and_transactions(bounded, beg_res=beg_res)
+        if source_tag == "appfolio_pdf"
+        else None
     )
-    owner_contribution = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Owner\s+Contributions?|Contribution\s+from\s+Owner)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        or 0.0
-    )
-    vacancy_loss = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Vacancy\s+Loss|Rent\s+Concessions?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-                rf"\bVacancy\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        or 0.0
-    )
-    management_fee = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Property\s+)?(?:Management|Mgmt\.?)\s+Fees?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        or 0.0
-    )
-    leasing_fee = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Leasing|Lease\s+Renewal|Placement)\s+Fees?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        or 0.0
-    )
-    management_fee = round(management_fee + leasing_fee, 2)
-
-    repairs = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Repairs?\s*(?:&|and|/)\s*Maintenance|Maintenance\s*(?:&|and|/)\s*Repairs?|Repairs?\s+Expense|Total\s+Repairs?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-                rf"\bRepairs\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        or 0.0
-    )
-    capex = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Capital\s+Expenditures?|Capital\s+Improvements?|CapEx)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        or 0.0
-    )
-    combined_tih = _extract_first_amount(
-        bounded,
-        [
-            rf"\b(?:Taxes\s*[,/&]\s*Insurance\s*[,/&]\s*HOA|Taxes/Ins/HOA)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-        ],
-    )
-    if combined_tih is not None:
-        taxes_ins_hoa = abs(combined_tih)
+    ledger_warnings: list[str] = []
+    ledger_summary_fallback = False
+    if ledger_parsed is not None:
+        gross_rent = ledger_parsed["gross_rent"]
+        owner_contribution = ledger_parsed["owner_contribution"]
+        vacancy_loss = 0.0
+        management_fee = ledger_parsed["management_fee"]
+        repairs = ledger_parsed["repairs"]
+        capex = ledger_parsed["capex"]
+        taxes_ins_hoa = ledger_parsed["taxes_ins_hoa"]
+        utilities_other = ledger_parsed["utilities_other"]
+        debt_service = ledger_parsed["debt_service"]
+        owner_draw = ledger_parsed["owner_draw"]
+        ledger_warnings = list(ledger_parsed["warnings"])
+        ledger_summary_fallback = bool(ledger_parsed["summary_fallback"])
     else:
-        combined_ti = _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Taxes\s*[,/&]\s*Insurance|Property\s+Taxes?\s*(?:&|and)\s*Insurance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
-        )
-        prop_hoa = abs(
+        gross_rent = abs(
             _extract_first_amount(
                 bounded,
                 [
-                    rf"\b(?:HOA\s+(?:Dues?|Fees?|Assessments?)|Homeowners?\s+Association\s+(?:Dues?|Fees?))\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                    rf"\b(?:Gross\s+Rent|Total\s+Rent(?:al)?\s+Income|Rent(?:al)?\s+Income|Total\s+Operating\s+Income|Total\s+Income|Rent\s+Collected)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                    rf"\bRent\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
                 ],
             )
             or 0.0
         )
-        if combined_ti is not None:
-            taxes_ins_hoa = round(abs(combined_ti) + prop_hoa, 2)
+        owner_contribution = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Owner\s+Contributions?|Contribution\s+from\s+Owner)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
+        )
+        vacancy_loss = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Vacancy\s+Loss|Rent\s+Concessions?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                    rf"\bVacancy\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
+        )
+        management_fee = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Property\s+)?(?:Management|Mgmt\.?)\s+Fees?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
+        )
+        leasing_fee = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Leasing|Lease\s+Renewal|Placement)\s+Fees?\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
+        )
+        management_fee = round(management_fee + leasing_fee, 2)
+
+        repairs = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Repairs?\s*(?:&|and|/)\s*Maintenance|Maintenance\s*(?:&|and|/)\s*Repairs?|Repairs?\s+Expense|Total\s+Repairs?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                    rf"\bRepairs\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
+        )
+        capex = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Capital\s+Expenditures?|Capital\s+Improvements?|CapEx)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
+        )
+        combined_tih = _extract_first_amount(
+            bounded,
+            [
+                rf"\b(?:Taxes\s*[,/&]\s*Insurance\s*[,/&]\s*HOA|Taxes/Ins/HOA)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+            ],
+        )
+        if combined_tih is not None:
+            taxes_ins_hoa = abs(combined_tih)
         else:
-            prop_tax = abs(
+            combined_ti = _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Taxes\s*[,/&]\s*Insurance|Property\s+Taxes?\s*(?:&|and)\s*Insurance)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            prop_hoa = abs(
                 _extract_first_amount(
                     bounded,
                     [
-                        rf"\b(?:Property\s+Tax(?:es)?|Real\s+Estate\s+Tax(?:es)?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                        rf"\b(?:HOA\s+(?:Dues?|Fees?|Assessments?)|Homeowners?\s+Association\s+(?:Dues?|Fees?))\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
                     ],
                 )
                 or 0.0
             )
-            prop_ins = abs(
-                _extract_first_amount(
-                    bounded,
-                    [
-                        rf"\b(?:Property\s+Insurance|Landlord\s+Insurance|Hazard\s+Insurance|Homeowners?\s+Insurance|Insurance\s+Expense)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-                    ],
+            if combined_ti is not None:
+                taxes_ins_hoa = round(abs(combined_ti) + prop_hoa, 2)
+            else:
+                prop_tax = abs(
+                    _extract_first_amount(
+                        bounded,
+                        [
+                            rf"\b(?:Property\s+Tax(?:es)?|Real\s+Estate\s+Tax(?:es)?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                        ],
+                    )
+                    or 0.0
                 )
-                or 0.0
+                prop_ins = abs(
+                    _extract_first_amount(
+                        bounded,
+                        [
+                            rf"\b(?:Property\s+Insurance|Landlord\s+Insurance|Hazard\s+Insurance|Homeowners?\s+Insurance|Insurance\s+Expense)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                        ],
+                    )
+                    or 0.0
+                )
+                taxes_ins_hoa = round(prop_tax + prop_ins + prop_hoa, 2)
+        utilities_other = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Utilities\s*(?:&|and|/)\s*Other|Other\s+Operating\s+Expenses?|Other\s+Expenses?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                    rf"\bUtilities\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
             )
-            taxes_ins_hoa = round(prop_tax + prop_ins + prop_hoa, 2)
-    utilities_other = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Utilities\s*(?:&|and|/)\s*Other|Other\s+Operating\s+Expenses?|Other\s+Expenses?)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-                rf"\bUtilities\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
+            or 0.0
         )
-        or 0.0
-    )
-    debt_service = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Debt\s+Service|Mortgage\s+Payment)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
+        debt_service = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Debt\s+Service|Mortgage\s+Payment)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
         )
-        or 0.0
-    )
-    owner_draw = abs(
-        _extract_first_amount(
-            bounded,
-            [
-                rf"\b(?:Owner\s+Draws?|Owner\s+Distributions?|Owner\s+Disbursements?|Disbursement\s+to\s+Owner)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
-            ],
+        owner_draw = abs(
+            _extract_first_amount(
+                bounded,
+                [
+                    rf"\b(?:Owner\s+Draws?|Owner\s+Distributions?|Owner\s+Disbursements?|Disbursement\s+to\s+Owner)\b{_OPT_PAREN_LABEL}{_VAL_SEP}{MONEY_TOKEN}",
+                ],
+            )
+            or 0.0
         )
-        or 0.0
-    )
 
     if gross_rent == 0.0 and owner_draw == 0.0 and owner_contribution == 0.0 and beg_res is None and end_res is None:
         return None
@@ -595,6 +941,10 @@ def _parse_owner_statement_fields(
         warnings.append(
             f"{source_tag} statement omitted beginning or ending reserve balance; checksum could not be verified."
         )
+    warnings.extend(ledger_warnings)
+    if ledger_summary_fallback:
+        # Summary-only totals balance by construction, so they never count as an independently verified checksum.
+        checksum_verified = False
 
     noi = round(gross_rent - vacancy_loss - management_fee - repairs - taxes_ins_hoa - utilities_other, 2)
     net_cashflow = round(noi - capex - debt_service, 2)
