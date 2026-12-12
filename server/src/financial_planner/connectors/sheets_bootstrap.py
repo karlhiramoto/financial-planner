@@ -856,6 +856,10 @@ def import_net_worth_totals_json(
     eur_i = col_map.get("total eur")
     fx_i = col_map.get("usd/eur")
     brokers_i = col_map.get("stock brokers")
+    retirement_i = next(
+        (col_map[k] for k in ("retirement", "pensions", "pension", "401k", "retirement accounts") if k in col_map),
+        None,
+    )
     cash_i = col_map.get("cash")
 
     file_hash = sha256_file(resolved)
@@ -912,10 +916,15 @@ def import_net_worth_totals_json(
             if brokers_i is not None and len(row) > brokers_i
             else 0.0
         )
+        retirement_usd = (
+            _clean_number(row[retirement_i], eu_locale=eu_locale)
+            if retirement_i is not None and len(row) > retirement_i
+            else 0.0
+        )
         cash_usd = (
             _clean_number(row[cash_i], eu_locale=eu_locale) if cash_i is not None and len(row) > cash_i else 0.0
         )
-        re_net = max(0.0, round(total_usd - brokers_usd - cash_usd, 2))
+        re_net = max(0.0, round(total_usd - brokers_usd - retirement_usd - cash_usd, 2))
 
         repo.upsert_fx_rate(dt, "EUR", "USD", fx, "sheets_bootstrap")
         repo.upsert_net_worth_snapshot(
@@ -923,6 +932,7 @@ def import_net_worth_totals_json(
                 "as_of_date": dt,
                 "fx_usd_per_eur": fx,
                 "brokers_usd": round(brokers_usd, 2),
+                "retirement_usd": round(retirement_usd, 2),
                 "cash_usd": round(cash_usd, 2),
                 "primary_residence_net_usd": 0.0,
                 "rental_real_estate_net_usd": re_net,

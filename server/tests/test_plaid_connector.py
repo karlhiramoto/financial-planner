@@ -836,8 +836,10 @@ async def test_plaid_holdings_mixed_dates_liquidation_transient_failure_and_trun
     assert acct1["tax_bucket"] == "tax_free"  # Canadian TFSA mapped to tax_free
     assert acct1["balance_local"] == pytest.approx(200.0, abs=0.05)  # residual CAD cash = 1700 - 1000 - 500 = 200 CAD
     nw1 = compute_net_worth_summary(repo, currency="USD")
-    # 720 USD (VOO) + 360 USD (XEQT) + 144 USD (200 CAD cash) = 1224 USD (zero double-counting!)
-    assert nw1["totals"]["brokers_usd"] == pytest.approx(1224.0, abs=0.1)
+    # 720 USD (VOO) + 360 USD (XEQT) + 144 USD (200 CAD cash) = 1224 USD in tax_free (Retirement), zero double-counting!
+    assert nw1["totals"]["brokers_usd"] == pytest.approx(0.0, abs=0.01)
+    assert nw1["totals"]["retirement_usd"] == pytest.approx(1224.0, abs=0.1)
+    assert nw1["totals"]["investable_usd"] == pytest.approx(1224.0, abs=0.1)
 
     # 2. Transient `/investments/holdings/get` HTTP 500 MUST preserve prior cash balance (200 CAD), not overwrite with 1700 CAD!
     def run2_transient_fail(req: httpx.Request) -> httpx.Response:
@@ -866,7 +868,7 @@ async def test_plaid_holdings_mixed_dates_liquidation_transient_failure_and_trun
     )
     assert res2.status == "ok"
     assert repo.list_accounts(active_only=True)[0]["balance_local"] == pytest.approx(200.0, abs=0.05)
-    assert compute_net_worth_summary(repo, currency="USD")["totals"]["brokers_usd"] == pytest.approx(1224.0, abs=0.1)
+    assert compute_net_worth_summary(repo, currency="USD")["totals"]["retirement_usd"] == pytest.approx(1224.0, abs=0.1)
 
     # 3. Same-day sale of XEQT -> stale XEQT ticker deleted; then full liquidation to 1700 CAD cash -> CASH:ZERO prevents double-counting!
     def run3_liquidated(req: httpx.Request) -> httpx.Response:
@@ -910,7 +912,7 @@ async def test_plaid_holdings_mixed_dates_liquidation_transient_failure_and_trun
     assert res3.status == "ok"
     assert repo.list_latest_holdings(primary_only=False) == []  # CASH:ZERO has quantity 0 -> filtered out!
     assert repo.list_accounts(active_only=True)[0]["balance_local"] == pytest.approx(1700.0, abs=0.05)
-    assert compute_net_worth_summary(repo, currency="USD")["totals"]["brokers_usd"] == pytest.approx(1224.0, abs=0.1)
+    assert compute_net_worth_summary(repo, currency="USD")["totals"]["retirement_usd"] == pytest.approx(1224.0, abs=0.1)
 
     # Run 4: after full liquidation, a later transient /investments/holdings/get 500 MUST NOT freeze
     # the cash balance at 1700.0 just because an older historical date still had non-zero holdings!

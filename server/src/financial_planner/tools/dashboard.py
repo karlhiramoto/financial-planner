@@ -319,12 +319,18 @@ def register(ctx: ToolContext) -> None:
         elif tab == "accounts":
             raw_group = f.get("group")
             if raw_group is None:
-                group_val: Literal["all", "brokers", "banks", "debt"] = "all"
-            elif isinstance(raw_group, str) and raw_group.strip().lower() in {"all", "brokers", "banks", "debt"}:
+                group_val: Literal["all", "brokers", "retirement", "banks", "debt"] = "all"
+            elif isinstance(raw_group, str) and raw_group.strip().lower() in {
+                "all",
+                "brokers",
+                "retirement",
+                "banks",
+                "debt",
+            }:
                 group_val = raw_group.strip().lower()  # type: ignore[assignment]
             else:
                 raise ValueError(
-                    f"Unsupported group '{raw_group}'. Expected one of ['all', 'brokers', 'banks', 'debt']."
+                    f"Unsupported group '{raw_group}'. Expected one of ['all', 'brokers', 'retirement', 'banks', 'debt']."
                 )
             raw_inst = f.get("institution_id")
             if raw_inst is not None and not isinstance(raw_inst, str):

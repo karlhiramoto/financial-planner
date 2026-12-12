@@ -89,6 +89,7 @@ describe('buildOverviewChartHistory FX fallback', () => {
       {
         date: '2026-01-01',
         Brokers: 52_800,
+        Retirement: 0,
         Cash: 35_200,
         PrimaryRE: 17_600,
         RentalRE: 8_800,
@@ -109,6 +110,7 @@ describe('buildOverviewChartHistory FX fallback', () => {
       {
         date: '2026-01-01',
         Brokers: 60_000,
+        Retirement: 0,
         Cash: 40_000,
         PrimaryRE: 20_000,
         RentalRE: 10_000,
@@ -119,6 +121,7 @@ describe('buildOverviewChartHistory FX fallback', () => {
       {
         date: '2026-02-01',
         Brokers: 33_000,
+        Retirement: 0,
         Cash: 22_000,
         PrimaryRE: 11_000,
         RentalRE: 5_500,
@@ -138,6 +141,7 @@ describe('buildOverviewChartHistory FX fallback', () => {
     expect(rows[0]).toEqual({
       date: '2026-01-01',
       Brokers: 66_000,
+      Retirement: 0,
       Cash: 44_000,
       PrimaryRE: 22_000,
       RentalRE: 11_000,
@@ -282,5 +286,245 @@ describe('buildOverviewChartHistory FX fallback', () => {
     });
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByText(/Rebuilt 99 snapshots/i)).not.toBeInTheDocument();
+  });
+
+  it('splits Brokers and Retirement in KPIs, Asset Mix legend, legacy footnote, and 3-group Accounts by Institution click-through', () => {
+    const onSelectInstitution = vi.fn();
+    const nw: NetWorthSummary = {
+      ...makeNetWorth(1.0, [
+        {
+          as_of_date: '2026-01-01',
+          fx_usd_per_eur: 1.0,
+          brokers_usd: 250_000,
+          retirement_usd: 0,
+          cash_usd: 20_000,
+          primary_residence_net_usd: 0,
+          rental_real_estate_net_usd: 0,
+          total_debt_usd: 0,
+          total_usd: 270_000,
+          total_eur: 270_000,
+          source: 'computed',
+        },
+        {
+          as_of_date: '2026-06-01',
+          fx_usd_per_eur: 1.0,
+          brokers_usd: 150_000,
+          retirement_usd: 100_000,
+          cash_usd: 20_000,
+          primary_residence_net_usd: 0,
+          rental_real_estate_net_usd: 0,
+          total_debt_usd: 0,
+          total_usd: 270_000,
+          total_eur: 270_000,
+          source: 'computed',
+        },
+      ]),
+      totals: {
+        total_usd: 270_000,
+        total_eur: 270_000,
+        display_total: 270_000,
+        brokers_usd: 150_000,
+        retirement_usd: 100_000,
+        investable_usd: 250_000,
+        cash_usd: 20_000,
+        primary_residence_net_usd: 0,
+        rental_real_estate_net_usd: 0,
+        total_debt_usd: 0,
+      },
+      institution_summary: [
+        {
+          institution_id: 'ibkr',
+          name: 'Interactive Brokers',
+          country_group: 'US',
+          kind: 'mixed',
+          has_broker: true,
+          has_retirement: true,
+          has_bank: false,
+          brokers_usd: 150_000,
+          retirement_usd: 100_000,
+          cash_usd: 0,
+          debt_usd: 0,
+          total_usd: 250_000,
+          accounts_count: 2,
+          holdings_count: 5,
+          broker_accounts_count: 1,
+          broker_holdings_count: 3,
+          retirement_accounts_count: 1,
+          retirement_holdings_count: 2,
+          bank_accounts_count: 0,
+          debt_accounts_count: 0,
+          is_fresh_24h: true,
+          last_synced_at: '2026-06-01T00:00:00Z',
+        },
+        {
+          institution_id: 'loan_bank',
+          name: 'Auto Loan Co',
+          country_group: 'US',
+          kind: 'bank',
+          has_broker: false,
+          has_retirement: false,
+          has_bank: true,
+          brokers_usd: 0,
+          retirement_usd: 0,
+          cash_usd: 0,
+          debt_usd: 15_000,
+          total_usd: -15_000,
+          accounts_count: 1,
+          holdings_count: 0,
+          broker_accounts_count: 0,
+          broker_holdings_count: 0,
+          retirement_accounts_count: 0,
+          retirement_holdings_count: 0,
+          bank_accounts_count: 0,
+          debt_accounts_count: 1,
+          is_fresh_24h: true,
+          last_synced_at: '2026-06-01T00:00:00Z',
+        },
+      ],
+    };
+
+    render(
+      <OverviewTab
+        netWorth={nw}
+        currency="USD"
+        bridge={makeBridge()}
+        onLoadDemo={vi.fn()}
+        onSelectInstitution={onSelectInstitution}
+      />,
+    );
+
+    // Inline Asset Mix legend shows separate Brokers & Retirement shares
+    const legend = screen.getByRole('list', { name: 'Asset Mix legend' });
+    expect(legend).toHaveTextContent(/Brokers \(55\.6%\)/);
+    expect(legend).toHaveTextContent(/Retirement \(37\.0%\)/);
+
+    // Legacy pre-split footnote shown for 2026-01-01 -> 2026-06-01 transition
+    expect(screen.getByText(/Snapshots before 2026-06-01 combine Brokers & Retirement\./i)).toBeInTheDocument();
+
+    // Mixed IBKR appears in both Broker institutions and Retirement institutions with group-specific click-through
+    const brokerGroup = screen.getByRole('group', { name: 'Broker institutions' });
+    const retirementGroup = screen.getByRole('group', { name: 'Retirement institutions' });
+    const bankGroup = screen.getByRole('group', { name: 'Bank institutions' });
+
+    fireEvent.click(brokerGroup.querySelector('button') as HTMLButtonElement);
+    expect(onSelectInstitution).toHaveBeenLastCalledWith('ibkr', 'brokers');
+
+    fireEvent.click(retirementGroup.querySelector('button') as HTMLButtonElement);
+    expect(onSelectInstitution).toHaveBeenLastCalledWith('ibkr', 'retirement');
+
+    fireEvent.click(bankGroup.querySelector('button') as HTMLButtonElement);
+    expect(onSelectInstitution).toHaveBeenLastCalledWith('loan_bank', 'debt');
+  });
+
+  it('routes a $0 paid-off debt-only institution to debt group and hides legacy split footnote when zoomed past boundary', () => {
+    const onSelectInstitution = vi.fn();
+    const nw: NetWorthSummary = {
+      ...makeNetWorth(1.0, [
+        {
+          as_of_date: '2024-01-01',
+          fx_usd_per_eur: 1.0,
+          brokers_usd: 200_000,
+          retirement_usd: 0,
+          cash_usd: 10_000,
+          primary_residence_net_usd: 0,
+          rental_real_estate_net_usd: 0,
+          total_debt_usd: 0,
+          total_usd: 210_000,
+          total_eur: 210_000,
+          source: 'computed',
+        },
+        {
+          as_of_date: '2026-01-01',
+          fx_usd_per_eur: 1.0,
+          brokers_usd: 120_000,
+          retirement_usd: 80_000,
+          cash_usd: 10_000,
+          primary_residence_net_usd: 0,
+          rental_real_estate_net_usd: 0,
+          total_debt_usd: 0,
+          total_usd: 210_000,
+          total_eur: 210_000,
+          source: 'computed',
+        },
+        {
+          as_of_date: '2026-06-01',
+          fx_usd_per_eur: 1.0,
+          brokers_usd: 130_000,
+          retirement_usd: 90_000,
+          cash_usd: 10_000,
+          primary_residence_net_usd: 0,
+          rental_real_estate_net_usd: 0,
+          total_debt_usd: 0,
+          total_usd: 230_000,
+          total_eur: 230_000,
+          source: 'computed',
+        },
+      ]),
+      institution_summary: [
+        {
+          institution_id: 'paid_card',
+          name: 'Paid Off Card',
+          country_group: 'US',
+          kind: 'bank',
+          has_broker: false,
+          has_retirement: false,
+          has_bank: true,
+          brokers_usd: 0,
+          retirement_usd: 0,
+          cash_usd: 0,
+          debt_usd: 0,
+          total_usd: 0,
+          accounts_count: 1,
+          holdings_count: 0,
+          broker_accounts_count: 0,
+          broker_holdings_count: 0,
+          retirement_accounts_count: 0,
+          retirement_holdings_count: 0,
+          bank_accounts_count: 0,
+          debt_accounts_count: 1,
+          is_fresh_24h: true,
+          last_synced_at: '2026-06-01T00:00:00Z',
+        },
+      ],
+    };
+
+    render(
+      <OverviewTab
+        netWorth={nw}
+        currency="USD"
+        bridge={makeBridge()}
+        onLoadDemo={vi.fn()}
+        onSelectInstitution={onSelectInstitution}
+      />,
+    );
+
+    expect(screen.getByText(/Snapshots before 2026-01-01 combine Brokers & Retirement\./i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '6M' }));
+    expect(screen.queryByText(/Snapshots before 2026-01-01 combine Brokers & Retirement\./i)).not.toBeInTheDocument();
+
+    const bankGroup = screen.getByRole('group', { name: 'Bank institutions' });
+    fireEvent.click(bankGroup.querySelector('button') as HTMLButtonElement);
+    expect(onSelectInstitution).toHaveBeenLastCalledWith('paid_card', 'debt');
+  });
+
+  it('does not render empty welcome state for a retirement-only ledger', () => {
+    const nw: NetWorthSummary = {
+      ...makeNetWorth(1.0, []),
+      totals: {
+        total_usd: 95_000,
+        total_eur: 95_000,
+        display_total: 95_000,
+        brokers_usd: 0,
+        retirement_usd: 95_000,
+        investable_usd: 95_000,
+        cash_usd: 0,
+        primary_residence_net_usd: 0,
+        rental_real_estate_net_usd: 0,
+        total_debt_usd: 0,
+      },
+    };
+    render(<OverviewTab netWorth={nw} currency="USD" bridge={makeBridge()} onLoadDemo={vi.fn()} />);
+    expect(screen.queryByText(/Welcome to Financial Planner/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Retirement')).toBeInTheDocument();
   });
 });

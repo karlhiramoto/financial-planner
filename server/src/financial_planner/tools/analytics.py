@@ -184,16 +184,16 @@ def register(ctx: ToolContext) -> None:
                 report["requested_currency"] = validated_currency
             return report
 
-    @mcp.tool(name="get_accounts_overview", title="Get Per-Bank & Per-Broker Accounts Overview")
+    @mcp.tool(name="get_accounts_overview", title="Get Per-Bank, Per-Broker & Per-Retirement Accounts Overview")
     def get_accounts_overview(
         currency: str | None = None,
-        group: Literal["all", "brokers", "banks", "debt"] = "all",
+        group: Literal["all", "brokers", "retirement", "banks", "debt"] = "all",
         institution_id: str | None = None,
         include_holdings: bool = True,
         include_zero_balance: bool = True,
         holdings_limit_per_account: StrictInt | None = 25,
     ) -> dict[str, Any]:
-        """Return per-broker accounts with holdings and per-bank cash/debt accounts reconciling with Net Worth."""
+        """Return per-broker, per-retirement (with holdings), and per-bank cash/debt accounts reconciling with Net Worth."""
         runtime.reload_live_profile_if_changed()
         if currency is not None and not isinstance(currency, str):
             raise ValueError("currency must be 'USD' or 'EUR'.")

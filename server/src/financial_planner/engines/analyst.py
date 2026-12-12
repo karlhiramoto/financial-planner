@@ -20,9 +20,10 @@ from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import Any, Literal
 
+from ..db.enums import AccountGroup, classify_account_group
 from ..db.repository import LedgerRepository
 from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
-from .net_worth import BROKER_ACCOUNT_TYPES, compute_net_worth_summary
+from .net_worth import compute_net_worth_summary
 from .rebalancer import BROAD_FUND_TICKERS
 
 VALID_TIMEFRAMES = {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"}
@@ -676,7 +677,11 @@ def analyze_portfolio_performance(
 
     # 1. Build investable portfolio valuation history from net_worth_snapshots + live computed today
     nw = compute_net_worth_summary(repo, currency=display_ccy)
-    raw_snaps = [s for s in nw.get("history", []) if float(s.get("brokers_usd") or 0.0) > 0.0]
+    raw_snaps = [
+        s
+        for s in nw.get("history", [])
+        if (float(s.get("brokers_usd") or 0.0) + float(s.get("retirement_usd") or 0.0)) > 0.0
+    ]
 
     warnings: list[str] = list(nw.get("fx_warnings") or [])
     xray, xray_fx_warns = _compute_portfolio_xray(repo, fx_usd_per_eur=fx_rate)
@@ -756,7 +761,10 @@ def analyze_portfolio_performance(
         for acc in repo.list_accounts(active_only=True):
             if not (acc["include_in_net_worth"] and acc["is_dedup_primary"]):
                 continue
-            if str(acc.get("account_type") or "").strip().lower() not in BROKER_ACCOUNT_TYPES:
+            if classify_account_group(acc.get("account_type"), tax_bucket=acc.get("tax_bucket")) not in {
+                AccountGroup.BROKER,
+                AccountGroup.RETIREMENT,
+            }:
                 continue
             aid = str(acc["id"])
             cash_u, _ = repo.convert_to_usd(float(acc.get("balance_local") or 0.0), str(acc.get("currency") or "USD"))
@@ -767,7 +775,7 @@ def analyze_portfolio_performance(
     port_values: list[float] = []
     for s in window_snaps:
         dt_s = str(s["as_of_date"])
-        v_usd = float(s["brokers_usd"])
+        v_usd = float(s.get("brokers_usd") or 0.0) + float(s.get("retirement_usd") or 0.0)
         s_fx = float(s.get("fx_usd_per_eur") or 0.0)
         if s_fx <= 0.0:
             s_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, fx_rate)
@@ -796,7 +804,10 @@ def analyze_portfolio_performance(
     broker_account_ids = [
         a["id"]
         for a in repo.list_accounts(active_only=True)
-        if a["account_type"] in BROKER_ACCOUNT_TYPES and a["is_dedup_primary"] and a["include_in_net_worth"]
+        if classify_account_group(a.get("account_type"), tax_bucket=a.get("tax_bucket"))
+        in {AccountGroup.BROKER, AccountGroup.RETIREMENT}
+        and a["is_dedup_primary"]
+        and a["include_in_net_worth"]
     ]
     ext_txs = (
         repo.list_transactions(

@@ -223,6 +223,36 @@ textarea:focus-visible {
   gap: 12px;
 }
 
+.fp-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 12px;
+}
+
+.fp-pie-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  justify-content: center;
+  margin-top: 2px;
+}
+
+.fp-pie-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--fp-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-pie-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex: 0 0 auto;
+}
+
 .fp-card {
   background: var(--fp-bg-soft);
   border: 1px solid var(--fp-border);

@@ -11,10 +11,23 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..db.enums import (
-    BROKER_ACCOUNT_TYPES,
+    BROKER_ACCOUNT_TYPES as BROKER_ACCOUNT_TYPES,
+)
+from ..db.enums import (
     CASH_ACCOUNT_TYPES,
     CREDIT_CARD_TYPES,
+    DEFAULT_TAX_BUCKET_BY_TYPE,
     STANDALONE_DEBT_TYPES,
+    AccountGroup,
+    classify_account_group,
+    parse_account_type,
+    parse_tax_bucket,
+)
+from ..db.enums import (
+    INVESTABLE_ACCOUNT_TYPES as INVESTABLE_ACCOUNT_TYPES,
+)
+from ..db.enums import (
+    RETIREMENT_ACCOUNT_TYPES as RETIREMENT_ACCOUNT_TYPES,
 )
 from ..db.repository import LedgerRepository
 from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
@@ -28,7 +41,14 @@ EXCLUDED_EMPTY_CONNECTOR_TYPES: frozenset[str] = frozenset({"market_data", "gdri
 REAL_ESTATE_PARSER_HINTS: frozenset[str] = frozenset(
     {"appfolio_pdf", "propertyware_pdf", "mortgage_pdf", "hoa_statement"}
 )
+RETIREMENT_PARSER_HINTS: frozenset[str] = frozenset(
+    {"troweprice_csv", "guideline", "santander_pension_pdf"}
+)
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
+_RETIREMENT_NAME_HINT_RE = re.compile(
+    r"\b(?:401\s*\(?k\)?|pension(?:es)?|plan\s+de\s+pensiones|t\.?\s*rowe\s*price|guideline|empower|tiaa)\b",
+    re.IGNORECASE,
+)
 _BANK_NAME_HINT_RE = re.compile(
     r"\b(?:bank|banco|credit\s+union|checking|savings|card|amex|chase|ally|citi|bofa|"
     r"wells\s*fargo|bbva|santander|kutxabank|openbank|revolut|n26|caixa|sabadell|unicaja)\b",
@@ -37,7 +57,7 @@ _BANK_NAME_HINT_RE = re.compile(
 
 
 def infer_empty_institution_kind(inst: dict[str, Any]) -> str | None:
-    """Classify a 0-account configured institution as `'broker'`, `'bank'`, or `None` (excluded)."""
+    """Classify a 0-account configured institution as `'broker'`, `'retirement'`, `'bank'`, or `None` (excluded)."""
     inst_id = str(inst.get("id") or "")
     connector_type = str(inst.get("connector_type") or "").strip().lower()
     if inst_id == "market_data_global" or connector_type in EXCLUDED_EMPTY_CONNECTOR_TYPES:
@@ -48,11 +68,15 @@ def infer_empty_institution_kind(inst: dict[str, Any]) -> str | None:
             hint = str(cfg.get("parser_hint") or "").strip().lower()
             if hint in REAL_ESTATE_PARSER_HINTS:
                 return None
+            if hint in RETIREMENT_PARSER_HINTS:
+                return "retirement"
     if connector_type in BROKER_CONNECTOR_TYPES:
         return "broker"
     if connector_type in BANK_CONNECTOR_TYPES:
         return "bank"
     label = f"{inst_id} {inst.get('name') or ''}"
+    if _RETIREMENT_NAME_HINT_RE.search(label):
+        return "retirement"
     if _BANK_NAME_HINT_RE.search(label):
         return "bank"
     return "broker"
@@ -127,6 +151,7 @@ def compute_net_worth_summary(
         holdings_count_by_account[aid] = holdings_count_by_account.get(aid, 0) + 1
 
     brokers_usd = 0.0
+    retirement_usd = 0.0
     cash_usd = 0.0
     credit_card_debt_usd = 0.0
     standalone_loan_debt_usd = 0.0
@@ -143,41 +168,70 @@ def compute_net_worth_summary(
             continue
 
         acct_type = str(acc["account_type"] or "").strip().lower()
+        parsed_type = parse_account_type(acct_type, strict=False)
+        parsed_bucket = parse_tax_bucket(
+            acc.get("tax_bucket"),
+            strict=False,
+            default=DEFAULT_TAX_BUCKET_BY_TYPE[parsed_type],
+        )
+        acct_group = classify_account_group(parsed_type, tax_bucket=parsed_bucket)
         cash_bal_usd, warn = repo.convert_to_usd(float(acc["balance_local"]), acc["currency"])
         if warn:
             fx_warnings.add(warn)
         pos_val_usd = holdings_by_account.get(acc["id"], 0.0)
+        acct_h_cnt = holdings_count_by_account.get(str(acc["id"]), 0)
 
         inst_id = str(acc["institution_id"])
         st = inst_stats.setdefault(
             inst_id,
             {
                 "brokers_usd": 0.0,
+                "retirement_usd": 0.0,
                 "cash_usd": 0.0,
                 "debt_usd": 0.0,
                 "standalone_debt_usd": 0.0,
                 "accounts_count": 0,
                 "holdings_count": 0,
+                "broker_accounts_count": 0,
+                "broker_holdings_count": 0,
+                "retirement_accounts_count": 0,
+                "retirement_holdings_count": 0,
+                "bank_accounts_count": 0,
+                "debt_accounts_count": 0,
                 "has_broker": False,
+                "has_retirement": False,
                 "has_bank": False,
             },
         )
         st["accounts_count"] += 1
         if acct_type not in debt_account_types:
-            st["holdings_count"] += holdings_count_by_account.get(str(acc["id"]), 0)
+            st["holdings_count"] += acct_h_cnt
 
-        if acct_type in BROKER_ACCOUNT_TYPES:
+        if acct_group == AccountGroup.BROKER:
             acct_total = pos_val_usd + cash_bal_usd
             brokers_usd += acct_total
             broker_values_by_acct[str(acc["id"])] = _round2(acct_total)
-            bucket = acc["tax_bucket"]
+            bucket = parsed_bucket.value
             tax_bucket_breakdown[bucket] = tax_bucket_breakdown.get(bucket, 0.0) + acct_total
             st["brokers_usd"] += acct_total
+            st["broker_accounts_count"] += 1
+            st["broker_holdings_count"] += acct_h_cnt
             st["has_broker"] = True
+        elif acct_group == AccountGroup.RETIREMENT:
+            acct_total = pos_val_usd + cash_bal_usd
+            retirement_usd += acct_total
+            broker_values_by_acct[str(acc["id"])] = _round2(acct_total)
+            bucket = parsed_bucket.value
+            tax_bucket_breakdown[bucket] = tax_bucket_breakdown.get(bucket, 0.0) + acct_total
+            st["retirement_usd"] += acct_total
+            st["retirement_accounts_count"] += 1
+            st["retirement_holdings_count"] += acct_h_cnt
+            st["has_retirement"] = True
         elif acct_type in CASH_ACCOUNT_TYPES:
             acct_cash = cash_bal_usd + pos_val_usd
             cash_usd += acct_cash
             st["cash_usd"] += acct_cash
+            st["bank_accounts_count"] += 1
             st["has_bank"] = True
         elif acct_type in CREDIT_CARD_TYPES:
             # Credit cards net against liquid cash (per design/04-financial-engines.md#1)
@@ -186,6 +240,7 @@ def compute_net_worth_summary(
             cash_usd -= debt
             st["debt_usd"] += debt
             st["cash_usd"] -= debt
+            st["debt_accounts_count"] += 1
             st["has_bank"] = True
         elif acct_type in STANDALONE_DEBT_TYPES:
             # Standalone loans/mortgages reduce total_usd & add to total_debt_usd without distorting liquid cash
@@ -193,13 +248,8 @@ def compute_net_worth_summary(
             standalone_loan_debt_usd += debt
             st["debt_usd"] += debt
             st["standalone_debt_usd"] += debt
+            st["debt_accounts_count"] += 1
             st["has_bank"] = True
-        else:
-            acct_total = pos_val_usd + cash_bal_usd
-            brokers_usd += acct_total
-            broker_values_by_acct[str(acc["id"])] = _round2(acct_total)
-            st["brokers_usd"] += acct_total
-            st["has_broker"] = True
 
     primary_residence_value_usd = 0.0
     primary_residence_debt_usd = 0.0
@@ -230,6 +280,7 @@ def compute_net_worth_summary(
     total_debt_usd = primary_residence_debt_usd + rental_debt_usd + credit_card_debt_usd + standalone_loan_debt_usd
     total_usd = (
         brokers_usd
+        + retirement_usd
         + cash_usd
         + primary_residence_net_usd
         + rental_real_estate_net_usd
@@ -254,6 +305,7 @@ def compute_net_worth_summary(
         "as_of_date": today_str,
         "fx_usd_per_eur": round(fx_rate, 6),
         "brokers_usd": _round2(brokers_usd),
+        "retirement_usd": _round2(retirement_usd),
         "cash_usd": _round2(cash_usd),
         "primary_residence_net_usd": _round2(primary_residence_net_usd),
         "rental_real_estate_net_usd": _round2(rental_real_estate_net_usd),
@@ -323,25 +375,38 @@ def compute_net_worth_summary(
     institution_summary: list[dict[str, Any]] = []
     for inst_id, st in inst_stats.items():
         inst = inst_by_id.get(inst_id)
-        if st["has_broker"] and st["has_bank"]:
+        active_groups = int(bool(st["has_broker"])) + int(bool(st["has_retirement"])) + int(bool(st["has_bank"]))
+        if active_groups > 1:
             kind = "mixed"
         elif st["has_broker"]:
             kind = "broker"
+        elif st["has_retirement"]:
+            kind = "retirement"
         else:
             kind = "bank"
-        inst_total_usd = st["brokers_usd"] + st["cash_usd"] - st["standalone_debt_usd"]
+        inst_total_usd = st["brokers_usd"] + st["retirement_usd"] + st["cash_usd"] - st["standalone_debt_usd"]
         institution_summary.append(
             {
                 "institution_id": inst_id,
                 "name": str(inst["name"]) if inst else inst_id,
                 "country_group": str(inst.get("country_group") or "GLOBAL") if inst else "GLOBAL",
                 "kind": kind,
+                "has_broker": bool(st["has_broker"]),
+                "has_retirement": bool(st["has_retirement"]),
+                "has_bank": bool(st["has_bank"]),
                 "brokers_usd": _round2(st["brokers_usd"]),
+                "retirement_usd": _round2(st["retirement_usd"]),
                 "cash_usd": _round2(st["cash_usd"]),
                 "debt_usd": _round2(st["debt_usd"]),
                 "total_usd": _round2(inst_total_usd),
                 "accounts_count": int(st["accounts_count"]),
                 "holdings_count": int(st["holdings_count"]),
+                "broker_accounts_count": int(st["broker_accounts_count"]),
+                "broker_holdings_count": int(st["broker_holdings_count"]),
+                "retirement_accounts_count": int(st["retirement_accounts_count"]),
+                "retirement_holdings_count": int(st["retirement_holdings_count"]),
+                "bank_accounts_count": int(st["bank_accounts_count"]),
+                "debt_accounts_count": int(st["debt_accounts_count"]),
                 "is_fresh_24h": repo.is_institution_fresh(inst) if inst else False,
                 "last_synced_at": inst.get("last_synced_at") if inst else None,
             }
@@ -360,12 +425,22 @@ def compute_net_worth_summary(
                 "name": str(inst["name"]),
                 "country_group": str(inst.get("country_group") or "GLOBAL"),
                 "kind": empty_kind,
+                "has_broker": empty_kind == "broker",
+                "has_retirement": empty_kind == "retirement",
+                "has_bank": empty_kind == "bank",
                 "brokers_usd": 0.0,
+                "retirement_usd": 0.0,
                 "cash_usd": 0.0,
                 "debt_usd": 0.0,
                 "total_usd": 0.0,
                 "accounts_count": 0,
                 "holdings_count": 0,
+                "broker_accounts_count": 0,
+                "broker_holdings_count": 0,
+                "retirement_accounts_count": 0,
+                "retirement_holdings_count": 0,
+                "bank_accounts_count": 0,
+                "debt_accounts_count": 0,
                 "is_fresh_24h": repo.is_institution_fresh(inst),
                 "last_synced_at": inst.get("last_synced_at"),
             }
@@ -387,6 +462,8 @@ def compute_net_worth_summary(
             "total_eur": _round2(total_eur),
             "display_total": _round2(total_usd * scale),
             "brokers_usd": _round2(brokers_usd),
+            "retirement_usd": _round2(retirement_usd),
+            "investable_usd": _round2(brokers_usd + retirement_usd),
             "cash_usd": _round2(cash_usd),
             "primary_residence_net_usd": _round2(primary_residence_net_usd),
             "rental_real_estate_net_usd": _round2(rental_real_estate_net_usd),

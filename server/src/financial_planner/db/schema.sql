@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS net_worth_snapshots (
     as_of_date TEXT PRIMARY KEY,
     fx_usd_per_eur REAL NOT NULL,
     brokers_usd REAL NOT NULL DEFAULT 0.0,
+    retirement_usd REAL NOT NULL DEFAULT 0.0,
     cash_usd REAL NOT NULL DEFAULT 0.0,
     primary_residence_net_usd REAL NOT NULL DEFAULT 0.0,
     rental_real_estate_net_usd REAL NOT NULL DEFAULT 0.0,

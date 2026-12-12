@@ -123,7 +123,13 @@ async def test_claude_code_host_mode_keeps_dashboard_entrypoint_with_truthful_co
     accounts_res = await mcp.call_tool("open_financial_dashboard", {"tab": "accounts"})
     assert accounts_res.structured_content is not None
     brokers = accounts_res.structured_content["accounts_overview"]["broker_institutions"]
-    acct_payload = next(acct for inst in brokers for acct in inst["accounts"] if acct["id"] == broker_acct["id"])
+    retirement = accounts_res.structured_content["accounts_overview"]["retirement_institutions"]
+    acct_payload = next(
+        acct
+        for inst in (*brokers, *retirement)
+        for acct in inst["accounts"]
+        if acct["id"] == broker_acct["id"]
+    )
     assert len(acct_payload["holdings"]) == 25
     assert acct_payload["holdings_truncated"] is True
 

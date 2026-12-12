@@ -101,7 +101,11 @@ def _assert_tab_payload_contract(
                     "name",
                     "country_group",
                     "kind",
+                    "has_broker",
+                    "has_retirement",
+                    "has_bank",
                     "brokers_usd",
+                    "retirement_usd",
                     "cash_usd",
                     "debt_usd",
                     "total_usd",
@@ -121,6 +125,8 @@ def _assert_tab_payload_contract(
                 "total_eur",
                 "display_total",
                 "brokers_usd",
+                "retirement_usd",
+                "investable_usd",
                 "cash_usd",
                 "primary_residence_net_usd",
                 "rental_real_estate_net_usd",
@@ -145,6 +151,7 @@ def _assert_tab_payload_contract(
                 "fx_warnings",
                 "totals",
                 "broker_institutions",
+                "retirement_institutions",
                 "bank_institutions",
                 "available_institutions",
                 "needs_review_documents_count",
@@ -160,6 +167,12 @@ def _assert_tab_payload_contract(
                 "brokers_eur",
                 "broker_holdings_usd",
                 "broker_cash_usd",
+                "retirement_usd",
+                "retirement_eur",
+                "retirement_holdings_usd",
+                "retirement_cash_usd",
+                "investable_usd",
+                "investable_eur",
                 "banks_gross_cash_usd",
                 "banks_gross_cash_eur",
                 "credit_card_debt_usd",
@@ -168,18 +181,23 @@ def _assert_tab_payload_contract(
                 "net_cash_eur",
                 "accounts_count",
                 "broker_accounts_count",
+                "retirement_accounts_count",
                 "bank_accounts_count",
                 "debt_accounts_count",
                 "holdings_count",
                 "unique_tickers_count",
+                "broker_unique_tickers_count",
+                "retirement_unique_tickers_count",
                 "zero_balance_accounts_count",
                 "dedup_excluded_count",
             },
             "accounts_overview.totals",
         )
         assert ov["totals"]["brokers_usd"] > 0
+        assert ov["totals"]["retirement_usd"] > 0
         assert ov["totals"]["net_cash_usd"] > 0
-        assert len(ov["broker_institutions"]) == 4
+        assert len(ov["broker_institutions"]) == 3
+        assert len(ov["retirement_institutions"]) == 3
         assert len(ov["bank_institutions"]) >= 2
         assert all(i["id"] != "market_data_global" for i in ov["available_institutions"])
         for grp in ov["broker_institutions"]:

@@ -17,9 +17,10 @@ from .util.dates import utc_today
 DEMO_FX_USD_PER_EUR = 1.14
 # Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG,
 # v3 explicit `source_category` on demo holdings,
-# v4 real-estate portals/ledger fixtures) so `activate_demo_mode(reset=False)` auto-refreshes older
+# v4 real-estate portals/ledger fixtures,
+# v5 split brokers_usd / retirement_usd on historical snapshots) so `activate_demo_mode(reset=False)` auto-refreshes older
 # `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 4
+DEMO_SEED_VERSION = 5
 
 
 def _demo_allocation_targets() -> list[AllocationTargetConfig]:
@@ -442,24 +443,27 @@ def _seed_demo_data_locked(
     repo.replace_allocation_targets([t.model_dump() for t in targets])
 
     # 9. Historical Net Worth Snapshots (23 quarterly points)
-    base_brokers = 420000.0
+    base_brokers = 252000.0
+    base_retirement = 168000.0
     base_cash = 52000.0
     base_primary = 180000.0
     base_rental = 135000.0
     for idx, (dt_str, fx_rate) in enumerate(fx_series):
         growth = 1.0 + 0.042 * idx + (0.03 if idx % 3 == 0 else -0.015)
         brokers = round(base_brokers * growth, 2)
+        retirement = round(base_retirement * growth, 2)
         cash = round(base_cash + 1400.0 * idx, 2)
         primary = round(base_primary + 4800.0 * idx, 2)
         rental = round(base_rental + 6500.0 * idx, 2)
         debt = round(430000.0 - 1500.0 * idx, 2)
-        total_usd = round(brokers + cash + primary + rental, 2)
+        total_usd = round(brokers + retirement + cash + primary + rental, 2)
         total_eur = round(total_usd / fx_rate, 2)
         repo.upsert_net_worth_snapshot(
             {
                 "as_of_date": dt_str,
                 "fx_usd_per_eur": fx_rate,
                 "brokers_usd": brokers,
+                "retirement_usd": retirement,
                 "cash_usd": cash,
                 "primary_residence_net_usd": primary,
                 "rental_real_estate_net_usd": rental,

@@ -26,7 +26,7 @@ from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_curren
 from ..util.numbers import round2 as _round2
 from .net_worth import _holding_value_usd, infer_empty_institution_kind
 
-VALID_GROUPS = frozenset({"all", "brokers", "banks", "debt"})
+VALID_GROUPS = frozenset({"all", "brokers", "retirement", "banks", "debt"})
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -206,14 +206,14 @@ def compute_accounts_overview(
     repo: LedgerRepository,
     *,
     currency: str = "USD",
-    group: Literal["all", "brokers", "banks", "debt"] = "all",
+    group: Literal["all", "brokers", "retirement", "banks", "debt"] = "all",
     institution_id: str | None = None,
     include_holdings: bool = True,
     include_zero_balance: bool = True,
     include_inactive: bool = False,
     holdings_limit_per_account: int | None = None,
 ) -> dict[str, Any]:
-    """Compute per-broker (with holdings) and per-bank (cash & debt) overview reconciling with Net Worth."""
+    """Compute per-broker, per-retirement (with holdings), and per-bank (cash & debt) overview reconciling with Net Worth."""
     display_ccy = resolve_display_currency(currency)
 
     clean_group = str(group or "all").strip().lower()
@@ -261,6 +261,7 @@ def compute_accounts_overview(
     # Pass 1: Evaluate every account's exact USD/EUR values, holdings, and global active net-worth totals
     evaluated_accounts: list[dict[str, Any]] = []
     global_brokers_usd = 0.0
+    global_retirement_usd = 0.0
     global_banks_gross_cash_usd = 0.0
 
     for acc in all_accounts:
@@ -277,7 +278,7 @@ def compute_accounts_overview(
             strict=False,
             default=DEFAULT_TAX_BUCKET_BY_TYPE[parsed_type],
         )
-        acct_group = classify_account_group(parsed_type)
+        acct_group = classify_account_group(parsed_type, tax_bucket=parsed_bucket)
 
         active = bool(acc["active"])
         include_nw = bool(acc["include_in_net_worth"])
@@ -395,6 +396,8 @@ def compute_accounts_overview(
         if counts_in_nw:
             if acct_group == AccountGroup.BROKER:
                 global_brokers_usd += total_usd
+            elif acct_group == AccountGroup.RETIREMENT:
+                global_retirement_usd += total_usd
             elif acct_group == AccountGroup.BANK:
                 global_banks_gross_cash_usd += total_usd
 
@@ -461,12 +464,16 @@ def compute_accounts_overview(
             }
         )
 
+    global_investable_usd = global_brokers_usd + global_retirement_usd
+
     # Pass 2: Populate portfolio weights/shares and apply scope filters (`institution_id`, `group`, `include_zero_balance`)
     def _matches_group(acct_grp: AccountGroup) -> bool:
         if clean_group == "all":
             return True
         if clean_group == "brokers":
             return acct_grp == AccountGroup.BROKER
+        if clean_group == "retirement":
+            return acct_grp == AccountGroup.RETIREMENT
         if clean_group == "banks":
             return acct_grp == AccountGroup.BANK
         return acct_grp == AccountGroup.DEBT
@@ -474,20 +481,27 @@ def compute_accounts_overview(
     scope_brokers_usd = 0.0
     scope_broker_holdings_usd = 0.0
     scope_broker_cash_usd = 0.0
+    scope_retirement_usd = 0.0
+    scope_retirement_holdings_usd = 0.0
+    scope_retirement_cash_usd = 0.0
     scope_banks_gross_cash_usd = 0.0
     scope_cc_debt_usd = 0.0
     scope_standalone_debt_usd = 0.0
 
     scope_broker_accounts_count = 0
+    scope_retirement_accounts_count = 0
     scope_bank_accounts_count = 0
     scope_debt_accounts_count = 0
     scope_holdings_count = 0
     scope_unique_tickers: set[str] = set()
+    scope_broker_unique_tickers: set[str] = set()
+    scope_retirement_unique_tickers: set[str] = set()
     scope_zero_balance_count = 0
     scope_dedup_excluded_count = 0
     fx_warnings: set[str] = set()
 
     broker_accts_by_inst: dict[str, list[dict[str, Any]]] = {}
+    retirement_accts_by_inst: dict[str, list[dict[str, Any]]] = {}
     bank_accts_by_inst: dict[str, list[dict[str, Any]]] = {}
 
     for ev in evaluated_accounts:
@@ -515,6 +529,15 @@ def compute_accounts_overview(
                     if global_brokers_usd > 0.0
                     else 0.0
                 )
+            elif acct_grp == AccountGroup.RETIREMENT:
+                scope_retirement_usd += float(ev["_total_usd_raw"])
+                scope_retirement_holdings_usd += float(ev["_holdings_usd_raw"])
+                scope_retirement_cash_usd += float(ev["_cash_usd_raw"])
+                ev["portfolio_share_pct"] = (
+                    _round2((float(ev["_total_usd_raw"]) / global_retirement_usd) * 100.0)
+                    if global_retirement_usd > 0.0
+                    else 0.0
+                )
             elif acct_grp == AccountGroup.BANK:
                 scope_banks_gross_cash_usd += float(ev["_total_usd_raw"])
                 ev["portfolio_share_pct"] = (
@@ -531,7 +554,12 @@ def compute_accounts_overview(
 
             for rec in ev["_holding_records"]:
                 scope_holdings_count += 1
-                scope_unique_tickers.add(str(rec["normalized_ticker"]).upper())
+                tk_u = str(rec["normalized_ticker"]).upper()
+                scope_unique_tickers.add(tk_u)
+                if acct_grp == AccountGroup.BROKER:
+                    scope_broker_unique_tickers.add(tk_u)
+                elif acct_grp == AccountGroup.RETIREMENT:
+                    scope_retirement_unique_tickers.add(tk_u)
 
         # Finalize holding list payload
         final_holdings: list[dict[str, Any]] = []
@@ -542,8 +570,8 @@ def compute_accounts_overview(
             for rec in source_recs:
                 mv_raw = float(rec["_mv_usd_raw"])
                 port_wt = (
-                    _round2((mv_raw / global_brokers_usd) * 100.0)
-                    if (counts_in_nw and global_brokers_usd > 0.0)
+                    _round2((mv_raw / global_investable_usd) * 100.0)
+                    if (counts_in_nw and global_investable_usd > 0.0)
                     else 0.0
                 )
                 clean_rec = {k: v for k, v in rec.items() if not k.startswith("_")}
@@ -559,6 +587,9 @@ def compute_accounts_overview(
         if acct_grp == AccountGroup.BROKER:
             scope_broker_accounts_count += 1
             broker_accts_by_inst.setdefault(ev["_inst_id"], []).append(ev)
+        elif acct_grp == AccountGroup.RETIREMENT:
+            scope_retirement_accounts_count += 1
+            retirement_accts_by_inst.setdefault(ev["_inst_id"], []).append(ev)
         elif acct_grp == AccountGroup.BANK:
             scope_bank_accounts_count += 1
             bank_accts_by_inst.setdefault(ev["_inst_id"], []).append(ev)
@@ -566,9 +597,10 @@ def compute_accounts_overview(
             scope_debt_accounts_count += 1
             bank_accts_by_inst.setdefault(ev["_inst_id"], []).append(ev)
 
-    # Pass 3: Surface configured 0-account broker/bank institutions (excluding market_data & empty gdrive_folder)
+    # Pass 3: Surface configured 0-account broker/retirement/bank institutions (excluding market_data & empty gdrive_folder)
     inst_ids_with_any_account = {str(acc["institution_id"]) for acc in all_accounts}
     empty_broker_inst_ids: list[str] = []
+    empty_retirement_inst_ids: list[str] = []
     empty_bank_inst_ids: list[str] = []
     if include_zero_balance:
         for inst in all_institutions:
@@ -582,66 +614,84 @@ def compute_accounts_overview(
             empty_kind = infer_empty_institution_kind(inst)
             if empty_kind == "broker" and clean_group in {"all", "brokers"}:
                 empty_broker_inst_ids.append(iid)
+            elif empty_kind == "retirement" and clean_group in {"all", "retirement"}:
+                empty_retirement_inst_ids.append(iid)
             elif empty_kind == "bank" and clean_group in {"all", "banks"}:
                 empty_bank_inst_ids.append(iid)
 
     def _strip_internal(ev: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in ev.items() if not k.startswith("_")}
 
-    # Build BrokerInstitutionGroup list
-    broker_institutions: list[dict[str, Any]] = []
-    broker_inst_ids = list(broker_accts_by_inst.keys()) + [
-        iid for iid in empty_broker_inst_ids if iid not in broker_accts_by_inst
-    ]
-    for iid in broker_inst_ids:
-        inst = inst_by_id.get(iid)
-        accts = broker_accts_by_inst.get(iid, [])
-        accts.sort(
-            key=lambda a: (
-                0 if a["excluded_from_net_worth_reason"] is None else 1,
-                -float(a["_total_usd_raw"]),
-                str(a["effective_name"]).lower(),
+    def _build_investment_institution_groups(
+        accts_by_inst: dict[str, list[dict[str, Any]]],
+        empty_inst_ids: list[str],
+        group_global_usd: float,
+        share_field: str,
+    ) -> list[dict[str, Any]]:
+        groups: list[dict[str, Any]] = []
+        inst_ids = list(accts_by_inst.keys()) + [iid for iid in empty_inst_ids if iid not in accts_by_inst]
+        for iid in inst_ids:
+            inst = inst_by_id.get(iid)
+            accts = accts_by_inst.get(iid, [])
+            accts.sort(
+                key=lambda a: (
+                    0 if a["excluded_from_net_worth_reason"] is None else 1,
+                    -float(a["_total_usd_raw"]),
+                    str(a["effective_name"]).lower(),
+                )
             )
+            inst_cash_usd = 0.0
+            inst_holdings_usd = 0.0
+            inst_holdings_count = 0
+            ccy_map: dict[str, float] = {}
+            for a in accts:
+                if a["_counts_in_nw"]:
+                    inst_holdings_count += int(a["holdings_count"])
+                    inst_cash_usd += float(a["_cash_usd_raw"])
+                    inst_holdings_usd += float(a["_holdings_usd_raw"])
+                    for ccy_code, amt in a["_local_ccy_totals"].items():
+                        ccy_map[ccy_code] = ccy_map.get(ccy_code, 0.0) + float(amt)
+            inst_total_usd = inst_holdings_usd + inst_cash_usd
+            groups.append(
+                {
+                    "institution_id": iid,
+                    "name": str(inst["name"]) if inst else iid,
+                    "connector_type": str(inst.get("connector_type") or "manual") if inst else "manual",
+                    "country_group": str(inst.get("country_group") or "GLOBAL") if inst else "GLOBAL",
+                    "last_synced_at": inst.get("last_synced_at") if inst else None,
+                    "last_sync_status": inst.get("last_sync_status") if inst else None,
+                    "is_fresh_24h": repo.is_institution_fresh(inst) if inst else False,
+                    "accounts_count": len(accts),
+                    "holdings_count": inst_holdings_count,
+                    "cash_usd": _round2(inst_cash_usd),
+                    "holdings_usd": _round2(inst_holdings_usd),
+                    "total_usd": _round2(inst_total_usd),
+                    "total_eur": _round2(to_eur(inst_total_usd)),
+                    share_field: (
+                        _round2((inst_total_usd / group_global_usd) * 100.0)
+                        if group_global_usd > 0.0
+                        else 0.0
+                    ),
+                    "currencies": {k: _round2(v) for k, v in sorted(ccy_map.items())},
+                    "accounts": [_strip_internal(a) for a in accts],
+                }
+            )
+        groups.sort(
+            key=lambda g: (0 if g["accounts_count"] > 0 else 1, -float(g["total_usd"]), str(g["name"]).lower())
         )
-        inst_cash_usd = 0.0
-        inst_holdings_usd = 0.0
-        inst_holdings_count = 0
-        ccy_map: dict[str, float] = {}
-        for a in accts:
-            if a["_counts_in_nw"]:
-                inst_holdings_count += int(a["holdings_count"])
-                inst_cash_usd += float(a["_cash_usd_raw"])
-                inst_holdings_usd += float(a["_holdings_usd_raw"])
-                for ccy_code, amt in a["_local_ccy_totals"].items():
-                    ccy_map[ccy_code] = ccy_map.get(ccy_code, 0.0) + float(amt)
-        inst_total_usd = inst_holdings_usd + inst_cash_usd
-        broker_institutions.append(
-            {
-                "institution_id": iid,
-                "name": str(inst["name"]) if inst else iid,
-                "connector_type": str(inst.get("connector_type") or "manual") if inst else "manual",
-                "country_group": str(inst.get("country_group") or "GLOBAL") if inst else "GLOBAL",
-                "last_synced_at": inst.get("last_synced_at") if inst else None,
-                "last_sync_status": inst.get("last_sync_status") if inst else None,
-                "is_fresh_24h": repo.is_institution_fresh(inst) if inst else False,
-                "accounts_count": len(accts),
-                "holdings_count": inst_holdings_count,
-                "cash_usd": _round2(inst_cash_usd),
-                "holdings_usd": _round2(inst_holdings_usd),
-                "total_usd": _round2(inst_total_usd),
-                "total_eur": _round2(to_eur(inst_total_usd)),
-                "share_of_brokers_pct": (
-                    _round2((inst_total_usd / global_brokers_usd) * 100.0)
-                    if global_brokers_usd > 0.0
-                    else 0.0
-                ),
-                "currencies": {k: _round2(v) for k, v in sorted(ccy_map.items())},
-                "accounts": [_strip_internal(a) for a in accts],
-            }
-        )
+        return groups
 
-    broker_institutions.sort(
-        key=lambda g: (0 if g["accounts_count"] > 0 else 1, -float(g["total_usd"]), str(g["name"]).lower())
+    broker_institutions = _build_investment_institution_groups(
+        broker_accts_by_inst,
+        empty_broker_inst_ids,
+        global_brokers_usd,
+        "share_of_brokers_pct",
+    )
+    retirement_institutions = _build_investment_institution_groups(
+        retirement_accts_by_inst,
+        empty_retirement_inst_ids,
+        global_retirement_usd,
+        "share_of_retirement_pct",
     )
 
     # Build BankInstitutionGroup list
@@ -662,7 +712,7 @@ def compute_accounts_overview(
         )
         inst_gross_cash_usd = 0.0
         inst_debt_usd = 0.0
-        ccy_map = {}
+        ccy_map: dict[str, float] = {}
         for a in accts:
             if not a["_counts_in_nw"]:
                 continue
@@ -718,7 +768,13 @@ def compute_accounts_overview(
     ]
 
     net_cash_usd = scope_banks_gross_cash_usd - scope_cc_debt_usd
-    accounts_count = scope_broker_accounts_count + scope_bank_accounts_count + scope_debt_accounts_count
+    scope_investable_usd = scope_brokers_usd + scope_retirement_usd
+    accounts_count = (
+        scope_broker_accounts_count
+        + scope_retirement_accounts_count
+        + scope_bank_accounts_count
+        + scope_debt_accounts_count
+    )
 
     return {
         "as_of_date": today_str,
@@ -731,6 +787,12 @@ def compute_accounts_overview(
             "brokers_eur": _round2(to_eur(scope_brokers_usd)),
             "broker_holdings_usd": _round2(scope_broker_holdings_usd),
             "broker_cash_usd": _round2(scope_broker_cash_usd),
+            "retirement_usd": _round2(scope_retirement_usd),
+            "retirement_eur": _round2(to_eur(scope_retirement_usd)),
+            "retirement_holdings_usd": _round2(scope_retirement_holdings_usd),
+            "retirement_cash_usd": _round2(scope_retirement_cash_usd),
+            "investable_usd": _round2(scope_investable_usd),
+            "investable_eur": _round2(to_eur(scope_investable_usd)),
             "banks_gross_cash_usd": _round2(scope_banks_gross_cash_usd),
             "banks_gross_cash_eur": _round2(to_eur(scope_banks_gross_cash_usd)),
             "credit_card_debt_usd": _round2(scope_cc_debt_usd),
@@ -739,14 +801,18 @@ def compute_accounts_overview(
             "net_cash_eur": _round2(to_eur(net_cash_usd)),
             "accounts_count": accounts_count,
             "broker_accounts_count": scope_broker_accounts_count,
+            "retirement_accounts_count": scope_retirement_accounts_count,
             "bank_accounts_count": scope_bank_accounts_count,
             "debt_accounts_count": scope_debt_accounts_count,
             "holdings_count": scope_holdings_count,
             "unique_tickers_count": len(scope_unique_tickers),
+            "broker_unique_tickers_count": len(scope_broker_unique_tickers),
+            "retirement_unique_tickers_count": len(scope_retirement_unique_tickers),
             "zero_balance_accounts_count": scope_zero_balance_count,
             "dedup_excluded_count": scope_dedup_excluded_count,
         },
         "broker_institutions": broker_institutions,
+        "retirement_institutions": retirement_institutions,
         "bank_institutions": bank_institutions,
         "available_institutions": available_institutions,
         "available_categories": repo.list_available_investment_categories(),

@@ -93,7 +93,10 @@ def simulate_working_years_plan(
     fx_rate = float(nw["fx_usd_per_eur"])
     warnings: list[str] = list(re_data.get("warnings") or [])
 
-    current_investable_usd = max(0.0, float(nw["totals"]["brokers_usd"]))
+    current_investable_usd = max(
+        0.0,
+        float(nw["totals"]["brokers_usd"]) + float(nw["totals"].get("retirement_usd", 0.0)),
+    )
     ef_current_usd = max(0.0, float(nw["totals"]["cash_usd"]))
     annual_spend_usd = float(pa.annual_spend_usd) + float(pa.annual_spend_eur) * fx_rate
     ef_target_usd = (annual_spend_usd / 12.0) * ef_months

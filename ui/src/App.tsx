@@ -46,6 +46,7 @@ import { useSyncSession } from './hooks/useSyncSession';
 import { errMsg } from './lib/format';
 import {
   AccountUpdateRequest,
+  AccountsGroupFilter,
   AccountsOverviewReport,
   AccumulationPlanReport,
   AllocationTargetInput,
@@ -165,6 +166,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     initialState?.accounts_overview || null,
   );
   const [accountsFocusInstitutionId, setAccountsFocusInstitutionId] = useState<string | null>(null);
+  const [accountsFocusGroup, setAccountsFocusGroup] = useState<AccountsGroupFilter>('all');
   const [accountsFocusNonce, setAccountsFocusNonce] = useState<number>(0);
   const [rebalancing, setRebalancing] = useState<RebalancingPlan | null>(initialState?.rebalancing || null);
   const [tickerCategories, setTickerCategories] = useState<TickerCategoryMapping[]>(
@@ -578,6 +580,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearSyncSession();
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
+      setAccountsFocusGroup('all');
       setRebalancing(null);
       setTickerCategories([]);
       setAvailableCategories([]);
@@ -599,6 +602,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
       if (source === 'tool_result') {
         setAccountsFocusInstitutionId(null);
+        setAccountsFocusGroup('all');
         setAccountsFocusNonce((n) => n + 1);
       }
       if (data.data_mode === 'demo' || data.data_mode === 'live') {
@@ -1017,6 +1021,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const handleSelectTab = async (tab: TabId) => {
     setAccountsFocusInstitutionId(null);
+    setAccountsFocusGroup('all');
     activeTabRef.current = tab;
     setActiveTab(tab);
     if (connected && canCallServerTools) {
@@ -1024,15 +1029,19 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     }
   };
 
-  const handleSelectInstitutionFromOverview = useCallback((institutionId: string) => {
-    setAccountsFocusInstitutionId(institutionId);
-    setAccountsFocusNonce((n) => n + 1);
-    activeTabRef.current = 'accounts';
-    setActiveTab('accounts');
-    if (connectedRef.current && serverToolsAvailableRef.current) {
-      void fetchTabStateRef.current('accounts', currencyRef.current);
-    }
-  }, []);
+  const handleSelectInstitutionFromOverview = useCallback(
+    (institutionId: string, group: AccountsGroupFilter = 'all') => {
+      setAccountsFocusInstitutionId(institutionId);
+      setAccountsFocusGroup(group);
+      setAccountsFocusNonce((n) => n + 1);
+      activeTabRef.current = 'accounts';
+      setActiveTab('accounts');
+      if (connectedRef.current && serverToolsAvailableRef.current) {
+        void fetchTabStateRef.current('accounts', currencyRef.current);
+      }
+    },
+    [],
+  );
 
   const handleUpdateAccount = useCallback(
     async (req: AccountUpdateRequest) => {
@@ -1390,6 +1399,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       planningUserEditedRef.current = false;
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
+      setAccountsFocusGroup('all');
       setRebalancing(null);
       setTlh(null);
       setTaxPlan(null);
@@ -1647,10 +1657,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             bridge={bridge}
             canEdit={connected && canCallServerTools}
             focusInstitutionId={accountsFocusInstitutionId}
+            focusGroup={accountsFocusGroup}
             focusNonce={accountsFocusNonce}
             tickerCategories={tickerCategories}
             availableCategories={availableCategories}
-            onClearFocusInstitution={() => setAccountsFocusInstitutionId(null)}
+            onClearFocusInstitution={() => {
+              setAccountsFocusInstitutionId(null);
+              setAccountsFocusGroup('all');
+            }}
             onUpdateAccount={handleUpdateAccount}
             onSetTickerCategory={handleSetTickerCategory}
             onImportTickerCategories={handleImportTickerCategories}

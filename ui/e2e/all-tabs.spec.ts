@@ -59,7 +59,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     expect(pullState.toolCalls.some((t) => t.name === 'open_financial_dashboard')).toBe(false);
   });
 
-  test('2. Overview tab renders 6 KPIs, 2 Recharts SVGs, USD/EUR toggle, and Discuss in Chat spy', async ({
+  test('2. Overview tab renders 7 KPIs, 2 Recharts SVGs, USD/EUR toggle, and Discuss in Chat spy', async ({
     page,
   }) => {
     const { frame, getState, clearEvents } = await mountDashboard(page);
@@ -68,7 +68,8 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const panel = frame.locator('#fp-panel-overview');
     for (const kpiTitle of [
       'Total Net Worth',
-      'Brokers & Pensions',
+      'Brokers',
+      'Retirement',
       'Cash & Banks',
       'Primary Residence Equity',
       'Rental RE Equity',
@@ -76,6 +77,9 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     ]) {
       await expect(panel.locator('.fp-card-title', { hasText: kpiTitle }).first()).toBeVisible();
     }
+    const legend = panel.getByRole('list', { name: 'Asset Mix legend' });
+    await expect(legend).toContainText('Brokers');
+    await expect(legend).toContainText('Retirement');
 
     await expect(panel).toContainText('$1,833,488');
     await expect(panel).toContainText('€1,608,323');
@@ -519,7 +523,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(backupSection).toContainText('e2e_snap.zip');
     await backupSection.getByRole('button', { name: 'Inspect' }).first().click();
     const preview = backupSection.getByLabel('Backup Inspection Preview');
-    await expect(preview).toContainText('Schema v7 (Current)');
+    await expect(preview).toContainText('Schema v8 (Current)');
     await expect(preview).toContainText('Keys Required on This Computer');
     // Execute connections_only import round-trip inside Demo Mode
     await preview.getByLabel('Import Mode').selectOption('connections_only');
@@ -1107,30 +1111,36 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const { frame, getState, clearEvents, setTheme } = await mountDashboard(page);
     await assertTabHealthy(frame, 'overview');
 
-    // Overview renders clickable Accounts by Institution summary card; clicking Demo Global Broker jumps to Accounts filtered to demo_ibkr
+    // Overview renders clickable Accounts by Institution summary card; clicking Demo Global Broker under Brokers jumps to Accounts filtered to demo_ibkr + Brokers
     const overviewPanel = frame.locator('#fp-panel-overview');
     const instSummary = overviewPanel.getByRole('region', { name: 'Accounts by Institution' });
     await expect(instSummary).toBeVisible();
-    await instSummary.getByRole('button', { name: /Demo Global Broker/i }).click();
+    await expect(instSummary.getByRole('group', { name: 'Retirement institutions' })).toContainText('Demo Global Broker');
+    await instSummary
+      .getByRole('group', { name: 'Broker institutions' })
+      .getByRole('button', { name: /Demo Global Broker/i })
+      .click();
 
     await assertTabHealthy(frame, 'accounts');
     const panel = frame.locator('#fp-panel-accounts');
     const instSelect = panel.getByLabel('Filter by Institution');
     await expect(instSelect).toHaveValue('demo_ibkr');
     await expect(panel).toContainText('Demo Taxable Brokerage');
-    await expect(panel).toContainText('Demo Roth IRA');
+    await expect(panel).not.toContainText('Demo Roth IRA');
     await expect(panel).toContainText('VOO');
     await expect(panel).not.toContainText('Demo US Checking');
 
-    // Clear institution filter -> all 4 brokers and per-bank tables visible
+    // Switch group filter to All -> Demo Roth IRA appears alongside Demo Taxable Brokerage
+    await panel.getByRole('group', { name: /Account Group Filter/i }).getByRole('button', { name: 'All' }).click();
+    await expect(panel).toContainText('Demo Roth IRA');
+
+    // Clear institution filter -> Brokers, Retirement, and Banks & Cash sections all visible
     await instSelect.selectOption('');
-    for (const brokerName of [
-      'Demo Global Broker',
-      'Demo US Brokerage',
-      'Demo Retail Broker',
-      'Demo Euro Bank & Pension',
-    ]) {
-      await expect(panel.getByRole('region', { name: 'Brokers and Pensions' })).toContainText(brokerName);
+    for (const brokerName of ['Demo Global Broker', 'Demo US Brokerage', 'Demo Retail Broker']) {
+      await expect(panel.getByRole('region', { name: 'Brokers' })).toContainText(brokerName);
+    }
+    for (const retirementName of ['Demo Global Broker', 'Demo US Brokerage', 'Demo Euro Bank & Pension']) {
+      await expect(panel.getByRole('region', { name: 'Retirement' })).toContainText(retirementName);
     }
     const banksSection = panel.getByRole('region', { name: 'Banks and Cash' });
     await expect(banksSection).toContainText('Demo US Bank & Credit Card');
@@ -1228,6 +1238,6 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       .toEqual({ ctx: 1, msgs: 1 });
     const state = await getState();
     expect(state.modelContexts[0].text).toContain('Accounts & Holdings Overview');
-    expect(state.messages[0].text).toContain('per-broker holdings');
+    expect(state.messages[0].text).toContain('per-broker and retirement holdings');
   });
 });
