@@ -1943,4 +1943,204 @@ describe('SpendingTab', () => {
       });
     });
   });
+
+  it('shows inline Property selector in Triage for Property Expense, passes property_id on Save Rule / Only These / Regex prefill, and displays excluded rental cash flows', async () => {
+    const callServerTool = vi.fn(async () => ({ status: 'ok' }));
+    const onRefresh = vi.fn(async () => {});
+    const fixture: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      summary: {
+        ...SAMPLE_SPENDING.summary,
+        rental_cashflow_excluded_count: 3,
+        rental_expenses_excluded_usd: 5200,
+        rental_expenses_excluded_eur: 4561.4,
+        rental_income_excluded_usd: 2400,
+        rental_income_excluded_eur: 2105.26,
+      },
+      available_properties: [
+        { id: 'prop_oak', name: '123 Oak St Rental', property_role: 'managed_rental' },
+        { id: 'prop_home', name: 'Main Residence', property_role: 'primary_residence' },
+      ],
+      uncategorized_summary: {
+        total_usd: 3600,
+        total_eur: 3157.89,
+        share_pct: 50.0,
+        tx_count: 2,
+        group_count: 2,
+        total_spend_tx_count: 4,
+        categorized_tx_count: 2,
+        categorized_pct: 50.0,
+      },
+      uncategorized_groups: [
+        {
+          group_key: 'demo mortgage ach',
+          display_name: 'Demo Mortgage ACH',
+          sample_merchant: 'Demo Mortgage ACH',
+          sample_description: 'Demo Mortgage ACH',
+          suggested_pattern: 'Demo Mortgage ACH',
+          tx_count: 1,
+          total_usd: 1800,
+          total_eur: 1578.95,
+          share_of_uncategorized_pct: 50.0,
+          latest_date: '2026-04-20',
+          currencies: ['USD'],
+          accounts: ['Demo US Checking'],
+          tx_ids: [501],
+          tx_ids_truncated: false,
+        },
+        {
+          group_key: 'demo hoa pmt',
+          display_name: 'Demo HOA PMT',
+          sample_merchant: 'Demo HOA PMT',
+          sample_description: 'Demo HOA PMT',
+          suggested_pattern: 'Demo HOA PMT',
+          tx_count: 1,
+          total_usd: 300,
+          total_eur: 263.16,
+          share_of_uncategorized_pct: 8.3,
+          latest_date: '2026-04-21',
+          currencies: ['USD'],
+          accounts: ['Demo US Checking'],
+          tx_ids: [502],
+          tx_ids_truncated: false,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <SpendingTab
+        spending={fixture}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 1. Excluded rental cash flows subtitle appears on the Internal & FX Transfers Excluded KPI card (USD & EUR)
+    expect(screen.getByText(/\+3 rental cash flows \(\$5,200 out, \$2,400 in\) • Real Estate tab/i)).toBeInTheDocument();
+    rerender(
+      <SpendingTab
+        spending={fixture}
+        currency="EUR"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+    expect(screen.getByText(/\+3 rental cash flows \(€4,561 out, €2,105 in\) • Real Estate tab/i)).toBeInTheDocument();
+    rerender(
+      <SpendingTab
+        spending={fixture}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 2. Selecting Property Expense reveals inline Triage Property dropdown with Rental/Primary labels
+    expect(screen.queryByLabelText('Triage property for Demo Mortgage ACH')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Triage category for Demo Mortgage ACH'), {
+      target: { value: 'Housing' },
+    });
+    fireEvent.change(screen.getByLabelText('Triage type for Demo Mortgage ACH'), {
+      target: { value: 'property_expense' },
+    });
+    const triageProp = screen.getByLabelText('Triage property for Demo Mortgage ACH') as HTMLSelectElement;
+    expect(triageProp).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '123 Oak St Rental (Rental)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Main Residence (Primary)' })).toBeInTheDocument();
+    fireEvent.change(triageProp, { target: { value: 'prop_oak' } });
+
+    // 3. Clicking Regex carries selected property_id down into the Rule Editor
+    fireEvent.click(screen.getByRole('button', { name: 'Edit regex for Demo Mortgage ACH' }));
+    expect((screen.getByLabelText('Rule Property') as HTMLSelectElement).value).toBe('prop_oak');
+
+    // 4. Clicking Save Rule in Triage passes property_id to app_update_category_rule
+    fireEvent.click(screen.getByRole('button', { name: 'Save Rule for Demo Mortgage ACH' }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        pattern: 'Demo Mortgage ACH',
+        category: 'Housing',
+        tx_type: 'property_expense',
+        property_id: 'prop_oak',
+      });
+    });
+
+    // 5. Switching txType away from property_expense hides & clears propertyId, and Only These forwards property_id when set
+    fireEvent.change(screen.getByLabelText('Triage category for Demo HOA PMT'), {
+      target: { value: 'Housing' },
+    });
+    fireEvent.change(screen.getByLabelText('Triage type for Demo HOA PMT'), {
+      target: { value: 'property_expense' },
+    });
+    fireEvent.change(screen.getByLabelText('Triage property for Demo HOA PMT'), {
+      target: { value: 'prop_oak' },
+    });
+    fireEvent.change(screen.getByLabelText('Triage type for Demo HOA PMT'), {
+      target: { value: '' },
+    });
+    expect(screen.queryByLabelText('Triage property for Demo HOA PMT')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Triage type for Demo HOA PMT'), {
+      target: { value: 'property_expense' },
+    });
+    expect((screen.getByLabelText('Triage property for Demo HOA PMT') as HTMLSelectElement).value).toBe('');
+    fireEvent.change(screen.getByLabelText('Triage property for Demo HOA PMT'), {
+      target: { value: 'prop_oak' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Categorize only these for Demo HOA PMT' }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_categorize_transactions', {
+        transaction_ids: [502],
+        category: 'Housing',
+        tx_type: 'property_expense',
+        property_id: 'prop_oak',
+        lock: true,
+      });
+    });
+  });
+
+  it('marks rental transactions excluded from burn and reports the exclusion in the chat context', async () => {
+    const bridge = makeBridge();
+    const fixture: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      summary: {
+        ...SAMPLE_SPENDING.summary,
+        rental_cashflow_excluded_count: 2,
+        rental_expenses_excluded_usd: 1800,
+        rental_income_excluded_usd: 2400,
+      },
+      transactions: SAMPLE_SPENDING.transactions.map((tx, i) => ({ ...tx, is_rental_excluded: i === 0 })),
+    };
+    const renderTab = (spending: SpendingAnalysisReport) => (
+      <SpendingTab
+        spending={spending}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={bridge}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />
+    );
+    const { rerender } = render(renderTab(fixture));
+
+    expect(screen.getAllByText('Rental (Excluded)')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Spending in Chat/i }));
+    await waitFor(() => expect(bridge.sendMessage).toHaveBeenCalledTimes(1));
+    expect(bridge.updateModelContext).toHaveBeenLastCalledWith(
+      expect.stringContaining('Rental Cash Flows Excluded: 2 ($1,800 out, $2,400 in)'),
+    );
+
+    rerender(renderTab(SAMPLE_SPENDING));
+    expect(screen.queryByText('Rental (Excluded)')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Spending in Chat/i }));
+    await waitFor(() => expect(bridge.sendMessage).toHaveBeenCalledTimes(2));
+    expect(bridge.updateModelContext).toHaveBeenLastCalledWith(
+      expect.not.stringContaining('Rental Cash Flows Excluded'),
+    );
+  });
 });

@@ -2463,3 +2463,404 @@ async def test_spending_property_id_tagging_via_rules_and_manual_override(tmp_pa
                 "lock": True,
             },
         )
+
+
+def test_rental_property_cashflows_excluded_from_personal_burn_while_primary_residence_kept(
+    tmp_path: Path,
+) -> None:
+    """Rental-linked property_expense & rent are excluded from personal burn/income while Primary Residence stays included and Real Estate reconciliation remains active."""
+    from financial_planner.engines.real_estate import get_real_estate_summary
+
+    repo = LedgerRepository(tmp_path / "rental_isolation.db")
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {"id": "bank_us", "name": "Demo US Bank", "connector_type": "manual", "country_group": "US"}
+    )
+    repo.upsert_account(
+        {
+            "id": "chk_us",
+            "institution_id": "bank_us",
+            "name": "Demo US Checking",
+            "account_type": "checking",
+            "currency": "USD",
+            "cash_balance_local": 20000.0,
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "r_managed",
+            "name": "Demo Managed Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 300000.0,
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "r_self",
+            "name": "Demo Self Rental",
+            "property_role": "self_managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 250000.0,
+        }
+    )
+    repo.upsert_property(
+        {
+            "id": "p_primary",
+            "name": "Demo Primary Home",
+            "property_role": "primary_residence",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 500000.0,
+        }
+    )
+    repo.upsert_property_ledger_entry(
+        {
+            "property_id": "r_managed",
+            "entry_type": "mortgage_payment",
+            "entry_date": "2026-04-01",
+            "period_month": "2026-04",
+            "amount_total": 1800.0,
+            "principal_amount": 500.0,
+            "interest_amount": 1000.0,
+            "escrow_amount": 300.0,
+            "currency": "USD",
+            "source": "mortgage_pdf",
+        }
+    )
+
+    # Personal living spend + salary
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_us",
+            "external_tx_id": "groc_1",
+            "booking_date": "2026-04-05",
+            "amount_local": -100.0,
+            "currency": "USD",
+            "merchant": "Whole Foods Market",
+            "category": "Groceries",
+            "tx_type": "spend",
+            "source": "test",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_us",
+            "external_tx_id": "sal_1",
+            "booking_date": "2026-04-01",
+            "amount_local": 5000.0,
+            "currency": "USD",
+            "merchant": "Acme Payroll",
+            "category": "Salary",
+            "tx_type": "income",
+            "source": "test",
+        }
+    )
+    # Rental-linked mortgage outflow & rental inflow -> MUST be excluded from personal burn & income
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_us",
+            "external_tx_id": "rental_mtg_1",
+            "booking_date": "2026-04-02",
+            "amount_local": -1800.0,
+            "currency": "USD",
+            "merchant": "Demo Mortgage Servicer ACH",
+            "category": "Housing",
+            "tx_type": "property_expense",
+            "property_id": "r_managed",
+            "category_locked": True,
+            "source": "test",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_us",
+            "external_tx_id": "rental_rent_1",
+            "booking_date": "2026-04-03",
+            "amount_local": 2400.0,
+            "currency": "USD",
+            "merchant": "Tenant Rent Deposit",
+            "category": "Rental Income",
+            "tx_type": "rent",
+            "property_id": "r_self",
+            "category_locked": True,
+            "source": "test",
+        }
+    )
+    # Primary-residence property_expense & unlinked property_expense -> MUST remain in personal living burn
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_us",
+            "external_tx_id": "primary_mtg_1",
+            "booking_date": "2026-04-04",
+            "amount_local": -1500.0,
+            "currency": "USD",
+            "merchant": "Primary Home Mortgage",
+            "category": "Housing",
+            "tx_type": "property_expense",
+            "property_id": "p_primary",
+            "category_locked": True,
+            "source": "test",
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_us",
+            "external_tx_id": "unlinked_prop_1",
+            "booking_date": "2026-04-06",
+            "amount_local": -200.0,
+            "currency": "USD",
+            "merchant": "Misc Home Repair",
+            "category": "Home Improvement",
+            "tx_type": "property_expense",
+            "property_id": None,
+            "category_locked": True,
+            "source": "test",
+        }
+    )
+
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30", currency="USD")
+    s = report["summary"]
+    assert s["total_spend_usd"] == pytest.approx(1800.0)  # 100 + 1500 + 200
+    assert s["total_income_usd"] == pytest.approx(5000.0)
+    assert s["rental_cashflow_excluded_count"] == 2
+    assert s["rental_expenses_excluded_usd"] == pytest.approx(1800.0)
+    assert s["rental_income_excluded_usd"] == pytest.approx(2400.0)
+    assert s["rental_expenses_excluded_eur"] == pytest.approx(1800.0 / 1.10, abs=0.02)
+    assert s["rental_income_excluded_eur"] == pytest.approx(2400.0 / 1.10, abs=0.02)
+    # Rental transactions still appear in the transaction table with property_id
+    tx_by_merch = {t["merchant"]: t for t in report["transactions"]}
+    assert tx_by_merch["Demo Mortgage Servicer ACH"]["property_id"] == "r_managed"
+    assert tx_by_merch["Tenant Rent Deposit"]["property_id"] == "r_self"
+
+    # Real Estate bank reconciliation still consumes the rental-linked bank mortgage payment
+    re_summary = get_real_estate_summary(repo, property_id="r_managed", period="ALL")
+    managed_prop = re_summary["rentals"][0]
+    assert managed_prop["bank_reconciliation"] is not None
+    assert managed_prop["bank_reconciliation"]["bank_expense_outflows_usd"] == pytest.approx(1800.0)
+    assert managed_prop["bank_reconciliation"]["reconciled"] is True
+
+    # Deactivating/selling a rental property MUST still keep its historical cash flows out of personal burn
+    # while hiding it from active available_properties
+    repo.upsert_property(
+        {
+            "id": "r_managed",
+            "name": "Demo Managed Rental",
+            "property_role": "managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 300000.0,
+            "active": False,
+        }
+    )
+    report_after_sale = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30", currency="USD")
+    assert report_after_sale["summary"]["total_spend_usd"] == pytest.approx(1800.0)
+    assert report_after_sale["summary"]["rental_cashflow_excluded_count"] == 2
+    assert all(p["id"] != "r_managed" for p in report_after_sale["available_properties"])
+
+
+def test_cross_currency_fx_pairing_5d_window_vs_same_currency_3d_window(tmp_path: Path) -> None:
+    """Cross-currency FX transfers pair within ±5 days (rejecting 6d), while same-currency stays ±3 days (rejecting 4d)."""
+    repo = LedgerRepository(tmp_path / "fx_window.db")
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {"id": "bank_us", "name": "Demo US Bank", "connector_type": "manual", "country_group": "US"}
+    )
+    repo.upsert_institution(
+        {"id": "bank_eu", "name": "Demo EU Bank", "connector_type": "manual", "country_group": "ES"}
+    )
+    repo.upsert_account(
+        {"id": "chk_us_1", "institution_id": "bank_us", "name": "US Bank A", "account_type": "checking", "currency": "USD"}
+    )
+    repo.upsert_account(
+        {"id": "chk_us_2", "institution_id": "bank_us", "name": "US Bank B", "account_type": "checking", "currency": "USD"}
+    )
+    repo.upsert_account(
+        {"id": "chk_eu_1", "institution_id": "bank_eu", "name": "EU Bank A", "account_type": "checking", "currency": "EUR"}
+    )
+
+    # 1. Cross-currency FX 5 days apart -> MUST pair
+    repo.upsert_transaction(
+        {"account_id": "chk_us_1", "external_tx_id": "fx5_out", "booking_date": "2026-04-01", "amount_local": -1100.0, "currency": "USD", "merchant": "To EUR", "source": "test"}
+    )
+    repo.upsert_transaction(
+        {"account_id": "chk_eu_1", "external_tx_id": "fx5_in", "booking_date": "2026-04-06", "amount_local": 1000.0, "currency": "EUR", "merchant": "From USD", "source": "test"}
+    )
+    # 2. Cross-currency FX 6 days apart -> MUST NOT pair
+    repo.upsert_transaction(
+        {"account_id": "chk_us_1", "external_tx_id": "fx6_out", "booking_date": "2026-04-10", "amount_local": -550.0, "currency": "USD", "merchant": "To EUR", "source": "test"}
+    )
+    repo.upsert_transaction(
+        {"account_id": "chk_eu_1", "external_tx_id": "fx6_in", "booking_date": "2026-04-16", "amount_local": 500.0, "currency": "EUR", "merchant": "From USD", "source": "test"}
+    )
+    # 3. Same-currency 4 days apart -> MUST NOT pair (stays strictly ±3 days)
+    repo.upsert_transaction(
+        {"account_id": "chk_us_1", "external_tx_id": "same4_out", "booking_date": "2026-04-20", "amount_local": -300.0, "currency": "USD", "merchant": "ACH Transfer", "source": "test"}
+    )
+    repo.upsert_transaction(
+        {"account_id": "chk_us_2", "external_tx_id": "same4_in", "booking_date": "2026-04-24", "amount_local": 300.0, "currency": "USD", "merchant": "ACH Deposit", "source": "test"}
+    )
+
+    stats = apply_categorization_and_dedup(repo, start_date="2026-04-01", end_date="2026-04-30")
+    assert stats["transfers_paired"] == 1
+    txs = {t["external_tx_id"]: t for t in repo.list_transactions()}
+    assert int(txs["fx5_out"]["is_internal_transfer"]) == 1
+    assert int(txs["fx5_in"]["is_internal_transfer"]) == 1
+    assert int(txs["fx6_out"]["is_internal_transfer"]) == 0
+    assert int(txs["fx6_in"]["is_internal_transfer"]) == 0
+    assert int(txs["same4_out"]["is_internal_transfer"]) == 0
+    assert int(txs["same4_in"]["is_internal_transfer"]) == 0
+
+
+def test_short_fx_phrase_suggested_pattern_in_triage(tmp_path: Path) -> None:
+    """Compact FX labels ('To EUR', 'USD to EUR') get safe word-boundary auto-rule patterns while generic short stopwords ('To Co') stay empty."""
+    import re
+
+    repo = LedgerRepository(tmp_path / "fx_triage.db")
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {"id": "bank_us", "name": "Demo US Bank", "connector_type": "manual", "country_group": "US"}
+    )
+    repo.upsert_account(
+        {"id": "chk_us", "institution_id": "bank_us", "name": "US Bank", "account_type": "checking", "currency": "USD"}
+    )
+    repo.upsert_transaction(
+        {"account_id": "chk_us", "external_tx_id": "fx_1", "booking_date": "2026-04-05", "amount_local": -1200.0, "currency": "USD", "merchant": "To EUR", "description": "To EUR", "source": "test"}
+    )
+    repo.upsert_transaction(
+        {"account_id": "chk_us", "external_tx_id": "short_1", "booking_date": "2026-04-06", "amount_local": -40.0, "currency": "USD", "merchant": "To Co", "description": "To Co", "source": "test"}
+    )
+
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30", currency="USD")
+    by_key = {g["group_key"]: g for g in report["uncategorized_groups"]}
+    fx_pat = by_key["to eur"]["suggested_pattern"]
+    assert fx_pat != ""
+    compiled = re.compile(fx_pat, re.IGNORECASE)
+    assert compiled.search("To EUR")
+    assert compiled.search("To EUR To EUR")
+    assert not compiled.search("Transfer into Europe")
+    assert not compiled.search("tomato euro")
+    assert by_key["to co"]["suggested_pattern"] == ""
+
+
+def _make_rental_fx_repo(db_path: Path) -> LedgerRepository:
+    """Build a USD + EUR checking ledger at a flat 1.10 EUR/USD rate with one self-managed rental."""
+    repo = LedgerRepository(db_path)
+    repo.upsert_fx_rate("2024-01-01", "EUR", "USD", 1.10, "test")
+    for inst_id, country in (("bank_us", "US"), ("bank_eu", "ES")):
+        repo.upsert_institution(
+            {"id": inst_id, "name": f"Demo {country} Bank", "connector_type": "manual", "country_group": country}
+        )
+    for acc_id, inst_id, ccy in (("chk_us", "bank_us", "USD"), ("chk_eu", "bank_eu", "EUR")):
+        repo.upsert_account(
+            {"id": acc_id, "institution_id": inst_id, "name": f"Demo {ccy}", "account_type": "checking", "currency": ccy}
+        )
+    repo.upsert_property(
+        {
+            "id": "r_self",
+            "name": "Demo Self Rental",
+            "property_role": "self_managed_rental",
+            "country": "US",
+            "currency": "USD",
+            "estimated_value": 250000.0,
+        }
+    )
+    return repo
+
+
+def test_fx_pairing_prefers_3d_counterpart_over_closer_rate_in_extended_window(tmp_path: Path) -> None:
+    """Weekly FX transfers keep their nearby counterpart even if a leg 5 days away has a closer implied rate."""
+    repo = _make_rental_fx_repo(tmp_path / "fx_tiers.db")
+    for account_id, ext_id, booked, amount, ccy in (
+        ("chk_us", "out1", "2026-04-01", -1100.0, "USD"),
+        ("chk_eu", "in1", "2026-04-03", 995.0, "EUR"),
+        ("chk_us", "out2", "2026-04-08", -1095.0, "USD"),
+        ("chk_eu", "in2", "2026-04-10", 990.0, "EUR"),
+    ):
+        repo.upsert_transaction(
+            {
+                "account_id": account_id,
+                "external_tx_id": ext_id,
+                "booking_date": booked,
+                "amount_local": amount,
+                "currency": ccy,
+                "merchant": "Demo FX",
+                "tx_type": "income" if amount > 0 else "spend",
+                "source": "test",
+            }
+        )
+
+    assert apply_categorization_and_dedup(repo)["transfers_paired"] == 2
+    txs = repo.list_transactions()
+    ext_by_id = {t["id"]: t["external_tx_id"] for t in txs}
+    pairs = {t["external_tx_id"]: ext_by_id.get(t["transfer_pair_tx_id"]) for t in txs}
+    assert pairs == {"out1": "in1", "in1": "out1", "out2": "in2", "in2": "out2"}
+
+
+@pytest.mark.parametrize(
+    ("tx_type", "amount"),
+    [("property_expense", 150.0), ("rent", -150.0)],
+)
+def test_rental_reversals_do_not_stretch_personal_burn_window(
+    tmp_path: Path, tx_type: str, amount: float
+) -> None:
+    """Rental refunds and returned rent are excluded too, so an old one never dilutes monthly burn on ALL."""
+    repo = _make_rental_fx_repo(tmp_path / "rental_reversal.db")
+    for month in ("01", "02", "03"):
+        repo.upsert_transaction(
+            {
+                "account_id": "chk_us",
+                "external_tx_id": f"groc_{month}",
+                "booking_date": f"2026-{month}-15",
+                "amount_local": -3000.0,
+                "currency": "USD",
+                "merchant": "Demo Grocer",
+                "category": "Groceries",
+                "tx_type": "spend",
+                "source": "test",
+            }
+        )
+    baseline = analyze_spending(repo)
+    repo.upsert_transaction(
+        {
+            "account_id": "chk_us",
+            "external_tx_id": "reversal",
+            "booking_date": "2024-03-10",
+            "amount_local": amount,
+            "currency": "USD",
+            "merchant": "Demo Rental Reversal",
+            "category": "Housing",
+            "tx_type": tx_type,
+            "property_id": "r_self",
+            "category_locked": True,
+            "source": "test",
+        }
+    )
+
+    report = analyze_spending(repo)
+    assert report["months_covered"] == baseline["months_covered"]
+    assert report["start_date"] == baseline["start_date"]
+    assert report["monthly_trend"] == baseline["monthly_trend"]
+    assert report["summary"]["monthly_burn_usd"] == baseline["summary"]["monthly_burn_usd"]
+    assert report["summary"]["rental_cashflow_excluded_count"] == 1
+    # Totals stay gross like Real Estate bank_reconciliation: reversals are never added to or netted from them
+    assert report["summary"]["rental_expenses_excluded_usd"] == 0.0
+    assert report["summary"]["rental_income_excluded_usd"] == 0.0
+
+    flags = {t["merchant"]: t["is_rental_excluded"] for t in report["transactions"]}
+    assert flags == {"Demo Rental Reversal": True, "Demo Grocer": False}
+
+
+@pytest.mark.parametrize("label", ["USD -> EUR", "USD > EUR", "USD.EUR", "USD → EUR", "USD/EUR", "From USD to EUR"])
+def test_fx_label_separators_get_suggested_pattern(label: str) -> None:
+    """Arrow, dot, and slash FX labels get a word-boundary pattern that doesn't match longer words."""
+    import re
+
+    from financial_planner.engines.spending import _build_group_suggested_pattern
+
+    pattern = _build_group_suggested_pattern([{"merchant": label, "description": ""}], label)
+    assert pattern
+    assert re.search(pattern, label, re.IGNORECASE)
+    assert not re.search(pattern, "USDC EUROPE", re.IGNORECASE)

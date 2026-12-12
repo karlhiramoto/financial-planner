@@ -31,6 +31,7 @@ description: >-
   - Present **Monthly Burn Rate** (in both USD and EUR), **Monthly Income**, **Net Savings**, and **Savings Rate %** (clearly noting when income is absent).
 - **Transfer & FX Deduplication Hygiene:**
   - Highlight how many **internal transfers, credit-card bill payoffs, and cross-currency FX wires** were automatically excluded (`internal_transfers_excluded_count` and volume) so true living spend is never double-counted.
+  - If `rental_cashflow_excluded_count > 0`, say that rental-linked `property_expense` and `rent` transactions are left out of burn, income, and savings rate (`rental_expenses_excluded_usd/eur`, `rental_income_excluded_usd/eur`) and are covered on the **Real Estate** tab.
 - **Top Categories, Currency Split & Recurring Bills:**
   - Break down top spending categories (total, monthly average, share %) and USD vs. EUR currency exposure.
   - List detected **recurring monthly and annual subscriptions/bills** with their annualized cost.
