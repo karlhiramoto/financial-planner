@@ -213,6 +213,291 @@ def test_golden_vector_5_appfolio_and_propertyware_checksum_and_pdf_upsert(
         monkeypatch.setattr(mortgage_tax_pdf, "MAX_PDF_BYTES", 50)
 
 
+def test_appfolio_cash_summary_and_transactions_ledger_layouts() -> None:
+    """AppFolio Property Cash Summary + Transactions ledger handles multi-receipt rent, wrapped rows, and date ranges."""
+    # 1. Modern AppFolio layout: Property Cash Summary + split Rent Income receipts + wrapped expense rows
+    modern_text = """
+    Demo PM Group LLC
+    Owner Statement
+    Nov 10, 2026 - Dec 09, 2026
+    789 Demo Pine St, Unit 101, Austin, TX 78701
+    Property Cash Summary
+    Beginning Balance 0.00
+    Cash In 1,800.00
+    Cash Out -274.00
+    Owner Disbursements -1,526.00
+    Ending Cash Balance 0.00
+    Transactions
+    Date Payee / Payer Type Reference Description Cash In Cash Out Balance
+    Beginning Cash Balance as of 11/10/2026 0.00
+    Demo HVAC Services CFDE- HVAC (Heat, Ventilation, Air) - System
+    11/21/2026 eCheck 100.00 -100.00
+    LLC DB50 Tune-Up
+    11/21/2026 Demo Dispatch eCheck 1ADB-4D00 Dispatch - Supervisor - Tune-up 30.00 -130.00
+    12/01/2026 Tenant A Receipt Rent Income 600.00 470.00
+    12/01/2026 Tenant A Receipt Rent Income 600.00 1,070.00
+    12/01/2026 Tenant A Receipt Rent Income 600.00 1,670.00
+    Demo PM Group Management fees - Management fees for 12/
+    12/09/2026 Check 50441 144.00 1,526.00
+    LLC 2026
+    12/09/2026 Demo Owner eCheck 2FA9-D0F7 Owner Distribution - Owner payment 1,526.00 0.00
+    Ending Cash Balance 0.00
+    """
+    parsed_modern = parse_appfolio_owner_text(modern_text, filename="Owner_Packet.pdf", parser_hint="appfolio_pdf")
+    assert parsed_modern is not None
+    s = parsed_modern[1]
+    assert s["month"] == "2026-12"
+    assert s["beginning_reserve"] == pytest.approx(0.0)
+    assert s["gross_rent"] == pytest.approx(1800.0)
+    assert s["management_fee"] == pytest.approx(144.0)
+    assert s["repairs_maintenance"] == pytest.approx(130.0)
+    assert s["owner_draw"] == pytest.approx(1526.0)
+    assert s["ending_reserve"] == pytest.approx(0.0)
+    assert s["checksum_verified"] is True
+
+    # 2. Legacy AppFolio layout: no Cash In/Out summary, wrapped Beginning Cash Balance date, day-first Period range
+    legacy_text = """
+    Demo PM Group LLC
+    Period:12 Jul 2020-14 Aug 2020
+    Owner Statement
+    Properties: 789 Demo Pine St, Unit 101
+    Date Payee / Payer Type Reference Description Income Expense Balance
+    Beginning Cash Balance as of 07/12/
+    1,200.00
+    2020
+    07/12/2020 Demo PM Group Check 45115 Management fees - Management fees for 07/2020 96.00 1,104.00
+    07/12/2020 Demo Owner eCheck C900-8E0C Owner Distribution - Owner payment 1,104.00 0.00
+    08/01/2020 Tenant A Receipt Rent Income 1,200.00 1,200.00
+    08/14/2020 Demo PM Group Check 45283 Management fees - Management fees for 08/2020 96.00 1,104.00
+    08/14/2020 Demo Owner eCheck 4E1D-F0AE Owner Distribution - Owner payment 1,104.00 0.00
+    Ending Cash Balance 0.00
+    """
+    parsed_legacy = parse_appfolio_owner_text(legacy_text, filename="Jul_12_2020_to_Aug_14_2020.pdf", parser_hint="appfolio_pdf")
+    assert parsed_legacy is not None
+    sl = parsed_legacy[1]
+    assert sl["month"] == "2020-08"
+    assert sl["beginning_reserve"] == pytest.approx(1200.0)
+    assert sl["gross_rent"] == pytest.approx(1200.0)
+    assert sl["management_fee"] == pytest.approx(192.0)
+    assert sl["owner_draw"] == pytest.approx(2208.0)
+    assert sl["ending_reserve"] == pytest.approx(0.0)
+    assert sl["checksum_verified"] is True
+
+    # 3. Mismatched Property Cash Summary flags checksum_verified=False
+    bad_summary_text = modern_text.replace("Ending Cash Balance 0.00", "Ending Cash Balance 50.00")
+    parsed_bad = parse_appfolio_owner_text(bad_summary_text, filename="bad_summary.pdf", parser_hint="appfolio_pdf")
+    assert parsed_bad is not None
+    assert parsed_bad[1]["checksum_verified"] is False
+    assert parsed_bad[1]["checksum_discrepancy"] == pytest.approx(-50.0)
+
+    # 4. Parenthesized accounting negatives in Property Cash Summary + Owner Contribution in Transactions
+    paren_text = """
+    Demo PM Group LLC
+    Owner Statement
+    Nov 10, 2026 - Dec 09, 2026
+    789 Demo Pine St, Unit 101, Austin, TX 78701
+    Property Cash Summary
+    Beginning Balance 0.00
+    Cash In 2,300.00
+    Cash Out ($274.00)
+    Owner Disbursements (1,526.00)
+    Ending Cash Balance 500.00
+    Transactions
+    Date Payee / Payer Type Reference Description Cash In Cash Out Balance
+    Beginning Cash Balance as of 11/10/2026 0.00
+    11/15/2026 Demo Owner eCheck 1111 Owner Contribution 500.00 500.00
+    12/01/2026 Tenant A Receipt Rent Income 1,800.00 2,300.00
+    12/09/2026 Demo PM Group Check 50441 Management fees 144.00 2,156.00
+    12/09/2026 Demo Vendor Check 50442 Repairs 130.00 2,026.00
+    12/09/2026 Demo Owner eCheck 2FA9 Owner Distribution 1,526.00 500.00
+    Ending Cash Balance 500.00
+    """
+    parsed_paren = parse_appfolio_owner_text(paren_text, filename="paren.pdf", parser_hint="appfolio_pdf")
+    assert parsed_paren is not None
+    sp = parsed_paren[1]
+    assert sp["owner_contribution"] == pytest.approx(500.0)
+    assert sp["gross_rent"] == pytest.approx(1800.0)
+    assert sp["management_fee"] == pytest.approx(144.0)
+    assert sp["repairs_maintenance"] == pytest.approx(130.0)
+    assert sp["owner_draw"] == pytest.approx(1526.0)
+    assert sp["checksum_verified"] is True
+
+    # 5. Propertyware detail-line isolation + body date-range non-hijacking
+    pw_with_tx = (
+        "Propertyware Owner Statement Detail\n"
+        "Period: May 2026\n"
+        "Portfolio: Demo Sunbelt Single-Family Rental\n"
+        "Beginning Cash Balance: $500.00\n"
+        "Rental Income: $2,150.00\n"
+        "Vacancy Loss: $100.00\n"
+        "Property Management Fee: $172.00\n"
+        "Debt Service: $1,080.00\n"
+        "Owner Distribution: $798.00\n"
+        "Ending Cash Balance: $500.00\n"
+        + ("Note: prior lease term\n" * 80)
+        + "01/01/2025 - 12/31/2025 historical note 100.00 500.00\n"
+    )
+    parsed_pw_iso = parse_propertyware_owner_text(pw_with_tx, filename="pw_iso.pdf")
+    assert parsed_pw_iso is not None
+    assert parsed_pw_iso[1]["month"] == "2026-05"
+    assert parsed_pw_iso[1]["vacancy_loss"] == pytest.approx(100.0)
+    assert parsed_pw_iso[1]["debt_service"] == pytest.approx(1080.0)
+    assert parsed_pw_iso[1]["checksum_verified"] is True
+
+
+def test_appfolio_ledger_parser_review_regressions() -> None:
+    """AppFolio ledger parser: summary-line fallback, wrapped balances, signs, categories, wraps, and month guards."""
+    # 1. Summary-line statement with a stray date-led line (no money) keeps its summary values incl. debt service,
+    #    and a colon-less `Owner Disbursements` line never opts into the ledger path on its own.
+    summary_line_text = (
+        "Owner Statement\n"
+        "Period: May 2026\n"
+        "Beginning Cash Balance: $500.00\n"
+        "12/05/2026 10:32 AM\n"
+        "Total Income: $2,150.00\n"
+        "Debt Service: $1,080.00\n"
+        "Owner Disbursements 1,070.00\n"
+        "Ending Cash Balance: $500.00\n"
+    )
+    parsed_sl = parse_appfolio_owner_text(summary_line_text, filename="summary.pdf", parser_hint="appfolio_pdf")
+    assert parsed_sl is not None
+    s1 = parsed_sl[1]
+    assert s1["gross_rent"] == pytest.approx(2150.0)
+    assert s1["debt_service"] == pytest.approx(1080.0)
+    assert s1["owner_draw"] == pytest.approx(1070.0)
+    assert s1["checksum_verified"] is True
+
+    # 2. Wrapped `Beginning Cash Balance as of` never captures the year as the balance (amount or year on next line).
+    for begin_block in ("as of 11/10/2026\n1,200.00", "as of 11/10/\n2026\n1,200.00"):
+        wrapped_text = (
+            "Owner Statement\n"
+            "Nov 10, 2026 - Dec 09, 2026\n"
+            "Date Payee / Payer Type Reference Description Income Expense Balance\n"
+            f"Beginning Cash Balance {begin_block}\n"
+            "12/01/2026 Tenant A Receipt Rent Income 1,200.00 2,400.00\n"
+            "12/09/2026 Demo Owner eCheck 2FA9 Owner Distribution - Owner payment 2,400.00 0.00\n"
+            "Ending Cash Balance 0.00\n"
+        )
+        parsed_w = parse_appfolio_owner_text(wrapped_text, filename="wrapped.pdf", parser_hint="appfolio_pdf")
+        assert parsed_w is not None
+        assert parsed_w[1]["beginning_reserve"] == pytest.approx(1200.0)
+        assert parsed_w[1]["gross_rent"] == pytest.approx(1200.0)
+        assert parsed_w[1]["checksum_verified"] is True
+
+    # 3. Parenthesized negative running balance in a ledger row is an outflow, not rent.
+    paren_bal_text = (
+        "Owner Statement\n"
+        "Nov 10, 2026 - Dec 09, 2026\n"
+        "Date Payee / Payer Type Reference Description Cash In Cash Out Balance\n"
+        "Beginning Cash Balance as of 11/10/2026 0.00\n"
+        "11/21/2026 Demo HVAC eCheck 1ADB HVAC repair 100.00 (100.00)\n"
+        "12/01/2026 Tenant A Receipt Rent Income 1,800.00 1,700.00\n"
+        "12/09/2026 Demo Owner eCheck 2FA9 Owner Distribution 1,700.00 0.00\n"
+        "Ending Cash Balance 0.00\n"
+    )
+    parsed_pb = parse_appfolio_owner_text(paren_bal_text, filename="paren_bal.pdf", parser_hint="appfolio_pdf")
+    assert parsed_pb is not None
+    assert parsed_pb[1]["gross_rent"] == pytest.approx(1800.0)
+    assert parsed_pb[1]["repairs_maintenance"] == pytest.approx(100.0)
+    assert parsed_pb[1]["checksum_verified"] is True
+
+    # 4. Mortgage -> debt service, deposit excluded from rent, refunds offset expenses, word-bounded keywords.
+    mixed_text = (
+        "Owner Statement\n"
+        "Nov 10, 2026 - Dec 09, 2026\n"
+        "Date Payee / Payer Type Reference Description Cash In Cash Out Balance\n"
+        "Beginning Cash Balance as of 11/10/2026 0.00\n"
+        "12/01/2026 Tenant A Receipt Rent Income 1,800.00 1,800.00\n"
+        "12/01/2026 Tenant B Receipt Security Deposit 1,500.00 3,300.00\n"
+        "12/03/2026 Hoang Plumbing LLC Check 50443 Repairs - leak 220.00 3,080.00\n"
+        "12/04/2026 Austin Energy Electric Service Check 50444 Utility bill 90.00 2,990.00\n"
+        "12/04/2026 Block Supply Co Check 50445 Window blinds 40.00 2,950.00\n"
+        "12/05/2026 Demo Bank Check 50450 Mortgage Payment 1,080.00 1,870.00\n"
+        "12/06/2026 Demo HVAC Receipt Vendor refund - HVAC repair 20.00 1,890.00\n"
+        "12/09/2026 Demo Owner eCheck 2FA9 Owner Distribution - Owner payment 390.00 1,500.00\n"
+        "Ending Cash Balance 1,500.00\n"
+    )
+    parsed_mx = parse_appfolio_owner_text(mixed_text, filename="mixed.pdf", parser_hint="appfolio_pdf")
+    assert parsed_mx is not None
+    mx = parsed_mx[1]
+    assert mx["gross_rent"] == pytest.approx(1800.0)
+    assert mx["owner_contribution"] == pytest.approx(1500.0)
+    assert mx["repairs_maintenance"] == pytest.approx(200.0)
+    assert mx["taxes_insurance_hoa"] == pytest.approx(0.0)
+    assert mx["utilities_other"] == pytest.approx(130.0)
+    assert mx["debt_service"] == pytest.approx(1080.0)
+    assert mx["owner_draw"] == pytest.approx(390.0)
+    assert mx["noi"] == pytest.approx(1470.0)
+    assert mx["checksum_verified"] is True
+    assert any("security deposit" in w for w in mx["warnings"])
+
+    # 5. Summary mismatches are reported instead of silently plugged; summary-only totals are never "verified".
+    summary_block = (
+        "Owner Statement\n"
+        "Nov 10, 2026 - Dec 09, 2026\n"
+        "Property Cash Summary\n"
+        "Beginning Balance 0.00\n"
+        "Cash In 1,800.00\n"
+        "Cash Out -274.00\n"
+        "Owner Disbursements -1,526.00\n"
+        "Ending Cash Balance 0.00\n"
+    )
+    dropped_row_text = summary_block + (
+        "Transactions\n"
+        "Date Payee / Payer Type Reference Description Cash In Cash Out Balance\n"
+        "Beginning Cash Balance as of 11/10/2026 0.00\n"
+        "12/01/2026 Tenant A Receipt Rent Income 1,800.00 1,800.00\n"
+        "12/05/2026 Demo Vendor Check 50442 Repairs\n"
+        "12/09/2026 Demo PM Group Check 50441 Management fees 144.00 1,526.00\n"
+        "12/09/2026 Demo Owner eCheck 2FA9 Owner Distribution 1,526.00 0.00\n"
+        "Ending Cash Balance 0.00\n"
+    )
+    parsed_dr = parse_appfolio_owner_text(dropped_row_text, filename="dropped.pdf", parser_hint="appfolio_pdf")
+    assert parsed_dr is not None
+    assert parsed_dr[1]["utilities_other"] == pytest.approx(0.0)
+    assert parsed_dr[1]["checksum_verified"] is False
+    assert any("Cash Out" in w for w in parsed_dr[1]["warnings"])
+
+    parsed_so = parse_appfolio_owner_text(summary_block, filename="summary_only.pdf", parser_hint="appfolio_pdf")
+    assert parsed_so is not None
+    assert parsed_so[1]["gross_rent"] == pytest.approx(1800.0)
+    assert parsed_so[1]["owner_draw"] == pytest.approx(1526.0)
+    assert parsed_so[1]["checksum_verified"] is False
+    assert any("no Transactions rows" in w for w in parsed_so[1]["warnings"])
+
+    # 6. A row that wraps only below keeps its own tail; the next row is not misclassified.
+    below_wrap_text = (
+        "Owner Statement\n"
+        "Nov 10, 2026 - Dec 09, 2026\n"
+        "Date Payee / Payer Type Reference Description Cash In Cash Out Balance\n"
+        "Beginning Cash Balance as of 11/10/2026 1,800.00\n"
+        "12/09/2026 Demo PM Group Check 50441 Management fees - 144.00 1,656.00\n"
+        "Management fees for 12/2026\n"
+        "12/09/2026 Demo Vendor Check 50442 Repairs 130.00 1,526.00\n"
+        "12/09/2026 Demo Owner eCheck 2FA9 Owner Distribution 1,526.00 0.00\n"
+        "Ending Cash Balance 0.00\n"
+    )
+    parsed_bw = parse_appfolio_owner_text(below_wrap_text, filename="below_wrap.pdf", parser_hint="appfolio_pdf")
+    assert parsed_bw is not None
+    assert parsed_bw[1]["management_fee"] == pytest.approx(144.0)
+    assert parsed_bw[1]["repairs_maintenance"] == pytest.approx(130.0)
+
+    # 7. In-body or standalone unlabeled date ranges never outrank a labeled statement period.
+    month_text = (
+        "Owner Statement\n"
+        "Statement Period: 11/30/2026\n"
+        "Prepaid rent 01/01/2027 - 01/31/2027 1,200.00\n"
+    )
+    assert appfolio_pdf._extract_statement_month(month_text, "stmt.pdf") == "2026-11"
+
+    standalone_range_text = (
+        "Owner Statement\n"
+        "Period: May 2026\n"
+        "01/01/2027 - 12/31/2027\n"
+    )
+    assert appfolio_pdf._extract_statement_month(standalone_range_text, "stmt.pdf") == "2026-05"
+
+
 # ── Real Estate Amortization & Primary Residence Separation Tests ──────────
 
 
