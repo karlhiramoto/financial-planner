@@ -2388,3 +2388,144 @@ async def test_loop2_real_estate_engine_and_mcp_hardening(tmp_path: Path) -> Non
         )
 
 
+
+
+async def test_mark_property_sold_keeps_linked_history_and_can_be_reactivated(tmp_path: Path) -> None:
+    """`active=False` removes a sold rental from Net Worth and analytics while keeping its records, links, and an undo."""
+    from financial_planner.engines.spending import analyze_spending
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    repo = runtime.repo
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    for prop_id, name, value in (
+        ("prop_oak", "Demo Oak Rental", 300000.0),
+        ("prop_elm", "Demo Elm Rental", 200000.0),
+    ):
+        repo.upsert_property(
+            {
+                "id": prop_id,
+                "name": name,
+                "property_role": "managed_rental",
+                "country": "US",
+                "currency": "USD",
+                "estimated_value": value,
+                "monthly_rent_target": 2000.0,
+            }
+        )
+    repo.upsert_mortgage(
+        {
+            "id": "mtg_oak",
+            "property_id": "prop_oak",
+            "servicer": "Demo Lender",
+            "currency": "USD",
+            "principal_balance": 100000.0,
+            "interest_rate_pct": 5.0,
+            "monthly_pi": 900.0,
+        }
+    )
+    repo.upsert_institution(
+        {"id": "demo_bank", "name": "Demo Bank", "connector_type": "manual", "country_group": "US"}
+    )
+    repo.upsert_account(
+        {"id": "chk", "institution_id": "demo_bank", "name": "Checking", "account_type": "checking", "currency": "USD"}
+    )
+    for ext_id, amount, tx_type, prop in (
+        ("living", -100.0, "spend", None),
+        ("mortgage", -1800.0, "property_expense", "prop_oak"),
+    ):
+        repo.upsert_transaction(
+            {
+                "account_id": "chk",
+                "external_tx_id": ext_id,
+                "booking_date": "2026-04-02",
+                "amount_local": amount,
+                "currency": "USD",
+                "merchant": f"Demo {ext_id}",
+                "category": "Housing",
+                "tx_type": tx_type,
+                "property_id": prop,
+                "category_locked": True,
+                "source": "test",
+            }
+        )
+
+    def _total_spend() -> float:
+        report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")
+        return float(report["summary"]["total_spend_usd"])
+
+    assert _total_spend() == pytest.approx(100.0)
+
+    sold = (
+        await mcp.call_tool("app_upsert_property", {"payload": {"id": "prop_oak", "active": False}, "period": "ALL"})
+    ).structured_content
+    assert not sold["property"]["active"]
+    assert sold["property"]["estimated_value"] == pytest.approx(300000.0)
+    assert [r["id"] for r in sold["real_estate"]["rentals"]] == ["prop_elm"]
+    assert sold["real_estate"]["sold_properties"] == [
+        {"id": "prop_oak", "name": "Demo Oak Rental", "property_role": "managed_rental"}
+    ]
+    assert sold["real_estate"]["summary"]["total_mortgage_debt_usd"] == pytest.approx(0.0)
+    assert sold["net_worth"]["totals"]["rental_real_estate_net_usd"] == pytest.approx(200000.0)
+    assert _total_spend() == pytest.approx(100.0)
+
+    # An edit that does not mention `active` must not silently bring a sold property back into Net Worth
+    edited = (
+        await mcp.call_tool(
+            "manage_real_estate_asset",
+            {"action": "upsert_property", "payload": {"id": "prop_oak", "name": "Demo Oak Rental (2026 sale)"}},
+        )
+    ).structured_content
+    assert not edited["property"]["active"]
+
+    restored = (
+        await mcp.call_tool("app_upsert_property", {"payload": {"id": "prop_oak", "active": True}, "period": "ALL"})
+    ).structured_content
+    assert {r["id"] for r in restored["real_estate"]["rentals"]} == {"prop_oak", "prop_elm"}
+    assert restored["real_estate"]["sold_properties"] == []
+    assert restored["real_estate"]["summary"]["total_mortgage_debt_usd"] == pytest.approx(100000.0)
+    assert restored["net_worth"]["totals"]["rental_real_estate_net_usd"] == pytest.approx(400000.0)
+
+
+async def test_property_active_flag_must_be_boolean(tmp_path: Path) -> None:
+    """A truthy string such as "false" is rejected instead of being read as active."""
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    payload = {"id": "prop_oak", "name": "Demo Oak Rental"}
+    created = (await mcp.call_tool("app_upsert_property", {"payload": payload})).structured_content
+    assert created["property"]["active"]
+
+    with pytest.raises(Exception, match="active must be a boolean"):
+        await mcp.call_tool("app_upsert_property", {"payload": {**payload, "active": "false"}})
+    stored = runtime.repo.get_property("prop_oak")
+    assert stored is not None
+    assert stored["active"]
+
+
+@pytest.mark.parametrize(("kind", "column"), [("property_manager", "pm_portal_id"), ("hoa", "hoa_portal_id")])
+async def test_editing_a_portal_keeps_its_sold_property_linked(tmp_path: Path, kind: str, column: str) -> None:
+    """The portal form cannot show sold properties, so saving its link list must not unlink them."""
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    for prop_id in ("prop_sold", "prop_kept", "prop_removed"):
+        await mcp.call_tool("app_upsert_property", {"payload": {"id": prop_id, "name": prop_id}})
+    portal = {"id": "portal_a", "name": "Demo Portal", "portal_kind": kind, "portal_url": "https://portal.example.com/"}
+    await mcp.call_tool(
+        "app_upsert_property_portal",
+        {"payload": {**portal, "linked_property_ids": ["prop_sold", "prop_kept", "prop_removed"]}},
+    )
+    await mcp.call_tool("app_upsert_property", {"payload": {"id": "prop_sold", "active": False}})
+
+    await mcp.call_tool("app_upsert_property_portal", {"payload": {**portal, "linked_property_ids": ["prop_kept"]}})
+
+    links = {}
+    for prop_id in ("prop_sold", "prop_kept", "prop_removed"):
+        row = runtime.repo.get_property(prop_id)
+        assert row is not None
+        links[prop_id] = row[column]
+    assert links == {"prop_sold": "portal_a", "prop_kept": "portal_a", "prop_removed": None}

@@ -11,6 +11,7 @@ import {
 } from 'recharts';
 import {
   AlertTriangle,
+  Archive,
   Building2,
   Calendar,
   CheckCircle2,
@@ -281,6 +282,7 @@ export interface RealEstateSummaryReport {
   portals?: PropertyPortalItem[];
   primary_residences: PrimaryResidenceItem[];
   rentals: RentalPropertyItem[];
+  sold_properties?: Array<{ id: string; name: string; property_role: string }>;
   portfolio_annual_history?: PortfolioAnnualHistoryRow[];
   warnings: string[];
   advisory_disclaimer: string;
@@ -769,6 +771,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
   const activePeriod = (period || realEstate.period || 'TTM').toUpperCase();
   const availableYears = realEstate.available_years ?? [];
   const portals = realEstate.portals ?? [];
+  const soldProperties = realEstate.sold_properties ?? [];
   const portfolioAnnualHistory = realEstate.portfolio_annual_history ?? [];
   const pmPortals = portals.filter((pt) => pt.portal_kind === 'property_manager');
   const hoaPortals = portals.filter((pt) => pt.portal_kind === 'hoa');
@@ -997,6 +1000,14 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
     const cleanId = (propertyForm.id.trim() || slugifySuggestion(cleanName, 'prop')).toLowerCase();
     if (!cleanName) {
       setActionError({ source: 'action', message: 'Property display name is required.' });
+      return;
+    }
+    const soldMatch = propertyForm.isEdit ? undefined : soldProperties.find((p) => p.id === cleanId);
+    if (soldMatch) {
+      setActionError({
+        source: 'action',
+        message: `The slug '${cleanId}' is already used by the sold property '${soldMatch.name}'. Reactivate it, or choose another slug.`,
+      });
       return;
     }
     const cleanCcy = (propertyForm.currency.trim().toUpperCase() || 'USD');
@@ -1237,6 +1248,31 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
       );
     } catch (err) {
       if (mountedRef.current) setActionError({ source: 'action', message: `Could not save ledger entry: ${errMsg(err)}` });
+    } finally {
+      busySaveRef.current = false;
+      if (mountedRef.current) setBusySave(false);
+    }
+  };
+
+  const handleSetPropertySold = async (prop: { id: string | number; name: string }, sold: boolean) => {
+    if (busySaveRef.current || busyPeriodRef.current) return;
+    busySaveRef.current = true;
+    setBusySave(true);
+    setActionError(null);
+    setStatusMessage(null);
+    try {
+      await runMutation('app_upsert_property', { payload: { id: String(prop.id), active: !sold } });
+      if (!mountedRef.current) return;
+      setStatusMessage(
+        sold ? `Marked '${prop.name}' as sold. Its history is kept.` : `Reactivated '${prop.name}'.`,
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        setActionError({
+          source: 'action',
+          message: `Could not ${sold ? `mark '${prop.name}' as sold` : `reactivate '${prop.name}'`}: ${errMsg(err)}`,
+        });
+      }
     } finally {
       busySaveRef.current = false;
       if (mountedRef.current) setBusySave(false);
@@ -2731,6 +2767,16 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                             type="button"
                             className="fp-btn fp-btn--xs"
                             disabled={busyAny}
+                            aria-label={`Mark ${rental.name} as sold`}
+                            title="Remove from Net Worth and rental analytics, but keep its history"
+                            onClick={() => void handleSetPropertySold(rental, true)}
+                          >
+                            <Archive size={10} aria-hidden="true" /> Mark as sold
+                          </button>
+                          <button
+                            type="button"
+                            className="fp-btn fp-btn--xs"
+                            disabled={busyAny}
                             aria-label={`Delete property ${rental.name}`}
                             onClick={() =>
                               setConfirmDelete({
@@ -2746,7 +2792,8 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                       ) : (
                         <>
                           <span id={confirmDescId} className="fp-kpi-sub">
-                            Delete {confirmDelete.label} & cascaded records?
+                            Delete {confirmDelete.label} & cascaded records? This also returns its linked bank
+                            transactions to personal spending. If you sold it, use Mark as sold instead.
                           </span>
                           <button
                             type="button"
@@ -3278,6 +3325,33 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
           </div>
         )}
       </div>
+
+      {soldProperties.length > 0 && (
+        <div className="fp-card">
+          <div className="fp-card-header">
+            <h3 className="fp-card-title">Sold Properties ({soldProperties.length})</h3>
+            <span className="fp-kpi-sub">
+              Not counted in Net Worth or rental analytics. Linked rental cash flows stay out of personal spending.
+            </span>
+          </div>
+          {soldProperties.map((p) => (
+            <div key={p.id} className="fp-controls" style={{ flexWrap: 'wrap' }}>
+              <strong>{p.name}</strong>
+              {canEdit && (
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--xs"
+                  disabled={busyAny}
+                  aria-label={`Reactivate ${p.name}`}
+                  onClick={() => void handleSetPropertySold(p, false)}
+                >
+                  <RefreshCw size={10} aria-hidden="true" /> Reactivate
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="fp-alert" role="note" aria-label="Real Estate Advisory Disclaimer">
         <span className="fp-muted">{realEstate.advisory_disclaimer || DEFAULT_DISCLAIMER}</span>

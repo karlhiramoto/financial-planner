@@ -3039,3 +3039,72 @@ def test_triage_source_falls_back_to_institution_id(tmp_path: Path, corrupting_s
     grp = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")["uncategorized_groups"][0]
     assert grp["connections"] == ["demo_bank"]
     assert grp["sources"] == ["demo_bank · Checking"]
+
+
+async def test_sold_rental_can_still_be_linked_from_rules_and_transactions(tmp_path: Path) -> None:
+    """Late bills and older history of a sold rental can be linked to it, so they stay out of personal burn."""
+    from financial_planner.main import create_server
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    repo = runtime.repo
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    prop = {
+        "id": "prop_oak",
+        "name": "Demo Oak Rental",
+        "property_role": "managed_rental",
+        "country": "US",
+        "currency": "USD",
+    }
+    repo.upsert_property(prop)
+    repo.upsert_institution(
+        {"id": "demo_bank", "name": "Demo Bank", "connector_type": "manual", "country_group": "US"}
+    )
+    repo.upsert_account(
+        {"id": "chk", "institution_id": "demo_bank", "name": "Checking", "account_type": "checking", "currency": "USD"}
+    )
+    for ext_id, merchant, amount in (
+        ("hoa", "OAKRIDGE HOA", -150.0),
+        ("tax", "COUNTY TAX OFFICE", -900.0),
+        ("living", "GROCER", -100.0),
+    ):
+        repo.upsert_transaction(
+            {
+                "account_id": "chk",
+                "external_tx_id": ext_id,
+                "booking_date": "2026-04-05",
+                "amount_local": amount,
+                "currency": "USD",
+                "merchant": merchant,
+                "category": "Uncategorized",
+                "tx_type": "spend",
+                "source": "test",
+            }
+        )
+    rule = {"pattern": "OAKRIDGE HOA", "category": "HOA", "tx_type": "property_expense", "property_id": "prop_oak"}
+    saved = (await mcp.call_tool("app_update_category_rule", rule)).structured_content
+    repo.upsert_property({**prop, "active": False})
+
+    # Editing the existing rule keeps the sold property linked
+    await mcp.call_tool(
+        "app_update_category_rule", {**rule, "rule_id": saved["rule_id"], "category": "HOA Dues"}
+    )
+    # A transaction that was never categorized before the sale can be linked afterwards
+    tax_id = next(int(t["id"]) for t in repo.list_transactions() if t["external_tx_id"] == "tax")
+    await mcp.call_tool(
+        "app_categorize_transactions",
+        {
+            "transaction_ids": [tax_id],
+            "category": "Property Tax",
+            "tx_type": "property_expense",
+            "property_id": "prop_oak",
+        },
+    )
+
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")
+    assert report["summary"]["total_spend_usd"] == pytest.approx(100.0)
+    assert report["summary"]["rental_expenses_excluded_usd"] == pytest.approx(1050.0)
+    assert [(r["category"], r["property_id"]) for r in report["category_rules"]] == [("HOA Dues", "prop_oak")]
+    assert report["available_properties"] == []
+    assert report["sold_properties"] == [
+        {"id": "prop_oak", "name": "Demo Oak Rental", "property_role": "managed_rental"}
+    ]

@@ -189,6 +189,7 @@ export interface SpendingAnalysisReport {
   uncategorized_groups?: UncategorizedMerchantGroup[];
   available_categories?: string[];
   available_properties?: Array<{ id: string; name: string; property_role: string }>;
+  sold_properties?: Array<{ id: string; name: string; property_role: string }>;
   transactions: SpendingTransactionItem[];
   transactions_total_count: number;
   transactions_filtered_count?: number;
@@ -479,6 +480,15 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const hasBusyTriageRule = Object.values(busyTriageKeys).includes('rule');
   const anyRuleBusy = busyRule || busyDeleteRuleId !== null || hasBusyTriageRule;
 
+  // Sold rentals stay selectable (after active ones) so late bills and old history can still be linked to them
+  const linkableProperties = useMemo(
+    () => [
+      ...(spending?.available_properties ?? []).map((p) => ({ ...p, label: p.name, sold: false })),
+      ...(spending?.sold_properties ?? []).map((p) => ({ ...p, label: `${p.name} (sold)`, sold: true })),
+    ],
+    [spending?.available_properties, spending?.sold_properties],
+  );
+
   const availableCategories = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
@@ -639,7 +649,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       setCustomRowTxId(null);
       setCustomRowCategory('');
     }
-    const validPropIds = new Set((spending?.available_properties ?? []).map((p) => p.id));
+    const validPropIds = new Set(linkableProperties.map((p) => p.id));
     if (rulePropertyId && !validPropIds.has(rulePropertyId)) {
       setRulePropertyId('');
     }
@@ -661,7 +671,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     });
   }, [
     spending?.category_rules,
-    spending?.available_properties,
+    linkableProperties,
     selectableVisibleIds,
     editingRuleId,
     confirmDeleteRuleId,
@@ -1233,7 +1243,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       };
       if (
         (effectiveTxType === 'property_expense' || effectiveTxType === 'rent') &&
-        ((spending.available_properties?.length ?? 0) > 0 || rulePropertyId)
+        (linkableProperties.length > 0 || rulePropertyId)
       ) {
         toolArgs.property_id = rulePropertyId || '';
       }
@@ -1449,7 +1459,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       };
       if (
         (effectiveTxType === 'property_expense' || effectiveTxType === 'rent') &&
-        ((spending.available_properties?.length ?? 0) > 0 || bulkPropertyId)
+        (linkableProperties.length > 0 || bulkPropertyId)
       ) {
         bulkArgs.property_id = bulkPropertyId || '';
       }
@@ -1857,7 +1867,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                         </select>
 
                         {(draft.txType === 'property_expense' || draft.txType === 'rent') &&
-                          (spending.available_properties?.length ?? 0) > 0 && (
+                          linkableProperties.length > 0 && (
                             <select
                               aria-label={`Triage property for ${group.display_name}`}
                               className="fp-select fp-select--compact"
@@ -1868,9 +1878,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               }
                             >
                               <option value="">Property: None</option>
-                              {(spending.available_properties ?? []).map((p) => (
+                              {linkableProperties.map((p) => (
                                 <option key={p.id} value={p.id}>
-                                  {p.name} ({p.property_role === 'primary_residence' ? 'Primary' : 'Rental'})
+                                  {p.sold ? p.label : `${p.label} (${p.property_role === 'primary_residence' ? 'Primary' : 'Rental'})`}
                                 </option>
                               ))}
                             </select>
@@ -2256,7 +2266,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
             <option value="rent">Type: Rent</option>
           </select>
           {(ruleTxType === 'property_expense' || ruleTxType === 'rent') &&
-            (spending.available_properties?.length ?? 0) > 0 && (
+            linkableProperties.length > 0 && (
               <select
                 aria-label="Rule Property"
                 className="fp-select"
@@ -2265,9 +2275,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                 onChange={(e) => setRulePropertyId(e.target.value)}
               >
                 <option value="">Property: Unlinked</option>
-                {(spending.available_properties ?? []).map((p) => (
+                {linkableProperties.map((p) => (
                   <option key={p.id} value={p.id}>
-                    Property: {p.name}
+                    Property: {p.label}
                   </option>
                 ))}
               </select>
@@ -2352,8 +2362,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   {r.tx_type && <span className="fp-kpi-sub">({r.tx_type})</span>}
                   {r.property_id && (
                     <span className="fp-badge">
-                      {(spending.available_properties ?? []).find((p) => p.id === r.property_id)?.name ||
-                        r.property_id}
+                      {linkableProperties.find((p) => p.id === r.property_id)?.label || r.property_id}
                     </span>
                   )}
                   {nid !== null && !isConfirming && (
@@ -2608,7 +2617,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
               <option value="rent">Rent</option>
             </select>
             {(bulkTxType === 'property_expense' || bulkTxType === 'rent') &&
-              (spending.available_properties?.length ?? 0) > 0 && (
+              linkableProperties.length > 0 && (
                 <select
                   aria-label="Bulk Property"
                   className="fp-select fp-select--compact"
@@ -2617,9 +2626,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   onChange={(e) => setBulkPropertyId(e.target.value)}
                 >
                   <option value="">Property: None</option>
-                  {(spending.available_properties ?? []).map((p) => (
+                  {linkableProperties.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name}
+                      {p.label}
                     </option>
                   ))}
                 </select>
@@ -2798,8 +2807,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                           )}
                           {tx.property_id && (
                             <span className="fp-badge fp-badge--readonly">
-                              {(spending.available_properties ?? []).find((p) => p.id === tx.property_id)?.name ||
-                                tx.property_id}
+                              {linkableProperties.find((p) => p.id === tx.property_id)?.label || tx.property_id}
                             </span>
                           )}
                           {tx.is_rental_excluded && (

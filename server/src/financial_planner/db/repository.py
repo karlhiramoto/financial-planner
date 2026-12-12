@@ -1933,7 +1933,7 @@ class LedgerRepository:
             clean_prop = str(property_id).strip() if isinstance(property_id, str) and property_id.strip() else None
             if clean_prop is None:
                 return None
-            found = c.execute("SELECT 1 FROM properties WHERE id = ? AND active = 1", (clean_prop,)).fetchone()
+            found = c.execute("SELECT 1 FROM properties WHERE id = ?", (clean_prop,)).fetchone()
             if found is None:
                 raise ValueError(f"Property '{clean_prop}' not found.")
             return clean_prop
@@ -2089,7 +2089,7 @@ class LedgerRepository:
             if property_id_supplied:
                 clean_p = str(property_id).strip() if isinstance(property_id, str) and property_id.strip() else None
                 if clean_p is not None:
-                    found = c.execute("SELECT 1 FROM properties WHERE id = ? AND active = 1", (clean_p,)).fetchone()
+                    found = c.execute("SELECT 1 FROM properties WHERE id = ?", (clean_p,)).fetchone()
                     if found is None:
                         raise ValueError(f"Property '{clean_p}' not found.")
                     validated_prop = clean_p
@@ -2999,6 +2999,14 @@ class LedgerRepository:
             return _exec(conn)
         with self.immediate_transaction() as c:
             return _exec(c)
+
+    def list_sold_properties(self) -> list[dict[str, str]]:
+        """Return `id`, `name`, and `property_role` of every property marked as sold (`active = 0`)."""
+        with self.connect() as c:
+            rows = c.execute(
+                "SELECT id, name, property_role FROM properties WHERE active = 0 ORDER BY name, id"
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_properties_with_mortgages(
         self,

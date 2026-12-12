@@ -659,6 +659,75 @@ describe('RealEstateTab', () => {
     expect(screen.queryByRole('button', { name: /Delete ledger entry/i })).not.toBeInTheDocument();
   });
 
+  describe('sold properties', () => {
+    const SOLD_RE: RealEstateSummaryReport = {
+      ...SAMPLE_REAL_ESTATE,
+      sold_properties: [{ id: 'prop_oak', name: 'Demo Oak Rental', property_role: 'managed_rental' }],
+    };
+
+    it('marks a rental as sold without deleting it and offers that choice before a delete', async () => {
+      const callServerTool = vi.fn(async () => ({ status: 'saved', real_estate: SOLD_RE }));
+      const bridge = makeBridge({ callServerTool });
+      render(<RealEstateTab realEstate={SAMPLE_REAL_ESTATE} currency="USD" bridge={bridge} canEdit={true} />);
+      const rental = SAMPLE_REAL_ESTATE.rentals[0];
+
+      fireEvent.click(screen.getByRole('button', { name: `Delete property ${rental.name}` }));
+      expect(screen.getByText(/returns its linked bank transactions to personal spending/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }));
+
+      fireEvent.click(screen.getByRole('button', { name: `Mark ${rental.name} as sold` }));
+      await waitFor(() => {
+        expect(callServerTool).toHaveBeenCalledWith(
+          'app_upsert_property',
+          expect.objectContaining({ payload: { id: String(rental.id), active: false } }),
+        );
+      });
+      expect(callServerTool).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText(`Marked '${rental.name}' as sold. Its history is kept.`)).toBeInTheDocument();
+    });
+
+    it('lists sold properties and reactivates one', async () => {
+      const callServerTool = vi.fn(async () => ({ status: 'saved', real_estate: SAMPLE_REAL_ESTATE }));
+      const bridge = makeBridge({ callServerTool });
+      const { rerender } = render(
+        <RealEstateTab realEstate={SOLD_RE} currency="USD" bridge={bridge} canEdit={true} />,
+      );
+      expect(screen.getByRole('heading', { name: 'Sold Properties (1)' })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reactivate Demo Oak Rental' }));
+      await waitFor(() => {
+        expect(callServerTool).toHaveBeenCalledWith(
+          'app_upsert_property',
+          expect.objectContaining({ payload: { id: 'prop_oak', active: true } }),
+        );
+      });
+
+      rerender(<RealEstateTab realEstate={SOLD_RE} currency="USD" bridge={bridge} canEdit={false} />);
+      expect(screen.getByText('Demo Oak Rental')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Reactivate Demo Oak Rental' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /as sold$/i })).not.toBeInTheDocument();
+    });
+
+    it('refuses to add a property whose slug belongs to a sold one', () => {
+      const callServerTool = vi.fn(async () => ({ status: 'saved' }));
+      render(
+        <RealEstateTab
+          realEstate={SOLD_RE}
+          currency="USD"
+          bridge={makeBridge({ callServerTool })}
+          canEdit={true}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: /Add Property/i }));
+      const form = screen.getByRole('form', { name: /Add Property/i });
+      fireEvent.change(within(form).getByLabelText(/Property Display Name/i), { target: { value: 'Oak again' } });
+      fireEvent.change(within(form).getByLabelText(/Property Slug/i), { target: { value: 'prop_oak' } });
+      fireEvent.submit(form);
+      expect(screen.getByRole('alert')).toHaveTextContent(/already used by the sold property 'Demo Oak Rental'/i);
+      expect(callServerTool).not.toHaveBeenCalled();
+    });
+  });
+
   it('covers Edit/Delete Property, Portal, Mortgage, Mortgage-Payment ledger, Escape, client validation, Variance badge, Multi-Year chart, and Primary Escrow column', async () => {
     const callServerTool = vi.fn(async (toolName: string) => {
       if (toolName === 'app_upsert_mortgage') {

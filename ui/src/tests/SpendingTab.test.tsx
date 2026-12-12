@@ -2226,4 +2226,63 @@ describe('SpendingTab', () => {
       );
     });
   });
+
+  it('keeps a sold rental linked when its rule is edited and offers sold rentals in every property picker', async () => {
+    const callServerTool = vi.fn(async () => ({ status: 'saved', updated_count: 1 }));
+    render(
+      <SpendingTab
+        spending={{
+          ...SAMPLE_SPENDING,
+          available_properties: [],
+          sold_properties: [{ id: 'prop_oak', name: 'Demo Oak Rental', property_role: 'managed_rental' }],
+          category_rules: [
+            {
+              id: 99,
+              pattern: 'OAKRIDGE HOA',
+              category: 'HOA',
+              tx_type: 'property_expense',
+              property_id: 'prop_oak',
+              priority: 100,
+            },
+          ],
+        }}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={makeBridge({ callServerTool })}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />,
+    );
+
+    // The rule chip shows the name, not the raw ID
+    expect(screen.getByText('Demo Oak Rental (sold)')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit rule OAKRIDGE HOA/i }));
+    const ruleProperty = screen.getByLabelText('Rule Property') as HTMLSelectElement;
+    expect(ruleProperty.value).toBe('prop_oak');
+    expect(within(ruleProperty).getByText('Property: Demo Oak Rental (sold)')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Category$/i), { target: { value: 'HOA Dues' } });
+    fireEvent.click(screen.getByRole('button', { name: /Update Rule/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_update_category_rule', {
+        rule_id: 99,
+        pattern: 'OAKRIDGE HOA',
+        category: 'HOA Dues',
+        tx_type: 'property_expense',
+        property_id: 'prop_oak',
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText(/Select Mercadona/i));
+    fireEvent.change(screen.getByLabelText('Bulk Category'), { target: { value: 'Housing' } });
+    fireEvent.change(screen.getByLabelText('Bulk Transaction Type'), { target: { value: 'property_expense' } });
+    fireEvent.change(screen.getByLabelText('Bulk Property'), { target: { value: 'prop_oak' } });
+    fireEvent.click(screen.getByRole('button', { name: /Apply to 1/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_categorize_transactions',
+        expect.objectContaining({ tx_type: 'property_expense', property_id: 'prop_oak' }),
+      );
+    });
+  });
 });

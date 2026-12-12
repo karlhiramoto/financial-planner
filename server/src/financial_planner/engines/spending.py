@@ -2142,6 +2142,7 @@ def analyze_spending(
         "uncategorized_groups": uncategorized_groups,
         "available_categories": available_categories,
         "available_properties": available_properties,
+        "sold_properties": repo.list_sold_properties(),
         "transactions": capped_transactions,
         "transactions_total_count": transactions_total_count,
         "transactions_filtered_count": transactions_filtered_count,
