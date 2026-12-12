@@ -478,14 +478,21 @@ _TX_REFUND_RE = re.compile(r"\b(?:refunds?|reimburse(?:d|ment|ments)?|credit\s+m
 _TX_INFLOW_HINT_RE = re.compile(
     r"\b(?:receipt|rent\s+income|owner\s+contributions?|contributions?\s+from\s+owner)\b", re.IGNORECASE
 )
+# PM-charged insurance paperwork fees (e.g. `Insurance Administration Fee`), shared with `propertyware_pdf`. Rows naming
+# a premium or a loan payment are excluded: they run through their own bucket even when they mention a processing fee.
+# `\A` keeps the lookaheads from being retried at every offset.
+PM_INSURANCE_FEE_PATTERN = (
+    r"\A(?=.*\binsurance\b)"
+    r"(?!.*\b(?:premiums?|mortgage|loan\s+payments?|debt\s+service|principal|interest)\b)"
+    r".*\b(?:admin(?:\.|istrat(?:ion|ive))?|convenience|renewal|coordination|processing|handling|service)\s+fees?\b"
+)
 _TX_EXPENSE_CATEGORY_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("owner_draw", re.compile(r"\bowner\s+(?:distributions?|payments?|disbursements?|draws?)\b", re.IGNORECASE)),
     (
         "management_fee",
         re.compile(
             r"\b(?:management\s+fees?|mgmt\.?\s+fees?|leasing(?:\s+fees?)?|lease\s+renewal|placement(?:\s+fees?)?|"
-            r"inspection(?:\s+fees?)?)\b|\A(?=.*\binsurance\b).*\b(?:admin(?:\.|istration)?|convenience|"
-            r"(?:contract\s+)?renewal|coordination|processing|handling|service)\s+fees?\b",
+            r"inspection(?:\s+fees?)?)\b|" + PM_INSURANCE_FEE_PATTERN,
             re.IGNORECASE,
         ),
     ),
