@@ -3,9 +3,9 @@
 Implements exact specifications from `design/04-financial-engines.md#5`:
 - Priority-sorted regex categorization (`category_rules`) with invalid-regex protection + built-in fallbacks
   (strictly scoped to banking rows; never mutates brokerage buy/sell/dividend/interest or pending `tx_type`)
-- Internal transfer & cross-currency FX conversion deduplication across owned accounts within ±3 days:
-  - Same currency: `amount_a * amount_b < 0` and `abs(amount_a + amount_b) <= 0.01` (bank transfers & card payoffs)
-  - Cross-currency FX: implied FX rate within ±3% of historical `fx_rates` on `booking_date`
+- Internal transfer & cross-currency FX conversion deduplication across owned accounts:
+  - Same currency within ±3 days: `amount_a * amount_b < 0` and `abs(amount_a + amount_b) <= 0.01` (bank transfers & card payoffs)
+  - Cross-currency FX within ±5 days: implied FX rate within ±3% of historical `fx_rates` on `booking_date`
   - Strictly 1-to-1 greedy matching (never pairs a transaction twice)
 - Recurring charge detection (>= 3 occurrences, median spacing 27–33d monthly or 355–375d annual,
   max amount variance <= 15% from median), with full-history cadence resolution across short UI windows
@@ -59,7 +59,9 @@ EXCLUDED_LIVING_TX_TYPES = {
 }
 TRANSFER_PAIR_ELIGIBLE_TYPES = {"spend", "income", "transfer", "fx_conversion", "deposit", "withdrawal"}
 BANKING_ACCOUNT_TYPES = {"checking", "savings", "credit_card", "cash", "other"}
+RENTAL_PROPERTY_ROLES = frozenset({"managed_rental", "self_managed_rental"})
 TRANSFER_WINDOW_DAYS = 3
+FX_TRANSFER_WINDOW_DAYS = 5
 FX_TOLERANCE_REL = 0.03
 RECURRING_VARIANCE_MAX = 0.15
 MAX_GROUP_TX_IDS = 100
@@ -886,8 +888,27 @@ def _normalize_triage_merchant(merchant: str | None, description: str | None) ->
     return group_key, display_name, cleaned
 
 
+_FX_DIRECTION_WORDS: frozenset[str] = frozenset(
+    {"to", "from", "fx", "convert", "conversion", "exchange", "cambio", "divisa"}
+)
+_FX_ISO_CODES: frozenset[str] = frozenset(
+    {"usd", "eur", "gbp", "chf", "cad", "aud", "jpy", "mxn", "sek", "nok", "dkk", "pln"}
+)
+
+
 def _is_distinctive_token(word: str) -> bool:
     return len(word) >= 4 and word.lower() not in _COMMON_STOPWORDS
+
+
+def _is_short_fx_phrase(words: list[str]) -> bool:
+    """Return True for compact FX conversion labels like 'To EUR', 'From USD', or 'USD to EUR'."""
+    if not (2 <= len(words) <= 4):
+        return False
+    lowered = [w.lower() for w in words]
+    iso_hits = {w for w in lowered if w in _FX_ISO_CODES}
+    if len(iso_hits) >= 2:
+        return True
+    return len(iso_hits) >= 1 and any(w in _FX_DIRECTION_WORDS for w in lowered)
 
 
 def _wrap_word_boundary(escaped_token: str, raw_token: str) -> str:
@@ -916,12 +937,16 @@ def _build_group_suggested_pattern(items: list[dict[str, Any]], clean_phrase: st
 
     all_words = re.findall(r"[^\W\d_]+", phrase, flags=re.UNICODE)
     distinctive_words = [w for w in all_words if _is_distinctive_token(w)]
-    if not distinctive_words:
-        # No safe distinctive token exists (e.g. 'LA 24H' or 'THE CO') — avoid broad auto-rule
-        return ""
-
     candidates: list[str] = []
-    if phrase:
+    if not distinctive_words:
+        if _is_short_fx_phrase(all_words):
+            escaped_words = [_escape_regex_readable(w) for w in all_words]
+            candidates.append(r"\b" + r"[\s\-_/]+".join(escaped_words) + r"\b")
+            candidates.append(r"\b" + r"\s+".join(escaped_words) + r"\b")
+        else:
+            # No safe distinctive token exists (e.g. 'LA 24H' or 'THE CO') — avoid broad auto-rule
+            return ""
+    elif phrase:
         escaped = _escape_regex_readable(phrase)
         if len(all_words) >= 2:
             candidates.append(escaped)
@@ -1218,15 +1243,16 @@ def apply_categorization_and_dedup(
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> dict[str, int]:
-    """Run categorization rules, ±3d same-currency/FX internal transfer pairing, and recurring detection."""
+    """Run categorization rules, ±3d same-currency / ±5d cross-currency FX transfer pairing, and recurring detection."""
     start_dt = _parse_strict_iso_date("start_date", start_date)
     end_dt = _parse_strict_iso_date("end_date", end_date)
     if start_dt and end_dt and start_dt > end_dt:
         raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date}).")
 
-    # Pad query window by ±3d for cross-boundary transfer pairing
-    query_start = (start_dt - timedelta(days=TRANSFER_WINDOW_DAYS)).isoformat() if start_dt else None
-    query_end = (end_dt + timedelta(days=TRANSFER_WINDOW_DAYS)).isoformat() if end_dt else None
+    # Pad query window by max transfer pairing window (±5d for cross-currency FX, ±3d same-currency)
+    max_transfer_window = max(TRANSFER_WINDOW_DAYS, FX_TRANSFER_WINDOW_DAYS)
+    query_start = (start_dt - timedelta(days=max_transfer_window)).isoformat() if start_dt else None
+    query_end = (end_dt + timedelta(days=max_transfer_window)).isoformat() if end_dt else None
 
     categorized_count = 0
     transfers_paired_count = 0
@@ -1392,11 +1418,12 @@ def apply_categorization_and_dedup(
                 if out_tx["account_id"] == in_tx["account_id"]:
                     continue
                 day_diff = abs((in_dt - out_dt).days)
-                if day_diff > TRANSFER_WINDOW_DAYS:
-                    continue
                 in_id = int(in_tx["id"])
                 in_amt = float(in_tx["amount_local"])
                 in_ccy = str(in_tx.get("currency") or "USD").upper()
+                max_window = TRANSFER_WINDOW_DAYS if out_ccy == in_ccy else FX_TRANSFER_WINDOW_DAYS
+                if day_diff > max_window:
+                    continue
 
                 if out_ccy == in_ccy:
                     diff_abs = abs(out_amt + in_amt)
@@ -1628,6 +1655,12 @@ def analyze_spending(
     latest_fx, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
 
     primary_accounts = _primary_accounts_map(repo)
+    properties_list = repo.list_properties_with_mortgages(active_only=False)
+    rental_property_ids = {
+        str(p["id"])
+        for p in properties_list
+        if str(p.get("property_role") or "").strip().lower() in RENTAL_PROPERTY_ROLES
+    }
     full_cadence_map = _resolve_full_history_recurring_cadence(repo, primary_accounts)
 
     raw_txs = repo.list_transactions(start_date=norm_start, end_date=norm_end)
@@ -1653,6 +1686,11 @@ def analyze_spending(
     internal_transfers_excluded_count = 0
     internal_transfers_excluded_usd = 0.0
     counted_transfer_ids: set[int] = set()
+    rental_cashflow_excluded_count = 0
+    rental_expenses_excluded_usd = 0.0
+    rental_expenses_excluded_eur = 0.0
+    rental_income_excluded_usd = 0.0
+    rental_income_excluded_eur = 0.0
 
     by_category_agg: dict[str, dict[str, Any]] = {}
     by_currency_agg: dict[str, dict[str, float]] = {}
@@ -1735,6 +1773,19 @@ def analyze_spending(
             continue
 
         if tx_type in EXCLUDED_LIVING_TX_TYPES:
+            continue
+
+        prop_id = str(tx.get("property_id") or "").strip() or None
+        is_rental_linked = bool(prop_id and prop_id in rental_property_ids)
+        if is_rental_linked and tx_type == "property_expense" and amt_local < 0.0:
+            rental_cashflow_excluded_count += 1
+            rental_expenses_excluded_usd += abs(amt_usd)
+            rental_expenses_excluded_eur += abs(amt_eur)
+            continue
+        if is_rental_linked and tx_type == "rent" and amt_local > 0.0:
+            rental_cashflow_excluded_count += 1
+            rental_income_excluded_usd += amt_usd
+            rental_income_excluded_eur += amt_eur
             continue
 
         if b_dt is not None:
@@ -2012,7 +2063,8 @@ def analyze_spending(
             "name": str(p["name"]),
             "property_role": str(p["property_role"]),
         }
-        for p in repo.list_properties_with_mortgages()
+        for p in properties_list
+        if p.get("active")
     ]
 
     return {
@@ -2038,6 +2090,11 @@ def analyze_spending(
             "savings_rate_pct": round(savings_rate_pct, 2) if savings_rate_pct is not None else None,
             "internal_transfers_excluded_count": internal_transfers_excluded_count,
             "internal_transfers_excluded_usd": round(internal_transfers_excluded_usd, 2),
+            "rental_cashflow_excluded_count": rental_cashflow_excluded_count,
+            "rental_expenses_excluded_usd": round(rental_expenses_excluded_usd, 2),
+            "rental_expenses_excluded_eur": round(rental_expenses_excluded_eur, 2),
+            "rental_income_excluded_usd": round(rental_income_excluded_usd, 2),
+            "rental_income_excluded_eur": round(rental_income_excluded_eur, 2),
             "recurring_monthly_usd": round(recurring_monthly_usd, 2),
         },
         "by_category": by_category,

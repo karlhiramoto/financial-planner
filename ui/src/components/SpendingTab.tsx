@@ -171,6 +171,11 @@ export interface SpendingAnalysisReport {
     savings_rate_pct: number | null;
     internal_transfers_excluded_count: number;
     internal_transfers_excluded_usd: number;
+    rental_cashflow_excluded_count?: number;
+    rental_expenses_excluded_usd?: number;
+    rental_expenses_excluded_eur?: number;
+    rental_income_excluded_usd?: number;
+    rental_income_excluded_eur?: number;
     recurring_monthly_usd: number;
   };
   by_category: SpendingCategorySlice[];
@@ -208,6 +213,7 @@ interface TriageDraft {
   category: string;
   customCategory: string;
   txType: string;
+  propertyId: string;
 }
 
 const WINDOWS: Array<SpendingTabFilters['window']> = ['30D', '90D', '6M', '12M', 'ALL'];
@@ -637,6 +643,19 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     if (bulkPropertyId && !validPropIds.has(bulkPropertyId)) {
       setBulkPropertyId('');
     }
+    setTriageDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, TriageDraft> = {};
+      for (const [k, d] of Object.entries(prev)) {
+        if (d.propertyId && !validPropIds.has(d.propertyId)) {
+          changed = true;
+          next[k] = { ...d, propertyId: '' };
+        } else {
+          next[k] = d;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [
     spending?.category_rules,
     spending?.available_properties,
@@ -856,14 +875,14 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   };
 
   const getTriageDraft = (groupKey: string): TriageDraft =>
-    triageDrafts[groupKey] ?? { category: '', customCategory: '', txType: '' };
+    triageDrafts[groupKey] ?? { category: '', customCategory: '', txType: '', propertyId: '' };
 
   const resolveTriageCategory = (draft: TriageDraft): string =>
     draft.category === CUSTOM_CATEGORY_SENTINEL ? draft.customCategory.trim() : draft.category.trim();
 
   const updateTriageDraft = (groupKey: string, patch: Partial<TriageDraft>) => {
     setTriageDrafts((prev) => {
-      const current = prev[groupKey] ?? { category: '', customCategory: '', txType: '' };
+      const current = prev[groupKey] ?? { category: '', customCategory: '', txType: '', propertyId: '' };
       const prevInferred = inferTransferTxType(resolveTriageCategory(current));
       const next = { ...current, ...patch };
       if (
@@ -899,6 +918,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       ) {
         next.txType = '';
       }
+      if (next.txType !== 'property_expense' && next.txType !== 'rent') {
+        next.propertyId = '';
+      }
       return { ...prev, [groupKey]: next };
     });
   };
@@ -920,15 +942,23 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
       return;
     }
     const effectiveTxType = draft.txType || inferTransferTxType(chosenCat) || null;
+    const effectivePropertyId =
+      effectiveTxType === 'property_expense' || effectiveTxType === 'rent'
+        ? draft.propertyId.trim() || null
+        : null;
     invalidatePreview();
     setBusyTriageKeys((prev) => ({ ...prev, [group.group_key]: 'rule' }));
     setTriageFeedback(null);
     try {
-      await bridge.callServerTool('app_update_category_rule', {
+      const payload: Record<string, unknown> = {
         pattern,
         category: chosenCat,
         tx_type: effectiveTxType,
-      });
+      };
+      if (effectivePropertyId) {
+        payload.property_id = effectivePropertyId;
+      }
+      await bridge.callServerTool('app_update_category_rule', payload);
       if (!mountedRef.current) return;
       setTriageDrafts((prev) => {
         const next = { ...prev };
@@ -986,16 +1016,24 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     }
     const shouldLock = chosenCat.toLowerCase() !== 'uncategorized';
     const effectiveTxType = draft.txType || inferTransferTxType(chosenCat) || null;
+    const effectivePropertyId =
+      effectiveTxType === 'property_expense' || effectiveTxType === 'rent'
+        ? draft.propertyId.trim() || null
+        : null;
     invalidatePreview();
     setBusyTriageKeys((prev) => ({ ...prev, [group.group_key]: 'assign' }));
     setTriageFeedback(null);
     try {
-      const res = await bridge.callServerTool('app_categorize_transactions', {
+      const payload: Record<string, unknown> = {
         transaction_ids: group.tx_ids,
         category: chosenCat,
         tx_type: effectiveTxType,
         lock: shouldLock,
-      });
+      };
+      if (effectivePropertyId) {
+        payload.property_id = effectivePropertyId;
+      }
+      const res = await bridge.callServerTool('app_categorize_transactions', payload);
       if (!mountedRef.current) return;
       setTriageDrafts((prev) => {
         const next = { ...prev };
@@ -1059,9 +1097,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         suggestClientRulePattern(group.sample_merchant || group.sample_description || group.display_name),
     );
     const cat = resolveTriageCategory(draft);
+    const nextTxType = draft.txType || inferTransferTxType(cat);
     setRuleCategory(cat);
-    setRuleTxType(draft.txType || inferTransferTxType(cat));
-    setRulePropertyId('');
+    setRuleTxType(nextTxType);
+    setRulePropertyId(
+      nextTxType === 'property_expense' || nextTxType === 'rent' ? draft.propertyId : '',
+    );
     setRuleFeedback(null);
     rulePatternRef.current?.focus();
   };
@@ -1559,6 +1600,27 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
           <div className="fp-kpi-sub">
             {formatMoney(s.internal_transfers_excluded_usd, currency, fx)} excluded from burn
           </div>
+          {(s.rental_cashflow_excluded_count ?? 0) > 0 && (() => {
+            const rentalCount = s.rental_cashflow_excluded_count ?? 0;
+            const rentalOut =
+              currency === 'EUR'
+                ? (s.rental_expenses_excluded_eur ?? (s.rental_expenses_excluded_usd ?? 0) / fx)
+                : (s.rental_expenses_excluded_usd ?? 0);
+            const rentalIn =
+              currency === 'EUR'
+                ? (s.rental_income_excluded_eur ?? (s.rental_income_excluded_usd ?? 0) / fx)
+                : (s.rental_income_excluded_usd ?? 0);
+            const parts: string[] = [];
+            if (rentalOut > 0) parts.push(`${formatSignedCurrency(rentalOut, currency, 0)} out`);
+            if (rentalIn > 0) parts.push(`${formatSignedCurrency(rentalIn, currency, 0)} in`);
+            const detail = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+            return (
+              <div className="fp-kpi-sub">
+                +{rentalCount} rental cash flow{rentalCount === 1 ? '' : 's'}
+                {detail} • Real Estate tab
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -1777,6 +1839,26 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                           <option value="tax">Tax</option>
                           <option value="property_expense">Property Expense</option>
                         </select>
+
+                        {(draft.txType === 'property_expense' || draft.txType === 'rent') &&
+                          (spending.available_properties?.length ?? 0) > 0 && (
+                            <select
+                              aria-label={`Triage property for ${group.display_name}`}
+                              className="fp-select fp-select--compact"
+                              disabled={isBusy}
+                              value={draft.propertyId}
+                              onChange={(e) =>
+                                updateTriageDraft(group.group_key, { propertyId: e.target.value })
+                              }
+                            >
+                              <option value="">Property: None</option>
+                              {(spending.available_properties ?? []).map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name} ({p.property_role === 'primary_residence' ? 'Primary' : 'Rental'})
+                                </option>
+                              ))}
+                            </select>
+                          )}
 
                         <button
                           type="button"
