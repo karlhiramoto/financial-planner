@@ -283,6 +283,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [staleServerNotice, setStaleServerNotice] = useState<StaleServerNoticeState | null>(null);
   const [profileReloadWarning, setProfileReloadWarning] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [dataModeResetSeq, setDataModeResetSeq] = useState<number>(0);
+  const [modeSwitching, setModeSwitching] = useState<boolean>(false);
   const [lastRefreshedAtByTab, setLastRefreshedAtByTab] = useState<Partial<Record<TabId, string>>>({});
 
   const refreshDescId = useId();
@@ -1272,6 +1274,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   };
 
   const switchDataMode = async (target: 'demo' | 'live') => {
+    setModeSwitching(true);
     try {
       setErrorBanner(null);
       if (target === 'demo') {
@@ -1284,6 +1287,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       resetRealEstate();
       clearModeScopedState(target);
       setDataMode(target);
+      setDataModeResetSeq((n) => n + 1);
       await fetchTabStateRef.current(
         activeTabRef.current,
         currencyRef.current,
@@ -1300,6 +1304,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         retryLabel:
           target === 'demo' ? 'Retry loading demo dataset' : 'Retry switching to live ledger',
       });
+    } finally {
+      if (mountedRef.current) setModeSwitching(false);
     }
   };
 
@@ -1602,6 +1608,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           <ConnectionsTab
             connections={connections}
             bridge={bridge}
+            dataMode={dataMode}
+            dataModeResetSeq={dataModeResetSeq}
+            modeSwitching={modeSwitching}
             canSync={connected && canCallServerTools}
             syncPending={isSyncRequestPending}
             syncingCountry={
