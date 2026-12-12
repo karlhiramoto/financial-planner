@@ -20,6 +20,7 @@ from .property_statements import (
     parse_pm_owner_csv,
 )
 from .propertyware_pdf import parse_propertyware_owner_pdf
+from .santander_pension_pdf import parse_santander_pension_pdf
 
 TEXT_STATEMENT_EXTENSIONS = {".csv", ".tsv", ".txt"}
 XLSX_MIME_MARKER = "spreadsheetml.sheet"
@@ -132,6 +133,16 @@ def dispatch_statement_parser(
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             )
+        if hint in {"santander_pension_pdf", "santander_pension"}:
+            return parse_santander_pension_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                portal_id=portal_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
         pdf_parsers = (
             lambda: parse_propertyware_owner_pdf(
                 path,
@@ -178,6 +189,15 @@ def dispatch_statement_parser(
                 repo,
                 document_id=document_id,
                 parser_hint=hint,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            ),
+            lambda: parse_santander_pension_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                portal_id=portal_id,
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             ),
