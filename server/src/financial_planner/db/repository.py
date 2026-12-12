@@ -3078,12 +3078,11 @@ class LedgerRepository:
         with self.immediate_transaction() as c:
             return _exec(c)
 
-    def list_sold_properties(self) -> list[dict[str, str]]:
-        """Return `id`, `name`, and `property_role` of every property marked as sold (`active = 0`)."""
+    def list_sold_properties(self, *, include_disposed_date: bool = False) -> list[dict[str, Any]]:
+        """Return `id`, `name`, and `property_role` (and optionally `disposed_date`) of sold properties (`active = 0`)."""
+        cols = "id, name, property_role, disposed_date" if include_disposed_date else "id, name, property_role"
         with self.connect() as c:
-            rows = c.execute(
-                "SELECT id, name, property_role FROM properties WHERE active = 0 ORDER BY name, id"
-            ).fetchall()
+            rows = c.execute(f"SELECT {cols} FROM properties WHERE active = 0 ORDER BY name, id").fetchall()  # noqa: S608
         return [dict(r) for r in rows]
 
     def list_properties_with_mortgages(

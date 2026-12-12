@@ -661,11 +661,16 @@ def rebuild_net_worth_history(
                 )
 
     # Reconstruct Real Estate & Mortgages across all months (include disposed inactive properties for historical equity)
-    properties = [
-        p
-        for p in repo.list_properties_with_mortgages(active_only=False)
-        if p.get("active", True) or str(p.get("disposed_date") or "").strip()
-    ]
+    all_props_raw = repo.list_properties_with_mortgages(active_only=False)
+    properties: list[dict[str, Any]] = []
+    for p in all_props_raw:
+        if p.get("active", True) or str(p.get("disposed_date") or "").strip():
+            properties.append(p)
+        else:
+            gaps.append(
+                f"{p['name']} (sold): no Sale Date (disposed_date) set — add its Sale Date in Real Estate -> Sold Properties "
+                "to include its pre-sale equity in historical Net Worth."
+            )
     all_cashflows = repo.list_all_property_cashflows()
     cf_months_by_prop: dict[str, list[str]] = {}
     for cf in all_cashflows:

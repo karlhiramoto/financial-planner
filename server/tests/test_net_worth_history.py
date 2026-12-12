@@ -1208,4 +1208,73 @@ def test_loop2_regressions_multichunk_historical_only_paidoff_mortgage_and_dispo
     assert snaps.get("2023-06-30", {}).get("rental_real_estate_net_usd", 0.0) == pytest.approx(0.0, abs=0.01)
 
 
+@pytest.mark.asyncio
+async def test_unified_sold_active_and_disposed_date_lifecycle(tmp_path: Path) -> None:
+    """Setting disposed_date <= today marks active=False, sold without disposed_date flags gap, and reactivating clears disposed_date."""
+    from financial_planner.main import create_server
+
+    mcp, rt = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    rt.live_repo.upsert_fx_rate("2026-12-12", "EUR", "USD", 1.10, "manual")
+
+    # 1. Create active property with acquisition date
+    await mcp.call_tool(
+        "app_upsert_property",
+        {
+            "payload": {
+                "id": "prop_uni",
+                "name": "Unified Rental",
+                "property_role": "managed_rental",
+                "country": "US",
+                "currency": "USD",
+                "estimated_value": 300000.0,
+                "acquired_date": "2022-01-15",
+                "purchase_price_local": 260000.0,
+            }
+        },
+    )
+
+    # 2. Setting a past disposed_date automatically marks active=False and moves it to sold_properties
+    sold_res = (
+        await mcp.call_tool(
+            "app_upsert_property",
+            {"payload": {"id": "prop_uni", "disposed_date": "2024-06-15"}},
+        )
+    ).structured_content
+    assert sold_res["property"]["active"] is False
+    assert sold_res["property"]["disposed_date"] == "2024-06-15"
+    assert sold_res["real_estate"]["rentals"] == []
+    assert sold_res["real_estate"]["sold_properties"] == [
+        {
+            "id": "prop_uni",
+            "name": "Unified Rental",
+            "property_role": "managed_rental",
+            "disposed_date": "2024-06-15",
+        }
+    ]
+    assert sold_res["net_worth"]["totals"]["rental_real_estate_net_usd"] == pytest.approx(0.0)
+
+    # 3. Conflicting active=True + past disposed_date is rejected
+    with pytest.raises(Exception, match="disposed_date"):
+        await mcp.call_tool(
+            "app_upsert_property",
+            {"payload": {"id": "prop_uni", "active": True, "disposed_date": "2024-06-15"}},
+        )
+
+    # 4. Reactivating clears past disposed_date automatically
+    react_res = (
+        await mcp.call_tool("app_upsert_property", {"payload": {"id": "prop_uni", "active": True}})
+    ).structured_content
+    assert react_res["property"]["active"] is True
+    assert react_res["property"]["disposed_date"] is None
+    assert [r["id"] for r in react_res["real_estate"]["rentals"]] == ["prop_uni"]
+    assert react_res["real_estate"]["sold_properties"] == []
+    assert react_res["net_worth"]["totals"]["rental_real_estate_net_usd"] == pytest.approx(300000.0)
+
+    # 5. Marking sold without disposed_date emits actionable gap in rebuild_net_worth_history
+    await mcp.call_tool("app_upsert_property", {"payload": {"id": "prop_uni", "active": False}})
+    rep = rebuild_net_worth_history(rt.live_repo, start_date="2022-01-01", today="2025-01-31")
+    assert any("Unified Rental (sold): no Sale Date" in g for g in rep["coverage_summary"]["gaps"])
+
+
+
 

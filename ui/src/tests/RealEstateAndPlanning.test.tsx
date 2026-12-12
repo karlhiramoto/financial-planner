@@ -751,6 +751,45 @@ describe('RealEstateTab', () => {
       expect(screen.getByRole('alert')).toHaveTextContent(/The slug 'prop_oak' is already used by the sold property 'Demo Oak Rental'/i);
       expect(callServerTool).not.toHaveBeenCalled();
     });
+
+    it('lets the user save a Sale Date (disposed_date) directly from the Sold Properties card and resets stale draft on refresh', async () => {
+      const callServerTool = vi.fn(async () => ({ status: 'saved', real_estate: SOLD_RE }));
+      const { rerender } = render(
+        <RealEstateTab
+          realEstate={SOLD_RE}
+          currency="USD"
+          bridge={makeBridge({ callServerTool })}
+          canEdit={true}
+        />,
+      );
+      const saleInput = screen.getByLabelText(/Sale date for Demo Oak Rental/i, { selector: 'input' }) as HTMLInputElement;
+      fireEvent.change(saleInput, { target: { value: '2024-06-15' } });
+      fireEvent.click(screen.getByRole('button', { name: /Save sale date for Demo Oak Rental/i }));
+      await waitFor(() =>
+        expect(callServerTool).toHaveBeenCalledWith(
+          'app_upsert_property',
+          expect.objectContaining({
+            payload: { id: 'prop_oak', disposed_date: '2024-06-15' },
+          }),
+        ),
+      );
+
+      // Re-rendering with refreshed server data (e.g., mode switch or external update) clears stale draft input
+      fireEvent.change(saleInput, { target: { value: '2025-01-01' } });
+      expect(saleInput.value).toBe('2025-01-01');
+      rerender(
+        <RealEstateTab
+          realEstate={{
+            ...SOLD_RE,
+            sold_properties: [{ id: 'prop_oak', name: 'Demo Oak Rental', property_role: 'managed_rental', disposed_date: '2024-06-15' }],
+          }}
+          currency="USD"
+          bridge={makeBridge({ callServerTool })}
+          canEdit={true}
+        />,
+      );
+      expect((screen.getByLabelText(/Sale date for Demo Oak Rental/i, { selector: 'input' }) as HTMLInputElement).value).toBe('2024-06-15');
+    });
   });
 
   it('covers Edit/Delete Property, Portal, Mortgage, Mortgage-Payment ledger, Escape, client validation, Variance badge, Multi-Year chart, and Primary Escrow column', async () => {

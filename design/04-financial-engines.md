@@ -100,7 +100,8 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
 
 ## 6. Real Estate Analytics (`engines/real_estate.py`)
 - **Sold Properties (`properties.active = 0`):**
-  - Left out of Net Worth, mortgage debt, every rental metric, and all years of `portfolio_annual_history`; listed as `id`/`name`/`property_role` in `sold_properties`.
+  - Left out of Net Worth, mortgage debt, every rental metric, and all years of `portfolio_annual_history`; listed as `id`/`name`/`property_role` (plus `disposed_date` in Real Estate) in `sold_properties`.
+  - Setting `disposed_date <= today` in property upserts automatically marks `active = 0` (sold), while reactivating (`active = True`) clears a past `disposed_date`; `rebuild_net_worth_history()` includes sold properties with `disposed_date` up to `dt_s < disposed_date` and flags sold properties missing `disposed_date` in `coverage_summary.gaps`.
   - Mortgages, cash flows, ledger entries, and transaction and rule links are kept, so reactivating restores the property exactly.
   - Statement matchers (`resolve_matching_property_id`, `resolve_matching_mortgage`, `_resolve_hoa_property_id`) keep sold properties, inactive/paid-off mortgages, and conflicting-suffix mortgages in their disambiguation pools, keep configured portals scoped to their linked pools, and reject matches resolving to an inactive/sold property or mortgage (`None` / `requires_review`), so late or re-synced statements for a sold property never fall through a single-servicer, single-portal, or shared-HOA fallback onto a remaining active property.
   - Linked rental cash flows of a sold rental stay out of personal burn. Deleting a property instead clears those links (`ON DELETE SET NULL`), which returns its transactions to personal burn.

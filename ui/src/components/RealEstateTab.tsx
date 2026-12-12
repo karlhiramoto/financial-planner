@@ -290,7 +290,7 @@ export interface RealEstateSummaryReport {
   portals?: PropertyPortalItem[];
   primary_residences: PrimaryResidenceItem[];
   rentals: RentalPropertyItem[];
-  sold_properties?: Array<{ id: string; name: string; property_role: string }>;
+  sold_properties?: Array<{ id: string; name: string; property_role: string; disposed_date?: string | null }>;
   portfolio_annual_history?: PortfolioAnnualHistoryRow[];
   warnings: string[];
   advisory_disclaimer: string;
@@ -717,7 +717,10 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
       return prev;
     });
     setActionError((prev) => (prev?.source === 'period' ? null : prev));
+    setSoldSaleDates({});
   }, [realEstate]);
+
+  const [soldSaleDates, setSoldSaleDates] = useState<Record<string, string>>({});
 
   // Close open edit forms and delete confirmations if editing capability is disabled
   useEffect(() => {
@@ -1305,6 +1308,47 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
         setActionError({
           source: 'action',
           message: `Could not ${sold ? `mark '${prop.name}' as sold` : `reactivate '${prop.name}'`}: ${errMsg(err)}`,
+        });
+      }
+    } finally {
+      busySaveRef.current = false;
+      if (mountedRef.current) setBusySave(false);
+    }
+  };
+
+  const handleSaveSoldSaleDate = async (prop: { id: string | number; name: string; disposed_date?: string | null }) => {
+    if (busySaveRef.current || busyPeriodRef.current) return;
+    const pid = String(prop.id);
+    const rawDate = (soldSaleDates[pid] ?? prop.disposed_date ?? '').trim();
+    if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      setActionError({ source: 'action', message: 'Sale date must be in YYYY-MM-DD format.' });
+      return;
+    }
+    busySaveRef.current = true;
+    setBusySave(true);
+    setActionError(null);
+    setStatusMessage(null);
+    try {
+      await runMutation('app_upsert_property', {
+        payload: { id: pid, disposed_date: rawDate || null },
+      });
+      if (!mountedRef.current) return;
+      setSoldSaleDates((prev) => {
+        if (!(pid in prev)) return prev;
+        const next = { ...prev };
+        delete next[pid];
+        return next;
+      });
+      setStatusMessage(
+        rawDate
+          ? `Saved sale date (${rawDate}) for '${prop.name}'.`
+          : `Cleared sale date for '${prop.name}'.`,
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        setActionError({
+          source: 'action',
+          message: `Could not update sale date for '${prop.name}': ${errMsg(err)}`,
         });
       }
     } finally {
@@ -3414,22 +3458,48 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
               Not counted in Net Worth or rental analytics. Linked rental cash flows stay out of personal spending.
             </span>
           </div>
-          {soldProperties.map((p) => (
-            <div key={p.id} className="fp-controls" style={{ flexWrap: 'wrap' }}>
-              <strong>{p.name}</strong>
-              {canEdit && (
-                <button
-                  type="button"
-                  className="fp-btn fp-btn--xs"
-                  disabled={busyAny}
-                  aria-label={`Reactivate ${p.name}`}
-                  onClick={() => void handleSetPropertySold(p, false)}
-                >
-                  <RefreshCw size={10} aria-hidden="true" /> Reactivate
-                </button>
-              )}
-            </div>
-          ))}
+          {soldProperties.map((p) => {
+            const saleVal = soldSaleDates[p.id] ?? (p.disposed_date ?? '');
+            return (
+              <div key={p.id} className="fp-controls" style={{ flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                <strong>{p.name}</strong>
+                {p.disposed_date && <span className="fp-kpi-sub">Sold {p.disposed_date}</span>}
+                {canEdit && (
+                  <>
+                    <label className="fp-kpi-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      Sale Date
+                      <input
+                        type="date"
+                        className="fp-input fp-input--compact"
+                        aria-label={`Sale date for ${p.name}`}
+                        value={saleVal}
+                        disabled={busyAny}
+                        onChange={(e) => setSoldSaleDates((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="fp-btn fp-btn--xs"
+                      disabled={busyAny}
+                      aria-label={`Save sale date for ${p.name}`}
+                      onClick={() => void handleSaveSoldSaleDate(p)}
+                    >
+                      Save Date
+                    </button>
+                    <button
+                      type="button"
+                      className="fp-btn fp-btn--xs"
+                      disabled={busyAny}
+                      aria-label={`Reactivate ${p.name}`}
+                      onClick={() => void handleSetPropertySold(p, false)}
+                    >
+                      <RefreshCw size={10} aria-hidden="true" /> Reactivate
+                    </button>
+                  </>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

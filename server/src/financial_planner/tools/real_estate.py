@@ -28,6 +28,7 @@ from ..db.repository import (
     ALLOWED_TAX_INS_PAID_BY,
     normalize_loan_suffix,
     normalize_property_aliases,
+    utc_now_iso,
 )
 from ..engines.net_worth import compute_net_worth_summary
 from ..engines.net_worth_history import maybe_refresh_reconstructed_history
@@ -265,19 +266,41 @@ def register(ctx: ToolContext) -> None:
             else:
                 country = str(existing["country"])
 
-            # `active=False` marks a property as sold; an edit that omits it never brings a sold property back
-            if payload.get("active") is not None:
-                active = _parse_strict_bool(payload["active"], field="active")
-            else:
-                active = bool(existing["active"]) if existing is not None else True
-
             data: dict[str, Any] = {
                 "id": prop_id,
                 "name": name,
                 "property_role": role,
                 "country": country,
-                "active": active,
             }
+
+            today_str = utc_now_iso()[:10]
+            if "disposed_date" in payload:
+                data["disposed_date"] = _validate_opt_iso_date(payload.get("disposed_date"), "disposed_date")
+            effective_disposed = (
+                data["disposed_date"]
+                if "disposed_date" in data
+                else (str(existing.get("disposed_date") or "").strip() or None if existing else None)
+            )
+
+            # Unify `active = 0` (sold) and `disposed_date <= today`:
+            # - Setting a past/today `disposed_date` automatically marks the property sold (`active = False`)
+            #   unless `active=True` is explicitly requested (which rejects a conflicting past `disposed_date`).
+            # - Reactivating (`active=True`) automatically clears a past `disposed_date`.
+            # - Editing a sold property without specifying `active` preserves `active = False`.
+            if payload.get("active") is not None:
+                active = _parse_strict_bool(payload["active"], field="active")
+                if active and effective_disposed and effective_disposed <= today_str:
+                    if "disposed_date" in payload and payload.get("disposed_date") not in (None, ""):
+                        raise ValueError(
+                            "Cannot set a past or current disposed_date on an active property; omit active or set active=false."
+                        )
+                    data["disposed_date"] = None
+            else:
+                active = bool(existing["active"]) if existing is not None else True
+                if effective_disposed and effective_disposed <= today_str:
+                    active = False
+
+            data["active"] = active
 
             if existing is None or payload.get("currency") is not None:
                 raw_ccy = payload.get("currency")
@@ -310,8 +333,6 @@ def register(ctx: ToolContext) -> None:
                 data["valuation_as_of"] = _validate_opt_iso_date(payload.get("valuation_as_of"), "valuation_as_of")
             if "acquired_date" in payload:
                 data["acquired_date"] = _validate_opt_iso_date(payload.get("acquired_date"), "acquired_date")
-            if "disposed_date" in payload:
-                data["disposed_date"] = _validate_opt_iso_date(payload.get("disposed_date"), "disposed_date")
             if "purchase_price_local" in payload:
                 raw_pp = payload.get("purchase_price_local")
                 data["purchase_price_local"] = (
@@ -465,6 +486,7 @@ def register(ctx: ToolContext) -> None:
                             f"Portal '{portal_id}' has kind '{pt['portal_kind']}', expected 'mortgage_servicer'."
                         )
                 data["portal_id"] = portal_id
+
             if existing is None or payload.get("currency") is not None:
                 raw_ccy = payload.get("currency")
                 default_prop_ccy = str(prop_row.get("currency") or "USD").strip().upper()
