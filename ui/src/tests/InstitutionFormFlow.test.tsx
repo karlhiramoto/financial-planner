@@ -1,13 +1,16 @@
 /**
- * Characterization tests for the Connections tab's Add / Edit Institution form: the create payload
- * per connector (trimmed fields, per-connector config, GLOBAL VPN rule, blank portal as null), the
- * edit prefill from each institution's config and the changed-keys-only update payload, connector
- * and country switches, Cancel Edit, the save lifecycle (busy label and guards, blank-field
- * guards, error banner, form reset only when no other edit started mid-save, unmount), and the
- * parent boundaries that touch the form: row Edit and checklist Edit Connection (closing the
- * delete confirmation and clearing the tab banner), deleting the edited institution, and a full
- * backup restore (which leaves edit mode but keeps the typed values). ConnectionsTab is rendered
- * directly so each test controls the bridge, `onRefresh`, and the connections payload.
+ * Characterization and hardening tests for the Connections tab's Add / Edit Institution form:
+ * the create payload per connector (trimmed fields, per-connector config, GLOBAL VPN rule, blank
+ * portal as null), masked Enable Banking `session_id` secret-input hardening and auto-remask,
+ * the edit prefill from each institution's config and the changed-keys-only update payload,
+ * connector and country switches, Cancel Edit, the save lifecycle (busy label and guards,
+ * blank-field guards, error banner, form reset only when no other edit started mid-save,
+ * unmount), live <-> demo data-mode isolation (form reset and dropping late saves / setup-link
+ * rejections), in-form Next Steps to Link guide behaviors, and the parent boundaries that touch
+ * the form: row Edit and checklist Edit Connection (closing the delete confirmation and clearing
+ * the tab banner), deleting the edited institution (including in-flight delete races), and full /
+ * connections_only / credentials_only backup restores. ConnectionsTab is rendered directly so each
+ * test controls the bridge, `onRefresh`, and the connections payload.
  */
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
@@ -64,7 +67,7 @@ const INSTITUTIONS: InstitutionItem[] = [
   makeInstitution({ id: 'synthetic_drive', name: 'Synthetic Drive Folder', connector_type: 'gdrive_folder', country_group: 'GLOBAL' }),
 ];
 
-const EDIT_CHECKLIST_ITEM = {
+const EDIT_CHECKLIST_ITEM: CredentialChecklistItem = {
   key_id: 'synthetic_flex:config',
   scope: 'institution',
   connector_type: 'ibkr_flex',
@@ -72,17 +75,19 @@ const EDIT_CHECKLIST_ITEM = {
   field: 'query_id',
   required: true,
   status: 'config_missing',
-  kind: 'config',
+  kind: 'institution_config',
   action_type: 'edit_institution',
   portability: 'reusable',
   used_by_institutions: ['synthetic_flex'],
   institution_enabled: true,
+  was_configured_on_source: null,
+  included_in_encrypted_bundle: false,
   hint: 'Synthetic hint.',
-} as unknown as CredentialChecklistItem;
+};
 
-function connectionsFor(dataMode: 'demo' | 'live' = 'live'): ConnectionsPayload {
+function connectionsFor(): ConnectionsPayload {
   return makeConnections({
-    data_mode: dataMode,
+    data_mode: 'live',
     backups: [BACKUP_FILE],
     country_groups: {
       GLOBAL: { label: 'Global (No VPN)', expected_ip_countries: [] },
@@ -103,17 +108,29 @@ function connectionsFor(dataMode: 'demo' | 'live' = 'live'): ConnectionsPayload 
       deprecated: 0,
       action_required: 1,
     },
-  } as Partial<ConnectionsPayload>);
+  });
 }
 
 type ToolHandler = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
+interface TabPropOverrides {
+  dataMode?: 'demo' | 'live';
+  dataModeResetSeq?: number;
+  modeSwitching?: boolean;
+}
+
 interface Harness {
   callServerTool: ReturnType<typeof vi.fn>;
   onRefresh: ReturnType<typeof vi.fn>;
+  onLoadDemo: ReturnType<typeof vi.fn>;
+  onSwitchToLive: ReturnType<typeof vi.fn>;
   unmount: () => void;
-  /** Re-renders with new bridge overrides and/or connections payload overrides. */
-  rerenderWith: (bridgeOverrides?: Partial<HostBridge>, connectionsOverrides?: Partial<ConnectionsPayload>) => void;
+  /** Re-renders with new bridge overrides, connections payload overrides, and/or ConnectionsTab props. */
+  rerenderWith: (
+    bridgeOverrides?: Partial<HostBridge>,
+    connectionsOverrides?: Partial<ConnectionsPayload>,
+    tabProps?: TabPropOverrides,
+  ) => void;
 }
 
 const defaultHandler: ToolHandler = async (name, args) => {
@@ -147,10 +164,13 @@ function renderTab(handler: ToolHandler = defaultHandler, bridgeOverrides: Parti
   const onSyncCountry = vi.fn(async () => {});
   const onLoadDemo = vi.fn(async () => {});
   const onSwitchToLive = vi.fn(async () => {});
-  const tab = (bridge: HostBridge, connections: ConnectionsPayload) => (
+  const tab = (bridge: HostBridge, connections: ConnectionsPayload, tabProps: TabPropOverrides = {}) => (
     <ConnectionsTab
       connections={connections}
       bridge={bridge}
+      dataMode={tabProps.dataMode}
+      dataModeResetSeq={tabProps.dataModeResetSeq}
+      modeSwitching={tabProps.modeSwitching}
       canSync
       syncPending={false}
       syncingCountry={null}
@@ -161,11 +181,19 @@ function renderTab(handler: ToolHandler = defaultHandler, bridgeOverrides: Parti
     />
   );
   const { rerender, unmount } = render(tab(makeBridge({ callServerTool, ...bridgeOverrides }), connectionsFor()));
-  const rerenderWith = (nextBridge: Partial<HostBridge> = {}, nextConnections: Partial<ConnectionsPayload> = {}) =>
+  const rerenderWith = (
+    nextBridge: Partial<HostBridge> = {},
+    nextConnections: Partial<ConnectionsPayload> = {},
+    tabProps: TabPropOverrides = {},
+  ) =>
     rerender(
-      tab(makeBridge({ callServerTool, ...bridgeOverrides, ...nextBridge }), { ...connectionsFor(), ...nextConnections }),
+      tab(
+        makeBridge({ callServerTool, ...bridgeOverrides, ...nextBridge }),
+        { ...connectionsFor(), ...nextConnections },
+        tabProps,
+      ),
     );
-  return { callServerTool, onRefresh, unmount, rerenderWith };
+  return { callServerTool, onRefresh, onLoadDemo, onSwitchToLive, unmount, rerenderWith };
 }
 
 /** Routes `app_add_institution` through deferreds so a test can hold each save open. */
@@ -363,6 +391,60 @@ describe('Add Institution (create)', () => {
     await submit();
     expect(lastPayload(h)).toMatchObject({ connector_type: 'enable_banking' });
     expect(lastPayload(h).config).toEqual({});
+  });
+
+  it('masks Enable Banking Session ID with secret-input hardening and auto-remasks on transitions', async () => {
+    const { h, saves } = renderWithPendingSaves();
+    choose('Connector Type', 'enable_banking');
+    const sessionInput = input('Enable Banking Session ID');
+    const toggleBtn = within(form()).getByRole('button', { name: 'Show session ID' });
+
+    expect(sessionInput).toHaveAttribute('type', 'password');
+    expect(sessionInput).toHaveAttribute('autocomplete', 'new-password');
+    expect(sessionInput).toHaveAttribute('autocapitalize', 'off');
+    expect(sessionInput).toHaveAttribute('autocorrect', 'off');
+    expect(sessionInput).toHaveAttribute('spellcheck', 'false');
+    expect(sessionInput).toHaveAttribute('data-1p-ignore', 'true');
+    expect(sessionInput).toHaveAttribute('data-lpignore', 'true');
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(toggleBtn).toHaveAttribute('aria-controls', sessionInput.id);
+
+    // Reveal then verify connector switch remasks
+    fireEvent.click(toggleBtn);
+    expect(sessionInput).toHaveAttribute('type', 'text');
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    choose('Connector Type', 'plaid');
+    choose('Connector Type', 'enable_banking');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+
+    // Reveal, start save -> input is readOnly and toggle is ignored while saving, then remasks on save
+    type('Institution Slug', 'synthetic_eb_masked');
+    type('Institution Display Name', 'Synthetic EB Masked');
+    type('Enable Banking Session ID', 'synthetic-secret-session');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    await submit();
+    expect(input('Enable Banking Session ID')).toHaveAttribute('readonly');
+    expect(within(form()).getByRole('button', { name: 'Show session ID' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+
+    await act(async () => {
+      saves[0].resolve({});
+    });
+    choose('Connector Type', 'enable_banking');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+
+    // Starting an edit also remasks
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    await editRow('Synthetic EB Bank');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+    expect(input('Enable Banking Session ID').value).toBe('');
+    expect(h.onRefresh).toHaveBeenCalledTimes(1);
   });
 
   it('always sends the chosen Plaid environment', async () => {
@@ -677,6 +759,17 @@ describe('Next Steps to Link guide inside the form', () => {
     expect(guideAlert()).toBeNull();
   });
 
+  it('drops an in-flight setup-link failure that settles after a data_mode switch', async () => {
+    const { opens, openLink } = pendingOpenLink();
+    const h = renderTab(defaultHandler, { openLink });
+    fireEvent.click(portalButton());
+    h.rerenderWith({}, { data_mode: 'demo' });
+    await act(async () => {
+      opens[0].reject(new Error('Synthetic cross-mode link failure'));
+    });
+    expect(guideAlert()).toBeNull();
+  });
+
   it('hides a setup-link error once the host can no longer open links', async () => {
     const openLink = vi.fn(async () => {
       throw new Error('Synthetic host refusal');
@@ -731,26 +824,264 @@ describe('Parent boundaries that touch the institution form', () => {
     expect(input('IBKR Flex Query ID').value).toBe('777');
   });
 
-  it('deleting the edited institution resets the form; deleting another keeps the edit', async () => {
-    const confirmDelete = async (name: string) => {
+  it('deleting the edited institution resets the form; deleting another keeps the edit (including in-flight delete races)', async () => {
+    const deletes: Array<ReturnType<typeof deferred<Record<string, unknown>>>> = [];
+    renderTab(async (name, args) => {
+      if (name === 'app_delete_institution') {
+        const d = deferred<Record<string, unknown>>();
+        deletes.push(d);
+        return d.promise;
+      }
+      return defaultHandler(name, args);
+    });
+    const startDelete = (name: string) => {
       fireEvent.click(screen.getByRole('button', { name: `Delete ${name}` }));
       const region = screen.getByRole('region', { name: 'Confirm Institution Deletion' });
-      await act(async () => {
-        fireEvent.click(within(region).getByRole('button', { name: 'Confirm Delete' }));
-      });
+      fireEvent.click(within(region).getByRole('button', { name: 'Confirm Delete' }));
     };
-    renderTab();
+
+    // Deleting a non-edited institution keeps the current edit open
     await editRow('Synthetic Flex');
-    await confirmDelete('Synthetic Plaid Bank');
+    startDelete('Synthetic Plaid Bank');
+    await act(async () => {
+      deletes[0].resolve({ status: 'deleted', deleted_accounts: 0, warnings: [] });
+    });
     expect(heading()).toBe('Edit Institution (synthetic_flex)');
 
-    await confirmDelete('Synthetic Flex');
+    // In-flight delete started while not editing Synthetic Flex, then user edits Synthetic Flex mid-delete -> resets on settle
+    cancelEdit();
+    startDelete('Synthetic Flex');
+    await editRow('Synthetic Flex');
+    expect(heading()).toBe('Edit Institution (synthetic_flex)');
+    await act(async () => {
+      deletes[1].resolve({ status: 'deleted', deleted_accounts: 0, warnings: [] });
+    });
     expectBlankAddForm();
+
+    // In-flight delete of Synthetic Flex while editing it, then user switches edit to Synthetic Schwab MCP mid-delete -> keeps Schwab edit
+    await editRow('Synthetic Flex');
+    startDelete('Synthetic Flex');
+    await editRow('Synthetic Schwab MCP');
+    await act(async () => {
+      deletes[2].resolve({ status: 'deleted', deleted_accounts: 0, warnings: [] });
+    });
+    expect(heading()).toBe('Edit Institution (synthetic_schwab_mcp)');
   });
 
-  it.each(['full', 'connections_only'] as const)('a %s backup restore leaves edit mode but keeps the typed values, so the next save is a create', async (mode) => {
-    const h = renderTab();
+  it('resets form state, remasks session ID, unlocks submit, and drops late in-flight saves across live <-> demo switches', async () => {
+    const { h, saves } = renderWithPendingSaves();
+    await editRow('Synthetic EB Bank');
+    type('Enable Banking Session ID', 'synthetic-live-secret');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+
+    // Start a save in live mode, then switch to demo mode before it resolves
+    await submit();
+    expect(submitButton()).toBeDisabled();
+    h.rerenderWith({}, { data_mode: 'demo' });
+
+    // Form is fully reset, secret remasked, and submit unlocked in demo mode
+    expectBlankAddForm();
+    expect(submitButton()).not.toBeDisabled();
+    choose('Connector Type', 'enable_banking');
+    expect(input('Enable Banking Session ID').value).toBe('');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+
+    // Late resolution of the live-mode save does not bleed feedback, reset demo typing, or call onRefresh
+    type('Institution Slug', 'synthetic_demo_draft');
+    await act(async () => {
+      saves[0].resolve({});
+    });
+    expect(input('Institution Slug').value).toBe('synthetic_demo_draft');
+    expect(screen.queryByText(/updated in local ledger/i)).not.toBeInTheDocument();
+    expect(h.onRefresh).not.toHaveBeenCalled();
+
+    // Late rejection of a demo-mode save after switching back to live mode is also dropped
+    type('Institution Display Name', 'Synthetic Demo Draft');
+    await submit();
+    h.rerenderWith({}, { data_mode: 'live' });
+    expectBlankAddForm();
+    expect(submitButton()).not.toBeDisabled();
+    await act(async () => {
+      saves[1].reject(new Error('Synthetic cross-mode failure'));
+    });
+    expect(screen.queryByText(/Synthetic cross-mode failure/)).not.toBeInTheDocument();
+    expect(h.onRefresh).not.toHaveBeenCalled();
+
+    // ABA round-trip (live -> demo -> live) before pre-switch saves settle drops both resolve and reject
+    await editRow('Synthetic EB Bank');
+    await submit();
+    h.rerenderWith({}, { data_mode: 'demo' });
+    h.rerenderWith({}, { data_mode: 'live' });
+    choose('Connector Type', 'enable_banking');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    await act(async () => {
+      saves[2].resolve({});
+    });
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    expect(screen.queryByText(/updated in local ledger/i)).not.toBeInTheDocument();
+    expect(h.onRefresh).not.toHaveBeenCalled();
+
+    type('Institution Slug', 'synthetic_aba_err');
+    type('Institution Display Name', 'Synthetic ABA Err');
+    await submit();
+    h.rerenderWith({}, { data_mode: 'demo' });
+    h.rerenderWith({}, { data_mode: 'live' });
+    await act(async () => {
+      saves[3].reject(new Error('Synthetic ABA rejection'));
+    });
+    expect(screen.queryByText(/Synthetic ABA rejection/)).not.toBeInTheDocument();
+    expect(h.onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('stale pre-switch saves and pre-switch onRefresh settlements do not unlock a newer post-switch save', async () => {
+    const { h, saves } = renderWithPendingSaves();
+    const refreshes: Array<ReturnType<typeof deferred<void>>> = [];
+    h.onRefresh.mockImplementation(() => {
+      const d = deferred<void>();
+      refreshes.push(d);
+      return d.promise;
+    });
+
+    // 1. Live save stays pending -> switch to demo -> start new demo save -> settle stale live save (resolve)
     await editRow('Synthetic Flex');
+    await submit();
+    h.rerenderWith({}, { data_mode: 'demo' });
+    type('Institution Slug', 'synthetic_demo_locked');
+    type('Institution Display Name', 'Synthetic Demo Locked');
+    await submit();
+    expect(submitButton()).toBeDisabled();
+    const callsAfterDemoSubmit = addCalls(h).length;
+
+    await act(async () => {
+      saves[0].resolve({});
+    });
+    expect(submitButton()).toBeDisabled();
+    await submit();
+    expect(addCalls(h)).toHaveLength(callsAfterDemoSubmit);
+
+    // 2. Now resolve demo save so its onRefresh (refreshes[0]) is pending -> switch to live -> start live save -> resolve stale refreshes[0]
+    await act(async () => {
+      saves[1].resolve({});
+    });
+    expect(refreshes).toHaveLength(1);
+    expect(submitButton()).toBeDisabled();
+
+    h.rerenderWith({}, { data_mode: 'live' });
+    expect(submitButton()).not.toBeDisabled();
+    type('Institution Slug', 'synthetic_live_after_refresh');
+    type('Institution Display Name', 'Synthetic Live After Refresh');
+    await submit();
+    expect(submitButton()).toBeDisabled();
+    const callsAfterLiveSubmit = addCalls(h).length;
+
+    await act(async () => {
+      refreshes[0].resolve();
+    });
+    expect(submitButton()).toBeDisabled();
+    await submit();
+    expect(addCalls(h)).toHaveLength(callsAfterLiveSubmit);
+
+    // 3. Stale rejection from another pre-switch save also must not unlock a newer post-switch save
+    h.rerenderWith({}, { data_mode: 'demo' });
+    type('Institution Slug', 'synthetic_demo_after_reject');
+    type('Institution Display Name', 'Synthetic Demo After Reject');
+    await submit();
+    expect(submitButton()).toBeDisabled();
+    const callsBeforeStaleReject = addCalls(h).length;
+
+    await act(async () => {
+      saves[2].reject(new Error('Synthetic stale rejection'));
+    });
+    expect(submitButton()).toBeDisabled();
+    await submit();
+    expect(addCalls(h)).toHaveLength(callsBeforeStaleReject);
+
+    await act(async () => {
+      saves[3].resolve({});
+    });
+    await act(async () => {
+      refreshes[1].resolve();
+    });
+    expect(submitButton()).not.toBeDisabled();
+  });
+
+  it('locks InstitutionForm during mode switches, disables mode buttons while saving, remasks immediately, and resets demo-to-demo on dataModeResetSeq', async () => {
+    const { h, saves } = renderWithPendingSaves();
+    const pendingDemo = deferred<void>();
+    h.onLoadDemo.mockImplementationOnce(() => pendingDemo.promise);
+
+    choose('Connector Type', 'enable_banking');
+    type('Institution Slug', 'synthetic_eb_switch');
+    type('Institution Display Name', 'Synthetic EB Switch');
+    type('Enable Banking Session ID', 'synthetic-live-session');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+
+    // Clicking Load Isolated Demo Data immediately remasks and locks submit & Show toggle while pending
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('readonly');
+    expect(submitButton()).toBeDisabled();
+    expect(within(form()).getByRole('button', { name: 'Show session ID' })).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+    await submit();
+    expect(addCalls(h)).toHaveLength(0);
+
+    await act(async () => {
+      pendingDemo.reject(new Error('Synthetic demo switch failure'));
+    });
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+    expect(submitButton()).not.toBeDisabled();
+
+    // While an institution save is in flight, both Demo and Live switch buttons are disabled
+    h.rerenderWith({}, { data_mode: 'demo' }, { dataMode: 'demo', dataModeResetSeq: 1 });
+    await editRow('Synthetic EB Bank');
+    await submit();
+    expect(screen.getByRole('button', { name: /Load Isolated Demo Data/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Switch to Live Ledger/i })).toBeDisabled();
+    await act(async () => {
+      saves[0].resolve({});
+    });
+
+    // In demo mode: a non-throwing failed reload (no dataModeResetSeq increment) remasks session_id while keeping edits
+    await editRow('Synthetic EB Bank');
+    type('Enable Banking Session ID', 'synthetic-demo-session');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    });
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+    expect(heading()).toBe('Edit Institution (synthetic_eb)');
+    expect(input('Enable Banking Session ID').value).toBe('synthetic-demo-session');
+
+    // In demo mode: Switch to Live immediately remasks even if the switch fails
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    h.onSwitchToLive.mockRejectedValueOnce(new Error('Synthetic live switch failure'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    });
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+
+    // Authoritative dataModeResetSeq bump (demo -> demo reload success or Retry) resets the form and clears session_id
+    h.rerenderWith({}, { data_mode: 'demo' }, { dataMode: 'demo', dataModeResetSeq: 2 });
+    expectBlankAddForm();
+    choose('Connector Type', 'enable_banking');
+    expect(input('Enable Banking Session ID').value).toBe('');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+  });
+
+  it.each(['full', 'connections_only'] as const)('a %s backup restore leaves edit mode (even mid-save), clears session_id, and keeps non-secret typed values', async (mode) => {
+    const { h, saves } = renderWithPendingSaves();
+    await editRow('Synthetic EB Bank');
+    type('Enable Banking Session ID', 'synthetic-pre-restore-secret');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    await submit();
     fireEvent.click(await screen.findByRole('button', { name: 'Inspect' }));
     await screen.findByLabelText('Backup Inspection Preview');
     if (mode === 'full') {
@@ -766,11 +1097,55 @@ describe('Parent boundaries that touch the institution form', () => {
     }
     await waitFor(() => expect(h.callServerTool.mock.calls.filter(([n]) => n === 'app_import_backup')).toHaveLength(1));
     await waitFor(() => expect(heading()).toBe('Add Institution'));
-    expect(input('Institution Slug').value).toBe('synthetic_flex');
+    expect(input('Institution Slug').value).toBe('synthetic_eb');
     expect(input('Institution Slug')).not.toHaveAttribute('readonly');
-    expect(input('IBKR Flex Query ID').value).toBe('777');
+    expect(input('Enable Banking Application ID').value).toBe('legacy-app');
+    expect(input('Enable Banking Session ID').value).toBe('');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+
+    // Settling the pre-restore save must not wipe the preserved non-secret values
+    await act(async () => {
+      saves[0].resolve({});
+    });
+    expect(input('Institution Slug').value).toBe('synthetic_eb');
+    expect(input('Enable Banking Application ID').value).toBe('legacy-app');
+    expect(input('Enable Banking Session ID').value).toBe('');
 
     await submit();
-    expect(lastPayload(h)).toMatchObject({ mode: 'create', id: 'synthetic_flex', config: { query_id: '777' } });
+    await act(async () => {
+      saves[1].resolve({});
+    });
+    expect(lastPayload(h)).toMatchObject({ mode: 'create', id: 'synthetic_eb', config: { application_id: 'legacy-app' } });
+    expect((lastPayload(h).config as Record<string, unknown>).session_id).toBeUndefined();
+  });
+
+  it('a credentials_only backup restore keeps edit mode intact and remasks session_id', async () => {
+    const h = renderTab(async (name, args) => {
+      if (name === 'app_inspect_backup') {
+        return {
+          ...(INSPECTION as unknown as Record<string, unknown>),
+          has_encrypted_credentials: true,
+          encrypted_credentials_count: 1,
+          encrypted_credential_keys: ['synthetic_flex:token'],
+        };
+      }
+      return defaultHandler(name, args);
+    });
+    await editRow('Synthetic EB Bank');
+    fireEvent.click(within(form()).getByRole('button', { name: 'Show session ID' }));
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+    fireEvent.click(await screen.findByRole('button', { name: 'Inspect' }));
+    await screen.findByLabelText('Backup Inspection Preview');
+    fireEvent.change(screen.getByLabelText('Import Mode'), { target: { value: 'credentials_only' } });
+    fireEvent.change(screen.getByLabelText('Backup Decryption Passphrase'), {
+      target: { value: 'synthetic-passphrase-1234' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Unlock Encrypted Keys/i }));
+    });
+    await waitFor(() => expect(h.callServerTool.mock.calls.filter(([n]) => n === 'app_import_backup')).toHaveLength(1));
+    expect(heading()).toBe('Edit Institution (synthetic_eb)');
+    expect(input('Institution Slug')).toHaveAttribute('readonly');
+    expect(input('Enable Banking Session ID')).toHaveAttribute('type', 'password');
   });
 });

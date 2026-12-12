@@ -64,6 +64,12 @@ export function getRowSyncMode(connectorType: string): RowSyncMode {
 interface Props {
   connections: ConnectionsPayload | null;
   bridge: HostBridge;
+  /** Authoritative active data mode from App (updates immediately when switch_data_mode/load_demo_data succeeds). */
+  dataMode?: 'demo' | 'live';
+  /** Monotonic counter incremented by App whenever a mode switch or demo-to-demo reload succeeds on the server. */
+  dataModeResetSeq?: number;
+  /** True while App's switchDataMode (including top-level Retry) is in flight. */
+  modeSwitching?: boolean;
   canSync: boolean;
   syncPending: boolean;
   syncingCountry: string | null;
@@ -91,6 +97,9 @@ interface Props {
 export const ConnectionsTab: React.FC<Props> = ({
   connections,
   bridge,
+  dataMode,
+  dataModeResetSeq = 0,
+  modeSwitching = false,
   canSync,
   syncPending,
   syncingCountry,
@@ -131,19 +140,31 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [driveSyncPending, setDriveSyncPending] = useState(false);
   const driveSyncPendingRef = useRef(false);
   const driveSyncSeqRef = useRef(0);
-  const dataModeRef = useRef<'demo' | 'live'>(connections?.data_mode ?? 'live');
-  dataModeRef.current = connections?.data_mode ?? 'live';
+  const effectiveDataMode: 'demo' | 'live' = dataMode ?? connections?.data_mode ?? 'live';
+  const dataModeRef = useRef<'demo' | 'live'>(effectiveDataMode);
+  dataModeRef.current = effectiveDataMode;
+  const isModeSwitching = busyAction || modeSwitching;
+  const modeSwitchingRef = useRef(false);
+  modeSwitchingRef.current = isModeSwitching;
 
   const mountedRef = useRef(true);
-  const institutionForm = useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh });
+  const institutionForm = useInstitutionForm({
+    bridge,
+    mountedRef,
+    dataModeRef,
+    modeSwitchingRef,
+    setFeedback,
+    onRefresh,
+  });
   const {
     editingInstId,
-    setEditingInstId,
-    editingInstIdRef,
+    savingInst,
     instId,
-    guideLinkSeqRef,
-    setGuideLinkError,
-    resetInstitutionForm,
+    resetForDataModeSwitch,
+    resetInstitutionFormIfEditing,
+    remaskEnableSessionId,
+    isSavingInstitution,
+    leaveEditMode,
     loadInstitutionForEdit,
   } = institutionForm;
 
@@ -167,9 +188,8 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   useEffect(() => {
     setShowCredSecret(false);
-    guideLinkSeqRef.current += 1;
-    setGuideLinkError(null);
-    // Reset mode-scoped OAuth panels when switching Live <-> Demo mode
+    // Reset mode-scoped forms and OAuth panels when switching Live <-> Demo mode or reloading Demo
+    resetForDataModeSwitch();
     resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetPlaidLinkState();
@@ -178,9 +198,10 @@ export const ConnectionsTab: React.FC<Props> = ({
     driveSyncPendingRef.current = false;
     setDriveSyncPending(false);
   }, [
-    connections?.data_mode,
+    effectiveDataMode,
+    dataModeResetSeq,
     setShowCredSecret,
-    setGuideLinkError,
+    resetForDataModeSwitch,
     resetEnableBankingAuthState,
     resetRobinhoodAuthState,
     resetPlaidLinkState,
@@ -272,7 +293,7 @@ export const ConnectionsTab: React.FC<Props> = ({
         delete_credentials: deleteCredsToo,
       });
       if (!mountedRef.current) return;
-      if (editingInstIdRef.current === target.id) resetInstitutionForm();
+      resetInstitutionFormIfEditing(target.id);
       if (authTargetIdRef.current === target.id) {
         resetEnableBankingAuthState();
       }
@@ -388,7 +409,10 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const handleDemoSwitch = async () => {
+    if (modeSwitchingRef.current || isSavingInstitution()) return;
+    modeSwitchingRef.current = true;
     setShowCredSecret(false);
+    remaskEnableSessionId();
     setBusyAction(true);
     setFeedback(null);
     try {
@@ -400,12 +424,16 @@ export const ConnectionsTab: React.FC<Props> = ({
     } catch (err) {
       setFeedback({ kind: 'error', text: `Demo switch failed: ${errMsg(err)}` });
     } finally {
+      modeSwitchingRef.current = modeSwitching;
       setBusyAction(false);
     }
   };
 
   const handleLiveSwitch = async () => {
+    if (modeSwitchingRef.current || isSavingInstitution()) return;
+    modeSwitchingRef.current = true;
     setShowCredSecret(false);
+    remaskEnableSessionId();
     setBusyAction(true);
     setFeedback(null);
     try {
@@ -414,6 +442,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     } catch (err) {
       setFeedback({ kind: 'error', text: `Live switch failed: ${errMsg(err)}` });
     } finally {
+      modeSwitchingRef.current = modeSwitching;
       setBusyAction(false);
     }
   };
@@ -670,12 +699,22 @@ export const ConnectionsTab: React.FC<Props> = ({
               );
             })()}
             {connections.data_mode === 'demo' && (
-              <button type="button" className="fp-btn fp-btn--primary" disabled={busyAction} onClick={handleLiveSwitch}>
+              <button
+                type="button"
+                className="fp-btn fp-btn--primary"
+                disabled={isModeSwitching || savingInst}
+                onClick={handleLiveSwitch}
+              >
                 Switch to Live Ledger
               </button>
             )}
-            <button type="button" className="fp-btn" disabled={busyAction} onClick={handleDemoSwitch}>
-              {busyAction ? 'Switching...' : 'Load Isolated Demo Data'}
+            <button
+              type="button"
+              className="fp-btn"
+              disabled={isModeSwitching || savingInst}
+              onClick={handleDemoSwitch}
+            >
+              {isModeSwitching ? 'Switching...' : 'Load Isolated Demo Data'}
             </button>
           </div>
         </div>
@@ -1142,7 +1181,8 @@ export const ConnectionsTab: React.FC<Props> = ({
         <InstitutionForm
           form={institutionForm}
           connections={connections}
-          bridge={bridge}
+          canOpenLinks={bridge.canOpenLinks}
+          modeSwitching={isModeSwitching}
           savingCredential={savingCredential}
           handlePreFillKeyring={handlePreFillKeyring}
         />
@@ -1160,9 +1200,9 @@ export const ConnectionsTab: React.FC<Props> = ({
           resetEnableBankingAuthState();
           resetRobinhoodAuthState();
           resetPlaidLinkState();
+          remaskEnableSessionId();
           if (mode === 'full' || mode === 'connections_only') {
-            setEditingInstId(null);
-            editingInstIdRef.current = null;
+            leaveEditMode();
             setConfirmDeleteInst(null);
             resetSyncHelperState();
           }

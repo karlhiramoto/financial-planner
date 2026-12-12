@@ -1,12 +1,13 @@
 /**
  * The Connections tab's Add / Edit Institution form with its live "Next Steps to Link" guide
- * (`getInstitutionLinkingGuide`), moved verbatim from ConnectionsTab. State and handlers come from
- * `useInstitutionForm`; the guide's Pre-fill buttons call the credential form's
+ * (`getInstitutionLinkingGuide`), extracted from ConnectionsTab. State and handlers come from
+ * `useInstitutionForm` (with secret-input masking and Show/Hide toggle on the Enable Banking
+ * `session_id` credential field); the guide's Pre-fill buttons call the credential form's
  * `handlePreFillKeyring` and stay `aria-disabled` while a credential save runs.
  */
 import React, { useId } from 'react';
-import { CheckCircle2, ExternalLink, Info, KeyRound, Plus, X } from 'lucide-react';
-import type { ConnectionsPayload, HostBridge } from '../../types';
+import { CheckCircle2, ExternalLink, Eye, EyeOff, Info, KeyRound, Plus, X } from 'lucide-react';
+import type { ConnectionsPayload } from '../../types';
 import {
   CONNECTOR_TYPE_OPTIONS,
   type GuideSegment,
@@ -27,7 +28,9 @@ function renderGuideSegments(segments: ReadonlyArray<GuideSegment>): React.React
 interface InstitutionFormProps {
   form: InstitutionFormState;
   connections: ConnectionsPayload;
-  bridge: HostBridge;
+  canOpenLinks: boolean;
+  /** A Live <-> Demo mode switch is in flight: lock submits and the session-ID reveal toggle. */
+  modeSwitching?: boolean;
   /** The credential form's save is in flight: the guide's Pre-fill buttons are `aria-disabled`. */
   savingCredential: boolean;
   handlePreFillKeyring: (shortcut: KeyringShortcut) => void;
@@ -36,11 +39,13 @@ interface InstitutionFormProps {
 export function InstitutionForm({
   form,
   connections,
-  bridge,
+  canOpenLinks,
+  modeSwitching = false,
   savingCredential,
   handlePreFillKeyring,
 }: InstitutionFormProps) {
   const linkingGuideHeadingId = useId();
+  const enableSessionInputId = useId();
   const {
     editingInstId,
     savingInst,
@@ -49,9 +54,9 @@ export function InstitutionForm({
     instName,
     setInstName,
     instConnector,
-    setInstConnector,
+    handleConnectorChange,
     instCountry,
-    setInstCountry,
+    handleCountryChange,
     instVpn,
     setInstVpn,
     instPortal,
@@ -62,6 +67,8 @@ export function InstitutionForm({
     setInstEnableAppId,
     instEnableSessionId,
     setInstEnableSessionId,
+    showEnableSessionId,
+    setShowEnableSessionId,
     instEnableAspspName,
     setInstEnableAspspName,
     instEnableAspspCountry,
@@ -71,8 +78,6 @@ export function InstitutionForm({
     instPlaidEnv,
     setInstPlaidEnv,
     guideLinkError,
-    setGuideLinkError,
-    guideLinkSeqRef,
     instNameInputRef,
     resetInstitutionForm,
     handleAddInstitution,
@@ -133,18 +138,7 @@ export function InstitutionForm({
           disabled={editingInstId !== null}
           className="fp-select"
           value={instConnector}
-          onChange={(e) => {
-            setInstConnector(e.target.value);
-            setInstExtraConfig('');
-            setInstEnableAppId('');
-            setInstEnableSessionId('');
-            setInstEnableAspspName('');
-            setInstEnableAspspCountry('');
-            setInstEnableRedirectUrl('');
-            setInstPlaidEnv('production');
-            guideLinkSeqRef.current += 1;
-            setGuideLinkError(null);
-          }}
+          onChange={(e) => handleConnectorChange(e.target.value)}
         >
           {CONNECTOR_TYPE_OPTIONS.map((opt) => (
             <option key={opt.value} value={opt.value}>
@@ -163,11 +157,7 @@ export function InstitutionForm({
           aria-label="Country / VPN Group"
           className="fp-select"
           value={instCountry}
-          onChange={(e) => {
-            const next = e.target.value;
-            setInstCountry(next);
-            setInstVpn(next !== 'GLOBAL');
-          }}
+          onChange={(e) => handleCountryChange(e.target.value)}
         >
           {Array.from(
             new Set([
@@ -239,14 +229,44 @@ export function InstitutionForm({
               value={instEnableAppId}
               onChange={(e) => setInstEnableAppId(e.target.value)}
             />
-            <input
-              aria-label="Enable Banking Session ID"
-              className="fp-input"
-              style={{ flex: 1 }}
-              placeholder="Optional Session ID (or click Authorize SCA after saving)"
-              value={instEnableSessionId}
-              onChange={(e) => setInstEnableSessionId(e.target.value)}
-            />
+            <div className="fp-secret-input-wrap">
+              <input
+                id={enableSessionInputId}
+                type={showEnableSessionId ? 'text' : 'password'}
+                aria-label="Enable Banking Session ID"
+                readOnly={savingInst || modeSwitching}
+                autoComplete="new-password"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+                className="fp-input fp-input--mono"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder="Optional Session ID (or click Authorize SCA after saving)"
+                value={instEnableSessionId}
+                onChange={(e) => setInstEnableSessionId(e.target.value)}
+              />
+              <button
+                type="button"
+                className="fp-btn fp-btn--icon"
+                aria-label="Show session ID"
+                aria-pressed={showEnableSessionId}
+                aria-controls={enableSessionInputId}
+                aria-disabled={savingInst || modeSwitching || undefined}
+                title="Show session ID"
+                onClick={() => {
+                  if (savingInst || modeSwitching) return;
+                  setShowEnableSessionId((v) => !v);
+                }}
+              >
+                {showEnableSessionId ? (
+                  <EyeOff size={14} aria-hidden="true" />
+                ) : (
+                  <Eye size={14} aria-hidden="true" />
+                )}
+              </button>
+            </div>
           </div>
         </>
       )}
@@ -282,7 +302,7 @@ export function InstitutionForm({
           />
           Require VPN match
         </label>
-        <button type="submit" className="fp-btn fp-btn--primary" disabled={savingInst}>
+        <button type="submit" className="fp-btn fp-btn--primary" disabled={savingInst || modeSwitching}>
           <Plus size={13} aria-hidden="true" />{' '}
           {savingInst ? 'Saving...' : editingInstId ? 'Save Changes' : 'Save'}
         </button>
@@ -325,7 +345,7 @@ export function InstitutionForm({
           </p>
         )}
         {(linkingGuide.keyringShortcuts.length > 0 ||
-          (linkingGuide.setupLink && bridge.canOpenLinks)) && (
+          (linkingGuide.setupLink && canOpenLinks)) && (
           <div className="fp-form-row fp-guide-actions">
             {linkingGuide.keyringShortcuts.map((sc) => {
               const targetSlug = resolveKeyringShortcutSlug(sc, instId, editingInstId !== null);
@@ -367,7 +387,7 @@ export function InstitutionForm({
                 </button>
               );
             })}
-            {linkingGuide.setupLink && bridge.canOpenLinks && (
+            {linkingGuide.setupLink && canOpenLinks && (
               <button
                 type="button"
                 className="fp-btn"
@@ -378,7 +398,7 @@ export function InstitutionForm({
             )}
           </div>
         )}
-        {guideLinkError && linkingGuide.setupLink && bridge.canOpenLinks && (
+        {guideLinkError && linkingGuide.setupLink && canOpenLinks && (
           <div role="alert" className="fp-alert fp-alert--danger">
             {guideLinkError}
           </div>

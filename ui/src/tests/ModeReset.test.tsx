@@ -4,12 +4,12 @@
  * period back to TTM and clear the Spending category filter while preserving a non-default
  * Spending window (or keep all filters unchanged for connections_only and failed switches).
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { SpendingAnalysisReport } from '../components/SpendingTab';
 import type { ConnectionsPayload } from '../types';
-import { BACKUP_FILE, INSPECTION, currentServerFields, makeBridge, makeConnections } from './fixtures';
+import { BACKUP_FILE, INSPECTION, currentServerFields, makeBridge, makeConnections, makeInstitution } from './fixtures';
 
 function makeRealEstate(period: string) {
   return {
@@ -374,5 +374,88 @@ describe('App data-mode reset paths', () => {
 
     await expectNextRealEstateFetch(h, '2025');
     await expectNextSpendingFetch(h, { window: '12M', category: 'Dining' });
+  });
+
+  it('preserves InstitutionForm edits on failed demo-to-demo reload, resets on Retry, and still resets when post-switch refresh fails', async () => {
+    let demoCalls = 0;
+    let failConnectionsRefresh = false;
+    const demoEb = makeInstitution({
+      id: 'synthetic_demo_eb',
+      name: 'Synthetic Demo EB',
+      connector_type: 'enable_banking',
+      country_group: 'ES',
+    });
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown> = {}) => {
+      if (name === 'load_demo_data') {
+        demoCalls += 1;
+        if (demoCalls === 1) throw new Error('Demo seed locked');
+        return { status: 'ok', data_mode: 'demo' };
+      }
+      if (name === 'switch_data_mode') {
+        failConnectionsRefresh = true;
+        return { status: 'ok', data_mode: 'live' };
+      }
+      if (name === 'app_get_dashboard_state') {
+        if (failConnectionsRefresh) throw new Error('Post-switch refresh timed out');
+        return {
+          ...currentServerFields(),
+          tab: String(args.tab ?? 'connections'),
+          currency: String(args.currency ?? 'USD'),
+          data_mode: 'demo',
+          connections: makeConnections({ data_mode: 'demo', institutions: [demoEb] }),
+        };
+      }
+      return {};
+    });
+
+    const initialConnections = makeConnections({ data_mode: 'demo', institutions: [demoEb] });
+    render(
+      <App
+        testBridge={makeBridge({ callServerTool })}
+        initialState={{
+          active_tab: 'connections',
+          currency: 'USD',
+          data_mode: 'demo',
+          connections: initialConnections,
+        }}
+      />,
+    );
+
+    // Open Edit on demo institution and reveal Enable Banking Session ID
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Synthetic Demo EB' }));
+    const instForm = screen.getByRole('form', { name: 'Edit Institution' });
+    fireEvent.change(within(instForm).getByLabelText('Enable Banking Session ID'), {
+      target: { value: 'synthetic-demo-secret' },
+    });
+    fireEvent.click(within(instForm).getByRole('button', { name: 'Show session ID' }));
+    expect(within(instForm).getByLabelText('Enable Banking Session ID')).toHaveAttribute('type', 'text');
+
+    // Failed demo-to-demo reload: immediately remasks session ID but preserves unsaved edit
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Retry loading demo dataset/i })).toBeInTheDocument();
+    });
+    expect(within(instForm).getByLabelText('Enable Banking Session ID')).toHaveAttribute('type', 'password');
+    expect(within(instForm).getByRole('heading', { level: 3 })).toHaveTextContent('Edit Institution (synthetic_demo_eb)');
+    expect((within(instForm).getByLabelText('Enable Banking Session ID') as HTMLInputElement).value).toBe(
+      'synthetic-demo-secret',
+    );
+
+    // Top-level Retry succeeds and resets the institution form even though dataMode stays 'demo'
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading demo dataset/i }));
+    await waitFor(() => {
+      expect(within(screen.getByRole('form', { name: 'Add Institution' })).getByRole('heading', { level: 3 }))
+        .toHaveTextContent('Add Institution');
+    });
+
+    // Switch Demo -> Live where switch_data_mode succeeds but follow-up app_get_dashboard_state fails:
+    // form MUST still reset immediately so demo values cannot be saved into the live ledger.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Synthetic Demo EB' }));
+    expect(screen.getByRole('form', { name: 'Edit Institution' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    await waitFor(() => {
+      expect(within(screen.getByRole('form', { name: 'Add Institution' })).getByRole('heading', { level: 3 }))
+        .toHaveTextContent('Add Institution');
+    });
   });
 });

@@ -1,12 +1,16 @@
 /**
- * State and handlers for the Connections tab's Add / Edit Institution form, moved verbatim from
- * ConnectionsTab: the form fields, the edit prefill from an institution's config, the save through
- * `app_add_institution` (a create, or an update that sends only changed config keys), and the
- * linking guide's setup-link opener. ConnectionsTab still closes the other panels and clears its
- * banner when an edit starts, resets the form when the edited institution is deleted, leaves edit
- * mode after a backup restore, and clears the guide link error on data-mode switches.
+ * State and handlers for the Connections tab's Add / Edit Institution form, moved from
+ * ConnectionsTab: the form fields (including the masked Enable Banking `session_id` toggle),
+ * the edit prefill from an institution's config, the save through `app_add_institution`
+ * (a create, or an update that sends only changed config keys, gated on mount and `dataModeRef`),
+ * and the linking guide's setup-link opener. Coupled state/ref transitions stay encapsulated
+ * behind semantic helpers (`resetInstitutionForm`, `resetForDataModeSwitch`,
+ * `resetInstitutionFormIfEditing`, `leaveEditMode`, `loadInstitutionForEdit`,
+ * `handleConnectorChange`, `handleCountryChange`). ConnectionsTab still closes the other panels
+ * and clears its banner when an edit starts, resets the form on data-mode switch or when the
+ * edited institution is deleted, and exits edit mode after a backup restore.
  */
-import React, { useRef, useState, type RefObject } from 'react';
+import React, { useCallback, useRef, useState, type RefObject } from 'react';
 import { errMsg } from '../../lib/format';
 import type { HostBridge, InstitutionItem } from '../../types';
 import type { ConnectionsFeedback } from './types';
@@ -14,16 +18,26 @@ import type { ConnectionsFeedback } from './types';
 export interface UseInstitutionFormOptions {
   bridge: HostBridge;
   mountedRef: RefObject<boolean>;
+  dataModeRef: RefObject<'demo' | 'live'>;
+  modeSwitchingRef?: RefObject<boolean>;
   /** ConnectionsTab's top-level feedback banner: cleared when a save starts, then set to its outcome. */
   setFeedback: (feedback: ConnectionsFeedback | null) => void;
   onRefresh: () => Promise<void>;
 }
 
-export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh }: UseInstitutionFormOptions) {
+export function useInstitutionForm({
+  bridge,
+  mountedRef,
+  dataModeRef,
+  modeSwitchingRef,
+  setFeedback,
+  onRefresh,
+}: UseInstitutionFormOptions) {
   const [editingInstId, setEditingInstId] = useState<string | null>(null);
   const editingInstIdRef = useRef<string | null>(null);
   const [savingInst, setSavingInst] = useState(false);
   const savingInstRef = useRef(false);
+  const saveSeqRef = useRef(0);
   const instFormSeqRef = useRef(0);
   const [editingInitialCfg, setEditingInitialCfg] = useState<{
     application_id: string;
@@ -51,6 +65,7 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
   const [instExtraConfig, setInstExtraConfig] = useState('');
   const [instEnableAppId, setInstEnableAppId] = useState('');
   const [instEnableSessionId, setInstEnableSessionId] = useState('');
+  const [showEnableSessionId, setShowEnableSessionId] = useState(false);
   const [instEnableAspspName, setInstEnableAspspName] = useState('');
   const [instEnableAspspCountry, setInstEnableAspspCountry] = useState('');
   const [instEnableRedirectUrl, setInstEnableRedirectUrl] = useState('');
@@ -59,7 +74,12 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
   const guideLinkSeqRef = useRef(0);
   const instNameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const resetInstitutionForm = () => {
+  const clearGuideLinkError = useCallback(() => {
+    guideLinkSeqRef.current += 1;
+    setGuideLinkError(null);
+  }, []);
+
+  const resetInstitutionForm = useCallback(() => {
     instFormSeqRef.current += 1;
     editingInstIdRef.current = null;
     setEditingInstId(null);
@@ -81,77 +101,134 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
     setInstExtraConfig('');
     setInstEnableAppId('');
     setInstEnableSessionId('');
+    setShowEnableSessionId(false);
     setInstEnableAspspName('');
     setInstEnableAspspCountry('');
     setInstEnableRedirectUrl('');
     setInstPlaidEnv('production');
-    guideLinkSeqRef.current += 1;
-    setGuideLinkError(null);
-  };
+    clearGuideLinkError();
+  }, [clearGuideLinkError]);
 
-  const loadInstitutionForEdit = (inst: InstitutionItem) => {
-    const cfg = inst.config || {};
-    const initAppId = String(cfg.application_id || cfg.app_id || '').trim();
-    const initAspspName = String(cfg.aspsp_name || '').trim();
-    const initAspspCountry = String(cfg.aspsp_country || '').trim().toUpperCase();
-    const initRedirectUrl = String(cfg.redirect_url || '').trim();
-    const initQueryId = String(cfg.query_id || '').trim();
-    const initMcpUrl = String(cfg.mcp_url || '').trim();
-    const initEnv = String(cfg.environment || '').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
+  const resetForDataModeSwitch = useCallback(() => {
+    saveSeqRef.current += 1;
+    savingInstRef.current = false;
+    setSavingInst(false);
+    resetInstitutionForm();
+  }, [resetInstitutionForm]);
 
+  const resetInstitutionFormIfEditing = useCallback(
+    (institutionId: string) => {
+      if (editingInstIdRef.current === institutionId) {
+        resetInstitutionForm();
+      }
+    },
+    [resetInstitutionForm],
+  );
+
+  const remaskEnableSessionId = useCallback(() => {
+    setShowEnableSessionId(false);
+  }, []);
+
+  const leaveEditMode = useCallback(() => {
     instFormSeqRef.current += 1;
-    editingInstIdRef.current = inst.id;
-    setEditingInstId(inst.id);
-    setEditingInitialCfg({
-      application_id: initAppId,
-      aspsp_name: initAspspName,
-      aspsp_country: initAspspCountry,
-      redirect_url: initRedirectUrl,
-      query_id: initQueryId,
-      mcp_url: initMcpUrl,
-      environment: initEnv,
-    });
-    setInstId(inst.id);
-    setInstName(inst.name);
-    setInstConnector(inst.connector_type);
-    setInstCountry(inst.country_group);
-    setInstVpn(inst.country_group === 'GLOBAL' ? false : inst.require_vpn_match);
-    setInstPortal(inst.portal_url || '');
+    editingInstIdRef.current = null;
+    setEditingInstId(null);
     setInstEnableSessionId('');
-    setInstPlaidEnv(initEnv);
-    if (inst.connector_type === 'enable_banking') {
+    setShowEnableSessionId(false);
+  }, []);
+
+  const handleConnectorChange = useCallback(
+    (nextConnector: string) => {
+      setInstConnector(nextConnector);
       setInstExtraConfig('');
-      setInstEnableAppId(initAppId);
-      setInstEnableAspspName(initAspspName);
-      setInstEnableAspspCountry(initAspspCountry);
-      setInstEnableRedirectUrl(initRedirectUrl);
-    } else {
       setInstEnableAppId('');
+      setInstEnableSessionId('');
+      setShowEnableSessionId(false);
       setInstEnableAspspName('');
       setInstEnableAspspCountry('');
       setInstEnableRedirectUrl('');
-      if (inst.connector_type === 'ibkr_flex') {
-        setInstExtraConfig(initQueryId);
-      } else if (inst.connector_type.endsWith('_mcp')) {
-        setInstExtraConfig(initMcpUrl);
-      } else {
+      setInstPlaidEnv('production');
+      clearGuideLinkError();
+    },
+    [clearGuideLinkError],
+  );
+
+  const handleCountryChange = useCallback((nextCountry: string) => {
+    setInstCountry(nextCountry);
+    setInstVpn(nextCountry !== 'GLOBAL');
+  }, []);
+
+  const loadInstitutionForEdit = useCallback(
+    (inst: InstitutionItem) => {
+      const cfg = inst.config || {};
+      const initAppId = String(cfg.application_id || cfg.app_id || '').trim();
+      const initAspspName = String(cfg.aspsp_name || '').trim();
+      const initAspspCountry = String(cfg.aspsp_country || '').trim().toUpperCase();
+      const initRedirectUrl = String(cfg.redirect_url || '').trim();
+      const initQueryId = String(cfg.query_id || '').trim();
+      const initMcpUrl = String(cfg.mcp_url || '').trim();
+      const initEnv = String(cfg.environment || '').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
+
+      instFormSeqRef.current += 1;
+      editingInstIdRef.current = inst.id;
+      setEditingInstId(inst.id);
+      setEditingInitialCfg({
+        application_id: initAppId,
+        aspsp_name: initAspspName,
+        aspsp_country: initAspspCountry,
+        redirect_url: initRedirectUrl,
+        query_id: initQueryId,
+        mcp_url: initMcpUrl,
+        environment: initEnv,
+      });
+      setInstId(inst.id);
+      setInstName(inst.name);
+      setInstConnector(inst.connector_type);
+      setInstCountry(inst.country_group);
+      setInstVpn(inst.country_group === 'GLOBAL' ? false : inst.require_vpn_match);
+      setInstPortal(inst.portal_url || '');
+      setInstEnableSessionId('');
+      setShowEnableSessionId(false);
+      setInstPlaidEnv(initEnv);
+      if (inst.connector_type === 'enable_banking') {
         setInstExtraConfig('');
+        setInstEnableAppId(initAppId);
+        setInstEnableAspspName(initAspspName);
+        setInstEnableAspspCountry(initAspspCountry);
+        setInstEnableRedirectUrl(initRedirectUrl);
+      } else {
+        setInstEnableAppId('');
+        setInstEnableAspspName('');
+        setInstEnableAspspCountry('');
+        setInstEnableRedirectUrl('');
+        if (inst.connector_type === 'ibkr_flex') {
+          setInstExtraConfig(initQueryId);
+        } else if (inst.connector_type.endsWith('_mcp')) {
+          setInstExtraConfig(initMcpUrl);
+        } else {
+          setInstExtraConfig('');
+        }
       }
-    }
-    guideLinkSeqRef.current += 1;
-    setGuideLinkError(null);
-    queueMicrotask(() => instNameInputRef.current?.focus());
-  };
+      clearGuideLinkError();
+      queueMicrotask(() => instNameInputRef.current?.focus());
+    },
+    [clearGuideLinkError],
+  );
+
+  const isSavingInstitution = useCallback(() => savingInstRef.current, []);
 
   const handleAddInstitution = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (savingInstRef.current || !instId.trim() || !instName.trim()) return;
+    if (savingInstRef.current || modeSwitchingRef?.current || !instId.trim() || !instName.trim()) return;
     const isEditing = editingInstIdRef.current !== null;
     const formSeq = instFormSeqRef.current;
+    const startMode = dataModeRef.current;
+    const saveSeq = ++saveSeqRef.current;
     const savedName = instName.trim();
     savingInstRef.current = true;
     setSavingInst(true);
     setFeedback(null);
+    let shouldRefresh = false;
     try {
       const extraCfg: Record<string, unknown> = {};
       if (isEditing) {
@@ -220,10 +297,13 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
         config: extraCfg,
       };
       await bridge.callServerTool('app_add_institution', { payload });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || saveSeqRef.current !== saveSeq || dataModeRef.current !== startMode) return;
+      shouldRefresh = true;
       // Only reset the form if the user did not switch to editing another institution mid-save
       if (instFormSeqRef.current === formSeq) {
         resetInstitutionForm();
+      } else {
+        setShowEnableSessionId(false);
       }
       setFeedback({
         kind: 'status',
@@ -231,13 +311,27 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
           ? `Institution '${savedName}' updated in local ledger.`
           : 'Institution saved to local ledger.',
       });
-      await onRefresh();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || saveSeqRef.current !== saveSeq || dataModeRef.current !== startMode) return;
       setFeedback({ kind: 'error', text: `Could not save institution: ${errMsg(err)}` });
     } finally {
-      savingInstRef.current = false;
-      if (mountedRef.current) setSavingInst(false);
+      if (!shouldRefresh && saveSeqRef.current === saveSeq) {
+        savingInstRef.current = false;
+        if (mountedRef.current) setSavingInst(false);
+      }
+    }
+
+    if (shouldRefresh) {
+      try {
+        if (mountedRef.current && saveSeqRef.current === saveSeq && dataModeRef.current === startMode) {
+          await onRefresh();
+        }
+      } finally {
+        if (saveSeqRef.current === saveSeq) {
+          savingInstRef.current = false;
+          if (mountedRef.current) setSavingInst(false);
+        }
+      }
     }
   };
 
@@ -254,17 +348,15 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
 
   return {
     editingInstId,
-    setEditingInstId,
-    editingInstIdRef,
     savingInst,
     instId,
     setInstId,
     instName,
     setInstName,
     instConnector,
-    setInstConnector,
+    handleConnectorChange,
     instCountry,
-    setInstCountry,
+    handleCountryChange,
     instVpn,
     setInstVpn,
     instPortal,
@@ -275,6 +367,8 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
     setInstEnableAppId,
     instEnableSessionId,
     setInstEnableSessionId,
+    showEnableSessionId,
+    setShowEnableSessionId,
     instEnableAspspName,
     setInstEnableAspspName,
     instEnableAspspCountry,
@@ -284,10 +378,13 @@ export function useInstitutionForm({ bridge, mountedRef, setFeedback, onRefresh 
     instPlaidEnv,
     setInstPlaidEnv,
     guideLinkError,
-    setGuideLinkError,
-    guideLinkSeqRef,
     instNameInputRef,
     resetInstitutionForm,
+    resetForDataModeSwitch,
+    resetInstitutionFormIfEditing,
+    remaskEnableSessionId,
+    isSavingInstitution,
+    leaveEditMode,
     loadInstitutionForEdit,
     handleAddInstitution,
     handleOpenGuideLink,
