@@ -941,8 +941,8 @@ def _build_group_suggested_pattern(items: list[dict[str, Any]], clean_phrase: st
     if not distinctive_words:
         if _is_short_fx_phrase(all_words):
             escaped_words = [_escape_regex_readable(w) for w in all_words]
-            candidates.append(r"\b" + r"[\s\-_/]+".join(escaped_words) + r"\b")
-            candidates.append(r"\b" + r"\s+".join(escaped_words) + r"\b")
+            # Bounded so arrow/dot labels ('USD -> EUR', 'USD.EUR') stay within the regex backtracking budget
+            candidates.append(r"\b" + r"[\s\-_/>.→]{1,4}".join(escaped_words) + r"\b")
         else:
             # No safe distinctive token exists (e.g. 'LA 24H' or 'THE CO') — avoid broad auto-rule
             return ""
@@ -1444,7 +1444,9 @@ def apply_categorization_and_dedup(
                     implied_rate = abs(out_amt) / abs(in_amt)
                     rel_err = abs(implied_rate - ref_rate) / ref_rate
                     if rel_err <= FX_TOLERANCE_REL:
-                        candidate_pairs.append((1, rel_err, day_diff, out_id, in_id, out_tx, in_tx))
+                        # Rank the extended 4-5d window last so a closer rate never steals a nearby counterpart
+                        tier = 1 if day_diff <= TRANSFER_WINDOW_DAYS else 2
+                        candidate_pairs.append((tier, rel_err, day_diff, out_id, in_id, out_tx, in_tx))
 
         candidate_pairs.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
         for _, _, _, out_id, in_id, out_tx, in_tx in candidate_pairs:
@@ -1736,6 +1738,13 @@ def analyze_spending(
         merchant_str = str(tx.get("merchant") or "")
         desc_str = str(tx.get("description") or "")
 
+        # Sign-agnostic: refunds and returned rent must not leak into personal dates, months, or totals either
+        is_rental_excluded = (
+            not is_internal
+            and tx_type in {"property_expense", "rent"}
+            and str(tx.get("property_id") or "").strip() in rental_property_ids
+        )
+
         display_transactions.append(
             {
                 "id": int(tx["id"]),
@@ -1756,6 +1765,7 @@ def analyze_spending(
                 "transfer_pair_tx_id": int(tx["transfer_pair_tx_id"]) if tx.get("transfer_pair_tx_id") is not None else None,
                 "is_recurring": is_recurring,
                 "property_id": tx.get("property_id"),
+                "is_rental_excluded": is_rental_excluded,
             }
         )
 
@@ -1775,17 +1785,15 @@ def analyze_spending(
         if tx_type in EXCLUDED_LIVING_TX_TYPES:
             continue
 
-        prop_id = str(tx.get("property_id") or "").strip() or None
-        is_rental_linked = bool(prop_id and prop_id in rental_property_ids)
-        if is_rental_linked and tx_type == "property_expense" and amt_local < 0.0:
+        if is_rental_excluded:
             rental_cashflow_excluded_count += 1
-            rental_expenses_excluded_usd += abs(amt_usd)
-            rental_expenses_excluded_eur += abs(amt_eur)
-            continue
-        if is_rental_linked and tx_type == "rent" and amt_local > 0.0:
-            rental_cashflow_excluded_count += 1
-            rental_income_excluded_usd += amt_usd
-            rental_income_excluded_eur += amt_eur
+            # Gross totals, matching Real Estate `bank_reconciliation`
+            if tx_type == "property_expense" and amt_local < 0.0:
+                rental_expenses_excluded_usd += abs(amt_usd)
+                rental_expenses_excluded_eur += abs(amt_eur)
+            elif tx_type == "rent" and amt_local > 0.0:
+                rental_income_excluded_usd += amt_usd
+                rental_income_excluded_eur += amt_eur
             continue
 
         if b_dt is not None:

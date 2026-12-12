@@ -88,6 +88,7 @@ export interface SpendingTransactionItem {
   transfer_pair_tx_id?: number | null;
   is_recurring: boolean;
   property_id?: string | null;
+  is_rental_excluded?: boolean;
 }
 
 export interface CategoryRuleItem {
@@ -749,6 +750,20 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     return formatSignedCurrency(cat.monthly_avg_usd, 'USD', 0);
   };
 
+  const rentalExcludedCount = s.rental_cashflow_excluded_count ?? 0;
+  const rentalOut =
+    currency === 'EUR'
+      ? (s.rental_expenses_excluded_eur ?? (s.rental_expenses_excluded_usd ?? 0) / fx)
+      : (s.rental_expenses_excluded_usd ?? 0);
+  const rentalIn =
+    currency === 'EUR'
+      ? (s.rental_income_excluded_eur ?? (s.rental_income_excluded_usd ?? 0) / fx)
+      : (s.rental_income_excluded_usd ?? 0);
+  const rentalParts: string[] = [];
+  if (rentalOut > 0) rentalParts.push(`${formatSignedCurrency(rentalOut, currency, 0)} out`);
+  if (rentalIn > 0) rentalParts.push(`${formatSignedCurrency(rentalIn, currency, 0)} in`);
+  const rentalDetail = rentalParts.length > 0 ? ` (${rentalParts.join(', ')})` : '';
+
   const savingsColor =
     s.savings_rate_pct === null
       ? undefined
@@ -816,6 +831,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         `Monthly Burn ${formatPrimaryBurn} (${formatSecondaryBurn}), Monthly Income ${formatMonthlyIncome}, ` +
         `Savings Rate ${savingsStr}, Recurring Monthly ${formatMoney(s.recurring_monthly_usd, currency, fx)} (${spending.recurring_charges.length} subscriptions), ` +
         `Internal/FX Transfers Excluded: ${s.internal_transfers_excluded_count} (${formatMoney(s.internal_transfers_excluded_usd, currency, fx)}), ` +
+        (rentalExcludedCount > 0 ? `Rental Cash Flows Excluded: ${rentalExcludedCount}${rentalDetail}, ` : '') +
         `Uncategorized: ${formatUncatTotal} (${uncategorizedSummary.tx_count} txs, ${uncategorizedSummary.share_pct.toFixed(1)}%). ` +
         `Top categories: ${topCats || 'none'}.`;
 
@@ -1600,27 +1616,12 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
           <div className="fp-kpi-sub">
             {formatMoney(s.internal_transfers_excluded_usd, currency, fx)} excluded from burn
           </div>
-          {(s.rental_cashflow_excluded_count ?? 0) > 0 && (() => {
-            const rentalCount = s.rental_cashflow_excluded_count ?? 0;
-            const rentalOut =
-              currency === 'EUR'
-                ? (s.rental_expenses_excluded_eur ?? (s.rental_expenses_excluded_usd ?? 0) / fx)
-                : (s.rental_expenses_excluded_usd ?? 0);
-            const rentalIn =
-              currency === 'EUR'
-                ? (s.rental_income_excluded_eur ?? (s.rental_income_excluded_usd ?? 0) / fx)
-                : (s.rental_income_excluded_usd ?? 0);
-            const parts: string[] = [];
-            if (rentalOut > 0) parts.push(`${formatSignedCurrency(rentalOut, currency, 0)} out`);
-            if (rentalIn > 0) parts.push(`${formatSignedCurrency(rentalIn, currency, 0)} in`);
-            const detail = parts.length > 0 ? ` (${parts.join(', ')})` : '';
-            return (
-              <div className="fp-kpi-sub">
-                +{rentalCount} rental cash flow{rentalCount === 1 ? '' : 's'}
-                {detail} • Real Estate tab
-              </div>
-            );
-          })()}
+          {rentalExcludedCount > 0 && (
+            <div className="fp-kpi-sub">
+              +{rentalExcludedCount} rental cash flow{rentalExcludedCount === 1 ? '' : 's'}
+              {rentalDetail} • Real Estate tab
+            </div>
+          )}
         </div>
       </div>
 
@@ -2785,6 +2786,9 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               {(spending.available_properties ?? []).find((p) => p.id === tx.property_id)?.name ||
                                 tx.property_id}
                             </span>
+                          )}
+                          {tx.is_rental_excluded && (
+                            <span className="fp-badge fp-badge--warn">Rental (Excluded)</span>
                           )}
                         </div>
                         {tx.description && tx.description !== tx.merchant && (

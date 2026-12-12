@@ -2103,4 +2103,44 @@ describe('SpendingTab', () => {
       });
     });
   });
+
+  it('marks rental transactions excluded from burn and reports the exclusion in the chat context', async () => {
+    const bridge = makeBridge();
+    const fixture: SpendingAnalysisReport = {
+      ...SAMPLE_SPENDING,
+      summary: {
+        ...SAMPLE_SPENDING.summary,
+        rental_cashflow_excluded_count: 2,
+        rental_expenses_excluded_usd: 1800,
+        rental_income_excluded_usd: 2400,
+      },
+      transactions: SAMPLE_SPENDING.transactions.map((tx, i) => ({ ...tx, is_rental_excluded: i === 0 })),
+    };
+    const renderTab = (spending: SpendingAnalysisReport) => (
+      <SpendingTab
+        spending={spending}
+        currency="USD"
+        filters={DEFAULT_FILTERS}
+        bridge={bridge}
+        onChangeFilters={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+      />
+    );
+    const { rerender } = render(renderTab(fixture));
+
+    expect(screen.getAllByText('Rental (Excluded)')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Spending in Chat/i }));
+    await waitFor(() => expect(bridge.sendMessage).toHaveBeenCalledTimes(1));
+    expect(bridge.updateModelContext).toHaveBeenLastCalledWith(
+      expect.stringContaining('Rental Cash Flows Excluded: 2 ($1,800 out, $2,400 in)'),
+    );
+
+    rerender(renderTab(SAMPLE_SPENDING));
+    expect(screen.queryByText('Rental (Excluded)')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Spending in Chat/i }));
+    await waitFor(() => expect(bridge.sendMessage).toHaveBeenCalledTimes(2));
+    expect(bridge.updateModelContext).toHaveBeenLastCalledWith(
+      expect.not.stringContaining('Rental Cash Flows Excluded'),
+    );
+  });
 });
