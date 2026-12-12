@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from financial_planner.connectors.statement_parsers.appfolio_pdf import persist_parsed_owner_summary
+from financial_planner.connectors.statement_parsers.appfolio_pdf import (
+    is_native_propertyware_layout,
+    parse_appfolio_owner_text,
+    persist_parsed_owner_summary,
+)
 from financial_planner.connectors.statement_parsers.propertyware_pdf import parse_propertyware_owner_text
 from financial_planner.db.repository import LedgerRepository
 
@@ -286,3 +290,77 @@ def test_propertyware_expense_total_mismatch_warning() -> None:
     assert parsed is not None
     _, summary = parsed
     assert any("expense total mismatch" in w.lower() for w in summary["warnings"])
+
+
+def test_auto_chain_appfolio_declines_rejected_native_propertyware_annual_statement() -> None:
+    """A rejected annual native Propertyware statement must not fall through to the AppFolio parser under `auto`."""
+    annual_text = SINGLE_PROPERTY_PW_TEXT.replace("01/01/2026 - 01/31/2026", "01/01/2024 - 12/31/2024")
+    assert parse_propertyware_owner_text(annual_text, filename="Statement.pdf", parser_hint="auto") is None
+    assert parse_appfolio_owner_text(annual_text, filename="Statement.pdf", parser_hint="auto") is None
+    # The monthly native statement is likewise left to the Propertyware parser.
+    assert parse_appfolio_owner_text(SINGLE_PROPERTY_PW_TEXT, filename="Statement.pdf", parser_hint="auto") is None
+    assert is_native_propertyware_layout(SINGLE_PROPERTY_PW_TEXT)
+    # An AppFolio-branded statement is never claimed as native Propertyware.
+    assert not is_native_propertyware_layout("AppFolio\n" + SINGLE_PROPERTY_PW_TEXT)
+
+
+def test_propertyware_single_property_general_line_fails_row_checksum() -> None:
+    """Portfolio-level `General` expense absent from the property section must fail the persisted row's checksum."""
+    with_general = SINGLE_PROPERTY_PW_TEXT.replace(
+        "Expense\nGeneral $ 0.00\n100 Maple Street $ 450.00\nTotal Expense $ 450.00",
+        "Expense\nGeneral $ 25.00\n100 Maple Street $ 450.00\nTotal Expense $ 475.00",
+    ).replace("Ending Balance $ 200.00", "Ending Balance $ 175.00")
+    parsed = parse_propertyware_owner_text(with_general, filename="Statement.pdf", parser_hint="propertyware_pdf")
+    assert parsed is not None
+    _, summary = parsed
+    assert summary["ending_reserve"] == 175.00
+    assert summary["checksum_verified"] is False
+    assert summary["checksum_discrepancy"] == 25.00
+    assert any("checksum mismatch" in w.lower() for w in summary["warnings"])
+
+
+def test_propertyware_multi_property_sections_must_sum_to_portfolio_totals() -> None:
+    """Sections that do not sum to the portfolio Total Expense flag every row unverified with a warning."""
+    with_general = MULTI_PROPERTY_PW_TEXT.replace(
+        "Expense\nGeneral $ 0.00\n100 Maple Street $ 810.00",
+        "Expense\nGeneral $ 40.00\n100 Maple Street $ 810.00",
+    ).replace("Total Expense $ 687.50\nOther Income", "Total Expense $ 727.50\nOther Income").replace(
+        "Ending Balance $ 812.50", "Ending Balance $ 772.50"
+    )
+    parsed = parse_propertyware_owner_text(with_general, filename="Statement.pdf", parser_hint="propertyware_pdf")
+    assert parsed is not None
+    _, summary = parsed
+    assert summary["checksum_verified"] is False
+    assert all(sec["checksum_verified"] is False for sec in summary["sections"])
+    assert any("do not sum to portfolio total expense" in w.lower() for w in summary["warnings"])
+
+
+def test_propertyware_debt_service_and_word_bounded_hoa_classification() -> None:
+    """Mortgage lines go to `debt_service` (outside NOI) and `hoa` only matches as a whole word."""
+    text = SINGLE_PROPERTY_PW_TEXT.replace(
+        "Repairs-Maintenance Plumbing fix 01/15/2026 $ 150.00",
+        "Mortgage Payment Loan 01/15/2026 $ 100.00\nShoal Creek Lawn Service 01/16/2026 $ 50.00",
+    )
+    parsed = parse_propertyware_owner_text(text, filename="Statement.pdf", parser_hint="propertyware_pdf")
+    assert parsed is not None
+    _, summary = parsed
+    assert summary["debt_service"] == 100.00
+    assert summary["taxes_insurance_hoa"] == 100.00  # only the Insurance Admin Fee
+    assert summary["utilities_other"] == 50.00
+    assert summary["noi"] == 2000.00 - 200.00 - 100.00 - 50.00
+    assert summary["net_cashflow"] == summary["noi"] - 100.00
+    assert summary["checksum_verified"] is True
+
+
+def test_propertyware_centered_wrapped_row_owns_its_trailing_line() -> None:
+    """A vertically centered wrapped Type cell's trailing line belongs to its own row, not the next one."""
+    text = SINGLE_PROPERTY_PW_TEXT.replace(
+        "Repairs-Maintenance Plumbing fix 01/15/2026 $ 150.00",
+        "Repairs-\nAcme Plumbing 01/10/2026 $ 70.00\nMaintenance\nUtilities City Water 01/12/2026 $ 80.00",
+    )
+    parsed = parse_propertyware_owner_text(text, filename="Statement.pdf", parser_hint="propertyware_pdf")
+    assert parsed is not None
+    _, summary = parsed
+    assert summary["repairs_maintenance"] == 70.00
+    assert summary["utilities_other"] == 80.00
+    assert summary["warnings"] == []

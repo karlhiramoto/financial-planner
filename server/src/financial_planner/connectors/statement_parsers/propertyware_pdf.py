@@ -23,8 +23,10 @@ from typing import Any
 from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from .appfolio_pdf import (
+    NATIVE_PW_SECTION_RE,
     PROPERTYWARE_MARKER_RE,
     extract_pdf_text_bounded,
+    is_native_propertyware_layout,
     parse_owner_statement_sections,
     persist_parsed_owner_summary,
 )
@@ -38,7 +40,6 @@ _MONEY_AT_END_RE = re.compile(r"\$\s*(-?[\d,]+\.\d{2})\s*$")
 _TX_LINE_RE = re.compile(
     r"^(?:(?P<prefix>.+?)\s+)?(?P<dt>\d{2}/\d{2}/(?:19|20)\d{2})\s+\$\s*(?P<amt>-?[\d,]+\.\d{2})\s*$"
 )
-_PROP_SECTION_RE = re.compile(r"^Income\s+And\s+Expenses:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 
 _SUBSECTION_HEADERS = frozenset({"income", "expense", "other income", "other expense"})
 _TABLE_COL_HEADER_RE = re.compile(r"^Type\s+Description\s+Comments\s+Date\s*$", re.IGNORECASE)
@@ -126,80 +127,110 @@ def _parse_portfolio_summary(text: str) -> dict[str, float | bool | None]:
         "ending_reserve": end_bal,
         "owner_contribution": contrib,
         "owner_draw": owner_draw,
+        "total_income": round(total_inc + total_other_inc, 2) if total_inc is not None else None,
+        "total_expense": round(total_exp + total_other_exp, 2) if total_exp is not None else None,
         "checksum_verified": checksum_verified,
         "checksum_discrepancy": discrepancy,
     }
 
 
+# Ordered, word-bounded bucket rules (first match wins); unmatched lines fall to `utilities_other`.
+_EXPENSE_BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "capex",
+        re.compile(r"\bcap[\s-]?ex\b|\bcapital\s+(?:improvement|expense|expenditure)s?\b", re.IGNORECASE),
+    ),
+    (
+        "management_fee",
+        re.compile(
+            r"\b(?:management|mgmt)\s+fees?\b|\blease\s+renewal\b|\b(?:leasing|placement)\s+fees?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("debt_service", re.compile(r"\bmortgage\b|\bloan\s+payment\b|\bprincipal\b|\binterest\b", re.IGNORECASE)),
+    (
+        "taxes_insurance_hoa",
+        re.compile(
+            r"\binsurance\b|\b(?:property|school|county|real\s+estate)\s+tax(?:es)?\b|\bhoa\b|\bassociation\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "repairs_maintenance",
+        re.compile(
+            r"\brepairs?\b|\bmaintenance\b|\bmove[\s-]?out\b|\binspections?\b|\bmake[\s-]?ready\b|\bcleaning\b|"
+            r"\blandscap\w*|\bpest\s+control\b|\bplumbing\b|\bhvac\b|\belectrical\b|\bfoundation\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_EXPENSE_BUCKETS = (
+    "management_fee",
+    "repairs_maintenance",
+    "capex",
+    "taxes_insurance_hoa",
+    "utilities_other",
+    "debt_service",
+)
+
+
 def _classify_propertyware_expense(type_desc: str) -> str:
     """Map a Propertyware Expense Type/Description string to a canonical `property_cashflows` column."""
-    low = type_desc.lower()
-    if any(k in low for k in ("capex", "capital improvement", "capital expense", "capital expenditure")):
-        return "capex"
-    if any(k in low for k in ("management fee", "mgmt fee", "lease renewal", "leasing fee", "placement fee")):
-        return "management_fee"
-    if any(k in low for k in ("insurance", "property tax", "school tax", "county tax", "hoa", "association")):
-        return "taxes_insurance_hoa"
-    if any(
-        k in low
-        for k in (
-            "repairs",
-            "repair",
-            "maintenance",
-            "move out",
-            "home inspection",
-            "inspection",
-            "make ready",
-            "cleaning",
-            "landscap",
-            "pest control",
-            "plumbing",
-            "hvac",
-            "electrical",
-            "foundation",
-        )
-    ):
-        return "repairs_maintenance"
+    for bucket, pattern in _EXPENSE_BUCKET_RULES:
+        if pattern.search(type_desc):
+            return bucket
     return "utilities_other"
 
 
 def _parse_subsection_expenses(lines: list[str]) -> tuple[dict[str, float], float | None]:
-    """Sum signed transaction lines in an Expense/Other Expense subsection into canonical buckets."""
-    buckets: dict[str, float] = {
-        "management_fee": 0.0,
-        "repairs_maintenance": 0.0,
-        "capex": 0.0,
-        "taxes_insurance_hoa": 0.0,
-        "utilities_other": 0.0,
-    }
+    """Sum signed transaction lines in an Expense/Other Expense subsection into canonical buckets.
+
+    pdfplumber splits a wrapped cell around its row's date/amount line. Lines above a row belong to
+    it; a vertically centered row (one with lines above it) also owns the first line below it, unless
+    that line is the only description for a following date-only row.
+    """
     stated_total: float | None = None
+    rows: list[tuple[list[str], float]] = []
     pending: list[str] = []
+    centered_idx: int | None = None
+
+    def _close_block() -> None:
+        nonlocal centered_idx
+        if centered_idx is not None and pending:
+            rows[centered_idx][0].append(pending[0])
+        pending.clear()
+        centered_idx = None
 
     for raw_line in lines:
         s = raw_line.strip()
         if not s or _TABLE_COL_HEADER_RE.match(s) or s.lower() == "no items":
-            pending.clear()
+            _close_block()
             continue
 
-        low = s.lower()
-        if low.startswith(("total expense", "total other expense")):
+        if s.lower().startswith(("total expense", "total other expense")):
             m_tot = _MONEY_AT_END_RE.search(s)
             if m_tot:
                 stated_total = _parse_money(m_tot.group(1))
-            pending.clear()
+            _close_block()
             continue
 
         m_tx = _TX_LINE_RE.match(s)
         if m_tx:
-            amt = _parse_money(m_tx.group("amt"))
-            parts = [*pending, (m_tx.group("prefix") or "").strip()]
-            bucket = _classify_propertyware_expense(" ".join(p for p in parts if p))
-            buckets[bucket] = round(buckets[bucket] + amt, 2)
+            prefix = (m_tx.group("prefix") or "").strip()
+            if centered_idx is not None and pending and (prefix or len(pending) >= 2):
+                rows[centered_idx][0].append(pending.pop(0))
+            rows.append(([*pending, prefix], _parse_money(m_tx.group("amt"))))
+            centered_idx = len(rows) - 1 if pending else None
             pending.clear()
             continue
 
         pending.append(s)
+    _close_block()
 
+    buckets: dict[str, float] = dict.fromkeys(_EXPENSE_BUCKETS, 0.0)
+    for parts, amt in rows:
+        bucket = _classify_propertyware_expense(" ".join(p for p in parts if p))
+        buckets[bucket] = round(buckets[bucket] + amt, 2)
     return buckets, stated_total
 
 
@@ -256,14 +287,16 @@ def _parse_propertyware_property_block(
     exp_buckets, stated_exp = _parse_subsection_expenses(subsections["expense"])
     other_buckets, stated_other_exp = _parse_subsection_expenses(subsections["other expense"])
 
-    mgmt = round(exp_buckets["management_fee"] + other_buckets["management_fee"], 2)
-    repairs = round(exp_buckets["repairs_maintenance"] + other_buckets["repairs_maintenance"], 2)
-    capex = round(exp_buckets["capex"] + other_buckets["capex"], 2)
-    taxes_ins_hoa = round(exp_buckets["taxes_insurance_hoa"] + other_buckets["taxes_insurance_hoa"], 2)
-    utilities_other = round(exp_buckets["utilities_other"] + other_buckets["utilities_other"], 2)
+    totals = {k: round(exp_buckets[k] + other_buckets[k], 2) for k in _EXPENSE_BUCKETS}
+    mgmt = totals["management_fee"]
+    repairs = totals["repairs_maintenance"]
+    capex = totals["capex"]
+    taxes_ins_hoa = totals["taxes_insurance_hoa"]
+    utilities_other = totals["utilities_other"]
+    debt_service = totals["debt_service"]
 
     warnings: list[str] = []
-    parsed_exp_sum = round(mgmt + repairs + capex + taxes_ins_hoa + utilities_other, 2)
+    parsed_exp_sum = round(sum(totals.values()), 2)
     expected_exp_total = round((stated_exp or 0.0) + (stated_other_exp or 0.0), 2)
     if stated_exp is not None and abs(parsed_exp_sum - expected_exp_total) > 0.05:
         warnings.append(
@@ -271,36 +304,37 @@ def _parse_propertyware_property_block(
             f"(parsed {parsed_exp_sum:.2f} vs stated {expected_exp_total:.2f})."
         )
 
+    beg_res: float | None = None
+    end_res: float | None = None
+    owner_contrib = 0.0
+    owner_draw = 0.0
+    discrepancy: float | None = None
     if is_single_property and portfolio.get("has_summary"):
-        beg_res = portfolio.get("beginning_reserve")
-        end_res = portfolio.get("ending_reserve")
+        # Golden Vector #5 on the persisted row itself: portfolio-level `General` items that are
+        # missing from the property section must fail the check, not pass on portfolio totals.
+        raw_beg = portfolio.get("beginning_reserve")
+        raw_end = portfolio.get("ending_reserve")
+        beg_res = float(raw_beg) if isinstance(raw_beg, (int, float)) else None
+        end_res = float(raw_end) if isinstance(raw_end, (int, float)) else None
         owner_contrib = float(portfolio.get("owner_contribution") or 0.0)
         owner_draw = float(portfolio.get("owner_draw") or 0.0)
-        checksum_verified = bool(portfolio.get("checksum_verified"))
-        discrepancy = portfolio.get("checksum_discrepancy")
-        if not checksum_verified:
-            if isinstance(discrepancy, (int, float)):
-                warnings.append(
-                    f"propertyware_pdf reserve balance checksum mismatch of {discrepancy:+.2f} {currency}."
-                )
-            else:
-                warnings.append(
-                    "propertyware_pdf portfolio reserve balance checksum could not be verified."
-                )
+        if beg_res is not None and end_res is not None:
+            expected_end = beg_res + gross_rent + owner_contrib - parsed_exp_sum - owner_draw
+            discrepancy = round(expected_end - end_res, 2)
+        checksum_verified = discrepancy is not None and abs(discrepancy) <= 0.05
+        if discrepancy is None:
+            warnings.append("propertyware_pdf reserve balance checksum could not be verified.")
+        elif not checksum_verified:
+            warnings.append(f"propertyware_pdf reserve balance checksum mismatch of {discrepancy:+.2f} {currency}.")
     else:
-        beg_res = None
-        end_res = None
-        owner_contrib = 0.0
-        owner_draw = 0.0
         checksum_verified = bool(portfolio.get("checksum_verified"))
-        discrepancy = portfolio.get("checksum_discrepancy")
+        raw_disc = portfolio.get("checksum_discrepancy")
+        discrepancy = float(raw_disc) if isinstance(raw_disc, (int, float)) else None
         if portfolio.get("has_summary") and not checksum_verified:
-            warnings.append(
-                "propertyware_pdf portfolio reserve balance checksum could not be verified."
-            )
+            warnings.append("propertyware_pdf portfolio reserve balance checksum could not be verified.")
 
     noi = round(gross_rent - mgmt - repairs - taxes_ins_hoa - utilities_other, 2)
-    net_cashflow = round(noi - capex, 2)
+    net_cashflow = round(noi - capex - debt_service, 2)
 
     return {
         "record_type": "property_cashflow",
@@ -309,7 +343,7 @@ def _parse_propertyware_property_block(
         "property_name": prop_name,
         "currency": currency,
         "currency_explicit": currency_explicit,
-        "beginning_reserve": round(float(beg_res), 2) if isinstance(beg_res, (int, float)) else None,
+        "beginning_reserve": round(beg_res, 2) if beg_res is not None else None,
         "owner_contribution": round(owner_contrib, 2),
         "gross_rent": gross_rent,
         "vacancy_loss": 0.0,
@@ -318,15 +352,48 @@ def _parse_propertyware_property_block(
         "capex": capex,
         "taxes_insurance_hoa": taxes_ins_hoa,
         "utilities_other": utilities_other,
-        "debt_service": 0.0,
+        "debt_service": debt_service,
         "owner_draw": round(owner_draw, 2),
-        "ending_reserve": round(float(end_res), 2) if isinstance(end_res, (int, float)) else None,
+        "ending_reserve": round(end_res, 2) if end_res is not None else None,
         "noi": noi,
         "net_cashflow": net_cashflow,
         "checksum_verified": checksum_verified,
-        "checksum_discrepancy": discrepancy if isinstance(discrepancy, (int, float)) else None,
+        "checksum_discrepancy": discrepancy,
         "warnings": warnings,
     }
+
+
+def _reconcile_sections_to_portfolio(
+    sections: list[dict[str, Any]],
+    portfolio: dict[str, float | bool | None],
+    *,
+    currency: str,
+) -> list[str]:
+    """Require property sections to sum to the portfolio totals; mark every section unverified otherwise.
+
+    Portfolio-level `General` items (or a section that failed to parse) would otherwise vanish while the
+    portfolio-level reserve checksum still passes.
+    """
+    warnings: list[str] = []
+    checks = (
+        ("income", portfolio.get("total_income"), sum(float(s["gross_rent"]) for s in sections)),
+        (
+            "expense",
+            portfolio.get("total_expense"),
+            sum(float(s[k]) for s in sections for k in _EXPENSE_BUCKETS),
+        ),
+    )
+    for label, stated, parsed in checks:
+        if isinstance(stated, (int, float)) and abs(round(parsed - float(stated), 2)) > 0.05:
+            warnings.append(
+                f"propertyware_pdf property sections ({parsed:.2f} {currency}) do not sum to portfolio "
+                f"Total {label.capitalize()} ({float(stated):.2f} {currency}); portfolio-level `General` items "
+                "are not allocated to any property."
+            )
+    if warnings:
+        for sec in sections:
+            sec["checksum_verified"] = False
+    return warnings
 
 
 def parse_propertyware_owner_text(
@@ -342,11 +409,8 @@ def parse_propertyware_owner_text(
     cleaned = _strip_propertyware_footers(text[:MAX_TEXT_CHARS])
     combined = f"{filename}\n{cleaned}"
 
-    # Detect native Propertyware Owner Statement format (`OWNER STATEMENT` + `Income And Expenses:`).
-    is_native_pw = bool(
-        re.search(r"\bOWNER\s+STATEMENT\b", cleaned[:1000], re.IGNORECASE)
-        and _PROP_SECTION_RE.search(cleaned)
-    )
+    # Native Propertyware Owner Statement (`OWNER STATEMENT` + `Income And Expenses:`), never AppFolio text.
+    is_native_pw = is_native_propertyware_layout(cleaned, filename)
     if hint != "propertyware_pdf" and not is_native_pw and not PROPERTYWARE_MARKER_RE.search(combined):
         return None
     if is_native_pw:
@@ -354,7 +418,7 @@ def parse_propertyware_owner_text(
         if is_multi_month or not month:
             return None
 
-        matches = list(_PROP_SECTION_RE.finditer(cleaned))
+        matches = list(NATIVE_PW_SECTION_RE.finditer(cleaned))
         if not matches:
             return None
 
@@ -388,6 +452,7 @@ def parse_propertyware_owner_text(
         for sec in sections:
             for w in sec.get("warnings") or []:
                 all_warnings.append(f"[{sec.get('property_name') or 'unknown'}] {w}")
+        all_warnings.extend(_reconcile_sections_to_portfolio(sections, portfolio, currency=currency))
 
         return "propertyware_pdf", {
             "record_type": "property_cashflow_batch",

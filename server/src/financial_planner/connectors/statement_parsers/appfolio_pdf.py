@@ -40,6 +40,23 @@ PROPERTYWARE_MARKER_RE = re.compile(
     r"\bpropertyware\b|\bOwner\s+Statement\s+Detail\b|\bPortfolio\s+Balance\s+Summary\b",
     re.IGNORECASE,
 )
+_NATIVE_PW_HEADER_RE = re.compile(r"\bOWNER\s+STATEMENT\b", re.IGNORECASE)
+NATIVE_PW_SECTION_RE = re.compile(r"^Income\s+And\s+Expenses:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def is_native_propertyware_layout(text: str, filename: str = "") -> bool:
+    """True for a native (possibly white-labeled) Propertyware Owner Statement layout.
+
+    Native statements carry `OWNER STATEMENT` in the page header and one `Income And Expenses: <Property>`
+    section per property. AppFolio-branded text is never claimed. Shared by both parsers so the
+    AppFolio `auto` path declines a native statement the Propertyware parser rejected (e.g. an annual one).
+    """
+    bounded = text[:MAX_TEXT_CHARS]
+    if APPFOLIO_MARKER_RE.search(f"{filename}\n{bounded}"):
+        return False
+    return bool(_NATIVE_PW_HEADER_RE.search(bounded[:1000]) and NATIVE_PW_SECTION_RE.search(bounded))
+
+
 PRIMARY_PROP_HEADER_RE = re.compile(
     r"(?m)^[ \t]{0,16}(?:Property|Building|Rental[ \t]+Unit)(?:[ \t]+Name)?(?:[ \t]{0,16}:[ \t]{0,16}|[ \t]{1,16}-[ \t]{1,16})([^\r\n]+)$",
     re.IGNORECASE,
@@ -1135,6 +1152,8 @@ def parse_appfolio_owner_text(
 
     if hint != "appfolio_pdf":
         if PROPERTYWARE_MARKER_RE.search(combined) and not APPFOLIO_MARKER_RE.search(combined):
+            return None
+        if is_native_propertyware_layout(text, filename):
             return None
         if not (APPFOLIO_MARKER_RE.search(combined) or OWNER_STATEMENT_RE.search(combined)):
             return None
