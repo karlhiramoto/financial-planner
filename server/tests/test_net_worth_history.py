@@ -8,6 +8,7 @@ Uses exclusively anonymized synthetic fixtures and mocked transports (zero netwo
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ import pytest
 
 from financial_planner.connectors.ibkr import IbkrFlexConnector, parse_ibkr_flex_xml
 from financial_planner.connectors.market_data import MarketDataConnector
-from financial_planner.connectors.robinhood import RobinhoodMcpConnector
+from financial_planner.connectors.robinhood import RobinhoodMcpConnector, _normalize_robinhood_payloads
 from financial_planner.connectors.statement_parsers.ibkr_statement import (
     parse_ibkr_activity_csv,
     parse_ibkr_flex_xml_file,
@@ -1278,3 +1279,417 @@ async def test_unified_sold_active_and_disposed_date_lifecycle(tmp_path: Path) -
 
 
 
+
+
+# ── 9. Reconstruction Review Regressions (PR #129) ──────────────────────────
+
+
+def _put_holding(repo: LedgerRepository, account_id: str, as_of: str, qty: float, price: float, ticker: str = "VOO") -> None:
+    repo.upsert_holding(
+        {
+            "account_id": account_id,
+            "as_of_date": as_of,
+            "ticker": ticker,
+            "normalized_ticker": ticker,
+            "name": ticker,
+            "asset_category": "S&P 500",
+            "currency": "USD",
+            "quantity": qty,
+            "market_price_local": price,
+            "market_value_local": qty * price,
+            "market_value_usd": qty * price,
+            "source": "manual",
+        }
+    )
+
+
+def _put_tx(repo: LedgerRepository, account_id: str, ext_id: str, booking_date: str, amount: float, tx_type: str, **extra: Any) -> None:
+    repo.upsert_transaction(
+        {
+            "account_id": account_id,
+            "external_tx_id": ext_id,
+            "booking_date": booking_date,
+            "amount_local": amount,
+            "currency": "USD",
+            "merchant": "Synthetic",
+            "description": "Synthetic",
+            "category": "Investment",
+            "tx_type": tx_type,
+            **extra,
+        }
+    )
+
+
+def _snaps(repo: LedgerRepository) -> dict[str, dict[str, Any]]:
+    return {s["as_of_date"]: s for s in repo.list_net_worth_snapshots()}
+
+
+def test_rebuild_keeps_recorded_snapshots_outside_window_or_with_full_coverage(ledger_repo: LedgerRepository) -> None:
+    """Recorded rows survive outside the rebuilt range, and inside it when coverage matches the reconstruction."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_keep", name="Bank", connector_type="manual")
+    for acct in ("acct_k1", "acct_k2"):
+        make_account(
+            ledger_repo, account_id=acct, institution_id="b_keep", name=acct, account_type="checking",
+            tax_bucket="cash", balance_local=100.0, balance_as_of="2026-01-01",
+        )
+
+    def _recorded(dt_s: str, covered: int | None) -> None:
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s,
+                "fx_usd_per_eur": 1.1,
+                "cash_usd": 500.0,
+                "total_usd": 500.0,
+                "total_eur": 454.55,
+                "source": "computed",
+                "coverage_json": None
+                if covered is None
+                else json.dumps({"covered_accounts": covered, "total_accounts": covered, "covered_properties": 0}),
+            }
+        )
+
+    _recorded("2026-03-10", 1)  # before the rebuilt window: never touched
+    _recorded("2026-05-12", 2)  # complete daily row between month-ends
+    _recorded("2026-05-31", 2)  # complete row on a month-end: wins over the estimate
+    _recorded("2026-06-10", 1)  # onboarding cliff (1 of 2 accounts)
+    _recorded("2026-06-12", None)  # pre-v7 row without recorded coverage
+
+    rebuild_net_worth_history(ledger_repo, start_date="2026-05-01", today="2026-08-01")
+    snaps = _snaps(ledger_repo)
+    for kept in ("2026-03-10", "2026-05-12", "2026-05-31"):
+        assert snaps[kept]["source"] == "computed"
+        assert snaps[kept]["total_usd"] == pytest.approx(500.0)
+    assert "2026-06-10" not in snaps
+    assert "2026-06-12" not in snaps
+    assert snaps["2026-06-30"]["source"] == "reconstructed"
+
+
+def test_rebuild_without_any_reconstructed_dates_deletes_nothing(ledger_repo: LedgerRepository) -> None:
+    """overwrite_bootstrap must not wipe bootstrap rows older than the first date it can actually rebuild."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_ow", name="Bank", connector_type="manual")
+    make_account(
+        ledger_repo, account_id="acct_ow", institution_id="b_ow", name="Bank", account_type="checking",
+        tax_bucket="cash", balance_local=100.0, balance_as_of="2026-06-15",
+    )
+    ledger_repo.upsert_net_worth_snapshot(
+        {"as_of_date": "2021-01-31", "fx_usd_per_eur": 1.2, "total_usd": 9.0, "total_eur": 7.5, "source": "sheets_bootstrap"}
+    )
+    rebuild_net_worth_history(ledger_repo, start_date="2020-01-01", today="2026-08-01", overwrite_bootstrap=True)
+    assert _snaps(ledger_repo)["2021-01-31"]["source"] == "sheets_bootstrap"
+
+
+def test_brokerage_cash_is_walked_back_across_holdings_snapshots(ledger_repo: LedgerRepository) -> None:
+    """A flat broker with idle cash shows no jump on today's row, and later deposits are backed out of earlier dates."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_cash", name="Broker", connector_type="manual")
+    today = datetime.now(timezone.utc).date()
+    for acct, cash in (("acct_flat", 50000.0), ("acct_dep", 30000.0)):
+        make_account(
+            ledger_repo, account_id=acct, institution_id="b_cash", name=acct, account_type="taxable",
+            tax_bucket="taxable", balance_local=cash, balance_as_of=today.isoformat(),
+        )
+        for days in (120, 80, 40, 0):
+            _put_holding(ledger_repo, acct, (today - timedelta(days=days)).isoformat(), 100.0, 1000.0)
+    ledger_repo.upsert_security_prices_bulk([("VOO", "2020-01-01", 1000.0, None, "USD", "test")])
+    deposit_day = today - timedelta(days=35)
+    _put_tx(ledger_repo, "acct_dep", "dep1", deposit_day.isoformat(), 20000.0, "deposit")
+
+    rebuild_net_worth_history(ledger_repo, start_date=(today - timedelta(days=115)).isoformat())
+    rows = [s for s in ledger_repo.list_net_worth_snapshots() if s["source"] == "reconstructed"]
+    assert len(rows) >= 3
+    for row in rows:
+        by_acct = json.loads(row["coverage_json"])["broker_values_by_account_usd"]
+        assert by_acct["acct_flat"] == pytest.approx(150000.0)
+        expected = 130000.0 if row["as_of_date"] >= deposit_day.isoformat() else 110000.0
+        assert by_acct["acct_dep"] == pytest.approx(expected)
+
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf["metrics"]["twr_pct"] == pytest.approx(0.0, abs=0.01)
+
+
+def test_brokerage_cash_ignores_trades_newer_than_the_valued_holdings_snapshot(ledger_repo: LedgerRepository) -> None:
+    """Shares come from the last snapshot, so a purchase made after it must not be charged against cash yet."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_lag", name="Broker", connector_type="manual")
+    make_account(
+        ledger_repo, account_id="acct_lag", institution_id="b_lag", name="Lag", account_type="taxable",
+        tax_bucket="taxable", balance_local=1000.0, balance_as_of="2026-02-10",
+    )
+    _put_holding(ledger_repo, "acct_lag", "2026-01-05", 10.0, 100.0)
+    _put_holding(ledger_repo, "acct_lag", "2026-02-10", 50.0, 100.0)
+    ledger_repo.upsert_security_prices_bulk([("VOO", "2026-01-01", 100.0, None, "USD", "test")])
+    _put_tx(ledger_repo, "acct_lag", "buy1", "2026-01-20", -4000.0, "buy", normalized_ticker="VOO", quantity=40.0)
+    rebuild_net_worth_history(ledger_repo, start_date="2026-01-01", today="2026-02-15")
+    assert _snaps(ledger_repo)["2026-01-31"]["brokers_usd"] == pytest.approx(6000.0)
+
+
+def test_checkpoint_bridges_to_first_synced_holdings_and_cash(ledger_repo: LedgerRepository) -> None:
+    """Year-end checkpoints connect to the first synced data instead of dropping to $0 in between."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_br", name="Broker", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_br", institution_id="b_br", name="Br", account_type="taxable", tax_bucket="taxable", balance_local=0.0)
+    make_account(
+        ledger_repo, account_id="acct_bk", institution_id="b_br", name="Bk", account_type="checking",
+        tax_bucket="cash", balance_local=3000.0, balance_as_of="2026-06-15",
+    )
+    for acct, total in (("acct_br", 110000.0), ("acct_bk", 1000.0)):
+        ledger_repo.upsert_account_balance_history(
+            {"account_id": acct, "as_of_date": "2025-12-31", "currency": "USD", "total_local": total, "source": "manual_checkpoint"}
+        )
+    _put_holding(ledger_repo, "acct_br", "2026-06-15", 100.0, 1200.0)
+    rebuild_net_worth_history(ledger_repo, start_date="2025-12-01", today="2026-08-01")
+    snaps = _snaps(ledger_repo)
+    months = ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30", "2026-05-31"]
+    brokers = [snaps[m]["brokers_usd"] for m in months]
+    cash = [snaps[m]["cash_usd"] for m in months]
+    assert brokers == sorted(brokers) and brokers[0] > 110000.0 and brokers[-1] < 120000.0
+    assert cash == sorted(cash) and cash[0] > 1000.0 and cash[-1] < 3000.0
+
+
+def test_checkpoint_does_not_bridge_gaps_over_400_days_and_reports_them(ledger_repo: LedgerRepository) -> None:
+    """Zero fabrication still holds for long gaps, which are listed for the user to fill."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_gap", name="Broker", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_gap", institution_id="b_gap", name="Gappy", account_type="taxable", tax_bucket="taxable", balance_local=0.0)
+    ledger_repo.upsert_account_balance_history(
+        {"account_id": "acct_gap", "as_of_date": "2023-12-31", "currency": "USD", "total_local": 100000.0, "source": "manual_checkpoint"}
+    )
+    _put_holding(ledger_repo, "acct_gap", "2026-06-15", 100.0, 1200.0)
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2023-12-01", today="2026-08-01")
+    snaps = _snaps(ledger_repo)
+    assert snaps["2024-01-31"]["brokers_usd"] == pytest.approx(100000.0)
+    assert "2025-01-31" not in snaps
+    assert any("Gappy" in g and "no data between" in g for g in rep["coverage_summary"]["gaps"])
+
+
+@pytest.mark.parametrize("evidence", ["trade", "lot"])
+def test_unpriced_shares_are_uncovered_instead_of_zero(ledger_repo: LedgerRepository, evidence: str) -> None:
+    """Held shares with no cached price leave the month uncovered and warn; partly priced months name the gap."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_np", name="Broker", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_np", institution_id="b_np", name="NP", account_type="taxable", tax_bucket="taxable", balance_local=0.0)
+    _put_holding(ledger_repo, "acct_np", "2026-06-15", 100.0, 1200.0)
+    if evidence == "trade":
+        _put_tx(ledger_repo, "acct_np", "b1", "2026-01-10", -90000.0, "buy", normalized_ticker="VOO", quantity=100.0)
+    else:
+        ledger_repo.insert_tax_lot(
+            {
+                "account_id": "acct_np", "ticker": "VOO", "normalized_ticker": "VOO", "acquired_date": "2026-01-10",
+                "quantity": 100.0, "cost_basis_local": 90000.0, "cost_basis_usd": 90000.0, "currency": "USD", "source": "manual",
+            }
+        )
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2026-01-01", today="2026-08-01")
+    assert "2026-03-31" not in _snaps(ledger_repo)
+    assert any("VOO" in w and "acct_np" in w for w in rep["warnings"])
+
+    ledger_repo.upsert_security_prices_bulk([("VOO", "2026-01-01", 900.0, None, "USD", "test")])
+    rep2 = rebuild_net_worth_history(ledger_repo, start_date="2026-01-01", today="2026-08-01")
+    assert _snaps(ledger_repo)["2026-03-31"]["brokers_usd"] == pytest.approx(90000.0)
+    assert not any("VOO" in w for w in rep2["warnings"])
+
+
+def test_xirr_treats_accounts_entering_and_leaving_coverage_as_flows(ledger_repo: LedgerRepository) -> None:
+    """A $500k account appearing in month 2 is a contribution, not a gain; one disappearing is a withdrawal."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_x", name="Broker", connector_type="manual")
+    for acct in ("acct_a", "acct_b"):
+        make_account(ledger_repo, account_id=acct, institution_id="b_x", name=acct, account_type="taxable", tax_bucket="taxable")
+    for dt_s, by_acct in (
+        ("2024-01-31", {"acct_a": 100000.0}),
+        ("2024-02-29", {"acct_a": 100000.0, "acct_b": 500000.0}),
+        ("2025-01-31", {"acct_a": 105000.0, "acct_b": 525000.0}),
+        ("2025-02-28", {"acct_a": 105000.0}),
+    ):
+        tot = sum(by_acct.values())
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s, "fx_usd_per_eur": 1.1, "brokers_usd": tot, "total_usd": tot,
+                "total_eur": round(tot / 1.1, 2), "source": "reconstructed",
+                "coverage_json": json.dumps({"broker_values_by_account_usd": by_acct}),
+            }
+        )
+    # The entering balance already contains this deposit, so it must not be counted a second time.
+    _put_tx(ledger_repo, "acct_b", "dep_b", "2024-02-10", 500000.0, "deposit")
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf["metrics"]["twr_pct"] == pytest.approx(5.0, abs=0.1)
+    assert perf["metrics"]["xirr_pct"] == pytest.approx(5.3, abs=0.6)
+
+
+def test_observed_mortgage_balances_win_over_later_inferred_start() -> None:
+    """Ledger balances older than `maturity - 30y` (or a refinance origination date) are never zeroed."""
+    entries = [
+        {"id": i, "entry_type": "mortgage_payment", "mortgage_id": "m", "entry_date": f"{ym}-01", "period_month": ym, "ending_balance": bal}
+        for i, (ym, bal) in enumerate((("2020-03", 205000.0), ("2020-09", 204000.0)))
+    ]
+    base = {"id": "m", "principal_balance": 190000.0, "interest_rate_pct": 3.0, "monthly_pi": 900.0, "balance_as_of": "2026-01-31"}
+    for extra in ({"maturity_date": "2051-01-01"}, {"origination_date": "2021-01-15"}):
+        hist, start, _ = reconstruct_mortgage_balance_history(
+            {**base, **extra}, entries, months=["2020-02", "2020-03", "2020-09"], property_start_month="2020-03"
+        )
+        assert hist == {"2020-02": 0.0, "2020-03": 205000.0, "2020-09": 204000.0}
+        assert start == "2020-03"
+
+
+def _ibkr_csv(year: int, *, trades: str = "", deposits: str = "") -> str:
+    return (
+        "Statement,Header,Field Name,Field Value\n"
+        "Statement,Data,BrokerName,Interactive Brokers LLC\n"
+        f'Statement,Data,Period,"January 1, {year} - December 31, {year}"\n'
+        "Account Information,Header,Field Name,Field Value\n"
+        "Account Information,Data,Account,U7654321\n"
+        "Account Information,Data,Base Currency,USD\n"
+        "Net Asset Value,Header,Asset Class,Prior Total,Current Long,Current Short,Current Total,Change\n"
+        "Net Asset Value,Data,Cash,0,3000,0,3000,0\n"
+        "Net Asset Value,Data,Stock,0,42000,0,42000,0\n"
+        "Net Asset Value,Data,Total,0,45000,0,45000,0\n"
+        "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Cost Basis,Close Price,Value\n"
+        "Open Positions,Data,Summary,Stocks,USD,VOO,100,40000,420,42000\n"
+        "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,T. Price,Proceeds,Comm/Fee\n"
+        f"{trades}"
+        "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount\n"
+        f"{deposits}"
+    )
+
+
+def test_old_ibkr_statements_never_reach_live_net_worth(ledger_repo: LedgerRepository, tmp_path: Path) -> None:
+    """Consecutive years-old statements for an unknown account only feed history; a recent one still goes live."""
+    _seed_basic_fx(ledger_repo)
+    this_year = datetime.now(timezone.utc).year
+    for year in (this_year - 5, this_year - 4):
+        path = tmp_path / f"ibkr_{year}.csv"
+        path.write_text(_ibkr_csv(year), encoding="utf-8")
+        with ledger_repo.immediate_transaction() as conn:
+            res = parse_ibkr_activity_csv(path, ledger_repo, document_id=None, conn=conn)
+        assert res is not None and res[1]["historical_only"] is True
+        assert compute_net_worth_summary(ledger_repo)["totals"]["total_usd"] == pytest.approx(0.0)
+    assert len(ledger_repo.list_account_balance_history()) == 2
+
+    recent = tmp_path / "ibkr_recent.csv"
+    recent.write_text(_ibkr_csv(this_year - 1), encoding="utf-8")
+    with ledger_repo.immediate_transaction() as conn:
+        res = parse_ibkr_activity_csv(recent, ledger_repo, document_id=None, conn=conn)
+    assert res is not None and res[1]["historical_only"] is False
+    assert compute_net_worth_summary(ledger_repo)["totals"]["total_usd"] == pytest.approx(45000.0)
+
+
+def test_ibkr_csv_orders_executions_and_repeated_rows(ledger_repo: LedgerRepository, tmp_path: Path) -> None:
+    """Executions itemizing an order are skipped, true repeats are kept, and re-importing adds nothing."""
+    order = 'Trades,Data,Order,Stocks,USD,VOO,"2020-03-02, 10:00:00",10,400,-4000,-1\n'
+    fills = (
+        'Trades,Data,Trade,Stocks,USD,VOO,"2020-03-02, 10:00:00",5,400,-2000,-0.5\n'
+        'Trades,Data,Trade,Stocks,USD,VOO,"2020-03-02, 10:00:00",5,400,-2000,-0.5\n'
+    )
+    deposit = "Deposits & Withdrawals,Data,USD,2020-02-03,Electronic Fund Transfer,1000\n"
+    path = tmp_path / "ibkr.csv"
+    path.write_text(_ibkr_csv(2020, trades=order + fills, deposits=deposit * 2), encoding="utf-8")
+    for _ in range(2):
+        with ledger_repo.immediate_transaction() as conn:
+            assert parse_ibkr_activity_csv(path, ledger_repo, document_id=None, conn=conn) is not None
+        txs = ledger_repo.list_transactions()
+        assert [t["quantity"] for t in txs if t["tx_type"] == "buy"] == [10.0]
+        assert [t["amount_local"] for t in txs if t["tx_type"] == "deposit"] == [1000.0, 1000.0]
+
+
+def test_ibkr_csv_with_only_execution_rows_keeps_every_fill(ledger_repo: LedgerRepository, tmp_path: Path) -> None:
+    fill = 'Trades,Data,Trade,Stocks,USD,VOO,"2020-03-02, 10:00:00",5,400,-2000,-0.5\n'
+    path = tmp_path / "ibkr_exec.csv"
+    path.write_text(_ibkr_csv(2020, trades=fill * 2), encoding="utf-8")
+    with ledger_repo.immediate_transaction() as conn:
+        assert parse_ibkr_activity_csv(path, ledger_repo, document_id=None, conn=conn) is not None
+    assert [t["quantity"] for t in ledger_repo.list_transactions() if t["tx_type"] == "buy"] == [5.0, 5.0]
+
+
+def _rh_transactions(orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    parsed, _ = _normalize_robinhood_payloads(
+        raw_accounts={"data": [{"account_number": "RH001", "cash": 0.0}]},
+        raw_portfolios=[],
+        raw_balances=None,
+        raw_equity_positions=[],
+        raw_crypto_positions=[],
+        raw_option_positions=[],
+        raw_equity_lots=[],
+        raw_crypto_lots=[],
+        raw_orders=[{"account_number": "RH001", "state": "filled", **o} for o in orders],
+        raw_bank_accounts=None,
+        raw_bank_transactions=[],
+        raw_credit_accounts=None,
+        raw_credit_transactions=[],
+    )
+    return list(parsed["transactions"])
+
+
+def test_robinhood_option_orders_are_not_stored_as_underlying_shares() -> None:
+    """Contracts keep an option ticker so trade replay never adds them to the underlying's shares."""
+    txs = _rh_transactions(
+        [
+            {"id": "o1", "_source_tool": "get_option_orders", "chain_symbol": "AAPL", "option_type": "call",
+             "strike_price": 200, "expiration_date": "2026-01-16", "side": "sell", "quantity": 5, "premium": 900, "date": "2025-12-01"},
+            {"id": "e1", "_source_tool": "get_equity_orders", "symbol": "AAPL", "side": "buy", "quantity": 5, "price": 180, "date": "2025-12-01"},
+        ]
+    )
+    by_id = {t["external_tx_id"]: t for t in txs}
+    assert by_id["robinhood_o1"]["normalized_ticker"] == "OPT:AAPL:2026-01-16:C:200"
+    assert by_id["robinhood_e1"]["normalized_ticker"] == "AAPL"
+
+
+def test_robinhood_pnl_rows_only_fill_gaps_left_by_orders() -> None:
+    """A realized-P&L row repeating a filled order is dropped; one with no matching order is kept."""
+    txs = _rh_transactions(
+        [
+            {"id": "pnl1", "_source_tool": "get_pnl_trade_history", "symbol": "VTI", "side": "sell", "quantity": 3, "price": 250, "date": "2025-06-01"},
+            {"id": "pnl2", "_source_tool": "get_pnl_trade_history", "symbol": "VTI", "quantity": 3, "price": 250, "date": "2025-06-01"},
+            {"id": "pnl3", "_source_tool": "get_pnl_trade_history", "symbol": "VTI", "side": "sell", "quantity": 1, "price": 200, "date": "2022-06-01"},
+            {"id": "pnl4", "_source_tool": "get_pnl_trade_history", "symbol": "BTC", "side": "sell", "quantity": 1, "price": 9, "date": "2025-07-01"},
+            {"id": "ord8", "_source_tool": "get_crypto_orders", "currency_pair": "BTC-USD", "side": "sell", "quantity": 1, "price": 9, "date": "2025-07-01"},
+            {"id": "ord9", "_source_tool": "get_equity_orders", "symbol": "VTI", "side": "sell", "quantity": 3, "price": 250, "date": "2025-06-01"},
+        ]
+    )
+    assert {t["external_tx_id"] for t in txs} == {"robinhood_ord8", "robinhood_ord9", "robinhood_pnl3"}
+
+
+@pytest.mark.asyncio
+async def test_history_fx_covers_sold_properties_and_checkpoint_currencies(ledger_repo: LedgerRepository) -> None:
+    """Every currency the rebuild converts is fetched, and one with no rate at all is reported."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_fx", name="Broker", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_fx", institution_id="b_fx", name="FX", account_type="taxable", tax_bucket="taxable", balance_local=0.0)
+    ledger_repo.upsert_property(
+        {
+            "id": "prop_gbp", "name": "Demo Flat", "property_role": "primary_residence", "currency": "GBP", "country": "GB",
+            "estimated_value": 100000.0, "acquired_date": "2023-01-01", "disposed_date": "2024-01-15", "active": False,
+        }
+    )
+    ledger_repo.upsert_account_balance_history(
+        {"account_id": "acct_fx", "as_of_date": "2023-06-30", "currency": "CHF", "total_local": 10.0, "source": "manual_checkpoint"}
+    )
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2023-01-01", today="2024-02-15")
+    assert any("CHF" in w and "GBP" in w for w in rep["warnings"])
+
+    pairs: list[str] = []
+
+    def _fx(pair: str, _start: str) -> list[tuple[str, float]]:
+        pairs.append(pair)
+        return [("2022-12-01", 1.25)]
+
+    await MarketDataConnector(fx_history_fetcher=_fx).sync_historical_prices(ledger_repo, start_date="2023-01-01")
+    assert {"GBPUSD=X", "CHFUSD=X"} <= set(pairs)
+    rep2 = rebuild_net_worth_history(ledger_repo, start_date="2023-01-01", today="2024-02-15")
+    assert not any("GBP" in w for w in rep2["warnings"])
+    assert _snaps(ledger_repo)["2023-06-30"]["primary_residence_net_usd"] == pytest.approx(125000.0)
+
+
+def test_scheduled_sale_date_takes_effect_in_every_engine_at_once(ledger_repo: LedgerRepository) -> None:
+    """Once a future `disposed_date` passes, the property leaves active listings and joins sold ones together."""
+    today = datetime.now(timezone.utc).date()
+    for pid, disposed in (("prop_past", today), ("prop_future", today + timedelta(days=30))):
+        ledger_repo.upsert_property(
+            {
+                "id": pid, "name": pid, "property_role": "primary_residence", "currency": "USD", "country": "US",
+                "estimated_value": 1000.0, "disposed_date": disposed.isoformat(), "active": True,
+            }
+        )
+    assert [p["id"] for p in ledger_repo.list_properties_with_mortgages()] == ["prop_future"]
+    assert [p["id"] for p in ledger_repo.list_sold_properties()] == ["prop_past"]
+    assert compute_net_worth_summary(ledger_repo)["totals"]["total_usd"] == pytest.approx(1000.0)

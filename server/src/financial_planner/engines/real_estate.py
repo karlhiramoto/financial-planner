@@ -257,6 +257,10 @@ def reconstruct_mortgage_balance_history(
         property_start_month=property_start_month,
         earliest_ledger_month=earliest_ledger,
     )
+    # A statement showing a balance proves the loan existed, whatever the inferred or refinanced start says
+    earliest_owed = min((m for m, bal in observed_by_month.items() if bal > 0.01), default=None)
+    if start_month and earliest_owed and earliest_owed < start_month:
+        start_month, start_basis = earliest_owed, "observed_activity"
 
     apr_pct = max(0.0, float(mortgage.get("interest_rate_pct") or 0.0))
     pi = max(0.0, float(mortgage.get("monthly_pi") or 0.0))

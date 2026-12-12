@@ -10,10 +10,21 @@ of a loosely shaped MCP/REST payload. Both used to live in `ibkr.py` as private 
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from .base import SyncResult
+
+
+# Broker data older than this is history only: too old to stand in for today's balances or positions
+STALE_STATEMENT_DAYS = 400
+
+
+def is_stale_statement_date(as_of_date: str) -> bool:
+    """True when a `YYYY-MM-DD` statement date is too old to describe a live account."""
+    cutoff = date.fromisoformat(utc_now_iso()[:10]) - timedelta(days=STALE_STATEMENT_DAYS)
+    return bool(as_of_date) and as_of_date[:10] < cutoff.isoformat()
 
 
 def extract_list(payload: Any, *keys: str) -> list[dict[str, Any]]:
@@ -67,7 +78,7 @@ def persist_broker_snapshot(
                     if not existing_acc.get("active", True):
                         continue
                     prev_as_of = str(existing_acc.get("balance_as_of") or "")
-                    if prev_as_of and prev_as_of >= as_of_d:
+                    if (prev_as_of and prev_as_of >= as_of_d) or is_stale_statement_date(as_of_d):
                         continue
                 else:
                     # Brand-new account seen only in a historical statement: keep balance_local=0.0 so a

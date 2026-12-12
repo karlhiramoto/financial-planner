@@ -1194,7 +1194,9 @@ def _normalize_robinhood_payloads(
         seen_tx_ids.add(ext_tx_id)
         transactions.append(tx_row)
 
-    for order in raw_orders:
+    # Realized-P&L rows repeat filled orders under different IDs: read orders first, then only fill what they miss
+    order_fills: set[tuple[str, str, str, str]] = set()
+    for order in sorted(raw_orders, key=lambda o: o.get("_source_tool") == "get_pnl_trade_history"):
         source_tool = str(order.get("_source_tool") or "").strip().lower()
         state = str(order.get("state") or order.get("status") or "").strip().lower()
         if state and state in IGNORED_ORDER_STATES and state not in FILLED_ORDER_STATES:
@@ -1273,7 +1275,23 @@ def _normalize_robinhood_payloads(
         fallback_desc = f"{tx_type.upper()} {qty:g} {sym}".strip() if qty else f"{tx_type.upper()} {sym}".strip()
         tx_norm_sym: str | None = None
         if sym:
-            tx_norm_sym = _normalize_crypto_ticker(sym) if source_tool == "get_crypto_orders" else normalize_ticker_for_yahoo(sym)
+            if source_tool == "get_option_orders" or any(
+                order.get(k) for k in ("occ_symbol", "option_symbol", "strike_price", "strike")
+            ):
+                # Contracts, not shares: the underlying's ticker would make history replay count them as stock
+                tx_norm_sym = _format_option_ticker(order)[1]
+            elif source_tool == "get_crypto_orders":
+                tx_norm_sym = _normalize_crypto_ticker(sym)
+            else:
+                tx_norm_sym = normalize_ticker_for_yahoo(sym)
+        if source_tool == "get_pnl_trade_history":
+            # P&L rows may not name a side; they report closed positions, so compare those as sales
+            fill_type = "sell" if tx_type == "trade" else tx_type
+            same_symbol = {tx_norm_sym or "", _normalize_crypto_ticker(sym) if sym else ""}
+            if any((ext_acct, s, dt, fill_type) in order_fills for s in same_symbol):
+                continue
+        elif tx_type in {"buy", "sell"}:
+            order_fills.add((ext_acct, tx_norm_sym or "", dt, tx_type))
         _add_tx(
             {
                 "account_external_id": ext_acct,

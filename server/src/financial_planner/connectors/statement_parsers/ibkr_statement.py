@@ -3,7 +3,8 @@
 Supports importing multi-year historical IBKR Client Portal exports (e.g., 2020-2021
 beyond the 4-year Flex Web Service API retention window) strictly read-only into
 `account_balance_history`, `holdings`, and `transactions` without clobbering newer
-live account balances (`historical_only=True` when statement date precedes stored balance).
+live account balances (`historical_only=True` when the statement date precedes the stored
+balance, or is too old to describe a live account).
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Any
 from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ...util.dates import ISO_DATE_RE
-from ..broker_snapshot import persist_broker_snapshot
+from ..broker_snapshot import is_stale_statement_date, persist_broker_snapshot
 from ..ibkr import (
     MAX_FLEX_XML_BYTES,
     _map_ibkr_account_type,
@@ -101,6 +102,8 @@ def _should_use_historical_only(
     conn: sqlite3.Connection,
 ) -> bool:
     for acc in accounts:
+        if is_stale_statement_date(str(acc.get("balance_as_of") or "")):
+            return True
         ext = str(acc.get("external_id") or "")
         local_id = f"{inst_id}_{ext}".lower().replace(" ", "_")
         existing = repo.get_account(local_id, conn=conn)
@@ -231,6 +234,17 @@ def parse_ibkr_activity_csv(
     if len(rows_iter) > MAX_IBKR_CSV_ROWS:
         return None
 
+    # `Trade` rows itemize the executions of an `Order` row, so only use them when no orders are listed
+    trade_rows = [r for r in rows_iter if len(r) >= 3 and r[0].strip() == "Trades" and r[1].strip() == "Data"]
+    wanted_trade_rows = "order" if any(r[2].strip().lower() == "order" for r in trade_rows) else "trade"
+    seen_signatures: dict[str, int] = {}
+
+    def _tx_hash(signature: str) -> str:
+        """Stable hash that keeps genuinely repeated rows apart by their occurrence number."""
+        occurrence = seen_signatures.get(signature, 0)
+        seen_signatures[signature] = occurrence + 1
+        return hashlib.sha256(f"{signature}:{occurrence}".encode()).hexdigest()[:24]
+
     for row in rows_iter:
         if len(row) < 3:
             continue
@@ -312,8 +326,8 @@ def parse_ibkr_activity_csv(
             if not hdrs:
                 continue
             vals = dict(zip(hdrs, row[2:], strict=False))
-            discriminator = (vals.get("DataDiscriminator") or "Order").strip().lower()
-            if discriminator not in {"order", "trade"}:
+            discriminator = (vals.get("DataDiscriminator") or wanted_trade_rows).strip().lower()
+            if discriminator != wanted_trade_rows:
                 continue
             sym = (vals.get("Symbol") or "").strip()
             dt_raw = (vals.get("Date/Time") or "").strip()
@@ -328,9 +342,7 @@ def parse_ibkr_activity_csv(
             net_amt = proceeds + comm
             tx_type = "buy" if qty > 0 else "sell"
             ccy = _strict_iso_currency(vals.get("Currency"), acct_ccy)
-            ext_hash = hashlib.sha256(
-                f"ibkr_csv_trade:{acct_code}:{t_date}:{sym}:{qty}:{net_amt:.2f}".encode()
-            ).hexdigest()[:24]
+            ext_hash = _tx_hash(f"ibkr_csv_trade:{acct_code}:{t_date}:{sym}:{qty}:{net_amt:.2f}")
             transactions.append(
                 {
                     "account_external_id": acct_code,
@@ -361,9 +373,7 @@ def parse_ibkr_activity_csv(
             ccy = _strict_iso_currency(vals.get("Currency"), acct_ccy)
             desc = (vals.get("Description") or "IBKR Transfer").strip()
             tx_type = "deposit" if amt > 0 else "withdrawal"
-            ext_hash = hashlib.sha256(
-                f"ibkr_csv_dep:{acct_code}:{t_date}:{amt:.2f}:{desc}".encode()
-            ).hexdigest()[:24]
+            ext_hash = _tx_hash(f"ibkr_csv_dep:{acct_code}:{t_date}:{amt:.2f}:{desc}")
             transactions.append(
                 {
                     "account_external_id": acct_code,

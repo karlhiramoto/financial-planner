@@ -12,7 +12,7 @@ import calendar
 import json
 import math
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -33,6 +33,11 @@ _TRADE_DESC_QTY_RE = re.compile(
     r"^\s*(?:BUY|SELL|PURCHASE|SOLD)\s+([0-9]+(?:\.[0-9]+)?)\s+([A-Z0-9._\-:/]+)\b",
     re.IGNORECASE,
 )
+# Longest span between two observed balances that may be interpolated
+MAX_INTERPOLATION_GAP_DAYS = 400
+# How long the latest checkpoint is carried forward when no later observation exists
+CHECKPOINT_CARRY_FORWARD_DAYS = 45
+_EXTERNAL_FLOW_TX_TYPES = frozenset({"deposit", "withdrawal", "transfer"})
 
 
 def _month_end_date(ym: str) -> str:
@@ -79,6 +84,7 @@ class _HistoricalFxLookup:
     def __init__(self, repo: LedgerRepository) -> None:
         self._series: dict[str, tuple[list[str], list[float]]] = {}
         self._latest: dict[str, float] = {"USD": 1.0}
+        self.missing_currencies: set[str] = set()
         with repo.connect() as conn:
             rows = conn.execute(
                 "SELECT base_currency, quote_currency, as_of_date, rate FROM fx_rates ORDER BY as_of_date ASC"
@@ -110,6 +116,8 @@ class _HistoricalFxLookup:
         pair = self._series.get(ccy)
         if pair is not None:
             return _lookup_nearest_or_prior(pair[0], pair[1], target_date, self._latest.get(ccy, 1.0))
+        if ccy not in self._latest:
+            self.missing_currencies.add(ccy)
         return self._latest.get(ccy, 1.0)
 
 
@@ -332,6 +340,79 @@ def _reconstruct_single_account(
                 prev_q, prev_ccy = t3_anchor_shares.get(sym, (0.0, h_ccy))
                 t3_anchor_shares[sym] = (prev_q + adj_q, prev_ccy)
 
+    # Brokerage cash walked back from `balance_as_of`, converted into the account currency
+    dated_flows: list[tuple[str, str, float]] = []  # (date, tx_type, amount in acct_ccy)
+    if is_broker and bal_as_of:
+        acct_rate_by_date: dict[str, float] = {}
+        for tx in transactions:
+            f_date = str(tx.get("booking_date") or "")[:10]
+            f_amt = float(tx.get("amount_local") or 0.0)
+            if not f_date or f_date > bal_as_of or f_amt == 0.0:
+                continue
+            f_ccy = str(tx.get("currency") or acct_ccy).strip().upper()
+            if f_ccy != acct_ccy:
+                acct_rate = acct_rate_by_date.setdefault(f_date, fx.rate_to_usd(acct_ccy, f_date))
+                f_amt = f_amt * fx.rate_to_usd(f_ccy, f_date) / acct_rate if acct_rate > 0 else f_amt
+            dated_flows.append((f_date, str(tx.get("tx_type") or "").strip().lower(), f_amt))
+    # Purchases can only be turned back into earlier cash when the deposits that funded them are recorded too
+    has_external_flows = any(t_type in _EXTERNAL_FLOW_TX_TYPES for _, t_type, _ in dated_flows)
+
+    def _broker_cash_usd(eval_date: str, *, shares_as_of: str) -> float:
+        """Cash at `eval_date`, leaving out trades after `shares_as_of` that the valued share counts do not reflect."""
+        cash = curr_cash_local
+        for f_date, f_type, f_amt in dated_flows:
+            cutoff = shares_as_of if f_type in {"buy", "sell", "trade"} else eval_date
+            if f_date > cutoff:
+                cash -= f_amt
+        if curr_cash_local >= 0.0:
+            cash = max(0.0, cash)
+        return cash * fx.rate_to_usd(acct_ccy, eval_date)
+
+    unpriced_symbols: set[str] = set()
+
+    def _value_shares(shares: dict[str, float], ccy_map: dict[str, str], eval_date: str) -> float | None:
+        """USD value of held shares, or `None` when shares are held but none of them has a cached price."""
+        total_usd = 0.0
+        held = priced = 0
+        for sym, q in shares.items():
+            if q <= 1e-9:
+                continue
+            held += 1
+            p_entry = price_series.get(sym)
+            px = _lookup_prior(p_entry[0], p_entry[1], eval_date) if p_entry is not None else None
+            if p_entry is None or px is None or px <= 0.0:
+                unpriced_symbols.add(sym)
+                continue
+            priced += 1
+            total_usd += q * px * fx.rate_to_usd(p_entry[2] or ccy_map.get(sym, acct_ccy), eval_date)
+        return None if held and not priced else total_usd
+
+    def _holdings_total_usd(snap_date: str, eval_date: str, next_snap_date: str | None) -> float:
+        return _value_holdings_snapshot(snap_date, eval_date, next_snap_date) + _broker_cash_usd(
+            eval_date, shares_as_of=snap_date
+        )
+
+    is_debt_acct = acct_type in (CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES)
+    cash_start = (earliest_cash_tx or bal_as_of) if is_cash_or_debt else None
+
+    def _walked_back_balance_usd(eval_date: str) -> float:
+        bal_local = -abs(curr_cash_local) if is_debt_acct else curr_cash_local
+        if bal_as_of and eval_date < bal_as_of:
+            bal_local -= sum(amt for t_dt, amt in sorted_cash_txs if eval_date < t_dt <= bal_as_of)
+        if is_debt_acct:
+            bal_local = min(0.0, bal_local)
+        return bal_local * fx.rate_to_usd(acct_ccy, eval_date)
+
+    # First synced observation after the latest checkpoint: closes the gap between manual checkpoints and live data
+    bridge_to: tuple[str, float] | None = None
+    if t1_points:
+        last_cp = t1_points[-1][0]
+        if earliest_hold_date is not None:
+            if earliest_hold_date > last_cp:
+                bridge_to = (earliest_hold_date, _holdings_total_usd(earliest_hold_date, earliest_hold_date, None))
+        elif cash_start and cash_start > last_cp:
+            bridge_to = (cash_start, _walked_back_balance_usd(cash_start))
+
     earliest_t3 = parsed_trades[0][0] if parsed_trades else None
     earliest_t4 = min((lot_item[0] for lot_item in valid_lots), default=None)
 
@@ -354,7 +435,7 @@ def _reconstruct_single_account(
                 if idx + 1 < len(t1_points):
                     d1, v1, c1 = t1_points[idx + 1]
                     gap_days = (date.fromisoformat(d1) - date.fromisoformat(d0)).days
-                    if 0 < gap_days <= 400:
+                    if 0 < gap_days <= MAX_INTERPOLATION_GAP_DAYS:
                         frac = (date.fromisoformat(dt_s) - date.fromisoformat(d0)).days / float(gap_days)
                         v0_usd = v0 * fx.rate_to_usd(c0, d0)
                         v1_usd = v1 * fx.rate_to_usd(c1, d1)
@@ -362,10 +443,22 @@ def _reconstruct_single_account(
                         methods_used.add("balance_history")
                         continue
                 else:
-                    # After latest Tier 1 checkpoint: fall through to Tier 2 if newer holdings exist, else use if <= 45d
-                    if not (sorted_hold_dates and sorted_hold_dates[-1] > d0):
-                        age_days = (date.fromisoformat(dt_s) - date.fromisoformat(d0)).days
-                        if age_days <= 45:
+                    # After the latest checkpoint: interpolate to the first synced observation when it is close enough,
+                    # fall through to Tier 2 once newer holdings exist, else carry the checkpoint forward briefly
+                    age_days = (date.fromisoformat(dt_s) - date.fromisoformat(d0)).days
+                    before_bridge = bridge_to is not None and dt_s < bridge_to[0]
+                    if bridge_to is not None and before_bridge:
+                        gap_days = (date.fromisoformat(bridge_to[0]) - date.fromisoformat(d0)).days
+                        if gap_days <= MAX_INTERPOLATION_GAP_DAYS:
+                            v0_usd = v0 * fx.rate_to_usd(c0, d0)
+                            # Credit-card and loan checkpoints may be stored as positive debt magnitudes
+                            if is_debt_acct:
+                                v0_usd = -abs(v0_usd)
+                            result[dt_s] = round(v0_usd + (bridge_to[1] - v0_usd) * (age_days / float(gap_days)), 2)
+                            methods_used.add("balance_history")
+                            continue
+                    if before_bridge or not (sorted_hold_dates and sorted_hold_dates[-1] > d0):
+                        if age_days <= CHECKPOINT_CARRY_FORWARD_DAYS:
                             result[dt_s] = round(v0 * fx.rate_to_usd(c0, dt_s), 2)
                             methods_used.add("balance_history")
                             continue
@@ -376,11 +469,7 @@ def _reconstruct_single_account(
             if idx >= 0:
                 snap_d = sorted_hold_dates[idx]
                 next_d = sorted_hold_dates[idx + 1] if idx + 1 < len(sorted_hold_dates) else None
-                val_usd = _value_holdings_snapshot(snap_d, dt_s, next_d)
-                # Add brokerage cash when evaluating near or after balance_as_of
-                if bal_as_of and dt_s >= bal_as_of and abs(curr_cash_local) > 1e-9:
-                    val_usd += curr_cash_local * fx.rate_to_usd(acct_ccy, dt_s)
-                result[dt_s] = round(val_usd, 2)
+                result[dt_s] = round(_holdings_total_usd(snap_d, dt_s, next_d), 2)
                 methods_used.add("holdings_snapshots")
                 continue
 
@@ -432,19 +521,13 @@ def _reconstruct_single_account(
                             drift_warned = True
                         cur_q = 0.0
                     shares[sym] = max(0.0, cur_q)
-            val_usd = 0.0
-            for sym, q in shares.items():
-                if q <= 1e-9:
-                    continue
-                p_entry = price_series.get(sym)
-                if p_entry is None:
-                    continue
-                px = _lookup_prior(p_entry[0], p_entry[1], dt_s)
-                if px is not None and px > 0.0:
-                    val_usd += q * px * fx.rate_to_usd(p_entry[2] or ccy_map.get(sym, acct_ccy), dt_s)
-            result[dt_s] = round(val_usd, 2)
-            methods_used.add("trade_replay")
-            continue
+            replayed_usd = _value_shares(shares, ccy_map, dt_s)
+            if replayed_usd is not None:
+                if has_external_flows:
+                    replayed_usd += _broker_cash_usd(dt_s, shares_as_of=dt_s)
+                result[dt_s] = round(replayed_usd, 2)
+                methods_used.add("trade_replay")
+                continue
 
         # Tier 4: Open tax lots back-projection (e.g., Robinhood IRA lots back to 2019)
         if is_broker and valid_lots and earliest_t4 is not None and dt_s >= earliest_t4:
@@ -454,38 +537,27 @@ def _reconstruct_single_account(
                 if acq <= dt_s and (disp is None or disp > dt_s):
                     qty_by_sym[sym] = qty_by_sym.get(sym, 0.0) + qty
                     ccy_by_sym[sym] = ccy
-            val_usd = 0.0
-            for sym, q in qty_by_sym.items():
-                p_entry = price_series.get(sym)
-                if p_entry is None:
-                    continue
-                px = _lookup_prior(p_entry[0], p_entry[1], dt_s)
-                if px is not None and px > 0.0:
-                    val_usd += q * px * fx.rate_to_usd(p_entry[2] or ccy_by_sym.get(sym, acct_ccy), dt_s)
-            result[dt_s] = round(val_usd, 2)
-            methods_used.add("open_tax_lots")
-            continue
+            lots_usd = _value_shares(qty_by_sym, ccy_by_sym, dt_s)
+            if lots_usd is not None:
+                result[dt_s] = round(lots_usd, 2)
+                methods_used.add("open_tax_lots")
+                continue
 
         # Tier 5: Bank / Cash / Credit Card walk-backward from balance_as_of using transactions
-        if is_cash_or_debt:
-            eff_start = earliest_cash_tx or bal_as_of
-            if eff_start and dt_s >= eff_start:
-                is_debt_acct = acct_type in (CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES)
-                signed_curr = -abs(curr_cash_local) if is_debt_acct else curr_cash_local
-                if bal_as_of and dt_s < bal_as_of:
-                    delta_after = sum(amt for t_dt, amt in sorted_cash_txs if dt_s < t_dt <= bal_as_of)
-                    bal_local = signed_curr - delta_after
-                else:
-                    bal_local = signed_curr
-                if is_debt_acct:
-                    bal_local = min(0.0, bal_local)
-                bal_usd = bal_local * fx.rate_to_usd(acct_ccy, dt_s)
-                result[dt_s] = round(bal_usd, 2)
-                methods_used.add("cash_walkback")
-                continue
+        if cash_start and dt_s >= cash_start:
+            result[dt_s] = round(_walked_back_balance_usd(dt_s), 2)
+            methods_used.add("cash_walkback")
+            continue
 
         # Uncovered date: zero fabrication!
         result[dt_s] = None
+
+    if unpriced_symbols:
+        listed = ", ".join(sorted(unpriced_symbols)[:10]) + (", ..." if len(unpriced_symbols) > 10 else "")
+        warnings.append(
+            f"Account '{acct_id}' has no cached historical price for {listed} on some dates; those shares are left out, "
+            "and dates where nothing could be priced are treated as uncovered."
+        )
 
     covered_dates = [d for d, v in result.items() if v is not None]
     earliest_cov = covered_dates[0] if covered_dates else None
@@ -507,6 +579,33 @@ def _reconstruct_single_account(
         )
     )
     return result, earliest_cov, primary_method
+
+
+def _recorded_dates_to_keep(existing: list[dict[str, Any]], rebuilt: list[dict[str, Any]]) -> set[str]:
+    """Dates of live-recorded (`computed`) rows that are at least as complete as the reconstruction around them.
+
+    A recorded row is an observation, so it beats an estimate unless it predates connecting some accounts (an
+    onboarding cliff). Rows recorded before schema v7 have no coverage and cannot be told apart from a cliff. A
+    different property count means a property was added, or marked as sold, after the row was recorded.
+    """
+    rebuilt_dates = [str(s["as_of_date"]) for s in rebuilt]
+    keep: set[str] = set()
+    for row in existing:
+        raw_cov = row.get("coverage_json")
+        if str(row.get("source") or "") != "computed" or not raw_cov or not rebuilt_dates:
+            continue
+        try:
+            recorded = json.loads(raw_cov)
+            dt_s = str(row["as_of_date"])[:10]
+            nearest = rebuilt[min(bisect_left(rebuilt_dates, dt_s), len(rebuilt) - 1)]
+            estimated = json.loads(nearest["coverage_json"])
+            if int(recorded["covered_accounts"]) >= int(estimated["covered_accounts"]) and int(
+                recorded["covered_properties"]
+            ) == int(estimated["covered_properties"]):
+                keep.add(dt_s)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return keep
 
 
 def rebuild_net_worth_history(
@@ -658,6 +757,13 @@ def rebuild_net_worth_history(
                 gaps.append(
                     f"{label} ({acc['institution_id']}): covered from {earliest_cov or 'today only'} "
                     f"(method: {method}) — import older statements or add year-end balance checkpoints to extend."
+                )
+        covered_idx = [i for i, d in enumerate(target_dates) if series[d] is not None]
+        for prev_i, next_i in zip(covered_idx, covered_idx[1:], strict=False):
+            if next_i - prev_i > 1:
+                gaps.append(
+                    f"{label} ({acc['institution_id']}): no data between {target_dates[prev_i]} and "
+                    f"{target_dates[next_i]} — add a balance checkpoint in between to fill it."
                 )
 
     # Reconstruct Real Estate & Mortgages across all months (include disposed inactive properties for historical equity)
@@ -905,10 +1011,17 @@ def rebuild_net_worth_history(
             }
         )
 
+    if fx.missing_currencies:
+        warnings.append(
+            f"No cached USD exchange rate for {', '.join(sorted(fx.missing_currencies))}; converted at 1.0. "
+            "Rebuild with market history enabled to fetch it."
+        )
+
     written = repo.replace_reconstructed_snapshots(
         snapshots,
         overwrite_bootstrap=overwrite_bootstrap,
         today_str=today_str,
+        keep_dates=_recorded_dates_to_keep(existing_snaps, snapshots),
     )
     # Refresh today's live computed snapshot
     live_after = compute_net_worth_summary(repo, persist_snapshot=True)

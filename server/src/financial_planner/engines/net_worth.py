@@ -207,13 +207,7 @@ def compute_net_worth_summary(
     rental_debt_usd = 0.0
 
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    live_properties = [
-        p
-        for p in properties
-        if not (str(p.get("disposed_date") or "").strip()[:10] and str(p.get("disposed_date") or "").strip()[:10] <= today_str)
-    ]
-
-    for prop in live_properties:
+    for prop in properties:
         val_usd, warn = repo.convert_to_usd(float(prop["estimated_value"]), prop["currency"])
         if warn:
             fx_warnings.add(warn)
@@ -249,8 +243,8 @@ def compute_net_worth_summary(
     live_coverage = {
         "covered_accounts": primary_nw_accounts_count,
         "total_accounts": primary_nw_accounts_count,
-        "covered_properties": len(live_properties),
-        "total_properties": len(live_properties),
+        "covered_properties": len(properties),
+        "total_properties": len(properties),
         "coverage_pct": 100.0,
         "broker_coverage_pct": 100.0,
         "missing_sources_count": 0,

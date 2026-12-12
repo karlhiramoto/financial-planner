@@ -195,6 +195,10 @@ def normalize_iso_utc(value: str | None) -> str | None:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# A property whose scheduled sale date has arrived counts as sold even before anything rewrites `active`
+_PROPERTY_SALE_REACHED_SQL = "(COALESCE(disposed_date, '') != '' AND disposed_date <= date('now'))"
+
+
 class LedgerRepository:
     """Local-only SQLite data access layer (WAL mode, FK enforced, busy timeout)."""
 
@@ -3079,10 +3083,15 @@ class LedgerRepository:
             return _exec(c)
 
     def list_sold_properties(self, *, include_disposed_date: bool = False) -> list[dict[str, Any]]:
-        """Return `id`, `name`, and `property_role` (and optionally `disposed_date`) of sold properties (`active = 0`)."""
+        """Return `id`, `name`, and `property_role` (and optionally `disposed_date`) of sold properties.
+
+        Sold means `active = 0`, or a scheduled `disposed_date` that has been reached.
+        """
         cols = "id, name, property_role, disposed_date" if include_disposed_date else "id, name, property_role"
         with self.connect() as c:
-            rows = c.execute(f"SELECT {cols} FROM properties WHERE active = 0 ORDER BY name, id").fetchall()  # noqa: S608
+            rows = c.execute(
+                f"SELECT {cols} FROM properties WHERE active = 0 OR {_PROPERTY_SALE_REACHED_SQL} ORDER BY name, id"  # noqa: S608
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def list_properties_with_mortgages(
@@ -3092,7 +3101,7 @@ class LedgerRepository:
         include_inactive_mortgages: bool = False,
         conn: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
-        prop_where = "WHERE active = 1" if active_only else ""
+        prop_where = f"WHERE active = 1 AND NOT {_PROPERTY_SALE_REACHED_SQL}" if active_only else ""
         mtg_where = "" if include_inactive_mortgages else "WHERE active = 1"
 
         def _query(c: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -3430,25 +3439,32 @@ class LedgerRepository:
         *,
         overwrite_bootstrap: bool = False,
         today_str: str | None = None,
+        keep_dates: set[str] | None = None,
     ) -> int:
-        """Atomically replace reconstructed/stale-onboarding snapshots while protecting bootstrap/demo rows."""
+        """Atomically replace reconstructed/stale-onboarding snapshots while protecting bootstrap/demo rows.
+
+        Reconstructed rows are derived, so all of them are replaced. Recorded rows (`computed`, plus the imported
+        ones when `overwrite_bootstrap`) cannot be regenerated: they are only removed from the first rebuilt date
+        onward, and never on `keep_dates`.
+        """
+        keep = set(keep_dates or ())
+        end_excl = today_str or "9999-12-31"
         with self.immediate_transaction() as conn:
-            if overwrite_bootstrap:
-                if today_str:
-                    conn.execute(
-                        "DELETE FROM net_worth_snapshots WHERE as_of_date < ? AND source != 'demo'",
-                        (today_str,),
-                    )
-                else:
-                    conn.execute("DELETE FROM net_worth_snapshots WHERE source != 'demo'")
-            else:
-                if today_str:
-                    conn.execute(
-                        "DELETE FROM net_worth_snapshots WHERE as_of_date < ? AND source IN ('computed', 'reconstructed')",
-                        (today_str,),
-                    )
-                else:
-                    conn.execute("DELETE FROM net_worth_snapshots WHERE source IN ('computed', 'reconstructed')")
+            conn.execute(
+                "DELETE FROM net_worth_snapshots WHERE as_of_date < ? AND source = 'reconstructed'",
+                (end_excl,),
+            )
+            if snapshots:
+                first_rebuilt = min(str(s["as_of_date"]) for s in snapshots)
+                source_filter = "source != 'demo'" if overwrite_bootstrap else "source = 'computed'"
+                stale = conn.execute(
+                    f"SELECT as_of_date FROM net_worth_snapshots WHERE as_of_date >= ? AND as_of_date < ? AND {source_filter}",  # noqa: S608
+                    (first_rebuilt, end_excl),
+                ).fetchall()
+                conn.executemany(
+                    "DELETE FROM net_worth_snapshots WHERE as_of_date = ?",
+                    [(r["as_of_date"],) for r in stale if str(r["as_of_date"]) not in keep],
+                )
 
             protected_sources = ("demo",) if overwrite_bootstrap else ("sheets_bootstrap", "demo")
             placeholders = ",".join("?" for _ in protected_sources)
@@ -3456,7 +3472,7 @@ class LedgerRepository:
                 f"SELECT as_of_date FROM net_worth_snapshots WHERE source IN ({placeholders})",  # noqa: S608
                 protected_sources,
             ).fetchall()
-            protected_dates = {str(r["as_of_date"]) for r in rows}
+            protected_dates = {str(r["as_of_date"]) for r in rows} | keep
 
             written = 0
             for snap in snapshots:

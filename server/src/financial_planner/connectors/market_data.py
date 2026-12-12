@@ -944,7 +944,12 @@ class MarketDataConnector:
             ccy = _norm_currency(h.get("currency"))
             if ccy != "USD" and _ISO_CCY_RE.match(ccy):
                 currencies_needed.add(ccy)
-        for prop in repo.list_properties_with_mortgages(active_only=True):
+        for row in [*repo.list_account_balance_history(), *repo.list_property_valuations()]:
+            ccy = _norm_currency(row.get("currency"))
+            if ccy != "USD" and _ISO_CCY_RE.match(ccy):
+                currencies_needed.add(ccy)
+        # Sold properties still count toward history before their sale date
+        for prop in repo.list_properties_with_mortgages(active_only=False):
             p_ccy = _norm_currency(prop.get("currency"))
             if p_ccy != "USD" and _ISO_CCY_RE.match(p_ccy):
                 currencies_needed.add(p_ccy)

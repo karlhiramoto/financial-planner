@@ -846,6 +846,8 @@ def analyze_portfolio_performance(
     twr_growth = 1.0
     valid_return_periods = 0
     used_same_store = False
+    # Contributions (+) and withdrawals (-) as the investor sees them, including accounts entering/leaving coverage
+    investor_cfs: list[tuple[date, float]] = []
 
     for i in range(1, len(dates)):
         d_prev = _to_date(dates[i - 1])
@@ -858,6 +860,10 @@ def analyze_portfolio_performance(
         if prev_map is not None and curr_map is not None and set(prev_map.keys()) != set(curr_map.keys()):
             shared = set(prev_map.keys()) & set(curr_map.keys())
             used_same_store = True
+            entered_usd = sum(v for a, v in curr_map.items() if a not in shared)
+            left_usd = sum(v for a, v in prev_map.items() if a not in shared)
+            investor_cfs.append((d_curr, (entered_usd / snap_fx_by_idx[i]) if display_ccy == "EUR" else entered_usd))
+            investor_cfs.append((d_prev, -((left_usd / snap_fx_by_idx[i - 1]) if display_ccy == "EUR" else left_usd)))
             if not shared:
                 # Zero overlapping broker accounts across this coverage transition -> skip sub-period cleanly
                 aligned_port_returns.append(None)
@@ -876,6 +882,7 @@ def analyze_portfolio_performance(
             v_end = port_values[i]
             period_cfs = [(d, cf) for d, cf, _ in dated_cfs if d_prev < d <= d_curr]
 
+        investor_cfs.extend(period_cfs)
         net_cf = sum(cf for _, cf in period_cfs)
         weighted_cf = sum(((d_curr - d).days / float(span)) * cf for d, cf in period_cfs)
 
@@ -912,8 +919,9 @@ def analyze_portfolio_performance(
 
     # XIRR investor cashflows: initial value as outflow (-V0), deposits as outflow (-cf), ending value as inflow (+Vn)
     xirr_cfs: list[tuple[date, float]] = [(_to_date(dates[0]), -port_values[0])]
-    for d, cf, _ in dated_cfs:
-        xirr_cfs.append((d, -cf))
+    for d, cf in investor_cfs:
+        if cf != 0.0:
+            xirr_cfs.append((d, -cf))
     xirr_cfs.append((_to_date(dates[-1]), port_values[-1]))
     xirr = compute_xirr(xirr_cfs)
 
