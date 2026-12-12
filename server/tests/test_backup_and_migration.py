@@ -412,7 +412,7 @@ async def test_legacy_v1_raw_db_import_auto_upgrades_to_v6_and_future_v7_is_reje
     assert insp_v7["compatible"] is False
     assert insp_v7["can_full_restore"] is False
 
-    with pytest.raises(Exception, match=r"schema v7.*newer"):
+    with pytest.raises(Exception, match=rf"schema v{CURRENT_SCHEMA_VERSION + 1}.*newer"):
         await mcp.call_tool("import_database_backup", {"backup_path": v7_path.name, "import_mode": "full", "confirm_replace": True})
     # Direct LedgerRepository open on v7 MUST also raise UnsupportedSchemaVersionError before mutating
     with pytest.raises(UnsupportedSchemaVersionError):
@@ -435,7 +435,7 @@ async def test_legacy_v1_raw_db_import_auto_upgrades_to_v6_and_future_v7_is_reje
     assert insp_v7_cfg["needs_app_upgrade"] is True
     assert insp_v7_cfg["compatible"] is False
     assert insp_v7_cfg["can_connections_only"] is False
-    with pytest.raises(Exception, match=r"schema v7.*newer"):
+    with pytest.raises(Exception, match=rf"schema v{CURRENT_SCHEMA_VERSION + 1}.*newer"):
         await mcp.call_tool("import_database_backup", {"backup_path": v7_cfg_zip.name, "import_mode": "connections_only"})
 
 
@@ -1642,8 +1642,8 @@ async def test_live_and_raw_db_blocked_in_demo_mode_plaid_token_reset_and_pre_im
 
 
 def test_server_api_version_and_manifest_constants_sanity() -> None:
-    assert SERVER_API_VERSION == 9
-    assert CURRENT_SCHEMA_VERSION == 6
+    assert SERVER_API_VERSION == 10
+    assert CURRENT_SCHEMA_VERSION == 7
     assert BACKUP_FORMAT == "financial-planner-backup"
     assert BACKUP_FORMAT_VERSION == 1
 

@@ -1,6 +1,6 @@
 """Canonical SQLite schema inspection and idempotent migration engine.
 
-Single source of truth for schema versions (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5` -> `v6`),
+Single source of truth for schema versions (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5` -> `v6` -> `v7`),
 shared by both `LedgerRepository._init_schema()` at startup and the staged backup
 importer (`backup.py`) when inspecting or upgrading legacy database exports.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
 MAX_INSPECTABLE_DB_BYTES = 250 * 1024 * 1024  # 250 MiB defensive cap
 REQUIRED_CORE_TABLES = frozenset({"institutions", "accounts"})
@@ -136,9 +136,9 @@ def _compute_canonical_columns_by_table() -> dict[str, frozenset[str]]:
 
 CANONICAL_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = _compute_canonical_columns_by_table()
 
-# Known additive columns added by migrations v1->v6 (absent in older legacy exports before migration).
+# Known additive columns added by migrations v1->v7 (absent in older legacy exports before migration).
 MIGRATABLE_ADDITIVE_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
-    "transactions": frozenset({"category_locked"}),
+    "transactions": frozenset({"category_locked", "normalized_ticker", "quantity"}),
     "accounts": frozenset({"display_name", "account_type_locked", "institution_locked", "origin_institution_id"}),
     "holdings": frozenset({"raw_asset_class", "source_category"}),
     "properties": frozenset(
@@ -150,6 +150,9 @@ MIGRATABLE_ADDITIVE_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
             "hoa_paid_by",
             "tax_insurance_paid_by",
             "statement_match_aliases_json",
+            "acquired_date",
+            "purchase_price_local",
+            "disposed_date",
         }
     ),
     "mortgages": frozenset(
@@ -160,8 +163,11 @@ MIGRATABLE_ADDITIVE_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
             "escrow_includes_tax",
             "escrow_includes_insurance",
             "active",
+            "origination_date",
+            "original_principal",
         }
     ),
+    "net_worth_snapshots": frozenset({"coverage_json"}),
 }
 
 SUMMARY_COUNT_TABLES: tuple[str, ...] = (
@@ -176,10 +182,14 @@ SUMMARY_COUNT_TABLES: tuple[str, ...] = (
     "mortgages",
     "property_cashflows",
     "property_ledger_entries",
+    "property_valuations",
     "ingested_documents",
     "net_worth_snapshots",
+    "account_balance_history",
     "fx_rates",
     "benchmark_prices",
+    "security_prices",
+    "security_splits",
     "allocation_targets",
     "ticker_categories",
     "sync_runs",
@@ -240,7 +250,15 @@ def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str
     after_tables = _existing_user_tables(conn)
     newly_created_tables = sorted(after_tables - before_tables)
     if not is_fresh_db:
-        versioned_tables = {"ticker_categories", "property_portals", "property_ledger_entries"}
+        versioned_tables = {
+            "ticker_categories",
+            "property_portals",
+            "property_ledger_entries",
+            "account_balance_history",
+            "security_prices",
+            "security_splits",
+            "property_valuations",
+        }
         extra_created = [t for t in newly_created_tables if t not in versioned_tables]
         if extra_created:
             applied_steps.append(f"Created missing canonical table(s): {', '.join(extra_created)}")
@@ -363,8 +381,65 @@ def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str
         added_v6_mtg_cols.append("active")
     if added_v6_mtg_cols:
         applied_steps.append(f"v5 -> v6: Added mortgages column(s): {', '.join(added_v6_mtg_cols)}")
+    if created_v6_tables or added_v6_prop_cols or added_v6_mtg_cols or (not is_fresh_db and from_version < 6):
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+            (6, now_iso),
+        )
+        if not (created_v6_tables or added_v6_prop_cols or added_v6_mtg_cols) and from_version < 6:
+            applied_steps.append("v5 -> v6: Recorded real-estate schema migration")
 
-    # 7. Create canonical indexes after column migrations succeed.
+    # 7. v6 -> v7: historical net worth reconstruction tables & additive columns
+    created_v7_tables = [
+        t
+        for t in ("account_balance_history", "security_prices", "security_splits", "property_valuations")
+        if (not is_fresh_db) and t in newly_created_tables
+    ]
+    if created_v7_tables:
+        applied_steps.append(f"v6 -> v7: Created history table(s): {', '.join(created_v7_tables)}")
+
+    prop_cols = _table_columns(conn, "properties")
+    added_v7_prop_cols: list[str] = []
+    if "acquired_date" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN acquired_date TEXT")
+        added_v7_prop_cols.append("acquired_date")
+    if "purchase_price_local" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN purchase_price_local REAL")
+        added_v7_prop_cols.append("purchase_price_local")
+    if "disposed_date" not in prop_cols:
+        conn.execute("ALTER TABLE properties ADD COLUMN disposed_date TEXT")
+        added_v7_prop_cols.append("disposed_date")
+    if added_v7_prop_cols:
+        applied_steps.append(f"v6 -> v7: Added properties column(s): {', '.join(added_v7_prop_cols)}")
+
+    mtg_cols = _table_columns(conn, "mortgages")
+    added_v7_mtg_cols: list[str] = []
+    if "origination_date" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN origination_date TEXT")
+        added_v7_mtg_cols.append("origination_date")
+    if "original_principal" not in mtg_cols:
+        conn.execute("ALTER TABLE mortgages ADD COLUMN original_principal REAL")
+        added_v7_mtg_cols.append("original_principal")
+    if added_v7_mtg_cols:
+        applied_steps.append(f"v6 -> v7: Added mortgages column(s): {', '.join(added_v7_mtg_cols)}")
+
+    tx_cols = _table_columns(conn, "transactions")
+    added_v7_tx_cols: list[str] = []
+    if "normalized_ticker" not in tx_cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN normalized_ticker TEXT")
+        added_v7_tx_cols.append("normalized_ticker")
+    if "quantity" not in tx_cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN quantity REAL")
+        added_v7_tx_cols.append("quantity")
+    if added_v7_tx_cols:
+        applied_steps.append(f"v6 -> v7: Added transactions column(s): {', '.join(added_v7_tx_cols)}")
+
+    nws_cols = _table_columns(conn, "net_worth_snapshots")
+    if "coverage_json" not in nws_cols:
+        conn.execute("ALTER TABLE net_worth_snapshots ADD COLUMN coverage_json TEXT")
+        applied_steps.append("v6 -> v7: Added net_worth_snapshots.coverage_json column")
+
+    # 8. Create canonical indexes after column migrations succeed.
     before_indexes = _existing_indexes(conn)
     for stmt in INDEX_DDL_STATEMENTS:
         conn.execute(stmt)
@@ -528,7 +603,15 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
         # Compute exact pending migrations by inspecting live columns, tables, and indexes.
         pending_migrations: list[str] = []
         if not needs_app_upgrade:
-            versioned_tables = {"ticker_categories", "property_portals", "property_ledger_entries"}
+            versioned_tables = {
+                "ticker_categories",
+                "property_portals",
+                "property_ledger_entries",
+                "account_balance_history",
+                "security_prices",
+                "security_splits",
+                "property_valuations",
+            }
             missing_other_tables = sorted(
                 t for t in (CANONICAL_TABLES - user_tables) if t not in versioned_tables
             )
@@ -615,6 +698,47 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
                     pending_migrations.append(
                         f"v5 -> v6: Add mortgages portal/escrow columns ({', '.join(missing_v6_mtg_cols)})"
                     )
+
+            missing_v7_tables = [
+                t
+                for t in ("account_balance_history", "security_prices", "security_splits", "property_valuations")
+                if t not in user_tables
+            ]
+            if missing_v7_tables:
+                pending_migrations.append(
+                    f"v6 -> v7: Create history table(s) ({', '.join(missing_v7_tables)})"
+                )
+            if "properties" in user_tables:
+                prop_cols_v7 = _table_columns(conn, "properties")
+                missing_v7_prop = [
+                    c for c in ("acquired_date", "purchase_price_local", "disposed_date") if c not in prop_cols_v7
+                ]
+                if missing_v7_prop:
+                    pending_migrations.append(
+                        f"v6 -> v7: Add properties acquisition columns ({', '.join(missing_v7_prop)})"
+                    )
+            if "mortgages" in user_tables:
+                mtg_cols_v7 = _table_columns(conn, "mortgages")
+                missing_v7_mtg = [
+                    c for c in ("origination_date", "original_principal") if c not in mtg_cols_v7
+                ]
+                if missing_v7_mtg:
+                    pending_migrations.append(
+                        f"v6 -> v7: Add mortgages origination columns ({', '.join(missing_v7_mtg)})"
+                    )
+            if "transactions" in user_tables:
+                tx_cols_v7 = _table_columns(conn, "transactions")
+                missing_v7_tx = [
+                    c for c in ("normalized_ticker", "quantity") if c not in tx_cols_v7
+                ]
+                if missing_v7_tx:
+                    pending_migrations.append(
+                        f"v6 -> v7: Add transactions trade columns ({', '.join(missing_v7_tx)})"
+                    )
+            if "net_worth_snapshots" in user_tables:
+                nws_cols_v7 = _table_columns(conn, "net_worth_snapshots")
+                if "coverage_json" not in nws_cols_v7:
+                    pending_migrations.append("v6 -> v7: Add net_worth_snapshots.coverage_json column")
 
             missing_indexes = sorted(CANONICAL_INDEXES - user_indexes)
             if missing_indexes:

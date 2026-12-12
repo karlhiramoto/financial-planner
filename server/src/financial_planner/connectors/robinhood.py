@@ -85,6 +85,8 @@ ROBINHOOD_OAUTH_ALLOWED_HOSTS: tuple[str, ...] = (
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 MAX_TAX_LOT_SYMBOL_QUERIES = 50
 MAX_PER_ACCOUNT_QUERIES = 20
+MAX_PAGINATION_PAGES = 20
+_RH_CURSOR_PARAMS = ("cursor", "next_cursor", "page_token")
 # inputSchema parameter names that scope a Robinhood MCP tool to one account, in preference order
 _RH_ACCOUNT_PARAMS = ("account_number", "rhs_account_number", "account_id", "accountId", "card_id")
 
@@ -1192,7 +1194,9 @@ def _normalize_robinhood_payloads(
         seen_tx_ids.add(ext_tx_id)
         transactions.append(tx_row)
 
-    for order in raw_orders:
+    # Realized-P&L rows repeat filled orders under different IDs: read orders first, then only fill what they miss
+    order_fills: set[tuple[str, str, str, str]] = set()
+    for order in sorted(raw_orders, key=lambda o: o.get("_source_tool") == "get_pnl_trade_history"):
         source_tool = str(order.get("_source_tool") or "").strip().lower()
         state = str(order.get("state") or order.get("status") or "").strip().lower()
         if state and state in IGNORED_ORDER_STATES and state not in FILLED_ORDER_STATES:
@@ -1269,6 +1273,25 @@ def _normalize_robinhood_payloads(
         if not raw_oid:
             raw_oid = hashlib.sha256(f"rh_order:{ext_acct}:{dt}:{sym}:{amt}:{tx_type}:{qty}".encode()).hexdigest()[:24]
         fallback_desc = f"{tx_type.upper()} {qty:g} {sym}".strip() if qty else f"{tx_type.upper()} {sym}".strip()
+        tx_norm_sym: str | None = None
+        if sym:
+            if source_tool == "get_option_orders" or any(
+                order.get(k) for k in ("occ_symbol", "option_symbol", "strike_price", "strike")
+            ):
+                # Contracts, not shares: the underlying's ticker would make history replay count them as stock
+                tx_norm_sym = _format_option_ticker(order)[1]
+            elif source_tool == "get_crypto_orders":
+                tx_norm_sym = _normalize_crypto_ticker(sym)
+            else:
+                tx_norm_sym = normalize_ticker_for_yahoo(sym)
+        if source_tool == "get_pnl_trade_history":
+            # P&L rows may not name a side; they report closed positions, so compare those as sales
+            fill_type = "sell" if tx_type == "trade" else tx_type
+            same_symbol = {tx_norm_sym or "", _normalize_crypto_ticker(sym) if sym else ""}
+            if any((ext_acct, s, dt, fill_type) in order_fills for s in same_symbol):
+                continue
+        elif tx_type in {"buy", "sell"}:
+            order_fills.add((ext_acct, tx_norm_sym or "", dt, tx_type))
         _add_tx(
             {
                 "account_external_id": ext_acct,
@@ -1280,6 +1303,8 @@ def _normalize_robinhood_payloads(
                 "description": str(order.get("description") or fallback_desc),
                 "category": cat,
                 "tx_type": tx_type,
+                "normalized_ticker": tx_norm_sym,
+                "quantity": abs(qty) if abs(qty) > 1e-9 else None,
             }
         )
 
@@ -1483,6 +1508,63 @@ class RobinhoodMcpConnector:
             warnings.append(f"Optional Robinhood tool '{tool_name}' skipped: {redact_secrets(str(exc))}")
             return None
 
+    @staticmethod
+    def _extract_next_cursor(payload: Any) -> str | None:
+        """Extract a next-page cursor string from a flat or `{"data": ...}`-wrapped Robinhood payload."""
+        for obj in (payload, _unwrap_rh_payload(payload)):
+            if not isinstance(obj, dict):
+                continue
+            for key in ("next_cursor", "cursor", "next_page_token", "next"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            for nested_key in ("pagination", "page_info", "meta"):
+                nested = obj.get(nested_key)
+                if isinstance(nested, dict):
+                    for key in ("next_cursor", "cursor", "next_page_token", "next"):
+                        val = nested.get(key)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+        return None
+
+    async def _call_tool_paginated(
+        self,
+        client: ReadOnlyMcpClient,
+        tool_name: str,
+        base_args: dict[str, Any],
+        warnings: list[str],
+        *,
+        optional: bool = True,
+        paginate: bool = False,
+    ) -> list[Any]:
+        """Call a read-only tool, following bounded cursor pagination when supported."""
+        first = await self._call_tool_safely(client, tool_name, base_args, warnings, optional=optional)
+        if first is None:
+            return []
+        pages: list[Any] = [first]
+        if not paginate:
+            return pages
+        props = client.tool_property_params(tool_name)
+        cursor_param = next((p for p in _RH_CURSOR_PARAMS if p in props), None)
+        if cursor_param is None:
+            # Allow `cursor` if schema declares no properties at all and payload returned a cursor
+            cursor_param = "cursor" if not props else None
+        if cursor_param is None:
+            return pages
+        seen_cursors: set[str] = set()
+        next_cursor = self._extract_next_cursor(first)
+        while next_cursor and len(pages) < MAX_PAGINATION_PAGES:
+            if next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            page_args = {**base_args, cursor_param: next_cursor}
+            nxt = await self._call_tool_safely(client, tool_name, page_args, warnings, optional=True)
+            if nxt is None:
+                break
+            pages.append(nxt)
+            next_cursor = self._extract_next_cursor(nxt)
+        return pages
+
     async def _call_per_account_or_global(
         self,
         client: ReadOnlyMcpClient,
@@ -1494,10 +1576,13 @@ class RobinhoodMcpConnector:
         rhs_to_acct: dict[str, str] | None = None,
         prefer_rhs: bool = False,
         default_param: str = "account_number",
+        paginate: bool = False,
+        extra_args: dict[str, Any] | None = None,
     ) -> list[tuple[str | None, Any]]:
         req = client.tool_required_params(tool_name)
         acct_param = next((p for p in _RH_ACCOUNT_PARAMS if p in req), None)
-        unmet_req = req - ({acct_param} if acct_param else set()) - {"limit", "cursor", "page", "offset"}
+        extra = dict(extra_args or {})
+        unmet_req = req - ({acct_param} if acct_param else set()) - set(extra.keys()) - {"limit", "cursor", "page", "offset"}
         if unmet_req:
             if optional:
                 warnings.append(f"Skipped optional Robinhood tool '{tool_name}' (requires parameters: {sorted(req)}).")
@@ -1509,9 +1594,10 @@ class RobinhoodMcpConnector:
             else:
                 targets = [(acct_num, acct_num) for acct_num in account_numbers[:MAX_PER_ACCOUNT_QUERIES]]
             for query_num, canonical_acct in targets:
-                res = await self._call_tool_safely(client, tool_name, {acct_param: query_num}, warnings, optional=optional)
-                if res is not None:
-                    out.append((canonical_acct, res))
+                for page in await self._call_tool_paginated(
+                    client, tool_name, {**extra, acct_param: query_num}, warnings, optional=optional, paginate=paginate
+                ):
+                    out.append((canonical_acct, page))
             return out
         if acct_param and not account_numbers and optional:
             warnings.append(
@@ -1535,14 +1621,13 @@ class RobinhoodMcpConnector:
                 if loop_targets:
                     out = []
                     for query_num, canonical_acct in loop_targets:
-                        res = await self._call_tool_safely(
-                            client, tool_name, {param: query_num}, warnings, optional=optional
-                        )
-                        if res is not None:
-                            out.append((canonical_acct, res))
+                        for page in await self._call_tool_paginated(
+                            client, tool_name, {**extra, param: query_num}, warnings, optional=optional, paginate=paginate
+                        ):
+                            out.append((canonical_acct, page))
                     return out
-        res = await self._call_tool_safely(client, tool_name, {}, warnings, optional=optional)
-        return [(None, res)] if res is not None else []
+        pages = await self._call_tool_paginated(client, tool_name, extra, warnings, optional=optional, paginate=paginate)
+        return [(None, page) for page in pages]
 
     @staticmethod
     def _tag_account_on_items(
@@ -1636,29 +1721,29 @@ class RobinhoodMcpConnector:
                 q_acct = query_value(acct_num)
                 if q_acct is None:
                     continue
-                res = await self._call_tool_safely(
-                    client, tool_name, {sym_param: sym, acct_param: q_acct}, warnings, optional=True
-                )
-                if res is not None:
-                    raw_batches.append((sym, acct_num, res))
+                for page in await self._call_tool_paginated(
+                    client, tool_name, {sym_param: sym, acct_param: q_acct}, warnings, optional=True, paginate=True
+                ):
+                    raw_batches.append((sym, acct_num, page))
         elif sym_param:
             unique_syms = sorted({sym for _, sym in account_symbol_pairs if sym})
             for sym in unique_syms[:MAX_TAX_LOT_SYMBOL_QUERIES]:
-                res = await self._call_tool_safely(client, tool_name, {sym_param: sym}, warnings, optional=True)
-                if res is not None:
-                    raw_batches.append((sym, None, res))
+                for page in await self._call_tool_paginated(
+                    client, tool_name, {sym_param: sym}, warnings, optional=True, paginate=True
+                ):
+                    raw_batches.append((sym, None, page))
         elif acct_param and account_numbers:
             for acct_num in account_numbers[:MAX_PER_ACCOUNT_QUERIES]:
                 q_acct = query_value(acct_num)
                 if q_acct is None:
                     continue
-                res = await self._call_tool_safely(client, tool_name, {acct_param: q_acct}, warnings, optional=True)
-                if res is not None:
-                    raw_batches.append((None, acct_num, res))
+                for page in await self._call_tool_paginated(
+                    client, tool_name, {acct_param: q_acct}, warnings, optional=True, paginate=True
+                ):
+                    raw_batches.append((None, acct_num, page))
         elif not acct_param:
-            res = await self._call_tool_safely(client, tool_name, {}, warnings, optional=True)
-            if res is not None:
-                raw_batches.append((None, None, res))
+            for page in await self._call_tool_paginated(client, tool_name, {}, warnings, optional=True, paginate=True):
+                raw_batches.append((None, None, page))
         if missing_rhs:
             warnings.append(
                 f"Skipped {len(missing_rhs)} account(s) for Robinhood tool '{tool_name}' "
@@ -1854,7 +1939,7 @@ class RobinhoodMcpConnector:
                 else []
             )
 
-            # 7. Orders / Activity (filled orders, dividends, transfers)
+            # 7. Orders / Activity (filled orders, dividends, transfers, realized PnL trade history)
             raw_orders: list[dict[str, Any]] = []
             order_tools = [
                 t
@@ -1862,6 +1947,7 @@ class RobinhoodMcpConnector:
                     "get_equity_orders",
                     "get_crypto_orders",
                     "get_option_orders",
+                    "get_pnl_trade_history",
                     "get_transactions",
                     "get_dividends",
                     "get_transfers",
@@ -1874,6 +1960,9 @@ class RobinhoodMcpConnector:
             if any(t in order_tools for t in ("get_equity_orders", "get_crypto_orders", "get_option_orders")):
                 order_tools = [t for t in order_tools if t not in {"get_order_history", "get_orders"}]
             for otool in order_tools:
+                extra_tool_args: dict[str, Any] = {}
+                if otool == "get_pnl_trade_history" and "span" in client.tool_property_params(otool):
+                    extra_tool_args["span"] = "all"
                 for fallback_acct, batch in await self._call_per_account_or_global(
                     client,
                     otool,
@@ -1882,8 +1971,12 @@ class RobinhoodMcpConnector:
                     optional=True,
                     rhs_to_acct=rhs_to_acct if otool == "get_crypto_orders" else None,
                     prefer_rhs=otool == "get_crypto_orders",
+                    paginate=True,
+                    extra_args=extra_tool_args or None,
                 ):
-                    extracted = _extract_rh_list(batch, "orders", "transactions", "dividends", "transfers", "data", "items", "results")
+                    extracted = _extract_rh_list(
+                        batch, "orders", "trades", "transactions", "dividends", "transfers", "data", "items", "results"
+                    )
                     raw_orders.extend(tag_broker(extracted, fallback_acct, otool))
 
             # 8. Optional Robinhood Banking & Credit Card accounts + transactions

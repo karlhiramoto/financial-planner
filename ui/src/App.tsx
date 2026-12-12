@@ -1252,6 +1252,78 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     [bridge, beginMutation, applyCategoryMutationResponse],
   );
 
+  const handleRebuildHistory = useCallback(
+    async (startDate = '2020-01-01'): Promise<Record<string, unknown> | void> => {
+      const token = beginMutation('Rebuilding net worth history is unavailable because host server tools are disabled.');
+      let res: Record<string, unknown>;
+      try {
+        res = await bridge.callServerTool('app_rebuild_net_worth_history', {
+          start_date: startDate,
+          fetch_market_history: true,
+          overwrite_bootstrap: false,
+          currency: token.reqCurrency,
+        });
+      } catch (err) {
+        if (mutationOutcome(token) === 'dropped') return;
+        throw err;
+      }
+      const outcome = mutationOutcome(token);
+      if (outcome === 'dropped') return;
+      if (res.status === 'stale_lease') {
+        refetchActiveTabIf(['overview', 'analyst']);
+        return { status: 'stale_lease' };
+      }
+      if (outcome === 'stale') {
+        refetchActiveTabIf(['overview', 'analyst']);
+        return res;
+      }
+      if (isPlainObject(res.net_worth)) {
+        setNetWorth(res.net_worth as unknown as NetWorthSummary);
+        markTabLoaded('overview');
+      }
+      setAnalyst(null);
+      return res;
+    },
+    [bridge, beginMutation, mutationOutcome, refetchActiveTabIf, markTabLoaded],
+  );
+
+  const handleUpsertBalanceCheckpoint = useCallback(
+    async (payload: {
+      account_id: string;
+      as_of_date: string;
+      total_local: number;
+      currency?: string;
+    }): Promise<boolean> => {
+      const token = beginMutation('Recording balance checkpoints is unavailable because host server tools are disabled.');
+      let res: Record<string, unknown>;
+      try {
+        res = await bridge.callServerTool('app_upsert_balance_checkpoint', {
+          account_id: payload.account_id,
+          as_of_date: payload.as_of_date,
+          total_local: payload.total_local,
+          ...(payload.currency ? { currency: payload.currency } : {}),
+          display_currency: token.reqCurrency,
+        });
+      } catch (err) {
+        if (mutationOutcome(token) === 'dropped') return false;
+        throw err;
+      }
+      const outcome = mutationOutcome(token);
+      if (outcome === 'dropped') return false;
+      if (outcome === 'stale') {
+        refetchActiveTabIf(['overview', 'analyst']);
+        return false;
+      }
+      if (isPlainObject(res.net_worth)) {
+        setNetWorth(res.net_worth as unknown as NetWorthSummary);
+        markTabLoaded('overview');
+      }
+      setAnalyst(null);
+      return true;
+    },
+    [bridge, beginMutation, mutationOutcome, refetchActiveTabIf, markTabLoaded],
+  );
+
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
     if (e.key === 'ArrowRight') {
       e.preventDefault();
@@ -1550,10 +1622,15 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
         {!suppressEmptyLoading && activeTab === 'overview' && (
           <OverviewTab
+            key={dataMode}
             netWorth={netWorth}
             currency={currency}
             bridge={bridge}
+            dataModeResetSeq={dataModeResetSeq}
             onLoadDemo={handleLoadDemo}
+            canRebuildHistory={connected && canCallServerTools}
+            onRebuildHistory={connected && canCallServerTools ? handleRebuildHistory : undefined}
+            onAddBalanceCheckpoint={connected && canCallServerTools ? handleUpsertBalanceCheckpoint : undefined}
             onSelectInstitution={
               (connected && canCallServerTools) || Boolean(accountsOverview)
                 ? handleSelectInstitutionFromOverview

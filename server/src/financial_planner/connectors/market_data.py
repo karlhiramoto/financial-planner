@@ -137,8 +137,10 @@ _SUBUNIT_CURRENCY_DIVISORS: dict[str, tuple[str, float]] = {
     "ILA": ("ILS", 100.0),
 }
 MAX_AUTO_QUOTE_TICKERS = 100
+MAX_HISTORY_TICKERS = 150
 MAX_MARKET_DATA_WARNINGS = 50
 HISTORICAL_SPOT_MAX_AGE_DAYS = 7
+DEFAULT_HISTORY_FETCH_START = "2019-12-01"
 
 
 KnownPriceSnapshot = dict[tuple[str | None, str, str], tuple[float, str, str]]
@@ -486,7 +488,7 @@ def _default_price_fetcher(yahoo_symbol: str) -> float | None:
 def _default_benchmark_fetcher(symbol: str) -> list[tuple[str, float]]:
     import yfinance as yf  # noqa: PLC0415
 
-    hist = yf.Ticker(symbol).history(period="5y", interval="1mo")
+    hist = yf.Ticker(symbol).history(start=DEFAULT_HISTORY_FETCH_START, interval="1mo")
     if hist.empty:
         return []
     out: list[tuple[str, float]] = []
@@ -495,6 +497,98 @@ def _default_benchmark_fetcher(symbol: str) -> list[tuple[str, float]]:
         if math.isfinite(close_val) and close_val > 0:
             out.append((idx.strftime("%Y-%m-%d"), close_val))
     return out
+
+
+def _default_fx_history_fetcher(yahoo_pair: str, start_date: str) -> list[tuple[str, float]]:
+    """Fetch monthly historical FX closes (e.g., `EURUSD=X`) from Yahoo Finance."""
+    if not yahoo_pair or ".." in yahoo_pair or not _SAFE_YAHOO_SYMBOL_RE.match(yahoo_pair):
+        return []
+    import yfinance as yf  # noqa: PLC0415
+
+    hist = yf.Ticker(yahoo_pair).history(start=start_date, interval="1mo", auto_adjust=False)
+    if hist.empty or "Close" not in hist:
+        return []
+    out: list[tuple[str, float]] = []
+    for idx, row in hist.iterrows():
+        close_val = float(row["Close"])
+        if math.isfinite(close_val) and close_val > 1e-9:
+            out.append((idx.strftime("%Y-%m-%d"), close_val))
+    return out
+
+
+def _default_security_history_fetcher(yahoo_symbol: str, start_date: str) -> dict[str, Any]:
+    """Fetch split-adjusted monthly Close, Adj Close, currency, and exact Stock Splits."""
+    if not yahoo_symbol or ".." in yahoo_symbol or not _SAFE_YAHOO_SYMBOL_RE.match(yahoo_symbol):
+        return {"currency": None, "prices": [], "splits": []}
+    import yfinance as yf  # noqa: PLC0415
+
+    ticker_obj = yf.Ticker(yahoo_symbol)
+    hist = ticker_obj.history(start=start_date, interval="1mo", auto_adjust=False, actions=True)
+    if hist.empty or "Close" not in hist:
+        return {"currency": None, "prices": [], "splits": []}
+
+    raw_ccy: Any = None
+    try:
+        fast_info = getattr(ticker_obj, "fast_info", None)
+        if fast_info is not None:
+            raw_ccy = fast_info.get("currency") if hasattr(fast_info, "get") else getattr(fast_info, "currency", None)
+    except Exception:  # noqa: BLE001
+        raw_ccy = None
+    if not raw_ccy:
+        try:
+            meta = getattr(ticker_obj, "history_metadata", None)
+            if isinstance(meta, dict):
+                raw_ccy = meta.get("currency")
+        except Exception:  # noqa: BLE001
+            raw_ccy = None
+
+    _, norm_ccy = _normalize_quote_currency(1.0, raw_ccy)
+    prices: list[tuple[str, float, float | None]] = []
+    has_splits_in_hist = False
+    for idx, row in hist.iterrows():
+        raw_close = float(row["Close"])
+        if not math.isfinite(raw_close) or raw_close <= 1e-9:
+            continue
+        norm_close, _ = _normalize_quote_currency(raw_close, raw_ccy)
+        adj_val: float | None = None
+        if "Adj Close" in hist:
+            try:
+                raw_adj = float(row["Adj Close"])
+                if math.isfinite(raw_adj) and raw_adj > 1e-9:
+                    adj_val, _ = _normalize_quote_currency(raw_adj, raw_ccy)
+            except (TypeError, ValueError):
+                adj_val = None
+        if math.isfinite(norm_close) and norm_close > 1e-9:
+            prices.append((idx.strftime("%Y-%m-%d"), norm_close, adj_val))
+        if "Stock Splits" in hist:
+            try:
+                sp = float(row["Stock Splits"])
+                if math.isfinite(sp) and sp > 1e-9 and abs(sp - 1.0) > 1e-9:
+                    has_splits_in_hist = True
+            except (TypeError, ValueError):
+                pass
+
+    splits: list[tuple[str, float]] = []
+    if has_splits_in_hist:
+        try:
+            exact_splits = ticker_obj.splits
+            if exact_splits is not None and not exact_splits.empty:
+                for sp_idx, sp_val in exact_splits.items():
+                    dt_s = sp_idx.strftime("%Y-%m-%d")
+                    ratio = float(sp_val)
+                    if dt_s >= start_date and math.isfinite(ratio) and ratio > 1e-9 and abs(ratio - 1.0) > 1e-9:
+                        splits.append((dt_s, ratio))
+        except Exception:  # noqa: BLE001
+            # Fall back to monthly split column timestamps
+            for idx, row in hist.iterrows():
+                try:
+                    sp = float(row["Stock Splits"])
+                    if math.isfinite(sp) and sp > 1e-9 and abs(sp - 1.0) > 1e-9:
+                        splits.append((idx.strftime("%Y-%m-%d"), sp))
+                except (TypeError, ValueError):
+                    continue
+
+    return {"currency": norm_ccy, "prices": prices, "splits": splits}
 
 
 class MarketDataConnector:
@@ -508,9 +602,16 @@ class MarketDataConnector:
         price_fetcher: Callable[[str], float | None] | None = None,
         benchmark_fetcher: Callable[[str], list[tuple[str, float]]] | None = None,
         quote_fetcher: Callable[[str], tuple[float, str | None] | None] | None = None,
+        fx_history_fetcher: Callable[[str, str], list[tuple[str, float]]] | None = None,
+        security_history_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     ) -> None:
         self.benchmarks = benchmarks or list(DEFAULT_BENCHMARKS)
-        self.uses_live_network = price_fetcher is None and quote_fetcher is None
+        self.uses_live_network = (
+            price_fetcher is None
+            and quote_fetcher is None
+            and fx_history_fetcher is None
+            and security_history_fetcher is None
+        )
         self._quote_fetcher: Callable[[str], tuple[float, str | None] | None]
         self._price_fetcher: Callable[[str], float | None]
         if quote_fetcher is not None:
@@ -526,7 +627,21 @@ class MarketDataConnector:
         else:
             self._quote_fetcher = _default_quote_fetcher
             self._price_fetcher = _default_price_fetcher
-        self._benchmark_fetcher = benchmark_fetcher or _default_benchmark_fetcher
+        self._benchmark_fetcher: Callable[[str], list[tuple[str, float]]] | None = (
+            benchmark_fetcher
+            if benchmark_fetcher is not None
+            else (_default_benchmark_fetcher if self.uses_live_network else None)
+        )
+        self._fx_history_fetcher = (
+            fx_history_fetcher
+            if fx_history_fetcher is not None
+            else (_default_fx_history_fetcher if self.uses_live_network else None)
+        )
+        self._security_history_fetcher = (
+            security_history_fetcher
+            if security_history_fetcher is not None
+            else (_default_security_history_fetcher if self.uses_live_network else None)
+        )
 
     async def check_health(self, institution: dict[str, Any]) -> HealthStatus:
         return HealthStatus(
@@ -634,14 +749,15 @@ class MarketDataConnector:
             except Exception as exc:  # noqa: BLE001
                 _append_capped_warning(warnings, f"FX {ccy}/USD degraded to cached rate: {redact_secrets(str(exc))}")
 
-        # 2. Benchmark Series (5y monthly closes cached locally)
-        for sym in self.benchmarks:
-            try:
-                series = await asyncio.to_thread(self._benchmark_fetcher, sym)
-                for dt_str, close_val in series:
-                    repo.upsert_benchmark_price(sym, dt_str, close_val, "USD", "yfinance")
-            except Exception as exc:  # noqa: BLE001
-                _append_capped_warning(warnings, f"Benchmark {sym} skipped: {redact_secrets(str(exc))}")
+        # 2. Benchmark Series (10y monthly closes cached locally)
+        if self._benchmark_fetcher is not None:
+            for sym in self.benchmarks:
+                try:
+                    series = await asyncio.to_thread(self._benchmark_fetcher, sym)
+                    for dt_str, close_val in series:
+                        repo.upsert_benchmark_price(sym, dt_str, close_val, "USD", "yfinance")
+                except Exception as exc:  # noqa: BLE001
+                    _append_capped_warning(warnings, f"Benchmark {sym} skipped: {redact_secrets(str(exc))}")
 
         # 3. Refresh Latest Holding Prices (preserving ALL holdings per updated account!)
         # Options, cash markers, individual bonds, and synthetic prefixes are excluded from Yahoo quoting.
@@ -793,6 +909,155 @@ class MarketDataConnector:
             warnings=warnings,
             synced_at=utc_now_iso(),
         )
+
+    async def sync_historical_prices(
+        self,
+        repo: LedgerRepository,
+        *,
+        start_date: str = "2020-01-01",
+        include_benchmarks: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch historical monthly FX rates, security prices, stock splits, and benchmarks back to `start_date`."""
+        warnings: list[str] = []
+        try:
+            start_dt = date.fromisoformat(str(start_date).strip()[:10])
+        except ValueError:
+            start_dt = date(2020, 1, 1)
+        if start_dt < date(1970, 1, 1):
+            start_dt = date(1970, 1, 1)
+        # Fetch 1 month earlier so the first reconstructed month-end has a valid prior price/FX anchor.
+        anchor_start = (start_dt - timedelta(days=35)).isoformat()
+
+        fx_points_added = 0
+        security_price_points_added = 0
+        splits_added = 0
+        tickers_fetched = 0
+        benchmarks_updated = 0
+
+        # 1. Historical FX for EUR + all non-USD currencies across accounts, holdings, properties, mortgages
+        currencies_needed: set[str] = {"EUR"}
+        for acc in repo.list_accounts(active_only=True):
+            ccy = _norm_currency(acc.get("currency"))
+            if ccy != "USD" and _ISO_CCY_RE.match(ccy):
+                currencies_needed.add(ccy)
+        for h in repo.list_all_holdings_history(primary_only=False):
+            ccy = _norm_currency(h.get("currency"))
+            if ccy != "USD" and _ISO_CCY_RE.match(ccy):
+                currencies_needed.add(ccy)
+        for row in [*repo.list_account_balance_history(), *repo.list_property_valuations()]:
+            ccy = _norm_currency(row.get("currency"))
+            if ccy != "USD" and _ISO_CCY_RE.match(ccy):
+                currencies_needed.add(ccy)
+        # Sold properties still count toward history before their sale date
+        for prop in repo.list_properties_with_mortgages(active_only=False):
+            p_ccy = _norm_currency(prop.get("currency"))
+            if p_ccy != "USD" and _ISO_CCY_RE.match(p_ccy):
+                currencies_needed.add(p_ccy)
+            for m in prop.get("mortgages", []):
+                m_ccy = _norm_currency(m.get("currency"))
+                if m_ccy != "USD" and _ISO_CCY_RE.match(m_ccy):
+                    currencies_needed.add(m_ccy)
+
+        if self._fx_history_fetcher is not None:
+            for ccy in sorted(currencies_needed):
+                try:
+                    series = await asyncio.to_thread(self._fx_history_fetcher, f"{ccy}USD=X", anchor_start)
+                    rows = [(dt_s, ccy, "USD", px, "yfinance_hist") for dt_s, px in series]
+                    fx_points_added += repo.upsert_fx_rates_bulk(rows)
+                except Exception as exc:  # noqa: BLE001
+                    _append_capped_warning(
+                        warnings,
+                        f"Historical FX {ccy}/USD skipped: {redact_secrets(str(exc))}",
+                    )
+
+        # 2. Benchmarks (10y+ / back to DEFAULT_HISTORY_FETCH_START)
+        if include_benchmarks and self._benchmark_fetcher is not None:
+            for sym in self.benchmarks:
+                try:
+                    series = await asyncio.to_thread(self._benchmark_fetcher, sym)
+                    for dt_str, close_val in series:
+                        repo.upsert_benchmark_price(sym, dt_str, close_val, "USD", "yfinance")
+                    if series:
+                        benchmarks_updated += 1
+                except Exception as exc:  # noqa: BLE001
+                    _append_capped_warning(warnings, f"Benchmark {sym} skipped: {redact_secrets(str(exc))}")
+
+        # 3. Historical split-adjusted monthly Close + exact Stock Splits for all quoteable tickers
+        symbol_expected_ccy: dict[str, set[str]] = {}
+        for h in repo.list_all_holdings_history(primary_only=True):
+            if not is_market_quoteable_holding(h):
+                continue
+            yahoo_sym = normalize_ticker_for_yahoo(str(h.get("normalized_ticker") or h.get("ticker") or ""))
+            if yahoo_sym and ".." not in yahoo_sym and _SAFE_YAHOO_SYMBOL_RE.match(yahoo_sym):
+                symbol_expected_ccy.setdefault(yahoo_sym, set()).add(_norm_currency(h.get("currency")))
+
+        for lot in repo.list_all_tax_lots(primary_only=True):
+            raw_sym = str(lot.get("normalized_ticker") or "").strip().upper()
+            if not raw_sym or raw_sym.startswith(PRESERVE_PREFIXES) or _OCC_OPTION_RE.match(raw_sym):
+                continue
+            yahoo_sym = normalize_ticker_for_yahoo(raw_sym)
+            if yahoo_sym and ".." not in yahoo_sym and _SAFE_YAHOO_SYMBOL_RE.match(yahoo_sym):
+                symbol_expected_ccy.setdefault(yahoo_sym, set()).add(_norm_currency(lot.get("currency")))
+
+        for tx in repo.list_transactions(tx_types=["buy", "sell", "trade"]):
+            raw_sym = str(tx.get("normalized_ticker") or tx.get("merchant") or "").strip().upper()
+            if not raw_sym or " " in raw_sym or raw_sym.startswith(PRESERVE_PREFIXES) or _OCC_OPTION_RE.match(raw_sym):
+                continue
+            yahoo_sym = normalize_ticker_for_yahoo(raw_sym)
+            if yahoo_sym and ".." not in yahoo_sym and _SAFE_YAHOO_SYMBOL_RE.match(yahoo_sym):
+                symbol_expected_ccy.setdefault(yahoo_sym, set()).add(_norm_currency(tx.get("currency")))
+
+        symbols_to_fetch = sorted(symbol_expected_ccy.keys())
+        if len(symbols_to_fetch) > MAX_HISTORY_TICKERS:
+            omitted = len(symbols_to_fetch) - MAX_HISTORY_TICKERS
+            _append_capped_warning(
+                warnings,
+                f"Historical security price fetch capped at {MAX_HISTORY_TICKERS} tickers ({omitted} omitted).",
+            )
+            symbols_to_fetch = symbols_to_fetch[:MAX_HISTORY_TICKERS]
+
+        if self._security_history_fetcher is not None:
+            for yahoo_sym in symbols_to_fetch:
+                try:
+                    payload = await asyncio.to_thread(self._security_history_fetcher, yahoo_sym, anchor_start)
+                    quote_ccy = payload.get("currency")
+                    expected_ccys = symbol_expected_ccy.get(yahoo_sym, set())
+                    if quote_ccy and expected_ccys and quote_ccy not in expected_ccys:
+                        _append_capped_warning(
+                            warnings,
+                            f"Historical prices for {yahoo_sym} returned {quote_ccy} (expected {', '.join(sorted(expected_ccys))}); skipped.",
+                        )
+                        continue
+                    resolved_ccy = quote_ccy or (next(iter(expected_ccys)) if expected_ccys else "USD")
+                    price_rows = [
+                        (yahoo_sym, dt_s, close_px, adj_px, resolved_ccy, "yfinance")
+                        for dt_s, close_px, adj_px in (payload.get("prices") or [])
+                    ]
+                    split_rows = [
+                        (yahoo_sym, sp_dt, ratio, "yfinance")
+                        for sp_dt, ratio in (payload.get("splits") or [])
+                    ]
+                    if price_rows:
+                        security_price_points_added += repo.upsert_security_prices_bulk(price_rows)
+                        tickers_fetched += 1
+                    if split_rows:
+                        splits_added += repo.upsert_security_splits_bulk(split_rows)
+                except Exception as exc:  # noqa: BLE001
+                    _append_capped_warning(
+                        warnings,
+                        f"Historical prices for {yahoo_sym} unavailable: {redact_secrets(str(exc))}",
+                    )
+
+        return {
+            "status": "ok",
+            "start_date": start_dt.isoformat(),
+            "fx_points_added": fx_points_added,
+            "security_price_points_added": security_price_points_added,
+            "splits_added": splits_added,
+            "tickers_fetched": tickers_fetched,
+            "benchmarks_updated": benchmarks_updated,
+            "warnings": warnings,
+        }
 
     async def resolve_unpriced_holdings(
         self,

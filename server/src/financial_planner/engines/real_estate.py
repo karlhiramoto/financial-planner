@@ -170,6 +170,170 @@ def compute_amortization_schedule(
     }
 
 
+def _month_diff(later_ym: str, earlier_ym: str) -> int:
+    """Return signed month difference `(later_ym - earlier_ym)` for `YYYY-MM` strings."""
+    y1, m1 = int(later_ym[:4]), int(later_ym[5:7])
+    y0, m0 = int(earlier_ym[:4]), int(earlier_ym[5:7])
+    return (y1 - y0) * 12 + (m1 - m0)
+
+
+def infer_mortgage_start_month(
+    mortgage: dict[str, Any],
+    *,
+    property_start_month: str | None = None,
+    earliest_ledger_month: str | None = None,
+) -> tuple[str | None, str]:
+    """Resolve `(start_month, basis)` for a mortgage's historical balance reconstruction.
+
+    Precedence:
+    1. Explicit `mortgages.origination_date`
+    2. `maturity_date - 30y` when `maturity_date` is set and within ±24 months of earliest observed property/ledger activity
+    3. Earliest observed ledger / property start month
+    """
+    raw_orig = str(mortgage.get("origination_date") or "").strip()[:7]
+    if len(raw_orig) == 7 and raw_orig[4] == "-":
+        return raw_orig, "explicit_origination_date"
+
+    obs_anchor = min(
+        [m for m in (property_start_month, earliest_ledger_month) if m and len(m) >= 7],
+        default=None,
+    )
+    raw_mat = str(mortgage.get("maturity_date") or "").strip()[:10]
+    if len(raw_mat) == 10:
+        try:
+            mat_dt = date.fromisoformat(raw_mat)
+            inferred_dt = _add_months(mat_dt, -360)
+            inferred_ym = inferred_dt.strftime("%Y-%m")
+            if obs_anchor is not None and abs(_month_diff(inferred_ym, obs_anchor)) <= 24:
+                return inferred_ym, "maturity_minus_30y"
+        except ValueError:
+            pass
+
+    if obs_anchor is not None:
+        return obs_anchor, "observed_activity"
+    bal_as_of = str(mortgage.get("balance_as_of") or "").strip()[:7]
+    if len(bal_as_of) == 7 and bal_as_of[4] == "-":
+        return bal_as_of, "balance_as_of"
+    return None, "unknown"
+
+
+def reconstruct_mortgage_balance_history(
+    mortgage: dict[str, Any],
+    ledger_entries: list[dict[str, Any]],
+    *,
+    months: list[str],
+    property_start_month: str | None = None,
+    is_sole_mortgage: bool = True,
+) -> tuple[dict[str, float], str | None, str]:
+    """Reconstruct monthly ending principal balances for a mortgage across `months` (`YYYY-MM`).
+
+    Uses observed `property_ledger_entries.ending_balance` (`entry_type == 'mortgage_payment'`)
+    where available, and exact reverse amortization `B_{t-1} = (B_t + PI) / (1 + r_m)`
+    backward to the resolved loan start month (capped at `original_principal` if set, and `0.0`
+    strictly before loan start). Returns `(balance_by_month, start_month, start_basis)`.
+    """
+    if not months:
+        return {}, None, "unknown"
+
+    dedup_entries = _dedup_mortgage_ledger_entries(
+        [e for e in ledger_entries if str(e.get("entry_type") or "").lower() == "mortgage_payment"],
+        sole_mortgage_id=(str(mortgage.get("id") or "") if is_sole_mortgage else None),
+    )
+    observed_by_month: dict[str, float] = {}
+    for entry in dedup_entries:
+        ym = str(entry.get("period_month") or entry.get("entry_date") or "")[:7]
+        end_bal = entry.get("ending_balance")
+        if len(ym) == 7 and end_bal is not None:
+            try:
+                val = float(end_bal)
+                if val >= 0.0:
+                    observed_by_month[ym] = val
+            except (TypeError, ValueError):
+                continue
+
+    earliest_ledger = min(observed_by_month.keys()) if observed_by_month else None
+    start_month, start_basis = infer_mortgage_start_month(
+        mortgage,
+        property_start_month=property_start_month,
+        earliest_ledger_month=earliest_ledger,
+    )
+    # A statement showing a balance proves the loan existed, whatever the inferred or refinanced start says
+    earliest_owed = min((m for m, bal in observed_by_month.items() if bal > 0.01), default=None)
+    if start_month and earliest_owed and earliest_owed < start_month:
+        start_month, start_basis = earliest_owed, "observed_activity"
+
+    apr_pct = max(0.0, float(mortgage.get("interest_rate_pct") or 0.0))
+    pi = max(0.0, float(mortgage.get("monthly_pi") or 0.0))
+    r_m = (apr_pct / 100.0) / 12.0
+    raw_orig_prin = mortgage.get("original_principal")
+    orig_cap = float(raw_orig_prin) if (raw_orig_prin is not None and float(raw_orig_prin) > 0.0) else None
+
+    # Include current mortgage balance anchor (if paid off with no earlier non-zero observed anchors,
+    # avoid stepping backward from 0.0 into phantom balances after unknown payoff date)
+    curr_bal = max(0.0, float(mortgage.get("principal_balance") or 0.0))
+    if curr_bal <= 0.01 and not any(v > 0.01 for v in observed_by_month.values()):
+        return {m: 0.0 for m in months}, start_month, start_basis
+    bal_as_of_ym = str(mortgage.get("balance_as_of") or "").strip()[:7]
+    anchors = dict(observed_by_month)
+    if len(bal_as_of_ym) == 7 and bal_as_of_ym not in anchors:
+        anchors[bal_as_of_ym] = curr_bal
+    elif not anchors and months:
+        anchors[months[-1]] = curr_bal
+
+    if not anchors:
+        return {m: 0.0 for m in months}, start_month, start_basis
+
+    sorted_anchor_months = sorted(anchors.keys())
+
+    def _step_backward(bal: float, steps: int) -> float:
+        b = bal
+        for _ in range(steps):
+            if pi <= 0.0:
+                break
+            b = (b + pi) / (1.0 + r_m) if r_m > 0.0 else (b + pi)
+            if orig_cap is not None and b > orig_cap:
+                b = orig_cap
+                break
+        return max(0.0, b)
+
+    def _step_forward(bal: float, steps: int) -> float:
+        b = bal
+        for _ in range(steps):
+            if b <= 0.01 or pi <= 0.0:
+                break
+            interest = b * r_m
+            prin = min(b, max(0.0, pi - interest))
+            b = max(0.0, b - prin)
+        return max(0.0, b)
+
+    out: dict[str, float] = {}
+    for ym in months:
+        if start_month and ym < start_month:
+            out[ym] = 0.0
+            continue
+        if ym in anchors:
+            out[ym] = round(anchors[ym], 2)
+            continue
+        # Find nearest strictly positive future anchor > ym (prefer stepping backward from a positive balance;
+        # never step backward from a 0.0 payoff anchor because 0.0 is an absorbing boundary).
+        later = [a for a in sorted_anchor_months if a > ym and anchors[a] > 0.01]
+        if later:
+            ref_ym = later[0]
+            steps = _month_diff(ref_ym, ym)
+            out[ym] = round(_step_backward(anchors[ref_ym], steps), 2)
+        else:
+            # Step forward from the latest known anchor < ym (stays 0.0 after a 0.0 payoff anchor)
+            earlier = [a for a in sorted_anchor_months if a < ym]
+            if earlier:
+                ref_ym = earlier[-1]
+                steps = _month_diff(ym, ref_ym)
+                out[ym] = round(_step_forward(anchors[ref_ym], steps), 2)
+            else:
+                out[ym] = 0.0
+
+    return out, start_month, start_basis
+
+
 def _convert_with_warn(
     repo: LedgerRepository,
     amount_local: float,
@@ -1190,6 +1354,12 @@ def get_real_estate_summary(
                     "escrow_includes_tax": bool(m.get("escrow_includes_tax", True)),
                     "escrow_includes_insurance": bool(m.get("escrow_includes_insurance", True)),
                     "maturity_date": m.get("maturity_date"),
+                    "origination_date": m.get("origination_date"),
+                    "original_principal": (
+                        round(float(m["original_principal"]), 2)
+                        if m.get("original_principal") is not None
+                        else None
+                    ),
                     "balance_as_of": m.get("balance_as_of"),
                     "projected_payoff_date": amort["projected_payoff_date"],
                     "months_remaining": amort["months_remaining"],
@@ -1252,6 +1422,13 @@ def get_real_estate_summary(
                     "estimated_value_local": round(est_val_local, 2),
                     "estimated_value_usd": round(est_val_usd, 2),
                     "valuation_as_of": prop.get("valuation_as_of"),
+                    "acquired_date": prop.get("acquired_date"),
+                    "purchase_price_local": (
+                        round(float(prop["purchase_price_local"]), 2)
+                        if prop.get("purchase_price_local") is not None
+                        else None
+                    ),
+                    "disposed_date": prop.get("disposed_date"),
                     "mortgage_balance_usd": round(prop_debt_usd, 2),
                     "equity_usd": round(equity_usd, 2),
                     "ltv_pct": round(ltv_pct, 2),
@@ -1601,6 +1778,13 @@ def get_real_estate_summary(
                 "annual_insurance": round(float(prop.get("annual_insurance") or 0.0), 2),
                 "monthly_hoa": round(float(prop.get("monthly_hoa") or 0.0), 2),
                 "valuation_as_of": prop.get("valuation_as_of"),
+                "acquired_date": prop.get("acquired_date"),
+                "purchase_price_local": (
+                    round(float(prop["purchase_price_local"]), 2)
+                    if prop.get("purchase_price_local") is not None
+                    else None
+                ),
+                "disposed_date": prop.get("disposed_date"),
                 "country": str(prop.get("country") or "US").upper(),
                 "currency": prop_ccy,
                 "estimated_value_local": round(est_val_local, 2),
@@ -1696,7 +1880,7 @@ def get_real_estate_summary(
         "portals": portals_out,
         "primary_residences": primary_residences,
         "rentals": rentals,
-        "sold_properties": repo.list_sold_properties(),
+        "sold_properties": repo.list_sold_properties(include_disposed_date=True),
         "portfolio_annual_history": portfolio_annual_history,
         "warnings": warnings,
         "advisory_disclaimer": ADVISORY_DISCLAIMER,

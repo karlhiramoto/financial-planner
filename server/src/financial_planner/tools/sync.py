@@ -8,6 +8,8 @@ These tools moved verbatim from `main.create_server` (Phase 5.11).
 from __future__ import annotations
 
 import json
+import math
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,10 +36,13 @@ from ..connectors.sheets_bootstrap import (
 )
 from ..constants import SQLITE_MAX_INT64 as _SQLITE_MAX_INT64
 from ..engines.net_worth import compute_net_worth_summary
+from ..engines.net_worth_history import maybe_refresh_reconstructed_history
 from ..profile import (
     AllocationTargetConfig,
     UserProfile,
 )
+from ..util.dates import ISO_DATE_RE
+from ..util.text import CONTROL_CHAR_RE
 from . import ToolContext
 
 
@@ -71,6 +76,7 @@ def register(ctx: ToolContext) -> None:
             )
             if any(r["status"] == "ok" for r in result.get("results", [])):
                 lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
+                lease.run_if_current(lambda: maybe_refresh_reconstructed_history(target_repo))
             return result
 
     @mcp.tool(name="import_sheets_bootstrap", title="Import Google Sheets Bootstrap (Read-Only)")
@@ -240,6 +246,7 @@ def register(ctx: ToolContext) -> None:
 
             if nw_resolved is not None or tmoap_resolved is not None:
                 lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
+                lease.run_if_current(lambda: maybe_refresh_reconstructed_history(target_repo))
             return summary
 
     @mcp.tool(name="ingest_documents", title="Ingest Financial Statements")
@@ -267,7 +274,15 @@ def register(ctx: ToolContext) -> None:
             if confined_dir.is_dir():
                 scanned = 0
                 for child in sorted(confined_dir.rglob("*")):
-                    if child.is_file() and child.suffix.lower() in {".pdf", ".csv", ".tsv", ".ofx", ".qfx", ".xlsx"}:
+                    if child.is_file() and child.suffix.lower() in {
+                        ".pdf",
+                        ".csv",
+                        ".tsv",
+                        ".ofx",
+                        ".qfx",
+                        ".xlsx",
+                        ".xml",
+                    }:
                         scanned += 1
                         if scanned > 200:
                             break
@@ -324,6 +339,7 @@ def register(ctx: ToolContext) -> None:
                     if price_res is not None:
                         result["price_resolution"] = price_res
                 lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
+                lease.run_if_current(lambda: maybe_refresh_reconstructed_history(target_repo))
             return result
 
     @mcp.tool(name="record_parsed_statement", title="Commit Verified Statement Data")
@@ -335,6 +351,7 @@ def register(ctx: ToolContext) -> None:
             "property_ledger_entry",
             "holding_snapshot",
             "tax_document_summary",
+            "balance_checkpoint",
         ],
         payload: dict[str, Any],
     ) -> dict[str, Any]:
@@ -403,7 +420,92 @@ def register(ctx: ToolContext) -> None:
                                 )
                             )
             lease.run_if_current(lambda: compute_net_worth_summary(target_repo, persist_snapshot=True))
+            lease.run_if_current(lambda: maybe_refresh_reconstructed_history(target_repo))
             return res
+
+    @mcp.tool(name="record_account_balance_checkpoints", title="Record Historical Account Balance Checkpoints")
+    def record_account_balance_checkpoints(
+        checkpoints: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Record 1..100 verified historical account balance checkpoints (e.g. year-end statement totals) locally."""
+        if not isinstance(checkpoints, list) or not checkpoints:
+            raise ValueError("checkpoints must be a non-empty list of checkpoint objects.")
+        if len(checkpoints) > 100:
+            raise ValueError("checkpoints cannot exceed 100 entries per call.")
+
+        accounts_by_id = {str(a["id"]): a for a in runtime.repo.list_accounts(active_only=True)}
+        saved = 0
+        with runtime.repo.immediate_transaction() as conn:
+            for idx, cp in enumerate(checkpoints):
+                if not isinstance(cp, dict):
+                    raise ValueError(f"checkpoints[{idx}] must be an object.")
+                acct_id = str(cp.get("account_id") or "").strip()
+                if not acct_id or acct_id not in accounts_by_id:
+                    raise ValueError(f"checkpoints[{idx}]: active account '{acct_id}' not found.")
+                raw_date_val = cp.get("as_of_date")
+                raw_date = raw_date_val.strip() if isinstance(raw_date_val, str) else ""
+                if not ISO_DATE_RE.match(raw_date):
+                    raise ValueError(f"checkpoints[{idx}]: as_of_date must be a valid YYYY-MM-DD date.")
+                try:
+                    date.fromisoformat(raw_date)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"checkpoints[{idx}]: as_of_date must be a valid YYYY-MM-DD date."
+                    ) from exc
+                raw_total = cp.get("total_local")
+                if raw_total is None or isinstance(raw_total, bool):
+                    raise ValueError(f"checkpoints[{idx}]: total_local is required and must be numeric.")
+                try:
+                    total_local = float(raw_total)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"checkpoints[{idx}]: total_local must be numeric.") from exc
+                if not math.isfinite(total_local) or abs(total_local) > 1e12:
+                    raise ValueError(f"checkpoints[{idx}]: total_local must be finite and within ±1e12.")
+
+                def _opt_finite(key: str, _cp: dict[str, Any] = cp, _idx: int = idx) -> float | None:
+                    v = _cp.get(key)
+                    if v is None or v == "":
+                        return None
+                    if isinstance(v, bool):
+                        raise ValueError(f"checkpoints[{_idx}]: {key} must be numeric.")
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"checkpoints[{_idx}]: {key} must be numeric.") from exc
+                    if not math.isfinite(fv) or abs(fv) > 1e12:
+                        raise ValueError(f"checkpoints[{_idx}]: {key} must be finite and within ±1e12.")
+                    return fv
+
+                cash_local = _opt_finite("cash_local")
+                holdings_local = _opt_finite("holdings_local")
+                acct_ccy = str(accounts_by_id[acct_id].get("currency") or "USD").strip().upper()
+                ccy = str(cp.get("currency") or acct_ccy).strip().upper()
+                if len(ccy) != 3 or not (ccy.isascii() and ccy.isalpha()):
+                    raise ValueError(f"checkpoints[{idx}]: currency must be a 3-letter ASCII ISO-4217 code.")
+                raw_src = cp.get("source")
+                if raw_src is not None and (not isinstance(raw_src, str) or CONTROL_CHAR_RE.search(raw_src)):
+                    raise ValueError(f"checkpoints[{idx}]: source cannot contain control characters.")
+                src = (raw_src.strip()[:64] if isinstance(raw_src, str) else "") or "manual_checkpoint"
+                runtime.repo.upsert_account_balance_history(
+                    {
+                        "account_id": acct_id,
+                        "as_of_date": raw_date,
+                        "currency": ccy,
+                        "total_value_local": total_local,
+                        "cash_balance_local": cash_local,
+                        "holdings_value_local": holdings_local,
+                        "source": src,
+                    },
+                    conn=conn,
+                )
+                saved += 1
+
+        refreshed = maybe_refresh_reconstructed_history(runtime.repo)
+        return {
+            "status": "saved",
+            "checkpoints_saved": saved,
+            "history_refreshed": refreshed,
+        }
 
     @mcp.tool(name="load_demo_data", title="Load Isolated Demo Dataset")
     def load_demo_data(reset: bool = True) -> dict[str, Any]:

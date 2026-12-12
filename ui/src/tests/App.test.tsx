@@ -2748,8 +2748,8 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v9 expectations, flags API v8 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(9);
+  it('validates API v10 expectations, flags API v9 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(10);
     expect(REQUIRED_APP_TOOLS).toContain('app_update_account');
     expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property');
     expect(REQUIRED_APP_TOOLS).toContain('app_upsert_property_portal');
@@ -2760,7 +2760,12 @@ describe('Financial Planner MCP App', () => {
     expect(REQUIRED_APP_TOOLS).toContain('app_export_backup');
     expect(REQUIRED_APP_TOOLS).toContain('app_inspect_backup');
     expect(REQUIRED_APP_TOOLS).toContain('app_import_backup');
+    expect(REQUIRED_APP_TOOLS).toContain('app_rebuild_net_worth_history');
+    expect(REQUIRED_APP_TOOLS).toContain('app_upsert_balance_checkpoint');
     expect(extractMissingServerTool(new Error('Unknown tool: get_accounts_overview'))).toBe('get_accounts_overview');
+    expect(extractMissingServerTool(new Error('Unknown tool: rebuild_net_worth_history'))).toBe(
+      'rebuild_net_worth_history',
+    );
     expect(extractMissingServerTool(new Error('Unknown tool: export_database_backup'))).toBe(
       'export_database_backup',
     );
@@ -2770,10 +2775,10 @@ describe('Financial Planner MCP App', () => {
     );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 8, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 9, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v9/i);
+    ).toMatch(/older than this dashboard UI.*requires v10/i);
     expect(
       detectStaleServerPayload(
         {

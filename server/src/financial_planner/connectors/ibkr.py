@@ -13,6 +13,7 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
+from datetime import date, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -168,6 +169,7 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
     holdings: list[dict[str, Any]] = []
     tax_lots: list[dict[str, Any]] = []
     transactions: list[dict[str, Any]] = []
+    balance_history: list[dict[str, Any]] = []
 
     statements = root.findall(".//FlexStatement")
     if not statements and root.tag == "FlexStatement":
@@ -310,6 +312,7 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
             ext_id = a.get("tradeID") or a.get("ibExecID") or hashlib.sha256(
                 f"ibkr_trade:{t_acct}:{t_date}:{sym}:{net_cash}:{a.get('quantity')}".encode()
             ).hexdigest()[:24]
+            qty_raw = abs(_safe_float(a.get("quantity")))
             transactions.append(
                 {
                     "account_external_id": t_acct,
@@ -321,6 +324,8 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
                     "description": f"{bs or 'TRADE'} {a.get('quantity', '')} {sym} @ {a.get('tradePrice', '')}".strip(),
                     "category": "Investment",
                     "tx_type": tx_type,
+                    "normalized_ticker": normalize_ticker_for_yahoo(sym) if sym else None,
+                    "quantity": qty_raw if qty_raw > 1e-9 else None,
                 }
             )
 
@@ -363,11 +368,62 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
                 }
             )
 
+        # 5. Historical Net Asset Value (EquitySummaryByReportDateInBase / EquitySummaryInBase)
+        nav_nodes = stmt.findall(".//EquitySummaryByReportDateInBase")
+        if not nav_nodes:
+            nav_nodes = stmt.findall(".//EquitySummaryInBase")
+        for nav in nav_nodes:
+            a = nav.attrib
+            nav_acct = a.get("accountId") or acct_code
+            raw_nav_date = (a.get("reportDate") or a.get("date") or "").strip()
+            if not raw_nav_date:
+                continue
+            # Strictly validate YYYYMMDD or YYYY-MM-DD (skip summary/invalid rows instead of defaulting to today)
+            cleaned_d = raw_nav_date.split(";")[0].split("T")[0].strip()
+            if len(cleaned_d) == 8 and cleaned_d.isdigit():
+                nav_date = f"{cleaned_d[:4]}-{cleaned_d[4:6]}-{cleaned_d[6:8]}"
+            elif len(cleaned_d) == 10 and cleaned_d[4] == "-" and cleaned_d[7] == "-":
+                nav_date = cleaned_d
+            else:
+                continue
+            try:
+                date.fromisoformat(nav_date)
+            except ValueError:
+                continue
+            raw_nav_ccy = (a.get("currency") or "").strip().upper()
+            nav_ccy = raw_nav_ccy if (len(raw_nav_ccy) == 3 and raw_nav_ccy.isascii() and raw_nav_ccy.isalpha()) else acct_ccy
+            total_val = _safe_float(a.get("total"))
+            cash_val = _safe_float(a.get("cash"))
+            holdings_val = (
+                _safe_float(a.get("stock"))
+                + _safe_float(a.get("options"))
+                + _safe_float(a.get("bonds"))
+                + _safe_float(a.get("funds"))
+                + _safe_float(a.get("commodities"))
+                + _safe_float(a.get("slb"))
+            )
+            if total_val == 0.0 and (cash_val != 0.0 or holdings_val != 0.0):
+                total_val = cash_val + holdings_val
+            elif holdings_val == 0.0 and total_val != 0.0:
+                holdings_val = total_val - cash_val
+            balance_history.append(
+                {
+                    "account_external_id": nav_acct,
+                    "as_of_date": nav_date,
+                    "currency": nav_ccy,
+                    "cash_balance_local": round(cash_val, 2),
+                    "holdings_value_local": round(holdings_val, 2),
+                    "total_value_local": round(total_val, 2),
+                    "source": "ibkr_flex_nav",
+                }
+            )
+
     return {
         "accounts": list(accounts.values()),
         "holdings": holdings,
         "tax_lots": tax_lots,
         "transactions": transactions,
+        "balance_history": balance_history,
     }
 
 
@@ -478,6 +534,176 @@ class IbkrFlexConnector:
         except Exception as exc:  # noqa: BLE001
             safe = redact_secrets(f"{type(exc).__name__}: {exc}") or "IBKR Flex sync error"
             return SyncResult(institution_id=inst_id, status="error", error=safe)
+
+    async def _fetch_flex_xml(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        base_url: str,
+        allowed_stmt_hosts: tuple[str, ...],
+        base_host: str,
+        token: str,
+        query_id: str,
+        from_date: str | None = None,
+        to_date: str | None = None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Execute read-only SendRequest + GetStatement polling, returning `(xml, error_code, error_msg)`."""
+        params: dict[str, str] = {"t": token, "q": query_id, "v": "3"}
+        if from_date and to_date:
+            params["fd"] = from_date.replace("-", "")[:8]
+            params["td"] = to_date.replace("-", "")[:8]
+
+        send_resp = await client.get(f"{base_url}/SendRequest", params=params)
+        send_resp.raise_for_status()
+        send_xml = _parse_xml_safely(send_resp.text)
+        status_text = (send_xml.findtext("Status") or "").strip()
+        if status_text.lower() != "success":
+            code = (send_xml.findtext("ErrorCode") or "").strip()
+            err_msg = redact_secrets((send_xml.findtext("ErrorMessage") or "Flex SendRequest failed").strip())
+            return None, code, err_msg
+
+        ref_code = (send_xml.findtext("ReferenceCode") or "").strip()
+        raw_stmt_url = (send_xml.findtext("Url") or f"{base_url}/GetStatement").strip()
+        if not ref_code:
+            return None, "missing_ref", "IBKR Flex missing ReferenceCode."
+
+        stmt_url = validate_secure_endpoint_url(
+            raw_stmt_url,
+            allow_localhost=base_host in {"127.0.0.1", "localhost", "::1"},
+            allowed_host_suffixes=allowed_stmt_hosts,
+        )
+        for attempt in range(self._max_poll_attempts):
+            if attempt > 0:
+                await self._sleep(min(2.0 * attempt, 6.0))
+            get_resp = await client.get(stmt_url, params={"t": token, "q": ref_code, "v": "3"})
+            get_resp.raise_for_status()
+            body = get_resp.text
+            if "<ErrorCode>1019</ErrorCode>" in body or "<ErrorCode>1003</ErrorCode>" in body:
+                continue
+            return body, None, None
+        return None, "timeout", "IBKR Flex statement generation timed out after polling."
+
+    async def backfill_history(
+        self,
+        institution: dict[str, Any],
+        repo: LedgerRepository,
+        *,
+        start_date: str = "2020-01-01",
+        end_date: str | None = None,
+        max_chunks: int = 5,
+    ) -> dict[str, Any]:
+        """Pull historical IBKR Flex windows in <= 365-day chunks (strictly read-only, non-clobbering)."""
+        inst_id = institution["id"]
+        cfg = institution.get("config") or {}
+        token = self.secrets.get_secret(inst_id, "token")
+        query_id = str(cfg.get("query_id") or "").strip()
+        if not token or not query_id:
+            return {
+                "institution_id": inst_id,
+                "status": "needs_consent",
+                "chunks_succeeded": 0,
+                "balance_history_points": 0,
+                "transactions_added": 0,
+                "warnings": ["IBKR Flex requires 'token' in OS Keyring and 'query_id' in institution config."],
+            }
+
+        try:
+            start_dt = date.fromisoformat(str(start_date).strip()[:10])
+        except ValueError:
+            start_dt = date(2020, 1, 1)
+        try:
+            end_dt = date.fromisoformat(str(end_date).strip()[:10]) if end_date else date.fromisoformat(utc_now_iso()[:10])
+        except ValueError:
+            end_dt = date.fromisoformat(utc_now_iso()[:10])
+        if end_dt < start_dt:
+            end_dt = start_dt
+
+        # Build <= 365-day chunks newest-to-oldest (IBKR API retains YTD + 4 prior calendar years)
+        chunks: list[tuple[date, date]] = []
+        cursor_end = end_dt
+        while cursor_end >= start_dt and len(chunks) < max(1, min(max_chunks, 6)):
+            cursor_start = max(start_dt, cursor_end - timedelta(days=364))
+            chunks.append((cursor_start, cursor_end))
+            cursor_end = cursor_start - timedelta(days=1)
+
+        base_url = validate_secure_endpoint_url(
+            str(cfg.get("base_url") or IBKR_FLEX_DEFAULT_BASE_URL),
+            allow_localhost=True,
+        ).rstrip("/")
+        base_host = (urlparse(base_url).hostname or "").lower()
+        allowed_stmt_hosts = (base_host, ".interactivebrokers.com")
+
+        chunks_succeeded = 0
+        total_nav_points = 0
+        total_txs = 0
+        warnings: list[str] = []
+
+        try:
+            async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+                for idx, (c_start, c_end) in enumerate(chunks):
+                    if idx > 0:
+                        await self._sleep(1.5)
+                    xml_payload, err_code, err_msg = await self._fetch_flex_xml(
+                        client=client,
+                        base_url=base_url,
+                        allowed_stmt_hosts=allowed_stmt_hosts,
+                        base_host=base_host,
+                        token=token,
+                        query_id=query_id,
+                        from_date=c_start.isoformat(),
+                        to_date=c_end.isoformat(),
+                    )
+                    if not xml_payload:
+                        msg_l = str(err_msg or "").lower()
+                        if err_code in {"1007", "1014", "1015", "1020"} or "date" in msg_l or "period" in msg_l:
+                            warnings.append(
+                                f"IBKR Flex API window {c_start.isoformat()}..{c_end.isoformat()} outside API retention "
+                                f"({err_code}: {err_msg}); export older years from IBKR Client Portal as Flex XML or Activity CSV into imports/manual/ibkr/."
+                            )
+                            break
+                        warnings.append(
+                            f"IBKR Flex chunk {c_start.isoformat()}..{c_end.isoformat()} failed ({err_code}: {err_msg})."
+                        )
+                        continue
+
+                    parsed = parse_ibkr_flex_xml(xml_payload)
+                    nav_cnt = len(parsed.get("balance_history") or [])
+                    res = _persist_broker_snapshot(
+                        repo,
+                        inst_id=inst_id,
+                        source_tag="ibkr_flex",
+                        parsed=parsed,
+                        historical_only=True,
+                    )
+                    chunks_succeeded += 1
+                    total_nav_points += nav_cnt
+                    total_txs += res.transactions_added
+                    for w in res.warnings:
+                        if w not in warnings:
+                            warnings.append(w)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(redact_secrets(f"{type(exc).__name__}: {exc}") or "IBKR Flex backfill error")
+
+        if chunks_succeeded > 0 and total_nav_points == 0:
+            warnings.append(
+                "IBKR Flex backfill returned 0 Net Asset Value rows. Enable 'Net Asset Value (NAV) in Base' "
+                "(EquitySummaryByReportDateInBase) in your IBKR Flex Query for exact historical NAV."
+            )
+        if cursor_end >= start_dt:
+            warnings.append(
+                f"IBKR Flex API backfill covered up to {len(chunks)} annual windows; for dates before "
+                f"{chunks[-1][0].isoformat()}, export annual Flex XML or Activity Statement CSVs from IBKR Client Portal."
+            )
+
+        return {
+            "institution_id": inst_id,
+            "status": "ok" if chunks_succeeded > 0 else "error",
+            "chunks_attempted": len(chunks),
+            "chunks_succeeded": chunks_succeeded,
+            "balance_history_points": total_nav_points,
+            "transactions_added": total_txs,
+            "warnings": warnings,
+        }
 
 
 def normalize_generic_broker_mcp_payload(

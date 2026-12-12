@@ -488,7 +488,7 @@ def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: P
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [1, 2, 3, 4, 5, 6]
+        assert versions == [1, 2, 3, 4, 5, 6, 7]
         h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
         assert {"raw_asset_class", "source_category"} <= h_cols
 
@@ -615,7 +615,7 @@ def test_schema_v3_without_origin_institution_id_migrates_idempotently_and_upser
         cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
         assert "origin_institution_id" in cols
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4, 5, 6]
+        assert versions == [3, 4, 5, 6, 7]
 
     plain = repo.get_account("early_plain")
     moved = repo.get_account("early_moved")
@@ -786,7 +786,7 @@ def test_schema_v3_to_v6_migration_real_estate_crud_cascades_and_loan_masking(tm
 
     from financial_planner.db.repository import CURRENT_SCHEMA_VERSION, normalize_loan_suffix
 
-    assert CURRENT_SCHEMA_VERSION == 6
+    assert CURRENT_SCHEMA_VERSION == 7
 
     # 1. Build a genuine legacy v3 database lacking property_portals, property_ledger_entries, and v4 columns
     db_path = tmp_path / "legacy_v3.db"
@@ -837,7 +837,7 @@ def test_schema_v3_to_v6_migration_real_estate_crud_cascades_and_loan_masking(tm
     assert {"pm_portal_id", "hoa_portal_id", "hoa_name", "hoa_billing_frequency", "hoa_paid_by", "tax_insurance_paid_by", "statement_match_aliases_json"} <= prop_cols
     assert {"portal_id", "loan_suffix", "escrow_balance", "escrow_includes_tax", "escrow_includes_insurance", "active"} <= mtg_cols
     assert {"property_portals", "property_ledger_entries"} <= tables
-    assert versions == [3, 4, 5, 6]
+    assert versions == [3, 4, 5, 6, 7]
 
     legacy_prop = repo.get_property("legacy_r1")
     assert legacy_prop is not None
@@ -1025,7 +1025,7 @@ def test_schema_v3_to_v6_migration_real_estate_crud_cascades_and_loan_masking(tm
 async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo_clear(tmp_path: Path) -> None:
     import sqlite3
 
-    assert CURRENT_SCHEMA_VERSION == 6
+    assert CURRENT_SCHEMA_VERSION == 7
 
     # 1. Seed a legacy v3 DB without ticker_categories and verify idempotent migration to v4
     db_path = tmp_path / "v3_to_v4.db"
@@ -1067,7 +1067,7 @@ async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo
         }
         assert "ticker_categories" in tables
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4, 5, 6]
+        assert versions == [3, 4, 5, 6, 7]
 
     repo.upsert_institution({"id": "b_us", "name": "Demo Broker", "connector_type": "ibkr_flex", "country_group": "US"})
     repo.upsert_account({"id": "acct_1", "institution_id": "b_us", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD"})
@@ -1801,7 +1801,7 @@ async def test_schema_v4_to_v5_migration_raw_asset_class_source_category_and_res
         h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
         assert {"raw_asset_class", "source_category"} <= h_cols
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [4, 5, 6]
+        assert versions == [4, 5, 6, 7]
     repo2 = LedgerRepository(db_path)
     assert len(repo2.list_latest_holdings()) == 2
 

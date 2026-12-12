@@ -316,6 +316,24 @@ export interface AccountUpdateRequest {
   currency?: CurrencyCode;
 }
 
+export interface NetWorthSnapshotCoverage {
+  covered_accounts: number;
+  total_accounts: number;
+  covered_properties: number;
+  total_properties: number;
+  coverage_pct: number;
+  broker_coverage_pct: number;
+  missing_sources_count: number;
+}
+
+export interface NetWorthHistoryCoverage {
+  has_reconstructed: boolean;
+  reconstructed_count: number;
+  earliest_date: string | null;
+  latest_date: string | null;
+  earliest_coverage_pct: number | null;
+}
+
 export interface NetWorthSnapshot {
   as_of_date: string;
   fx_usd_per_eur: number;
@@ -327,6 +345,7 @@ export interface NetWorthSnapshot {
   total_usd: number;
   total_eur: number;
   source: string;
+  coverage?: NetWorthSnapshotCoverage | null;
 }
 
 export interface NetWorthSummary {
@@ -358,6 +377,7 @@ export interface NetWorthSummary {
   } | null;
   institution_summary?: InstitutionSummaryItem[];
   history: NetWorthSnapshot[];
+  history_coverage?: NetWorthHistoryCoverage;
 }
 
 export interface RebalanceCategory {

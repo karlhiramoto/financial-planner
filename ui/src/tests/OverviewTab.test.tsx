@@ -1,6 +1,10 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { OverviewTab, buildOverviewChartHistory } from '../components/OverviewTab';
+import {
+  OverviewTab,
+  buildOverviewChartHistory,
+  filterOverviewHistoryByWindow,
+} from '../components/OverviewTab';
 import type { NetWorthSummary } from '../types';
 import { makeBridge } from './fixtures';
 
@@ -88,6 +92,9 @@ describe('buildOverviewChartHistory FX fallback', () => {
         Cash: 35_200,
         PrimaryRE: 17_600,
         RentalRE: 8_800,
+        Total: 88_000,
+        source: 'demo',
+        coverage: null,
       },
     ]);
   });
@@ -105,6 +112,9 @@ describe('buildOverviewChartHistory FX fallback', () => {
         Cash: 40_000,
         PrimaryRE: 20_000,
         RentalRE: 10_000,
+        Total: 100_000,
+        source: 'demo',
+        coverage: null,
       },
       {
         date: '2026-02-01',
@@ -112,6 +122,9 @@ describe('buildOverviewChartHistory FX fallback', () => {
         Cash: 22_000,
         PrimaryRE: 11_000,
         RentalRE: 5_500,
+        Total: 55_000,
+        source: 'demo',
+        coverage: null,
       },
     ]);
   });
@@ -128,8 +141,76 @@ describe('buildOverviewChartHistory FX fallback', () => {
       Cash: 44_000,
       PrimaryRE: 22_000,
       RentalRE: 11_000,
+      Total: 110_000,
+      source: 'demo',
+      coverage: null,
     });
     expect(rows[1].Brokers).toBe(66_000);
+  });
+
+  it('filters chart history by timeframe window and triggers Rebuild History + Balance Checkpoint callbacks', async () => {
+    const pts = buildOverviewChartHistory(
+      [
+        makeSnap('2020-01-31', 1.1),
+        makeSnap('2023-06-30', 1.1),
+        makeSnap('2025-12-31', 1.1),
+        makeSnap('2026-06-30', 1.1),
+      ],
+      'USD',
+      1.1,
+    );
+    expect(filterOverviewHistoryByWindow(pts, 'ALL')).toHaveLength(4);
+    expect(filterOverviewHistoryByWindow(pts, '1Y').map((p) => p.date)).toEqual(['2025-12-31', '2026-06-30']);
+
+    const onRebuild = vi.fn().mockResolvedValue({
+      rebuild_report: {
+        snapshots_written: 72,
+        start_date: '2020-01-31',
+        coverage_summary: { gaps: ['Demo Broker: covered from 2022-01-31'] },
+      },
+    });
+    const onAddCp = vi.fn().mockResolvedValue(undefined);
+    const nw: NetWorthSummary = {
+      ...makeNetWorth(1.1, [makeSnap('2020-01-31', 1.1), makeSnap('2026-06-30', 1.1)]),
+      history_coverage: {
+        has_reconstructed: true,
+        reconstructed_count: 72,
+        earliest_date: '2020-01-31',
+        latest_date: '2026-06-30',
+        earliest_coverage_pct: 64.0,
+      },
+    };
+    render(
+      <OverviewTab
+        netWorth={nw}
+        currency="USD"
+        bridge={makeBridge()}
+        onLoadDemo={vi.fn()}
+        canRebuildHistory
+        onRebuildHistory={onRebuild}
+        onAddBalanceCheckpoint={onAddCp}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Rebuild History/i }));
+    await waitFor(() => expect(onRebuild).toHaveBeenCalledWith('2020-01-01'));
+    expect(await screen.findByText(/Rebuilt 72 snapshots starting 2020-01-31/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Checkpoint Account ID'), { target: { value: 'acct_1' } });
+    fireEvent.change(screen.getByLabelText('Checkpoint Date'), { target: { value: '2020-12-31' } });
+    // Blank Total Balance must be rejected rather than silently persisted as 0
+    fireEvent.click(screen.getByRole('button', { name: /Add Checkpoint/i }));
+    expect(onAddCp).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/valid account ID, date/i);
+
+    fireEvent.change(screen.getByLabelText('Checkpoint Total Balance'), { target: { value: '50000' } });
+    fireEvent.click(screen.getByRole('button', { name: /Add Checkpoint/i }));
+    await waitFor(() =>
+      expect(onAddCp).toHaveBeenCalledWith({
+        account_id: 'acct_1',
+        as_of_date: '2020-12-31',
+        total_local: 50000,
+      }),
+    );
   });
 
   it('renders Net Worth History (EUR) chart with fallback-scaled snapshots instead of raw USD or zeros', () => {
@@ -150,5 +231,56 @@ describe('buildOverviewChartHistory FX fallback', () => {
       (el) => el.textContent,
     );
     expect(tickTexts.some((t) => t !== null && t !== '0k')).toBe(true);
+  });
+
+  it('clears busy state and drops late response when dataModeResetSeq bumps mid-flight', async () => {
+    let resolveRebuild!: (val: Record<string, unknown>) => void;
+    const onRebuildHistory = vi.fn(
+      () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          resolveRebuild = resolve;
+        }),
+    );
+
+    const bridge = makeBridge();
+    const { rerender } = render(
+      <OverviewTab
+        netWorth={makeNetWorth(1.1)}
+        currency="USD"
+        bridge={bridge}
+        onLoadDemo={vi.fn()}
+        canRebuildHistory
+        onRebuildHistory={onRebuildHistory}
+        dataModeResetSeq={1}
+      />,
+    );
+
+    const rebuildBtn = screen.getByRole('button', { name: /Rebuild History/i });
+    fireEvent.click(rebuildBtn);
+    expect(rebuildBtn).toBeDisabled();
+    expect(rebuildBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Simulate in-place Demo reload (dataModeResetSeq increments while request is still in flight)
+    rerender(
+      <OverviewTab
+        netWorth={makeNetWorth(1.1)}
+        currency="USD"
+        bridge={bridge}
+        onLoadDemo={vi.fn()}
+        canRebuildHistory
+        onRebuildHistory={onRebuildHistory}
+        dataModeResetSeq={2}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: /Rebuild History/i })).not.toBeDisabled();
+
+    // Late-settling response must be dropped without rendering stale notice
+    resolveRebuild({
+      status: 'ok',
+      rebuild_report: { snapshots_written: 99, start_date: '2020-01-31' },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/Rebuilt 99 snapshots/i)).not.toBeInTheDocument();
   });
 });

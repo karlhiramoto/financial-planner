@@ -2464,7 +2464,7 @@ async def test_mark_property_sold_keeps_linked_history_and_can_be_reactivated(tm
     assert sold["property"]["estimated_value"] == pytest.approx(300000.0)
     assert [r["id"] for r in sold["real_estate"]["rentals"]] == ["prop_elm"]
     assert sold["real_estate"]["sold_properties"] == [
-        {"id": "prop_oak", "name": "Demo Oak Rental", "property_role": "managed_rental"}
+        {"id": "prop_oak", "name": "Demo Oak Rental", "property_role": "managed_rental", "disposed_date": None}
     ]
     assert sold["real_estate"]["summary"]["total_mortgage_debt_usd"] == pytest.approx(0.0)
     assert sold["net_worth"]["totals"]["rental_real_estate_net_usd"] == pytest.approx(200000.0)

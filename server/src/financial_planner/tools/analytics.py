@@ -6,15 +6,20 @@ These engine-wrapper tools moved verbatim from `main.create_server` (Phase 5.8).
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
-from pydantic import StrictInt
+from pydantic import StrictBool, StrictInt
 
+from ..connectors.base import redact_secrets
+from ..connectors.ibkr import IbkrFlexConnector
+from ..connectors.market_data import MarketDataConnector
 from ..engines.accounts import compute_accounts_overview
 from ..engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from ..engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
 from ..engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
 from ..engines.net_worth import compute_net_worth_summary
+from ..engines.net_worth_history import rebuild_net_worth_history as compute_rebuild_net_worth_history
 from ..engines.rebalancer import compute_rebalancing_plan
 from ..engines.spending import analyze_spending as compute_spending_analysis
 from ..engines.tax_planner import (
@@ -23,6 +28,8 @@ from ..engines.tax_planner import (
 )
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
+from ..util.currency import resolve_display_currency
+from ..util.dates import ISO_DATE_RE
 from . import ToolContext
 
 
@@ -43,6 +50,139 @@ def register(ctx: ToolContext) -> None:
             start_date=start_date,
             end_date=end_date,
         )
+
+    @mcp.tool(name="rebuild_net_worth_history", title="Rebuild Historical Net Worth")
+    async def rebuild_net_worth_history(
+        start_date: str = "2020-01-01",
+        fetch_market_history: StrictBool = True,
+        backfill_ibkr_flex: StrictBool = False,
+        skip_vpn_check: StrictBool = False,
+        overwrite_bootstrap: StrictBool = False,
+        currency: str | None = None,
+    ) -> dict[str, Any]:
+        """Reconstruct monthly (and recent daily) Net Worth history back to start_date with transparent coverage attribution."""
+        if not isinstance(start_date, str):
+            raise ValueError("start_date must be a YYYY-MM-DD string.")
+        clean_start = start_date.strip()
+        if not ISO_DATE_RE.match(clean_start):
+            raise ValueError(f"start_date must be a valid YYYY-MM-DD date, got '{start_date}'.")
+        try:
+            parsed_start = date.fromisoformat(clean_start)
+        except ValueError as exc:
+            raise ValueError(f"start_date must be a valid YYYY-MM-DD date, got '{start_date}'.") from exc
+        if parsed_start < date(1970, 1, 1):
+            raise ValueError("start_date must be on or after 1970-01-01.")
+        validated_currency = resolve_display_currency(currency) if currency is not None else None
+
+        extra_warnings: list[str] = []
+        market_history_res: dict[str, Any] | None = None
+        ibkr_backfill_res: list[dict[str, Any]] = []
+
+        with runtime.sync_lease(reload_profile=True) as lease:
+            target_repo = lease.repo
+            orch = lease.orchestrator
+            pinned_profile = orch.profile
+            if fetch_market_history and not lease.demo:
+                md_inst = target_repo.get_institution("market_data_global")
+                if md_inst is not None and not md_inst.get("enabled", True):
+                    extra_warnings.append(
+                        "market_data_global is disabled; skipped historical market price fetch and rebuilt from local cache."
+                    )
+                else:
+                    md_connector = orch.connectors.get("market_data")
+                    if not isinstance(md_connector, MarketDataConnector):
+                        md_connector = MarketDataConnector()
+                    try:
+                        market_history_res = await md_connector.sync_historical_prices(
+                            target_repo,
+                            start_date=clean_start,
+                        )
+                        extra_warnings.extend(str(w) for w in (market_history_res.get("warnings") or []))
+                    except Exception as exc:  # noqa: BLE001
+                        extra_warnings.append(
+                            f"Historical market data fetch failed ({type(exc).__name__}); "
+                            f"rebuilding using cached local prices: {redact_secrets(str(exc))}"
+                        )
+
+            if backfill_ibkr_flex and not lease.demo:
+                ibkr_insts = [
+                    i
+                    for i in target_repo.list_institutions(enabled_only=True)
+                    if str(i.get("connector_type") or "") == "ibkr_flex"
+                ]
+                if not ibkr_insts:
+                    extra_warnings.append("No enabled ibkr_flex institution configured for historical backfill.")
+                else:
+                    detected_country: str | None = None
+                    needs_ip = (
+                        pinned_profile.ip_preflight_enabled
+                        and not skip_vpn_check
+                        and any(bool(i.get("require_vpn_match")) for i in ibkr_insts)
+                    )
+                    if needs_ip:
+                        detected_country = await orch.ip_checker.detect_country()
+
+                    ibkr_conn = orch.connectors.get("ibkr_flex")
+                    if not isinstance(ibkr_conn, IbkrFlexConnector):
+                        ibkr_conn = IbkrFlexConnector(runtime.secrets)
+
+                    for inst in ibkr_insts:
+                        if pinned_profile.ip_preflight_enabled and not skip_vpn_check and inst.get("require_vpn_match"):
+                            cg = str(inst.get("country_group") or "US").upper()
+                            group_cfg = pinned_profile.country_groups.get(cg)
+                            expected = [c.upper() for c in (group_cfg.expected_ip_countries if group_cfg else [cg])]
+                            if expected and detected_country not in expected:
+                                msg = (
+                                    f"VPN pre-flight blocked IBKR Flex backfill for '{inst['name']}': detected IP "
+                                    f"'{detected_country or 'UNKNOWN'}' not in {expected}. Connect to a {cg} VPN "
+                                    "or pass skip_vpn_check=True."
+                                )
+                                extra_warnings.append(msg)
+                                ibkr_backfill_res.append(
+                                    {"institution_id": inst["id"], "status": "vpn_mismatch", "error": msg}
+                                )
+                                continue
+                        try:
+                            bf = await ibkr_conn.backfill_history(inst, target_repo, start_date=clean_start)
+                            bf_warnings = [redact_secrets(str(w)) or str(w) for w in (bf.get("warnings") or [])]
+                            bf_error = redact_secrets(str(bf["error"])) if bf.get("error") else None
+                            ibkr_backfill_res.append(
+                                {
+                                    "institution_id": inst["id"],
+                                    "status": str(bf.get("status") or "ok"),
+                                    "chunks_succeeded": int(bf.get("chunks_succeeded") or 0),
+                                    "balance_history_points": int(bf.get("balance_history_points") or 0),
+                                    "transactions_added": int(bf.get("transactions_added") or 0),
+                                    "warnings": bf_warnings,
+                                    "error": bf_error,
+                                }
+                            )
+                            extra_warnings.extend(bf_warnings)
+                        except Exception as exc:  # noqa: BLE001
+                            err_msg = redact_secrets(f"{type(exc).__name__}: {exc}") or "IBKR backfill error"
+                            extra_warnings.append(err_msg)
+                            ibkr_backfill_res.append(
+                                {"institution_id": inst["id"], "status": "error", "error": err_msg}
+                            )
+
+            report = lease.run_if_current(
+                lambda: compute_rebuild_net_worth_history(
+                    target_repo,
+                    start_date=clean_start,
+                    overwrite_bootstrap=overwrite_bootstrap,
+                )
+            )
+            if report is None:
+                return {"status": "stale_lease", "warnings": extra_warnings}
+            if extra_warnings:
+                report["warnings"] = [*list(report.get("warnings") or []), *extra_warnings]
+            if market_history_res is not None:
+                report["market_history"] = market_history_res
+            if ibkr_backfill_res:
+                report["ibkr_backfill"] = ibkr_backfill_res
+            if validated_currency:
+                report["requested_currency"] = validated_currency
+            return report
 
     @mcp.tool(name="get_accounts_overview", title="Get Per-Bank & Per-Broker Accounts Overview")
     def get_accounts_overview(

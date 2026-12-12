@@ -341,7 +341,7 @@ def ingest_document_manifest(
                 effective_mime = mime_type or existing_mime
 
                 is_reparseable_structured = (
-                    suffix in {".csv", ".tsv", ".ofx", ".qfx", ".xlsx"}
+                    suffix in {".csv", ".tsv", ".ofx", ".qfx", ".xlsx", ".xml"}
                     or "spreadsheetml.sheet" in effective_mime
                     or bool(reprocess_needs_review)
                 )
@@ -1053,10 +1053,77 @@ def commit_reviewed_statement(
                 "totals": clean_totals,
                 "committed_count": 1,
             }
+        elif record_type == "balance_checkpoint":
+            raw_items = payload.get("checkpoints")
+            if isinstance(raw_items, list):
+                if not raw_items or len(raw_items) > 100:
+                    raise ValueError("balance_checkpoint 'checkpoints' must be a non-empty list of 1..100 items.")
+                cp_items = raw_items
+            else:
+                cp_items = [payload]
+            committed_count = 0
+            touched_acct_ids: list[str] = []
+            cp_dates: list[str] = []
+            for cp in cp_items:
+                if not isinstance(cp, dict):
+                    raise ValueError("Each checkpoint entry must be a JSON object.")
+                raw_acc_id = cp.get("account_id")
+                if not isinstance(raw_acc_id, str) or not raw_acc_id.strip() or len(raw_acc_id.strip()) > 80:
+                    raise ValueError("balance_checkpoint requires a non-empty 'account_id' (<= 80 chars).")
+                acc_id = raw_acc_id.strip()
+                acc_row = conn.execute("SELECT id, currency FROM accounts WHERE id = ?", (acc_id,)).fetchone()
+                if acc_row is None:
+                    raise ValueError(f"Account '{acc_id}' not found.")
+                as_of = _validate_strict_iso_day(cp.get("as_of_date"), "as_of_date")
+                ccy = _validate_strict_currency(cp.get("currency"), default=str(acc_row["currency"] or "USD"))
+                total_val = _validate_finite_float(
+                    cp.get("total_value_local"),
+                    "total_value_local",
+                    min_value=-MAX_MONETARY_VALUE,
+                )
+                if total_val is None:
+                    raise ValueError("balance_checkpoint requires 'total_value_local'.")
+                cash_val = _validate_finite_float(
+                    cp.get("cash_balance_local"),
+                    "cash_balance_local",
+                    default=0.0,
+                    min_value=-MAX_MONETARY_VALUE,
+                )
+                hold_val = _validate_finite_float(
+                    cp.get("holdings_value_local"),
+                    "holdings_value_local",
+                    default=round(total_val - (cash_val or 0.0), 2),
+                    min_value=-MAX_MONETARY_VALUE,
+                )
+                repo.upsert_account_balance_history(
+                    {
+                        "account_id": acc_id,
+                        "as_of_date": as_of,
+                        "currency": ccy,
+                        "cash_balance_local": cash_val or 0.0,
+                        "holdings_value_local": hold_val or 0.0,
+                        "total_value_local": total_val,
+                        "source": str(cp.get("source") or f"{doc['source_type']}_checkpoint").strip()[:64],
+                        "source_document_id": document_id,
+                    },
+                    conn=conn,
+                )
+                committed_count += 1
+                if acc_id not in touched_acct_ids:
+                    touched_acct_ids.append(acc_id)
+                if as_of:
+                    cp_dates.append(as_of)
+            sanitized_summary = {
+                "record_type": "balance_checkpoint",
+                "account_ids": touched_acct_ids[:25],
+                "earliest_date": min(cp_dates) if cp_dates else None,
+                "latest_date": max(cp_dates) if cp_dates else None,
+                "committed_count": committed_count,
+            }
         else:
             raise ValueError(
                 f"Unsupported record_type '{record_type}'. Expected one of: "
-                "property_cashflow, mortgage_update, property_ledger_entry, holding_snapshot, tax_document_summary."
+                "property_cashflow, mortgage_update, property_ledger_entry, holding_snapshot, tax_document_summary, balance_checkpoint."
             )
 
         repo.update_ingested_document_status(

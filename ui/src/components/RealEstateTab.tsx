@@ -58,6 +58,8 @@ export interface MortgageSummary {
   escrow_includes_tax?: boolean;
   escrow_includes_insurance?: boolean;
   maturity_date: string | null;
+  origination_date?: string | null;
+  original_principal?: number | null;
   balance_as_of?: string | null;
   projected_payoff_date: string | null;
   months_remaining: number | null;
@@ -187,6 +189,9 @@ export interface PrimaryResidenceItem {
   estimated_value_local: number;
   estimated_value_usd: number;
   valuation_as_of?: string | null;
+  acquired_date?: string | null;
+  purchase_price_local?: number | null;
+  disposed_date?: string | null;
   mortgage_balance_usd: number;
   equity_usd: number;
   ltv_pct: number | null;
@@ -226,6 +231,9 @@ export interface RentalPropertyItem {
   annual_insurance?: number;
   monthly_hoa?: number;
   valuation_as_of?: string | null;
+  acquired_date?: string | null;
+  purchase_price_local?: number | null;
+  disposed_date?: string | null;
   country: string;
   currency: string;
   estimated_value_local: number;
@@ -282,7 +290,7 @@ export interface RealEstateSummaryReport {
   portals?: PropertyPortalItem[];
   primary_residences: PrimaryResidenceItem[];
   rentals: RentalPropertyItem[];
-  sold_properties?: Array<{ id: string; name: string; property_role: string }>;
+  sold_properties?: Array<{ id: string; name: string; property_role: string; disposed_date?: string | null }>;
   portfolio_annual_history?: PortfolioAnnualHistoryRow[];
   warnings: string[];
   advisory_disclaimer: string;
@@ -308,6 +316,8 @@ interface PropertyFormState {
   currency: string;
   estimated_value: string;
   valuation_as_of: string;
+  acquired_date: string;
+  purchase_price_local: string;
   property_manager: string;
   pm_portal_id: string;
   hoa_portal_id: string;
@@ -352,6 +362,8 @@ interface MortgageFormState {
   escrow_includes_tax: boolean;
   escrow_includes_insurance: boolean;
   maturity_date: string;
+  origination_date: string;
+  original_principal: string;
   balance_as_of: string;
 }
 
@@ -471,6 +483,8 @@ function makeEmptyPropertyForm(): PropertyFormState {
     currency: 'USD',
     estimated_value: '',
     valuation_as_of: '',
+    acquired_date: '',
+    purchase_price_local: '',
     property_manager: '',
     pm_portal_id: '',
     hoa_portal_id: '',
@@ -519,6 +533,8 @@ function makeEmptyMortgageForm(propertyId: string, defaultCurrency: string): Mor
     escrow_includes_tax: true,
     escrow_includes_insurance: true,
     maturity_date: '',
+    origination_date: '',
+    original_principal: '',
     balance_as_of: '',
   };
 }
@@ -701,7 +717,10 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
       return prev;
     });
     setActionError((prev) => (prev?.source === 'period' ? null : prev));
+    setSoldSaleDates({});
   }, [realEstate]);
+
+  const [soldSaleDates, setSoldSaleDates] = useState<Record<string, string>>({});
 
   // Close open edit forms and delete confirmations if editing capability is disabled
   useEffect(() => {
@@ -930,6 +949,11 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
       currency: prop.currency || 'USD',
       estimated_value: prop.estimated_value_local ? String(prop.estimated_value_local) : '',
       valuation_as_of: prop.valuation_as_of || '',
+      acquired_date: prop.acquired_date || '',
+      purchase_price_local:
+        prop.purchase_price_local !== null && prop.purchase_price_local !== undefined
+          ? String(prop.purchase_price_local)
+          : '',
       property_manager: r?.property_manager && r.property_manager !== 'self' ? r.property_manager : '',
       pm_portal_id: r?.pm_portal_id || '',
       hoa_portal_id: prop.hoa_portal_id || '',
@@ -989,6 +1013,11 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
       escrow_includes_tax: m.escrow_includes_tax ?? true,
       escrow_includes_insurance: m.escrow_includes_insurance ?? true,
       maturity_date: m.maturity_date || '',
+      origination_date: m.origination_date || '',
+      original_principal:
+        m.original_principal !== null && m.original_principal !== undefined
+          ? String(m.original_principal)
+          : '',
       balance_as_of: m.balance_as_of || '',
     });
   };
@@ -1018,11 +1047,12 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
       return;
     }
     const estVal = parseValidatedNumber(propertyForm.estimated_value, 'Estimated Value');
+    const purchPrice = parseValidatedNumber(propertyForm.purchase_price_local, 'Purchase Price');
     const rentTgt = parseValidatedNumber(propertyForm.monthly_rent_target, 'Monthly Rent Target');
     const annTax = parseValidatedNumber(propertyForm.annual_property_tax, 'Annual Property Tax');
     const annIns = parseValidatedNumber(propertyForm.annual_insurance, 'Annual Insurance');
     const moHoa = parseValidatedNumber(propertyForm.monthly_hoa, 'Monthly HOA Estimate');
-    const firstNumErr = estVal.error || rentTgt.error || annTax.error || annIns.error || moHoa.error;
+    const firstNumErr = estVal.error || purchPrice.error || rentTgt.error || annTax.error || annIns.error || moHoa.error;
     if (firstNumErr) {
       setActionError({ source: 'action', message: firstNumErr });
       return;
@@ -1046,6 +1076,8 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
         currency: cleanCcy,
         estimated_value: estVal.value ?? 0,
         valuation_as_of: propertyForm.valuation_as_of.trim() || null,
+        acquired_date: propertyForm.acquired_date.trim() || null,
+        purchase_price_local: purchPrice.value,
         property_manager: isPrimary ? null : propertyForm.property_manager.trim() || null,
         pm_portal_id: isPrimary ? null : propertyForm.pm_portal_id || null,
         hoa_portal_id: propertyForm.hoa_portal_id || null,
@@ -1141,7 +1173,8 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
     const moPi = parseValidatedNumber(mortgageForm.monthly_pi, 'Monthly P&I', { required: true });
     const moEsc = parseValidatedNumber(mortgageForm.monthly_escrow, 'Monthly Escrow');
     const escBal = parseValidatedNumber(mortgageForm.escrow_balance, 'Escrow Balance', { min: -1e12 });
-    const firstErr = prinBal.error || apr.error || moPi.error || moEsc.error || escBal.error;
+    const origPrin = parseValidatedNumber(mortgageForm.original_principal, 'Original Principal');
+    const firstErr = prinBal.error || apr.error || moPi.error || moEsc.error || escBal.error || origPrin.error;
     if (firstErr) {
       setActionError({ source: 'action', message: firstErr });
       return;
@@ -1171,6 +1204,8 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
         escrow_includes_tax: mortgageForm.escrow_includes_tax,
         escrow_includes_insurance: mortgageForm.escrow_includes_insurance,
         maturity_date: mortgageForm.maturity_date.trim() || null,
+        origination_date: mortgageForm.origination_date.trim() || null,
+        original_principal: origPrin.value,
         balance_as_of: mortgageForm.balance_as_of.trim() || null,
       };
       await runMutation('app_upsert_mortgage', { payload });
@@ -1273,6 +1308,47 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
         setActionError({
           source: 'action',
           message: `Could not ${sold ? `mark '${prop.name}' as sold` : `reactivate '${prop.name}'`}: ${errMsg(err)}`,
+        });
+      }
+    } finally {
+      busySaveRef.current = false;
+      if (mountedRef.current) setBusySave(false);
+    }
+  };
+
+  const handleSaveSoldSaleDate = async (prop: { id: string | number; name: string; disposed_date?: string | null }) => {
+    if (busySaveRef.current || busyPeriodRef.current) return;
+    const pid = String(prop.id);
+    const rawDate = (soldSaleDates[pid] ?? prop.disposed_date ?? '').trim();
+    if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      setActionError({ source: 'action', message: 'Sale date must be in YYYY-MM-DD format.' });
+      return;
+    }
+    busySaveRef.current = true;
+    setBusySave(true);
+    setActionError(null);
+    setStatusMessage(null);
+    try {
+      await runMutation('app_upsert_property', {
+        payload: { id: pid, disposed_date: rawDate || null },
+      });
+      if (!mountedRef.current) return;
+      setSoldSaleDates((prev) => {
+        if (!(pid in prev)) return prev;
+        const next = { ...prev };
+        delete next[pid];
+        return next;
+      });
+      setStatusMessage(
+        rawDate
+          ? `Saved sale date (${rawDate}) for '${prop.name}'.`
+          : `Cleared sale date for '${prop.name}'.`,
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        setActionError({
+          source: 'action',
+          message: `Could not update sale date for '${prop.name}': ${errMsg(err)}`,
         });
       }
     } finally {
@@ -1619,6 +1695,29 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
             />
           </label>
           <label style={FIELD_LABEL_STYLE}>
+            <span>Origination Date</span>
+            <input
+              aria-label="Origination Date"
+              type="date"
+              className="fp-input"
+              value={mortgageForm.origination_date}
+              onChange={(e) => setMortgageForm({ ...mortgageForm, origination_date: e.target.value })}
+            />
+          </label>
+          <label style={FIELD_LABEL_STYLE}>
+            <span>Original Principal</span>
+            <input
+              aria-label="Original Principal"
+              type="number"
+              step="0.01"
+              min="0"
+              className="fp-input"
+              placeholder="Optional"
+              value={mortgageForm.original_principal}
+              onChange={(e) => setMortgageForm({ ...mortgageForm, original_principal: e.target.value })}
+            />
+          </label>
+          <label style={FIELD_LABEL_STYLE}>
             <span>Balance As Of</span>
             <input
               aria-label="Balance As Of Date"
@@ -1860,6 +1959,29 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                 className="fp-input"
                 value={propertyForm.valuation_as_of}
                 onChange={(e) => setPropertyForm({ ...propertyForm, valuation_as_of: e.target.value })}
+              />
+            </label>
+            <label style={FIELD_LABEL_STYLE}>
+              <span>Acquisition Date</span>
+              <input
+                aria-label="Acquisition Date"
+                type="date"
+                className="fp-input"
+                value={propertyForm.acquired_date}
+                onChange={(e) => setPropertyForm({ ...propertyForm, acquired_date: e.target.value })}
+              />
+            </label>
+            <label style={FIELD_LABEL_STYLE}>
+              <span>Purchase Price</span>
+              <input
+                aria-label="Purchase Price"
+                type="number"
+                step="0.01"
+                min="0"
+                className="fp-input"
+                placeholder="Optional"
+                value={propertyForm.purchase_price_local}
+                onChange={(e) => setPropertyForm({ ...propertyForm, purchase_price_local: e.target.value })}
               />
             </label>
             {propertyForm.property_role !== 'primary_residence' && (
@@ -3336,22 +3458,48 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
               Not counted in Net Worth or rental analytics. Linked rental cash flows stay out of personal spending.
             </span>
           </div>
-          {soldProperties.map((p) => (
-            <div key={p.id} className="fp-controls" style={{ flexWrap: 'wrap' }}>
-              <strong>{p.name}</strong>
-              {canEdit && (
-                <button
-                  type="button"
-                  className="fp-btn fp-btn--xs"
-                  disabled={busyAny}
-                  aria-label={`Reactivate ${p.name}`}
-                  onClick={() => void handleSetPropertySold(p, false)}
-                >
-                  <RefreshCw size={10} aria-hidden="true" /> Reactivate
-                </button>
-              )}
-            </div>
-          ))}
+          {soldProperties.map((p) => {
+            const saleVal = soldSaleDates[p.id] ?? (p.disposed_date ?? '');
+            return (
+              <div key={p.id} className="fp-controls" style={{ flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                <strong>{p.name}</strong>
+                {p.disposed_date && <span className="fp-kpi-sub">Sold {p.disposed_date}</span>}
+                {canEdit && (
+                  <>
+                    <label className="fp-kpi-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      Sale Date
+                      <input
+                        type="date"
+                        className="fp-input fp-input--compact"
+                        aria-label={`Sale date for ${p.name}`}
+                        value={saleVal}
+                        disabled={busyAny}
+                        onChange={(e) => setSoldSaleDates((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="fp-btn fp-btn--xs"
+                      disabled={busyAny}
+                      aria-label={`Save sale date for ${p.name}`}
+                      onClick={() => void handleSaveSoldSaleDate(p)}
+                    >
+                      Save Date
+                    </button>
+                    <button
+                      type="button"
+                      className="fp-btn fp-btn--xs"
+                      disabled={busyAny}
+                      aria-label={`Reactivate ${p.name}`}
+                      onClick={() => void handleSetPropertySold(p, false)}
+                    >
+                      <RefreshCw size={10} aria-hidden="true" /> Reactivate
+                    </button>
+                  </>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

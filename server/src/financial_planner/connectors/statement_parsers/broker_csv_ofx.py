@@ -2019,6 +2019,7 @@ def parse_broker_or_bank_csv(
         ccy_col = _first_header(headers, ("currency", "divisa", "moneda"))
         acct_col = _first_header(headers, ("account", "account_id", "account number", "cuenta"))
         acct_type_col = _first_header(headers, ("account type",))
+        tx_qty_col = _first_header(headers, ("quantity", "qty", "shares", "units", "cantidad"))
         default_ccy = "EUR" if eu_locale else "USD"
         is_troweprice_tx = is_troweprice_tx_headers(headers_lower) or (
             not is_schwab_file and ("trowe" in path.name.lower() or "t_rowe" in path.name.lower())
@@ -2139,6 +2140,9 @@ def parse_broker_or_bank_csv(
             ext_id = hashlib.sha256(
                 f"broker_csv:{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{sig[3]}:{sig[4]}:{occ}".encode("utf-8")
             ).hexdigest()[:24]
+            raw_tx_qty = parse_number(row.get(tx_qty_col), eu_locale=eu_locale) if tx_qty_col else None
+            tx_qty = abs(raw_tx_qty) if (raw_tx_qty is not None and abs(raw_tx_qty) > 1e-9) else None
+            norm_tx_sym = normalize_ticker_for_yahoo(sym) if sym else None
             repo.upsert_transaction(
                 {
                     "account_id": acc_id,
@@ -2152,6 +2156,8 @@ def parse_broker_or_bank_csv(
                     "description": full_desc,
                     "category": category,
                     "tx_type": tx_type,
+                    "normalized_ticker": norm_tx_sym,
+                    "quantity": tx_qty,
                     "source": "csv_statement",
                     "source_document_id": document_id,
                 },

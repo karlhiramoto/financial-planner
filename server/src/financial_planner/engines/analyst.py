@@ -12,6 +12,7 @@ Implements exact mathematical formulas from `design/04-financial-engines.md#2`:
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from bisect import bisect_right
@@ -741,16 +742,55 @@ def analyze_portfolio_performance(
         window_snaps = raw_snaps[-2:]
 
     dates = [str(s["as_of_date"]) for s in window_snaps]
+    # Load per-account broker valuation maps from raw net_worth_snapshots.coverage_json for same-store returns.
+    # For an unpersisted synthetic today row, synthesize live per-account broker values so same-store holds on the final step.
+    raw_db_snaps_by_date = {str(r["as_of_date"]): r for r in repo.list_net_worth_snapshots()}
+    live_today_str = str(nw.get("as_of_date") or "")[:10]
+    live_broker_map: dict[str, float] | None = None
+    if live_today_str and live_today_str not in raw_db_snaps_by_date:
+        live_broker_map = {}
+        live_holdings_by_acct: dict[str, float] = {}
+        for h in repo.list_latest_holdings(primary_only=True):
+            aid = str(h["account_id"])
+            live_holdings_by_acct[aid] = live_holdings_by_acct.get(aid, 0.0) + float(h.get("market_value_usd") or 0.0)
+        for acc in repo.list_accounts(active_only=True):
+            if not (acc["include_in_net_worth"] and acc["is_dedup_primary"]):
+                continue
+            if str(acc.get("account_type") or "").strip().lower() not in BROKER_ACCOUNT_TYPES:
+                continue
+            aid = str(acc["id"])
+            cash_u, _ = repo.convert_to_usd(float(acc.get("balance_local") or 0.0), str(acc.get("currency") or "USD"))
+            live_broker_map[aid] = round(live_holdings_by_acct.get(aid, 0.0) + cash_u, 2)
+
+    acct_maps_by_idx: list[dict[str, float] | None] = []
+    snap_fx_by_idx: list[float] = []
     port_values: list[float] = []
     for s in window_snaps:
+        dt_s = str(s["as_of_date"])
         v_usd = float(s["brokers_usd"])
-        if display_ccy == "EUR":
-            s_fx = float(s.get("fx_usd_per_eur") or 0.0)
-            if s_fx <= 0.0:
-                s_fx = _lookup_nearest_fx(fx_dates, fx_vals, str(s["as_of_date"]), fx_rate)
-            port_values.append(v_usd / s_fx)
-        else:
-            port_values.append(v_usd)
+        s_fx = float(s.get("fx_usd_per_eur") or 0.0)
+        if s_fx <= 0.0:
+            s_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, fx_rate)
+        snap_fx_by_idx.append(s_fx)
+        port_values.append((v_usd / s_fx) if display_ccy == "EUR" else v_usd)
+
+        acct_map: dict[str, float] | None = None
+        db_row = raw_db_snaps_by_date.get(dt_s)
+        raw_cov = db_row.get("coverage_json") if db_row else None
+        if isinstance(raw_cov, str) and raw_cov.strip():
+            try:
+                parsed_cov = json.loads(raw_cov)
+                if isinstance(parsed_cov, dict) and isinstance(parsed_cov.get("broker_values_by_account_usd"), dict):
+                    acct_map = {
+                        str(k): float(v)
+                        for k, v in parsed_cov["broker_values_by_account_usd"].items()
+                        if math.isfinite(float(v))
+                    }
+            except (json.JSONDecodeError, TypeError, ValueError):
+                acct_map = None
+        elif db_row is None and dt_s == live_today_str and live_broker_map is not None:
+            acct_map = live_broker_map
+        acct_maps_by_idx.append(acct_map)
 
     # 3. Gather external brokerage deposits/withdrawals inside [dates[0], dates[-1]]
     broker_account_ids = [
@@ -772,7 +812,7 @@ def analyze_portfolio_performance(
 
     # Convert external cashflows into display_currency (+ = contribution into portfolio, - = withdrawal)
     # Use native local amount when transaction currency already matches display_currency, else historical FX!
-    dated_cfs: list[tuple[date, float]] = []
+    dated_cfs: list[tuple[date, float, str]] = []
     for tx in ext_txs:
         tx_dt = _to_date(tx["booking_date"])
         if tx_dt <= _to_date(dates[0]) or tx_dt > _to_date(dates[-1]):
@@ -798,24 +838,54 @@ def analyze_portfolio_performance(
             amt_val = -amt_val
         elif tx["tx_type"] == "deposit" and amt_val < 0:
             amt_val = abs(amt_val)
-        dated_cfs.append((tx_dt, amt_val))
+        dated_cfs.append((tx_dt, amt_val, str(tx["account_id"])))
 
     # 4. Build Modified Dietz sub-period returns & consistent TWR wealth index (single source of truth)
     aligned_port_returns: list[float | None] = []
     port_wealth: list[float] = [10000.0]
     twr_growth = 1.0
     valid_return_periods = 0
+    used_same_store = False
+    # Contributions (+) and withdrawals (-) as the investor sees them, including accounts entering/leaving coverage
+    investor_cfs: list[tuple[date, float]] = []
 
     for i in range(1, len(dates)):
         d_prev = _to_date(dates[i - 1])
         d_curr = _to_date(dates[i])
         span = max(1, (d_curr - d_prev).days)
-        period_cfs = [(d, cf) for d, cf in dated_cfs if d_prev < d <= d_curr]
+
+        prev_map = acct_maps_by_idx[i - 1]
+        curr_map = acct_maps_by_idx[i]
+        common_accts: set[str] | None = None
+        if prev_map is not None and curr_map is not None and set(prev_map.keys()) != set(curr_map.keys()):
+            shared = set(prev_map.keys()) & set(curr_map.keys())
+            used_same_store = True
+            entered_usd = sum(v for a, v in curr_map.items() if a not in shared)
+            left_usd = sum(v for a, v in prev_map.items() if a not in shared)
+            investor_cfs.append((d_curr, (entered_usd / snap_fx_by_idx[i]) if display_ccy == "EUR" else entered_usd))
+            investor_cfs.append((d_prev, -((left_usd / snap_fx_by_idx[i - 1]) if display_ccy == "EUR" else left_usd)))
+            if not shared:
+                # Zero overlapping broker accounts across this coverage transition -> skip sub-period cleanly
+                aligned_port_returns.append(None)
+                port_wealth.append(port_wealth[-1])
+                continue
+            common_accts = shared
+
+        if common_accts is not None and prev_map is not None and curr_map is not None:
+            v_start_usd = sum(prev_map[a] for a in common_accts)
+            v_end_usd = sum(curr_map[a] for a in common_accts)
+            v_start = (v_start_usd / snap_fx_by_idx[i - 1]) if display_ccy == "EUR" else v_start_usd
+            v_end = (v_end_usd / snap_fx_by_idx[i]) if display_ccy == "EUR" else v_end_usd
+            period_cfs = [(d, cf) for d, cf, aid in dated_cfs if d_prev < d <= d_curr and aid in common_accts]
+        else:
+            v_start = port_values[i - 1]
+            v_end = port_values[i]
+            period_cfs = [(d, cf) for d, cf, _ in dated_cfs if d_prev < d <= d_curr]
+
+        investor_cfs.extend(period_cfs)
         net_cf = sum(cf for _, cf in period_cfs)
         weighted_cf = sum(((d_curr - d).days / float(span)) * cf for d, cf in period_cfs)
 
-        v_start = port_values[i - 1]
-        v_end = port_values[i]
         denom = v_start + weighted_cf
         if denom > 0.0:
             r_i = max(-1.0, (v_end - v_start - net_cf) / denom)
@@ -827,6 +897,12 @@ def analyze_portfolio_performance(
             # Preserve 1:1 index alignment with `dates[1:]` while excluding invalid period from ratios
             aligned_port_returns.append(None)
             port_wealth.append(port_wealth[-1])
+
+    if used_same_store:
+        warnings.append(
+            "Same-store sub-period returns were applied across partial-coverage reconstructed months "
+            "so newly entering broker accounts do not distort TWR or risk metrics."
+        )
 
     port_returns: list[float] = [r for r in aligned_port_returns if r is not None]
 
@@ -843,8 +919,9 @@ def analyze_portfolio_performance(
 
     # XIRR investor cashflows: initial value as outflow (-V0), deposits as outflow (-cf), ending value as inflow (+Vn)
     xirr_cfs: list[tuple[date, float]] = [(_to_date(dates[0]), -port_values[0])]
-    for d, cf in dated_cfs:
-        xirr_cfs.append((d, -cf))
+    for d, cf in investor_cfs:
+        if cf != 0.0:
+            xirr_cfs.append((d, -cf))
     xirr_cfs.append((_to_date(dates[-1]), port_values[-1]))
     xirr = compute_xirr(xirr_cfs)
 

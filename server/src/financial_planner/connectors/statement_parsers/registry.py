@@ -12,6 +12,7 @@ from .appfolio_pdf import parse_appfolio_owner_pdf
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
 from .clicktrade_xlsx import parse_clicktrade_xlsx
 from .guideline import parse_guideline_csv, parse_guideline_statement_pdf
+from .ibkr_statement import parse_ibkr_activity_csv, parse_ibkr_flex_xml_file
 from .mortgage_tax_pdf import parse_mortgage_or_tax_pdf
 from .property_statements import (
     parse_hoa_statement_csv,
@@ -242,6 +243,26 @@ def dispatch_statement_parser(
             conn=conn,
         )
 
+    # 2.5. IBKR Flex Query XML statements
+    is_xml = suffix == ".xml" or "xml" in mime_l
+    if not is_xml:
+        try:
+            head_xml = _read_header_bytes(path, 512).decode("utf-8", errors="ignore")
+            if "<FlexQueryResponse" in head_xml or "<FlexStatement" in head_xml:
+                is_xml = True
+        except OSError:
+            pass
+    if is_xml:
+        ibkr_xml_res = parse_ibkr_flex_xml_file(
+            path,
+            repo,
+            document_id=document_id,
+            fx_usd_per_eur=fx_usd_per_eur,
+            conn=conn,
+        )
+        if ibkr_xml_res is not None:
+            return ibkr_xml_res
+
     # 3. Specialized Real Estate CSVs (Mortgage Payment History, PM Owner Statements, HOA Ledgers)
     #    followed by Brokerage / Bank CSV/TSV statements
     if suffix in TEXT_STATEMENT_EXTENSIONS or "csv" in mime_l or "tab-separated" in mime_l:
@@ -285,6 +306,13 @@ def dispatch_statement_parser(
             )
         if hint == "auto":
             for re_csv_fn in (
+                lambda: parse_ibkr_activity_csv(
+                    path,
+                    repo,
+                    document_id=document_id,
+                    fx_usd_per_eur=fx_usd_per_eur,
+                    conn=conn,
+                ),
                 lambda: parse_mortgage_payment_csv(
                     path,
                     repo,

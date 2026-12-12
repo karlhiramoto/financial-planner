@@ -519,7 +519,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(backupSection).toContainText('e2e_snap.zip');
     await backupSection.getByRole('button', { name: 'Inspect' }).first().click();
     const preview = backupSection.getByLabel('Backup Inspection Preview');
-    await expect(preview).toContainText('Schema v6 (Current)');
+    await expect(preview).toContainText('Schema v7 (Current)');
     await expect(preview).toContainText('Keys Required on This Computer');
     // Execute connections_only import round-trip inside Demo Mode
     await preview.getByLabel('Import Mode').selectOption('connections_only');

@@ -8,7 +8,7 @@ Supports:
    and profile preferences without overwriting existing local accounts/holdings/transactions.
 3. Legacy Raw SQLite `.db` / `.sqlite` / `.sqlite3` Import: Safely inspects, rejects hostile
    triggers/views/unknown tables, validates SSRF/portal URLs, and auto-upgrades schemas
-   (`v0`/`v1`/`v2`/`v3`/`v4`/`v5` -> `v6`).
+   (`v0`/`v1`/`v2`/`v3`/`v4`/`v5`/`v6` -> `v7`).
 4. Live Required Keys Setup Checklist: Evaluates every configured/imported connection against
    the target machine's OS Keyring with exact `secret_id:field`, portability notes, and UI
    action hints (`Pre-fill Keyring`, `Authorize SCA`, `Authorize OAuth`, `Connect Plaid`).
@@ -2507,7 +2507,7 @@ def _sync_raw_db_allocation_targets_to_profile(
 
 
 def _stage_and_migrate_db(staged_db_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
-    """Validate, migrate (`v0`/`v1`->`v6`), scrub legacy `session_id`, and verify integrity on a staged DB."""
+    """Validate, migrate (`v0`..`v6`->`v7`), scrub legacy `session_id`, and verify integrity on a staged DB."""
     pre_info = inspect_sqlite_database(staged_db_path)
     if pre_info["needs_app_upgrade"]:
         raise UnsupportedSchemaVersionError(int(pre_info["detected_schema_version"]), CURRENT_SCHEMA_VERSION)
