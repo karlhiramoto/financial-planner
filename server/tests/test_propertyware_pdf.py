@@ -1,0 +1,288 @@
+"""Tests for the native Propertyware Owner Statement PDF parser (`propertyware_pdf.py`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from financial_planner.connectors.statement_parsers.appfolio_pdf import persist_parsed_owner_summary
+from financial_planner.connectors.statement_parsers.propertyware_pdf import parse_propertyware_owner_text
+from financial_planner.db.repository import LedgerRepository
+
+SINGLE_PROPERTY_PW_TEXT = """\
+Acme Property Management
+P O Box 100
+Dallas, TX 75201
+Jane Doe OWNER STATEMENT
+123 Main St
+01/01/2026 - 01/31/2026
+Austin, TX 78701 United States
+Portfolio Summary
+Previous Balance $ 100.00
+Income
+General $ 0.00
+100 Maple Street $ 2,000.00
+Total Income $ 2,000.00
+Expense
+General $ 0.00
+100 Maple Street $ 450.00
+Total Expense $ 450.00
+Other Income
+General $ 0.00
+100 Maple Street $ 0.00
+Total Other Income $ 0.00
+Other Expense
+General $ 0.00
+100 Maple Street $ 0.00
+GGeenneerraatteedd 0022//0033//22002266,, 1100::0000 AAMM PPaaggee 11
+Total Other Expense $ 0.00
+Owner Contributions $ 50.00
+Owner Draws $ -1,500.00
+Ending Balance $ 200.00
+Income And Expenses: 100 Maple Street
+Income
+Type Description Comments Date
+Rent Tenant A 01/01/2026 $ 2,000.00
+Total Income $ 2,000.00
+Expense
+Type Description Comments Date
+Management Fees 01/20/2026 $ 200.00
+Repairs-Maintenance Plumbing fix 01/15/2026 $ 150.00
+Insurance:Insurance Admin Fee
+Bank Transfer 01/06/2026 $ 100.00
+Total Expense $ 450.00
+Net Operating Income $ 1,550.00
+Other Income
+No Items
+Total Other Income $ 0.00
+Other Expense
+No Items
+Total Other Expense $ 0.00
+Total Net Income $ 1,550.00
+"""
+
+MULTI_PROPERTY_PW_TEXT = """\
+Acme Property Management
+Jane Doe OWNER STATEMENT
+10/01/2026 - 10/31/2026
+Portfolio Summary
+Previous Balance $ 500.00
+Income
+General $ 0.00
+100 Maple Street $ 2,450.00
+200 Oak Avenue $ 1,550.00
+Total Income $ 4,000.00
+Expense
+General $ 0.00
+100 Maple Street $ 810.00
+200 Oak Avenue $ -122.50
+Total Expense $ 687.50
+Other Income
+Total Other Income $ 0.00
+Other Expense
+Total Other Expense $ 0.00
+Owner Contributions $ 0.00
+Owner Draws $ -3,000.00
+Ending Balance $ 812.50
+Income And Expenses: 100 Maple Street
+Income
+Type Description Comments Date
+Move Out Repairs - Resident(s) 10/27/2026 $ 1,840.00
+Security Deposit Forfeit 10/27/2026 $ 610.00
+Total Income $ 2,450.00
+Expense
+Type Description Comments Date
+Security Deposit Tenant A - Security Deposit Refund
+10/27/2026 $ 610.00
+Refund
+Repairs-Move Out Rekey locks 10/10/2026 $ 200.00
+Total Expense $ 810.00
+Net Operating Income $ 1,640.00
+Other Income
+Total Other Income $ 0.00
+Other Expense
+Total Other Expense $ 0.00
+GGeenneerraatteedd 1111//0033//22002266,, 33::5555 PPMM PPaaggee 33
+Total Net Income $ 1,640.00
+Income And Expenses: 200 Oak Avenue
+Income
+Type Description Comments Date
+Rent Tenant B 10/01/2026 $ 1,550.00
+Total Income $ 1,550.00
+Expense
+Type Description Comments Date
+Management Fee Reduction of Mgmt Fee
+Jane Doe 10/05/2026 $ -200.00
+Credits Credit
+Management Fees 10/21/2026 $ 77.50
+Total Expense $ -122.50
+Net Operating Income $ 1,672.50
+Other Income
+Total Other Income $ 0.00
+Other Expense
+Total Other Expense $ 0.00
+Total Net Income $ 1,672.50
+"""
+
+
+def test_propertyware_single_property_monthly_statement_and_checksum() -> None:
+    """Single-property Propertyware statement parses line items and verifies Golden Vector #5."""
+    parsed = parse_propertyware_owner_text(
+        SINGLE_PROPERTY_PW_TEXT,
+        filename="Owner_Statement__01_01_2026_-_01_31_2026_.pdf",
+        parser_hint="propertyware_pdf",
+    )
+    assert parsed is not None
+    parser_name, summary = parsed
+    assert parser_name == "propertyware_pdf"
+    assert summary["month"] == "2026-01"
+    assert summary["property_name"] == "100 Maple Street"
+    assert summary["gross_rent"] == 2000.00
+    assert summary["management_fee"] == 200.00
+    assert summary["repairs_maintenance"] == 150.00
+    assert summary["taxes_insurance_hoa"] == 100.00
+    assert summary["utilities_other"] == 0.00
+    assert summary["noi"] == 1550.00
+    assert summary["beginning_reserve"] == 100.00
+    assert summary["owner_contribution"] == 50.00
+    assert summary["owner_draw"] == 1500.00
+    assert summary["ending_reserve"] == 200.00
+    assert summary["checksum_verified"] is True
+    assert summary["warnings"] == []
+
+
+def test_propertyware_multi_property_wrapped_prefix_and_negative_credit(tmp_path: Path) -> None:
+    """Consolidated 2-property statement splits sections, handles dateless-prefix lines & negative credits, and persists."""
+    parsed = parse_propertyware_owner_text(
+        MULTI_PROPERTY_PW_TEXT,
+        filename="Owner_Statement__10_01_2026_-_10_31_2026_.pdf",
+        parser_hint="propertyware_pdf",
+    )
+    assert parsed is not None
+    _, summary = parsed
+    assert summary["multi_property"] is True
+    assert summary["sections_count"] == 2
+    assert summary["month"] == "2026-10"
+    assert summary["checksum_verified"] is True
+    assert summary["warnings"] == []
+
+    s1, s2 = summary["sections"]
+    assert s1["property_name"] == "100 Maple Street"
+    assert s1["gross_rent"] == 2450.00
+    assert s1["repairs_maintenance"] == 200.00
+    assert s1["utilities_other"] == 610.00
+    assert s1["noi"] == 1640.00
+
+    assert s2["property_name"] == "200 Oak Avenue"
+    assert s2["gross_rent"] == 1550.00
+    assert s2["management_fee"] == -122.50
+    assert s2["noi"] == 1672.50
+
+    repo = LedgerRepository(tmp_path / "ledger.db")
+    with repo.connect() as conn:
+        conn.execute(
+            "INSERT INTO property_portals (id, name, portal_kind, platform, portal_url, country_group, parser_hint) "
+            "VALUES ('pw_portal', 'Propertyware Test', 'property_manager', 'propertyware', 'https://example.test/pw', 'US', 'propertyware_pdf')"
+        )
+        conn.execute(
+            "INSERT INTO properties (id, name, property_role, country, currency, estimated_value, pm_portal_id, statement_match_aliases_json) "
+            "VALUES ('prop_maple', '100 Maple Street', 'managed_rental', 'US', 'USD', 200000, 'pw_portal', '[\"100 Maple Street\"]')"
+        )
+        conn.execute(
+            "INSERT INTO properties (id, name, property_role, country, currency, estimated_value, pm_portal_id, statement_match_aliases_json) "
+            "VALUES ('prop_oak', '200 Oak Avenue', 'managed_rental', 'US', 'USD', 180000, 'pw_portal', '[\"200 Oak Avenue\"]')"
+        )
+        conn.execute(
+            "INSERT INTO ingested_documents (source_type, filename, file_hash_sha256, status, ingested_at) "
+            "VALUES ('browser_download', 'Owner_Statement__10_01_2026_-_10_31_2026_.pdf', 'abc123', 'parsed', '2026-12-12T11:00:00Z')"
+        )
+        doc_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+        persisted = persist_parsed_owner_summary(
+            conn,
+            summary=summary,
+            source_tag="propertyware_pdf",
+            document_id=doc_id,
+            full_text=MULTI_PROPERTY_PW_TEXT,
+            portal_id="pw_portal",
+        )
+        assert persisted["persisted_to_cashflows"] is True
+        assert persisted["matched_property_ids"] == ["prop_maple", "prop_oak"]
+        rows = conn.execute(
+            "SELECT property_id, month, gross_rent, management_fee, repairs_maintenance, utilities_other, checksum_verified "
+            "FROM property_cashflows ORDER BY property_id"
+        ).fetchall()
+        assert len(rows) == 2
+        assert (rows[0]["property_id"], rows[0]["month"], rows[0]["gross_rent"], rows[0]["utilities_other"]) == (
+            "prop_maple",
+            "2026-10",
+            2450.0,
+            610.0,
+        )
+        assert (rows[1]["property_id"], rows[1]["month"], rows[1]["gross_rent"], rows[1]["management_fee"]) == (
+            "prop_oak",
+            "2026-10",
+            1550.0,
+            -122.5,
+        )
+
+
+def test_propertyware_rejects_annual_statement_and_ytd_report() -> None:
+    """Annual Owner Statements and YTD Cash Flow reports must return None instead of corrupting a single month."""
+    annual_text = SINGLE_PROPERTY_PW_TEXT.replace("01/01/2026 - 01/31/2026", "01/01/2024 - 12/31/2024").replace(
+        "Plumbing fix", "Inspection - Feb 2024"
+    )
+    assert (
+        parse_propertyware_owner_text(
+            annual_text,
+            filename="Owner_Statement__01_01_2024_-_12_31_2024_.pdf",
+            parser_hint="propertyware_pdf",
+        )
+        is None
+    )
+
+    ytd_report = "Cash Flow Detail Report - YTD\nReport Period: 01/01/2026 - 12/31/2026\nTotal Income $42,000.00"
+    assert (
+        parse_propertyware_owner_text(
+            ytd_report,
+            filename="Cash_Flow_Detail_Report_-_YTD.pdf",
+            parser_hint="propertyware_pdf",
+        )
+        is None
+    )
+
+
+def test_propertyware_flags_checksum_mismatch_warning() -> None:
+    """Portfolio reserve balance mismatch > $0.05 sets checksum_verified=False with a warning."""
+    broken = SINGLE_PROPERTY_PW_TEXT.replace("Ending Balance $ 200.00", "Ending Balance $ 999.00")
+    parsed = parse_propertyware_owner_text(broken, filename="Owner_Statement.pdf", parser_hint="propertyware_pdf")
+    assert parsed is not None
+    _, summary = parsed
+    assert summary["checksum_verified"] is False
+    assert any("checksum mismatch" in w.lower() for w in summary["warnings"])
+
+
+def test_propertyware_auto_hint_white_labeled_and_negative_isolation() -> None:
+    """`parser_hint='auto'` accepts white-labeled Propertyware statements and rejects AppFolio/generic text."""
+    parsed = parse_propertyware_owner_text(
+        SINGLE_PROPERTY_PW_TEXT,
+        filename="Statement.pdf",
+        parser_hint="auto",
+    )
+    assert parsed is not None
+    assert parsed[0] == "propertyware_pdf"
+    assert parsed[1]["month"] == "2026-01"
+
+    appfolio_text = "AppFolio Owner Statement\nProperty: 100 Maple St\nStatement Period: 01/01/2026 - 01/31/2026\nTotal Income: $1,500.00"
+    assert parse_propertyware_owner_text(appfolio_text, filename="Owner_Packet.pdf", parser_hint="auto") is None
+
+    generic_text = "Monthly Brokerage Statement\nAccount Balance: $10,000.00"
+    assert parse_propertyware_owner_text(generic_text, filename="broker.pdf", parser_hint="auto") is None
+
+
+def test_propertyware_expense_total_mismatch_warning() -> None:
+    """Discrepancy between parsed expense line items and stated Total Expense emits a warning."""
+    mismatched = SINGLE_PROPERTY_PW_TEXT.replace("Total Expense $ 450.00", "Total Expense $ 950.00")
+    parsed = parse_propertyware_owner_text(mismatched, filename="Owner_Statement.pdf", parser_hint="propertyware_pdf")
+    assert parsed is not None
+    _, summary = parsed
+    assert any("expense total mismatch" in w.lower() for w in summary["warnings"])
