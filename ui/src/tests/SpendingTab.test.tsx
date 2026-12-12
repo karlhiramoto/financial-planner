@@ -658,6 +658,11 @@ describe('SpendingTab', () => {
       expect(bridge.updateModelContext).toHaveBeenCalledTimes(1);
       expect(bridge.sendMessage).toHaveBeenCalledTimes(1);
     });
+    // These groups carry only `accounts`, so both the cards and the chat context fall back to account names
+    expect(screen.getAllByText('From: Demo Spain Checking')).toHaveLength(2);
+    expect(bridge.updateModelContext).toHaveBeenCalledWith(
+      expect.stringContaining('from="Demo Spain Checking"'),
+    );
 
     // 4. Filter Uncategorized triggers server-side category filter
     fireEvent.click(screen.getByRole('button', { name: /Filter Uncategorized/i }));
@@ -2144,7 +2149,8 @@ describe('SpendingTab', () => {
     );
   });
 
-  it('displays connection and account sources in Uncategorized Spending Triage and truncates >2 sources with full title', () => {
+  it('displays connection and account sources in Uncategorized Spending Triage, truncating >2 on the card but not in chat context', async () => {
+    const bridge = makeBridge();
     const fixture: SpendingAnalysisReport = {
       ...SAMPLE_SPENDING,
       uncategorized_summary: {
@@ -2202,7 +2208,7 @@ describe('SpendingTab', () => {
         spending={fixture}
         currency="USD"
         filters={DEFAULT_FILTERS}
-        bridge={makeBridge()}
+        bridge={bridge}
         onChangeFilters={vi.fn(async () => {})}
         onRefresh={vi.fn(async () => {})}
       />,
@@ -2212,5 +2218,12 @@ describe('SpendingTab', () => {
     const multiEl = screen.getByText('From: Bank A · Checking A, Bank B · Checking B (+1 more)');
     expect(multiEl).toBeInTheDocument();
     expect(multiEl).toHaveAttribute('title', 'Bank A · Checking A, Bank B · Checking B, Bank C · Checking C');
+
+    fireEvent.click(screen.getByRole('button', { name: /Suggest Rules in Chat/i }));
+    await waitFor(() => {
+      expect(bridge.updateModelContext).toHaveBeenCalledWith(
+        expect.stringContaining('from="Bank A · Checking A, Bank B · Checking B, Bank C · Checking C"'),
+      );
+    });
   });
 });

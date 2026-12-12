@@ -135,6 +135,13 @@ def _normalize_label(text: str) -> str:
     return " ".join(str(text or "").strip().lower().split())
 
 
+def _account_suffixes(accounts: list[dict[str, Any]]) -> dict[str, str | None]:
+    return {
+        str(acc["id"]): _extract_account_suffix(str(acc["id"]), acc.get("external_id"), acc.get("name"))
+        for acc in accounts
+    }
+
+
 def _resolve_effective_names(
     accounts: list[dict[str, Any]],
     suffix_by_id: dict[str, str | None],
@@ -190,6 +197,11 @@ def _resolve_effective_names(
     return effective
 
 
+def resolve_effective_account_names(accounts: list[dict[str, Any]]) -> dict[str, str]:
+    """Return the `effective_name` per account ID, so other engines label accounts as the Accounts tab does."""
+    return _resolve_effective_names(accounts, _account_suffixes(accounts))
+
+
 def compute_accounts_overview(
     repo: LedgerRepository,
     *,
@@ -243,14 +255,7 @@ def compute_accounts_overview(
     for h in all_holdings:
         holdings_by_account_raw.setdefault(str(h["account_id"]), []).append(h)
 
-    suffix_by_id: dict[str, str | None] = {
-        str(acc["id"]): _extract_account_suffix(
-            str(acc["id"]),
-            acc.get("external_id"),
-            acc.get("name"),
-        )
-        for acc in all_accounts
-    }
+    suffix_by_id = _account_suffixes(all_accounts)
     effective_name_by_id = _resolve_effective_names(all_accounts, suffix_by_id)
 
     # Pass 1: Evaluate every account's exact USD/EUR values, holdings, and global active net-worth totals

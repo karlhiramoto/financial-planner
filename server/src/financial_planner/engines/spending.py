@@ -32,6 +32,7 @@ from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES
 from ..util.dates import parse_iso_date_lenient as _parse_row_date
 from ..util.dates import parse_iso_date_strict as _parse_strict_iso_date
 from ..util.numbers import validate_int_range
+from .accounts import resolve_effective_account_names
 
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 BROKERAGE_PROTECTED_TX_TYPES = {"buy", "sell", "dividend", "interest"}
@@ -997,6 +998,20 @@ def _primary_accounts_map(repo: LedgerRepository) -> dict[str, dict[str, Any]]:
     }
 
 
+def _account_labels(repo: LedgerRepository, primary_accounts: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Return user-visible account names, unique among active accounts and inactive ones still in scope."""
+    return resolve_effective_account_names(
+        [a for a in repo.list_accounts(active_only=False) if a["active"] or a["id"] in primary_accounts]
+    )
+
+
+def _source_label(connection: str, account_label: str) -> str:
+    """Return `Connection · Account`, or just the account when its name already starts with the connection."""
+    if re.match(rf"{re.escape(connection)}(?!\w)", account_label, re.IGNORECASE):
+        return account_label
+    return f"{connection} · {account_label}"
+
+
 def build_available_categories(
     repo: LedgerRepository,
     *,
@@ -1120,6 +1135,7 @@ def preview_category_rule(
         return _invalid(str(exc))
 
     primary_accounts = _primary_accounts_map(repo)
+    account_labels = _account_labels(repo, primary_accounts)
     norm_start = start_dt.isoformat() if start_dt else None
     norm_end = end_dt.isoformat() if end_dt else None
     raw_txs = repo.list_transactions(start_date=norm_start, end_date=norm_end)
@@ -1158,7 +1174,7 @@ def preview_category_rule(
             {
                 "id": int(tx["id"]),
                 "booking_date": str(tx.get("booking_date") or "")[:10],
-                "account_name": str(acc.get("name") or ""),
+                "account_name": account_labels[str(acc["id"])],
                 "merchant": str(tx.get("merchant") or ""),
                 "description": str(tx.get("description") or ""),
                 "category": cat.strip() or "Uncategorized",
@@ -1657,7 +1673,10 @@ def analyze_spending(
     latest_fx, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
 
     primary_accounts = _primary_accounts_map(repo)
-    institutions_by_id = {str(inst["id"]): inst for inst in repo.list_institutions()}
+    account_labels = _account_labels(repo, primary_accounts)
+    connection_names = {
+        str(inst["id"]): str(inst["name"]).strip() or str(inst["id"]) for inst in repo.list_institutions()
+    }
     properties_list = repo.list_properties_with_mortgages(active_only=False)
     rental_property_ids = {
         str(p["id"])
@@ -1705,6 +1724,7 @@ def analyze_spending(
 
     for tx in scoped_txs:
         acc = primary_accounts[tx["account_id"]]
+        acc_label = account_labels[str(acc["id"])]
         acc_type = str(acc.get("account_type") or "").lower()
         tx_type = str(tx.get("tx_type") or "spend").strip().lower()
         is_internal = bool(tx.get("is_internal_transfer"))
@@ -1750,7 +1770,7 @@ def analyze_spending(
             {
                 "id": int(tx["id"]),
                 "account_id": str(tx["account_id"]),
-                "account_name": str(acc["name"]),
+                "account_name": acc_label,
                 "booking_date": booking_date,
                 "merchant": merchant_str,
                 "description": desc_str,
@@ -1853,24 +1873,14 @@ def analyze_spending(
                         "sources": set(),
                     },
                 )
-                acc_label = str(acc.get("display_name") or "").strip() or str(acc["name"])
-                inst_id = str(acc.get("institution_id") or "").strip()
-                inst = institutions_by_id.get(inst_id)
-                inst_name = str(inst.get("name") or "").strip() if inst else ""
-                if not inst_name and inst_id:
-                    inst_name = inst_id
-                source_label = (
-                    f"{inst_name} · {acc_label}"
-                    if inst_name and inst_name.lower() != acc_label.lower()
-                    else acc_label
-                )
+                inst_id = str(acc["institution_id"])
+                connection = connection_names.get(inst_id, inst_id)
                 g_entry["total_usd"] += spend_usd
                 g_entry["total_eur"] += spend_eur
                 g_entry["currencies"].add(ccy)
                 g_entry["accounts"].add(acc_label)
-                if inst_name:
-                    g_entry["connections"].add(inst_name)
-                g_entry["sources"].add(source_label)
+                g_entry["connections"].add(connection)
+                g_entry["sources"].add(_source_label(connection, acc_label))
                 g_entry["items"].append(
                     {
                         "id": int(tx["id"]),

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -44,9 +45,11 @@ from financial_planner.connectors.teller import (
 )
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.demo_seed import DEMO_FX_USD_PER_EUR, seed_demo_data
+from financial_planner.engines.accounts import compute_accounts_overview
 from financial_planner.engines.spending import (
     analyze_spending,
     apply_categorization_and_dedup,
+    preview_category_rule,
 )
 from financial_planner.profile import UserProfile
 from financial_planner.secrets import MemorySecretStore
@@ -2926,3 +2929,113 @@ def test_uncategorized_groups_include_connection_and_account_sources(tmp_path: P
     assert grp["connections"] == ["Demo Alpha Bank", "Demo Beta Bank"]
     # When account name matches connection name ("Demo Beta Bank"), avoid redundant "Demo Beta Bank · Demo Beta Bank"
     assert grp["sources"] == ["Demo Alpha Bank · Alpha Checking", "Demo Beta Bank"]
+
+
+def _seed_triage_accounts(tmp_path: Path, accounts: list[dict[str, str]]) -> LedgerRepository:
+    """Seed one `Demo Bank` connection with `accounts`, each holding one uncategorized charge from one merchant."""
+    repo = LedgerRepository(tmp_path / "triage_accounts.db")
+    repo.upsert_fx_rate("2026-04-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution(
+        {"id": "demo_bank", "name": "Demo Bank", "connector_type": "simplefin", "country_group": "US"}
+    )
+    for acc in accounts:
+        repo.upsert_account(
+            {"institution_id": "demo_bank", "account_type": "checking", "currency": "USD", **acc}
+        )
+        repo.upsert_transaction(
+            {
+                "account_id": acc["id"],
+                "external_tx_id": f"tx_{acc['id']}",
+                "booking_date": "2026-04-05",
+                "amount_local": -25.0,
+                "currency": "USD",
+                "merchant": "Unknown Local Vendor",
+                "description": "Unknown Local Vendor",
+                "source": "test",
+            }
+        )
+    return repo
+
+
+def test_transaction_and_rule_preview_account_names_match_triage_nickname(tmp_path: Path) -> None:
+    """Transaction rows and rule-preview samples use the nickname Triage shows, so searching for it finds them."""
+    repo = _seed_triage_accounts(tmp_path, [{"id": "chk", "name": "OFX Checking (...1111)"}])
+    repo.update_account_metadata("chk", display_name="Joint Checking")
+
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")
+    preview = preview_category_rule(repo, pattern="Unknown Local Vendor")
+
+    assert report["uncategorized_groups"][0]["accounts"] == ["Joint Checking"]
+    assert [tx["account_name"] for tx in report["transactions"]] == ["Joint Checking"]
+    assert [m["account_name"] for m in preview["sample_matches"]] == ["Joint Checking"]
+
+
+def test_triage_sources_distinguish_same_named_accounts_like_accounts_tab(tmp_path: Path) -> None:
+    """Same-named accounts at one connection stay separate sources, labelled exactly as the Accounts tab labels them."""
+    repo = _seed_triage_accounts(
+        tmp_path,
+        [{"id": "demo_bank_sf_1111", "name": "Checking"}, {"id": "demo_bank_sf_2222", "name": "Checking"}],
+    )
+
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")
+    grp = report["uncategorized_groups"][0]
+
+    assert grp["sources"] == ["Demo Bank · Checking (...1111)", "Demo Bank · Checking (...2222)"]
+    overview = compute_accounts_overview(repo)
+    overview_names = [a["effective_name"] for inst in overview["bank_institutions"] for a in inst["accounts"]]
+    assert grp["accounts"] == sorted(overview_names)
+
+
+def test_superseded_inactive_duplicate_does_not_add_suffix(tmp_path: Path) -> None:
+    """A closed duplicate replaced by an active account is out of scope, so the active account keeps its plain name."""
+    repo = _seed_triage_accounts(tmp_path, [{"id": "demo_bank_sf_1111", "name": "Checking", "dedup_group": "chk"}])
+    repo.upsert_account(
+        {
+            "id": "demo_bank_sf_2222",
+            "institution_id": "demo_bank",
+            "name": "Checking",
+            "account_type": "checking",
+            "currency": "USD",
+            "dedup_group": "chk",
+            "active": False,
+        }
+    )
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")
+    assert report["uncategorized_groups"][0]["sources"] == ["Demo Bank · Checking"]
+
+
+@pytest.mark.parametrize(
+    ("account_name", "expected_source"),
+    [
+        ("DEMO BANK", "DEMO BANK"),
+        ("Demo Bank (EUR)", "Demo Bank (EUR)"),
+        ("demo bank Checking", "demo bank Checking"),
+        ("Demo Banking Plus", "Demo Bank · Demo Banking Plus"),
+        ("My Demo Bank", "Demo Bank · My Demo Bank"),
+    ],
+)
+def test_triage_source_omits_connection_already_leading_account_name(
+    tmp_path: Path, account_name: str, expected_source: str
+) -> None:
+    """The connection prefix is dropped only when the account name already starts with it as whole words."""
+    repo = _seed_triage_accounts(tmp_path, [{"id": "chk", "name": account_name}])
+    report = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")
+    assert report["uncategorized_groups"][0]["sources"] == [expected_source]
+
+
+@pytest.mark.parametrize(
+    "corrupting_sql",
+    ["UPDATE institutions SET name = '  '", "DELETE FROM institutions"],
+    ids=["blank_name", "missing_row"],
+)
+def test_triage_source_falls_back_to_institution_id(tmp_path: Path, corrupting_sql: str) -> None:
+    """A blank or missing institution row falls back to `institution_id` instead of failing the report."""
+    repo = _seed_triage_accounts(tmp_path, [{"id": "chk", "name": "Checking"}])
+    raw = sqlite3.connect(repo.db_path)  # foreign keys are off on a bare connection
+    raw.execute(corrupting_sql)
+    raw.commit()
+    raw.close()
+
+    grp = analyze_spending(repo, start_date="2026-04-01", end_date="2026-04-30")["uncategorized_groups"][0]
+    assert grp["connections"] == ["demo_bank"]
+    assert grp["sources"] == ["demo_bank · Checking"]
