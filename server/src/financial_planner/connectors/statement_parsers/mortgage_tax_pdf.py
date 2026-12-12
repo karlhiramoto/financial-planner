@@ -798,30 +798,47 @@ def resolve_matching_mortgage(
     property_address: str | None = None,
     raw_text: str | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve an active `mortgages` row unambiguously using property_id, loan_suffix, portal_id, address/aliases, or servicer."""
+    """Resolve an active `mortgages` row unambiguously using property_id, loan_suffix, portal_id, address/aliases, or servicer.
+
+    Inactive mortgages (`mortgages.active = 0`), mortgages on sold properties (`properties.active = 0`),
+    and mortgages with conflicting loan suffixes remain in the disambiguation pool so late or re-synced
+    statements cannot collapse a 2 -> 1 servicer/portal fallback onto an unrelated active mortgage.
+    Any match resolving to an inactive/sold/conflicting-suffix mortgage returns `None`.
+    """
     rows = conn.execute(
         """
-        SELECT m.*, p.name AS property_name, p.statement_match_aliases_json AS property_aliases_json
+        SELECT m.*, p.name AS property_name, p.statement_match_aliases_json AS property_aliases_json,
+               p.active AS property_active
         FROM mortgages m
         JOIN properties p ON p.id = m.property_id
-        WHERE m.active = 1 AND p.active = 1
         ORDER BY m.id ASC
         """
     ).fetchall()
     if not rows:
         return None
-    all_mtgs = [dict(r) for r in rows]
-    clean_suffix = str(loan_suffix or "").strip() or None
-    if clean_suffix:
-        # Never match/overwrite a mortgage whose configured loan_suffix explicitly conflicts with the incoming statement!
-        all_mtgs = [
-            m
-            for m in all_mtgs
-            if not str(m.get("loan_suffix") or "").strip()
-            or str(m.get("loan_suffix") or "").strip() == clean_suffix
-        ]
-        if not all_mtgs:
+
+    def _norm_suffix(raw: Any) -> str | None:
+        text = str(raw or "").strip()
+        if not text:
             return None
+        try:
+            return normalize_loan_suffix(text)
+        except ValueError:
+            return text
+
+    all_mtgs = [dict(r) for r in rows]
+    clean_suffix = _norm_suffix(loan_suffix)
+
+    def _active_or_none(m: dict[str, Any] | None) -> dict[str, Any] | None:
+        if m is None or not m.get("active") or not m.get("property_active"):
+            return None
+        if clean_suffix:
+            stored_suffix = _norm_suffix(m.get("loan_suffix"))
+            if stored_suffix and stored_suffix != clean_suffix:
+                return None
+        out = dict(m)
+        out.pop("property_active", None)
+        return out
 
     def _matches_servicer(m: dict[str, Any], srv: str | None) -> bool:
         ns = _norm_token_str(srv)
@@ -849,8 +866,8 @@ def resolve_matching_mortgage(
     def _narrow_by_details(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
         if not pool:
             return None
-        if loan_suffix:
-            sfx_hits = [m for m in pool if str(m.get("loan_suffix") or "").strip() == loan_suffix]
+        if clean_suffix:
+            sfx_hits = [m for m in pool if _norm_suffix(m.get("loan_suffix")) == clean_suffix]
             if len(sfx_hits) == 1:
                 return sfx_hits[0]
             if len(sfx_hits) > 1 and servicer:
@@ -895,6 +912,12 @@ def resolve_matching_mortgage(
             ]
             if len(body_hits) == 1:
                 return body_hits[0]
+            if len(body_hits) > 1 and servicer:
+                srv_sub = [m for m in body_hits if _matches_servicer(m, servicer)]
+                if len(srv_sub) == 1:
+                    return srv_sub[0]
+            if len(body_hits) > 1:
+                return None
 
         if servicer:
             srv_hits = [m for m in pool if _matches_servicer(m, servicer)]
@@ -907,8 +930,8 @@ def resolve_matching_mortgage(
         if not p_pool:
             return None
         if len(p_pool) == 1:
-            return p_pool[0]
-        return _narrow_by_details(p_pool)
+            return _active_or_none(p_pool[0])
+        return _active_or_none(_narrow_by_details(p_pool))
 
     if portal_id:
         clean_pt = str(portal_id).strip()
@@ -916,13 +939,12 @@ def resolve_matching_mortgage(
         if pt_pool:
             hit = _narrow_by_details(pt_pool)
             if hit is not None:
-                return hit
-            if len(pt_pool) == 1 and not loan_suffix and not property_address:
-                return pt_pool[0]
-            if len(pt_pool) > 1:
-                return None
+                return _active_or_none(hit)
+            if len(pt_pool) == 1 and not clean_suffix and not property_address:
+                return _active_or_none(pt_pool[0])
+            return None
 
-    return _narrow_by_details(all_mtgs)
+    return _active_or_none(_narrow_by_details(all_mtgs))
 
 
 def parse_mortgage_or_tax_pdf(

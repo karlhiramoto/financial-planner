@@ -589,6 +589,7 @@ def _assert_tab_payload_contract(
                 "uncategorized_groups",
                 "available_categories",
                 "available_properties",
+                "sold_properties",
                 "active_category_filter",
                 "transactions",
                 "transactions_total_count",
@@ -600,6 +601,7 @@ def _assert_tab_payload_contract(
             "spending",
         )
         assert sp["display_currency"] == currency
+        assert isinstance(sp["sold_properties"], list)
         _assert_keys(
             sp["summary"],
             {
@@ -640,6 +642,7 @@ def _assert_tab_payload_contract(
                 "portals",
                 "primary_residences",
                 "rentals",
+                "sold_properties",
                 "portfolio_annual_history",
                 "warnings",
                 "advisory_disclaimer",
@@ -647,6 +650,7 @@ def _assert_tab_payload_contract(
             "real_estate",
         )
         assert re_data["display_currency"] == currency
+        assert isinstance(re_data["sold_properties"], list)
         assert re_data["period"] == "TTM"
         assert len(re_data["portals"]) >= 3
         _assert_keys(

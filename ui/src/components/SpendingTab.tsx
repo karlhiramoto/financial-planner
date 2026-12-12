@@ -1878,11 +1878,15 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                               }
                             >
                               <option value="">Property: None</option>
-                              {linkableProperties.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.sold ? p.label : `${p.label} (${p.property_role === 'primary_residence' ? 'Primary' : 'Rental'})`}
-                                </option>
-                              ))}
+                              {linkableProperties.map((p) => {
+                                const roleLabel =
+                                  p.property_role === 'primary_residence' ? 'Primary' : 'Rental';
+                                return (
+                                  <option key={p.id} value={p.id}>
+                                    {`${p.name} (${roleLabel}${p.sold ? ', sold' : ''})`}
+                                  </option>
+                                );
+                              })}
                             </select>
                           )}
 

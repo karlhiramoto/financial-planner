@@ -235,7 +235,7 @@ def _property_keys(row: sqlite3.Row) -> list[str]:
     return keys
 
 
-def resolve_matching_property_id(
+def _resolve_matching_property_candidate(
     conn: sqlite3.Connection,
     *,
     default_property_id: str | None,
@@ -243,11 +243,22 @@ def resolve_matching_property_id(
     raw_text: str | None = None,
     portal_id: str | None = None,
     exclude_primary: bool = True,
-) -> str | None:
-    """Resolve an active `properties.id` cleanly using name, aliases, street signatures, and optional portal scope."""
-    rows = conn.execute("SELECT * FROM properties WHERE active = 1").fetchall()
+) -> tuple[str | None, bool]:
+    """Resolve a `(property_id, is_active)` candidate across active and sold properties.
+
+    Keeping sold (`active = 0`) properties in the disambiguation pool lets callers distinguish
+    "unambiguously matched a sold property" from "no match" and prevents a sold property's late
+    statements from collapsing a 2 -> 1 portal fallback onto a remaining active property.
+    """
+    rows = conn.execute("SELECT * FROM properties").fetchall()
     if not rows:
-        return None
+        return None, False
+    active_by_id = {str(r["id"]): bool(r["active"]) for r in rows}
+
+    def _result(prop_id: str | None) -> tuple[str | None, bool]:
+        if prop_id is None:
+            return None, False
+        return prop_id, active_by_id.get(prop_id, False)
 
     candidates = [
         r
@@ -255,13 +266,13 @@ def resolve_matching_property_id(
         if not exclude_primary or str(r["property_role"] or "").strip().lower() != "primary_residence"
     ]
     if not candidates:
-        return None
+        return None, False
 
     if default_property_id:
         for r in candidates:
             if str(r["id"]) == default_property_id:
-                return default_property_id
-        return None
+                return _result(default_property_id)
+        return None, False
 
     def _match_pool(pool: list[sqlite3.Row]) -> str | None:
         norm_target = _normalize_match_key(property_name)
@@ -331,15 +342,35 @@ def resolve_matching_property_id(
         if portal_pool:
             hit = _match_pool(portal_pool)
             if hit is not None:
-                return hit
-            # If this portal manages strictly 1 property and the statement had no conflicting property_name,
-            # attach directly; if portal manages 2+ properties, NEVER guess!
+                return _result(hit)
+            # If this portal manages strictly 1 property (active or sold) and the statement had no conflicting
+            # property_name, attach directly; never escape a configured portal's linked pool to global properties.
             if len(portal_pool) == 1 and not _normalize_match_key(property_name):
-                return str(portal_pool[0]["id"])
-            if len(portal_pool) > 1:
-                return None
+                return _result(str(portal_pool[0]["id"]))
+            return None, False
 
-    return _match_pool(candidates)
+    return _result(_match_pool(candidates))
+
+
+def resolve_matching_property_id(
+    conn: sqlite3.Connection,
+    *,
+    default_property_id: str | None,
+    property_name: str | None,
+    raw_text: str | None = None,
+    portal_id: str | None = None,
+    exclude_primary: bool = True,
+) -> str | None:
+    """Resolve an active `properties.id` cleanly using name, aliases, street signatures, and optional portal scope."""
+    prop_id, is_active = _resolve_matching_property_candidate(
+        conn,
+        default_property_id=default_property_id,
+        property_name=property_name,
+        raw_text=raw_text,
+        portal_id=portal_id,
+        exclude_primary=exclude_primary,
+    )
+    return prop_id if (prop_id is not None and is_active) else None
 
 
 def upsert_owner_statement_cashflow(

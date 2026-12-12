@@ -710,9 +710,16 @@ describe('RealEstateTab', () => {
 
     it('refuses to add a property whose slug belongs to a sold one', () => {
       const callServerTool = vi.fn(async () => ({ status: 'saved' }));
+      const reWithMultiWordSold: RealEstateSummaryReport = {
+        ...SOLD_RE,
+        sold_properties: [
+          ...(SOLD_RE.sold_properties ?? []),
+          { id: 'prop_oak_st', name: 'Demo Oak Street', property_role: 'managed_rental' },
+        ],
+      };
       render(
         <RealEstateTab
-          realEstate={SOLD_RE}
+          realEstate={reWithMultiWordSold}
           currency="USD"
           bridge={makeBridge({ callServerTool })}
           canEdit={true}
@@ -724,6 +731,24 @@ describe('RealEstateTab', () => {
       fireEvent.change(within(form).getByLabelText(/Property Slug/i), { target: { value: 'prop_oak' } });
       fireEvent.submit(form);
       expect(screen.getByRole('alert')).toHaveTextContent(/already used by the sold property 'Demo Oak Rental'/i);
+      expect(callServerTool).not.toHaveBeenCalled();
+
+      // Spaces (including multiple spaces) and case normalize like the server before matching sold slugs
+      fireEvent.change(within(form).getByLabelText(/Property Slug/i), { target: { value: '  PROP OAK  ' } });
+      fireEvent.submit(form);
+      expect(screen.getByRole('alert')).toHaveTextContent(/The slug 'prop_oak' is already used by the sold property 'Demo Oak Rental'/i);
+      expect(callServerTool).not.toHaveBeenCalled();
+
+      fireEvent.change(within(form).getByLabelText(/Property Slug/i), { target: { value: 'prop oak st' } });
+      fireEvent.submit(form);
+      expect(screen.getByRole('alert')).toHaveTextContent(/The slug 'prop_oak_st' is already used by the sold property 'Demo Oak Street'/i);
+      expect(callServerTool).not.toHaveBeenCalled();
+
+      // Blank slug auto-slugified from Display Name also collides with a sold property
+      fireEvent.change(within(form).getByLabelText(/Property Display Name/i), { target: { value: 'Prop Oak' } });
+      fireEvent.change(within(form).getByLabelText(/Property Slug/i), { target: { value: '' } });
+      fireEvent.submit(form);
+      expect(screen.getByRole('alert')).toHaveTextContent(/The slug 'prop_oak' is already used by the sold property 'Demo Oak Rental'/i);
       expect(callServerTool).not.toHaveBeenCalled();
     });
   });

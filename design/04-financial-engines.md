@@ -96,6 +96,7 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
 - **Sold Properties (`properties.active = 0`):**
   - Left out of Net Worth, mortgage debt, every rental metric, and all years of `portfolio_annual_history`; listed as `id`/`name`/`property_role` in `sold_properties`.
   - Mortgages, cash flows, ledger entries, and transaction and rule links are kept, so reactivating restores the property exactly.
+  - Statement matchers (`resolve_matching_property_id`, `resolve_matching_mortgage`, `_resolve_hoa_property_id`) keep sold properties, inactive/paid-off mortgages, and conflicting-suffix mortgages in their disambiguation pools, keep configured portals scoped to their linked pools, and reject matches resolving to an inactive/sold property or mortgage (`None` / `requires_review`), so late or re-synced statements for a sold property never fall through a single-servicer, single-portal, or shared-HOA fallback onto a remaining active property.
   - Linked rental cash flows of a sold rental stay out of personal burn. Deleting a property instead clears those links (`ON DELETE SET NULL`), which returns its transactions to personal burn.
 
 - **Primary Residence (`property_role == 'primary_residence'`):** Included in Net Worth equity (`estimated_value - mortgage_principal`), annual carrying cost, and mortgage payoff timeline (`excluded_from_rental_noi: True`), **strictly excluded** from rental NOI, Cap Rate, ROE, and DSCR metrics.

@@ -997,7 +997,9 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
     e.preventDefault();
     if (!propertyForm || busySaveRef.current || busyPeriodRef.current) return;
     const cleanName = propertyForm.name.trim();
-    const cleanId = (propertyForm.id.trim() || slugifySuggestion(cleanName, 'prop')).toLowerCase();
+    const cleanId = (propertyForm.id.trim() || slugifySuggestion(cleanName, 'prop'))
+      .toLowerCase()
+      .replace(/ /g, '_');
     if (!cleanName) {
       setActionError({ source: 'action', message: 'Property display name is required.' });
       return;
