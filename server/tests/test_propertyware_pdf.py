@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from financial_planner.connectors.statement_parsers.appfolio_pdf import (
     is_native_propertyware_layout,
@@ -141,9 +144,9 @@ def test_propertyware_single_property_monthly_statement_and_checksum() -> None:
     assert summary["month"] == "2026-01"
     assert summary["property_name"] == "100 Maple Street"
     assert summary["gross_rent"] == 2000.00
-    assert summary["management_fee"] == 200.00
+    assert summary["management_fee"] == 300.00
     assert summary["repairs_maintenance"] == 150.00
-    assert summary["taxes_insurance_hoa"] == 100.00
+    assert summary["taxes_insurance_hoa"] == 0.00
     assert summary["utilities_other"] == 0.00
     assert summary["noi"] == 1550.00
     assert summary["beginning_reserve"] == 100.00
@@ -345,9 +348,10 @@ def test_propertyware_debt_service_and_word_bounded_hoa_classification() -> None
     assert parsed is not None
     _, summary = parsed
     assert summary["debt_service"] == 100.00
-    assert summary["taxes_insurance_hoa"] == 100.00  # only the Insurance Admin Fee
+    assert summary["management_fee"] == 300.00  # Management Fees + Insurance Admin Fee
+    assert summary["taxes_insurance_hoa"] == 0.00
     assert summary["utilities_other"] == 50.00
-    assert summary["noi"] == 2000.00 - 200.00 - 100.00 - 50.00
+    assert summary["noi"] == 2000.00 - 300.00 - 50.00
     assert summary["net_cashflow"] == summary["noi"] - 100.00
     assert summary["checksum_verified"] is True
 
@@ -364,3 +368,110 @@ def test_propertyware_centered_wrapped_row_owns_its_trailing_line() -> None:
     assert summary["repairs_maintenance"] == 70.00
     assert summary["utilities_other"] == 80.00
     assert summary["warnings"] == []
+
+
+def test_pm_insurance_admin_and_renewal_fees_vs_actual_insurance_premium() -> None:
+    """PM-charged insurance admin/convenience/renewal fees map to `management_fee`; policy premiums stay in `taxes_insurance_hoa`."""
+    pw_text = SINGLE_PROPERTY_PW_TEXT.replace(
+        "Repairs-Maintenance Plumbing fix 01/15/2026 $ 150.00",
+        "Landlord Insurance Renewal 01/15/2026 $ 150.00",
+    ).replace(
+        "Insurance:Insurance Admin Fee\nBank Transfer 01/06/2026 $ 100.00",
+        "Insurance:Insurance Insurance Convenience\nBank Transfer 01/06/2026 $ 100.00\nAdministration Fee Fee",
+    )
+    parsed = parse_propertyware_owner_text(pw_text, filename="Statement.pdf", parser_hint="propertyware_pdf")
+    assert parsed is not None
+    _, summary = parsed
+    assert summary["management_fee"] == 300.00  # $200 Management Fees + $100 Insurance Admin/Convenience Fee
+    assert summary["taxes_insurance_hoa"] == 150.00  # $150 Landlord Insurance Renewal (no 'fee')
+    assert summary["noi"] == 1550.00
+
+    # Also test `Insurance Convenience Fee` independently (without `Administration Fee`)
+    pw_conv = SINGLE_PROPERTY_PW_TEXT.replace(
+        "Insurance:Insurance Admin Fee\nBank Transfer 01/06/2026 $ 100.00",
+        "Insurance Convenience Fee 01/06/2026 $ 100.00",
+    )
+    conv_parsed = parse_propertyware_owner_text(pw_conv, filename="Statement.pdf", parser_hint="propertyware_pdf")
+    assert conv_parsed is not None
+    assert conv_parsed[1]["management_fee"] == 300.00
+    assert conv_parsed[1]["taxes_insurance_hoa"] == 0.00
+
+    # AppFolio ledger layout: Insurance Contract Renewal Fee -> management_fee; Property Insurance -> taxes_insurance_hoa
+    af_text = """\
+AppFolio Property Manager - Owner Statement
+Statement Period: 01/01/2026 - 01/31/2026
+Property: 100 Maple Street
+Beginning Cash Balance $100.00
+01/01/2026 Rent Income $2,000.00
+01/06/2026 Insurance Contract Renewal Fee $100.00
+01/15/2026 Landlord Insurance Renewal $150.00
+01/20/2026 Management Fees $200.00
+01/25/2026 Owner Distribution $1,500.00
+Ending Cash Balance $150.00
+"""
+    af_parsed = parse_appfolio_owner_text(af_text, filename="AppFolio_2026_01.pdf", parser_hint="appfolio_pdf")
+    assert af_parsed is not None
+    _, af_summary = af_parsed
+    assert af_summary["management_fee"] == 300.00
+    assert af_summary["taxes_insurance_hoa"] == 150.00
+    assert af_summary["noi"] == 1550.00
+
+
+def _parse_single_expense_row(layout: str, label: str) -> dict[str, Any]:
+    """Parse a statement whose only $100.00 non-management, non-repair expense row is `label`."""
+    if layout == "propertyware":
+        text = SINGLE_PROPERTY_PW_TEXT.replace(
+            "Insurance:Insurance Admin Fee\nBank Transfer 01/06/2026 $ 100.00",
+            f"{label} 01/06/2026 $ 100.00",
+        )
+        parsed = parse_propertyware_owner_text(text, filename="Statement.pdf", parser_hint="propertyware_pdf")
+    else:
+        text = f"""\
+AppFolio Property Manager - Owner Statement
+Statement Period: 01/01/2026 - 01/31/2026
+Property: 100 Maple Street
+Beginning Cash Balance $100.00
+01/01/2026 Rent Income $2,000.00
+01/06/2026 {label} $100.00
+01/15/2026 Plumbing repair $150.00
+01/20/2026 Management Fees $200.00
+01/25/2026 Owner Distribution $1,500.00
+Ending Cash Balance $150.00
+"""
+        parsed = parse_appfolio_owner_text(text, filename="AppFolio_2026_01.pdf", parser_hint="appfolio_pdf")
+    assert parsed is not None
+    return parsed[1]
+
+
+@pytest.mark.parametrize("layout", ["propertyware", "appfolio"])
+def test_insurance_administrative_fee_is_a_management_fee(layout: str) -> None:
+    """The full word `Administrative` is recognized, not only `Admin`/`Administration`."""
+    summary = _parse_single_expense_row(layout, "Insurance Administrative Fee")
+    assert summary["management_fee"] == 300.00
+    assert summary["taxes_insurance_hoa"] == 0.00
+
+
+@pytest.mark.parametrize("layout", ["propertyware", "appfolio"])
+@pytest.mark.parametrize(
+    ("label", "bucket", "noi"),
+    [
+        ("Landlord Insurance Premium incl. processing fee", "taxes_insurance_hoa", 1550.00),
+        ("Mortgage Payment with insurance escrow and service fee", "debt_service", 1650.00),
+        ("Loan Payment with insurance escrow and service fee", "debt_service", 1650.00),
+        ("Principal and insurance escrow with processing fee", "debt_service", 1650.00),
+        ("Interest and insurance escrow with processing fee", "debt_service", 1650.00),
+    ],
+)
+def test_premium_or_debt_row_mentioning_a_fee_keeps_its_bucket(layout: str, label: str, bucket: str, noi: float) -> None:
+    """An ancillary fee never moves an insurance premium or loan payment into `management_fee`."""
+    summary = _parse_single_expense_row(layout, label)
+    assert summary[bucket] == 100.00
+    assert summary["management_fee"] == 200.00
+    assert summary["noi"] == noi
+
+
+def test_appfolio_debt_service_row_mentioning_a_fee_stays_debt_service() -> None:
+    """AppFolio's extra `debt service` keyword gets the same protection as `mortgage`/`loan payment`."""
+    summary = _parse_single_expense_row("appfolio", "Debt Service with insurance escrow and processing fee")
+    assert summary["debt_service"] == 100.00
+    assert summary["management_fee"] == 200.00

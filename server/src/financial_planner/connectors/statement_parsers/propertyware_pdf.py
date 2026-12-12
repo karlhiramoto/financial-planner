@@ -24,6 +24,7 @@ from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from .appfolio_pdf import (
     NATIVE_PW_SECTION_RE,
+    PM_INSURANCE_FEE_PATTERN,
     PROPERTYWARE_MARKER_RE,
     extract_pdf_text_bounded,
     is_native_propertyware_layout,
@@ -143,7 +144,8 @@ _EXPENSE_BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "management_fee",
         re.compile(
-            r"\b(?:management|mgmt)\s+fees?\b|\blease\s+renewal\b|\b(?:leasing|placement)\s+fees?\b",
+            r"\b(?:management|mgmt)\s+fees?\b|\blease\s+renewal\b|\b(?:leasing|placement)\s+fees?\b|"
+            + PM_INSURANCE_FEE_PATTERN,
             re.IGNORECASE,
         ),
     ),
