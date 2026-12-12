@@ -1,17 +1,13 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
-  CheckCircle2,
   Copy,
   ExternalLink,
   Globe,
-  Info,
-  KeyRound,
   Link2,
   Pencil,
-  Plus,
   RefreshCw,
   Shield,
   Trash2,
@@ -30,21 +26,16 @@ import { CredentialForm } from './connections/CredentialForm';
 import { DriveFoldersCard } from './connections/DriveFoldersCard';
 import { EnableBankingAuthPanel } from './connections/EnableBankingAuthPanel';
 import { IngestedDocumentsCard } from './connections/IngestedDocumentsCard';
+import { InstitutionForm } from './connections/InstitutionForm';
 import { PlaidLinkPanel } from './connections/PlaidLinkPanel';
 import { RobinhoodAuthPanel } from './connections/RobinhoodAuthPanel';
 import { useCredentialForm } from './connections/useCredentialForm';
 import { useEnableBankingAuth } from './connections/useEnableBankingAuth';
+import { useInstitutionForm } from './connections/useInstitutionForm';
 import { usePlaidLink } from './connections/usePlaidLink';
 import { useRobinhoodAuth } from './connections/useRobinhoodAuth';
 import type { ConnectionsFeedback } from './connections/types';
-import {
-  CONNECTOR_TYPE_OPTIONS,
-  GuideSegment,
-  buildBrowserSyncPrompt,
-  buildDriveSyncPrompt,
-  getInstitutionLinkingGuide,
-  resolveKeyringShortcutSlug,
-} from './institutionGuides';
+import { buildBrowserSyncPrompt, buildDriveSyncPrompt } from './institutionGuides';
 import {
   CONSENT_WARN_DAYS,
   DEFAULT_INSTITUTION_SORT,
@@ -70,17 +61,15 @@ export function getRowSyncMode(connectorType: string): RowSyncMode {
   return 'automated';
 }
 
-function renderGuideSegments(segments: ReadonlyArray<GuideSegment>): React.ReactNode {
-  return segments.map((seg, idx) => {
-    if (typeof seg === 'string') return <React.Fragment key={idx}>{seg}</React.Fragment>;
-    if ('code' in seg) return <code key={idx}>{seg.code}</code>;
-    return <strong key={idx}>{seg.strong}</strong>;
-  });
-}
-
 interface Props {
   connections: ConnectionsPayload | null;
   bridge: HostBridge;
+  /** Authoritative active data mode from App (updates immediately when switch_data_mode/load_demo_data succeeds). */
+  dataMode?: 'demo' | 'live';
+  /** Monotonic counter incremented by App whenever a mode switch or demo-to-demo reload succeeds on the server. */
+  dataModeResetSeq?: number;
+  /** True while App's switchDataMode (including top-level Retry) is in flight. */
+  modeSwitching?: boolean;
   canSync: boolean;
   syncPending: boolean;
   syncingCountry: string | null;
@@ -108,6 +97,9 @@ interface Props {
 export const ConnectionsTab: React.FC<Props> = ({
   connections,
   bridge,
+  dataMode,
+  dataModeResetSeq = 0,
+  modeSwitching = false,
   canSync,
   syncPending,
   syncingCountry,
@@ -126,46 +118,6 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [forceSync, setForceSync] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [instSort, setInstSort] = useState<InstitutionSortState>(DEFAULT_INSTITUTION_SORT);
-
-  // Add / Edit Institution form state
-  const [editingInstId, setEditingInstId] = useState<string | null>(null);
-  const editingInstIdRef = useRef<string | null>(null);
-  const [savingInst, setSavingInst] = useState(false);
-  const savingInstRef = useRef(false);
-  const instFormSeqRef = useRef(0);
-  const [editingInitialCfg, setEditingInitialCfg] = useState<{
-    application_id: string;
-    aspsp_name: string;
-    aspsp_country: string;
-    redirect_url: string;
-    query_id: string;
-    mcp_url: string;
-    environment: string;
-  }>({
-    application_id: '',
-    aspsp_name: '',
-    aspsp_country: '',
-    redirect_url: '',
-    query_id: '',
-    mcp_url: '',
-    environment: 'production',
-  });
-  const [instId, setInstId] = useState('');
-  const [instName, setInstName] = useState('');
-  const [instConnector, setInstConnector] = useState('ibkr_flex');
-  const [instCountry, setInstCountry] = useState('US');
-  const [instVpn, setInstVpn] = useState(true);
-  const [instPortal, setInstPortal] = useState('');
-  const [instExtraConfig, setInstExtraConfig] = useState('');
-  const [instEnableAppId, setInstEnableAppId] = useState('');
-  const [instEnableSessionId, setInstEnableSessionId] = useState('');
-  const [instEnableAspspName, setInstEnableAspspName] = useState('');
-  const [instEnableAspspCountry, setInstEnableAspspCountry] = useState('');
-  const [instEnableRedirectUrl, setInstEnableRedirectUrl] = useState('');
-  const [instPlaidEnv, setInstPlaidEnv] = useState<'production' | 'sandbox'>('production');
-  const [guideLinkError, setGuideLinkError] = useState<string | null>(null);
-  const guideLinkSeqRef = useRef(0);
-  const instNameInputRef = useRef<HTMLInputElement | null>(null);
 
   // Inline Delete Institution confirmation state (never uses window.confirm)
   const [confirmDeleteInst, setConfirmDeleteInst] = useState<InstitutionItem | null>(null);
@@ -188,11 +140,33 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [driveSyncPending, setDriveSyncPending] = useState(false);
   const driveSyncPendingRef = useRef(false);
   const driveSyncSeqRef = useRef(0);
-  const dataModeRef = useRef<'demo' | 'live'>(connections?.data_mode ?? 'live');
-  dataModeRef.current = connections?.data_mode ?? 'live';
+  const effectiveDataMode: 'demo' | 'live' = dataMode ?? connections?.data_mode ?? 'live';
+  const dataModeRef = useRef<'demo' | 'live'>(effectiveDataMode);
+  dataModeRef.current = effectiveDataMode;
+  const isModeSwitching = busyAction || modeSwitching;
+  const modeSwitchingRef = useRef(false);
+  modeSwitchingRef.current = isModeSwitching;
 
   const mountedRef = useRef(true);
-  const linkingGuideHeadingId = useId();
+  const institutionForm = useInstitutionForm({
+    bridge,
+    mountedRef,
+    dataModeRef,
+    modeSwitchingRef,
+    setFeedback,
+    onRefresh,
+  });
+  const {
+    editingInstId,
+    savingInst,
+    instId,
+    resetForDataModeSwitch,
+    resetInstitutionFormIfEditing,
+    remaskEnableSessionId,
+    isSavingInstitution,
+    leaveEditMode,
+    loadInstitutionForEdit,
+  } = institutionForm;
 
   const credentialForm = useCredentialForm({ bridge, mountedRef, setFeedback, onRefresh, instId, editingInstId });
   const { savingCredential, setShowCredSecret, handlePreFillKeyring, prefillCredentialFromChecklist } = credentialForm;
@@ -214,9 +188,8 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   useEffect(() => {
     setShowCredSecret(false);
-    guideLinkSeqRef.current += 1;
-    setGuideLinkError(null);
-    // Reset mode-scoped OAuth panels when switching Live <-> Demo mode
+    // Reset mode-scoped forms and OAuth panels when switching Live <-> Demo mode or reloading Demo
+    resetForDataModeSwitch();
     resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetPlaidLinkState();
@@ -224,7 +197,15 @@ export const ConnectionsTab: React.FC<Props> = ({
     driveSyncSeqRef.current += 1;
     driveSyncPendingRef.current = false;
     setDriveSyncPending(false);
-  }, [connections?.data_mode, setShowCredSecret, resetEnableBankingAuthState, resetRobinhoodAuthState, resetPlaidLinkState]);
+  }, [
+    effectiveDataMode,
+    dataModeResetSeq,
+    setShowCredSecret,
+    resetForDataModeSwitch,
+    resetEnableBankingAuthState,
+    resetRobinhoodAuthState,
+    resetPlaidLinkState,
+  ]);
 
   const activeSyncHelperInst = useMemo(() => {
     if (!syncHelperTarget || !connections) return null;
@@ -270,192 +251,14 @@ export const ConnectionsTab: React.FC<Props> = ({
     await onSyncInstitution(institutionId, forceSync, triggerEl);
   };
 
-  const resetInstitutionForm = () => {
-    instFormSeqRef.current += 1;
-    editingInstIdRef.current = null;
-    setEditingInstId(null);
-    setEditingInitialCfg({
-      application_id: '',
-      aspsp_name: '',
-      aspsp_country: '',
-      redirect_url: '',
-      query_id: '',
-      mcp_url: '',
-      environment: 'production',
-    });
-    setInstId('');
-    setInstName('');
-    setInstConnector('ibkr_flex');
-    setInstCountry('US');
-    setInstVpn(true);
-    setInstPortal('');
-    setInstExtraConfig('');
-    setInstEnableAppId('');
-    setInstEnableSessionId('');
-    setInstEnableAspspName('');
-    setInstEnableAspspCountry('');
-    setInstEnableRedirectUrl('');
-    setInstPlaidEnv('production');
-    guideLinkSeqRef.current += 1;
-    setGuideLinkError(null);
-  };
-
   const startEditInstitution = (inst: InstitutionItem) => {
-    const cfg = inst.config || {};
-    const initAppId = String(cfg.application_id || cfg.app_id || '').trim();
-    const initAspspName = String(cfg.aspsp_name || '').trim();
-    const initAspspCountry = String(cfg.aspsp_country || '').trim().toUpperCase();
-    const initRedirectUrl = String(cfg.redirect_url || '').trim();
-    const initQueryId = String(cfg.query_id || '').trim();
-    const initMcpUrl = String(cfg.mcp_url || '').trim();
-    const initEnv = String(cfg.environment || '').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
-
-    instFormSeqRef.current += 1;
-    editingInstIdRef.current = inst.id;
-    setEditingInstId(inst.id);
-    setEditingInitialCfg({
-      application_id: initAppId,
-      aspsp_name: initAspspName,
-      aspsp_country: initAspspCountry,
-      redirect_url: initRedirectUrl,
-      query_id: initQueryId,
-      mcp_url: initMcpUrl,
-      environment: initEnv,
-    });
-    setInstId(inst.id);
-    setInstName(inst.name);
-    setInstConnector(inst.connector_type);
-    setInstCountry(inst.country_group);
-    setInstVpn(inst.country_group === 'GLOBAL' ? false : inst.require_vpn_match);
-    setInstPortal(inst.portal_url || '');
-    setInstEnableSessionId('');
-    setInstPlaidEnv(initEnv);
-    if (inst.connector_type === 'enable_banking') {
-      setInstExtraConfig('');
-      setInstEnableAppId(initAppId);
-      setInstEnableAspspName(initAspspName);
-      setInstEnableAspspCountry(initAspspCountry);
-      setInstEnableRedirectUrl(initRedirectUrl);
-    } else {
-      setInstEnableAppId('');
-      setInstEnableAspspName('');
-      setInstEnableAspspCountry('');
-      setInstEnableRedirectUrl('');
-      if (inst.connector_type === 'ibkr_flex') {
-        setInstExtraConfig(initQueryId);
-      } else if (inst.connector_type.endsWith('_mcp')) {
-        setInstExtraConfig(initMcpUrl);
-      } else {
-        setInstExtraConfig('');
-      }
-    }
+    loadInstitutionForEdit(inst);
     setConfirmDeleteInst(null);
     resetEnableBankingAuthState();
     resetRobinhoodAuthState();
     resetPlaidLinkState();
     resetSyncHelperState();
     setFeedback(null);
-    guideLinkSeqRef.current += 1;
-    setGuideLinkError(null);
-    queueMicrotask(() => instNameInputRef.current?.focus());
-  };
-
-  const handleAddInstitution = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (savingInstRef.current || !instId.trim() || !instName.trim()) return;
-    const isEditing = editingInstIdRef.current !== null;
-    const formSeq = instFormSeqRef.current;
-    const savedName = instName.trim();
-    savingInstRef.current = true;
-    setSavingInst(true);
-    setFeedback(null);
-    try {
-      const extraCfg: Record<string, unknown> = {};
-      if (isEditing) {
-        // On edits, only transmit changed config keys so concurrent server-side updates
-        // (e.g. from start_auth) are merged cleanly rather than overwritten with stale copies.
-        if (instConnector === 'enable_banking') {
-          const nextAppId = instEnableAppId.trim();
-          const nextAspspName = instEnableAspspName.trim();
-          const nextAspspCountry = instEnableAspspCountry.trim().toUpperCase();
-          const nextRedirect = instEnableRedirectUrl.trim();
-          if (nextAppId !== editingInitialCfg.application_id) {
-            extraCfg.application_id = nextAppId;
-            extraCfg.app_id = null;
-          }
-          if (nextAspspName !== editingInitialCfg.aspsp_name) {
-            extraCfg.aspsp_name = nextAspspName;
-          }
-          if (nextAspspCountry !== editingInitialCfg.aspsp_country) {
-            extraCfg.aspsp_country = nextAspspCountry;
-          }
-          if (nextRedirect !== editingInitialCfg.redirect_url) {
-            extraCfg.redirect_url = nextRedirect;
-          }
-          if (instEnableSessionId.trim()) {
-            extraCfg.session_id = instEnableSessionId.trim();
-          }
-        } else if (instConnector === 'ibkr_flex') {
-          const nextQ = instExtraConfig.trim();
-          if (nextQ !== editingInitialCfg.query_id) {
-            extraCfg.query_id = nextQ;
-          }
-        } else if (instConnector.endsWith('_mcp')) {
-          const nextMcp = instExtraConfig.trim();
-          if (nextMcp !== editingInitialCfg.mcp_url) {
-            extraCfg.mcp_url = nextMcp;
-          }
-        } else if (instConnector === 'plaid') {
-          if (instPlaidEnv !== editingInitialCfg.environment) {
-            extraCfg.environment = instPlaidEnv;
-          }
-        }
-      } else if (instConnector === 'enable_banking') {
-        if (instEnableAppId.trim()) extraCfg.application_id = instEnableAppId.trim();
-        if (instEnableSessionId.trim()) extraCfg.session_id = instEnableSessionId.trim();
-        if (instEnableAspspName.trim()) extraCfg.aspsp_name = instEnableAspspName.trim();
-        if (instEnableAspspCountry.trim()) extraCfg.aspsp_country = instEnableAspspCountry.trim().toUpperCase();
-        if (instEnableRedirectUrl.trim()) extraCfg.redirect_url = instEnableRedirectUrl.trim();
-      } else if (instConnector === 'plaid') {
-        extraCfg.environment = instPlaidEnv;
-      } else if (instExtraConfig.trim()) {
-        if (instConnector === 'ibkr_flex') {
-          extraCfg.query_id = instExtraConfig.trim();
-        } else if (instConnector.endsWith('_mcp')) {
-          extraCfg.mcp_url = instExtraConfig.trim();
-        }
-      }
-
-      const payload: Record<string, unknown> = {
-        mode: isEditing ? 'update' : 'create',
-        id: instId.trim(),
-        name: savedName,
-        connector_type: instConnector,
-        country_group: instCountry,
-        require_vpn_match: instCountry === 'GLOBAL' ? false : instVpn,
-        portal_url: instPortal.trim() || null,
-        config: extraCfg,
-      };
-      await bridge.callServerTool('app_add_institution', { payload });
-      if (!mountedRef.current) return;
-      // Only reset the form if the user did not switch to editing another institution mid-save
-      if (instFormSeqRef.current === formSeq) {
-        resetInstitutionForm();
-      }
-      setFeedback({
-        kind: 'status',
-        text: isEditing
-          ? `Institution '${savedName}' updated in local ledger.`
-          : 'Institution saved to local ledger.',
-      });
-      await onRefresh();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setFeedback({ kind: 'error', text: `Could not save institution: ${errMsg(err)}` });
-    } finally {
-      savingInstRef.current = false;
-      if (mountedRef.current) setSavingInst(false);
-    }
   };
 
   const openDeleteConfirm = (inst: InstitutionItem, triggerEl: HTMLButtonElement | null) => {
@@ -490,7 +293,7 @@ export const ConnectionsTab: React.FC<Props> = ({
         delete_credentials: deleteCredsToo,
       });
       if (!mountedRef.current) return;
-      if (editingInstIdRef.current === target.id) resetInstitutionForm();
+      resetInstitutionFormIfEditing(target.id);
       if (authTargetIdRef.current === target.id) {
         resetEnableBankingAuthState();
       }
@@ -606,7 +409,10 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const handleDemoSwitch = async () => {
+    if (modeSwitchingRef.current || isSavingInstitution()) return;
+    modeSwitchingRef.current = true;
     setShowCredSecret(false);
+    remaskEnableSessionId();
     setBusyAction(true);
     setFeedback(null);
     try {
@@ -618,12 +424,16 @@ export const ConnectionsTab: React.FC<Props> = ({
     } catch (err) {
       setFeedback({ kind: 'error', text: `Demo switch failed: ${errMsg(err)}` });
     } finally {
+      modeSwitchingRef.current = modeSwitching;
       setBusyAction(false);
     }
   };
 
   const handleLiveSwitch = async () => {
+    if (modeSwitchingRef.current || isSavingInstitution()) return;
+    modeSwitchingRef.current = true;
     setShowCredSecret(false);
+    remaskEnableSessionId();
     setBusyAction(true);
     setFeedback(null);
     try {
@@ -632,6 +442,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     } catch (err) {
       setFeedback({ kind: 'error', text: `Live switch failed: ${errMsg(err)}` });
     } finally {
+      modeSwitchingRef.current = modeSwitching;
       setBusyAction(false);
     }
   };
@@ -641,17 +452,6 @@ export const ConnectionsTab: React.FC<Props> = ({
       await bridge.openLink(url);
     } catch (err) {
       setFeedback({ kind: 'error', text: `Could not open link: ${errMsg(err)}` });
-    }
-  };
-
-  const handleOpenGuideLink = async (url: string) => {
-    const seq = ++guideLinkSeqRef.current;
-    setGuideLinkError(null);
-    try {
-      await bridge.openLink(url);
-    } catch (err) {
-      if (!mountedRef.current || guideLinkSeqRef.current !== seq) return;
-      setGuideLinkError(`Could not open link: ${errMsg(err)}`);
     }
   };
 
@@ -776,17 +576,6 @@ export const ConnectionsTab: React.FC<Props> = ({
     }
   };
 
-  const linkingGuide = getInstitutionLinkingGuide(instConnector, {
-    slug: instId,
-    countryGroup: instCountry,
-    countryGroupCodes: Object.keys(connections.country_groups),
-    isEditing: editingInstId !== null,
-    sharedEnableBanking: connections.shared_enable_banking,
-    sharedPlaid: connections.shared_plaid,
-    gdriveStandaloneOauthConfigured: connections.gdrive_standalone_oauth_configured,
-    importsDir: connections.imports_dir,
-  });
-
   return (
     <>
       <div className="fp-card">
@@ -910,12 +699,22 @@ export const ConnectionsTab: React.FC<Props> = ({
               );
             })()}
             {connections.data_mode === 'demo' && (
-              <button type="button" className="fp-btn fp-btn--primary" disabled={busyAction} onClick={handleLiveSwitch}>
+              <button
+                type="button"
+                className="fp-btn fp-btn--primary"
+                disabled={isModeSwitching || savingInst}
+                onClick={handleLiveSwitch}
+              >
                 Switch to Live Ledger
               </button>
             )}
-            <button type="button" className="fp-btn" disabled={busyAction} onClick={handleDemoSwitch}>
-              {busyAction ? 'Switching...' : 'Load Isolated Demo Data'}
+            <button
+              type="button"
+              className="fp-btn"
+              disabled={isModeSwitching || savingInst}
+              onClick={handleDemoSwitch}
+            >
+              {isModeSwitching ? 'Switching...' : 'Load Isolated Demo Data'}
             </button>
           </div>
         </div>
@@ -1379,300 +1178,14 @@ export const ConnectionsTab: React.FC<Props> = ({
       </div>
 
       <div className="fp-grid-2">
-        <form
-          className="fp-card"
-          aria-label={editingInstId ? 'Edit Institution' : 'Add Institution'}
-          onSubmit={handleAddInstitution}
-        >
-          <div className="fp-card-header">
-            <h3 className="fp-card-title">
-              {editingInstId ? `Edit Institution (${editingInstId})` : 'Add Institution'}
-            </h3>
-            {editingInstId && (
-              <button type="button" className="fp-btn" onClick={resetInstitutionForm}>
-                <X size={12} aria-hidden="true" /> Cancel Edit
-              </button>
-            )}
-          </div>
-          <div className="fp-form-row">
-            <input
-              aria-label="Institution Slug"
-              required
-              readOnly={editingInstId !== null}
-              className="fp-input"
-              placeholder="Slug (e.g. openbank_es)"
-              value={instId}
-              onChange={(e) => setInstId(e.target.value)}
-            />
-            <input
-              ref={instNameInputRef}
-              aria-label="Institution Display Name"
-              required
-              className="fp-input"
-              style={{ flex: 1 }}
-              placeholder="Display Name (e.g. Openbank Spain)"
-              value={instName}
-              onChange={(e) => setInstName(e.target.value)}
-            />
-          </div>
-          <div className="fp-form-row">
-            <select
-              aria-label="Connector Type"
-              disabled={editingInstId !== null}
-              className="fp-select"
-              value={instConnector}
-              onChange={(e) => {
-                setInstConnector(e.target.value);
-                setInstExtraConfig('');
-                setInstEnableAppId('');
-                setInstEnableSessionId('');
-                setInstEnableAspspName('');
-                setInstEnableAspspCountry('');
-                setInstEnableRedirectUrl('');
-                setInstPlaidEnv('production');
-                guideLinkSeqRef.current += 1;
-                setGuideLinkError(null);
-              }}
-            >
-              {CONNECTOR_TYPE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-              {!CONNECTOR_TYPE_OPTIONS.some((opt) => opt.value === instConnector) && (
-                <option value={instConnector}>
-                  {instConnector === 'teller'
-                    ? 'Teller.io (Discontinued — API Shut Down July 2026)'
-                    : instConnector}
-                </option>
-              )}
-            </select>
-            <select
-              aria-label="Country / VPN Group"
-              className="fp-select"
-              value={instCountry}
-              onChange={(e) => {
-                const next = e.target.value;
-                setInstCountry(next);
-                setInstVpn(next !== 'GLOBAL');
-              }}
-            >
-              {Array.from(
-                new Set([
-                  'US',
-                  'ES',
-                  'EU',
-                  'GLOBAL',
-                  ...Object.keys(connections.country_groups).map((c) => c.trim().toUpperCase()),
-                  instCountry,
-                ].filter(Boolean)),
-              ).map((code) => (
-                <option key={code} value={code}>
-                  Country: {code}
-                </option>
-              ))}
-            </select>
-          </div>
-          {(instConnector === 'ibkr_flex' || instConnector.endsWith('_mcp')) && (
-            <div className="fp-form-row">
-              <input
-                aria-label={instConnector === 'ibkr_flex' ? 'IBKR Flex Query ID' : 'Optional Custom MCP Endpoint URL'}
-                className="fp-input"
-                style={{ flex: 1 }}
-                placeholder={
-                  instConnector === 'ibkr_flex'
-                    ? 'IBKR Flex Query ID (e.g. 123456)'
-                    : 'Optional Remote MCP URL (required for schwab_mcp pilot)'
-                }
-                value={instExtraConfig}
-                onChange={(e) => setInstExtraConfig(e.target.value)}
-              />
-            </div>
-          )}
-          {instConnector === 'enable_banking' && (
-            <>
-              <div className="fp-form-row">
-                <input
-                  aria-label="Enable Banking Bank Name"
-                  className="fp-input"
-                  style={{ flex: '1 1 150px' }}
-                  placeholder="Optional Bank / ASPSP Name (e.g. Openbank)"
-                  value={instEnableAspspName}
-                  onChange={(e) => setInstEnableAspspName(e.target.value)}
-                />
-                <input
-                  aria-label="Enable Banking Bank Country"
-                  maxLength={2}
-                  className="fp-input"
-                  style={{ width: 88 }}
-                  placeholder="Country (ES)"
-                  value={instEnableAspspCountry}
-                  onChange={(e) => setInstEnableAspspCountry(e.target.value.toUpperCase())}
-                />
-                <input
-                  aria-label="Enable Banking Redirect URL"
-                  className="fp-input"
-                  style={{ flex: '1 1 180px' }}
-                  placeholder="Optional Redirect URL (https://...)"
-                  value={instEnableRedirectUrl}
-                  onChange={(e) => setInstEnableRedirectUrl(e.target.value)}
-                />
-              </div>
-              <div className="fp-form-row">
-                <input
-                  aria-label="Enable Banking Application ID"
-                  className="fp-input"
-                  style={{ flex: 1 }}
-                  placeholder="Optional App ID (leave blank to use shared enable_banking:app_id)"
-                  value={instEnableAppId}
-                  onChange={(e) => setInstEnableAppId(e.target.value)}
-                />
-                <input
-                  aria-label="Enable Banking Session ID"
-                  className="fp-input"
-                  style={{ flex: 1 }}
-                  placeholder="Optional Session ID (or click Authorize SCA after saving)"
-                  value={instEnableSessionId}
-                  onChange={(e) => setInstEnableSessionId(e.target.value)}
-                />
-              </div>
-            </>
-          )}
-          {instConnector === 'plaid' && (
-            <div className="fp-form-row">
-              <select
-                aria-label="Plaid Environment"
-                className="fp-select"
-                style={{ flex: 1 }}
-                value={instPlaidEnv}
-                onChange={(e) => setInstPlaidEnv(e.target.value === 'sandbox' ? 'sandbox' : 'production')}
-              >
-                <option value="production">Plaid Environment: Production (Live &amp; Free Trial Plan)</option>
-                <option value="sandbox">Plaid Environment: Sandbox (Mock Test Data)</option>
-              </select>
-            </div>
-          )}
-          <div className="fp-form-row">
-            <input
-              aria-label="Optional Portal URL"
-              className="fp-input"
-              style={{ flex: 1 }}
-              placeholder="Optional Portal URL (https://...)"
-              value={instPortal}
-              onChange={(e) => setInstPortal(e.target.value)}
-            />
-            <label className="fp-kpi-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <input
-                type="checkbox"
-                checked={instVpn}
-                disabled={instCountry === 'GLOBAL'}
-                onChange={(e) => setInstVpn(e.target.checked)}
-              />
-              Require VPN match
-            </label>
-            <button type="submit" className="fp-btn fp-btn--primary" disabled={savingInst}>
-              <Plus size={13} aria-hidden="true" />{' '}
-              {savingInst ? 'Saving...' : editingInstId ? 'Save Changes' : 'Save'}
-            </button>
-          </div>
-          <section
-            aria-labelledby={linkingGuideHeadingId}
-            className="fp-subpanel fp-linking-guide"
-          >
-            <div className="fp-card-header fp-guide-header">
-              <h4 id={linkingGuideHeadingId} className="fp-guide-heading">
-                <Info size={13} aria-hidden="true" /> Next Steps to Link: {linkingGuide.title}
-              </h4>
-              <span className="fp-badge fp-badge--readonly">{linkingGuide.postureBadge}</span>
-            </div>
-            <p className="fp-kpi-sub" style={{ margin: 0 }}>
-              {linkingGuide.summary}
-            </p>
-            {linkingGuide.reservedSlugWarning && (
-              <p className="fp-guide-note fp-guide-note--warn">
-                {renderGuideSegments(linkingGuide.reservedSlugWarning)}
-              </p>
-            )}
-            {linkingGuide.countryHint && (
-              <p className="fp-guide-note">
-                {renderGuideSegments(linkingGuide.countryHint)}
-              </p>
-            )}
-            <ol className="fp-guide-steps">
-              {linkingGuide.steps.map((step, idx) => (
-                <li key={idx}>{renderGuideSegments(step)}</li>
-              ))}
-            </ol>
-            {linkingGuide.safetyNote && (
-              <p
-                className={`fp-guide-note ${
-                  linkingGuide.safetyNote.tone === 'warn' ? 'fp-guide-note--warn' : ''
-                }`}
-              >
-                {renderGuideSegments(linkingGuide.safetyNote.segments)}
-              </p>
-            )}
-            {(linkingGuide.keyringShortcuts.length > 0 ||
-              (linkingGuide.setupLink && bridge.canOpenLinks)) && (
-              <div className="fp-form-row fp-guide-actions">
-                {linkingGuide.keyringShortcuts.map((sc) => {
-                  const targetSlug = resolveKeyringShortcutSlug(sc, instId, editingInstId !== null);
-                  const ariaTarget = targetSlug
-                    ? `${targetSlug} field ${sc.field}`
-                    : `field ${sc.field}`;
-                  const ariaStatus =
-                    sc.status === 'set'
-                      ? ' (already set)'
-                      : sc.status === 'stored'
-                        ? ' (stored)'
-                        : sc.optional
-                          ? ' (optional)'
-                          : '';
-                  const visibleStatus =
-                    sc.status === 'set'
-                      ? ' (set)'
-                      : sc.status === 'stored'
-                        ? ' (stored)'
-                        : sc.optional
-                          ? ' (optional)'
-                          : '';
-                  return (
-                    <button
-                      key={`${sc.slugMode}:${sc.field}`}
-                      type="button"
-                      className="fp-btn"
-                      aria-disabled={savingCredential || undefined}
-                      aria-label={`Pre-fill OS Keyring for ${ariaTarget}${ariaStatus}`}
-                      onClick={() => handlePreFillKeyring(sc)}
-                    >
-                      {sc.status === 'set' ? (
-                        <CheckCircle2 size={12} aria-hidden="true" />
-                      ) : (
-                        <KeyRound size={12} aria-hidden="true" />
-                      )}{' '}
-                      Pre-fill: {sc.label}
-                      {visibleStatus}
-                    </button>
-                  );
-                })}
-                {linkingGuide.setupLink && bridge.canOpenLinks && (
-                  <button
-                    type="button"
-                    className="fp-btn"
-                    onClick={() => handleOpenGuideLink(linkingGuide.setupLink!.url)}
-                  >
-                    <ExternalLink size={12} aria-hidden="true" /> {linkingGuide.setupLink.label}
-                  </button>
-                )}
-              </div>
-            )}
-            {guideLinkError && linkingGuide.setupLink && bridge.canOpenLinks && (
-              <div role="alert" className="fp-alert fp-alert--danger">
-                {guideLinkError}
-              </div>
-            )}
-          </section>
-        </form>
+        <InstitutionForm
+          form={institutionForm}
+          connections={connections}
+          canOpenLinks={bridge.canOpenLinks}
+          modeSwitching={isModeSwitching}
+          savingCredential={savingCredential}
+          handlePreFillKeyring={handlePreFillKeyring}
+        />
 
         <CredentialForm form={credentialForm} />
       </div>
@@ -1687,9 +1200,9 @@ export const ConnectionsTab: React.FC<Props> = ({
           resetEnableBankingAuthState();
           resetRobinhoodAuthState();
           resetPlaidLinkState();
+          remaskEnableSessionId();
           if (mode === 'full' || mode === 'connections_only') {
-            setEditingInstId(null);
-            editingInstIdRef.current = null;
+            leaveEditMode();
             setConfirmDeleteInst(null);
             resetSyncHelperState();
           }
