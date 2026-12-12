@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..db.enums import DEFAULT_TAX_BUCKET_BY_TYPE, AccountType, TaxBucket
 from ..db.repository import (
     ALLOWED_PROPERTY_LEDGER_ENTRY_TYPES,
     LedgerRepository,
@@ -907,12 +908,9 @@ def commit_reviewed_statement(
             }
         elif record_type == "holding_snapshot":
             raw_acc_id = payload.get("account_id")
-            if not isinstance(raw_acc_id, str) or not raw_acc_id.strip():
-                raise ValueError("holding_snapshot requires a non-empty 'account_id'.")
+            if not isinstance(raw_acc_id, str) or not raw_acc_id.strip() or len(raw_acc_id.strip()) > 80:
+                raise ValueError("holding_snapshot requires a non-empty 'account_id' (<= 80 chars).")
             acc_id = raw_acc_id.strip()
-            acc_row = conn.execute("SELECT id FROM accounts WHERE id = ?", (acc_id,)).fetchone()
-            if acc_row is None:
-                raise ValueError(f"Account '{acc_id}' not found.")
             raw_ticker = payload.get("ticker")
             if not isinstance(raw_ticker, str) or not raw_ticker.strip() or len(raw_ticker.strip()) > 40:
                 raise ValueError("holding_snapshot requires a non-empty 'ticker' (<= 40 chars).")
@@ -920,6 +918,69 @@ def commit_reviewed_statement(
             as_of = _validate_strict_iso_day(payload.get("as_of_date"), "as_of_date")
             fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
             ccy = _validate_strict_currency(payload.get("currency"), default="USD")
+
+            acc_row = conn.execute("SELECT id, institution_id FROM accounts WHERE id = ?", (acc_id,)).fetchone()
+            if acc_row is None:
+                raw_inst_id = payload.get("institution_id")
+                if not (isinstance(raw_inst_id, str) and raw_inst_id.strip()):
+                    summary_raw = doc.get("extracted_summary_json")
+                    if isinstance(summary_raw, str) and summary_raw.strip():
+                        try:
+                            summary_obj = json.loads(summary_raw)
+                            if isinstance(summary_obj, dict):
+                                raw_inst_id = summary_obj.get("portal_id") or summary_obj.get("institution_id")
+                        except ValueError:
+                            raw_inst_id = None
+                if not isinstance(raw_inst_id, str) or not raw_inst_id.strip():
+                    raise ValueError(f"Account '{acc_id}' not found.")
+                inst_id = raw_inst_id.strip()
+                inst_row = conn.execute("SELECT id, connector_type FROM institutions WHERE id = ?", (inst_id,)).fetchone()
+                if inst_row is None:
+                    raise ValueError(f"Institution '{inst_id}' not found.")
+                if str(inst_row["connector_type"] or "") == "market_data":
+                    raise ValueError(f"Cannot attach holdings account to market_data institution '{inst_id}'.")
+                acct_type_str = str(payload.get("account_type") or AccountType.OTHER.value).strip().lower()
+                allowed_acct_types = {t.value for t in AccountType}
+                if acct_type_str not in allowed_acct_types:
+                    raise ValueError(f"Unsupported account_type '{acct_type_str}'.")
+                default_bucket = DEFAULT_TAX_BUCKET_BY_TYPE[AccountType(acct_type_str)].value
+                tax_bucket_str = str(payload.get("tax_bucket") or default_bucket).strip().lower()
+                allowed_buckets = {b.value for b in TaxBucket}
+                if tax_bucket_str not in allowed_buckets:
+                    raise ValueError(f"Unsupported tax_bucket '{tax_bucket_str}'.")
+                acct_name = _redact_sensitive_preview(str(payload.get("account_name") or acc_id).strip()[:120]) or acc_id
+                repo.upsert_account(
+                    {
+                        "id": acc_id,
+                        "institution_id": inst_id,
+                        "name": acct_name,
+                        "account_type": acct_type_str,
+                        "tax_bucket": tax_bucket_str,
+                        "currency": ccy,
+                        "balance_local": 0.0,
+                        "balance_as_of": as_of,
+                        "institution_locked": inst_id != "statement_imports",
+                        "active": True,
+                    },
+                    conn=conn,
+                )
+                acc_inst_id = inst_id
+            else:
+                acc_inst_id = str(acc_row["institution_id"])
+
+            if doc.get("source_type") == "browser_download" and acc_inst_id:
+                bf_row = conn.execute(
+                    "SELECT id FROM institutions WHERE id = ? AND connector_type = 'browser_fallback'",
+                    (acc_inst_id,),
+                ).fetchone()
+                if bf_row is not None:
+                    repo.update_institution_sync_state(
+                        acc_inst_id,
+                        status="ok",
+                        synced_at=utc_now_iso(),
+                        error=None,
+                        conn=conn,
+                    )
             qty = _validate_finite_float(payload.get("quantity"), "quantity")
             if qty is None:
                 raise ValueError("quantity is required.")

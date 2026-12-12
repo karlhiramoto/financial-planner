@@ -96,7 +96,7 @@
 - **Arguments:** `document_id: int`, `record_type: Literal["property_cashflow","mortgage_update","property_ledger_entry","holding_snapshot","tax_document_summary"]`, `payload: dict`
 - **Output (`structuredContent`):**
   - Commits user-verified structured fields (single or batch `cashflows`/`entries` arrays, plus optional `payment_entry` on `mortgage_update`) extracted from a `needs_review` document and marks it `parsed`.
-  - `holding_snapshot` also supports omitted/zero price with automatic `market_data_global` / last-known-price resolution before `net_worth_snapshots` recomputation.
+  - `holding_snapshot` also supports optional account auto-creation (`institution_id`, `account_name`, `account_type`, `tax_bucket`) when `account_id` does not yet exist, marks `browser_fallback` institutions fresh on `browser_download` commits, and supports omitted/zero price with automatic `market_data_global` / last-known-price resolution before `net_worth_snapshots` recomputation.
 
 #### `load_demo_data`
 - **Phase:** 1
