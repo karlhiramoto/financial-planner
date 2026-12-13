@@ -12,8 +12,10 @@ import {
 } from 'recharts';
 import { MessageSquare, AlertTriangle, Database, ChevronRight, RefreshCw } from 'lucide-react';
 import {
+  AccountsGroupFilter,
   CurrencyCode,
   HostBridge,
+  InstitutionSummaryItem,
   NetWorthSnapshotCoverage,
   NetWorthSummary,
   formatMoney,
@@ -32,7 +34,7 @@ interface Props {
   bridge: HostBridge;
   dataModeResetSeq?: number;
   onLoadDemo: () => Promise<void>;
-  onSelectInstitution?: (institutionId: string) => void;
+  onSelectInstitution?: (institutionId: string, group?: AccountsGroupFilter) => void;
   canRebuildHistory?: boolean;
   onRebuildHistory?: (startDate?: string) => Promise<Record<string, unknown> | void>;
   onAddBalanceCheckpoint?: (payload: {
@@ -43,22 +45,32 @@ interface Props {
   }) => Promise<boolean | void>;
 }
 
-const PIE_COLORS = ['#0d9488', '#3b82f6', '#8b5cf6', '#f59e0b'];
+const SERIES_COLORS = {
+  brokers: '#0d9488',
+  retirement: '#ec4899',
+  cash: '#3b82f6',
+  primaryRe: '#8b5cf6',
+  rentalRe: '#f59e0b',
+} as const;
 
 export function buildOverviewPieData(totals: NetWorthSummary['totals']) {
   return [
-    { name: 'Brokers & Retirement', value: Math.max(0, totals.brokers_usd) },
-    { name: 'Cash & Liquid', value: Math.max(0, totals.cash_usd) },
-    { name: 'Primary Residence Equity', value: Math.max(0, totals.primary_residence_net_usd) },
-    { name: 'Rental RE Equity', value: Math.max(0, totals.rental_real_estate_net_usd) },
-  ]
-    .filter((d) => d.value > 0)
-    .map((d, idx) => ({ ...d, fill: PIE_COLORS[idx % PIE_COLORS.length] }));
+    { name: 'Brokers', value: Math.max(0, totals.brokers_usd), fill: SERIES_COLORS.brokers },
+    { name: 'Retirement', value: Math.max(0, totals.retirement_usd ?? 0), fill: SERIES_COLORS.retirement },
+    { name: 'Cash & Liquid', value: Math.max(0, totals.cash_usd), fill: SERIES_COLORS.cash },
+    {
+      name: 'Primary Residence Equity',
+      value: Math.max(0, totals.primary_residence_net_usd),
+      fill: SERIES_COLORS.primaryRe,
+    },
+    { name: 'Rental RE Equity', value: Math.max(0, totals.rental_real_estate_net_usd), fill: SERIES_COLORS.rentalRe },
+  ].filter((d) => d.value > 0);
 }
 
 export interface OverviewChartPoint {
   date: string;
   Brokers: number;
+  Retirement: number;
   Cash: number;
   PrimaryRE: number;
   RentalRE: number;
@@ -77,6 +89,7 @@ export function buildOverviewChartHistory(
     return {
       date: snap.as_of_date,
       Brokers: Math.round(snap.brokers_usd * scale),
+      Retirement: Math.round((snap.retirement_usd ?? 0) * scale),
       Cash: Math.round(snap.cash_usd * scale),
       PrimaryRE: Math.round(snap.primary_residence_net_usd * scale),
       RentalRE: Math.round(snap.rental_real_estate_net_usd * scale),
@@ -85,6 +98,31 @@ export function buildOverviewChartHistory(
       coverage: snap.coverage ?? null,
     };
   });
+}
+
+/**
+ * Dates whose `brokers_usd` still includes retirement money. The server splits every row whose per-account values
+ * reconcile, and flags `coverage.investments_split_unverified` when a covered row had to fall back unsplit.
+ */
+function findCombinedSnapshotDates(history: NetWorthSummary['history']): Set<string> {
+  if (!history.some((snap) => (snap.retirement_usd ?? 0) > 0)) return new Set();
+  return new Set(
+    history
+      .filter(
+        (snap) =>
+          (!snap.coverage || snap.coverage.investments_split_unverified) &&
+          snap.brokers_usd > 0 &&
+          (snap.retirement_usd ?? 0) === 0,
+      )
+      .map((snap) => snap.as_of_date),
+  );
+}
+
+/** Pick the Accounts filter that keeps every bank and debt account counted in the clicked row visible. */
+function resolveBankClickGroup(item: InstitutionSummaryItem): AccountsGroupFilter {
+  const hasDebt = (item.debt_accounts_count ?? 0) > 0 || item.debt_usd > 0;
+  if (!hasDebt) return 'banks';
+  return item.bank_accounts_count === 0 ? 'debt' : 'all';
 }
 
 export function filterOverviewHistoryByWindow(
@@ -136,6 +174,7 @@ const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payloa
         </span>
       </div>
       <div>Brokers: {formatSignedCurrency(pt.Brokers, currency)}</div>
+      <div>Retirement: {formatSignedCurrency(pt.Retirement, currency)}</div>
       <div>Cash: {formatSignedCurrency(pt.Cash, currency)}</div>
       <div>Primary RE: {formatSignedCurrency(pt.PrimaryRE, currency)}</div>
       <div>Rental RE: {formatSignedCurrency(pt.RentalRE, currency)}</div>
@@ -193,17 +232,22 @@ export const OverviewTab: React.FC<Props> = ({
 
   const fx = resolveFx(netWorth.fx_usd_per_eur);
   const t = netWorth.totals;
+  const retirementUsd = t.retirement_usd ?? 0;
   const isEmpty =
     t.total_usd === 0 &&
     t.brokers_usd === 0 &&
+    retirementUsd === 0 &&
     t.cash_usd === 0 &&
     t.total_debt_usd === 0 &&
     netWorth.history.length === 0;
 
   const pieData = buildOverviewPieData(t);
+  const pieTotal = pieData.reduce((sum, d) => sum + d.value, 0);
 
   const allChartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
   const chartHistory = filterOverviewHistoryByWindow(allChartHistory, historyWindow);
+  const combinedDates = findCombinedSnapshotDates(netWorth.history);
+  const lastCombinedDate = chartHistory.filter((pt) => combinedDates.has(pt.date)).at(-1)?.date;
   const hc = netWorth.history_coverage;
 
   const handleRebuildClick = async () => {
@@ -281,7 +325,7 @@ export const OverviewTab: React.FC<Props> = ({
   };
 
   const handleDiscuss = async () => {
-    const summary = `Net Worth (${currency}): ${formatMoney(t.total_usd, currency, fx)} (FX EUR/USD ${fx.toFixed(4)}). Brokers: ${formatMoney(t.brokers_usd, currency, fx)}, Cash: ${formatMoney(t.cash_usd, currency, fx)}, Primary Residence Equity: ${formatMoney(t.primary_residence_net_usd, currency, fx)}, Rental RE Equity: ${formatMoney(t.rental_real_estate_net_usd, currency, fx)}, Total Debt: ${formatMoney(t.total_debt_usd, currency, fx)}.`;
+    const summary = `Net Worth (${currency}): ${formatMoney(t.total_usd, currency, fx)} (FX EUR/USD ${fx.toFixed(4)}). Brokers: ${formatMoney(t.brokers_usd, currency, fx)}, Retirement: ${formatMoney(retirementUsd, currency, fx)}, Cash: ${formatMoney(t.cash_usd, currency, fx)}, Primary Residence Equity: ${formatMoney(t.primary_residence_net_usd, currency, fx)}, Rental RE Equity: ${formatMoney(t.rental_real_estate_net_usd, currency, fx)}, Total Debt: ${formatMoney(t.total_debt_usd, currency, fx)}.`;
     if (bridge.canUpdateContext) {
       await bridge.updateModelContext(summary);
     }
@@ -321,9 +365,14 @@ export const OverviewTab: React.FC<Props> = ({
           </div>
         </div>
         <div className="fp-card">
-          <div className="fp-card-title">Brokers & Pensions</div>
+          <div className="fp-card-title">Brokers</div>
           <div className="fp-kpi-value">{formatMoney(t.brokers_usd, currency, fx)}</div>
-          <div className="fp-kpi-sub">Investable securities + brokerage cash</div>
+          <div className="fp-kpi-sub">Taxable brokerage &amp; bond accounts</div>
+        </div>
+        <div className="fp-card">
+          <div className="fp-card-title">Retirement</div>
+          <div className="fp-kpi-value">{formatMoney(retirementUsd, currency, fx)}</div>
+          <div className="fp-kpi-sub">401(k), IRA &amp; pension plans</div>
         </div>
         <div className="fp-card">
           <div className="fp-card-title">Cash & Banks</div>
@@ -419,13 +468,19 @@ export const OverviewTab: React.FC<Props> = ({
                 <XAxis dataKey="date" tick={{ fontSize: 10 }} />
                 <YAxis tick={{ fontSize: 10 }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
                 <Tooltip content={<OverviewHistoryTooltip currency={currency} />} />
-                <Area type="monotone" dataKey="Brokers" stackId="1" stroke="#0d9488" fill="#0d9488" fillOpacity={0.6} />
-                <Area type="monotone" dataKey="Cash" stackId="1" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.55} />
-                <Area type="monotone" dataKey="PrimaryRE" stackId="1" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.5} />
-                <Area type="monotone" dataKey="RentalRE" stackId="1" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.5} />
+                <Area type="monotone" dataKey="Brokers" stackId="1" stroke={SERIES_COLORS.brokers} fill={SERIES_COLORS.brokers} fillOpacity={0.6} />
+                <Area type="monotone" dataKey="Retirement" stackId="1" stroke={SERIES_COLORS.retirement} fill={SERIES_COLORS.retirement} fillOpacity={0.55} />
+                <Area type="monotone" dataKey="Cash" stackId="1" stroke={SERIES_COLORS.cash} fill={SERIES_COLORS.cash} fillOpacity={0.55} />
+                <Area type="monotone" dataKey="PrimaryRE" stackId="1" stroke={SERIES_COLORS.primaryRe} fill={SERIES_COLORS.primaryRe} fillOpacity={0.5} />
+                <Area type="monotone" dataKey="RentalRE" stackId="1" stroke={SERIES_COLORS.rentalRe} fill={SERIES_COLORS.rentalRe} fillOpacity={0.5} />
               </AreaChart>
             </ResponsiveContainer>
           </div>
+          {lastCombinedDate && (
+            <div className="fp-kpi-sub" style={{ marginTop: 4 }}>
+              Some snapshots through {lastCombinedDate} combine Brokers &amp; Retirement.
+            </div>
+          )}
           {(hc || rebuildGaps.length > 0 || onAddBalanceCheckpoint) && (
             <details style={{ marginTop: 8 }}>
               <summary className="fp-kpi-sub" style={{ cursor: 'pointer' }}>
@@ -527,6 +582,21 @@ export const OverviewTab: React.FC<Props> = ({
               </PieChart>
             </ResponsiveContainer>
           </div>
+          {pieData.length > 0 && (
+            <div className="fp-pie-legend" role="list" aria-label="Asset Mix legend">
+              {pieData.map((entry) => {
+                const pct = pieTotal > 0 ? (entry.value / pieTotal) * 100 : 0;
+                return (
+                  <span key={entry.name} className="fp-pie-legend-item" role="listitem">
+                    <span className="fp-pie-swatch" style={{ background: entry.fill }} aria-hidden="true" />
+                    <span>
+                      {entry.name} ({pct.toFixed(1)}%)
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          )}
           {netWorth.fx_attribution_latest_period && (
             <div className="fp-kpi-sub">
               Latest Period ({netWorth.fx_attribution_latest_period.from_date} →{' '}
@@ -545,10 +615,13 @@ export const OverviewTab: React.FC<Props> = ({
 
       {netWorth.institution_summary && netWorth.institution_summary.length > 0 && (() => {
         const brokerInsts = netWorth.institution_summary.filter(
-          (item) => item.kind === 'broker' || item.kind === 'mixed',
+          (item) => item.has_broker ?? (item.kind === 'broker' || item.kind === 'mixed'),
+        );
+        const retirementInsts = netWorth.institution_summary.filter(
+          (item) => item.has_retirement ?? item.kind === 'retirement',
         );
         const bankInsts = netWorth.institution_summary.filter(
-          (item) => item.kind === 'bank' || item.kind === 'mixed',
+          (item) => item.has_bank ?? (item.kind === 'bank' || item.kind === 'mixed'),
         );
         return (
           <section className="fp-card" aria-label="Accounts by Institution">
@@ -558,68 +631,22 @@ export const OverviewTab: React.FC<Props> = ({
                 <span className="fp-kpi-sub">Click an institution to inspect accounts &amp; holdings</span>
               )}
             </div>
-            <div className="fp-grid-2">
+            <div className="fp-grid-3">
               {brokerInsts.length > 0 && (
                 <div className="fp-ov-inst-group" role="group" aria-label="Broker institutions">
-                  <div className="fp-ov-inst-group-title">Brokers &amp; Pensions ({brokerInsts.length})</div>
+                  <div className="fp-ov-inst-group-title">Brokers ({brokerInsts.length})</div>
                   <div className="fp-ov-inst-list">
-                    {brokerInsts.map((item) => (
-                      <button
-                        key={`ov-broker-${item.institution_id}`}
-                        type="button"
-                        className="fp-ov-inst-row"
-                        disabled={!onSelectInstitution}
-                        onClick={() => onSelectInstitution?.(item.institution_id)}
-                      >
-                        <span className="fp-ov-inst-main">
-                          <span
-                            className={`fp-status-dot ${
-                              item.is_fresh_24h ? 'fp-status-dot--ok' : 'fp-status-dot--warn'
-                            }`}
-                            title={item.is_fresh_24h ? 'Synced within 24h' : 'Stale or not synced'}
-                            aria-hidden="true"
-                          />
-                          <span className="fp-sr-only">
-                            {item.is_fresh_24h ? 'Fresh, synced within 24 hours. ' : 'Stale or not synced. '}
-                          </span>
-                          <span className="fp-ov-inst-meta">
-                            <strong className="fp-ov-inst-name">{item.name}</strong>
-                            <span className="fp-kpi-sub">
-                              {item.country_group} • {item.accounts_count} acct
-                              {item.accounts_count === 1 ? '' : 's'} • {item.holdings_count} holding
-                              {item.holdings_count === 1 ? '' : 's'}
-                            </span>
-                          </span>
-                        </span>
-                        <span className="fp-ov-inst-val">
-                          <strong>
-                            {formatMoney(
-                              item.kind === 'mixed' ? item.brokers_usd : item.total_usd,
-                              currency,
-                              fx,
-                            )}
-                          </strong>
-                          {onSelectInstitution && <ChevronRight size={14} aria-hidden="true" className="fp-muted" />}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {bankInsts.length > 0 && (
-                <div className="fp-ov-inst-group" role="group" aria-label="Bank institutions">
-                  <div className="fp-ov-inst-group-title">Banks &amp; Cash ({bankInsts.length})</div>
-                  <div className="fp-ov-inst-list">
-                    {bankInsts.map((item) => {
-                      const bankNetUsd = item.total_usd - item.brokers_usd;
+                    {brokerInsts.map((item) => {
+                      const acctCnt = item.broker_accounts_count ?? item.accounts_count;
+                      const holdCnt = item.broker_holdings_count ?? item.holdings_count;
+                      const valUsd = item.kind === 'mixed' ? item.brokers_usd : item.total_usd;
                       return (
                         <button
-                          key={`ov-bank-${item.institution_id}`}
+                          key={`ov-broker-${item.institution_id}`}
                           type="button"
                           className="fp-ov-inst-row"
                           disabled={!onSelectInstitution}
-                          onClick={() => onSelectInstitution?.(item.institution_id)}
+                          onClick={() => onSelectInstitution?.(item.institution_id, 'brokers')}
                         >
                           <span className="fp-ov-inst-main">
                             <span
@@ -635,8 +662,104 @@ export const OverviewTab: React.FC<Props> = ({
                             <span className="fp-ov-inst-meta">
                               <strong className="fp-ov-inst-name">{item.name}</strong>
                               <span className="fp-kpi-sub">
-                                {item.country_group} • {item.accounts_count} acct
-                                {item.accounts_count === 1 ? '' : 's'}
+                                {item.country_group} • {acctCnt} acct
+                                {acctCnt === 1 ? '' : 's'} • {holdCnt} holding
+                                {holdCnt === 1 ? '' : 's'}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="fp-ov-inst-val">
+                            <strong>{formatMoney(valUsd, currency, fx)}</strong>
+                            {onSelectInstitution && <ChevronRight size={14} aria-hidden="true" className="fp-muted" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {retirementInsts.length > 0 && (
+                <div className="fp-ov-inst-group" role="group" aria-label="Retirement institutions">
+                  <div className="fp-ov-inst-group-title">Retirement ({retirementInsts.length})</div>
+                  <div className="fp-ov-inst-list">
+                    {retirementInsts.map((item) => {
+                      const acctCnt = item.retirement_accounts_count ?? item.accounts_count;
+                      const holdCnt = item.retirement_holdings_count ?? item.holdings_count;
+                      const valUsd = item.retirement_usd ?? (item.kind === 'retirement' ? item.total_usd : 0);
+                      return (
+                        <button
+                          key={`ov-retirement-${item.institution_id}`}
+                          type="button"
+                          className="fp-ov-inst-row"
+                          disabled={!onSelectInstitution}
+                          onClick={() => onSelectInstitution?.(item.institution_id, 'retirement')}
+                        >
+                          <span className="fp-ov-inst-main">
+                            <span
+                              className={`fp-status-dot ${
+                                item.is_fresh_24h ? 'fp-status-dot--ok' : 'fp-status-dot--warn'
+                              }`}
+                              title={item.is_fresh_24h ? 'Synced within 24h' : 'Stale or not synced'}
+                              aria-hidden="true"
+                            />
+                            <span className="fp-sr-only">
+                              {item.is_fresh_24h ? 'Fresh, synced within 24 hours. ' : 'Stale or not synced. '}
+                            </span>
+                            <span className="fp-ov-inst-meta">
+                              <strong className="fp-ov-inst-name">{item.name}</strong>
+                              <span className="fp-kpi-sub">
+                                {item.country_group} • {acctCnt} acct
+                                {acctCnt === 1 ? '' : 's'} • {holdCnt} holding
+                                {holdCnt === 1 ? '' : 's'}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="fp-ov-inst-val">
+                            <strong>{formatMoney(valUsd, currency, fx)}</strong>
+                            {onSelectInstitution && <ChevronRight size={14} aria-hidden="true" className="fp-muted" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {bankInsts.length > 0 && (
+                <div className="fp-ov-inst-group" role="group" aria-label="Bank institutions">
+                  <div className="fp-ov-inst-group-title">Banks &amp; Cash ({bankInsts.length})</div>
+                  <div className="fp-ov-inst-list">
+                    {bankInsts.map((item) => {
+                      const bankNetUsd = item.total_usd - item.brokers_usd - (item.retirement_usd ?? 0);
+                      const acctCnt =
+                        item.bank_accounts_count !== undefined || item.debt_accounts_count !== undefined
+                          ? (item.bank_accounts_count ?? 0) + (item.debt_accounts_count ?? 0)
+                          : item.accounts_count;
+                      return (
+                        <button
+                          key={`ov-bank-${item.institution_id}`}
+                          type="button"
+                          className="fp-ov-inst-row"
+                          disabled={!onSelectInstitution}
+                          onClick={() => onSelectInstitution?.(item.institution_id, resolveBankClickGroup(item))}
+                        >
+                          <span className="fp-ov-inst-main">
+                            <span
+                              className={`fp-status-dot ${
+                                item.is_fresh_24h ? 'fp-status-dot--ok' : 'fp-status-dot--warn'
+                              }`}
+                              title={item.is_fresh_24h ? 'Synced within 24h' : 'Stale or not synced'}
+                              aria-hidden="true"
+                            />
+                            <span className="fp-sr-only">
+                              {item.is_fresh_24h ? 'Fresh, synced within 24 hours. ' : 'Stale or not synced. '}
+                            </span>
+                            <span className="fp-ov-inst-meta">
+                              <strong className="fp-ov-inst-name">{item.name}</strong>
+                              <span className="fp-kpi-sub">
+                                {item.country_group} • {acctCnt} acct
+                                {acctCnt === 1 ? '' : 's'}
                                 {item.debt_usd > 0 ? ` • Debt ${formatMoney(item.debt_usd, currency, fx)}` : ''}
                               </span>
                             </span>

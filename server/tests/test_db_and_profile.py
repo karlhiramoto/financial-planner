@@ -488,7 +488,7 @@ def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: P
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [1, 2, 3, 4, 5, 6, 7]
+        assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
         h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
         assert {"raw_asset_class", "source_category"} <= h_cols
 
@@ -615,7 +615,7 @@ def test_schema_v3_without_origin_institution_id_migrates_idempotently_and_upser
         cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
         assert "origin_institution_id" in cols
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4, 5, 6, 7]
+        assert versions == [3, 4, 5, 6, 7, 8]
 
     plain = repo.get_account("early_plain")
     moved = repo.get_account("early_moved")
@@ -786,7 +786,7 @@ def test_schema_v3_to_v6_migration_real_estate_crud_cascades_and_loan_masking(tm
 
     from financial_planner.db.repository import CURRENT_SCHEMA_VERSION, normalize_loan_suffix
 
-    assert CURRENT_SCHEMA_VERSION == 7
+    assert CURRENT_SCHEMA_VERSION == 8
 
     # 1. Build a genuine legacy v3 database lacking property_portals, property_ledger_entries, and v4 columns
     db_path = tmp_path / "legacy_v3.db"
@@ -837,7 +837,7 @@ def test_schema_v3_to_v6_migration_real_estate_crud_cascades_and_loan_masking(tm
     assert {"pm_portal_id", "hoa_portal_id", "hoa_name", "hoa_billing_frequency", "hoa_paid_by", "tax_insurance_paid_by", "statement_match_aliases_json"} <= prop_cols
     assert {"portal_id", "loan_suffix", "escrow_balance", "escrow_includes_tax", "escrow_includes_insurance", "active"} <= mtg_cols
     assert {"property_portals", "property_ledger_entries"} <= tables
-    assert versions == [3, 4, 5, 6, 7]
+    assert versions == [3, 4, 5, 6, 7, 8]
 
     legacy_prop = repo.get_property("legacy_r1")
     assert legacy_prop is not None
@@ -1025,7 +1025,7 @@ def test_schema_v3_to_v6_migration_real_estate_crud_cascades_and_loan_masking(tm
 async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo_clear(tmp_path: Path) -> None:
     import sqlite3
 
-    assert CURRENT_SCHEMA_VERSION == 7
+    assert CURRENT_SCHEMA_VERSION == 8
 
     # 1. Seed a legacy v3 DB without ticker_categories and verify idempotent migration to v4
     db_path = tmp_path / "v3_to_v4.db"
@@ -1067,7 +1067,7 @@ async def test_schema_v4_ticker_categories_crud_legacy_norm_market_data_and_demo
         }
         assert "ticker_categories" in tables
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [3, 4, 5, 6, 7]
+        assert versions == [3, 4, 5, 6, 7, 8]
 
     repo.upsert_institution({"id": "b_us", "name": "Demo Broker", "connector_type": "ibkr_flex", "country_group": "US"})
     repo.upsert_account({"id": "acct_1", "institution_id": "b_us", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD"})
@@ -1801,7 +1801,7 @@ async def test_schema_v4_to_v5_migration_raw_asset_class_source_category_and_res
         h_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(holdings)").fetchall()}
         assert {"raw_asset_class", "source_category"} <= h_cols
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [4, 5, 6, 7]
+        assert versions == [4, 5, 6, 7, 8]
     repo2 = LedgerRepository(db_path)
     assert len(repo2.list_latest_holdings()) == 2
 
@@ -1981,5 +1981,60 @@ async def test_schema_v4_to_v5_migration_raw_asset_class_source_category_and_res
     assert ctrl_row["raw_asset_class"] is None
 
 
+def test_schema_v7_to_v8_migration_adds_retirement_usd_idempotently(tmp_path: Path) -> None:
+    """Opening a v7 database lacking net_worth_snapshots.retirement_usd inspects, migrates to v8, and stays idempotent."""
+    import sqlite3
 
+    from financial_planner.db.migrations import (
+        SCHEMA_PATH,
+        inspect_sqlite_database,
+        run_schema_migrations,
+    )
+
+    db_path = tmp_path / "v7_legacy.db"
+    v8_ddl = SCHEMA_PATH.read_text(encoding="utf-8")
+    v7_ddl = v8_ddl.replace("    retirement_usd REAL NOT NULL DEFAULT 0.0,\n", "")
+    assert "retirement_usd" not in v7_ddl
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(v7_ddl)
+        conn.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (7, '2026-12-01T00:00:00Z')")
+        conn.execute(
+            """
+            INSERT INTO net_worth_snapshots (
+                as_of_date, fx_usd_per_eur, brokers_usd, cash_usd,
+                primary_residence_net_usd, rental_real_estate_net_usd,
+                total_debt_usd, total_usd, total_eur, source
+            ) VALUES ('2026-12-01', 1.14, 500000.0, 25000.0, 0.0, 0.0, 0.0, 525000.0, 460526.32, 'computed')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1. Read-only inspection detects v7 and reports pending v7 -> v8 column migration
+    info = inspect_sqlite_database(db_path)
+    assert info["compatible"] is True
+    assert info["detected_schema_version"] == 7
+    assert info["migration_required"] is True
+    assert "v7 -> v8: Add net_worth_snapshots.retirement_usd column" in info["pending_migrations"]
+
+    # 2. Opening LedgerRepository upgrades v7 -> v8, preserving existing brokers_usd with retirement_usd = 0.0
+    repo = LedgerRepository(db_path)
+    snaps = repo.list_net_worth_snapshots()
+    assert len(snaps) == 1
+    assert snaps[0]["brokers_usd"] == pytest.approx(500000.0)
+    assert snaps[0]["retirement_usd"] == pytest.approx(0.0)
+
+    info_after = inspect_sqlite_database(db_path)
+    assert info_after["detected_schema_version"] == 8
+    assert info_after["migration_required"] is False
+    assert info_after["pending_migrations"] == []
+
+    # 3. Re-running migration is strictly idempotent
+    with sqlite3.connect(db_path) as c2:
+        res2 = run_schema_migrations(c2, now_iso="2026-12-12T00:00:00Z")
+        assert res2["applied_steps"] == []
+        assert res2["to_version"] == 8
 

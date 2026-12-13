@@ -34,6 +34,15 @@ from .enums import (
     parse_tax_bucket,
 )
 from .enums import (
+    INVESTABLE_ACCOUNT_TYPES as INVESTABLE_ACCOUNT_TYPES,
+)
+from .enums import (
+    RETIREMENT_ACCOUNT_TYPES as RETIREMENT_ACCOUNT_TYPES,
+)
+from .enums import (
+    RETIREMENT_TAX_BUCKETS as RETIREMENT_TAX_BUCKETS,
+)
+from .enums import (
     STANDALONE_DEBT_TYPES as STANDALONE_DEBT_TYPES,
 )
 from .migrations import (
@@ -3393,6 +3402,7 @@ class LedgerRepository:
             data["as_of_date"],
             float(data["fx_usd_per_eur"]),
             float(data.get("brokers_usd", 0.0)),
+            float(data.get("retirement_usd", 0.0)),
             float(data.get("cash_usd", 0.0)),
             float(data.get("primary_residence_net_usd", 0.0)),
             float(data.get("rental_real_estate_net_usd", 0.0)),
@@ -3404,13 +3414,14 @@ class LedgerRepository:
         )
         sql = """
             INSERT INTO net_worth_snapshots (
-                as_of_date, fx_usd_per_eur, brokers_usd, cash_usd,
+                as_of_date, fx_usd_per_eur, brokers_usd, retirement_usd, cash_usd,
                 primary_residence_net_usd, rental_real_estate_net_usd,
                 total_debt_usd, total_usd, total_eur, source, coverage_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(as_of_date) DO UPDATE SET
                 fx_usd_per_eur = excluded.fx_usd_per_eur,
                 brokers_usd = excluded.brokers_usd,
+                retirement_usd = excluded.retirement_usd,
                 cash_usd = excluded.cash_usd,
                 primary_residence_net_usd = excluded.primary_residence_net_usd,
                 rental_real_estate_net_usd = excluded.rental_real_estate_net_usd,

@@ -515,7 +515,7 @@ describe('AccountsTab', () => {
 
     // Mixed institution appears in both Brokers & Banks sections
     expect(
-      within(screen.getByRole('region', { name: 'Brokers and Pensions' })).getByText('Demo Euro Bank & Pension'),
+      within(screen.getByRole('region', { name: 'Brokers' })).getByText('Demo Euro Bank & Pension'),
     ).toBeInTheDocument();
     expect(
       within(screen.getByRole('region', { name: 'Banks and Cash' })).getByText('Demo Euro Bank & Pension'),
@@ -1027,7 +1027,7 @@ describe('AccountsTab', () => {
     // and both holdingsFiltered note and .fp-subacct-footer live outside .fp-table-wrap
     const searchInput = screen.getByLabelText(/Search accounts and holdings/i);
     fireEvent.change(searchInput, { target: { value: 'IEUR' } });
-    const euBrokerHeader = within(screen.getByRole('region', { name: 'Brokers and Pensions' })).getByRole('button', {
+    const euBrokerHeader = within(screen.getByRole('region', { name: 'Brokers' })).getByRole('button', {
       name: /Demo Euro Bank & Pension/i,
     });
     expect(euBrokerHeader).toHaveTextContent('1 of 2 holdings');
@@ -1387,5 +1387,117 @@ describe('AccountsTab', () => {
       expect(within(mgr2).queryByLabelText('Custom Category')).not.toBeInTheDocument();
       expect(document.activeElement).toBe(catSelect);
     });
+  });
+
+  it('renders separate Brokers and Retirement sections, filter pills, KPIs, and applies focusGroup', () => {
+    const splitOverview: AccountsOverviewReport = {
+      ...SAMPLE_OVERVIEW,
+      totals: {
+        ...SAMPLE_OVERVIEW.totals,
+        brokers_usd: 360800,
+        brokers_eur: 316491.23,
+        broker_holdings_usd: 356000,
+        broker_cash_usd: 4800,
+        broker_accounts_count: 1,
+        broker_unique_tickers_count: 2,
+        retirement_usd: 71800,
+        retirement_eur: 62982.46,
+        retirement_holdings_usd: 71800,
+        retirement_cash_usd: 0,
+        retirement_accounts_count: 1,
+        retirement_unique_tickers_count: 1,
+        investable_usd: 432600,
+        investable_eur: 379473.68,
+      },
+      broker_institutions: [SAMPLE_OVERVIEW.broker_institutions[0]],
+      retirement_institutions: [
+        {
+          institution_id: 'demo_eu_bank',
+          name: 'Demo Euro Bank & Pension',
+          connector_type: 'enable_banking',
+          country_group: 'ES',
+          last_synced_at: '2026-04-06T08:00:00Z',
+          last_sync_status: 'ok',
+          is_fresh_24h: true,
+          accounts_count: 1,
+          holdings_count: 1,
+          cash_usd: 0,
+          holdings_usd: 71800,
+          total_usd: 71800,
+          total_eur: 62982.46,
+          share_of_retirement_pct: 100,
+          currencies: { EUR: 62982.46 },
+          accounts: [
+            {
+              ...SAMPLE_OVERVIEW.broker_institutions[1].accounts[0],
+              account_group: 'retirement',
+            },
+          ],
+        },
+      ],
+    };
+
+    render(
+      <AccountsTab
+        overview={splitOverview}
+        currency="USD"
+        bridge={makeBridge()}
+        focusInstitutionId="demo_eu_bank"
+        focusGroup="retirement"
+        focusNonce={1}
+        onUpdateAccount={vi.fn(async () => {})}
+        onOpenConnections={vi.fn()}
+      />,
+    );
+
+    const retirementRegion = screen.getByRole('region', { name: 'Retirement' });
+    expect(within(retirementRegion).getByText('Demo Euro Bank & Pension')).toBeInTheDocument();
+    expect(within(retirementRegion).getByText('Demo EU Pension Fund')).toBeInTheDocument();
+    expect(within(retirementRegion).getByText(/100\.0% of Retirement/i)).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Brokers' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Banks and Cash' })).not.toBeInTheDocument();
+
+    const groupBar = screen.getByRole('group', { name: /Account Group Filter/i });
+    fireEvent.click(within(groupBar).getByRole('button', { name: 'All' }));
+    expect(screen.getByRole('region', { name: 'Retirement' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Banks and Cash' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Filter by Institution'), { target: { value: '' } });
+    expect(screen.getByRole('region', { name: 'Brokers' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Retirement' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Banks and Cash' })).toBeInTheDocument();
+  });
+
+  it('drops a click-through group on the next institution change but keeps one the user picked', () => {
+    const renderFocused = () =>
+      render(
+        <AccountsTab
+          overview={SAMPLE_OVERVIEW}
+          currency="USD"
+          bridge={makeBridge()}
+          focusInstitutionId="demo_ibkr"
+          focusGroup="brokers"
+          focusNonce={1}
+          onUpdateAccount={vi.fn(async () => {})}
+          onOpenConnections={vi.fn()}
+        />,
+      );
+    const pill = (name: string) =>
+      within(screen.getByRole('group', { name: /Account Group Filter/i })).getByRole('button', { name });
+    const pickBank = () =>
+      fireEvent.change(screen.getByLabelText('Filter by Institution'), { target: { value: 'demo_us_bank' } });
+
+    const { unmount } = renderFocused();
+    expect(pill('Brokers')).toHaveAttribute('aria-pressed', 'true');
+    pickBank();
+    expect(pill('All')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('region', { name: 'Banks and Cash' })).toBeInTheDocument();
+    unmount();
+
+    renderFocused();
+    fireEvent.click(pill('Brokers'));
+    pickBank();
+    expect(pill('Brokers')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/No accounts or holdings match/i)).toBeInTheDocument();
   });
 });

@@ -303,9 +303,10 @@ def simulate_retirement_drawdown(
         ],
         dtype=np.float64,
     )
-    # Include liquid cash surplus if brokerage buckets are empty
-    if raw_buckets.sum() <= 0.0 and float(nw["totals"]["brokers_usd"]) > 0.0:
-        raw_buckets[0] = float(nw["totals"]["brokers_usd"])
+    # Include investable total if brokerage buckets are empty
+    investable_fallback_usd = float(nw["totals"]["brokers_usd"]) + float(nw["totals"].get("retirement_usd", 0.0))
+    if raw_buckets.sum() <= 0.0 and investable_fallback_usd > 0.0:
+        raw_buckets[0] = investable_fallback_usd
 
     years_to_ret = max(0, ret_age - current_age)
     pre_ret_growth = (1.0 + mu_port) ** years_to_ret

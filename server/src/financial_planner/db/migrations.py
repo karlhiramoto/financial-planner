@@ -1,6 +1,6 @@
 """Canonical SQLite schema inspection and idempotent migration engine.
 
-Single source of truth for schema versions (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5` -> `v6` -> `v7`),
+Single source of truth for schema versions (`v0`/`v1` -> `v2` -> `v3` -> `v4` -> `v5` -> `v6` -> `v7` -> `v8`),
 shared by both `LedgerRepository._init_schema()` at startup and the staged backup
 importer (`backup.py`) when inspecting or upgrading legacy database exports.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 8
 SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
 MAX_INSPECTABLE_DB_BYTES = 250 * 1024 * 1024  # 250 MiB defensive cap
 REQUIRED_CORE_TABLES = frozenset({"institutions", "accounts"})
@@ -136,7 +136,7 @@ def _compute_canonical_columns_by_table() -> dict[str, frozenset[str]]:
 
 CANONICAL_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = _compute_canonical_columns_by_table()
 
-# Known additive columns added by migrations v1->v7 (absent in older legacy exports before migration).
+# Known additive columns added by migrations v1->v8 (absent in older legacy exports before migration).
 MIGRATABLE_ADDITIVE_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
     "transactions": frozenset({"category_locked", "normalized_ticker", "quantity"}),
     "accounts": frozenset({"display_name", "account_type_locked", "institution_locked", "origin_institution_id"}),
@@ -167,7 +167,7 @@ MIGRATABLE_ADDITIVE_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
             "original_principal",
         }
     ),
-    "net_worth_snapshots": frozenset({"coverage_json"}),
+    "net_worth_snapshots": frozenset({"coverage_json", "retirement_usd"}),
 }
 
 SUMMARY_COUNT_TABLES: tuple[str, ...] = (
@@ -435,11 +435,36 @@ def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str
         applied_steps.append(f"v6 -> v7: Added transactions column(s): {', '.join(added_v7_tx_cols)}")
 
     nws_cols = _table_columns(conn, "net_worth_snapshots")
+    added_v7_nws_cols: list[str] = []
     if "coverage_json" not in nws_cols:
         conn.execute("ALTER TABLE net_worth_snapshots ADD COLUMN coverage_json TEXT")
+        added_v7_nws_cols.append("coverage_json")
         applied_steps.append("v6 -> v7: Added net_worth_snapshots.coverage_json column")
+    if (
+        created_v7_tables
+        or added_v7_prop_cols
+        or added_v7_mtg_cols
+        or added_v7_tx_cols
+        or added_v7_nws_cols
+        or (not is_fresh_db and from_version < 7)
+    ):
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+            (7, now_iso),
+        )
+        if (
+            not (created_v7_tables or added_v7_prop_cols or added_v7_mtg_cols or added_v7_tx_cols or added_v7_nws_cols)
+            and from_version < 7
+        ):
+            applied_steps.append("v6 -> v7: Recorded historical reconstruction schema migration")
 
-    # 8. Create canonical indexes after column migrations succeed.
+    # 8. v7 -> v8: separate retirement_usd column on net_worth_snapshots
+    nws_cols_v8 = _table_columns(conn, "net_worth_snapshots")
+    if "retirement_usd" not in nws_cols_v8:
+        conn.execute("ALTER TABLE net_worth_snapshots ADD COLUMN retirement_usd REAL NOT NULL DEFAULT 0.0")
+        applied_steps.append("v7 -> v8: Added net_worth_snapshots.retirement_usd column")
+
+    # 9. Create canonical indexes after column migrations succeed.
     before_indexes = _existing_indexes(conn)
     for stmt in INDEX_DDL_STATEMENTS:
         conn.execute(stmt)
@@ -448,7 +473,7 @@ def run_schema_migrations(conn: sqlite3.Connection, *, now_iso: str) -> dict[str
     if not is_fresh_db and created_indexes:
         applied_steps.append(f"Created missing index(es): {', '.join(created_indexes)}")
 
-    # 8. Stamp current version.
+    # 10. Stamp current version.
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
         (CURRENT_SCHEMA_VERSION, now_iso),
@@ -739,6 +764,8 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
                 nws_cols_v7 = _table_columns(conn, "net_worth_snapshots")
                 if "coverage_json" not in nws_cols_v7:
                     pending_migrations.append("v6 -> v7: Add net_worth_snapshots.coverage_json column")
+                if "retirement_usd" not in nws_cols_v7:
+                    pending_migrations.append("v7 -> v8: Add net_worth_snapshots.retirement_usd column")
 
             missing_indexes = sorted(CANONICAL_INDEXES - user_indexes)
             if missing_indexes:

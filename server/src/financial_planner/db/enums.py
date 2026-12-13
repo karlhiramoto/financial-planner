@@ -52,6 +52,7 @@ class AccountGroup(str, Enum):
     """High-level presentation group used by Accounts & Holdings Overview."""
 
     BROKER = "broker"
+    RETIREMENT = "retirement"
     BANK = "bank"
     DEBT = "debt"
 
@@ -62,11 +63,26 @@ class AccountGroup(str, Enum):
 BROKER_ACCOUNT_TYPES: frozenset[str] = frozenset(
     {
         AccountType.TAXABLE.value,
+        AccountType.BOND.value,
+    }
+)
+
+RETIREMENT_ACCOUNT_TYPES: frozenset[str] = frozenset(
+    {
         AccountType.TRADITIONAL_IRA.value,
         AccountType.ROTH_IRA.value,
         AccountType.K401.value,
         AccountType.EU_PENSION.value,
-        AccountType.BOND.value,
+    }
+)
+
+INVESTABLE_ACCOUNT_TYPES: frozenset[str] = BROKER_ACCOUNT_TYPES | RETIREMENT_ACCOUNT_TYPES
+
+RETIREMENT_TAX_BUCKETS: frozenset[str] = frozenset(
+    {
+        TaxBucket.TAX_DEFERRED.value,
+        TaxBucket.TAX_FREE.value,
+        TaxBucket.EU_PENSION.value,
     }
 )
 
@@ -143,11 +159,25 @@ def parse_tax_bucket(
     return default
 
 
-def classify_account_group(raw: AccountType | str | None) -> AccountGroup:
-    """Classify an account type into `broker`, `bank`, or `debt` matching `net_worth.py`."""
+def classify_account_group(
+    raw: AccountType | str | None,
+    *,
+    tax_bucket: TaxBucket | str | None = None,
+) -> AccountGroup:
+    """Classify an account into `broker`, `retirement`, `bank`, or `debt` matching `net_worth.py`."""
     acct_type = parse_account_type(raw, strict=False).value
     if acct_type in CASH_ACCOUNT_TYPES:
         return AccountGroup.BANK
     if acct_type in CREDIT_CARD_TYPES or acct_type in STANDALONE_DEBT_TYPES:
         return AccountGroup.DEBT
+    if acct_type in RETIREMENT_ACCOUNT_TYPES:
+        return AccountGroup.RETIREMENT
+    if tax_bucket is not None:
+        norm_bucket = (
+            tax_bucket.value
+            if isinstance(tax_bucket, TaxBucket)
+            else str(tax_bucket).strip().lower()
+        )
+        if norm_bucket in RETIREMENT_TAX_BUCKETS:
+            return AccountGroup.RETIREMENT
     return AccountGroup.BROKER

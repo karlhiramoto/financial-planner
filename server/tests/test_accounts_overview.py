@@ -200,16 +200,24 @@ def test_accounts_overview_reconciles_to_exact_cent_with_net_worth(tmp_path: Pat
     assert ov["totals"]["zero_balance_accounts_count"] == 1
     assert any("GBP/USD" in w for w in ov["fx_warnings"])
 
-    # 2. Mixed institution (`demo_eu_bank`) appears cleanly in BOTH broker_institutions and bank_institutions
+    # 2. Mixed institutions split cleanly across broker_institutions, retirement_institutions, and bank_institutions
     broker_by_id = {g["institution_id"]: g for g in ov["broker_institutions"]}
+    retirement_by_id = {g["institution_id"]: g for g in ov["retirement_institutions"]}
     bank_by_id = {g["institution_id"]: g for g in ov["bank_institutions"]}
-    assert "demo_eu_bank" in broker_by_id
+    assert "demo_eu_bank" not in broker_by_id
+    assert "demo_eu_bank" in retirement_by_id
     assert "demo_eu_bank" in bank_by_id
-    assert [a["id"] for a in broker_by_id["demo_eu_bank"]["accounts"]] == ["demo_eu_pension"]
+    assert "demo_ibkr" in broker_by_id and "demo_ibkr" in retirement_by_id
+    assert "demo_schwab" in broker_by_id and "demo_schwab" in retirement_by_id
+    assert [a["id"] for a in retirement_by_id["demo_eu_bank"]["accounts"]] == ["demo_eu_pension"]
     assert {a["id"] for a in bank_by_id["demo_eu_bank"]["accounts"]} == {"demo_eu_checking", "demo_gbp_checking"}
-    assert broker_by_id["demo_eu_bank"]["currencies"]["EUR"] > 0.0
+    assert retirement_by_id["demo_eu_bank"]["currencies"]["EUR"] > 0.0
     assert bank_by_id["demo_eu_bank"]["currencies"]["EUR"] == pytest.approx(24000.0, abs=0.01)
     assert bank_by_id["demo_eu_bank"]["currencies"]["GBP"] == pytest.approx(1000.0, abs=0.01)
+    assert ov["totals"]["retirement_usd"] == pytest.approx(nw["totals"]["retirement_usd"], abs=0.01)
+    assert ov["totals"]["investable_usd"] == pytest.approx(
+        ov["totals"]["brokers_usd"] + ov["totals"]["retirement_usd"], abs=0.01
+    )
 
     # 3. Configured 0-account broker/bank surfaced; market_data_global & empty gdrive_folder excluded
     assert "empty_schwab" in broker_by_id
@@ -252,17 +260,24 @@ def test_accounts_overview_reconciles_to_exact_cent_with_net_worth(tmp_path: Pat
     assert zero_cb_h["unrealized_gain_usd"] is None
     assert zero_cb_h["unrealized_gain_pct"] is None
 
-    # 6. Net worth institution_summary reconciles cleanly and classifies mixed/broker/bank
+    # 6. Net worth institution_summary reconciles cleanly and classifies mixed/broker/retirement/bank
     summary_by_id = {row["institution_id"]: row for row in nw["institution_summary"]}
     assert "market_data_global" not in summary_by_id
     assert "empty_gdrive" not in summary_by_id
     assert "demo_gdrive_docs" not in summary_by_id  # only has a shadow account
-    assert summary_by_id["demo_ibkr"]["kind"] == "broker"
+    assert summary_by_id["demo_ibkr"]["kind"] == "mixed"
+    assert summary_by_id["demo_ibkr"]["has_broker"] is True
+    assert summary_by_id["demo_ibkr"]["has_retirement"] is True
+    assert summary_by_id["demo_robinhood"]["kind"] == "broker"
     assert summary_by_id["demo_us_bank"]["kind"] == "bank"
     assert summary_by_id["demo_eu_bank"]["kind"] == "mixed"
+    assert summary_by_id["demo_eu_bank"]["has_broker"] is False
+    assert summary_by_id["demo_eu_bank"]["has_retirement"] is True
+    assert summary_by_id["demo_eu_bank"]["has_bank"] is True
     assert summary_by_id["empty_schwab"]["kind"] == "broker"
     assert summary_by_id["empty_eu_bank"]["kind"] == "bank"
     assert round(sum(r["brokers_usd"] for r in nw["institution_summary"]), 2) == nw["totals"]["brokers_usd"]
+    assert round(sum(r["retirement_usd"] for r in nw["institution_summary"]), 2) == nw["totals"]["retirement_usd"]
     assert round(sum(r["cash_usd"] for r in nw["institution_summary"]), 2) == nw["totals"]["cash_usd"]
 
 
@@ -305,11 +320,23 @@ def test_accounts_overview_filters_limits_and_needs_review_count(tmp_path: Path)
     brokers_only = compute_accounts_overview(repo, group="brokers", currency="EUR")
     assert brokers_only["display_currency"] == "EUR"
     assert brokers_only["bank_institutions"] == []
-    assert len(brokers_only["broker_institutions"]) == 4
+    assert brokers_only["retirement_institutions"] == []
+    assert len(brokers_only["broker_institutions"]) == 3
     assert brokers_only["needs_review_documents_count"] == 1
+
+    retirement_only = compute_accounts_overview(repo, group="retirement", currency="USD")
+    assert retirement_only["broker_institutions"] == []
+    assert retirement_only["bank_institutions"] == []
+    assert len(retirement_only["retirement_institutions"]) == 3
+    assert all(
+        a["account_group"] == "retirement"
+        for inst in retirement_only["retirement_institutions"]
+        for a in inst["accounts"]
+    )
 
     banks_only = compute_accounts_overview(repo, group="banks")
     assert banks_only["broker_institutions"] == []
+    assert banks_only["retirement_institutions"] == []
     assert all(
         a["account_group"] == "bank"
         for inst in banks_only["bank_institutions"]
@@ -838,8 +865,8 @@ def test_debt_sign_normalization_debt_holdings_skip_and_shadow_broker_holdings_c
     broker_grp = next(g for g in ov["broker_institutions"] if g["institution_id"] == "broker_a")
     assert broker_grp["holdings_count"] == 1
     assert broker_grp["holdings_count"] == nw_by_inst["broker_a"]["holdings_count"]
-    mixed_broker_grp = next(g for g in ov["broker_institutions"] if g["institution_id"] == "mixed_a")
-    assert mixed_broker_grp["holdings_count"] == nw_by_inst["mixed_a"]["holdings_count"] == 1
+    mixed_ret_grp = next(g for g in ov["retirement_institutions"] if g["institution_id"] == "mixed_a")
+    assert mixed_ret_grp["holdings_count"] == nw_by_inst["mixed_a"]["holdings_count"] == 1
 
 
 def test_iban_and_numeric_external_id_masking_and_suffix_extraction() -> None:
@@ -1039,7 +1066,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    assert CURRENT_SCHEMA_VERSION == 7
+    assert CURRENT_SCHEMA_VERSION == 8
     repo = LedgerRepository(db_path)
     acct = repo.get_account("v2_chk")
     assert acct is not None
@@ -1062,7 +1089,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
     with repo.connect() as c:
         versions = [r["version"] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == [2, 3, 4, 5, 6, 7]
+        assert versions == [2, 3, 4, 5, 6, 7, 8]
 
     # Re-opening is idempotent
     repo2 = LedgerRepository(db_path)
@@ -1070,7 +1097,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
 
 async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Path) -> None:
-    assert SERVER_API_VERSION == 10
+    assert SERVER_API_VERSION == 11
     mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
 
     tools = await mcp.list_tools()
@@ -1088,13 +1115,14 @@ async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Pat
     ov_res = await mcp.call_tool("get_accounts_overview", {"currency": "USD", "group": "all"})
     ov = ov_res.structured_content
     assert ov["display_currency"] == "USD"
-    assert len(ov["broker_institutions"]) == 4
+    assert len(ov["broker_institutions"]) == 3
+    assert len(ov["retirement_institutions"]) == 3
     assert len(ov["bank_institutions"]) >= 2
 
     # 3. Dashboard state + open_financial_dashboard for tab="accounts"
     state_res = await mcp.call_tool("app_get_dashboard_state", {"tab": "accounts", "currency": "EUR"})
     state = state_res.structured_content
-    assert state["server_api_version"] == 10
+    assert state["server_api_version"] == 11
     assert "app_update_account" in state["server_app_tools"]
     assert {"app_set_ticker_category", "app_import_ticker_categories", "app_reclassify_holdings"} <= set(
         state["server_app_tools"]
@@ -1396,3 +1424,85 @@ def test_accounts_overview_holding_category_locked_and_available_categories(tmp_
     assert h_after["BRK B"]["category_locked"] is True
     assert h_after["BRK B"]["asset_category"] == "Core Compounders"
     assert "Core Compounders" in ov_after["available_categories"]
+
+
+def test_retirement_split_classification_other_tax_buckets_and_downstream_continuity(tmp_path: Path) -> None:
+    """Verify tax_bucket-aligned Retirement classification, other-account tax_buckets_usd, and downstream continuity."""
+    from financial_planner.engines.accumulation import simulate_working_years_plan
+    from financial_planner.engines.analyst import analyze_portfolio_performance
+    from financial_planner.engines.net_worth import infer_empty_institution_kind
+    from financial_planner.profile import UserProfile
+
+    # 1. Per-account classification aligned with tax_bucket (cash/debt always take precedence)
+    assert classify_account_group("401k") is AccountGroup.RETIREMENT
+    assert classify_account_group("traditional_ira") is AccountGroup.RETIREMENT
+    assert classify_account_group("roth_ira") is AccountGroup.RETIREMENT
+    assert classify_account_group("eu_pension") is AccountGroup.RETIREMENT
+    assert classify_account_group("taxable") is AccountGroup.BROKER
+    assert classify_account_group("bond") is AccountGroup.BROKER
+    assert classify_account_group("bond", tax_bucket="tax_deferred") is AccountGroup.RETIREMENT
+    assert classify_account_group("other", tax_bucket="tax_free") is AccountGroup.RETIREMENT
+    assert classify_account_group("other", tax_bucket="taxable") is AccountGroup.BROKER
+    assert classify_account_group("checking", tax_bucket="tax_free") is AccountGroup.BANK
+    assert classify_account_group("credit_card", tax_bucket="tax_deferred") is AccountGroup.DEBT
+
+    # 2. Empty retirement institution inference (no false positive on bare "Roth")
+    assert infer_empty_institution_kind(
+        {"id": "trp_401k", "name": "T. Rowe Price", "connector_type": "browser_fallback", "config": {"parser_hint": "troweprice_csv"}}
+    ) == "retirement"
+    assert infer_empty_institution_kind(
+        {"id": "san_pen", "name": "Santander Plan de Pensiones", "connector_type": "browser_fallback", "config": {}}
+    ) == "retirement"
+    assert infer_empty_institution_kind(
+        {"id": "roth_cap", "name": "Roth Capital Partners", "connector_type": "browser_fallback", "config": {}}
+    ) == "broker"
+    assert infer_empty_institution_kind(
+        {"id": "ira_advisors", "name": "Ira Smith Advisors", "connector_type": "browser_fallback", "config": {}}
+    ) == "broker"
+    for plan_name in ("Vanguard IRA", "Vanguard Roth IRA", "Fidelity roth ira", "Fidelity 403(b)", "State 457b Plan", "Acme 401(k) Plan"):
+        assert infer_empty_institution_kind(
+            {"id": "plan", "name": plan_name, "connector_type": "browser_fallback", "config": {}}
+        ) == "retirement", plan_name
+
+    # 3. `other` account populates tax_buckets_usd & downstream analyst/accumulation stay continuous across v7->v8
+    repo = LedgerRepository(tmp_path / "split_continuity.db")
+    repo.upsert_fx_rate("2026-01-01", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "ibkr", "name": "IBKR", "connector_type": "ibkr_flex", "country_group": "US"})
+    repo.upsert_account(
+        {"id": "ibkr_tax", "institution_id": "ibkr", "name": "IBKR Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 60000.0}
+    )
+    repo.upsert_account(
+        {"id": "ibkr_roth", "institution_id": "ibkr", "name": "IBKR Roth", "account_type": "roth_ira", "tax_bucket": "tax_free", "currency": "USD", "balance_local": 30000.0}
+    )
+    repo.upsert_account(
+        {"id": "ibkr_other_hsa", "institution_id": "ibkr", "name": "IBKR HSA", "account_type": "other", "tax_bucket": "tax_free", "currency": "USD", "balance_local": 10000.0}
+    )
+
+    nw = compute_net_worth_summary(repo, currency="USD")
+    assert nw["totals"]["brokers_usd"] == pytest.approx(60000.0)
+    assert nw["totals"]["retirement_usd"] == pytest.approx(40000.0)
+    assert nw["totals"]["investable_usd"] == pytest.approx(100000.0)
+    assert nw["tax_buckets_usd"]["taxable"] == pytest.approx(60000.0)
+    assert nw["tax_buckets_usd"]["tax_free"] == pytest.approx(40000.0)
+
+    # Legacy v7 snapshot had combined $100k in brokers_usd and $0 in retirement_usd; today splits $60k/$40k -> 0% return!
+    repo.upsert_net_worth_snapshot(
+        {
+            "as_of_date": "2026-01-01",
+            "fx_usd_per_eur": 1.10,
+            "brokers_usd": 100000.0,
+            "retirement_usd": 0.0,
+            "cash_usd": 0.0,
+            "primary_residence_net_usd": 0.0,
+            "rental_real_estate_net_usd": 0.0,
+            "total_debt_usd": 0.0,
+            "total_usd": 100000.0,
+            "total_eur": 90909.09,
+            "source": "computed",
+        }
+    )
+    perf = analyze_portfolio_performance(repo, timeframe="ALL", benchmarks=[], currency="USD")
+    assert perf["metrics"]["twr_pct"] == pytest.approx(0.0, abs=0.01)
+
+    acc_plan = simulate_working_years_plan(repo, UserProfile(), monthly_surplus_usd=2000.0, horizon_years=5)
+    assert acc_plan["summary"]["current_investable_usd"] == pytest.approx(100000.0)

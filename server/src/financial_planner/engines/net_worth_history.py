@@ -18,10 +18,11 @@ from typing import Any
 
 from ..connectors.market_data import is_market_quoteable_holding, normalize_ticker_for_yahoo
 from ..db.enums import (
-    BROKER_ACCOUNT_TYPES,
     CASH_ACCOUNT_TYPES,
     CREDIT_CARD_TYPES,
     STANDALONE_DEBT_TYPES,
+    AccountGroup,
+    classify_account_group,
 )
 from ..db.repository import LedgerRepository
 from ..util.currency import DEFAULT_FX_USD_PER_EUR
@@ -212,10 +213,9 @@ def _reconstruct_single_account(
     acct_id = str(acc["id"])
     acct_type = str(acc["account_type"] or "").strip().lower()
     acct_ccy = str(acc.get("currency") or "USD").strip().upper()
-    is_broker = acct_type in BROKER_ACCOUNT_TYPES or acct_type not in (
-        CASH_ACCOUNT_TYPES | CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES
-    )
-    is_cash_or_debt = acct_type in (CASH_ACCOUNT_TYPES | CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES)
+    acct_group = classify_account_group(acct_type, tax_bucket=acc.get("tax_bucket"))
+    is_broker = acct_group in {AccountGroup.BROKER, AccountGroup.RETIREMENT}
+    is_cash_or_debt = acct_group in {AccountGroup.BANK, AccountGroup.DEBT}
 
     # Tier 1: Direct account_balance_history points (sorted ascending; explicit source priority on same date)
     _T1_SOURCE_PRIORITY = {
@@ -712,7 +712,10 @@ def rebuild_net_worth_history(
     # Current account USD weights for coverage_pct calculation
     live_nw = compute_net_worth_summary(repo, persist_snapshot=False)
     current_total_gross = max(1.0, abs(float(live_nw["totals"]["total_usd"])))
-    current_brokers_total = max(1.0, float(live_nw["totals"]["brokers_usd"]))
+    current_brokers_total = max(
+        1.0,
+        float(live_nw["totals"]["brokers_usd"]) + float(live_nw["totals"].get("retirement_usd", 0.0)),
+    )
 
     latest_holdings_by_acct: dict[str, float] = {}
     for h in repo.list_latest_holdings(primary_only=True):
@@ -910,12 +913,12 @@ def rebuild_net_worth_history(
 
     # Assemble reconstructed snapshots per target_date
     snapshots: list[dict[str, Any]] = []
-    debt_types = CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES
     total_accounts_count = len(accounts)
     total_props_count = len(properties)
 
     for dt_s in target_dates:
         brokers_usd = 0.0
+        retirement_usd = 0.0
         cash_usd = 0.0
         standalone_debt_usd = 0.0
         card_debt_usd = 0.0
@@ -932,8 +935,13 @@ def rebuild_net_worth_history(
             covered_accounts += 1
             covered_current_weight += acct_current_abs_usd.get(aid, 0.0)
             acct_type = str(acc["account_type"] or "").strip().lower()
-            if acct_type in BROKER_ACCOUNT_TYPES or acct_type not in (CASH_ACCOUNT_TYPES | debt_types):
+            acct_group = classify_account_group(acct_type, tax_bucket=acc.get("tax_bucket"))
+            if acct_group == AccountGroup.BROKER:
                 brokers_usd += val
+                broker_values_by_acct[aid] = _round2(val)
+                covered_broker_weight += acct_current_abs_usd.get(aid, 0.0)
+            elif acct_group == AccountGroup.RETIREMENT:
+                retirement_usd += val
                 broker_values_by_acct[aid] = _round2(val)
                 covered_broker_weight += acct_current_abs_usd.get(aid, 0.0)
             elif acct_type in CASH_ACCOUNT_TYPES:
@@ -966,7 +974,7 @@ def rebuild_net_worth_history(
             continue
 
         total_debt_usd = re_debt_usd + card_debt_usd + standalone_debt_usd
-        total_usd = brokers_usd + cash_usd + primary_re_net_usd + rental_re_net_usd - standalone_debt_usd
+        total_usd = brokers_usd + retirement_usd + cash_usd + primary_re_net_usd + rental_re_net_usd - standalone_debt_usd
         fx_eur_usd = fx.rate_to_usd("EUR", dt_s)
         total_eur = total_usd / fx_eur_usd if fx_eur_usd > 0 else total_usd
 
@@ -1000,6 +1008,7 @@ def rebuild_net_worth_history(
                 "as_of_date": dt_s,
                 "fx_usd_per_eur": round(fx_eur_usd, 6),
                 "brokers_usd": _round2(brokers_usd),
+                "retirement_usd": _round2(retirement_usd),
                 "cash_usd": _round2(cash_usd),
                 "primary_residence_net_usd": _round2(primary_re_net_usd),
                 "rental_real_estate_net_usd": _round2(rental_re_net_usd),

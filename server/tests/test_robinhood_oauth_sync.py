@@ -384,11 +384,13 @@ async def test_robinhood_official_tools_sync_and_net_worth_accuracy(tmp_path: Pa
     assert txs["robinhood_cc_cctx-1"]["amount_local"] == -120.0
 
     # Verify exact Net Worth math (zero double-counting!):
-    # Brokerage: VTI ($3,000) + SCHD ($1,600) + BTC-USD ($4,000) + AAPL option ($500) + cash ($1,000 + $250 + $0) = $10,350
-    # Cash: Checking ($2,000) - Credit Card debt ($450) = $1,550
-    # Total Net Worth = $11,900
+    # Brokers (taxable + crypto): VTI ($3,000) + BTC-USD ($4,000) + AAPL option ($500) + cash ($1,000) = $8,500
+    # Retirement (Roth IRA): SCHD ($1,600) + cash ($250) = $1,850
+    # Combined Investable = $10,350; Cash: Checking ($2,000) - Credit Card debt ($450) = $1,550; Total Net Worth = $11,900
     nw = compute_net_worth_summary(repo, currency="USD")
-    assert nw["totals"]["brokers_usd"] == pytest.approx(10350.0, abs=0.01)
+    assert nw["totals"]["brokers_usd"] == pytest.approx(8500.0, abs=0.01)
+    assert nw["totals"]["retirement_usd"] == pytest.approx(1850.0, abs=0.01)
+    assert nw["totals"]["investable_usd"] == pytest.approx(10350.0, abs=0.01)
     assert nw["totals"]["cash_usd"] == pytest.approx(1550.0, abs=0.01)
 
     by_ticker = {h["normalized_ticker"]: h for h in repo.list_latest_holdings()}

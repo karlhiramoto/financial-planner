@@ -11,6 +11,7 @@ import {
   MessageSquare,
   RotateCcw,
   Search,
+  Shield,
   Sparkles,
   Tags,
   Wallet,
@@ -21,6 +22,7 @@ import {
   AccountHoldingItem,
   AccountType,
   AccountUpdateRequest,
+  AccountsGroupFilter,
   AccountsOverviewReport,
   AvailableInstitutionItem,
   BankInstitutionGroup,
@@ -30,6 +32,7 @@ import {
   ImportTickerCategoriesRequest,
   ImportTickerCategoriesResult,
   ReclassifyHoldingsResult,
+  RetirementInstitutionGroup,
   SetTickerCategoryRequest,
   SetTickerCategoryResult,
   TAX_BUCKET_OPTIONS,
@@ -46,7 +49,9 @@ import {
 } from './TickerCategoryManager';
 import { LoadingCard } from './LoadingCard';
 
-type GroupFilter = 'all' | 'brokers' | 'banks' | 'debt';
+type GroupFilter = AccountsGroupFilter;
+
+type InvestmentInstitutionGroup = BrokerInstitutionGroup | RetirementInstitutionGroup;
 
 interface Props {
   overview: AccountsOverviewReport | null;
@@ -54,6 +59,7 @@ interface Props {
   bridge: HostBridge;
   canEdit?: boolean;
   focusInstitutionId?: string | null;
+  focusGroup?: GroupFilter;
   focusNonce?: number;
   tickerCategories?: TickerCategoryMapping[];
   availableCategories?: string[];
@@ -539,6 +545,7 @@ export const AccountsTab: React.FC<Props> = ({
   bridge,
   canEdit = true,
   focusInstitutionId,
+  focusGroup = 'all',
   focusNonce,
   tickerCategories = [],
   availableCategories,
@@ -549,7 +556,7 @@ export const AccountsTab: React.FC<Props> = ({
   onReclassifyHoldings,
   onOpenConnections,
 }) => {
-  const [groupFilter, setGroupFilter] = useState<GroupFilter>('all');
+  const [groupFilter, setGroupFilter] = useState<GroupFilter>(focusInstitutionId ? focusGroup : 'all');
   const [selectedInstitutionId, setSelectedInstitutionId] = useState<string>(focusInstitutionId ?? '');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [hideZeroAccounts, setHideZeroAccounts] = useState<boolean>(false);
@@ -574,6 +581,9 @@ export const AccountsTab: React.FC<Props> = ({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const prevFocusNonceRef = useRef<number | undefined>(focusNonce);
   const prevFocusInstRef = useRef<string | null | undefined>(focusInstitutionId);
+  const prevFocusGroupRef = useRef<GroupFilter | undefined>(focusGroup);
+  // True while the group pill was set by an Overview click-through rather than by the user.
+  const groupFromFocusRef = useRef<boolean>(Boolean(focusInstitutionId));
   const editingAccountIdRef = useRef<string | null>(editingAccountId);
   const savingAccountIdRef = useRef<string | null>(savingAccountId);
   const busyReclassifyRef = useRef<boolean>(false);
@@ -599,12 +609,15 @@ export const AccountsTab: React.FC<Props> = ({
   useEffect(() => {
     const nonceChanged = focusNonce !== undefined && focusNonce !== prevFocusNonceRef.current;
     const instChanged = focusInstitutionId !== prevFocusInstRef.current;
+    const groupChanged = focusGroup !== prevFocusGroupRef.current;
     prevFocusNonceRef.current = focusNonce;
     prevFocusInstRef.current = focusInstitutionId;
+    prevFocusGroupRef.current = focusGroup;
 
-    if (focusInstitutionId && (nonceChanged || instChanged)) {
+    if (focusInstitutionId && (nonceChanged || instChanged || groupChanged)) {
       setSelectedInstitutionId(focusInstitutionId);
-      setGroupFilter('all');
+      setGroupFilter(focusGroup ?? 'all');
+      groupFromFocusRef.current = true;
       setSearchQuery('');
       editingAccountIdRef.current = null;
       setEditingAccountId(null);
@@ -612,15 +625,18 @@ export const AccountsTab: React.FC<Props> = ({
       setCollapsedKeys((prev) => {
         const next = new Set(prev);
         next.delete(`broker:${focusInstitutionId}`);
+        next.delete(`retirement:${focusInstitutionId}`);
         next.delete(`bank:${focusInstitutionId}`);
         return next;
       });
     } else if (!focusInstitutionId && nonceChanged) {
       setSelectedInstitutionId('');
+      setGroupFilter('all');
+      groupFromFocusRef.current = false;
       editingAccountIdRef.current = null;
       setEditingAccountId(null);
     }
-  }, [focusInstitutionId, focusNonce]);
+  }, [focusInstitutionId, focusGroup, focusNonce]);
 
   useEffect(() => {
     setSearchCollapsedKeys(new Set());
@@ -652,11 +668,12 @@ export const AccountsTab: React.FC<Props> = ({
   }, [editingAccountId, savingAccountId, overview]);
 
   const brokerInstitutions = overview?.broker_institutions ?? [];
+  const retirementInstitutions = overview?.retirement_institutions ?? [];
   const bankInstitutions = overview?.bank_institutions ?? [];
 
   const mergedCategories = useMemo(() => {
     const holdingCats: string[] = [];
-    for (const inst of brokerInstitutions) {
+    for (const inst of [...brokerInstitutions, ...retirementInstitutions]) {
       for (const acct of inst.accounts) {
         for (const h of acct.holdings) {
           holdingCats.push(h.asset_category);
@@ -669,7 +686,7 @@ export const AccountsTab: React.FC<Props> = ({
       tickerCategories.map((m) => m.category),
       holdingCats,
     );
-  }, [availableCategories, overview?.available_categories, tickerCategories, brokerInstitutions]);
+  }, [availableCategories, overview?.available_categories, tickerCategories, brokerInstitutions, retirementInstitutions]);
 
   const availableInstitutions = useMemo(() => {
     const seen = new Set<string>();
@@ -681,19 +698,19 @@ export const AccountsTab: React.FC<Props> = ({
         list.push({ id, name: raw.name || id });
       }
     }
-    for (const inst of [...brokerInstitutions, ...bankInstitutions]) {
+    for (const inst of [...brokerInstitutions, ...retirementInstitutions, ...bankInstitutions]) {
       if (inst.institution_id && !seen.has(inst.institution_id)) {
         seen.add(inst.institution_id);
         list.push({ id: inst.institution_id, name: inst.name });
       }
     }
     return list;
-  }, [overview?.available_institutions, brokerInstitutions, bankInstitutions]);
+  }, [overview?.available_institutions, brokerInstitutions, retirementInstitutions, bankInstitutions]);
 
   const filterInstitutionOptions = useMemo(() => {
     const seen = new Set<string>();
     const list: Array<{ id: string; name: string }> = [];
-    for (const inst of [...brokerInstitutions, ...bankInstitutions]) {
+    for (const inst of [...brokerInstitutions, ...retirementInstitutions, ...bankInstitutions]) {
       if (inst.institution_id && !seen.has(inst.institution_id)) {
         seen.add(inst.institution_id);
         list.push({ id: inst.institution_id, name: inst.name });
@@ -704,16 +721,19 @@ export const AccountsTab: React.FC<Props> = ({
       list.push({ id: selectedInstitutionId, name: fallback?.name ?? selectedInstitutionId });
     }
     return list;
-  }, [brokerInstitutions, bankInstitutions, selectedInstitutionId, availableInstitutions]);
+  }, [brokerInstitutions, retirementInstitutions, bankInstitutions, selectedInstitutionId, availableInstitutions]);
 
-  const filteredBrokers = useMemo(() => {
-    if (groupFilter !== 'all' && groupFilter !== 'brokers') return [];
+  const filterInvestmentGroups = <T extends InvestmentInstitutionGroup>(
+    institutions: T[],
+    allowedFilter: 'brokers' | 'retirement',
+  ) => {
+    if (groupFilter !== 'all' && groupFilter !== allowedFilter) return [];
     const results: Array<{
-      inst: BrokerInstitutionGroup;
+      inst: T;
       accounts: Array<{ acct: AccountDetailItem; holdings: AccountHoldingItem[]; holdingsFiltered: boolean }>;
     }> = [];
 
-    for (const inst of brokerInstitutions) {
+    for (const inst of institutions) {
       if (selectedInstitutionId && inst.institution_id !== selectedInstitutionId) continue;
 
       const instMatches =
@@ -753,7 +773,17 @@ export const AccountsTab: React.FC<Props> = ({
     }
 
     return results;
-  }, [brokerInstitutions, groupFilter, selectedInstitutionId, trimmedQuery, hideZeroAccounts]);
+  };
+
+  const filteredBrokers = useMemo(
+    () => filterInvestmentGroups(brokerInstitutions, 'brokers'),
+    [brokerInstitutions, groupFilter, selectedInstitutionId, trimmedQuery, hideZeroAccounts],
+  );
+
+  const filteredRetirement = useMemo(
+    () => filterInvestmentGroups(retirementInstitutions, 'retirement'),
+    [retirementInstitutions, groupFilter, selectedInstitutionId, trimmedQuery, hideZeroAccounts],
+  );
 
   const filteredBanks = useMemo(() => {
     if (groupFilter !== 'all' && groupFilter !== 'banks' && groupFilter !== 'debt') return [];
@@ -809,6 +839,7 @@ export const AccountsTab: React.FC<Props> = ({
 
   const visibleCardKeys = [
     ...filteredBrokers.map(({ inst }) => `broker:${inst.institution_id}`),
+    ...filteredRetirement.map(({ inst }) => `retirement:${inst.institution_id}`),
     ...filteredBanks.map(({ inst }) => `bank:${inst.institution_id}`),
   ];
 
@@ -1026,20 +1057,30 @@ export const AccountsTab: React.FC<Props> = ({
           `${b.name} (${b.country_group}): ${formatDisplayMoney(b.total_usd, b.total_eur, currency, fx)} across ${b.accounts_count} acct(s), ${b.holdings_count} holding(s)`,
       )
       .join('; ');
+    const retirementSummary = retirementInstitutions
+      .map(
+        (r) =>
+          `${r.name} (${r.country_group}): ${formatDisplayMoney(r.total_usd, r.total_eur, currency, fx)} across ${r.accounts_count} acct(s), ${r.holdings_count} holding(s)`,
+      )
+      .join('; ');
     const bankSummary = bankInstitutions
       .map(
         (b) =>
           `${b.name} (${b.country_group}): net ${formatDisplayMoney(b.net_usd, b.net_eur, currency, fx)} (cash ${formatMoney(b.gross_cash_usd, currency, fx)}, debt ${formatMoney(b.debt_usd, currency, fx)})`,
       )
       .join('; ');
+    const retUsd = totals.retirement_usd ?? 0;
+    const retEur = totals.retirement_eur;
+    const retAccts = totals.retirement_accounts_count ?? 0;
     const contextText =
       `Accounts & Holdings Overview (${currency}, EUR/USD ${fx.toFixed(4)}, as of ${overview.as_of_date}): ` +
-      `Brokers & Pensions ${formatDisplayMoney(totals.brokers_usd, totals.brokers_eur, currency, fx)} ` +
-      `(${totals.broker_accounts_count} accts, ${totals.unique_tickers_count} unique tickers), ` +
+      `Brokers ${formatDisplayMoney(totals.brokers_usd, totals.brokers_eur, currency, fx)} (${totals.broker_accounts_count} accts), ` +
+      `Retirement ${formatDisplayMoney(retUsd, retEur, currency, fx)} (${retAccts} accts), ` +
+      `${totals.unique_tickers_count} unique tickers total, ` +
       `Banks Gross Cash ${formatDisplayMoney(totals.banks_gross_cash_usd, totals.banks_gross_cash_eur, currency, fx)}, ` +
       `Net Cash ${formatDisplayMoney(totals.net_cash_usd, totals.net_cash_eur, currency, fx)}, ` +
       `Credit Cards & Loans ${formatMoney(totalDebtUsd, currency, fx)}. ` +
-      `Brokers: ${brokerSummary || 'None'}. Banks: ${bankSummary || 'None'}.`;
+      `Brokers: ${brokerSummary || 'None'}. Retirement: ${retirementSummary || 'None'}. Banks: ${bankSummary || 'None'}.`;
 
     try {
       if (bridge.canUpdateContext) {
@@ -1047,7 +1088,7 @@ export const AccountsTab: React.FC<Props> = ({
       }
       if (bridge.canMessage) {
         await bridge.sendMessage(
-          'Review my per-broker holdings, brokerage cash drag, bank cash balances across currencies, and any institution concentration or tax-location improvements.',
+          'Review my per-broker and retirement holdings, brokerage cash drag, bank cash balances across currencies, and any institution concentration or tax-location improvements.',
         );
       }
     } catch (err) {
@@ -1055,8 +1096,10 @@ export const AccountsTab: React.FC<Props> = ({
     }
   };
 
-  const isLedgerEmpty = brokerInstitutions.length === 0 && bankInstitutions.length === 0;
-  const hasVisibleResults = filteredBrokers.length > 0 || filteredBanks.length > 0;
+  const isLedgerEmpty =
+    brokerInstitutions.length === 0 && retirementInstitutions.length === 0 && bankInstitutions.length === 0;
+  const hasVisibleResults =
+    filteredBrokers.length > 0 || filteredRetirement.length > 0 || filteredBanks.length > 0;
   const editBlocked = !canEdit || savingAccountId !== null;
   const editDisabledTitle = !canEdit
     ? 'Editing unavailable: host server tools disabled.'
@@ -1064,22 +1107,33 @@ export const AccountsTab: React.FC<Props> = ({
       ? 'Wait for the current account save to complete.'
       : undefined;
 
-  const brokersSectionTotalUsd = filteredBrokers.reduce((sum, { inst, accounts }) => {
-    const narrowed = accounts.length !== inst.accounts.length;
-    if (!narrowed) return sum + inst.total_usd;
-    return (
-      sum +
-      accounts.reduce((accSum, { acct }) => (countsInNetWorth(acct) ? accSum + acct.total_value_usd : accSum), 0)
-    );
-  }, 0);
-  const brokersSectionTotalEur = filteredBrokers.reduce((sum, { inst, accounts }) => {
-    const narrowed = accounts.length !== inst.accounts.length;
-    if (!narrowed) return sum + inst.total_eur;
-    return (
-      sum +
-      accounts.reduce((accSum, { acct }) => (countsInNetWorth(acct) ? accSum + acct.total_value_eur : accSum), 0)
-    );
-  }, 0);
+  const sumInvestmentSection = (
+    items: Array<{
+      inst: InvestmentInstitutionGroup;
+      accounts: Array<{ acct: AccountDetailItem; holdings: AccountHoldingItem[]; holdingsFiltered: boolean }>;
+    }>,
+  ) => {
+    const usd = items.reduce((sum, { inst, accounts }) => {
+      const narrowed = accounts.length !== inst.accounts.length;
+      if (!narrowed) return sum + inst.total_usd;
+      return (
+        sum +
+        accounts.reduce((accSum, { acct }) => (countsInNetWorth(acct) ? accSum + acct.total_value_usd : accSum), 0)
+      );
+    }, 0);
+    const eur = items.reduce((sum, { inst, accounts }) => {
+      const narrowed = accounts.length !== inst.accounts.length;
+      if (!narrowed) return sum + inst.total_eur;
+      return (
+        sum +
+        accounts.reduce((accSum, { acct }) => (countsInNetWorth(acct) ? accSum + acct.total_value_eur : accSum), 0)
+      );
+    }, 0);
+    return { usd, eur };
+  };
+
+  const brokersSectionTotals = sumInvestmentSection(filteredBrokers);
+  const retirementSectionTotals = sumInvestmentSection(filteredRetirement);
 
   const banksSectionTotalUsd = filteredBanks.reduce((sum, { inst, accounts }) => {
     if (groupFilter === 'debt') {
@@ -1111,7 +1165,8 @@ export const AccountsTab: React.FC<Props> = ({
             {(
               [
                 { id: 'all', label: 'All' },
-                { id: 'brokers', label: 'Brokers & Pensions' },
+                { id: 'brokers', label: 'Brokers' },
+                { id: 'retirement', label: 'Retirement' },
                 { id: 'banks', label: 'Banks & Cash' },
                 { id: 'debt', label: 'Debt' },
               ] as const
@@ -1123,6 +1178,7 @@ export const AccountsTab: React.FC<Props> = ({
                 className={`fp-btn ${groupFilter === pill.id ? 'fp-btn--primary' : ''}`}
                 onClick={() => {
                   setGroupFilter(pill.id);
+                  groupFromFocusRef.current = false;
                   clearEditingState();
                 }}
               >
@@ -1193,6 +1249,10 @@ export const AccountsTab: React.FC<Props> = ({
               value={selectedInstitutionId}
               onChange={(e) => {
                 setSelectedInstitutionId(e.target.value);
+                if (groupFromFocusRef.current) {
+                  groupFromFocusRef.current = false;
+                  setGroupFilter('all');
+                }
                 clearEditingState();
                 onClearFocusInstitution?.();
               }}
@@ -1313,14 +1373,26 @@ export const AccountsTab: React.FC<Props> = ({
 
       <div className="fp-grid">
         <div className="fp-card">
-          <div className="fp-card-title">Brokers &amp; Pensions</div>
+          <div className="fp-card-title">Brokers</div>
           <div className="fp-kpi-value">
             {formatDisplayMoney(totals.brokers_usd, totals.brokers_eur, currency, fx)}
           </div>
           <div className="fp-kpi-sub">
             Holdings {formatMoney(totals.broker_holdings_usd, currency, fx)} • Cash{' '}
             {formatMoney(totals.broker_cash_usd, currency, fx)} • {totals.broker_accounts_count} accts •{' '}
-            {totals.unique_tickers_count} tickers
+            {totals.broker_unique_tickers_count ?? totals.unique_tickers_count} tickers
+          </div>
+        </div>
+
+        <div className="fp-card">
+          <div className="fp-card-title">Retirement</div>
+          <div className="fp-kpi-value">
+            {formatDisplayMoney(totals.retirement_usd ?? 0, totals.retirement_eur, currency, fx)}
+          </div>
+          <div className="fp-kpi-sub">
+            Holdings {formatMoney(totals.retirement_holdings_usd ?? 0, currency, fx)} • Cash{' '}
+            {formatMoney(totals.retirement_cash_usd ?? 0, currency, fx)} • {totals.retirement_accounts_count ?? 0} accts •{' '}
+            {totals.retirement_unique_tickers_count ?? 0} tickers
           </div>
         </div>
 
@@ -1408,77 +1480,104 @@ export const AccountsTab: React.FC<Props> = ({
         </div>
       ) : (
         <>
-          {filteredBrokers.length > 0 && (
-            <section className="fp-accounts-section" aria-label="Brokers and Pensions">
-              <div className="fp-section-bar">
-                <h2 className="fp-section-heading">
-                  <Wallet size={14} aria-hidden="true" /> Brokers &amp; Pensions ({filteredBrokers.length})
-                </h2>
-                <span className="fp-kpi-sub">
-                  Total {formatDisplayMoney(brokersSectionTotalUsd, brokersSectionTotalEur, currency, fx)}
-                </span>
-              </div>
+          {(
+            [
+              {
+                kind: 'broker' as const,
+                ariaLabel: 'Brokers',
+                heading: 'Brokers',
+                shareSuffix: 'of Brokers',
+                items: filteredBrokers,
+                sectionTotalUsd: brokersSectionTotals.usd,
+                sectionTotalEur: brokersSectionTotals.eur,
+              },
+              {
+                kind: 'retirement' as const,
+                ariaLabel: 'Retirement',
+                heading: 'Retirement',
+                shareSuffix: 'of Retirement',
+                items: filteredRetirement,
+                sectionTotalUsd: retirementSectionTotals.usd,
+                sectionTotalEur: retirementSectionTotals.eur,
+              },
+            ] as const
+          ).map(({ kind, ariaLabel, heading, shareSuffix, items, sectionTotalUsd, sectionTotalEur }) =>
+            items.length > 0 ? (
+              <section key={kind} className="fp-accounts-section" aria-label={ariaLabel}>
+                <div className="fp-section-bar">
+                  <h2 className="fp-section-heading">
+                    {kind === 'retirement' ? (
+                      <Shield size={14} aria-hidden="true" />
+                    ) : (
+                      <Wallet size={14} aria-hidden="true" />
+                    )}{' '}
+                    {heading} ({items.length})
+                  </h2>
+                  <span className="fp-kpi-sub">
+                    Total {formatDisplayMoney(sectionTotalUsd, sectionTotalEur, currency, fx)}
+                  </span>
+                </div>
 
-              {filteredBrokers.map(({ inst, accounts }) => {
-                const cardKey = `broker:${inst.institution_id}`;
-                const expanded = isCardExpanded(cardKey);
-                const bodyId = `fp-inst-body-broker-${inst.institution_id}`;
-                const narrowed = accounts.length !== inst.accounts.length;
-                const anyHoldingsFiltered = accounts.some((a) => a.holdingsFiltered);
-                const displayedTotalUsd = narrowed
-                  ? accounts.reduce((s, { acct }) => (countsInNetWorth(acct) ? s + acct.total_value_usd : s), 0)
-                  : inst.total_usd;
-                const displayedTotalEur = narrowed
-                  ? accounts.reduce((s, { acct }) => (countsInNetWorth(acct) ? s + acct.total_value_eur : s), 0)
-                  : inst.total_eur;
-                const displayedHoldingsCount =
-                  narrowed || anyHoldingsFiltered
-                    ? accounts.reduce((s, { holdings }) => s + holdings.length, 0)
-                    : inst.holdings_count;
-                const cardAccountIds = accounts.map(({ acct }) => acct.id);
+                {items.map(({ inst, accounts }) => {
+                  const cardKey = `${kind}:${inst.institution_id}`;
+                  const expanded = isCardExpanded(cardKey);
+                  const bodyId = `fp-inst-body-${kind}-${inst.institution_id}`;
+                  const narrowed = accounts.length !== inst.accounts.length;
+                  const anyHoldingsFiltered = accounts.some((a) => a.holdingsFiltered);
+                  const displayedTotalUsd = narrowed
+                    ? accounts.reduce((s, { acct }) => (countsInNetWorth(acct) ? s + acct.total_value_usd : s), 0)
+                    : inst.total_usd;
+                  const displayedTotalEur = narrowed
+                    ? accounts.reduce((s, { acct }) => (countsInNetWorth(acct) ? s + acct.total_value_eur : s), 0)
+                    : inst.total_eur;
+                  const displayedHoldingsCount =
+                    narrowed || anyHoldingsFiltered
+                      ? accounts.reduce((s, { holdings }) => s + holdings.length, 0)
+                      : inst.holdings_count;
+                  const cardAccountIds = accounts.map(({ acct }) => acct.id);
+                  const sharePct =
+                    'share_of_retirement_pct' in inst ? inst.share_of_retirement_pct : inst.share_of_brokers_pct;
 
-                return (
-                  <article key={cardKey} className="fp-card fp-inst-card" data-institution-id={inst.institution_id}>
-                    <button
-                      type="button"
-                      className="fp-inst-header"
-                      aria-expanded={expanded}
-                      aria-controls={expanded ? bodyId : undefined}
-                      onClick={() => toggleCard(cardKey, cardAccountIds)}
-                    >
-                      <span className="fp-inst-header-left">
-                        {expanded ? (
-                          <ChevronDown size={15} aria-hidden="true" />
-                        ) : (
-                          <ChevronRight size={15} aria-hidden="true" />
-                        )}
-                        <span className="fp-inst-name">{inst.name}</span>
-                        <span className="fp-badge">{inst.country_group}</span>
-                        {renderFreshnessBadge(inst.is_fresh_24h, inst.last_synced_at, inst.last_sync_status)}
-                        <span className="fp-kpi-sub">
-                          {narrowed
-                            ? `${accounts.length} of ${inst.accounts_count} accts`
-                            : `${inst.accounts_count} acct${inst.accounts_count === 1 ? '' : 's'}`}{' '}
-                          •{' '}
-                          {anyHoldingsFiltered && !narrowed
-                            ? `${displayedHoldingsCount} of ${inst.holdings_count} holdings`
-                            : `${displayedHoldingsCount} holding${displayedHoldingsCount === 1 ? '' : 's'}`}
+                  return (
+                    <article key={cardKey} className="fp-card fp-inst-card" data-institution-id={inst.institution_id}>
+                      <button
+                        type="button"
+                        className="fp-inst-header"
+                        aria-expanded={expanded}
+                        aria-controls={expanded ? bodyId : undefined}
+                        onClick={() => toggleCard(cardKey, cardAccountIds)}
+                      >
+                        <span className="fp-inst-header-left">
+                          {expanded ? (
+                            <ChevronDown size={15} aria-hidden="true" />
+                          ) : (
+                            <ChevronRight size={15} aria-hidden="true" />
+                          )}
+                          <span className="fp-inst-name">{inst.name}</span>
+                          <span className="fp-badge">{inst.country_group}</span>
+                          {renderFreshnessBadge(inst.is_fresh_24h, inst.last_synced_at, inst.last_sync_status)}
+                          <span className="fp-kpi-sub">
+                            {narrowed
+                              ? `${accounts.length} of ${inst.accounts_count} accts`
+                              : `${inst.accounts_count} acct${inst.accounts_count === 1 ? '' : 's'}`}{' '}
+                            •{' '}
+                            {anyHoldingsFiltered && !narrowed
+                              ? `${displayedHoldingsCount} of ${inst.holdings_count} holdings`
+                              : `${displayedHoldingsCount} holding${displayedHoldingsCount === 1 ? '' : 's'}`}
+                          </span>
+                          {!narrowed && (
+                            <span className="fp-inst-ccys">{renderCurrencyPills(inst.currencies)}</span>
+                          )}
                         </span>
-                        {!narrowed && (
-                          <span className="fp-inst-ccys">{renderCurrencyPills(inst.currencies)}</span>
-                        )}
-                      </span>
-                      <span className="fp-inst-header-right">
-                        <strong className="fp-inst-total">
-                          {formatDisplayMoney(displayedTotalUsd, displayedTotalEur, currency, fx)}
-                        </strong>
-                        <span className="fp-kpi-sub">
-                          {narrowed
-                            ? 'Filtered subtotal'
-                            : `${formatPct(inst.share_of_brokers_pct, 1)} of Brokers`}
+                        <span className="fp-inst-header-right">
+                          <strong className="fp-inst-total">
+                            {formatDisplayMoney(displayedTotalUsd, displayedTotalEur, currency, fx)}
+                          </strong>
+                          <span className="fp-kpi-sub">
+                            {narrowed ? 'Filtered subtotal' : `${formatPct(sharePct, 1)} ${shareSuffix}`}
+                          </span>
                         </span>
-                      </span>
-                    </button>
+                      </button>
 
                     {expanded && (
                       <div id={bodyId} className="fp-inst-body">
@@ -1740,10 +1839,11 @@ export const AccountsTab: React.FC<Props> = ({
                         )}
                       </div>
                     )}
-                  </article>
-                );
-              })}
-            </section>
+                    </article>
+                  );
+                })}
+              </section>
+            ) : null,
           )}
 
           {filteredBanks.length > 0 && (

@@ -36,7 +36,9 @@ export type TaxBucket =
   | 'cash'
   | 'debt';
 
-export type AccountGroup = 'broker' | 'bank' | 'debt';
+export type AccountGroup = 'broker' | 'retirement' | 'bank' | 'debt';
+
+export type AccountsGroupFilter = 'all' | 'brokers' | 'retirement' | 'banks' | 'debt';
 
 export interface AccountTypeOption {
   value: AccountType;
@@ -157,13 +159,23 @@ export interface InstitutionSummaryItem {
   institution_id: string;
   name: string;
   country_group: string;
-  kind: 'broker' | 'bank' | 'mixed';
+  kind: 'broker' | 'retirement' | 'bank' | 'mixed';
+  has_broker?: boolean;
+  has_retirement?: boolean;
+  has_bank?: boolean;
   brokers_usd: number;
+  retirement_usd?: number;
   cash_usd: number;
   debt_usd: number;
   total_usd: number;
   accounts_count: number;
   holdings_count: number;
+  broker_accounts_count?: number;
+  broker_holdings_count?: number;
+  retirement_accounts_count?: number;
+  retirement_holdings_count?: number;
+  bank_accounts_count?: number;
+  debt_accounts_count?: number;
   is_fresh_24h: boolean;
   last_synced_at: string | null;
 }
@@ -247,6 +259,25 @@ export interface BrokerInstitutionGroup {
   accounts: AccountDetailItem[];
 }
 
+export interface RetirementInstitutionGroup {
+  institution_id: string;
+  name: string;
+  connector_type: string;
+  country_group: string;
+  last_synced_at: string | null;
+  last_sync_status: string | null;
+  is_fresh_24h: boolean;
+  accounts_count: number;
+  holdings_count: number;
+  cash_usd: number;
+  holdings_usd: number;
+  total_usd: number;
+  total_eur: number;
+  share_of_retirement_pct: number;
+  currencies: Record<string, number>;
+  accounts: AccountDetailItem[];
+}
+
 export interface BankInstitutionGroup {
   institution_id: string;
   name: string;
@@ -283,6 +314,12 @@ export interface AccountsOverviewReport {
     brokers_eur: number;
     broker_holdings_usd: number;
     broker_cash_usd: number;
+    retirement_usd?: number;
+    retirement_eur?: number;
+    retirement_holdings_usd?: number;
+    retirement_cash_usd?: number;
+    investable_usd?: number;
+    investable_eur?: number;
     banks_gross_cash_usd: number;
     banks_gross_cash_eur: number;
     credit_card_debt_usd: number;
@@ -291,14 +328,18 @@ export interface AccountsOverviewReport {
     net_cash_eur: number;
     accounts_count: number;
     broker_accounts_count: number;
+    retirement_accounts_count?: number;
     bank_accounts_count: number;
     debt_accounts_count: number;
     holdings_count: number;
     unique_tickers_count: number;
+    broker_unique_tickers_count?: number;
+    retirement_unique_tickers_count?: number;
     zero_balance_accounts_count: number;
     dedup_excluded_count: number;
   };
   broker_institutions: BrokerInstitutionGroup[];
+  retirement_institutions?: RetirementInstitutionGroup[];
   bank_institutions: BankInstitutionGroup[];
   available_institutions: AvailableInstitutionItem[];
   available_categories?: string[];
@@ -324,6 +365,7 @@ export interface NetWorthSnapshotCoverage {
   coverage_pct: number;
   broker_coverage_pct: number;
   missing_sources_count: number;
+  investments_split_unverified?: boolean;
 }
 
 export interface NetWorthHistoryCoverage {
@@ -338,6 +380,7 @@ export interface NetWorthSnapshot {
   as_of_date: string;
   fx_usd_per_eur: number;
   brokers_usd: number;
+  retirement_usd?: number;
   cash_usd: number;
   primary_residence_net_usd: number;
   rental_real_estate_net_usd: number;
@@ -358,6 +401,8 @@ export interface NetWorthSummary {
     total_eur: number;
     display_total: number;
     brokers_usd: number;
+    retirement_usd?: number;
+    investable_usd?: number;
     cash_usd: number;
     primary_residence_net_usd: number;
     rental_real_estate_net_usd: number;
