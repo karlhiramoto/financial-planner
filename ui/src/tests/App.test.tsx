@@ -24,6 +24,7 @@ import {
   TaxLossHarvestingReport,
   TaxPlanSimulation,
 } from '../types';
+import { legendLabels } from './fixtures';
 
 const SAMPLE_NW: NetWorthSummary = {
   as_of_date: '2026-11-27',
@@ -263,6 +264,14 @@ const SAMPLE_ANALYST: PortfolioPerformance = {
   },
   warnings: [],
   advisory_disclaimer: 'Analytical planning estimates only.',
+};
+
+const ANALYST_TWO_BENCHMARKS: PortfolioPerformance = {
+  ...SAMPLE_ANALYST,
+  benchmarks: [
+    ...SAMPLE_ANALYST.benchmarks,
+    { ...SAMPLE_ANALYST.benchmarks[0], symbol: '^NDX', label: 'Nasdaq-100' },
+  ],
 };
 
 const SAMPLE_TLH: TaxLossHarvestingReport = {
@@ -905,14 +914,16 @@ describe('Financial Planner MCP App', () => {
 
   it('renders AnalystTab metrics, benchmarks, X-Ray, filter changes, and chat handoff', async () => {
     const bridge = makeBridge();
-    render(
+    const { container } = render(
       <App
         testBridge={bridge}
-        initialState={{ active_tab: 'analyst', currency: 'USD', analyst: SAMPLE_ANALYST }}
+        initialState={{ active_tab: 'analyst', currency: 'USD', analyst: ANALYST_TWO_BENCHMARKS }}
       />,
     );
 
     expect(screen.getByText(/Portfolio Analyst & Benchmarks/i)).toBeInTheDocument();
+    // Legend follows series declaration order, not Recharts 3's alphabetical default
+    expect(legendLabels(container)).toEqual(['Portfolio', 'S&P 500', 'Nasdaq-100']);
     expect(screen.getByText('6.4 bps / 2.15%')).toBeInTheDocument();
     expect(screen.getByText(/Single-Stock Concentration Alert/i)).toBeInTheDocument();
     expect(screen.getByText('Port. Beta')).toBeInTheDocument();

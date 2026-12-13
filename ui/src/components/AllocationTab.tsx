@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { keepSeriesOrder } from '../lib/charts';
 import {
   AlertTriangle,
   ChevronDown,
@@ -1111,8 +1112,8 @@ export const AllocationTab: React.FC<Props> = ({
                 <XAxis dataKey="name" tick={{ fontSize: 10 }} />
               )}
               <YAxis tick={{ fontSize: 10 }} unit="%" />
-              <Tooltip formatter={formatAllocationTooltipValue} />
-              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Tooltip formatter={formatAllocationTooltipValue} itemSorter={keepSeriesOrder} />
+              <Legend wrapperStyle={{ fontSize: 11 }} itemSorter={keepSeriesOrder} />
               <Bar dataKey="Current" fill="#0d9488" radius={[4, 4, 0, 0]} />
               <Bar dataKey="Target" fill="#94a3b8" radius={[4, 4, 0, 0]} />
             </BarChart>

@@ -7,7 +7,7 @@ import {
   PlanningTabFilters,
 } from '../components/PlanningTab';
 import { RealEstateSummaryReport, RealEstateTab } from '../components/RealEstateTab';
-import { makeBridge } from './fixtures';
+import { legendLabels, makeBridge } from './fixtures';
 
 const SAMPLE_REAL_ESTATE: RealEstateSummaryReport = {
   display_currency: 'USD',
@@ -879,7 +879,7 @@ describe('RealEstateTab', () => {
       ],
     };
 
-    render(
+    const { container } = render(
       <RealEstateTab
         realEstate={multiYearRe}
         currency="USD"
@@ -888,6 +888,9 @@ describe('RealEstateTab', () => {
         canEdit={true}
       />,
     );
+
+    // Legend matches the left-to-right bar order, not Recharts 3's alphabetical default
+    expect(legendLabels(container)).toEqual(['Rent', 'NOI', 'Net CF']);
 
     // Multi-Year chart, Bank Variance badge, non-TTM annualized KPI label, and Primary Escrow column all render
     expect(screen.getByText(/Multi-Year Rental Portfolio Performance \(USD\)/i)).toBeInTheDocument();
@@ -1178,6 +1181,7 @@ describe('PlanningTab', () => {
     expect(screen.getByText('Acme Tech Corp')).toBeInTheDocument();
     const barFills = container.querySelectorAll('.fp-bar-fill');
     expect((barFills[0] as HTMLElement).style.width).toBe('0%');
+    expect(legendLabels(container)).toEqual(['Projected Portfolio', 'FI Target']);
 
     // Switch to Retirement Drawdown mode with already-loaded data and unmodified inputs -> ZERO redundant RPC!
     fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
@@ -1187,6 +1191,17 @@ describe('PlanningTab', () => {
     expect(screen.getByText('91.5%')).toBeInTheDocument();
     expect(screen.getByText('Strong')).toBeInTheDocument();
     expect(screen.getByText(/Portfolio > 0 through age 95/i)).toBeInTheDocument();
+    // Fan chart legend runs top band to bottom band, then the bridge chart in stacking order
+    expect(legendLabels(container)).toEqual([
+      'p90',
+      'p75',
+      'p50 (Median)',
+      'p25',
+      'p10',
+      'Rental Net',
+      'Pensions',
+      'Portfolio Withdrawal',
+    ]);
     expect(
       screen.getByText(/Demo Austin Rental \(2043\): \+\$12,000\/yr rental step-up/i),
     ).toBeInTheDocument();

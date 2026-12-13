@@ -9,6 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { keepSeriesOrder } from '../lib/charts';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -2023,13 +2024,14 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                     tickFormatter={(v) => `${chartCcy === 'EUR' ? '€' : '$'}${Math.round(Number(v))}`}
                   />
                   <Tooltip
+                    itemSorter={keepSeriesOrder}
                     formatter={(val: unknown) =>
                       typeof val === 'number' && Number.isFinite(val)
                         ? formatSignedCurrency(val, chartCcy, 0)
                         : String(val ?? '—')
                     }
                   />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Legend wrapperStyle={{ fontSize: 11 }} itemSorter={keepSeriesOrder} />
                   <Bar dataKey="Income" fill="#0d9488" radius={[4, 4, 0, 0]} />
                   <Bar dataKey="Spend" fill="#f59e0b" radius={[4, 4, 0, 0]} />
                 </BarChart>

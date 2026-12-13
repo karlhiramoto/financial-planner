@@ -120,8 +120,9 @@ const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payloa
   return (
     <div
       style={{
-        background: 'var(--fp-surface, #18181b)',
-        border: '1px solid var(--fp-border, #3f3f46)',
+        background: 'var(--fp-bg)',
+        color: 'var(--fp-text)',
+        border: '1px solid var(--fp-border)',
         borderRadius: 6,
         padding: '8px 10px',
         fontSize: 12,
@@ -138,7 +139,7 @@ const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payloa
       <div>Cash: {formatSignedCurrency(pt.Cash, currency)}</div>
       <div>Primary RE: {formatSignedCurrency(pt.PrimaryRE, currency)}</div>
       <div>Rental RE: {formatSignedCurrency(pt.RentalRE, currency)}</div>
-      <div style={{ borderTop: '1px solid var(--fp-border, #3f3f46)', marginTop: 4, paddingTop: 4 }}>
+      <div style={{ borderTop: '1px solid var(--fp-border)', marginTop: 4, paddingTop: 4 }}>
         <strong>Total: {formatSignedCurrency(pt.Total, currency)}</strong>
       </div>
       {cov && (

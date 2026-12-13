@@ -152,7 +152,7 @@ def test_check_toolchains_reports_os_specific_missing_prereqs_and_python_path_wa
     joined = "\n".join(errors)
     assert "Python 3.10+" in joined
     assert expected_uv_hint in joined
-    assert "Node.js 22+" in joined
+    assert "Node.js 22.12+" in joined
     assert "`npm`" in joined
     assert "`npx`" in joined
     assert "`git`" in joined
@@ -203,7 +203,7 @@ def test_check_toolchains_probes_only_needed_tools_catches_git_stub_and_old_pyth
     assert any("xcode-select --install" in e for e in errors_git)
     assert any("`npx`" in e for e in errors_git)
 
-    # 3. Node < 22 fails; Node >= 22 passes cleanly
+    # 3. Node < 22.12 (Vite 8 minimum) fails; Node >= 22.12 passes cleanly
     _, errors_old_node, _ = rebuild.check_toolchains(
         repo,
         need_server=True,
@@ -215,7 +215,7 @@ def test_check_toolchains_probes_only_needed_tools_catches_git_stub_and_old_pyth
         runner=_version_runner({"uv": "uv 0.13.7", "node": "v20.19.0", "npm": "10.8.0", "python": "Python 3.11.5"}),
         python_version=(3, 11, 5),
     )
-    assert any("Node.js 22+ is required, but found v20.19.0" in e for e in errors_old_node)
+    assert any("Node.js 22.12+ is required, but found v20.19.0" in e for e in errors_old_node)
 
     info_ok, errors_ok, warnings_ok = rebuild.check_toolchains(
         repo,
@@ -231,6 +231,28 @@ def test_check_toolchains_probes_only_needed_tools_catches_git_stub_and_old_pyth
     assert errors_ok == []
     assert warnings_ok == []
     assert info_ok.node_major == 22
+
+
+@pytest.mark.parametrize(
+    ("node_version", "supported"),
+    [("v22.0.0", False), ("v22.11.0", False), ("v22.12.0", True), ("v23.0.0", True), ("v24.0.0", True)],
+)
+def test_check_toolchains_enforces_vite_minimum_node_minor(
+    tmp_path: Path, node_version: str, supported: bool
+) -> None:
+    """Vite 8 requires Node >= 22.12, so a major-only check would admit 22.0-22.11."""
+    _, errors, _ = rebuild.check_toolchains(
+        _make_fake_repo(tmp_path),
+        need_server=False,
+        need_ui=True,
+        need_git=False,
+        need_npx=False,
+        platform_name="linux",
+        which=_fake_which_factory({"node": "/usr/bin/node", "npm": "/usr/bin/npm"}),
+        runner=_version_runner({"node": node_version, "npm": "10.9.2"}),
+        python_version=(3, 12, 0),
+    )
+    assert any(f"but found {node_version}" in e for e in errors) is not supported
 
 
 @pytest.mark.parametrize(
