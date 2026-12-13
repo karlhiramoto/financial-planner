@@ -365,6 +365,7 @@ export interface NetWorthSnapshotCoverage {
   coverage_pct: number;
   broker_coverage_pct: number;
   missing_sources_count: number;
+  investments_split_unverified?: boolean;
 }
 
 export interface NetWorthHistoryCoverage {

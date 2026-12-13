@@ -46,7 +46,7 @@ RETIREMENT_PARSER_HINTS: frozenset[str] = frozenset(
 )
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 _RETIREMENT_NAME_HINT_RE = re.compile(
-    r"\b(?:401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|ira|pension(?:es)?|plan\s+de\s+pensiones|t\.?\s*rowe\s*price|guideline|empower|tiaa)\b",
+    r"\b(?:401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|(?:roth|traditional|rollover|sep|simple|inherited|spousal)[\s_-]+ira|(?-i:IRA)|pension(?:es)?|plan\s+de\s+pensiones|t\.?\s*rowe\s*price|guideline|empower|tiaa)\b",
     re.IGNORECASE,
 )
 _BANK_NAME_HINT_RE = re.compile(
@@ -126,31 +126,33 @@ def _split_recorded_investments(
     row: dict[str, Any],
     values_by_account: Any,
     group_by_account: dict[str, AccountGroup],
-) -> tuple[float, float]:
-    """Return `(brokers_usd, retirement_usd)` for a stored snapshot using today's per-account classification.
+) -> tuple[float, float, bool]:
+    """Return `(brokers_usd, retirement_usd, split_verified)` for a stored snapshot using today's classification.
 
     Rows recorded before schema v8 hold both groups in `brokers_usd`, and a later reclassification leaves recorded rows
     on the old side of the split. The stored amounts are returned unchanged when the per-account values are missing,
-    name an account that no longer exists, or do not add up to the row.
+    name an account that no longer exists, or do not add up to the row; `split_verified` is `False` only when the
+    fallback leaves `brokers_usd > 0` and `retirement_usd == 0` so the UI can still show the combined-snapshot note.
     """
     brokers = float(row.get("brokers_usd") or 0.0)
     retirement = float(row.get("retirement_usd") or 0.0)
+    fallback_verified = not (brokers > 0.0 and retirement == 0.0)
     if not isinstance(values_by_account, dict) or not values_by_account:
-        return brokers, retirement
+        return brokers, retirement, fallback_verified
     if any(str(aid) not in group_by_account for aid in values_by_account):
-        return brokers, retirement
+        return brokers, retirement, fallback_verified
     try:
         values = {str(aid): float(val) for aid, val in values_by_account.items()}
     except (TypeError, ValueError):
-        return brokers, retirement
+        return brokers, retirement, fallback_verified
     combined = brokers + retirement
     # Each stored value is rounded to the cent on its own.
     if not abs(sum(values.values()) - combined) <= 0.005 * len(values) + 0.011:
-        return brokers, retirement
+        return brokers, retirement, fallback_verified
     split_retirement = _round2(
         sum(val for aid, val in values.items() if group_by_account[aid] == AccountGroup.RETIREMENT)
     )
-    return _round2(combined - split_retirement), split_retirement
+    return _round2(combined - split_retirement), split_retirement, True
 
 
 def compute_net_worth_summary(
@@ -368,12 +370,15 @@ def compute_net_worth_summary(
             try:
                 parsed_cov = json.loads(raw_cov)
                 if isinstance(parsed_cov, dict):
-                    item["coverage"] = {
-                        k: v for k, v in parsed_cov.items() if k != "broker_values_by_account_usd"
-                    }
-                    item["brokers_usd"], item["retirement_usd"] = _split_recorded_investments(
+                    cov_out = {k: v for k, v in parsed_cov.items() if k != "broker_values_by_account_usd"}
+                    brokers_split, retirement_split, split_verified = _split_recorded_investments(
                         row, parsed_cov.get("broker_values_by_account_usd"), group_by_account
                     )
+                    if not split_verified:
+                        cov_out["investments_split_unverified"] = True
+                    item["coverage"] = cov_out
+                    item["brokers_usd"] = brokers_split
+                    item["retirement_usd"] = retirement_split
             except json.JSONDecodeError:
                 pass
         if str(item.get("source") or "") == "reconstructed":

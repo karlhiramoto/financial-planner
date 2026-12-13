@@ -1456,7 +1456,10 @@ def test_retirement_split_classification_other_tax_buckets_and_downstream_contin
     assert infer_empty_institution_kind(
         {"id": "roth_cap", "name": "Roth Capital Partners", "connector_type": "browser_fallback", "config": {}}
     ) == "broker"
-    for plan_name in ("Vanguard Roth IRA", "Fidelity 403(b)", "State 457b Plan", "Acme 401(k) Plan"):
+    assert infer_empty_institution_kind(
+        {"id": "ira_advisors", "name": "Ira Smith Advisors", "connector_type": "browser_fallback", "config": {}}
+    ) == "broker"
+    for plan_name in ("Vanguard IRA", "Vanguard Roth IRA", "Fidelity roth ira", "Fidelity 403(b)", "State 457b Plan", "Acme 401(k) Plan"):
         assert infer_empty_institution_kind(
             {"id": "plan", "name": plan_name, "connector_type": "browser_fallback", "config": {}}
         ) == "retirement", plan_name

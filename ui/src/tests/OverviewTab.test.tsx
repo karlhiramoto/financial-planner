@@ -508,7 +508,13 @@ describe('buildOverviewChartHistory FX fallback', () => {
   });
 
   it('shows the combined-snapshot footnote only for rows that lack per-account detail, even after a split row', () => {
-    const row = (date: string, brokers: number, retirement: number, withCoverage: boolean) => ({
+    const row = (
+      date: string,
+      brokers: number,
+      retirement: number,
+      withCoverage: boolean,
+      unverifiedSplit = false,
+    ): NetWorthSummary['history'][number] => ({
       as_of_date: date,
       fx_usd_per_eur: 1.0,
       brokers_usd: brokers,
@@ -530,6 +536,7 @@ describe('buildOverviewChartHistory FX fallback', () => {
               coverage_pct: 100,
               broker_coverage_pct: 100,
               missing_sources_count: 0,
+              ...(unverifiedSplit ? { investments_split_unverified: true } : {}),
             },
           }
         : {}),
@@ -549,8 +556,16 @@ describe('buildOverviewChartHistory FX fallback', () => {
     unmount();
 
     // Coverage proves the $0 is real: the first retirement account was opened later
-    renderHistory([row('2026-01-31', 50_000, 0, true), row('2026-02-28', 50_000, 30_000, true)]);
+    const { unmount: unmountVerified } = renderHistory([
+      row('2026-01-31', 50_000, 0, true),
+      row('2026-02-28', 50_000, 30_000, true),
+    ]);
     expect(screen.queryByText(/combine Brokers & Retirement\./i)).not.toBeInTheDocument();
+    unmountVerified();
+
+    // A covered row whose server-side split fell back unverified still triggers the footnote
+    renderHistory([row('2026-01-31', 80_000, 0, true, true), row('2026-02-28', 50_000, 30_000, true)]);
+    expect(screen.getByText(/Some snapshots through 2026-01-31 combine Brokers & Retirement\./i)).toBeInTheDocument();
   });
 
   it.each([

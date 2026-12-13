@@ -88,14 +88,19 @@ export function buildOverviewChartHistory(
 }
 
 /**
- * Dates whose `brokers_usd` still includes retirement money. The server splits every row that stored per-account
- * values (those rows carry `coverage`), so only rows without coverage can remain combined.
+ * Dates whose `brokers_usd` still includes retirement money. The server splits every row whose per-account values
+ * reconcile, and flags `coverage.investments_split_unverified` when a covered row had to fall back unsplit.
  */
 function findCombinedSnapshotDates(history: NetWorthSummary['history']): Set<string> {
   if (!history.some((snap) => (snap.retirement_usd ?? 0) > 0)) return new Set();
   return new Set(
     history
-      .filter((snap) => !snap.coverage && snap.brokers_usd > 0 && (snap.retirement_usd ?? 0) === 0)
+      .filter(
+        (snap) =>
+          (!snap.coverage || snap.coverage.investments_split_unverified) &&
+          snap.brokers_usd > 0 &&
+          (snap.retirement_usd ?? 0) === 0,
+      )
       .map((snap) => snap.as_of_date),
   );
 }

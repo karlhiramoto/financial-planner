@@ -632,6 +632,7 @@ export const AccountsTab: React.FC<Props> = ({
     } else if (!focusInstitutionId && nonceChanged) {
       setSelectedInstitutionId('');
       setGroupFilter('all');
+      groupFromFocusRef.current = false;
       editingAccountIdRef.current = null;
       setEditingAccountId(null);
     }

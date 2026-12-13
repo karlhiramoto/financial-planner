@@ -23,7 +23,7 @@ All financial calculations MUST run deterministically in Python (`server/src/fin
   - `total_usd = brokers_usd + retirement_usd + cash_usd + primary_residence_net_usd + rental_real_estate_net_usd - standalone_loan_debt_usd`.
 - **Recorded History Split:** When projecting `history`, each snapshot carrying `coverage_json.broker_values_by_account_usd` has `brokers_usd` / `retirement_usd` re-derived from today's `classify_account_group()` (including inactive accounts) without changing `total_usd` or the stored row.
   - Covers rows recorded before schema v8, and rows recorded before an account was reclassified.
-  - Keeps the stored amounts when the map is missing, names a deleted account, or does not add up to `brokers_usd + retirement_usd`.
+  - Keeps the stored amounts when the map is missing, names a deleted account, or does not add up to `brokers_usd + retirement_usd` (marking `coverage.investments_split_unverified = True` when that fallback leaves `brokers_usd > 0` and `retirement_usd == 0`).
 - **Period FX Attribution:** Between dates $t_0$ and $t_1$, decompose EUR-denominated change in net worth into organic return vs. FX movement:
   - $\Delta_{\text{total,EUR}} = NW_{t_1,\text{EUR}} - NW_{t_0,\text{EUR}}$
   - $\Delta_{\text{organic,EUR}} = (NW_{t_1,\text{USD}} - NW_{t_0,\text{USD}}) / r_{t_1}$

@@ -1758,9 +1758,12 @@ def test_recorded_pre_split_snapshots_are_split_from_per_account_map(ledger_repo
     history = {h["as_of_date"]: h for h in compute_net_worth_summary(ledger_repo)["history"]}
     assert (history["2024-01-10"]["brokers_usd"], history["2024-01-10"]["retirement_usd"]) == (50000.0, 30000.0)
     assert history["2024-01-10"]["total_usd"] == pytest.approx(80000.0)
+    assert "investments_split_unverified" not in history["2024-01-10"]["coverage"]
     assert (history["2024-01-11"]["brokers_usd"], history["2024-01-11"]["retirement_usd"]) == (80000.0, 0.0)
     assert (history["2024-01-12"]["brokers_usd"], history["2024-01-12"]["retirement_usd"]) == (50000.0, 30000.0)
+    assert "investments_split_unverified" not in history["2024-01-12"]["coverage"]
     assert (history["2024-01-13"]["brokers_usd"], history["2024-01-13"]["retirement_usd"]) == (80000.0, 0.0)
+    assert history["2024-01-13"]["coverage"].get("investments_split_unverified") is True
 
     # Deactivating an account must not move its past value, but reclassifying one moves its whole history.
     ledger_repo.upsert_account(
