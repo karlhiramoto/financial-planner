@@ -789,7 +789,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect
       .poll(async () => (await getState()).toolCalls.some((c) => c.name === 'app_update_category_rule'))
       .toBe(true);
-    await expect(panel.locator('[role="status"]').first()).toContainText("Saved rule 'Demo Supermarket'");
+    await expect(txCard.locator('[role="status"]')).toContainText("Saved rule 'Demo Supermarket'");
     await expect(panel.getByLabel('Active Category Rules')).toContainText('Demo Supermarket → Food & Groceries');
     await assertTabHealthy(frame, 'spending');
 

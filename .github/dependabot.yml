@@ -52,8 +52,20 @@ updates:
         patterns:
           - "react"
           - "react-dom"
+          - "react-is"
           - "@types/react"
           - "@types/react-dom"
+        update-types:
+          - "major"
+          - "minor"
+          - "patch"
+      vite:
+        applies-to: "version-updates"
+        dependency-type: "development"
+        patterns:
+          - "vite"
+          - "@vitejs/plugin-react"
+          - "vite-plugin-singlefile"
         update-types:
           - "major"
           - "minor"
@@ -77,6 +89,7 @@ updates:
         exclude-patterns:
           - "react"
           - "react-dom"
+          - "react-is"
         update-types:
           - "minor"
           - "patch"
@@ -88,6 +101,9 @@ updates:
         exclude-patterns:
           - "@types/react"
           - "@types/react-dom"
+          - "vite"
+          - "@vitejs/plugin-react"
+          - "vite-plugin-singlefile"
           - "vitest"
           - "@vitest/*"
           - "@testing-library/jest-dom"
