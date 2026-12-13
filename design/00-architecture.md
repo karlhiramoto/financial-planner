@@ -135,15 +135,11 @@ If `--data-dir` is omitted, empty/blank (e.g., if a host expands `${PLUGIN_DATA}
 ## 3. MCP App Bundling & CSP Requirements
 
 Antigravity enforces strict iframe CSP (`default-src 'none'`; inline scripts/styles + `data:`/`blob:` media allowed; external CDNs and `fetch`/WebSocket blocked by default):
-1. `ui/vite.config.ts` uses `vite-plugin-singlefile` to inline all JS, CSS, React, Recharts, and `@modelcontextprotocol/ext-apps` into one HTML file: `server/src/financial_planner/ui_dist/dashboard.html`.
+1. `ui/vite.config.ts` uses Vite 8 (Rolldown `build.rolldownOptions`) and `vite-plugin-singlefile` to inline all JS, CSS, React, Recharts, and `@modelcontextprotocol/ext-apps` into one HTML file: `server/src/financial_planner/ui_dist/dashboard.html`.
 2. Bundle size MUST remain well under Antigravity's 10 MiB resource limit (target: `< 2 MiB`).
 3. Do NOT rely on `localStorage`, `IndexedDB`, or cookies inside the MCP App iframe (Antigravity isolates each view on a unique ephemeral origin). Persist all user edits eagerly through `app.callServerTool("app_*", ...)` into `${PLUGIN_DATA}`.
 4. Override HTML path via `FINANCIAL_PLANNER_UI_HTML` env var for live UI iteration without rebuilding Python packaging.
-5. Keep Recharts' transitive `react-is` in lockstep with React via `ui/package.json` `overrides.recharts["react-is@18"] = "$react"`:
-   - Recharts 2.x flattens chart children with `react-is` `isFragment`.
-   - A stale `react-is` (e.g. 18.x under React 19) does not recognize newer React elements, so Fragment-wrapped series are silently dropped.
-   - Keep the `@18` range qualifier (do not simplify to unqualified `overrides.recharts["react-is"]`): npm 11 (Node 24) propagates an unqualified scoped override down into hoisted `prop-types/node_modules/react-is` (`^16.13.1`) while npm 10 (Node 22 CI) does not, breaking cross-version `npm ci`.
-   - `ui/src/tests/RechartsReactCompat.test.tsx` guards this.
+5. Recharts 3.x declares `react-is` as a peer dependency supporting React 19: `ui/package.json` pins `react-is` alongside `react`/`react-dom` (grouped together in `.github/dependabot.yml`) so npm never falls back to a transitive devDependency `react-is@17`, and passes slice colors directly via data `fill` attributes rather than deprecated `<Cell>` children. `ui/src/tests/RechartsReactCompat.test.tsx` guards Fragment-wrapped series and data-driven `PieChart` slice colors under React 19.
 
 ## 4. Clean-Room Rebuild Procedure & Root `rebuild.py`
 

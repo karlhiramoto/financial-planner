@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   OverviewTab,
   buildOverviewChartHistory,
+  buildOverviewPieData,
   filterOverviewHistoryByWindow,
 } from '../components/OverviewTab';
 import type { NetWorthSummary } from '../types';
@@ -227,10 +228,29 @@ describe('buildOverviewChartHistory FX fallback', () => {
     );
     expect(screen.getByText('Net Worth History (EUR)')).toBeInTheDocument();
     // Total stacked USD is 143k; at 1.25 fallback it is ~114.4k EUR, so Y-axis ticks should be > 0k (never collapsed to 0k)
-    const tickTexts = Array.from(container.querySelectorAll('.recharts-yAxis .recharts-cartesian-axis-tick-value')).map(
-      (el) => el.textContent,
-    );
+    // Recharts 3 renders axis tick labels in a ZIndexLayer portal (`.recharts-yAxis-tick-labels`).
+    const tickTexts = Array.from(
+      container.querySelectorAll('.recharts-yAxis-tick-labels .recharts-cartesian-axis-tick-value'),
+    ).map((el) => el.textContent);
+    expect(tickTexts.length).toBeGreaterThan(0);
     expect(tickTexts.some((t) => t !== null && t !== '0k')).toBe(true);
+  });
+
+  it('assigns post-filter PIE_COLORS fill attributes in buildOverviewPieData', () => {
+    const slices = buildOverviewPieData({
+      total_usd: 150_000,
+      total_eur: 136_364,
+      display_total: 150_000,
+      brokers_usd: 100_000,
+      cash_usd: 0,
+      primary_residence_net_usd: -5_000,
+      rental_real_estate_net_usd: 50_000,
+      total_debt_usd: 0,
+    });
+    expect(slices).toEqual([
+      { name: 'Brokers & Retirement', value: 100_000, fill: '#0d9488' },
+      { name: 'Rental RE Equity', value: 50_000, fill: '#3b82f6' },
+    ]);
   });
 
   it('clears busy state and drops late response when dataModeResetSeq bumps mid-flight', async () => {

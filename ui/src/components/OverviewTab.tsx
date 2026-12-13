@@ -3,7 +3,6 @@ import {
   Area,
   AreaChart,
   CartesianGrid,
-  Cell,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -45,6 +44,17 @@ interface Props {
 }
 
 const PIE_COLORS = ['#0d9488', '#3b82f6', '#8b5cf6', '#f59e0b'];
+
+export function buildOverviewPieData(totals: NetWorthSummary['totals']) {
+  return [
+    { name: 'Brokers & Retirement', value: Math.max(0, totals.brokers_usd) },
+    { name: 'Cash & Liquid', value: Math.max(0, totals.cash_usd) },
+    { name: 'Primary Residence Equity', value: Math.max(0, totals.primary_residence_net_usd) },
+    { name: 'Rental RE Equity', value: Math.max(0, totals.rental_real_estate_net_usd) },
+  ]
+    .filter((d) => d.value > 0)
+    .map((d, idx) => ({ ...d, fill: PIE_COLORS[idx % PIE_COLORS.length] }));
+}
 
 export interface OverviewChartPoint {
   date: string;
@@ -98,7 +108,7 @@ export function filterOverviewHistoryByWindow(
 
 interface OverviewTooltipProps {
   active?: boolean;
-  payload?: Array<{ payload?: OverviewChartPoint }>;
+  payload?: ReadonlyArray<{ payload?: OverviewChartPoint }>;
   currency: CurrencyCode;
 }
 
@@ -189,12 +199,7 @@ export const OverviewTab: React.FC<Props> = ({
     t.total_debt_usd === 0 &&
     netWorth.history.length === 0;
 
-  const pieData = [
-    { name: 'Brokers & Retirement', value: Math.max(0, t.brokers_usd) },
-    { name: 'Cash & Liquid', value: Math.max(0, t.cash_usd) },
-    { name: 'Primary Residence Equity', value: Math.max(0, t.primary_residence_net_usd) },
-    { name: 'Rental RE Equity', value: Math.max(0, t.rental_real_estate_net_usd) },
-  ].filter((d) => d.value > 0);
+  const pieData = buildOverviewPieData(t);
 
   const allChartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
   const chartHistory = filterOverviewHistoryByWindow(allChartHistory, historyWindow);
@@ -510,12 +515,14 @@ export const OverviewTab: React.FC<Props> = ({
           <div style={{ width: '100%', height: 190 }}>
             <ResponsiveContainer>
               <PieChart>
-                <Pie data={pieData} dataKey="value" nameKey="name" innerRadius={48} outerRadius={78} paddingAngle={2}>
-                  {pieData.map((entry, idx) => (
-                    <Cell key={entry.name} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
-                  ))}
-                </Pie>
-                <Tooltip formatter={(val: number) => formatMoney(val, currency, fx)} />
+                <Pie data={pieData} dataKey="value" nameKey="name" innerRadius={48} outerRadius={78} paddingAngle={2} />
+                <Tooltip
+                  formatter={(val: unknown) =>
+                    typeof val === 'number' && Number.isFinite(val)
+                      ? formatMoney(val, currency, fx)
+                      : String(val ?? '—')
+                  }
+                />
               </PieChart>
             </ResponsiveContainer>
           </div>
