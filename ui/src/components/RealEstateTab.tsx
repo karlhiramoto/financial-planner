@@ -9,6 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { keepSeriesOrder } from '../lib/charts';
 import {
   AlertTriangle,
   Archive,
@@ -2462,11 +2463,12 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                 <XAxis dataKey="year" tick={{ fontSize: 11 }} />
                 <YAxis tick={{ fontSize: 11 }} />
                 <Tooltip
+                  itemSorter={keepSeriesOrder}
                   formatter={(value: unknown) =>
                     formatSignedCurrency(Number(value) || 0, currency, 0)
                   }
                 />
-                <Legend wrapperStyle={{ fontSize: 11 }} />
+                <Legend wrapperStyle={{ fontSize: 11 }} itemSorter={keepSeriesOrder} />
                 <Bar dataKey="Rent" fill="#0d9488" />
                 <Bar dataKey="NOI" fill="#2563eb" />
                 <Bar dataKey="Net CF" fill="#16a34a" />

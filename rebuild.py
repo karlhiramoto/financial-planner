@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     WhichFunc = Callable[[str], str | None]
 
 MIN_PYTHON = (3, 10)
-MIN_NODE_MAJOR = 22
+MIN_NODE = (22, 12)  # Vite 8 engines: ^20.19.0 || >=22.12.0
 
 UI_BUNDLE_REL = Path("server") / "src" / "financial_planner" / "ui_dist" / "dashboard.html"
 UI_BUNDLE_SOFT_LIMIT_BYTES = 2 * 1024 * 1024
@@ -260,14 +260,14 @@ def _install_hint(tool: str, platform_name: str) -> str:
             "linux": "curl -LsSf https://astral.sh/uv/install.sh | sh",
         },
         "node": {
-            "windows": "winget install OpenJS.NodeJS.LTS  (or download Node.js 22+ LTS from https://nodejs.org/)",
-            "macos": "brew install node@22  (or download Node.js 22+ LTS from https://nodejs.org/)",
-            "linux": "Install Node.js 22+ LTS via nvm, NodeSource, or your distro package manager (https://nodejs.org/)",
+            "windows": "winget install OpenJS.NodeJS.LTS  (or download Node.js 22.12+ LTS from https://nodejs.org/)",
+            "macos": "brew install node@22  (or download Node.js 22.12+ LTS from https://nodejs.org/)",
+            "linux": "Install Node.js 22.12+ LTS via nvm, NodeSource, or your distro package manager (https://nodejs.org/)",
         },
         "npm": {
-            "windows": "npm ships with Node.js -- reinstall Node.js 22+ LTS (winget install OpenJS.NodeJS.LTS)",
+            "windows": "npm ships with Node.js -- reinstall Node.js 22.12+ LTS (winget install OpenJS.NodeJS.LTS)",
             "macos": "npm ships with Node.js -- run `brew install node@22` or install from https://nodejs.org/",
-            "linux": "Install npm alongside Node.js 22+ LTS (e.g., `sudo apt install nodejs npm` or use nvm)",
+            "linux": "Install npm alongside Node.js 22.12+ LTS (e.g., `sudo apt install nodejs npm` or use nvm)",
         },
         "git": {
             "windows": "winget install Git.Git",
@@ -283,6 +283,13 @@ def parse_node_major(version_text: str) -> int | None:
     if not match:
         return None
     return int(match.group(1))
+
+
+def parse_node_major_minor(version_text: str) -> tuple[int, int] | None:
+    match = NODE_VERSION_RE.search(version_text.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2) or 0))
 
 
 def parse_python_version_tuple(version_text: str) -> tuple[int, int, int] | None:
@@ -350,6 +357,7 @@ def check_toolchains(
     uv_version = _probe_version(uv_path, ["--version"], repo_root, runner) if need_server else None
     node_version = _probe_version(node_path, ["--version"], repo_root, runner) if need_ui else None
     node_major = parse_node_major(node_version) if node_version else None
+    node_major_minor = parse_node_major_minor(node_version) if node_version else None
     npm_version = _probe_version(npm_path, ["--version"], repo_root, runner) if need_ui else None
     npx_version = _probe_version(npx_path, ["--version"], repo_root, runner) if need_npx else None
     git_version = _probe_version(git_path, ["--version"], repo_root, runner) if need_git else None
@@ -370,14 +378,14 @@ def check_toolchains(
         errors.append(f"`uv` is required to sync the Python MCP server.\n    Install: {_install_hint('uv', plat)}")
 
     if need_ui:
-        if not node_path or node_version is None or node_major is None:
+        if not node_path or node_version is None or node_major_minor is None:
             errors.append(
-                f"Node.js {MIN_NODE_MAJOR}+ is required to build the MCP App UI.\n"
+                f"Node.js {MIN_NODE[0]}.{MIN_NODE[1]}+ is required to build the MCP App UI.\n"
                 f"    Install: {_install_hint('node', plat)}"
             )
-        elif node_major < MIN_NODE_MAJOR:
+        elif node_major_minor < MIN_NODE:
             errors.append(
-                f"Node.js {MIN_NODE_MAJOR}+ is required, but found {node_version}.\n"
+                f"Node.js {MIN_NODE[0]}.{MIN_NODE[1]}+ is required, but found {node_version}.\n"
                 f"    Upgrade: {_install_hint('node', plat)}"
             )
         if not npm_path or npm_version is None:

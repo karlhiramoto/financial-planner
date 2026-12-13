@@ -11,6 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { keepSeriesOrder } from '../lib/charts';
 import {
   AlertTriangle,
   Compass,
@@ -890,8 +891,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                         <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
                         <XAxis dataKey="label" tick={{ fontSize: 10 }} />
                         <YAxis tick={{ fontSize: 10 }} tickFormatter={currencyAxisTick} />
-                        <Tooltip formatter={currencyTooltipFmt} />
-                        <Legend wrapperStyle={{ fontSize: 11 }} />
+                        <Tooltip formatter={currencyTooltipFmt} itemSorter={keepSeriesOrder} />
+                        <Legend wrapperStyle={{ fontSize: 11 }} itemSorter={keepSeriesOrder} />
                         <Area
                           type="monotone"
                           dataKey="Portfolio"
@@ -1083,8 +1084,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                           <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
                           <XAxis dataKey="label" tick={{ fontSize: 10 }} />
                           <YAxis tick={{ fontSize: 10 }} tickFormatter={currencyAxisTick} />
-                          <Tooltip formatter={currencyTooltipFmt} />
-                          <Legend wrapperStyle={{ fontSize: 11 }} />
+                          <Tooltip formatter={currencyTooltipFmt} itemSorter={keepSeriesOrder} />
+                          <Legend wrapperStyle={{ fontSize: 11 }} itemSorter={keepSeriesOrder} />
                           <Area
                             type="monotone"
                             dataKey="p90"
@@ -1150,8 +1151,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                           <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
                           <XAxis dataKey="label" tick={{ fontSize: 10 }} />
                           <YAxis tick={{ fontSize: 10 }} tickFormatter={currencyAxisTick} />
-                          <Tooltip formatter={currencyTooltipFmt} />
-                          <Legend wrapperStyle={{ fontSize: 11 }} />
+                          <Tooltip formatter={currencyTooltipFmt} itemSorter={keepSeriesOrder} />
+                          <Legend wrapperStyle={{ fontSize: 11 }} itemSorter={keepSeriesOrder} />
                           <Bar dataKey="RentalNet" name="Rental Net" stackId="bridge" fill="#10b981" />
                           <Bar dataKey="Pensions" name="Pensions" stackId="bridge" fill="#3b82f6" />
                           <Bar

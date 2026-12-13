@@ -202,8 +202,14 @@ def test_dependabot_config_covers_all_repo_ecosystems_on_weekend_schedule() -> N
             assert react_group.get("dependency-type") is None, (
                 "react group must span both production (react/react-dom) and dev (@types/react*)"
             )
-            assert {"react", "react-dom", "@types/react", "@types/react-dom"} <= set(react_group["patterns"])
+            assert {"react", "react-dom", "react-is", "@types/react", "@types/react-dom"} <= set(react_group["patterns"])
             assert set(react_group["update-types"]) == {"major", "minor", "patch"}
+
+            vite_group = groups.get("vite")
+            assert isinstance(vite_group, dict)
+            assert vite_group.get("dependency-type") == "development"
+            assert {"vite", "@vitejs/plugin-react", "vite-plugin-singlefile"} <= set(vite_group["patterns"])
+            assert set(vite_group["update-types"]) == {"major", "minor", "patch"}
 
             vitest_group = groups.get("vitest-and-jest-dom")
             assert isinstance(vitest_group, dict)
@@ -213,10 +219,16 @@ def test_dependabot_config_covers_all_repo_ecosystems_on_weekend_schedule() -> N
 
             prod_wildcard = groups["ui-production-minor-and-patch"]
             dev_wildcard = groups["ui-development-minor-and-patch"]
-            assert {"react", "react-dom"} <= set(prod_wildcard.get("exclude-patterns") or [])
-            assert {"@types/react", "@types/react-dom", "vitest", "@testing-library/jest-dom"} <= set(
-                dev_wildcard.get("exclude-patterns") or []
-            )
+            assert {"react", "react-dom", "react-is"} <= set(prod_wildcard.get("exclude-patterns") or [])
+            assert {
+                "@types/react",
+                "@types/react-dom",
+                "vite",
+                "@vitejs/plugin-react",
+                "vite-plugin-singlefile",
+                "vitest",
+                "@testing-library/jest-dom",
+            } <= set(dev_wildcard.get("exclude-patterns") or [])
 
 
 def test_claude_code_review_workflow_skips_dependabot_prs() -> None:

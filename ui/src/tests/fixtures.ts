@@ -27,6 +27,11 @@ export function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   };
 }
 
+/** Recharts legend entries under `root`, in rendered order. */
+export function legendLabels(root: Element): Array<string | null> {
+  return Array.from(root.querySelectorAll('.recharts-legend-item-text')).map((el) => el.textContent);
+}
+
 /** Synthetic enabled, never-synced US institution; override any field. */
 export function makeInstitution(overrides: Partial<InstitutionItem> = {}): InstitutionItem {
   return {

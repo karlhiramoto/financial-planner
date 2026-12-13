@@ -11,6 +11,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { keepSeriesOrder } from '../lib/charts';
 import { AlertTriangle, MessageSquare, TrendingUp } from 'lucide-react';
 import {
   CurrencyCode,
@@ -303,11 +304,12 @@ export const AnalystTab: React.FC<Props> = ({
                   <XAxis dataKey="date" tick={{ fontSize: 10 }} />
                   <YAxis tick={{ fontSize: 10 }} tickFormatter={(v) => `${Math.round(Number(v) / 1000)}k`} />
                   <Tooltip
+                    itemSorter={keepSeriesOrder}
                     formatter={(val: unknown) =>
                       typeof val === 'number' ? formatSignedCurrency(val, seriesCcy, 0) : String(val ?? '—')
                     }
                   />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Legend wrapperStyle={{ fontSize: 11 }} itemSorter={keepSeriesOrder} />
                   <Line
                     type="monotone"
                     dataKey="portfolio"

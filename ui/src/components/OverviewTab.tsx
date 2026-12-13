@@ -3,7 +3,6 @@ import {
   Area,
   AreaChart,
   CartesianGrid,
-  Cell,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -45,6 +44,17 @@ interface Props {
 }
 
 const PIE_COLORS = ['#0d9488', '#3b82f6', '#8b5cf6', '#f59e0b'];
+
+export function buildOverviewPieData(totals: NetWorthSummary['totals']) {
+  return [
+    { name: 'Brokers & Retirement', value: Math.max(0, totals.brokers_usd) },
+    { name: 'Cash & Liquid', value: Math.max(0, totals.cash_usd) },
+    { name: 'Primary Residence Equity', value: Math.max(0, totals.primary_residence_net_usd) },
+    { name: 'Rental RE Equity', value: Math.max(0, totals.rental_real_estate_net_usd) },
+  ]
+    .filter((d) => d.value > 0)
+    .map((d, idx) => ({ ...d, fill: PIE_COLORS[idx % PIE_COLORS.length] }));
+}
 
 export interface OverviewChartPoint {
   date: string;
@@ -98,7 +108,7 @@ export function filterOverviewHistoryByWindow(
 
 interface OverviewTooltipProps {
   active?: boolean;
-  payload?: Array<{ payload?: OverviewChartPoint }>;
+  payload?: ReadonlyArray<{ payload?: OverviewChartPoint }>;
   currency: CurrencyCode;
 }
 
@@ -110,8 +120,9 @@ const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payloa
   return (
     <div
       style={{
-        background: 'var(--fp-surface, #18181b)',
-        border: '1px solid var(--fp-border, #3f3f46)',
+        background: 'var(--fp-bg)',
+        color: 'var(--fp-text)',
+        border: '1px solid var(--fp-border)',
         borderRadius: 6,
         padding: '8px 10px',
         fontSize: 12,
@@ -128,7 +139,7 @@ const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payloa
       <div>Cash: {formatSignedCurrency(pt.Cash, currency)}</div>
       <div>Primary RE: {formatSignedCurrency(pt.PrimaryRE, currency)}</div>
       <div>Rental RE: {formatSignedCurrency(pt.RentalRE, currency)}</div>
-      <div style={{ borderTop: '1px solid var(--fp-border, #3f3f46)', marginTop: 4, paddingTop: 4 }}>
+      <div style={{ borderTop: '1px solid var(--fp-border)', marginTop: 4, paddingTop: 4 }}>
         <strong>Total: {formatSignedCurrency(pt.Total, currency)}</strong>
       </div>
       {cov && (
@@ -189,12 +200,7 @@ export const OverviewTab: React.FC<Props> = ({
     t.total_debt_usd === 0 &&
     netWorth.history.length === 0;
 
-  const pieData = [
-    { name: 'Brokers & Retirement', value: Math.max(0, t.brokers_usd) },
-    { name: 'Cash & Liquid', value: Math.max(0, t.cash_usd) },
-    { name: 'Primary Residence Equity', value: Math.max(0, t.primary_residence_net_usd) },
-    { name: 'Rental RE Equity', value: Math.max(0, t.rental_real_estate_net_usd) },
-  ].filter((d) => d.value > 0);
+  const pieData = buildOverviewPieData(t);
 
   const allChartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
   const chartHistory = filterOverviewHistoryByWindow(allChartHistory, historyWindow);
@@ -510,12 +516,14 @@ export const OverviewTab: React.FC<Props> = ({
           <div style={{ width: '100%', height: 190 }}>
             <ResponsiveContainer>
               <PieChart>
-                <Pie data={pieData} dataKey="value" nameKey="name" innerRadius={48} outerRadius={78} paddingAngle={2}>
-                  {pieData.map((entry, idx) => (
-                    <Cell key={entry.name} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
-                  ))}
-                </Pie>
-                <Tooltip formatter={(val: number) => formatMoney(val, currency, fx)} />
+                <Pie data={pieData} dataKey="value" nameKey="name" innerRadius={48} outerRadius={78} paddingAngle={2} />
+                <Tooltip
+                  formatter={(val: unknown) =>
+                    typeof val === 'number' && Number.isFinite(val)
+                      ? formatMoney(val, currency, fx)
+                      : String(val ?? '—')
+                  }
+                />
               </PieChart>
             </ResponsiveContainer>
           </div>
