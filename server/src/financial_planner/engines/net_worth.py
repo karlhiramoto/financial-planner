@@ -46,7 +46,7 @@ RETIREMENT_PARSER_HINTS: frozenset[str] = frozenset(
 )
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 _RETIREMENT_NAME_HINT_RE = re.compile(
-    r"\b(?:401\s*\(?k\)?|pension(?:es)?|plan\s+de\s+pensiones|t\.?\s*rowe\s*price|guideline|empower|tiaa)\b",
+    r"\b(?:401\s*\(?k\)?|403\s*\(?b\)?|457\s*\(?b\)?|ira|pension(?:es)?|plan\s+de\s+pensiones|t\.?\s*rowe\s*price|guideline|empower|tiaa)\b",
     re.IGNORECASE,
 )
 _BANK_NAME_HINT_RE = re.compile(
@@ -120,6 +120,37 @@ def _holding_value_usd(repo: LedgerRepository, holding: dict[str, Any], warnings
             warnings.add(warn)
         return val
     return float(holding.get("market_value_usd") or 0.0)
+
+
+def _split_recorded_investments(
+    row: dict[str, Any],
+    values_by_account: Any,
+    group_by_account: dict[str, AccountGroup],
+) -> tuple[float, float]:
+    """Return `(brokers_usd, retirement_usd)` for a stored snapshot using today's per-account classification.
+
+    Rows recorded before schema v8 hold both groups in `brokers_usd`, and a later reclassification leaves recorded rows
+    on the old side of the split. The stored amounts are returned unchanged when the per-account values are missing,
+    name an account that no longer exists, or do not add up to the row.
+    """
+    brokers = float(row.get("brokers_usd") or 0.0)
+    retirement = float(row.get("retirement_usd") or 0.0)
+    if not isinstance(values_by_account, dict) or not values_by_account:
+        return brokers, retirement
+    if any(str(aid) not in group_by_account for aid in values_by_account):
+        return brokers, retirement
+    try:
+        values = {str(aid): float(val) for aid, val in values_by_account.items()}
+    except (TypeError, ValueError):
+        return brokers, retirement
+    combined = brokers + retirement
+    # Each stored value is rounded to the cent on its own.
+    if not abs(sum(values.values()) - combined) <= 0.005 * len(values) + 0.011:
+        return brokers, retirement
+    split_retirement = _round2(
+        sum(val for aid, val in values.items() if group_by_account[aid] == AccountGroup.RETIREMENT)
+    )
+    return _round2(combined - split_retirement), split_retirement
 
 
 def compute_net_worth_summary(
@@ -325,6 +356,10 @@ def compute_net_worth_summary(
 
     # Project compact coverage metadata onto history rows (omitting per-account maps from UI/LLM payload)
     history: list[dict[str, Any]] = []
+    group_by_account = {
+        str(acc["id"]): classify_account_group(acc.get("account_type"), tax_bucket=acc.get("tax_bucket"))
+        for acc in repo.list_accounts(active_only=False)
+    }
     reconstructed_count = 0
     for row in raw_history:
         item = {k: v for k, v in row.items() if k != "coverage_json"}
@@ -336,6 +371,9 @@ def compute_net_worth_summary(
                     item["coverage"] = {
                         k: v for k, v in parsed_cov.items() if k != "broker_values_by_account_usd"
                     }
+                    item["brokers_usd"], item["retirement_usd"] = _split_recorded_investments(
+                        row, parsed_cov.get("broker_values_by_account_usd"), group_by_account
+                    )
             except json.JSONDecodeError:
                 pass
         if str(item.get("source") or "") == "reconstructed":

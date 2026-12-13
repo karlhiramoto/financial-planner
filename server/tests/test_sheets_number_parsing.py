@@ -251,6 +251,40 @@ def test_import_net_worth_totals_json_eu_formatted_sheet(tmp_path: Path) -> None
     assert s2["cash_usd"] == pytest.approx(50_000.5)
 
 
+@pytest.mark.parametrize(
+    ("headers", "values", "expected_retirement"),
+    [
+        (["Pensions"], [200.0], 200.0),
+        (["401k", "Pensions"], [300.0, 200.0], 500.0),
+        (["401k", "Retirement", "Pension"], [300.0, 500.0, 200.0], 500.0),
+        ([], [], 0.0),
+    ],
+)
+def test_import_net_worth_totals_json_retirement_columns(
+    tmp_path: Path, headers: list[str], values: list[float], expected_retirement: float
+) -> None:
+    """Retirement component columns are summed, an explicit total wins, and only the remainder is real estate."""
+    repo = LedgerRepository(tmp_path / "totals_retirement.db")
+    imports_dir = tmp_path / "imports"
+    imports_dir.mkdir()
+    totals_json = imports_dir / "totals.json"
+    totals_json.write_text(
+        json.dumps(
+            [
+                ["Date", "Total USD", "Total EUR", "USD/EUR", "Stock Brokers", *headers, "Cash"],
+                ["2025-12-31", 1000.0, 900.0, 1.1, 400.0, *values, 100.0],
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    import_net_worth_totals_json(repo, totals_json, allowed_root=imports_dir)
+    snap = repo.list_net_worth_snapshots()[0]
+    assert snap["brokers_usd"] == pytest.approx(400.0)
+    assert snap["retirement_usd"] == pytest.approx(expected_retirement)
+    assert snap["rental_real_estate_net_usd"] == pytest.approx(500.0 - expected_retirement)
+
+
 def test_import_tmoap_holdings_json_eu_fractional_shares(tmp_path: Path) -> None:
     repo = LedgerRepository(tmp_path / "holdings_eu.db")
     repo.upsert_fx_rate("2026-02-01", "EUR", "USD", 1.10, "test")

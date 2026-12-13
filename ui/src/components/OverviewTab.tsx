@@ -87,31 +87,24 @@ export function buildOverviewChartHistory(
   });
 }
 
-function findLegacySplitBoundaryDate(history: NetWorthSummary['history']): string | null {
-  let sawLegacyCombined = false;
-  for (const snap of history) {
-    const ret = snap.retirement_usd ?? 0;
-    if (ret > 0) {
-      return sawLegacyCombined ? snap.as_of_date : null;
-    }
-    if (snap.brokers_usd > 0) {
-      sawLegacyCombined = true;
-    }
-  }
-  return null;
+/**
+ * Dates whose `brokers_usd` still includes retirement money. The server splits every row that stored per-account
+ * values (those rows carry `coverage`), so only rows without coverage can remain combined.
+ */
+function findCombinedSnapshotDates(history: NetWorthSummary['history']): Set<string> {
+  if (!history.some((snap) => (snap.retirement_usd ?? 0) > 0)) return new Set();
+  return new Set(
+    history
+      .filter((snap) => !snap.coverage && snap.brokers_usd > 0 && (snap.retirement_usd ?? 0) === 0)
+      .map((snap) => snap.as_of_date),
+  );
 }
 
+/** Pick the Accounts filter that keeps every bank and debt account counted in the clicked row visible. */
 function resolveBankClickGroup(item: InstitutionSummaryItem): AccountsGroupFilter {
-  const bankCount = item.bank_accounts_count ?? 0;
-  const hasBroker = item.has_broker ?? (item.kind === 'broker' || item.kind === 'mixed');
-  const hasRetirement = item.has_retirement ?? item.kind === 'retirement';
-  if (bankCount === 0 && (item.debt_accounts_count ?? 0) > 0) {
-    return 'debt';
-  }
-  if (((item.debt_accounts_count ?? 0) > 0 || item.debt_usd > 0) && !hasBroker && !hasRetirement) {
-    return 'all';
-  }
-  return 'banks';
+  const hasDebt = (item.debt_accounts_count ?? 0) > 0 || item.debt_usd > 0;
+  if (!hasDebt) return 'banks';
+  return item.bank_accounts_count === 0 ? 'debt' : 'all';
 }
 
 export function filterOverviewHistoryByWindow(
@@ -240,7 +233,8 @@ export const OverviewTab: React.FC<Props> = ({
 
   const allChartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
   const chartHistory = filterOverviewHistoryByWindow(allChartHistory, historyWindow);
-  const legacySplitDate = findLegacySplitBoundaryDate(netWorth.history);
+  const combinedDates = findCombinedSnapshotDates(netWorth.history);
+  const lastCombinedDate = chartHistory.filter((pt) => combinedDates.has(pt.date)).at(-1)?.date;
   const hc = netWorth.history_coverage;
 
   const handleRebuildClick = async () => {
@@ -469,9 +463,9 @@ export const OverviewTab: React.FC<Props> = ({
               </AreaChart>
             </ResponsiveContainer>
           </div>
-          {legacySplitDate && chartHistory.some((pt) => pt.date < legacySplitDate) && (
+          {lastCombinedDate && (
             <div className="fp-kpi-sub" style={{ marginTop: 4 }}>
-              Snapshots before {legacySplitDate} combine Brokers &amp; Retirement.
+              Some snapshots through {lastCombinedDate} combine Brokers &amp; Retirement.
             </div>
           )}
           {(hc || rebuildGaps.length > 0 || onAddBalanceCheckpoint) && (

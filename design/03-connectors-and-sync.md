@@ -270,6 +270,10 @@ Tagged `country_group = "GLOBAL"` (works while traveling without VPN).
 - Optional generic importer for users migrating from personal Net Worth / TMOAP-style spreadsheets into SQLite.
 - Accepts JSON/CSV exported via `gsheets readonly` confined strictly inside `${PLUGIN_DATA}/imports/` (`allowed_root`; never hardcodes any user's sheet IDs or private tickers in source code!).
 - Seeds `net_worth_snapshots`, `accounts`, `holdings`, `properties`, `allocation_targets`, and `ticker_categories`, marking `source="sheets_bootstrap"`. Once migrated, spreadsheets are no longer needed.
+- **Net Worth `Totals` Columns (`import_net_worth_totals_json`, case-insensitive headers):**
+  - Requires `Date` and `Total USD`; reads optional `Total EUR`, `USD/EUR`, `Stock Brokers` (`brokers_usd`), and `Cash` (`cash_usd`).
+  - `retirement_usd` comes from an explicit `Retirement` or `Retirement Accounts` total when present, otherwise from the sum of the `401k`, `Pension`, and `Pensions` columns.
+  - The remainder (`Total USD - brokers - retirement - cash`, floored at `0`) is stored as `rental_real_estate_net_usd`.
 - **Locale-Aware Numeric Cell Parsing (`_clean_number` & `_infer_sheet_eu_locale`):**
   - Native JSON numeric cells (`int`/`float`) stay on a fast path that rejects `bool`, guards `float(val)` against `OverflowError` (e.g., `10**400`) and non-finite values (`NaN`/`inf`), and clamps `-0.0` to `+0.0`.
   - `import_net_worth_totals_json`, `import_tmoap_holdings_json`, and `parse_rebalancing_targets_with_warnings` run sheet-level locale inference (`_infer_sheet_eu_locale`) over tab data rows — returning `True` when unambiguous EU markers appear (`1.234,56`, `12,5`, `12,50`, `1,0850`, `0,500`, `1.250.000`, or Euro-tagged `€`/`EUR` dot-thousands) without US `,\d{3}\.\d+` / multi-comma markers, `False` when only US markers appear, and `None` otherwise (with an allocation-column fallback for `0..100%` 3-decimal comma percentages like `33,333%` when no dot-decimals appear) — and pass `eu_locale` to `_clean_number`.

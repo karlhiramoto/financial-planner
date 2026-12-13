@@ -582,6 +582,8 @@ export const AccountsTab: React.FC<Props> = ({
   const prevFocusNonceRef = useRef<number | undefined>(focusNonce);
   const prevFocusInstRef = useRef<string | null | undefined>(focusInstitutionId);
   const prevFocusGroupRef = useRef<GroupFilter | undefined>(focusGroup);
+  // True while the group pill was set by an Overview click-through rather than by the user.
+  const groupFromFocusRef = useRef<boolean>(Boolean(focusInstitutionId));
   const editingAccountIdRef = useRef<string | null>(editingAccountId);
   const savingAccountIdRef = useRef<string | null>(savingAccountId);
   const busyReclassifyRef = useRef<boolean>(false);
@@ -615,6 +617,7 @@ export const AccountsTab: React.FC<Props> = ({
     if (focusInstitutionId && (nonceChanged || instChanged || groupChanged)) {
       setSelectedInstitutionId(focusInstitutionId);
       setGroupFilter(focusGroup ?? 'all');
+      groupFromFocusRef.current = true;
       setSearchQuery('');
       editingAccountIdRef.current = null;
       setEditingAccountId(null);
@@ -1174,6 +1177,7 @@ export const AccountsTab: React.FC<Props> = ({
                 className={`fp-btn ${groupFilter === pill.id ? 'fp-btn--primary' : ''}`}
                 onClick={() => {
                   setGroupFilter(pill.id);
+                  groupFromFocusRef.current = false;
                   clearEditingState();
                 }}
               >
@@ -1244,6 +1248,10 @@ export const AccountsTab: React.FC<Props> = ({
               value={selectedInstitutionId}
               onChange={(e) => {
                 setSelectedInstitutionId(e.target.value);
+                if (groupFromFocusRef.current) {
+                  groupFromFocusRef.current = false;
+                  setGroupFilter('all');
+                }
                 clearEditingState();
                 onClearFocusInstitution?.();
               }}

@@ -1467,4 +1467,37 @@ describe('AccountsTab', () => {
     expect(screen.getByRole('region', { name: 'Retirement' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Banks and Cash' })).toBeInTheDocument();
   });
+
+  it('drops a click-through group on the next institution change but keeps one the user picked', () => {
+    const renderFocused = () =>
+      render(
+        <AccountsTab
+          overview={SAMPLE_OVERVIEW}
+          currency="USD"
+          bridge={makeBridge()}
+          focusInstitutionId="demo_ibkr"
+          focusGroup="brokers"
+          focusNonce={1}
+          onUpdateAccount={vi.fn(async () => {})}
+          onOpenConnections={vi.fn()}
+        />,
+      );
+    const pill = (name: string) =>
+      within(screen.getByRole('group', { name: /Account Group Filter/i })).getByRole('button', { name });
+    const pickBank = () =>
+      fireEvent.change(screen.getByLabelText('Filter by Institution'), { target: { value: 'demo_us_bank' } });
+
+    const { unmount } = renderFocused();
+    expect(pill('Brokers')).toHaveAttribute('aria-pressed', 'true');
+    pickBank();
+    expect(pill('All')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('region', { name: 'Banks and Cash' })).toBeInTheDocument();
+    unmount();
+
+    renderFocused();
+    fireEvent.click(pill('Brokers'));
+    pickBank();
+    expect(pill('Brokers')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/No accounts or holdings match/i)).toBeInTheDocument();
+  });
 });

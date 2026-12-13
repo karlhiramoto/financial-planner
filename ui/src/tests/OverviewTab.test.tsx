@@ -398,8 +398,8 @@ describe('buildOverviewChartHistory FX fallback', () => {
     expect(legend).toHaveTextContent(/Brokers \(55\.6%\)/);
     expect(legend).toHaveTextContent(/Retirement \(37\.0%\)/);
 
-    // Legacy pre-split footnote shown for 2026-01-01 -> 2026-06-01 transition
-    expect(screen.getByText(/Snapshots before 2026-06-01 combine Brokers & Retirement\./i)).toBeInTheDocument();
+    // Footnote names the last combined snapshot (2026-01-01)
+    expect(screen.getByText(/Some snapshots through 2026-01-01 combine Brokers & Retirement\./i)).toBeInTheDocument();
 
     // Mixed IBKR appears in both Broker institutions and Retirement institutions with group-specific click-through
     const brokerGroup = screen.getByRole('group', { name: 'Broker institutions' });
@@ -498,13 +498,105 @@ describe('buildOverviewChartHistory FX fallback', () => {
       />,
     );
 
-    expect(screen.getByText(/Snapshots before 2026-01-01 combine Brokers & Retirement\./i)).toBeInTheDocument();
+    expect(screen.getByText(/combine Brokers & Retirement\./i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '6M' }));
-    expect(screen.queryByText(/Snapshots before 2026-01-01 combine Brokers & Retirement\./i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/combine Brokers & Retirement\./i)).not.toBeInTheDocument();
 
     const bankGroup = screen.getByRole('group', { name: 'Bank institutions' });
     fireEvent.click(bankGroup.querySelector('button') as HTMLButtonElement);
     expect(onSelectInstitution).toHaveBeenLastCalledWith('paid_card', 'debt');
+  });
+
+  it('shows the combined-snapshot footnote only for rows that lack per-account detail, even after a split row', () => {
+    const row = (date: string, brokers: number, retirement: number, withCoverage: boolean) => ({
+      as_of_date: date,
+      fx_usd_per_eur: 1.0,
+      brokers_usd: brokers,
+      retirement_usd: retirement,
+      cash_usd: 0,
+      primary_residence_net_usd: 0,
+      rental_real_estate_net_usd: 0,
+      total_debt_usd: 0,
+      total_usd: brokers + retirement,
+      total_eur: brokers + retirement,
+      source: withCoverage ? 'reconstructed' : 'sheets_bootstrap',
+      ...(withCoverage
+        ? {
+            coverage: {
+              covered_accounts: 2,
+              total_accounts: 2,
+              covered_properties: 0,
+              total_properties: 0,
+              coverage_pct: 100,
+              broker_coverage_pct: 100,
+              missing_sources_count: 0,
+            },
+          }
+        : {}),
+    });
+    const renderHistory = (history: NetWorthSummary['history']) =>
+      render(
+        <OverviewTab netWorth={makeNetWorth(1.0, history)} currency="USD" bridge={makeBridge()} onLoadDemo={vi.fn()} />,
+      );
+
+    // An imported combined row sits between split reconstructed months
+    const { unmount } = renderHistory([
+      row('2026-01-31', 50_000, 30_000, true),
+      row('2026-02-15', 80_000, 0, false),
+      row('2026-02-28', 50_000, 30_000, true),
+    ]);
+    expect(screen.getByText(/Some snapshots through 2026-02-15 combine Brokers & Retirement\./i)).toBeInTheDocument();
+    unmount();
+
+    // Coverage proves the $0 is real: the first retirement account was opened later
+    renderHistory([row('2026-01-31', 50_000, 0, true), row('2026-02-28', 50_000, 30_000, true)]);
+    expect(screen.queryByText(/combine Brokers & Retirement\./i)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['bank + debt beside a retirement account', 1, 1, 'all'],
+    ['bank only beside a retirement account', 1, 0, 'banks'],
+    ['debt only beside a retirement account', 0, 1, 'debt'],
+  ])('keeps every counted account visible on bank click-through: %s', (_label, banks, debts, expectedGroup) => {
+    const onSelectInstitution = vi.fn();
+    const nw: NetWorthSummary = {
+      ...makeNetWorth(1.0, []),
+      institution_summary: [
+        {
+          institution_id: 'full_service',
+          name: 'Full Service Bank',
+          country_group: 'US',
+          kind: 'mixed',
+          has_broker: false,
+          has_retirement: true,
+          has_bank: true,
+          brokers_usd: 0,
+          retirement_usd: 30_000,
+          cash_usd: 5_000,
+          debt_usd: debts * 1_000,
+          total_usd: 35_000,
+          accounts_count: 1 + banks + debts,
+          holdings_count: 0,
+          retirement_accounts_count: 1,
+          bank_accounts_count: banks,
+          debt_accounts_count: debts,
+          is_fresh_24h: true,
+          last_synced_at: null,
+        },
+      ],
+    };
+    render(
+      <OverviewTab
+        netWorth={nw}
+        currency="USD"
+        bridge={makeBridge()}
+        onLoadDemo={vi.fn()}
+        onSelectInstitution={onSelectInstitution}
+      />,
+    );
+    const bankGroup = screen.getByRole('group', { name: 'Bank institutions' });
+    fireEvent.click(bankGroup.querySelector('button') as HTMLButtonElement);
+    expect(onSelectInstitution).toHaveBeenLastCalledWith('full_service', expectedGroup);
   });
 
   it('does not render empty welcome state for a retirement-only ledger', () => {

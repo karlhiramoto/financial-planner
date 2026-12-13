@@ -856,10 +856,10 @@ def import_net_worth_totals_json(
     eur_i = col_map.get("total eur")
     fx_i = col_map.get("usd/eur")
     brokers_i = col_map.get("stock brokers")
-    retirement_i = next(
-        (col_map[k] for k in ("retirement", "pensions", "pension", "401k", "retirement accounts") if k in col_map),
-        None,
-    )
+    # An explicit total wins over its components; otherwise every component column is summed.
+    retirement_cols = [col_map[k] for k in ("retirement", "retirement accounts") if k in col_map][:1] or [
+        col_map[k] for k in ("401k", "pension", "pensions") if k in col_map
+    ]
     cash_i = col_map.get("cash")
 
     file_hash = sha256_file(resolved)
@@ -916,10 +916,8 @@ def import_net_worth_totals_json(
             if brokers_i is not None and len(row) > brokers_i
             else 0.0
         )
-        retirement_usd = (
-            _clean_number(row[retirement_i], eu_locale=eu_locale)
-            if retirement_i is not None and len(row) > retirement_i
-            else 0.0
+        retirement_usd = sum(
+            (_clean_number(row[i], eu_locale=eu_locale) for i in retirement_cols if len(row) > i), 0.0
         )
         cash_usd = (
             _clean_number(row[cash_i], eu_locale=eu_locale) if cash_i is not None and len(row) > cash_i else 0.0

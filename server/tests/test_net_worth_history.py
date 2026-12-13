@@ -1721,3 +1721,52 @@ def test_rebuild_history_splits_brokers_and_retirement_for_mixed_institution(led
     assert cov["broker_values_by_account_usd"]["ibkr_tax"] == pytest.approx(40000.0)
     assert cov["broker_values_by_account_usd"]["ibkr_ira"] == pytest.approx(25000.0)
     assert cov["broker_coverage_pct"] == pytest.approx(100.0)
+
+
+def test_recorded_pre_split_snapshots_are_split_from_per_account_map(ledger_repo: LedgerRepository) -> None:
+    """Rows recorded before schema v8 (or before a reclassification) split by account instead of showing $0 Retirement."""
+    ledger_repo.upsert_fx_rate("2024-01-31", "EUR", "USD", 1.10, "test")
+    ledger_repo.upsert_institution({"id": "ibkr", "name": "IBKR", "connector_type": "ibkr_flex", "country_group": "US"})
+    for aid, acct_type, bucket, value in (
+        ("tax", "taxable", "taxable", 50000.0),
+        ("ira", "roth_ira", "tax_free", 30000.0),
+    ):
+        ledger_repo.upsert_account(
+            {"id": aid, "institution_id": "ibkr", "name": aid, "account_type": acct_type, "tax_bucket": bucket, "currency": "USD", "balance_local": value}
+        )
+
+    def record(dt: str, brokers: float, retirement: float, values: dict[str, float] | None) -> None:
+        cov = None if values is None else json.dumps({"coverage_pct": 100.0, "broker_values_by_account_usd": values})
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt,
+                "fx_usd_per_eur": 1.10,
+                "brokers_usd": brokers,
+                "retirement_usd": retirement,
+                "total_usd": brokers + retirement,
+                "total_eur": round((brokers + retirement) / 1.10, 2),
+                "source": "computed",
+                "coverage_json": cov,
+            }
+        )
+
+    record("2024-01-10", 80000.0, 0.0, {"tax": 50000.0, "ira": 30000.0})  # recorded by a v7 build
+    record("2024-01-11", 80000.0, 0.0, None)  # no per-account detail: cannot be split
+    record("2024-01-12", 50000.0, 30000.0, {"tax": 50000.0, "gone": 30000.0})  # account since deleted: keep as recorded
+    record("2024-01-13", 80000.0, 0.0, {"tax": 50000.0})  # map does not reconcile with the row: keep as recorded
+
+    history = {h["as_of_date"]: h for h in compute_net_worth_summary(ledger_repo)["history"]}
+    assert (history["2024-01-10"]["brokers_usd"], history["2024-01-10"]["retirement_usd"]) == (50000.0, 30000.0)
+    assert history["2024-01-10"]["total_usd"] == pytest.approx(80000.0)
+    assert (history["2024-01-11"]["brokers_usd"], history["2024-01-11"]["retirement_usd"]) == (80000.0, 0.0)
+    assert (history["2024-01-12"]["brokers_usd"], history["2024-01-12"]["retirement_usd"]) == (50000.0, 30000.0)
+    assert (history["2024-01-13"]["brokers_usd"], history["2024-01-13"]["retirement_usd"]) == (80000.0, 0.0)
+
+    # Deactivating an account must not move its past value, but reclassifying one moves its whole history.
+    ledger_repo.upsert_account(
+        {"id": "tax", "institution_id": "ibkr", "name": "tax", "account_type": "traditional_ira", "tax_bucket": "tax_deferred", "currency": "USD", "balance_local": 50000.0}
+    )
+    with ledger_repo.connect() as conn:
+        conn.execute("UPDATE accounts SET active = 0 WHERE id = 'ira'")
+    history = {h["as_of_date"]: h for h in compute_net_worth_summary(ledger_repo)["history"]}
+    assert (history["2024-01-10"]["brokers_usd"], history["2024-01-10"]["retirement_usd"]) == (0.0, 80000.0)
