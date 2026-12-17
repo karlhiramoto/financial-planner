@@ -229,6 +229,48 @@ textarea:focus-visible {
   gap: 12px;
 }
 
+.fp-property-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(720px, 100%), 1fr));
+  gap: 12px;
+}
+
+.fp-property-card {
+  min-inline-size: 0;
+  container: property-card / inline-size;
+}
+
+.fp-property-card .fp-table th,
+.fp-property-card .fp-table td {
+  padding: 6px 7px;
+}
+
+.fp-property-card .fp-table td.fp-cell-wrap {
+  white-space: normal;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fp-property-card .fp-table td.fp-cell-wrap .fp-btn {
+  max-width: 100%;
+  text-align: left;
+}
+
+.fp-property-card .fp-table td.fp-cell-wrap .fp-btn svg {
+  flex-shrink: 0;
+}
+
+@container property-card (inline-size < 640px) {
+  .fp-property-card .fp-table {
+    font-size: 11px;
+  }
+
+  .fp-property-card .fp-table th,
+  .fp-property-card .fp-table td {
+    padding: 5px 4px;
+  }
+}
+
 .fp-pie-legend {
   display: flex;
   flex-wrap: wrap;
