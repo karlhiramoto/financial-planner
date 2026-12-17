@@ -554,6 +554,9 @@ describe('RealEstateTab', () => {
     await waitFor(() => {
       expect(bridge.sendMessage).toHaveBeenCalledWith(expect.stringContaining('imports/manual/pm_pw_demo/'));
     });
+    const portalSyncMsg = (bridge.sendMessage as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(portalSyncMsg.startsWith('/browser')).toBe(false);
+    expect(portalSyncMsg).toContain('external browser window by default');
 
     // 4. Add Property form calls app_upsert_property
     fireEvent.click(screen.getByRole('button', { name: /Add Property/i }));

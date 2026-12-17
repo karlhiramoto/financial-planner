@@ -493,7 +493,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     );
     await expect(newInstRow).toContainText('Ready');
 
-    // Add browser_fallback portal -> Browser Sync sends /browser prompt in aux_pane
+    // Add browser_fallback portal -> Browser Sync sends external-browser prompt in aux_pane
     await addForm.getByLabel('Institution Slug', { exact: true }).fill('e2e_portal');
     await addForm.getByLabel('Institution Display Name').fill('E2E Browser Portal');
     await addForm.getByLabel('Connector Type').selectOption('browser_fallback');
@@ -508,7 +508,10 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect
       .poll(async () =>
         (await getState()).messages.some(
-          (m) => m.text.startsWith('/browser ') && m.text.includes('institution_id: e2e_portal'),
+          (m) =>
+            !m.text.startsWith('/browser') &&
+            m.text.includes('institution_id: e2e_portal') &&
+            m.text.includes('external browser window by default'),
         ),
       )
       .toBe(true);
@@ -1100,7 +1103,9 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
 
     await globalConnPanel.getByRole('button', { name: 'Browser Sync for Global Browser Portal' }).click();
     await expect(globalHelper).toBeVisible();
-    await expect(globalHelper.getByLabel('/browser sync command')).toHaveValue(/^\/browser /);
+    const globalBrowserCmd = globalHelper.getByLabel('Browser sync command');
+    await expect(globalBrowserCmd).not.toHaveValue(/^\/browser/);
+    await expect(globalBrowserCmd).toHaveValue(/external browser window by default/);
     await globalHelper.getByRole('button', { name: 'Close sync command helper' }).click();
     await expect(globalHelper).toHaveCount(0);
   });

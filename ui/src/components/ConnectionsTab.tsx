@@ -127,7 +127,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const deletePanelHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  // Inline /browser & Drive sync command helper state (used in global view when canMessage is false)
+  // Inline Browser Sync & Drive sync command helper state (used in global view when canMessage is false)
   const [syncHelperTarget, setSyncHelperTarget] = useState<{
     inst: InstitutionItem;
     mode: 'browser' | 'gdrive';
@@ -509,7 +509,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   const handleCopySyncCommand = async (promptText: string, mode: 'browser' | 'gdrive') => {
     const seq = ++syncHelperCopySeqRef.current;
     const startMode = dataModeRef.current;
-    const label = mode === 'browser' ? '/browser sync command' : 'Drive sync command';
+    const label = mode === 'browser' ? 'Browser sync command' : 'Drive sync command';
     const clipboardPolicyBlocked = (() => {
       if (typeof document === 'undefined') return false;
       const doc = document as Document & {
@@ -869,8 +869,8 @@ export const ConnectionsTab: React.FC<Props> = ({
                                   : isAnySending
                                     ? 'Waiting for browser sync prompt to finish.'
                                     : isChatLaunch
-                                      ? `Send /browser sync workflow for ${inst.name} to chat`
-                                      : `Show /browser sync command and portal launcher for ${inst.name}`
+                                      ? `Send browser sync workflow for ${inst.name} to chat`
+                                      : `Show browser sync command and portal launcher for ${inst.name}`
                               }
                               onClick={(e) => {
                                 if (isChatLaunch) {
@@ -1108,7 +1108,7 @@ export const ConnectionsTab: React.FC<Props> = ({
                 >
                   {helperMode === 'browser' ? (
                     <>
-                      <Globe size={13} aria-hidden="true" /> Guided <code>/browser</code> Sync:{' '}
+                      <Globe size={13} aria-hidden="true" /> Guided Browser Sync:{' '}
                       {activeSyncHelperInst.name} (<code>{activeSyncHelperInst.id}</code>)
                     </>
                   ) : (
@@ -1143,7 +1143,7 @@ export const ConnectionsTab: React.FC<Props> = ({
                 readOnly
                 rows={3}
                 aria-label={
-                  helperMode === 'browser' ? '/browser sync command' : 'Google Drive sync command'
+                  helperMode === 'browser' ? 'Browser sync command' : 'Google Drive sync command'
                 }
                 className="fp-input"
                 style={{ width: '100%', fontFamily: 'monospace', fontSize: 11, resize: 'vertical' }}
@@ -1157,7 +1157,7 @@ export const ConnectionsTab: React.FC<Props> = ({
                   onClick={() => void handleCopySyncCommand(promptText, helperMode)}
                 >
                   <Copy size={12} aria-hidden="true" />{' '}
-                  {helperMode === 'browser' ? 'Copy /browser Command' : 'Copy Sync Command'}
+                  {helperMode === 'browser' ? 'Copy Browser Sync Command' : 'Copy Sync Command'}
                 </button>
                 {portalUrl && (
                   <button
