@@ -877,6 +877,17 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(selfManagedCard).toContainText('Self-Managed');
     await expect(selfManagedCard).toContainText('Estimated Targets');
 
+    // Every property-card table wrapper fits without horizontal overflow at desktop width
+    const tableOverflows = await panel.locator('.fp-property-card .fp-table-wrap').evaluateAll((els) =>
+      els
+        .filter((el) => el.getBoundingClientRect().width > 0)
+        .map((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth })),
+    );
+    expect(tableOverflows.length).toBeGreaterThan(0);
+    for (const { scrollWidth, clientWidth } of tableOverflows) {
+      expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
+    }
+
     // Portals panel, Period selector, and Expense Breakdown visible
     await expect(panel).toContainText('Real Estate Portals (3)');
     await expect(panel).toContainText('Demo Sunbelt Property Manager (AppFolio)');

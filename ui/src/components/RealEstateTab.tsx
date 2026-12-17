@@ -1422,7 +1422,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
             const isDeletingThis = confirmDelete?.kind === 'mortgage' && String(confirmDelete.id) === String(m.id);
             return (
               <tr key={String(m.id)}>
-                <td>
+                <td className="fp-cell-wrap">
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
                     <span>{m.servicer || '—'}</span>
                     {m.loan_suffix && <span className="fp-kpi-sub">({m.loan_suffix})</span>}
@@ -2668,12 +2668,12 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
             No primary residence recorded in the local ledger.
           </p>
         ) : (
-          <div className="fp-grid-2">
+          <div className="fp-property-list">
             {realEstate.primary_residences.map((home) => {
               const homeId = String(home.id);
               const isDeletingHome = confirmDelete?.kind === 'property' && String(confirmDelete.id) === homeId;
               return (
-                <div key={homeId} className="fp-alert" style={{ gap: 8 }}>
+                <div key={homeId} className="fp-alert fp-property-card" style={{ gap: 8 }}>
                   <div className="fp-card-header" style={{ flexWrap: 'wrap' }}>
                     <strong>{home.name}</strong>
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -2809,7 +2809,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
             AppFolio / Propertyware owner PDFs.
           </p>
         ) : (
-          <div className="fp-grid-2">
+          <div className="fp-property-list">
             {realEstate.rentals.map((rental) => {
               const rentalId = String(rental.id);
               const isManaged = rental.property_role === 'managed_rental';
@@ -2823,7 +2823,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
               const recon = rental.bank_reconciliation;
 
               return (
-                <div key={rentalId} className="fp-alert" style={{ gap: 10 }}>
+                <div key={rentalId} className="fp-alert fp-property-card" style={{ gap: 10 }}>
                   <div className="fp-card-header" style={{ flexWrap: 'wrap' }}>
                     <div>
                       <strong>{rental.name}</strong>{' '}
@@ -3322,7 +3322,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                               <td className="num">{formatMoney(stmt.gross_rent, currency, fx)}</td>
                               <td className="num">{formatMoney(stmt.noi, currency, fx)}</td>
                               <td className="num">{formatMoney(stmt.net_cashflow, currency, fx)}</td>
-                              <td>
+                              <td className="fp-cell-wrap">
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                                   {stmt.checksum_verified === true && (
                                     <span className="fp-badge fp-badge--ok">
@@ -3337,7 +3337,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                                   {stmt.source_url && bridge.canOpenLinks ? (
                                     <button
                                       type="button"
-                                      className="fp-btn"
+                                      className="fp-btn fp-btn--xs"
                                       onClick={() => handleOpenLink(stmt.source_url!)}
                                     >
                                       <ExternalLink size={11} aria-hidden="true" />{' '}
@@ -3385,7 +3385,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                                   </span>
                                 </td>
                                 <td className="num">{formatMoney(entry.amount_usd, currency, fx)}</td>
-                                <td>
+                                <td className="fp-cell-wrap">
                                   <span className="fp-kpi-sub">
                                     {entry.entry_type === 'mortgage_payment'
                                       ? `P ${formatLocalAmount(entry.principal_amount, entry.currency, 0)} / I ${formatLocalAmount(entry.interest_amount, entry.currency, 0)} / Esc ${formatLocalAmount(entry.escrow_amount, entry.currency, 0)}`
