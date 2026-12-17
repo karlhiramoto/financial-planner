@@ -44,6 +44,7 @@ export function useInstitutionForm({
     aspsp_name: string;
     aspsp_country: string;
     redirect_url: string;
+    tx_lookback_days: string;
     query_id: string;
     mcp_url: string;
     environment: string;
@@ -52,6 +53,7 @@ export function useInstitutionForm({
     aspsp_name: '',
     aspsp_country: '',
     redirect_url: '',
+    tx_lookback_days: '',
     query_id: '',
     mcp_url: '',
     environment: 'production',
@@ -69,6 +71,7 @@ export function useInstitutionForm({
   const [instEnableAspspName, setInstEnableAspspName] = useState('');
   const [instEnableAspspCountry, setInstEnableAspspCountry] = useState('');
   const [instEnableRedirectUrl, setInstEnableRedirectUrl] = useState('');
+  const [instEnableLookbackDays, setInstEnableLookbackDays] = useState('');
   const [instPlaidEnv, setInstPlaidEnv] = useState<'production' | 'sandbox'>('production');
   const [guideLinkError, setGuideLinkError] = useState<string | null>(null);
   const guideLinkSeqRef = useRef(0);
@@ -88,6 +91,7 @@ export function useInstitutionForm({
       aspsp_name: '',
       aspsp_country: '',
       redirect_url: '',
+      tx_lookback_days: '',
       query_id: '',
       mcp_url: '',
       environment: 'production',
@@ -105,6 +109,7 @@ export function useInstitutionForm({
     setInstEnableAspspName('');
     setInstEnableAspspCountry('');
     setInstEnableRedirectUrl('');
+    setInstEnableLookbackDays('');
     setInstPlaidEnv('production');
     clearGuideLinkError();
   }, [clearGuideLinkError]);
@@ -147,6 +152,7 @@ export function useInstitutionForm({
       setInstEnableAspspName('');
       setInstEnableAspspCountry('');
       setInstEnableRedirectUrl('');
+      setInstEnableLookbackDays('');
       setInstPlaidEnv('production');
       clearGuideLinkError();
     },
@@ -165,6 +171,15 @@ export function useInstitutionForm({
       const initAspspName = String(cfg.aspsp_name || '').trim();
       const initAspspCountry = String(cfg.aspsp_country || '').trim().toUpperCase();
       const initRedirectUrl = String(cfg.redirect_url || '').trim();
+      const rawLookback = cfg.tx_lookback_days;
+      const parsedLookback =
+        typeof rawLookback === 'number'
+          ? rawLookback
+          : typeof rawLookback === 'string' && /^\d+$/.test(rawLookback.trim())
+            ? Number(rawLookback.trim())
+            : Number.NaN;
+      const initLookbackDays =
+        Number.isFinite(parsedLookback) && parsedLookback >= 1 ? String(Math.trunc(parsedLookback)) : '';
       const initQueryId = String(cfg.query_id || '').trim();
       const initMcpUrl = String(cfg.mcp_url || '').trim();
       const initEnv = String(cfg.environment || '').trim().toLowerCase() === 'sandbox' ? 'sandbox' : 'production';
@@ -177,6 +192,7 @@ export function useInstitutionForm({
         aspsp_name: initAspspName,
         aspsp_country: initAspspCountry,
         redirect_url: initRedirectUrl,
+        tx_lookback_days: initLookbackDays,
         query_id: initQueryId,
         mcp_url: initMcpUrl,
         environment: initEnv,
@@ -196,11 +212,13 @@ export function useInstitutionForm({
         setInstEnableAspspName(initAspspName);
         setInstEnableAspspCountry(initAspspCountry);
         setInstEnableRedirectUrl(initRedirectUrl);
+        setInstEnableLookbackDays(initLookbackDays);
       } else {
         setInstEnableAppId('');
         setInstEnableAspspName('');
         setInstEnableAspspCountry('');
         setInstEnableRedirectUrl('');
+        setInstEnableLookbackDays('');
         if (inst.connector_type === 'ibkr_flex') {
           setInstExtraConfig(initQueryId);
         } else if (inst.connector_type.endsWith('_mcp')) {
@@ -239,6 +257,7 @@ export function useInstitutionForm({
           const nextAspspName = instEnableAspspName.trim();
           const nextAspspCountry = instEnableAspspCountry.trim().toUpperCase();
           const nextRedirect = instEnableRedirectUrl.trim();
+          const nextLookbackDays = instEnableLookbackDays.trim();
           if (nextAppId !== editingInitialCfg.application_id) {
             extraCfg.application_id = nextAppId;
             extraCfg.app_id = null;
@@ -251,6 +270,9 @@ export function useInstitutionForm({
           }
           if (nextRedirect !== editingInitialCfg.redirect_url) {
             extraCfg.redirect_url = nextRedirect;
+          }
+          if (nextLookbackDays !== editingInitialCfg.tx_lookback_days) {
+            extraCfg.tx_lookback_days = nextLookbackDays ? Number(nextLookbackDays) : null;
           }
           if (instEnableSessionId.trim()) {
             extraCfg.session_id = instEnableSessionId.trim();
@@ -276,6 +298,7 @@ export function useInstitutionForm({
         if (instEnableAspspName.trim()) extraCfg.aspsp_name = instEnableAspspName.trim();
         if (instEnableAspspCountry.trim()) extraCfg.aspsp_country = instEnableAspspCountry.trim().toUpperCase();
         if (instEnableRedirectUrl.trim()) extraCfg.redirect_url = instEnableRedirectUrl.trim();
+        if (instEnableLookbackDays.trim()) extraCfg.tx_lookback_days = Number(instEnableLookbackDays.trim());
       } else if (instConnector === 'plaid') {
         extraCfg.environment = instPlaidEnv;
       } else if (instExtraConfig.trim()) {
@@ -375,6 +398,9 @@ export function useInstitutionForm({
     setInstEnableAspspCountry,
     instEnableRedirectUrl,
     setInstEnableRedirectUrl,
+    instEnableLookbackDays,
+    setInstEnableLookbackDays,
+    initialEnableLookbackDays: editingInitialCfg.tx_lookback_days,
     instPlaidEnv,
     setInstPlaidEnv,
     guideLinkError,

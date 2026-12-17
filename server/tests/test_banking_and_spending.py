@@ -2317,6 +2317,758 @@ async def test_enable_banking_truncated_pagination_does_not_sweep_pending_rows(t
     assert "Deferred Pending" in merchants
 
 
+async def test_enable_banking_extended_730d_lookback_uses_longest_strategy_and_scales_pagination(
+    tmp_path: Path,
+) -> None:
+    """Extended 2-year (730d) lookback sends strategy=longest and scales pagination past 20 pages."""
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_ext_730.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "eb-app-730")
+    secrets.set_secret("eu_ext_bank", "session_id", "sess-730-1")
+    repo.upsert_institution(
+        {
+            "id": "eu_ext_bank",
+            "name": "Demo Extended Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+
+    seen_tx_queries: list[dict[str, str]] = []
+    total_pages = 25  # Exceeds default MAX_PAGINATION_PAGES (20)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-730-1":
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-06-15T00:00:00Z"},
+                    "accounts": ["u_chk"],
+                    "accounts_data": [{"uid": "u_chk", "identification_hash": "ih_chk_730"}],
+                },
+            )
+        if p == "/accounts/u_chk/details":
+            return httpx.Response(
+                200,
+                json={"account_id": {"iban": "ES2200000000000000007300"}, "currency": "EUR", "cash_account_type": "CACC", "name": "Checking"},
+            )
+        if p == "/accounts/u_chk/balances":
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "1200.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p == "/accounts/u_chk/transactions":
+            params = dict(request.url.params)
+            seen_tx_queries.append(params)
+            ck = params.get("continuation_key")
+            page_idx = int(ck.split("_")[1]) if ck else 1
+            next_ck = f"page_{page_idx + 1}" if page_idx < total_pages else None
+            payload: dict[str, object] = {
+                "transactions": [
+                    {
+                        "entry_reference": f"tx_p{page_idx}",
+                        "booking_date": "2025-01-15",
+                        "status": "BOOK",
+                        "transaction_amount": {"amount": "12.50", "currency": "EUR"},
+                        "credit_debit_indicator": "DBIT",
+                        "creditor": {"name": f"Merchant Page {page_idx}"},
+                    }
+                ]
+            }
+            if next_ck:
+                payload["continuation_key"] = next_ck
+            return httpx.Response(200, json=payload)
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("eu_ext_bank")
+    assert inst is not None
+
+    res = await conn.sync(inst, repo, force=True)
+    assert res.status == "ok"
+    assert res.transactions_added == total_pages
+    assert not any("max pagination limit" in w.lower() for w in res.warnings)
+    assert len(seen_tx_queries) == total_pages
+    assert all(q.get("strategy") == "longest" for q in seen_tx_queries)
+    expected_from = (date.today() - timedelta(days=730)).isoformat()
+    assert all(q.get("date_from") == expected_from for q in seen_tx_queries)
+    assert len(repo.list_transactions()) == total_pages
+
+
+async def test_enable_banking_extended_lookback_422_and_400_step_down_fallback(tmp_path: Path) -> None:
+    """HTTP 422/400 on first page of extended lookback steps down (730 -> 365 -> 90) with clear warnings."""
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_fallback.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "eb-app-fb")
+    secrets.set_secret("eu_fb_bank", "session_id", "sess-fb-1")
+    repo.upsert_institution(
+        {
+            "id": "eu_fb_bank",
+            "name": "Demo Fallback Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+
+    from_730 = (date.today() - timedelta(days=730)).isoformat()
+    from_365 = (date.today() - timedelta(days=365)).isoformat()
+    from_90 = (date.today() - timedelta(days=90)).isoformat()
+
+    mode = {"case": "fallback_to_365"}
+    seen_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-fb-1":
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-06-15T00:00:00Z"},
+                    "accounts": ["u_chk"],
+                    "accounts_data": [{"uid": "u_chk", "identification_hash": "ih_chk_fb"}],
+                },
+            )
+        if p == "/accounts/u_chk/details":
+            return httpx.Response(
+                200,
+                json={"account_id": {"iban": "ES2200000000000000004220"}, "currency": "EUR", "cash_account_type": "CACC", "name": "Checking"},
+            )
+        if p == "/accounts/u_chk/balances":
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "900.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p == "/accounts/u_chk/transactions":
+            params = dict(request.url.params)
+            seen_calls.append(params)
+            df = params.get("date_from")
+            if mode["case"] == "fallback_to_365":
+                if df == from_730:
+                    return httpx.Response(422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_365", "booking_date": "2026-01-10", "status": "BOOK", "transaction_amount": {"amount": "40.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Year Merchant"}},
+                        ]
+                    },
+                )
+            if mode["case"] == "fallback_to_90":
+                if df in {from_730, from_365}:
+                    return httpx.Response(400 if df == from_730 else 422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_90", "booking_date": "2026-05-10", "status": "BOOK", "transaction_amount": {"amount": "15.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Recent Merchant"}},
+                        ]
+                    },
+                )
+            if mode["case"] == "page2_422_no_fallback":
+                if params.get("continuation_key") == "p2":
+                    return httpx.Response(422, json={"error": "BAD_CURSOR"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_p1", "booking_date": "2026-05-11", "status": "BOOK", "transaction_amount": {"amount": "5.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Page 1"}},
+                        ],
+                        "continuation_key": "p2",
+                    },
+                )
+            if mode["case"] == "all_422_exhausted":
+                return httpx.Response(422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("eu_fb_bank")
+    assert inst is not None
+
+    # Case 1: 730d gets 422 -> steps down to 365d (still uses strategy=longest)
+    res1 = await conn.sync(inst, repo, force=True)
+    assert res1.status == "ok"
+    assert res1.transactions_added == 1
+    assert any("rejected 730-day lookback (HTTP 422); fell back to 365-day lookback" in w for w in res1.warnings)
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen_calls] == [
+        (from_730, "longest"),
+        (from_365, "longest"),
+    ]
+
+    # Case 1b: Re-syncing after 365d fallback remembers per-account backfill & 365d ceiling -> incremental sync, no repeat 730d/warning
+    seen_calls.clear()
+    inst_after_1 = repo.get_institution("eu_fb_bank")
+    assert inst_after_1 is not None
+    acct_id_1 = next(a["id"] for a in repo.list_accounts() if a["institution_id"] == "eu_fb_bank")
+    assert inst_after_1["config"].get("eb_max_supported_lookback_days") == {acct_id_1: 365}
+    res1b = await conn.sync(inst_after_1, repo, force=True)
+    assert res1b.status == "ok"
+    assert not any("rejected" in w.lower() or "fell back" in w.lower() for w in res1b.warnings)
+    assert len(seen_calls) == 1
+    assert seen_calls[0].get("strategy") is None
+    assert seen_calls[0].get("date_from") != from_730
+
+    # Reset remembered backfill/ceiling to test fresh-consent behavior for Cases 2-4
+    repo.upsert_institution(
+        {
+            "id": "eu_fb_bank",
+            "name": "Demo Fallback Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+    inst = repo.get_institution("eu_fb_bank")
+    assert inst is not None
+
+    # Case 2: 730d (400) & 365d (422) rejected -> steps down to 90d (omits strategy=longest)
+    seen_calls.clear()
+    mode["case"] = "fallback_to_90"
+    res2 = await conn.sync(inst, repo, force=True)
+    assert res2.status == "ok"
+    assert res2.transactions_added == 1
+    assert any("rejected 730-day lookback (HTTP 400); fell back to 90-day lookback" in w for w in res2.warnings)
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen_calls] == [
+        (from_730, "longest"),
+        (from_365, "longest"),
+        (from_90, None),
+    ]
+
+    # Reset remembered state before Case 3
+    repo.upsert_institution(
+        {
+            "id": "eu_fb_bank",
+            "name": "Demo Fallback Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+    inst = repo.get_institution("eu_fb_bank")
+    assert inst is not None
+
+    # Case 3: HTTP 422 on page 2 must NOT retry shorter windows, must save page-1 booked tx, and emit no false max-pagination warning
+    seen_calls.clear()
+    mode["case"] = "page2_422_no_fallback"
+    res3 = await conn.sync(inst, repo, force=True)
+    assert res3.status == "ok"
+    assert res3.transactions_added == 1  # Page 1 booked transaction preserved!
+    assert any("HTTP 422" in w and "Transactions sync interrupted" in w and "saved 1 booked" in w for w in res3.warnings)
+    assert not any("max pagination limit" in w.lower() for w in res3.warnings)
+    assert len(seen_calls) == 2
+    assert all(c.get("date_from") == from_730 for c in seen_calls)
+    # Must NOT have marked account as backfilled since page 2 failed
+    inst_after_3 = repo.get_institution("eu_fb_bank")
+    assert inst_after_3 is not None
+    assert "eb_backfilled_accounts" not in (inst_after_3.get("config") or {})
+
+    # Case 4: HTTP 422 on ALL windows (730 -> 365 -> 90) must warn BOTH range rejection and failure, and preserve existing pending rows
+    acct_id = next(a["id"] for a in repo.list_accounts() if a["institution_id"] == "eu_fb_bank")
+    repo.upsert_transaction(
+        {
+            "account_id": acct_id,
+            "external_tx_id": "pend_keep_me",
+            "booking_date": "2026-06-14",
+            "amount_local": -19.5,
+            "currency": "EUR",
+            "amount_usd": -22.43,
+            "amount_eur": -19.5,
+            "merchant": "Surviving Pending",
+            "description": "Pending hold",
+            "category": "Uncategorized",
+            "tx_type": "pending",
+            "source": "enable_banking",
+        }
+    )
+    seen_calls.clear()
+    mode["case"] = "all_422_exhausted"
+    res4 = await conn.sync(inst, repo, force=True)
+    assert res4.status == "ok"
+    assert res4.transactions_added == 0
+    assert any("rejected 730-day lookback (HTTP 422); shorter fallback window also failed" in w for w in res4.warnings)
+    assert any("HTTP 422" in w and "Transactions sync failed" in w for w in res4.warnings)
+    assert not any("max pagination limit" in w.lower() for w in res4.warnings)
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen_calls] == [
+        (from_730, "longest"),
+        (from_365, "longest"),
+        (from_90, None),
+    ]
+    assert any(t["external_tx_id"] == "pend_keep_me" for t in repo.list_transactions())
+
+
+async def test_enable_banking_strategy_retry_generic_400_and_503_fallback_warning(tmp_path: Path) -> None:
+    """Strategy-parameter 400 retries same 730d window without strategy; generic 400 does not step down; 422->503 still warns range rejection."""
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_strat.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "eb-app-strat")
+    secrets.set_secret("eu_strat_bank", "session_id", "sess-strat-1")
+    repo.upsert_institution(
+        {
+            "id": "eu_strat_bank",
+            "name": "Demo Strat Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+
+    from_730 = (date.today() - timedelta(days=730)).isoformat()
+    from_365 = (date.today() - timedelta(days=365)).isoformat()
+    mode = {"case": "strategy_rejected"}
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-strat-1":
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-06-15T00:00:00Z"},
+                    "accounts": ["u_chk"],
+                    "accounts_data": [{"uid": "u_chk", "identification_hash": "ih_chk_strat"}],
+                },
+            )
+        if p == "/accounts/u_chk/details":
+            return httpx.Response(
+                200,
+                json={"account_id": {"iban": "ES2200000000000000005555"}, "currency": "EUR", "cash_account_type": "CACC", "name": "Checking"},
+            )
+        if p == "/accounts/u_chk/balances":
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "400.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p == "/accounts/u_chk/transactions":
+            params = dict(request.url.params)
+            seen.append(params)
+            if mode["case"] == "strategy_rejected":
+                if params.get("strategy") == "longest":
+                    return httpx.Response(400, json={"error": "INVALID_PARAMETER", "detail": "Unsupported strategy"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_730_nostrat", "booking_date": "2025-02-01", "status": "BOOK", "transaction_amount": {"amount": "22.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Two Year Merchant"}},
+                        ]
+                    },
+                )
+            if mode["case"] == "generic_400":
+                return httpx.Response(400, json={"error": "INVALID_ACCOUNT_UID"})
+            if mode["case"] == "422_then_503":
+                if params.get("date_from") == from_730:
+                    return httpx.Response(422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+                return httpx.Response(503, json={"error": "UPSTREAM_UNAVAILABLE"})
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("eu_strat_bank")
+    assert inst is not None
+
+    # 1. Strategy-only 400 retries same 730d window without strategy=longest and succeeds without range-rejection warning
+    res1 = await conn.sync(inst, repo, force=True)
+    assert res1.status == "ok"
+    assert res1.transactions_added == 1
+    assert not any("rejected 730-day lookback" in w for w in res1.warnings)
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen] == [
+        (from_730, "longest"),
+        (from_730, None),
+    ]
+
+    # Reset state for case 2 & 3
+    repo.upsert_institution(
+        {
+            "id": "eu_strat_bank",
+            "name": "Demo Strat Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+    inst = repo.get_institution("eu_strat_bank")
+    assert inst is not None
+
+    # 2. Generic non-period 400 fails immediately on first call without stepping down or emitting range warning
+    seen.clear()
+    mode["case"] = "generic_400"
+    res2 = await conn.sync(inst, repo, force=True)
+    assert res2.status == "ok"
+    assert len(seen) == 1
+    assert any("HTTP 400" in w for w in res2.warnings)
+    assert not any("rejected 730-day lookback" in w for w in res2.warnings)
+
+    # 3. 730d returns 422 WRONG_TRANSACTIONS_PERIOD, then 365d returns 503 -> BOTH warnings emitted
+    seen.clear()
+    mode["case"] = "422_then_503"
+    res3 = await conn.sync(inst, repo, force=True)
+    assert res3.status == "ok"
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen] == [
+        (from_730, "longest"),
+        (from_365, "longest"),
+    ]
+    assert any("rejected 730-day lookback (HTTP 422); shorter fallback window also failed" in w for w in res3.warnings)
+    assert any("HTTP 503" in w for w in res3.warnings)
+
+
+def test_enable_banking_lookback_helpers_bounds_and_attempts() -> None:
+    """Verify pagination scaling upper cap, lookback fallback attempt ladder, and incremental overlap math."""
+    from financial_planner.connectors.enable_banking import (
+        _build_lookback_attempts,
+        _compute_incremental_lookback_days,
+        _effective_pagination_limit,
+    )
+
+    assert _effective_pagination_limit(30) == 20
+    assert _effective_pagination_limit(90) == 20
+    assert _effective_pagination_limit(180) == 40
+    assert _effective_pagination_limit(365) == 82
+    assert _effective_pagination_limit(730) == 100
+
+    assert _build_lookback_attempts(30) == [30]
+    assert _build_lookback_attempts(90) == [90]
+    assert _build_lookback_attempts(180) == [180, 90]
+    assert _build_lookback_attempts(365) == [365, 90]
+    assert _build_lookback_attempts(730) == [730, 365, 90]
+
+    today = date(2026, 12, 17)
+    assert _compute_incremental_lookback_days("2026-12-16", today) == 15
+    assert _compute_incremental_lookback_days("2026-12-17", today) == 14
+    assert _compute_incremental_lookback_days("2026-08-01", today) == 90
+    assert _compute_incremental_lookback_days(None, today) == 90
+
+    from financial_planner.connectors.enable_banking import _classify_eb_tx_4xx_error
+
+    assert _classify_eb_tx_4xx_error(httpx.Response(400, json={"detail": "Unsupported strategy for history query"})) == "strategy"
+    assert _classify_eb_tx_4xx_error(httpx.Response(422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})) == "period"
+    assert _classify_eb_tx_4xx_error(httpx.Response(400, json={"error": "INVALID_ACCOUNT_UID"})) == "other"
+
+
+async def test_enable_banking_mid_pagination_429_preserves_booked_only_and_isolates_sibling_ceiling(
+    tmp_path: Path,
+) -> None:
+    """Mid-pagination HTTP 429 keeps page-1 booked txs, skips page-1 pending & DB pending sweep, and sibling account 90d cap does not poison account 1."""
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_partial_429.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "eb-app-p429")
+    secrets.set_secret("eu_p429", "session_id", "sess-p429-1")
+    repo.upsert_institution(
+        {
+            "id": "eu_p429",
+            "name": "Demo Multi-Account Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+
+    from_730 = (date.today() - timedelta(days=730)).isoformat()
+    from_365 = (date.today() - timedelta(days=365)).isoformat()
+    sync_round = {"n": 1}
+    u1_dates: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-p429-1":
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-06-15T00:00:00Z"},
+                    "accounts": ["u_chk", "u_card"],
+                    "accounts_data": [
+                        {"uid": "u_chk", "identification_hash": "ih_chk_1"},
+                        {"uid": "u_card", "identification_hash": "ih_card_2"},
+                    ],
+                },
+            )
+        if p == "/accounts/u_chk/details":
+            return httpx.Response(
+                200,
+                json={"account_id": {"iban": "ES2200000000000000001111"}, "currency": "EUR", "cash_account_type": "CACC", "name": "Checking"},
+            )
+        if p == "/accounts/u_card/details":
+            return httpx.Response(
+                200,
+                json={"account_id": {"iban": "ES2200000000000000002222"}, "currency": "EUR", "cash_account_type": "CARD", "name": "Credit Card"},
+            )
+        if p.endswith("/balances"):
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "500.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p == "/accounts/u_chk/transactions":
+            params = dict(request.url.params)
+            u1_dates.append(params.get("date_from", ""))
+            if sync_round["n"] == 1:
+                if params.get("continuation_key") == "p2":
+                    return httpx.Response(429, headers={"Retry-After": "60"}, json={"error": "RATE_LIMITED"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "chk_book_p1", "booking_date": "2025-03-01", "status": "BOOK", "transaction_amount": {"amount": "50.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Booked Page 1"}},
+                            {"entry_reference": "chk_pend_p1", "booking_date": "2026-06-15", "status": "PDNG", "transaction_amount": {"amount": "12.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Page 1 Pending"}},
+                        ],
+                        "continuation_key": "p2",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "transactions": [
+                        {"entry_reference": "chk_book_p2", "booking_date": "2025-02-01", "status": "BOOK", "transaction_amount": {"amount": "25.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Booked Round 2"}},
+                    ]
+                },
+            )
+        if p == "/accounts/u_card/transactions":
+            params = dict(request.url.params)
+            if params.get("date_from") in {from_730, from_365}:
+                return httpx.Response(422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+            return httpx.Response(
+                200,
+                json={
+                    "transactions": [
+                        {"entry_reference": "card_90", "booking_date": "2026-06-01", "status": "BOOK", "transaction_amount": {"amount": "18.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Card Merchant"}},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    # Pre-seed Checking account with an existing DB pending row to verify it is NOT swept on page-2 429
+    repo.upsert_account(
+        {
+            "id": "eu_p429:eu_p429_1111",
+            "institution_id": "eu_p429",
+            "external_id": "eu_p429_1111",
+            "name": "Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "EUR",
+            "balance_local": 500.0,
+            "balance_as_of": "2026-06-15",
+            "active": True,
+        }
+    )
+    repo.upsert_transaction(
+        {
+            "account_id": "eu_p429:eu_p429_1111",
+            "external_tx_id": "existing_db_pend",
+            "booking_date": "2026-06-14",
+            "amount_local": -9.0,
+            "currency": "EUR",
+            "amount_usd": -10.35,
+            "amount_eur": -9.0,
+            "merchant": "Existing DB Pending",
+            "description": "Pending",
+            "category": "Uncategorized",
+            "tx_type": "pending",
+            "source": "enable_banking",
+        }
+    )
+
+    inst = repo.get_institution("eu_p429")
+    assert inst is not None
+    res1 = await conn.sync(inst, repo, force=True)
+    assert res1.status == "ok"
+    ext_ids = {t["external_tx_id"] for t in repo.list_transactions()}
+    assert "chk_book_p1" in ext_ids  # Page-1 booked tx preserved
+    assert "chk_pend_p1" not in ext_ids  # Page-1 pending tx NOT persisted on interrupted fetch
+    assert "existing_db_pend" in ext_ids  # Pre-existing DB pending tx NOT swept
+    assert "card_90" in ext_ids
+
+    # Round 2: Checking MUST still retry full 730d (NOT poisoned by Credit Card's 90d ceiling!)
+    sync_round["n"] = 2
+    u1_dates.clear()
+    inst2 = repo.get_institution("eu_p429")
+    assert inst2 is not None
+    assert "eu_p429:eu_p429_2222" in (inst2["config"].get("eb_max_supported_lookback_days") or {})
+    assert "eu_p429:eu_p429_1111" not in (inst2["config"].get("eb_max_supported_lookback_days") or {})
+    res2 = await conn.sync(inst2, repo, force=True)
+    assert res2.status == "ok"
+    assert u1_dates == [from_730]
+
+
+async def test_enable_banking_backfill_state_resets_on_auth_edit_and_backup_roundtrip(tmp_path: Path) -> None:
+    """Verify auth_flows & institutions reset backfill/cap state and backup full/connections_config handle both keys."""
+    from financial_planner.main import create_server
+
+    data_dir = tmp_path / "data"
+    secrets = MemorySecretStore()
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "eb-app-reset")
+
+    captured_state: dict[str, str] = {}
+
+    def auth_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/aspsps":
+            return httpx.Response(200, json={"aspsps": [{"name": "DemoBank", "country": "ES", "maximum_consent_validity": 15552000}]})
+        if request.url.path == "/auth":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_state["state"] = str(body.get("state") or "")
+            return httpx.Response(200, json={"url": "https://bank.example/sca"})
+        if request.url.path == "/sessions":
+            return httpx.Response(
+                200,
+                json={
+                    "session_id": "fresh-sca-sess-1",
+                    "access": {"valid_until": "2027-06-15T00:00:00Z"},
+                    "accounts": [{"uid": "u1", "currency": "EUR", "cash_account_type": "CACC"}],
+                },
+            )
+        return httpx.Response(404)
+
+    mcp, runtime = create_server(
+        data_dir=data_dir,
+        demo=False,
+        secret_store=secrets,
+        connector_overrides=[EnableBankingConnector(secrets, http_transport=httpx.MockTransport(auth_handler))],
+    )
+    repo = runtime.repo
+
+    repo.upsert_institution(
+        {
+            "id": "eu_reset_bank",
+            "name": "Demo Reset Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": json.dumps(
+                {
+                    "aspsp_name": "DemoBank",
+                    "aspsp_country": "ES",
+                    "redirect_url": "https://callback.example/",
+                    "tx_lookback_days": 730,
+                    "eb_backfilled_accounts": {"eu_reset_bank:eu_reset_bank_1111": 365},
+                    "eb_max_supported_lookback_days": {"eu_reset_bank:eu_reset_bank_1111": 365},
+                }
+            ),
+        }
+    )
+
+    # 1. Full backup preserves both system keys; connections_config export strips both ledger-coupled keys
+    tool_export = await mcp.get_tool("export_database_backup")
+    tool_inspect = await mcp.get_tool("inspect_database_backup")
+    assert tool_export is not None and tool_inspect is not None
+
+    full_out = (await tool_export.run({"scope": "full"})).structured_content
+    assert full_out is not None
+    full_path = str(full_out["backup_path"])
+    full_inspect = (await tool_inspect.run({"backup_path": full_path})).structured_content
+    assert full_inspect is not None and full_inspect["status"] == "ok"
+
+    cfg_out = (await tool_export.run({"scope": "connections_config"})).structured_content
+    assert cfg_out is not None
+    cfg_path = str(cfg_out["backup_path"])
+    cfg_inspect = (await tool_inspect.run({"backup_path": cfg_path})).structured_content
+    assert cfg_inspect is not None and cfg_inspect["status"] == "ok"
+
+    # Import connections_config into a fresh server -> backfill/cap keys stripped cleanly
+    fresh_dir = tmp_path / "fresh"
+    mcp_fresh, runtime_fresh = create_server(data_dir=fresh_dir, demo=False, secret_store=MemorySecretStore())
+    dst_zip = runtime_fresh.backups_dir / Path(cfg_path).name
+    dst_zip.parent.mkdir(parents=True, exist_ok=True)
+    dst_zip.write_bytes(Path(cfg_path).read_bytes())
+    tool_import = await mcp_fresh.get_tool("import_database_backup")
+    assert tool_import is not None
+    imp_out = (
+        await tool_import.run({"backup_path": str(dst_zip), "import_mode": "connections_only"})
+    ).structured_content
+    assert imp_out is not None and imp_out["status"] == "imported"
+    imported_inst = runtime_fresh.repo.get_institution("eu_reset_bank")
+    assert imported_inst is not None
+    assert imported_inst["config"].get("tx_lookback_days") == 730
+    assert "eb_backfilled_accounts" not in imported_inst["config"]
+    assert "eb_max_supported_lookback_days" not in imported_inst["config"]
+
+    # 2. app_add_institution changing tx_lookback_days clears eb_max_supported_lookback_days; updating session_id clears both
+    tool_add = await mcp.get_tool("app_add_institution")
+    assert tool_add is not None
+    await tool_add.run(
+        {
+            "payload": {
+                "mode": "update",
+                "id": "eu_reset_bank",
+                "name": "Demo Reset Bank",
+                "connector_type": "enable_banking",
+                "country_group": "ES",
+                "config": {"tx_lookback_days": 365},
+            }
+        }
+    )
+    after_lb = repo.get_institution("eu_reset_bank")
+    assert after_lb is not None
+    assert "eb_max_supported_lookback_days" not in after_lb["config"]
+    assert "eb_backfilled_accounts" in after_lb["config"]
+
+    await tool_add.run(
+        {
+            "payload": {
+                "mode": "update",
+                "id": "eu_reset_bank",
+                "name": "Demo Reset Bank",
+                "connector_type": "enable_banking",
+                "country_group": "ES",
+                "config": {"session_id": "new-sess-999"},
+            }
+        }
+    )
+    after_sess = repo.get_institution("eu_reset_bank")
+    assert after_sess is not None
+    assert "eb_backfilled_accounts" not in after_sess["config"]
+    assert "eb_max_supported_lookback_days" not in after_sess["config"]
+
+    # 3. app_enable_banking_complete_auth clears both backfill & max-cap state on fresh SCA consent
+    with repo.connect() as conn:
+        cfg_now = dict((repo.get_institution("eu_reset_bank") or {}).get("config") or {})
+        cfg_now["eb_backfilled_accounts"] = {"eu_reset_bank:eu_reset_bank_1111": 90}
+        cfg_now["eb_max_supported_lookback_days"] = {"eu_reset_bank:eu_reset_bank_1111": 90}
+        conn.execute("UPDATE institutions SET config_json = ? WHERE id = ?", (json.dumps(cfg_now), "eu_reset_bank"))
+
+    tool_start = await mcp.get_tool("app_enable_banking_start_auth")
+    tool_complete = await mcp.get_tool("app_enable_banking_complete_auth")
+    assert tool_start is not None and tool_complete is not None
+    await tool_start.run(
+        {
+            "institution_id": "eu_reset_bank",
+            "aspsp_name": "DemoBank",
+            "aspsp_country": "ES",
+            "redirect_url": "https://callback.example/",
+        }
+    )
+    assert captured_state.get("state")
+    await tool_complete.run(
+        {
+            "institution_id": "eu_reset_bank",
+            "callback_url_or_code": f"https://callback.example/?code=authcode123&state={captured_state['state']}",
+        }
+    )
+    after_sca = repo.get_institution("eu_reset_bank")
+    assert after_sca is not None
+    assert "eb_backfilled_accounts" not in after_sca["config"]
+    assert "eb_max_supported_lookback_days" not in after_sca["config"]
+
+
 async def test_spending_property_id_tagging_via_rules_and_manual_override(tmp_path: Path) -> None:
     from financial_planner.main import create_server
     from financial_planner.secrets import MemorySecretStore
