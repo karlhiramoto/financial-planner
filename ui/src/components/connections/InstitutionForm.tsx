@@ -75,6 +75,9 @@ export function InstitutionForm({
     setInstEnableAspspCountry,
     instEnableRedirectUrl,
     setInstEnableRedirectUrl,
+    instEnableLookbackDays,
+    setInstEnableLookbackDays,
+    initialEnableLookbackDays,
     instPlaidEnv,
     setInstPlaidEnv,
     guideLinkError,
@@ -219,6 +222,24 @@ export function InstitutionForm({
               value={instEnableRedirectUrl}
               onChange={(e) => setInstEnableRedirectUrl(e.target.value)}
             />
+            <select
+              aria-label="Transaction History Lookback"
+              className="fp-select"
+              value={instEnableLookbackDays}
+              onChange={(e) => setInstEnableLookbackDays(e.target.value)}
+            >
+              <option value="">History: Default (90 days)</option>
+              <option value="180">History: 6 months (180 days)</option>
+              <option value="365">History: 1 year (365 days)</option>
+              <option value="730">History: 2 years (730 days)</option>
+              {Array.from(new Set([initialEnableLookbackDays, instEnableLookbackDays]))
+                .filter((v) => v && !['180', '365', '730'].includes(v))
+                .map((v) => (
+                  <option key={v} value={v}>
+                    History: {v} days
+                  </option>
+                ))}
+            </select>
           </div>
           <div className="fp-form-row">
             <input

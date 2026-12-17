@@ -3666,4 +3666,100 @@ describe('Financial Planner MCP App', () => {
     });
     expect(screen.queryByText('Stale USD Account Name')).not.toBeInTheDocument();
   });
+
+  it('configures Enable Banking Transaction History Lookback (up to 730 days) on create and edit', async () => {
+    const ebConnections: ConnectionsPayload = {
+      ...SAMPLE_CONNECTIONS,
+      institutions: [
+        {
+          id: 'demo_es_bank',
+          name: 'Demo ES Bank',
+          connector_type: 'enable_banking',
+          country_group: 'ES',
+          require_vpn_match: true,
+          enabled: true,
+          sync_cadence_hours: 24,
+          last_synced_at: null,
+          last_sync_status: null,
+          last_sync_error: null,
+          consent_expires_at: null,
+          portal_url: null,
+          config: { aspsp_name: 'DemoBank', aspsp_country: 'ES', tx_lookback_days: 120 },
+          accounts_count: 1,
+          is_fresh_24h: false,
+          has_credentials: true,
+        },
+      ],
+    };
+
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_add_institution') return { status: 'saved', institution_id: 'demo_es_bank' };
+      return { connections: ebConnections };
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'connections', connections: ebConnections }}
+      />,
+    );
+
+    // 1. Edit existing institution with custom tx_lookback_days=120 -> change to 730 (2 years)
+    fireEvent.click(screen.getByRole('button', { name: /Edit Demo ES Bank/i }));
+    const editForm = screen.getByRole('form', { name: /Edit Institution/i });
+    const lookbackSelect = within(editForm).getByLabelText(/Transaction History Lookback/i) as HTMLSelectElement;
+    expect(lookbackSelect.value).toBe('120');
+
+    fireEvent.change(lookbackSelect, { target: { value: '730' } });
+    fireEvent.click(within(editForm).getByRole('button', { name: /Save Changes/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_add_institution', {
+        payload: expect.objectContaining({
+          mode: 'update',
+          id: 'demo_es_bank',
+          config: { tx_lookback_days: 730 },
+        }),
+      });
+    });
+
+    // 2. Edit again and reset lookback back to Default (90 days) -> sends tx_lookback_days: null
+    callServerTool.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /Edit Demo ES Bank/i }));
+    const editForm2 = screen.getByRole('form', { name: /Edit Institution/i });
+    fireEvent.change(within(editForm2).getByLabelText(/Transaction History Lookback/i), {
+      target: { value: '' },
+    });
+    fireEvent.click(within(editForm2).getByRole('button', { name: /Save Changes/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_add_institution', {
+        payload: expect.objectContaining({
+          mode: 'update',
+          id: 'demo_es_bank',
+          config: { tx_lookback_days: null },
+        }),
+      });
+    });
+
+    // 3. Create new Enable Banking institution with 730-day lookback
+    callServerTool.mockClear();
+    const addForm = screen.getByRole('form', { name: /Add Institution/i });
+    fireEvent.change(within(addForm).getByLabelText(/Connector Type/i), { target: { value: 'enable_banking' } });
+    fireEvent.change(within(addForm).getByLabelText(/^Institution Slug$/i), { target: { value: 'new_es_bank' } });
+    fireEvent.change(within(addForm).getByLabelText(/Institution Display Name/i), { target: { value: 'New ES Bank' } });
+    fireEvent.change(within(addForm).getByLabelText(/Transaction History Lookback/i), { target: { value: '730' } });
+    fireEvent.click(within(addForm).getByRole('button', { name: /^Save$/i }));
+
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_add_institution', {
+        payload: expect.objectContaining({
+          mode: 'create',
+          id: 'new_es_bank',
+          config: { tx_lookback_days: 730 },
+        }),
+      });
+    });
+  });
 });

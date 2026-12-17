@@ -2317,6 +2317,272 @@ async def test_enable_banking_truncated_pagination_does_not_sweep_pending_rows(t
     assert "Deferred Pending" in merchants
 
 
+async def test_enable_banking_extended_730d_lookback_uses_longest_strategy_and_scales_pagination(
+    tmp_path: Path,
+) -> None:
+    """Extended 2-year (730d) lookback sends strategy=longest and scales pagination past 20 pages."""
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_ext_730.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "eb-app-730")
+    secrets.set_secret("eu_ext_bank", "session_id", "sess-730-1")
+    repo.upsert_institution(
+        {
+            "id": "eu_ext_bank",
+            "name": "Demo Extended Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+
+    seen_tx_queries: list[dict[str, str]] = []
+    total_pages = 25  # Exceeds default MAX_PAGINATION_PAGES (20)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-730-1":
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-06-15T00:00:00Z"},
+                    "accounts": ["u_chk"],
+                    "accounts_data": [{"uid": "u_chk", "identification_hash": "ih_chk_730"}],
+                },
+            )
+        if p == "/accounts/u_chk/details":
+            return httpx.Response(
+                200,
+                json={"account_id": {"iban": "ES2200000000000000007300"}, "currency": "EUR", "cash_account_type": "CACC", "name": "Checking"},
+            )
+        if p == "/accounts/u_chk/balances":
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "1200.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p == "/accounts/u_chk/transactions":
+            params = dict(request.url.params)
+            seen_tx_queries.append(params)
+            ck = params.get("continuation_key")
+            page_idx = int(ck.split("_")[1]) if ck else 1
+            next_ck = f"page_{page_idx + 1}" if page_idx < total_pages else None
+            payload: dict[str, object] = {
+                "transactions": [
+                    {
+                        "entry_reference": f"tx_p{page_idx}",
+                        "booking_date": "2025-01-15",
+                        "status": "BOOK",
+                        "transaction_amount": {"amount": "12.50", "currency": "EUR"},
+                        "credit_debit_indicator": "DBIT",
+                        "creditor": {"name": f"Merchant Page {page_idx}"},
+                    }
+                ]
+            }
+            if next_ck:
+                payload["continuation_key"] = next_ck
+            return httpx.Response(200, json=payload)
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("eu_ext_bank")
+    assert inst is not None
+
+    res = await conn.sync(inst, repo, force=True)
+    assert res.status == "ok"
+    assert res.transactions_added == total_pages
+    assert not any("max pagination limit" in w.lower() for w in res.warnings)
+    assert len(seen_tx_queries) == total_pages
+    assert all(q.get("strategy") == "longest" for q in seen_tx_queries)
+    expected_from = (date.today() - timedelta(days=730)).isoformat()
+    assert all(q.get("date_from") == expected_from for q in seen_tx_queries)
+    assert len(repo.list_transactions()) == total_pages
+
+
+async def test_enable_banking_extended_lookback_422_and_400_step_down_fallback(tmp_path: Path) -> None:
+    """HTTP 422/400 on first page of extended lookback steps down (730 -> 365 -> 90) with clear warnings."""
+    priv_pem, _ = generate_ephemeral_rsa_keypair()
+    repo = LedgerRepository(tmp_path / "eb_fallback.db")
+    repo.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.15, "test")
+    secrets = MemorySecretStore()
+    secrets.set_secret("enable_banking", "private_key_pem", priv_pem)
+    secrets.set_secret("enable_banking", "app_id", "eb-app-fb")
+    secrets.set_secret("eu_fb_bank", "session_id", "sess-fb-1")
+    repo.upsert_institution(
+        {
+            "id": "eu_fb_bank",
+            "name": "Demo Fallback Bank",
+            "connector_type": "enable_banking",
+            "country_group": "ES",
+            "require_vpn_match": False,
+            "config_json": '{"aspsp_name": "DemoBank", "aspsp_country": "ES", "tx_lookback_days": 730}',
+        }
+    )
+
+    from_730 = (date.today() - timedelta(days=730)).isoformat()
+    from_365 = (date.today() - timedelta(days=365)).isoformat()
+    from_90 = (date.today() - timedelta(days=90)).isoformat()
+
+    mode = {"case": "fallback_to_365"}
+    seen_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/sessions/sess-fb-1":
+            return httpx.Response(
+                200,
+                json={
+                    "access": {"valid_until": "2027-06-15T00:00:00Z"},
+                    "accounts": ["u_chk"],
+                    "accounts_data": [{"uid": "u_chk", "identification_hash": "ih_chk_fb"}],
+                },
+            )
+        if p == "/accounts/u_chk/details":
+            return httpx.Response(
+                200,
+                json={"account_id": {"iban": "ES2200000000000000004220"}, "currency": "EUR", "cash_account_type": "CACC", "name": "Checking"},
+            )
+        if p == "/accounts/u_chk/balances":
+            return httpx.Response(
+                200,
+                json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "900.00", "currency": "EUR"}, "credit_debit_indicator": "CRDT"}]},
+            )
+        if p == "/accounts/u_chk/transactions":
+            params = dict(request.url.params)
+            seen_calls.append(params)
+            df = params.get("date_from")
+            if mode["case"] == "fallback_to_365":
+                if df == from_730:
+                    return httpx.Response(422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_365", "booking_date": "2026-01-10", "status": "BOOK", "transaction_amount": {"amount": "40.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Year Merchant"}},
+                        ]
+                    },
+                )
+            if mode["case"] == "fallback_to_90":
+                if df in {from_730, from_365}:
+                    return httpx.Response(400 if df == from_730 else 422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_90", "booking_date": "2026-05-10", "status": "BOOK", "transaction_amount": {"amount": "15.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Recent Merchant"}},
+                        ]
+                    },
+                )
+            if mode["case"] == "page2_422_no_fallback":
+                if params.get("continuation_key") == "p2":
+                    return httpx.Response(422, json={"error": "BAD_CURSOR"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "transactions": [
+                            {"entry_reference": "tx_p1", "booking_date": "2026-05-11", "status": "BOOK", "transaction_amount": {"amount": "5.00", "currency": "EUR"}, "credit_debit_indicator": "DBIT", "creditor": {"name": "Page 1"}},
+                        ],
+                        "continuation_key": "p2",
+                    },
+                )
+            if mode["case"] == "all_422_exhausted":
+                return httpx.Response(422, json={"error": "WRONG_TRANSACTIONS_PERIOD"})
+        return httpx.Response(404)
+
+    conn = EnableBankingConnector(secrets, http_transport=httpx.MockTransport(handler))
+    inst = repo.get_institution("eu_fb_bank")
+    assert inst is not None
+
+    # Case 1: 730d gets 422 -> steps down to 365d (still uses strategy=longest)
+    res1 = await conn.sync(inst, repo, force=True)
+    assert res1.status == "ok"
+    assert res1.transactions_added == 1
+    assert any("rejected 730-day lookback (HTTP 422); fell back to 365-day lookback" in w for w in res1.warnings)
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen_calls] == [
+        (from_730, "longest"),
+        (from_365, "longest"),
+    ]
+
+    # Case 2: 730d (400) & 365d (422) rejected -> steps down to 90d (omits strategy=longest)
+    seen_calls.clear()
+    mode["case"] = "fallback_to_90"
+    res2 = await conn.sync(inst, repo, force=True)
+    assert res2.status == "ok"
+    assert res2.transactions_added == 1
+    assert any("rejected 730-day lookback (HTTP 400); fell back to 90-day lookback" in w for w in res2.warnings)
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen_calls] == [
+        (from_730, "longest"),
+        (from_365, "longest"),
+        (from_90, None),
+    ]
+
+    # Case 3: HTTP 422 on page 2 must NOT silently retry shorter windows or emit false max-pagination warning
+    seen_calls.clear()
+    mode["case"] = "page2_422_no_fallback"
+    res3 = await conn.sync(inst, repo, force=True)
+    assert res3.status == "ok"
+    assert res3.transactions_added == 0
+    assert any("HTTP 422" in w and "Transactions sync failed" in w for w in res3.warnings)
+    assert not any("max pagination limit" in w.lower() for w in res3.warnings)
+    assert len(seen_calls) == 2
+    assert all(c.get("date_from") == from_730 for c in seen_calls)
+
+    # Case 4: HTTP 422 on ALL windows (730 -> 365 -> 90) must fail cleanly, warn, and preserve existing pending rows
+    acct_id = next(a["id"] for a in repo.list_accounts() if a["institution_id"] == "eu_fb_bank")
+    repo.upsert_transaction(
+        {
+            "account_id": acct_id,
+            "external_tx_id": "pend_keep_me",
+            "booking_date": "2026-06-14",
+            "amount_local": -19.5,
+            "currency": "EUR",
+            "amount_usd": -22.43,
+            "amount_eur": -19.5,
+            "merchant": "Surviving Pending",
+            "description": "Pending hold",
+            "category": "Uncategorized",
+            "tx_type": "pending",
+            "source": "enable_banking",
+        }
+    )
+    seen_calls.clear()
+    mode["case"] = "all_422_exhausted"
+    res4 = await conn.sync(inst, repo, force=True)
+    assert res4.status == "ok"
+    assert res4.transactions_added == 0
+    assert any("HTTP 422" in w and "Transactions sync failed" in w for w in res4.warnings)
+    assert not any("fell back" in w.lower() for w in res4.warnings)
+    assert not any("max pagination limit" in w.lower() for w in res4.warnings)
+    assert [(c.get("date_from"), c.get("strategy")) for c in seen_calls] == [
+        (from_730, "longest"),
+        (from_365, "longest"),
+        (from_90, None),
+    ]
+    assert any(t["external_tx_id"] == "pend_keep_me" for t in repo.list_transactions())
+
+
+def test_enable_banking_lookback_helpers_bounds_and_attempts() -> None:
+    """Verify pagination scaling upper cap and lookback fallback attempt ladder."""
+    from financial_planner.connectors.enable_banking import (
+        _build_lookback_attempts,
+        _effective_pagination_limit,
+    )
+
+    assert _effective_pagination_limit(30) == 20
+    assert _effective_pagination_limit(90) == 20
+    assert _effective_pagination_limit(180) == 40
+    assert _effective_pagination_limit(365) == 82
+    assert _effective_pagination_limit(730) == 100
+
+    assert _build_lookback_attempts(30) == [30]
+    assert _build_lookback_attempts(90) == [90]
+    assert _build_lookback_attempts(180) == [180, 90]
+    assert _build_lookback_attempts(365) == [365, 90]
+    assert _build_lookback_attempts(730) == [730, 365, 90]
+
+
 async def test_spending_property_id_tagging_via_rules_and_manual_override(tmp_path: Path) -> None:
     from financial_planner.main import create_server
     from financial_planner.secrets import MemorySecretStore

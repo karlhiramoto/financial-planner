@@ -38,7 +38,9 @@ SHARED_ENABLE_BANKING_SECRET_ID = "enable_banking"  # noqa: S105
 MAX_PSD2_CONSENT_DAYS = 180
 CONSENT_EXPIRY_WARNING_DAYS = 14
 MAX_PAGINATION_PAGES = 20
+MAX_EXTENDED_PAGINATION_PAGES = 100
 DEFAULT_LOOKBACK_DAYS = 90
+MAX_LOOKBACK_DAYS = 730
 
 BALANCE_PRIORITY_STANDARD = ("CLBD", "ITBD", "XPCD", "CLAV", "ITAV", "PRCD", "INFO", "OPBD")
 BALANCE_PRIORITY_CREDIT_CARD = ("CLBD", "ITBD", "XPCD", "PRCD", "INFO", "OPBD")
@@ -906,6 +908,24 @@ def _assign_stable_eb_slugs(
     return resolved_accounts
 
 
+def _effective_pagination_limit(lookback_days: int) -> int:
+    """Scale pagination page cap for extended lookbacks (>90d), bounded by MAX_EXTENDED_PAGINATION_PAGES."""
+    if lookback_days <= DEFAULT_LOOKBACK_DAYS:
+        return MAX_PAGINATION_PAGES
+    scaled = math.ceil(MAX_PAGINATION_PAGES * (lookback_days / DEFAULT_LOOKBACK_DAYS))
+    return min(MAX_EXTENDED_PAGINATION_PAGES, max(MAX_PAGINATION_PAGES, scaled))
+
+
+def _build_lookback_attempts(lookback_days: int) -> list[int]:
+    """Return ordered lookback windows to attempt: requested window first, then shorter fallbacks on 400/422."""
+    attempts = [lookback_days]
+    if lookback_days > 365:
+        attempts.append(365)
+    if lookback_days > DEFAULT_LOOKBACK_DAYS:
+        attempts.append(DEFAULT_LOOKBACK_DAYS)
+    return attempts
+
+
 class EnableBankingConnector:
     """Strictly read-only (AIS-only) Enable Banking PSD2 / XS2A Open Banking connector."""
 
@@ -987,8 +1007,8 @@ class EnableBankingConnector:
             token = build_enable_banking_jwt(app_id, private_key_pem)
             raw_lb = cfg.get("tx_lookback_days")
             if isinstance(raw_lb, bool):
-                raise ValueError("tx_lookback_days must be an integer between 1 and 730.")
-            lookback_days = max(1, min(int(raw_lb if raw_lb is not None else DEFAULT_LOOKBACK_DAYS), 730))
+                raise ValueError(f"tx_lookback_days must be an integer between 1 and {MAX_LOOKBACK_DAYS}.")
+            lookback_days = max(1, min(int(raw_lb if raw_lb is not None else DEFAULT_LOOKBACK_DAYS), MAX_LOOKBACK_DAYS))
         except Exception as exc:  # noqa: BLE001
             return SyncResult(
                 institution_id=inst_id,
@@ -996,7 +1016,8 @@ class EnableBankingConnector:
                 error=redact_secrets(f"Enable Banking auth configuration error: {type(exc).__name__}: {exc}"),
             )
 
-        date_from_str = (date.today() - timedelta(days=lookback_days)).isoformat()
+        lookback_attempts = _build_lookback_attempts(lookback_days)
+        sync_today = date.today()
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         warnings: list[str] = []
         accounts_to_persist: list[dict[str, Any]] = []
@@ -1282,79 +1303,122 @@ class EnableBankingConnector:
                         }
                     )
 
-                    # GET paginated account transactions (cycle-safe + max MAX_PAGINATION_PAGES guard)
+                    # GET paginated account transactions (cycle-safe + scaled pagination guard +
+                    # strategy=longest for extended >90d lookbacks with graceful 400/422 step-down fallback)
                     continuation_key: str | None = None
-                    seen_keys: set[str] = set()
-                    pages_fetched = 0
                     cycle_detected = False
                     account_txs: list[dict[str, Any]] = []
-                    fallback_counts: Counter[str] = Counter()
                     skipped_undated = 0
                     tx_failed = False
+                    attempt_max_pages = _effective_pagination_limit(lookback_days)
+                    first_rejected_status: int | None = None
 
-                    try:
-                        while pages_fetched < MAX_PAGINATION_PAGES:
-                            params: dict[str, str] = {"date_from": date_from_str}
-                            if continuation_key:
-                                params["continuation_key"] = continuation_key
-                            tx_resp = await client.get(
-                                f"{api_base}/accounts/{safe_uid}/transactions",
-                                headers=headers,
-                                params=params,
-                            )
-                            if tx_resp.status_code in {401, 403}:
-                                return SyncResult(
-                                    institution_id=inst_id,
-                                    status="needs_consent",
-                                    error=f"Enable Banking rejected transactions request (HTTP {tx_resp.status_code}); re-authorize SCA.",
+                    for attempt_idx, attempt_days in enumerate(lookback_attempts):
+                        attempt_date_from = (sync_today - timedelta(days=attempt_days)).isoformat()
+                        use_longest_strategy = attempt_days > DEFAULT_LOOKBACK_DAYS
+                        attempt_max_pages = _effective_pagination_limit(attempt_days)
+
+                        continuation_key = None
+                        seen_keys: set[str] = set()
+                        pages_fetched = 0
+                        cycle_detected = False
+                        account_txs = []
+                        fallback_counts: Counter[str] = Counter()
+                        skipped_undated = 0
+                        tx_failed = False
+                        retry_shorter_window = False
+
+                        try:
+                            while pages_fetched < attempt_max_pages:
+                                params: dict[str, str] = {"date_from": attempt_date_from}
+                                if use_longest_strategy:
+                                    params["strategy"] = "longest"
+                                if continuation_key:
+                                    params["continuation_key"] = continuation_key
+                                tx_resp = await client.get(
+                                    f"{api_base}/accounts/{safe_uid}/transactions",
+                                    headers=headers,
+                                    params=params,
                                 )
-                            tx_resp.raise_for_status()
-                            tx_body = tx_resp.json()
-                            pages_fetched += 1
+                                if tx_resp.status_code in {401, 403}:
+                                    return SyncResult(
+                                        institution_id=inst_id,
+                                        status="needs_consent",
+                                        error=f"Enable Banking rejected transactions request (HTTP {tx_resp.status_code}); re-authorize SCA.",
+                                    )
+                                if (
+                                    tx_resp.status_code in {400, 422}
+                                    and pages_fetched == 0
+                                    and attempt_idx + 1 < len(lookback_attempts)
+                                ):
+                                    if first_rejected_status is None:
+                                        first_rejected_status = tx_resp.status_code
+                                    retry_shorter_window = True
+                                    break
+                                tx_resp.raise_for_status()
+                                tx_body = tx_resp.json()
+                                pages_fetched += 1
 
-                            for raw_tx in tx_body.get("transactions") or []:
-                                if not isinstance(raw_tx, dict):
-                                    continue
-                                norm_tx = _normalize_eb_transaction(
-                                    raw_tx,
-                                    account_id=local_account_id,
-                                    account_currency=acct_ccy,
-                                    fx_usd_per_eur=fx_rate,
-                                    fallback_counts=fallback_counts,
+                                for raw_tx in tx_body.get("transactions") or []:
+                                    if not isinstance(raw_tx, dict):
+                                        continue
+                                    norm_tx = _normalize_eb_transaction(
+                                        raw_tx,
+                                        account_id=local_account_id,
+                                        account_currency=acct_ccy,
+                                        fx_usd_per_eur=fx_rate,
+                                        fallback_counts=fallback_counts,
+                                    )
+                                    if norm_tx is None:
+                                        skipped_undated += 1
+                                    else:
+                                        account_txs.append(norm_tx)
+
+                                next_key = str(tx_body.get("continuation_key") or "").strip()
+                                if not next_key:
+                                    continuation_key = None
+                                    break
+                                if next_key in seen_keys:
+                                    cycle_detected = True
+                                    continuation_key = None
+                                    break
+                                seen_keys.add(next_key)
+                                continuation_key = next_key
+                        except httpx.HTTPStatusError as exc:
+                            tx_failed = True
+                            retry_after = exc.response.headers.get("Retry-After")
+                            retry_note = f" (Retry-After: {retry_after})" if retry_after else ""
+                            warnings.append(
+                                redact_secrets(
+                                    f"Transactions sync failed for '{final_name}' (HTTP {exc.response.status_code}{retry_note}); balance updated."
                                 )
-                                if norm_tx is None:
-                                    skipped_undated += 1
-                                else:
-                                    account_txs.append(norm_tx)
+                                or f"Transactions sync failed for '{final_name}'."
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            tx_failed = True
+                            warnings.append(
+                                redact_secrets(
+                                    f"Transactions sync failed for '{final_name}' ({type(exc).__name__}: {exc}); balance updated."
+                                )
+                                or f"Transactions sync failed for '{final_name}'."
+                            )
 
-                            next_key = str(tx_body.get("continuation_key") or "").strip()
-                            if not next_key:
-                                continuation_key = None
-                                break
-                            if next_key in seen_keys:
-                                cycle_detected = True
-                                continuation_key = None
-                                break
-                            seen_keys.add(next_key)
-                            continuation_key = next_key
-                    except httpx.HTTPStatusError as exc:
-                        tx_failed = True
-                        retry_after = exc.response.headers.get("Retry-After")
-                        retry_note = f" (Retry-After: {retry_after})" if retry_after else ""
-                        warnings.append(
-                            redact_secrets(
-                                f"Transactions sync failed for '{final_name}' (HTTP {exc.response.status_code}{retry_note}); balance updated."
-                            )
-                            or f"Transactions sync failed for '{final_name}'."
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        tx_failed = True
-                        warnings.append(
-                            redact_secrets(
-                                f"Transactions sync failed for '{final_name}' ({type(exc).__name__}: {exc}); balance updated."
-                            )
-                            or f"Transactions sync failed for '{final_name}'."
-                        )
+                        if retry_shorter_window:
+                            continue
+
+                        if attempt_idx > 0 and not tx_failed:
+                            status_note = f"HTTP {first_rejected_status}" if first_rejected_status else "range limit"
+                            if attempt_days == DEFAULT_LOOKBACK_DAYS:
+                                warnings.append(
+                                    f"Account '{final_name}' rejected {lookback_days}-day lookback ({status_note}); "
+                                    f"fell back to {attempt_days}-day lookback (re-authorize SCA or import bank statements for older history)."
+                                )
+                            else:
+                                warnings.append(
+                                    f"Account '{final_name}' rejected {lookback_days}-day lookback ({status_note}); "
+                                    f"fell back to {attempt_days}-day lookback."
+                                )
+                        break
 
                     if not tx_failed:
                         txs_to_persist.extend(account_txs)
@@ -1368,9 +1432,9 @@ class EnableBankingConnector:
                         warnings.append(
                             f"Stopped pagination for '{final_name}': repeated continuation_key cycle detected."
                         )
-                    elif continuation_key:
+                    elif continuation_key and not tx_failed:
                         warnings.append(
-                            f"Reached max pagination limit ({MAX_PAGINATION_PAGES} pages) for account '{final_name}'."
+                            f"Reached max pagination limit ({attempt_max_pages} pages) for account '{final_name}'."
                         )
 
             # 4. Persist atomically inside a single SQLite write transaction:
