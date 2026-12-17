@@ -21,6 +21,8 @@ from ..connector_config import (
 from ..connector_config import validate_portal_url as _validate_portal_url
 from ..connectors.base import validate_secure_endpoint_url
 from ..connectors.enable_banking import (
+    EB_BACKFILLED_ACCOUNTS_KEY,
+    EB_MAX_SUPPORTED_LOOKBACK_KEY,
     SHARED_ENABLE_BANKING_SECRET_ID,
     validate_enable_banking_api_base,
     validate_enable_banking_app_id,
@@ -292,6 +294,13 @@ def register(ctx: ToolContext) -> None:
                 elif "aspsp_name" in cleaned_cfg:
                     cleaned_cfg.pop("aspsp_name", None)
                 cleaned_cfg.pop("session_id", None)
+                if eb_session_to_store:
+                    cleaned_cfg.pop(EB_BACKFILLED_ACCOUNTS_KEY, None)
+                    cleaned_cfg.pop(EB_MAX_SUPPORTED_LOOKBACK_KEY, None)
+                elif existing is not None and "tx_lookback_days" in raw_cfg:
+                    prev_lb = (existing.get("config") or {}).get("tx_lookback_days")
+                    if cleaned_cfg.get("tx_lookback_days") != prev_lb:
+                        cleaned_cfg.pop(EB_MAX_SUPPORTED_LOOKBACK_KEY, None)
 
             if connector_type == "plaid":
                 cleaned_cfg["environment"] = plaid_env_for_url

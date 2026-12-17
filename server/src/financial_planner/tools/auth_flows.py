@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from ..connectors.base import validate_secure_endpoint_url
 from ..connectors.enable_banking import (
+    EB_BACKFILLED_ACCOUNTS_KEY,
+    EB_MAX_SUPPORTED_LOOKBACK_KEY,
     MAX_PSD2_CONSENT_DAYS,
     SHARED_ENABLE_BANKING_SECRET_ID,
     EnableBankingSessionExchangeError,
@@ -296,8 +298,12 @@ def register(ctx: ToolContext) -> None:
                     raise ValueError(f"Institution '{clean_id}' was deleted while completing authorization.")
                 target_secrets.set_secret(clean_id, "session_id", session_res["session_id"])
                 latest_cfg = json.loads(row["config_json"] or "{}")
-                if "session_id" in latest_cfg:
-                    latest_cfg.pop("session_id", None)
+                cfg_changed = False
+                for stale_key in ("session_id", EB_BACKFILLED_ACCOUNTS_KEY, EB_MAX_SUPPORTED_LOOKBACK_KEY):
+                    if stale_key in latest_cfg:
+                        latest_cfg.pop(stale_key, None)
+                        cfg_changed = True
+                if cfg_changed:
                     conn.execute(
                         "UPDATE institutions SET config_json = ? WHERE id = ?",
                         (json.dumps(latest_cfg), clean_id),

@@ -56,6 +56,8 @@ from .connector_config import (
 from .connector_config import validate_portal_url as _validate_portal_url
 from .connectors.base import validate_secure_endpoint_url
 from .connectors.enable_banking import (
+    EB_BACKFILLED_ACCOUNTS_KEY,
+    EB_MAX_SUPPORTED_LOOKBACK_KEY,
     SHARED_ENABLE_BANKING_SECRET_ID,
     resolve_enable_banking_credentials,
     validate_enable_banking_api_base,
@@ -157,6 +159,7 @@ ENVELOPE_ALLOWED_TOP_KEYS = frozenset(
 # System-managed non-secret config keys persisted by connectors in `institutions.config_json`
 # during normal operation (allowed in full database backups, never secrets).
 EXPORTABLE_SYSTEM_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
+    "enable_banking": frozenset({EB_BACKFILLED_ACCOUNTS_KEY, EB_MAX_SUPPORTED_LOOKBACK_KEY}),
     "plaid": frozenset(
         {"plaid_item_id", "plaid_institution_name", "transactions_cursor", "pending_residual_cash_reconcile"}
     ),
@@ -167,6 +170,7 @@ EXPORTABLE_SYSTEM_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
 # Ledger-coupled incremental sync keys stripped on `connections_config` export and
 # `connections_only` import so a fresh computer starts a clean initial sync.
 LEDGER_COUPLED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
+    "enable_banking": frozenset({EB_BACKFILLED_ACCOUNTS_KEY, EB_MAX_SUPPORTED_LOOKBACK_KEY}),
     "plaid": frozenset({"transactions_cursor", "plaid_item_id", "pending_residual_cash_reconcile"}),
 }
 
@@ -529,6 +533,24 @@ def validate_and_sanitize_institution(
             cleaned_cfg["aspsp_country"] = cc
         if "aspsp_name" in cleaned_cfg:
             cleaned_cfg["aspsp_name"] = validate_enable_banking_aspsp_name(str(cleaned_cfg["aspsp_name"]))
+        for eb_map_key in (EB_BACKFILLED_ACCOUNTS_KEY, EB_MAX_SUPPORTED_LOOKBACK_KEY):
+            if eb_map_key in cleaned_cfg:
+                raw_map = cleaned_cfg[eb_map_key]
+                if not isinstance(raw_map, dict) or len(raw_map) > 100:
+                    raise ValueError(f"Invalid {eb_map_key} for institution '{inst_id}'.")
+                clean_map: dict[str, int] = {}
+                for k_acct, v_days in raw_map.items():
+                    if (
+                        not isinstance(k_acct, str)
+                        or not k_acct.strip()
+                        or len(k_acct.strip()) > 128
+                        or BACKUP_CONTROL_CHAR_RE.search(k_acct)
+                    ):
+                        raise ValueError(f"Invalid {eb_map_key} key for institution '{inst_id}'.")
+                    if isinstance(v_days, bool) or not isinstance(v_days, int) or not (1 <= v_days <= 730):
+                        raise ValueError(f"Invalid {eb_map_key} value for institution '{inst_id}'.")
+                    clean_map[k_acct.strip()] = v_days
+                cleaned_cfg[eb_map_key] = clean_map
 
     for str_meta_key in ("plaid_item_id", "plaid_institution_name", "folder_id", "parser_hint", "spreadsheet_label"):
         if str_meta_key in cleaned_cfg:
@@ -3004,6 +3026,9 @@ def import_backup_source(
                                     merged_cfg.pop("plaid_item_id", None)
                                     merged_cfg.pop("plaid_institution_name", None)
                                     merged_cfg.pop("pending_residual_cash_reconcile", None)
+                            elif sanitized["connector_type"] == "enable_banking":
+                                if merged_cfg.get("tx_lookback_days") != existing_cfg.get("tx_lookback_days"):
+                                    merged_cfg.pop(EB_MAX_SUPPORTED_LOOKBACK_KEY, None)
 
                             # Re-validate merged config against full institution validator.
                             revalidated, _ = validate_and_sanitize_institution(

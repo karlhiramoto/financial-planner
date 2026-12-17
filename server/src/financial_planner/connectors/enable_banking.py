@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -19,7 +20,7 @@ import secrets as py_secrets
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
@@ -41,6 +42,23 @@ MAX_PAGINATION_PAGES = 20
 MAX_EXTENDED_PAGINATION_PAGES = 100
 DEFAULT_LOOKBACK_DAYS = 90
 MAX_LOOKBACK_DAYS = 730
+INCREMENTAL_OVERLAP_DAYS = 14
+EB_BACKFILLED_ACCOUNTS_KEY = "eb_backfilled_accounts"
+EB_MAX_SUPPORTED_LOOKBACK_KEY = "eb_max_supported_lookback_days"
+_EB_EXPLICIT_PERIOD_CODES = (
+    "wrong_transactions_period",
+    "transactions_period",
+)
+_EB_BROAD_PERIOD_TOKENS = (
+    "invalid_date",
+    "date_from",
+    "date_range",
+    "date_to",
+    "90 days",
+    "90-day",
+    "period",
+    "history",
+)
 
 BALANCE_PRIORITY_STANDARD = ("CLBD", "ITBD", "XPCD", "CLAV", "ITAV", "PRCD", "INFO", "OPBD")
 BALANCE_PRIORITY_CREDIT_CARD = ("CLBD", "ITBD", "XPCD", "PRCD", "INFO", "OPBD")
@@ -926,6 +944,50 @@ def _build_lookback_attempts(lookback_days: int) -> list[int]:
     return attempts
 
 
+def _classify_eb_tx_4xx_error(resp: httpx.Response) -> Literal["period", "strategy", "other"]:
+    """Classify an HTTP 400/422 transactions response as a period/range error, strategy error, or other error."""
+    body_l = (resp.text or "")[:1000].strip().lower()
+    if any(tok in body_l for tok in _EB_EXPLICIT_PERIOD_CODES):
+        return "period"
+    if "strategy" in body_l:
+        return "strategy"
+    if any(tok in body_l for tok in _EB_BROAD_PERIOD_TOKENS):
+        return "period"
+    if resp.status_code == 422 and body_l in {"", "{}", "unprocessable entity"}:
+        return "period"
+    return "other"
+
+
+def _parse_eb_account_days_map(raw: Any) -> dict[str, int]:
+    """Parse a per-account `{account_id: days}` map safely (clamped to `1..MAX_LOOKBACK_DAYS`)."""
+    parsed: dict[str, int] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            key_s = str(k or "").strip()
+            if key_s and isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                parsed[key_s] = min(v, MAX_LOOKBACK_DAYS)
+    return parsed
+
+
+def _parse_eb_backfill_state(cfg: dict[str, Any]) -> tuple[dict[str, int], dict[str, int]]:
+    """Extract persisted per-account backfilled lookback days and per-account remembered bank lookback caps."""
+    backfilled = _parse_eb_account_days_map(cfg.get(EB_BACKFILLED_ACCOUNTS_KEY))
+    max_caps = _parse_eb_account_days_map(cfg.get(EB_MAX_SUPPORTED_LOOKBACK_KEY))
+    return backfilled, max_caps
+
+
+def _compute_incremental_lookback_days(latest_booked_date: str | None, sync_today: date) -> int:
+    """Compute a bounded incremental lookback window from the latest booked transaction date plus overlap."""
+    if latest_booked_date:
+        try:
+            parsed = date.fromisoformat(str(latest_booked_date)[:10])
+            gap_days = max(0, (sync_today - parsed).days)
+            return min(DEFAULT_LOOKBACK_DAYS, max(INCREMENTAL_OVERLAP_DAYS, gap_days + INCREMENTAL_OVERLAP_DAYS))
+        except ValueError:
+            pass
+    return DEFAULT_LOOKBACK_DAYS
+
+
 class EnableBankingConnector:
     """Strictly read-only (AIS-only) Enable Banking PSD2 / XS2A Open Banking connector."""
 
@@ -1016,8 +1078,10 @@ class EnableBankingConnector:
                 error=redact_secrets(f"Enable Banking auth configuration error: {type(exc).__name__}: {exc}"),
             )
 
-        lookback_attempts = _build_lookback_attempts(lookback_days)
         sync_today = date.today()
+        backfilled_accounts, remembered_max_by_acct = _parse_eb_backfill_state(cfg)
+        newly_backfilled_accounts: dict[str, int] = {}
+        discovered_max_by_acct: dict[str, int] = {}
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         warnings: list[str] = []
         accounts_to_persist: list[dict[str, Any]] = []
@@ -1267,6 +1331,26 @@ class EnableBankingConnector:
                     inst_id, prepared_accounts, existing_accts_by_id, warnings=warnings
                 )
 
+                # Load latest booked enable_banking tx date per account for incremental syncs after backfill
+                latest_booked_by_acct: dict[str, str] = {}
+                if lookback_days > DEFAULT_LOOKBACK_DAYS and resolved_accounts:
+                    with repo.connect() as conn:
+                        rows = conn.execute(
+                            """
+                            SELECT t.account_id, MAX(t.booking_date) AS max_date
+                            FROM transactions t
+                            JOIN accounts a ON a.id = t.account_id
+                            WHERE a.institution_id = ?
+                              AND t.source = 'enable_banking'
+                              AND t.tx_type != 'pending'
+                            GROUP BY t.account_id
+                            """,
+                            (inst_id,),
+                        ).fetchall()
+                    for row in rows:
+                        if row["max_date"]:
+                            latest_booked_by_acct[str(row["account_id"])] = str(row["max_date"])
+
                 # 3. Pass 2: Fetch paginated transactions for each resolved unique account (isolated per account)
                 for item in resolved_accounts:
                     safe_uid = item["safe_uid"]
@@ -1303,127 +1387,196 @@ class EnableBankingConnector:
                         }
                     )
 
+                    # Determine per-account lookback schedule:
+                    # - Default (<=90d): single window as configured.
+                    # - Extended (>90d): run full backfill once per consent/target (capped by any remembered
+                    #   bank-supported ceiling), then switch to bounded incremental syncs to protect PSD2 quotas.
+                    if lookback_days <= DEFAULT_LOOKBACK_DAYS:
+                        effective_target_days = lookback_days
+                        account_attempts = [lookback_days]
+                        is_incremental = False
+                    else:
+                        acct_remembered_max = remembered_max_by_acct.get(local_account_id)
+                        capped_target_days = (
+                            min(lookback_days, acct_remembered_max)
+                            if acct_remembered_max is not None
+                            else lookback_days
+                        )
+                        if backfilled_accounts.get(local_account_id, 0) >= capped_target_days:
+                            inc_days = _compute_incremental_lookback_days(
+                                latest_booked_by_acct.get(local_account_id), sync_today
+                            )
+                            effective_target_days = inc_days
+                            account_attempts = [inc_days]
+                            is_incremental = True
+                        else:
+                            effective_target_days = capped_target_days
+                            account_attempts = _build_lookback_attempts(capped_target_days)
+                            is_incremental = False
+
                     # GET paginated account transactions (cycle-safe + scaled pagination guard +
-                    # strategy=longest for extended >90d lookbacks with graceful 400/422 step-down fallback)
+                    # strategy=longest for extended >90d lookbacks with strategy retry & period step-down fallback)
                     continuation_key: str | None = None
                     cycle_detected = False
                     account_txs: list[dict[str, Any]] = []
                     skipped_undated = 0
                     tx_failed = False
-                    attempt_max_pages = _effective_pagination_limit(lookback_days)
+                    tx_error_detail: str | None = None
+                    pages_fetched = 0
+                    attempt_max_pages = _effective_pagination_limit(effective_target_days)
+                    final_attempt_days = effective_target_days
                     first_rejected_status: int | None = None
+                    strategy_unsupported = False
 
-                    for attempt_idx, attempt_days in enumerate(lookback_attempts):
+                    for attempt_idx, attempt_days in enumerate(account_attempts):
+                        final_attempt_days = attempt_days
                         attempt_date_from = (sync_today - timedelta(days=attempt_days)).isoformat()
-                        use_longest_strategy = attempt_days > DEFAULT_LOOKBACK_DAYS
+                        use_longest_strategy = (
+                            (not is_incremental)
+                            and (not strategy_unsupported)
+                            and (attempt_days > DEFAULT_LOOKBACK_DAYS)
+                        )
                         attempt_max_pages = _effective_pagination_limit(attempt_days)
 
-                        continuation_key = None
-                        seen_keys: set[str] = set()
-                        pages_fetched = 0
-                        cycle_detected = False
-                        account_txs = []
-                        fallback_counts: Counter[str] = Counter()
-                        skipped_undated = 0
-                        tx_failed = False
                         retry_shorter_window = False
+                        while True:
+                            continuation_key = None
+                            seen_keys: set[str] = set()
+                            pages_fetched = 0
+                            cycle_detected = False
+                            account_txs = []
+                            fallback_counts: Counter[str] = Counter()
+                            skipped_undated = 0
+                            tx_failed = False
+                            tx_error_detail = None
+                            retry_without_strategy = False
 
-                        try:
-                            while pages_fetched < attempt_max_pages:
-                                params: dict[str, str] = {"date_from": attempt_date_from}
-                                if use_longest_strategy:
-                                    params["strategy"] = "longest"
-                                if continuation_key:
-                                    params["continuation_key"] = continuation_key
-                                tx_resp = await client.get(
-                                    f"{api_base}/accounts/{safe_uid}/transactions",
-                                    headers=headers,
-                                    params=params,
-                                )
-                                if tx_resp.status_code in {401, 403}:
-                                    return SyncResult(
-                                        institution_id=inst_id,
-                                        status="needs_consent",
-                                        error=f"Enable Banking rejected transactions request (HTTP {tx_resp.status_code}); re-authorize SCA.",
+                            try:
+                                while pages_fetched < attempt_max_pages:
+                                    params: dict[str, str] = {"date_from": attempt_date_from}
+                                    if use_longest_strategy:
+                                        params["strategy"] = "longest"
+                                    if continuation_key:
+                                        params["continuation_key"] = continuation_key
+                                    tx_resp = await client.get(
+                                        f"{api_base}/accounts/{safe_uid}/transactions",
+                                        headers=headers,
+                                        params=params,
                                     )
-                                if (
-                                    tx_resp.status_code in {400, 422}
-                                    and pages_fetched == 0
-                                    and attempt_idx + 1 < len(lookback_attempts)
-                                ):
-                                    if first_rejected_status is None:
-                                        first_rejected_status = tx_resp.status_code
-                                    retry_shorter_window = True
-                                    break
-                                tx_resp.raise_for_status()
-                                tx_body = tx_resp.json()
-                                pages_fetched += 1
+                                    if tx_resp.status_code in {401, 403}:
+                                        return SyncResult(
+                                            institution_id=inst_id,
+                                            status="needs_consent",
+                                            error=f"Enable Banking rejected transactions request (HTTP {tx_resp.status_code}); re-authorize SCA.",
+                                        )
+                                    if tx_resp.status_code in {400, 422} and pages_fetched == 0:
+                                        err_kind = _classify_eb_tx_4xx_error(tx_resp)
+                                        if err_kind == "strategy" and use_longest_strategy:
+                                            strategy_unsupported = True
+                                            use_longest_strategy = False
+                                            retry_without_strategy = True
+                                            break
+                                        if err_kind == "period" and attempt_idx + 1 < len(account_attempts):
+                                            if first_rejected_status is None:
+                                                first_rejected_status = tx_resp.status_code
+                                            retry_shorter_window = True
+                                            break
+                                    tx_resp.raise_for_status()
+                                    tx_body = tx_resp.json()
+                                    pages_fetched += 1
 
-                                for raw_tx in tx_body.get("transactions") or []:
-                                    if not isinstance(raw_tx, dict):
-                                        continue
-                                    norm_tx = _normalize_eb_transaction(
-                                        raw_tx,
-                                        account_id=local_account_id,
-                                        account_currency=acct_ccy,
-                                        fx_usd_per_eur=fx_rate,
-                                        fallback_counts=fallback_counts,
-                                    )
-                                    if norm_tx is None:
-                                        skipped_undated += 1
-                                    else:
-                                        account_txs.append(norm_tx)
+                                    for raw_tx in tx_body.get("transactions") or []:
+                                        if not isinstance(raw_tx, dict):
+                                            continue
+                                        norm_tx = _normalize_eb_transaction(
+                                            raw_tx,
+                                            account_id=local_account_id,
+                                            account_currency=acct_ccy,
+                                            fx_usd_per_eur=fx_rate,
+                                            fallback_counts=fallback_counts,
+                                        )
+                                        if norm_tx is None:
+                                            skipped_undated += 1
+                                        else:
+                                            account_txs.append(norm_tx)
 
-                                next_key = str(tx_body.get("continuation_key") or "").strip()
-                                if not next_key:
-                                    continuation_key = None
-                                    break
-                                if next_key in seen_keys:
-                                    cycle_detected = True
-                                    continuation_key = None
-                                    break
-                                seen_keys.add(next_key)
-                                continuation_key = next_key
-                        except httpx.HTTPStatusError as exc:
-                            tx_failed = True
-                            retry_after = exc.response.headers.get("Retry-After")
-                            retry_note = f" (Retry-After: {retry_after})" if retry_after else ""
-                            warnings.append(
-                                redact_secrets(
-                                    f"Transactions sync failed for '{final_name}' (HTTP {exc.response.status_code}{retry_note}); balance updated."
-                                )
-                                or f"Transactions sync failed for '{final_name}'."
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            tx_failed = True
-                            warnings.append(
-                                redact_secrets(
-                                    f"Transactions sync failed for '{final_name}' ({type(exc).__name__}: {exc}); balance updated."
-                                )
-                                or f"Transactions sync failed for '{final_name}'."
-                            )
+                                    next_key = str(tx_body.get("continuation_key") or "").strip()
+                                    if not next_key:
+                                        continuation_key = None
+                                        break
+                                    if next_key in seen_keys:
+                                        cycle_detected = True
+                                        continuation_key = None
+                                        break
+                                    seen_keys.add(next_key)
+                                    continuation_key = next_key
+                            except httpx.HTTPStatusError as exc:
+                                tx_failed = True
+                                retry_after = exc.response.headers.get("Retry-After")
+                                retry_note = f" (Retry-After: {retry_after})" if retry_after else ""
+                                tx_error_detail = f"HTTP {exc.response.status_code}{retry_note}"
+                            except Exception as exc:  # noqa: BLE001
+                                tx_failed = True
+                                tx_error_detail = f"{type(exc).__name__}: {exc}"
+
+                            if retry_without_strategy:
+                                continue
+                            break
 
                         if retry_shorter_window:
                             continue
+                        break
 
-                        if attempt_idx > 0 and not tx_failed:
-                            status_note = f"HTTP {first_rejected_status}" if first_rejected_status else "range limit"
-                            if attempt_days == DEFAULT_LOOKBACK_DAYS:
+                    if first_rejected_status is not None:
+                        if not tx_failed:
+                            if final_attempt_days == DEFAULT_LOOKBACK_DAYS:
                                 warnings.append(
-                                    f"Account '{final_name}' rejected {lookback_days}-day lookback ({status_note}); "
-                                    f"fell back to {attempt_days}-day lookback (re-authorize SCA or import bank statements for older history)."
+                                    f"Account '{final_name}' rejected {effective_target_days}-day lookback (HTTP {first_rejected_status}); "
+                                    f"fell back to {final_attempt_days}-day lookback (re-authorize SCA or import bank statements for older history)."
                                 )
                             else:
                                 warnings.append(
-                                    f"Account '{final_name}' rejected {lookback_days}-day lookback ({status_note}); "
-                                    f"fell back to {attempt_days}-day lookback."
+                                    f"Account '{final_name}' rejected {effective_target_days}-day lookback (HTTP {first_rejected_status}); "
+                                    f"fell back to {final_attempt_days}-day lookback."
                                 )
-                        break
+                        else:
+                            warnings.append(
+                                f"Account '{final_name}' rejected {effective_target_days}-day lookback (HTTP {first_rejected_status}); "
+                                "shorter fallback window also failed."
+                            )
 
                     if not tx_failed:
                         txs_to_persist.extend(account_txs)
                         if not cycle_detected and not continuation_key:
                             tx_fetch_ok_ids.append(local_account_id)
+                            if lookback_days > DEFAULT_LOOKBACK_DAYS and not is_incremental:
+                                newly_backfilled_accounts[local_account_id] = final_attempt_days
+                                if first_rejected_status is not None and final_attempt_days < effective_target_days:
+                                    prev_cap = discovered_max_by_acct.get(local_account_id)
+                                    discovered_max_by_acct[local_account_id] = (
+                                        final_attempt_days
+                                        if prev_cap is None
+                                        else min(prev_cap, final_attempt_days)
+                                    )
+                    else:
+                        partial_booked = [tx for tx in account_txs if tx.get("tx_type") != "pending"]
+                        if partial_booked:
+                            txs_to_persist.extend(partial_booked)
+                            warnings.append(
+                                redact_secrets(
+                                    f"Transactions sync interrupted for '{final_name}' ({tx_error_detail or 'error'}); "
+                                    f"saved {len(partial_booked)} booked transaction(s) from {pages_fetched} completed page(s) and updated balance."
+                                )
+                                or f"Transactions sync interrupted for '{final_name}'; saved partial booked transactions."
+                            )
+                        else:
+                            warnings.append(
+                                redact_secrets(
+                                    f"Transactions sync failed for '{final_name}' ({tx_error_detail or 'error'}); balance updated."
+                                )
+                                or f"Transactions sync failed for '{final_name}'."
+                            )
+
                     if skipped_undated > 0:
                         warnings.append(
                             f"Skipped {skipped_undated} transaction(s) with missing/invalid date or amount for '{final_name}'."
@@ -1478,6 +1631,34 @@ class EnableBankingConnector:
                         )
                 for tx in txs_to_persist:
                     repo.upsert_transaction(tx, conn=conn)
+                if newly_backfilled_accounts or discovered_max_by_acct:
+                    inst_row = conn.execute(
+                        "SELECT config_json FROM institutions WHERE id = ?",
+                        (inst_id,),
+                    ).fetchone()
+                    if inst_row is not None:
+                        try:
+                            latest_cfg = json.loads(inst_row["config_json"] or "{}")
+                            if not isinstance(latest_cfg, dict):
+                                latest_cfg = {}
+                        except json.JSONDecodeError:
+                            latest_cfg = {}
+                        latest_backfilled, latest_max_by_acct = _parse_eb_backfill_state(latest_cfg)
+                        for acct_key, completed_days in newly_backfilled_accounts.items():
+                            latest_backfilled[acct_key] = max(latest_backfilled.get(acct_key, 0), completed_days)
+                        if latest_backfilled:
+                            latest_cfg[EB_BACKFILLED_ACCOUNTS_KEY] = latest_backfilled
+                        for acct_key, cap_days in discovered_max_by_acct.items():
+                            existing_cap = latest_max_by_acct.get(acct_key)
+                            latest_max_by_acct[acct_key] = (
+                                cap_days if existing_cap is None else min(existing_cap, cap_days)
+                            )
+                        if latest_max_by_acct:
+                            latest_cfg[EB_MAX_SUPPORTED_LOOKBACK_KEY] = latest_max_by_acct
+                        conn.execute(
+                            "UPDATE institutions SET config_json = ? WHERE id = ?",
+                            (json.dumps(latest_cfg), inst_id),
+                        )
 
             return SyncResult(
                 institution_id=inst_id,
