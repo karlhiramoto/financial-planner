@@ -224,9 +224,9 @@ export function buildBrowserSyncPrompt(
     ? ` Verify my VPN matches ${country} before opening the portal.`
     : '';
   return (
-    `/browser Run a strictly read-only guided browser statement sync for ${JSON.stringify(name)} ` +
+    `Run a strictly read-only guided browser statement sync for ${JSON.stringify(name)} ` +
     `(institution_id: ${slug}, country_group: ${country}${portalPart}) ` +
-    `using the browser-statement-sync workflow.${vpnPart} ` +
+    `using the browser-statement-sync workflow (open the portal in an external browser window by default).${vpnPart} ` +
     `Pause for my manual login, MFA, or CAPTCHA, save exported statements to ${importPath}, ` +
     `and ingest them with ingest_documents(source="browser_download").`
   );

@@ -842,7 +842,8 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       portal_url: 'javascript:alert(1)',
       require_vpn_match: false,
     });
-    expect(basic.startsWith('/browser ')).toBe(true);
+    expect(basic.startsWith('/browser')).toBe(false);
+    expect(basic).toContain('external browser window by default');
     expect(basic).not.toContain('\n');
     expect(basic).not.toContain('\r');
     expect(basic).not.toContain('\u2028');
@@ -883,7 +884,8 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
       },
       '/tmp/fp-imports',
     );
-    expect(full.startsWith('/browser ')).toBe(true);
+    expect(full.startsWith('/browser')).toBe(false);
+    expect(full).toContain('external browser window by default');
     expect(full).toContain('"ClickTrade" (institution_id: clicktrade, country_group: ES, portal_url: https://www.clicktrade.es/)');
     expect(full).toContain('Verify my VPN matches ES before opening the portal.');
     expect(full).toContain('/tmp/fp-imports/manual/clicktrade/');

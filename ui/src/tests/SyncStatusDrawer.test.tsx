@@ -1466,7 +1466,8 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       expect(sendMessage).toHaveBeenCalledTimes(1);
     });
     const prompt = sendMessage.mock.calls[0][0] as string;
-    expect(prompt.startsWith('/browser ')).toBe(true);
+    expect(prompt.startsWith('/browser')).toBe(false);
+    expect(prompt).toContain('external browser window by default');
     expect(prompt).toContain('"Ally Bank"');
     expect(prompt).toContain('institution_id: ally_bank');
     expect(prompt).toContain('https://secure.ally.com/');
@@ -1497,7 +1498,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     );
   });
 
-  it('opens inline copyable /browser helper in global view (canMessage=false), hides drawer Browser Sync, and surfaces drawer sendMessage errors', async () => {
+  it('opens inline copyable browser sync helper in global view (canMessage=false), hides drawer Browser Sync, and surfaces drawer sendMessage errors', async () => {
     const connections = {
       ...makeConnections(),
       institutions: [
@@ -1580,7 +1581,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
           }}
         />,
       );
-      // In global view (canMessage=false), the table row renders Browser Sync and opens the inline /browser helper
+      // In global view (canMessage=false), the table row renders Browser Sync and opens the inline browser sync helper
       const tableBrowserBtn = within(screen.getByRole('table')).getByRole('button', {
         name: 'Browser Sync for Ally Bank',
       });
@@ -1588,19 +1589,20 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
 
       const helper = screen.getByTestId('sync-helper-panel');
       expect(helper).toHaveTextContent(/Verify US VPN first/i);
-      const cmdBox = within(helper).getByLabelText('/browser sync command') as HTMLTextAreaElement;
-      expect(cmdBox.value.startsWith('/browser ')).toBe(true);
+      const cmdBox = within(helper).getByLabelText('Browser sync command') as HTMLTextAreaElement;
+      expect(cmdBox.value.startsWith('/browser')).toBe(false);
+      expect(cmdBox.value).toContain('external browser window by default');
       expect(cmdBox.value).toContain('institution_id: ally_bank');
 
-      fireEvent.click(within(helper).getByRole('button', { name: /Copy \/browser Command/i }));
+      fireEvent.click(within(helper).getByRole('button', { name: /Copy Browser Sync Command/i }));
       await waitFor(() => {
-        expect(within(helper).getByRole('status')).toHaveTextContent(/Copied \/browser sync command to clipboard/i);
+        expect(within(helper).getByRole('status')).toHaveTextContent(/Copied Browser sync command to clipboard/i);
       });
       expect(writeTextMock).toHaveBeenCalledWith(cmdBox.value);
 
       // Sandbox clipboard rejection falls back cleanly to manual copy guidance
       writeTextMock.mockRejectedValueOnce(new Error('Clipboard blocked'));
-      fireEvent.click(within(helper).getByRole('button', { name: /Copy \/browser Command/i }));
+      fireEvent.click(within(helper).getByRole('button', { name: /Copy Browser Sync Command/i }));
       await waitFor(() => {
         expect(within(helper).getByRole('status')).toHaveTextContent(/Clipboard restricted in sandbox/i);
       });
@@ -1647,7 +1649,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
       );
       const noLinkHelper = screen.getByTestId('sync-helper-panel');
       expect(within(noLinkHelper).queryByRole('button', { name: /Open Portal/i })).not.toBeInTheDocument();
-      fireEvent.click(within(noLinkHelper).getByRole('button', { name: /Copy \/browser Command/i }));
+      fireEvent.click(within(noLinkHelper).getByRole('button', { name: /Copy Browser Sync Command/i }));
       await waitFor(() => {
         expect(within(noLinkHelper).getByRole('status')).toHaveTextContent(/Clipboard restricted in sandbox/i);
       });
@@ -2500,7 +2502,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
     // Embedded-credential portal_url is suppressed from both prompt and Open Portal button, and require_vpn_match=false hides VPN badge
     expect(openHelper).not.toHaveTextContent(/Verify .* VPN first/i);
     expect(within(openHelper).queryByRole('button', { name: /Open Portal/i })).not.toBeInTheDocument();
-    expect((within(openHelper).getByLabelText('/browser sync command') as HTMLTextAreaElement).value).not.toContain(
+    expect((within(openHelper).getByLabelText('Browser sync command') as HTMLTextAreaElement).value).not.toContain(
       'user:secret',
     );
 

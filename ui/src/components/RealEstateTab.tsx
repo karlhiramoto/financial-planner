@@ -890,7 +890,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
         );
       }
       await bridge.sendMessage(
-        `Help me download and ingest statements from my "${portal.name}" portal (${portal.portal_url}) using the human-in-the-loop browser-statement-sync workflow. Pause for me to log in / complete MFA, save downloaded statements into imports/manual/${portal.id}/, and run ingest_documents with portal_id="${portal.id}".`,
+        `Help me download and ingest statements from my "${portal.name}" portal (${portal.portal_url}) using the human-in-the-loop browser-statement-sync workflow (open the portal in an external browser window by default). Pause for me to log in / complete MFA, save downloaded statements into imports/manual/${portal.id}/, and run ingest_documents with portal_id="${portal.id}".`,
       );
     } catch (err) {
       if (mountedRef.current) {

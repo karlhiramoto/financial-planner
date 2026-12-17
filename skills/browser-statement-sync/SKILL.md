@@ -17,10 +17,11 @@ Use this workflow when a financial institution has no read-only API or official 
 1. **Identify Target Portal & Imports Folder:**
    - Call `get_connections_status()` to look up the institution's configured `portal_url`, `country_group`, and `imports_dir` path.
    - Confirm VPN alignment if `require_vpn_match` is enabled.
-2. **Human Login & MFA Hand-Off:**
-   - Open `portal_url` in the browser (or, in Antigravity, let the user open it via the **Portal** button in the Connections tab).
-   - Pause and let the user sign in, complete 2FA/MFA, and solve any bot verification manually.
-   - **External Browser Fallback:** If the embedded webview browser is blocked or returns a login/bot-protection error (e.g., Cloudflare Turnstile failure or `"Unable to Process Request"`), ask the user to open `portal_url` in their own external browser, sign in, complete MFA/verification, and download the read-only statements there, then save the files into `<imports_dir>/manual/<portal_id>/`. Never attach automation to the user's personal browser profile or try to get around the bot protection.
+2. **Human Login & MFA Hand-Off (External Browser Window by Default):**
+   - **Default — External Browser Window:** Prefer opening `portal_url` in an **external browser window** rather than an embedded side-panel webview (`/browser`):
+     - If the `chrome-devtools` MCP server is available, open `portal_url` in an external Chrome window (using its isolated profile — never attach automation to the user's personal browser profile) via `new_page` / `navigate_page`, then pause immediately for the user to sign in, complete 2FA/MFA, and solve any CAPTCHA/bot verification manually.
+     - Otherwise (or if the portal blocks automated browsers with bot protection such as Cloudflare Turnstile or `"Unable to Process Request"`, or the user prefers their own browser/password manager), ask the user to open `portal_url` in their own external desktop browser (or via the **Portal** button in the Connections tab), sign in, complete MFA/verification, and download the read-only statements into `<imports_dir>/manual/<portal_id>/`. Never attach automation to the user's personal browser profile or try to get around bot protection.
+   - **Embedded Webview Only on Explicit Request:** Only use an embedded webview (`/browser` subagent) if the user explicitly asks for `/browser`.
 3. **Export Read-Only Statements:**
    - Once the user confirms they are logged in, guide or navigate strictly to the **Statements / Positions / Export** page.
    - Prefer machine-readable formats in priority order: **OFX / QFX** → **CSV** (Holdings & Transactions) → **PDF** (Monthly Statement).
@@ -110,7 +111,7 @@ Use this workflow when a financial institution has no read-only API or official 
 - **Save & Ingest:** Save downloaded PDFs into `<imports_dir>/manual/<portal_id>/` and call `ingest_documents(source="browser_download", folder_path="<imports_dir>/manual/<portal_id>", property_id="<property_id>")`. Form 1098 PDFs parse automatically; any Monthly Billing Statement PDFs queued in `needs_review` should be previewed for the user and committed only after explicit confirmation via `record_parsed_statement(record_type="mortgage_update", ...)` with `monotonic_balance_date: true` and `payment_entry` P/I/Escrow breakdown.
 
 #### Rocket Mortgage (`RKT-PaymentActivity-*.csv` & Monthly Billing Statement PDFs)
-- **Portal & VPN:** Set `country_group: "US"` (`https://rocket.com/mortgage/servicing`), `portal_kind: "mortgage_servicer"`, `parser_hint: "mortgage_pdf"`. Confirm a US VPN is active if `require_vpn_match` is enabled before opening the portal, then pause for manual Turnstile verification, sign-in, and MFA (using the **External Browser Fallback** above if the embedded webview returns `"Unable to Process Request"`).
+- **Portal & VPN:** Set `country_group: "US"` (`https://rocket.com/mortgage/servicing`), `portal_kind: "mortgage_servicer"`, `parser_hint: "mortgage_pdf"`. Confirm a US VPN is active if `require_vpn_match` is enabled before opening the portal in an external browser window, then pause for manual Turnstile verification, sign-in, and MFA (falling back to the user's own external desktop browser if an automated/embedded browser returns `"Unable to Process Request"`).
 - **Read-Only Export:**
   1. Navigate strictly read-only to **`/mortgage/servicing/<loan_id>/transactions`** (never click Pay Extra, Make a Payment, Edit, or Cancel payment) and click **Download CSV transaction history** (`RKT-PaymentActivity-MMDDYY.csv`).
   2. Navigate strictly read-only to **`/mortgage/servicing/<loan_id>/documents`** and download recent **Monthly mortgage statement** PDFs (and **Form 1098** PDFs when available).
