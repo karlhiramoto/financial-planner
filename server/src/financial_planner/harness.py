@@ -23,7 +23,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from collections.abc import AsyncIterator
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,7 @@ from .engines.net_worth import compute_net_worth_summary
 from .main import APP_URI, AppRuntime, create_server
 from .profile import UserProfile
 from .secrets import MemorySecretStore
+from .util.dates import utc_today
 
 FALLBACK_SENTINEL = "Financial Planner UI Not Built Yet"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1256,7 +1257,7 @@ async def _seed_demo_extras(state: HarnessState) -> None:
         },
     )
 
-    today = date.today()
+    today = utc_today()
     uncat_rows = [
         (
             "demo_extras_uncat_1",

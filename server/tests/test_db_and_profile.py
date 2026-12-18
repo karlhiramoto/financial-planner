@@ -408,6 +408,110 @@ def test_demo_seed_dates_snapshots_on_utc_day_when_local_date_is_ahead(
     assert {m["balance_as_of"] for m in mortgages} == {expected_utc_str}
 
 
+def test_demo_seed_v6_history_continuity_rebuild_consistency_and_restart_preservation(
+    tmp_path: Path,
+) -> None:
+    """Verify DEMO_SEED_VERSION v6 fixes:
+    1. Historical net worth snapshots anchor smoothly to current balances (no +52% cliff, debt declines).
+    2. `rebuild_net_worth_history()` has full coverage via account_balance_history & property_valuations (no fake crash).
+    3. Benchmarks cover through `today` and have non-degenerate (< 0.99) cross-correlations.
+    4. Real estate cashflows, document summary, mortgage escrow, and ledger entries are internally consistent.
+    5. All taxable holdings have matching open tax lots; DRIP & FX pair transactions have full metadata.
+    6. `--demo` boot immediately persists today's snapshot + `market_data_global` `ok` + `sync_runs`,
+       and reopening an existing `demo_ledger.db` preserves user-customized `allocation_targets` in `runtime.profile`.
+    """
+    from financial_planner.engines.analyst import analyze_portfolio_performance
+    from financial_planner.engines.net_worth import compute_net_worth_summary
+    from financial_planner.engines.net_worth_history import rebuild_net_worth_history
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+    repo = runtime.repo
+
+    # 1. Boot --demo persists today's snapshot (24 total) and sync_runs
+    snaps = repo.list_net_worth_snapshots()
+    assert len(snaps) == 24
+    assert snaps[-1]["source"] == "computed"
+    assert len(repo.list_recent_sync_runs()) >= 1
+
+    # Smooth transition from Q23 -> today (no artificial cliff; debt amortizes downward)
+    q23, today_snap = snaps[-2], snaps[-1]
+    assert 0.95 <= (q23["brokers_usd"] / today_snap["brokers_usd"]) <= 1.02
+    assert 0.95 <= (q23["retirement_usd"] / today_snap["retirement_usd"]) <= 1.02
+    assert q23["total_debt_usd"] >= today_snap["total_debt_usd"]
+
+    # 2. rebuild_net_worth_history produces a smooth full-range curve (2020-01 .. today) with zero
+    #    pre-Q0 coverage cliff and zero mortgage-debt sawtooth between demo quarters and reconstructed months
+    rb = rebuild_net_worth_history(repo)
+    assert rb["status"] == "ok"
+    rebuilt_snaps = repo.list_net_worth_snapshots()
+    assert len(rebuilt_snaps) >= 24
+    for s in rebuilt_snaps:
+        assert s["brokers_usd"] > 0.0
+        assert s["retirement_usd"] > 0.0
+        assert s["cash_usd"] > 0.0
+    for prev_s, cur_s in zip(rebuilt_snaps, rebuilt_snaps[1:], strict=False):
+        tot_jump_pct = abs(cur_s["total_usd"] - prev_s["total_usd"]) / max(prev_s["total_usd"], 1.0) * 100.0
+        debt_jump_pct = abs(cur_s["total_debt_usd"] - prev_s["total_debt_usd"]) / max(prev_s["total_debt_usd"], 1.0) * 100.0
+        assert tot_jump_pct < 8.0, f"Unexpected Net Worth jump {tot_jump_pct:.2f}% from {prev_s['as_of_date']} to {cur_s['as_of_date']}"
+        assert debt_jump_pct < 8.0, f"Unexpected debt sawtooth {debt_jump_pct:.2f}% from {prev_s['as_of_date']} to {cur_s['as_of_date']}"
+
+    # 3. Benchmarks cover through today and are not 1.00-correlated clones
+    gspc_rows = repo.list_benchmark_prices("^GSPC")
+    assert len(gspc_rows) == 73
+    assert gspc_rows[-1]["as_of_date"] == today_snap["as_of_date"]
+    perf5y = analyze_portfolio_performance(repo, timeframe="5Y")
+    corr = perf5y["correlation_matrix"]
+    assert corr["^GSPC"]["^NDX"] < 0.99
+    assert perf5y["metrics"]["max_drawdown_pct"] <= -5.0
+
+    # 4. Real estate consistency: doc summary == owner_draw == 303.0, mortgage escrow == 0, 3 mortgage ledger entries
+    docs = repo.list_ingested_documents()
+    appfolio_doc = next(d for d in docs if d["external_id"] == "DEMO_DRIVE_FILE_001")
+    import json as _json
+
+    doc_summary = _json.loads(appfolio_doc["extracted_summary_json"])
+    assert doc_summary["net_cashflow"] == pytest.approx(303.0)
+    props = {p["id"]: p for p in repo.list_properties_with_mortgages()}
+    us_mtg = props["demo_us_rental_1"]["mortgages"][0]
+    assert us_mtg["monthly_escrow"] == 0.0
+    assert len(repo.list_property_ledger_entries(property_id="demo_us_rental_1")) == 3
+
+    # 5. Full taxable tax-lot coverage + complete DRIP & paired FX metadata
+    taxable_acct_ids = {"demo_ibkr_taxable", "demo_schwab_equity", "demo_rh_taxable"}
+    taxable_tickers = {
+        (h["account_id"], h["normalized_ticker"])
+        for h in repo.list_latest_holdings(primary_only=True)
+        if h["account_id"] in taxable_acct_ids
+    }
+    open_lot_tickers = {
+        (lot["account_id"], lot["normalized_ticker"])
+        for lot in repo.list_all_tax_lots()
+        if lot["is_open"]
+    }
+    assert taxable_tickers == open_lot_tickers
+    with repo.connect() as conn:
+        tx_by_ext = {
+            r["external_tx_id"]: dict(r)
+            for r in conn.execute("SELECT * FROM transactions WHERE external_tx_id IN ('demo_ira_bnd_drip', 'demo_fx_out', 'demo_fx_in')").fetchall()
+        }
+    assert tx_by_ext["demo_ira_bnd_drip"]["normalized_ticker"] == "BND"
+    assert tx_by_ext["demo_ira_bnd_drip"]["quantity"] == pytest.approx(2.0)
+    assert tx_by_ext["demo_fx_out"]["amount_eur"] == pytest.approx(-2000.0)
+    assert tx_by_ext["demo_fx_out"]["transfer_pair_tx_id"] == tx_by_ext["demo_fx_in"]["id"]
+    assert tx_by_ext["demo_fx_in"]["transfer_pair_tx_id"] == tx_by_ext["demo_fx_out"]["id"]
+
+    # 6. Reopening an existing demo_ledger.db preserves customized allocation_targets in runtime.profile
+    repo.replace_allocation_targets(
+        [{"category": "S&P 500", "target_pct": 100.0, "drift_band_abs_pct": 2.0, "drift_band_rel_pct": 20.0, "preferred_ticker": "VOO"}]
+    )
+    _, runtime_reopened = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+    assert [(t.category, t.target_pct) for t in runtime_reopened.profile.allocation_targets] == [("S&P 500", 100.0)]
+    # Sanity check net worth still computes cleanly after reopen
+    assert compute_net_worth_summary(runtime_reopened.repo)["totals"]["total_usd"] == pytest.approx(today_snap["total_usd"])
+
+
 def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: Path) -> None:
     import sqlite3
 

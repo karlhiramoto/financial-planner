@@ -526,7 +526,7 @@ def test_demo_seed_tlh_vnq_ready_and_bnd_ira_drip_blocked(tmp_path: Path) -> Non
 
     assert res["tax_residency_pack"] == "US_ES"
     assert res["fx_usd_per_eur"] == pytest.approx(DEMO_FX_USD_PER_EUR)
-    assert res["summary"]["total_taxable_lots"] == 6
+    assert res["summary"]["total_taxable_lots"] == 9
     assert res["summary"]["harvestable_lots_count"] == 2
     assert res["summary"]["clean_harvestable_count"] == 1
     assert res["summary"]["wash_sale_blocked_count"] == 1
@@ -736,13 +736,14 @@ def test_simulate_tax_plan_end_to_end(tmp_path: Path) -> None:
     )
 
     # 1. YTD summary + missing-proceeds warning + ingested tax forms
+    # Includes demo seed YTD baseline (+$2,450 LT gain, $620 div, $95 int, $45 tax withheld) + test fixtures above
     ytd = plan["ytd_summary"]
     assert ytd["realized_st_gain_usd"] == pytest.approx(600.0)
-    assert ytd["realized_lt_gain_usd"] == pytest.approx(1400.0)  # MISSING_PROC skipped cleanly!
+    assert ytd["realized_lt_gain_usd"] == pytest.approx(1400.0 + 2450.0)  # MISSING_PROC skipped cleanly!
     assert any("MISSING_PROC" in w for w in plan["warnings"])
-    assert ytd["dividends_usd"] == pytest.approx(850.0)
-    assert ytd["interest_usd"] == pytest.approx(210.0)
-    assert ytd["taxes_withheld_usd"] == pytest.approx(125.0)
+    assert ytd["dividends_usd"] == pytest.approx(850.0 + 620.0)
+    assert ytd["interest_usd"] == pytest.approx(210.0 + 95.0)
+    assert ytd["taxes_withheld_usd"] == pytest.approx(125.0 + 45.0)
     assert len(ytd["ingested_tax_forms"]) == 2
     by_form = {f["form_type"]: f for f in ytd["ingested_tax_forms"]}
     form = by_form["1099-DIV"]
@@ -754,7 +755,7 @@ def test_simulate_tax_plan_end_to_end(tmp_path: Path) -> None:
 
     # 2. Gain harvest candidates (appreciated LT lots as of ref_date ranked by lowest gain ratio first)
     ghc = plan["gain_harvest_candidates"]
-    assert len(ghc) == 3  # VOO (800d), VOO (1500d), ACME (1200d); excludes VNQ/BND losses & 100d ST ACME
+    assert len(ghc) == 6  # VOO (800d, 1500d), VEA, VGK, QQQ, ACME (1200d); excludes VNQ/BND losses & 100d ST ACME
     gain_ratios = [c["unrealized_gain_usd"] / c["market_value_usd"] for c in ghc]
     assert gain_ratios == sorted(gain_ratios)
     total_allocated_gain = sum(c["estimated_gain_realized_usd"] for c in ghc)

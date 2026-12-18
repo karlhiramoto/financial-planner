@@ -561,7 +561,7 @@ async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingesti
     re_after_all = (
         await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1", "period": "ALL"})
     ).structured_content
-    assert re_after_all["rentals"][0]["months_observed"] == 3
+    assert re_after_all["rentals"][0]["months_observed"] == 5
     re_after_2025 = (
         await mcp.call_tool("get_real_estate_summary", {"property_id": "demo_us_rental_1", "period": "2025"})
     ).structured_content
@@ -621,7 +621,7 @@ async def test_demo_mode_auto_refreshes_outdated_seed_and_preserves_current_seed
     assert sw_res.structured_content == {"status": "switched", "data_mode": "demo"}
     assert runtime.repo.get_user_version() == DEMO_SEED_VERSION
     assert "AGG" in runtime.repo.list_available_benchmarks()
-    assert len(runtime.repo.list_benchmark_prices("^GSPC")) == 72
+    assert len(runtime.repo.list_benchmark_prices("^GSPC")) == 73
     assert [f.folder_id for f in runtime.profile.gdrive_folders] == ["DEMO_FOLDER_RENTALS"]
     assert "legacy_acct" not in {a["id"] for a in runtime.repo.list_accounts(active_only=False)}
     # Live ledger remains strictly untouched (user_version still 0 and live_acct intact)

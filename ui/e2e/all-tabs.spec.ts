@@ -787,7 +787,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await panel.getByLabel('Category', { exact: true }).fill('Food & Groceries');
     await panel.getByLabel('Rule Transaction Type').selectOption('spend');
     await clearEvents();
-    await panel.getByRole('button', { name: /Save Rule/i }).click();
+    await panel.getByRole('button', { name: 'Save Rule', exact: true }).click();
 
     await expect
       .poll(async () => (await getState()).toolCalls.some((c) => c.name === 'app_update_category_rule'))
@@ -819,11 +819,13 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       'Demo Artisan Workshop → Home Improvement',
     );
 
-    // 2. Filter Uncategorized Only -> inline categorize Demo Bizum Friend Split as Gifts & Donations
+    // 2. Filter Uncategorized Only -> inline categorize remaining uncategorized demo transactions
     await ePanel.getByRole('button', { name: /Uncategorized Only/i }).click();
     const eTxCard = ePanel.locator('.fp-card', { hasText: 'Transactions & Inline Category Rule Editor' });
     await expect(eTxCard.locator('tbody')).toContainText('Demo Bizum Friend Split');
     await eTxCard.getByLabel('Category for Demo Bizum Friend Split').selectOption('Gifts & Donations');
+    await expect(eTxCard.locator('tbody')).toContainText('Demo Neighborhood Co-op');
+    await eTxCard.getByLabel('Category for Demo Neighborhood Co-op').selectOption('Groceries');
 
     // Triage disappears once 100% categorized and Uncategorized filter offers 1-click Show All Transactions
     await expect(ePanel.getByRole('region', { name: 'Uncategorized Spending Triage' })).toHaveCount(0);
