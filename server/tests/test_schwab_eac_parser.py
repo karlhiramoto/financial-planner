@@ -101,8 +101,28 @@ def test_ibkr_flex_xml_emits_warnings_when_basis_and_lots_missing() -> None:
     """
     parsed = parse_ibkr_flex_xml(xml)
     assert parsed["tax_lots"] == []
+    assert parsed["holdings"][0]["cost_basis_local"] == 0.0
     assert any("$0 cost basis" in w for w in parsed["warnings"])
     assert any("Level of Detail: Lot" in w for w in parsed["warnings"])
+
+    # When IBKR sends fifoPnlUnrealized="0" alongside costBasisMoney="0", it must NOT fabricate cost_basis = positionValue
+    xml_zero_pnl = """
+    <FlexQueryResponse>
+      <FlexStatements>
+        <FlexStatement accountId="U9990003" toDate="20261217">
+          <AccountInformation accountId="U9990003" acctAlias="Demo Taxable" accountType="Individual" currency="USD" />
+          <OpenPositions>
+            <OpenPosition levelOfDetail="SUMMARY" symbol="BND" description="VANGUARD TOTAL BOND" assetCategory="STK"
+                          currency="USD" position="100" markPrice="70" positionValue="7000"
+                          openPrice="0" costBasisPrice="0" costBasisMoney="0" fifoPnlUnrealized="0" />
+          </OpenPositions>
+        </FlexStatement>
+      </FlexStatements>
+    </FlexQueryResponse>
+    """
+    parsed_zero = parse_ibkr_flex_xml(xml_zero_pnl)
+    assert parsed_zero["holdings"][0]["cost_basis_local"] == 0.0
+    assert any("$0 cost basis" in w for w in parsed_zero["warnings"])
 
 
 def test_ibkr_activity_csv_parses_lot_rows_and_cost_price_fallback(tmp_path: Path) -> None:
@@ -375,6 +395,35 @@ def test_schwab_eac_csv_parses_hierarchical_rows_and_isolates_generic_csv(tmp_pa
     )
     with repo.connect() as conn:
         assert parse_schwab_eac_csv(generic_csv, repo, document_id=doc_id, conn=conn) is None
+
+
+def test_schwab_eac_csv_2026_flat_header_format(tmp_path: Path) -> None:
+    """Verify Schwab EAC 2026 26-column flat-header CSV format parses deposits, sales, and dividends."""
+    repo = _make_repo(tmp_path)
+    csv_path = tmp_path / "EquityAwardsCenter_Transactions_20261218.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                '"Date","Action","Symbol","Description","Quantity","FeesAndCommissions","DisbursementElection","Amount","AwardDate","AwardId","VestDate","VestFairMarketValue","Type","Shares","SalePrice","SubscriptionDate","SubscriptionFairMarketValue","PurchaseDate","PurchasePrice","PurchaseFairMarketValue","DispositionType","GrantId","GrossProceeds","TotalCostBasis","RealizedGainLoss","HoldingPeriod"',
+                '"12/14/2026","Dividend","ACME","Credit","","","","$91.15","","","","","","","","","","","","","","","","","",""',
+                '"11/30/2026","Deposit","ACME","RS","10.0","","","","","","","","","","","","","","","","","","","","",""',
+                '"","","","","","","","","03/08/2023","C100001","11/25/2026","$276.58","","","","","","","","","","","","","",""',
+                '"12/05/2026","Sale","ACME","Share Sale","4.0","$0.10","Journal","$1,200.00","","","","","","","","","","","","","","","","","",""',
+                '"","","","","","","","","","","11/25/2026","$276.58","RS","4.0","$300.00","","","","","","","C100001","$1,200.00","","",""',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    doc_id = _seed_doc(repo, csv_path.name, ".csv")
+    with repo.connect() as conn:
+        res = dispatch_statement_parser(csv_path, repo, document_id=doc_id, conn=conn)
+    assert res is not None
+    parser_name, summary = res
+    assert parser_name == "schwab_eac_csv"
+    assert summary["open_lots_count"] == 1
+    assert summary["closed_lots_count"] == 1
+    assert summary["open_shares"] == pytest.approx(6.0)
+    assert summary["open_cost_basis_usd"] == pytest.approx(6.0 * 276.58, abs=0.02)
 
 
 def test_tlh_warns_on_position_level_loss_without_tax_lots(tmp_path: Path) -> None:
