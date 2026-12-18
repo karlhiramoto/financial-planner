@@ -546,7 +546,7 @@ def test_real_estate_summary_excludes_primary_residence_from_rental_noi(tmp_path
     rentals_by_id = {r["id"]: r for r in res["rentals"]}
     us_rental = rentals_by_id["demo_us_rental_1"]
     assert us_rental["cashflow_basis"] == "observed_statements"
-    assert us_rental["months_observed"] == 1
+    assert us_rental["months_observed"] == 3
     # Demo AppFolio month: rent 2150 - mgmt 172 - repairs 120 - tax/ins/hoa 475 = 1383/mo -> 16596/yr NOI
     assert us_rental["annual_noi_usd"] == pytest.approx(1383.0 * 12.0)
     assert us_rental["annual_debt_service_usd"] == pytest.approx(1080.0 * 12.0)

@@ -45,6 +45,7 @@ from .constants import (
 )
 from .db.repository import LedgerRepository
 from .demo_seed import ensure_demo_profile_defaults, is_demo_seed_current, seed_demo_data
+from .engines.net_worth import compute_net_worth_summary
 from .pending_auth import PendingAuthStore
 from .profile import (
     UserProfile,
@@ -389,17 +390,26 @@ class AppRuntime:
         """Switch active view to isolated `demo_ledger.db` without touching live data or OS Keyring."""
         demo_repo = self._demo_repo or LedgerRepository(self.data_dir / "demo_ledger.db")
         created_profile = self._demo_profile is None
+        existing_targets: list[dict[str, Any]] | None = None
         with demo_repo.immediate_transaction():
             needs_seed = reset or not is_demo_seed_current(demo_repo)
             demo_profile = UserProfile() if (created_profile or needs_seed or self._demo_profile is None) else self._demo_profile
             if needs_seed:
-                counts = seed_demo_data(demo_repo, demo_profile)
+                counts = seed_demo_data(demo_repo, None)
                 self.ensure_default_global_sources(demo_repo)
+                # Persist current-date snapshot immediately so --demo boot, switch_data_mode("demo"),
+                # and load_demo_data(reset=True) all leave demo_ledger.db in an identical state.
+                compute_net_worth_summary(demo_repo, persist_snapshot=True)
             else:
-                if created_profile:
-                    ensure_demo_profile_defaults(demo_profile)
                 self.ensure_default_global_sources(demo_repo)
+                if created_profile:
+                    existing_targets = demo_repo.list_allocation_targets()
                 counts = {"institutions": len(demo_repo.list_institutions())}
+        # Attach in-memory demo profile defaults strictly after SQLite commits
+        if needs_seed:
+            ensure_demo_profile_defaults(demo_profile)
+        elif created_profile:
+            ensure_demo_profile_defaults(demo_profile, existing_targets=existing_targets)
         if reset:
             self._demo_secrets = MemorySecretStore()
             self._pending_eb_auth.clear_mode(True)

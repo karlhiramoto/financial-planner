@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import date, timedelta
+from typing import Any
 
 from .db.repository import LedgerRepository, utc_now_iso
 from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
@@ -18,9 +19,12 @@ DEMO_FX_USD_PER_EUR = 1.14
 # Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG,
 # v3 explicit `source_category` on demo holdings,
 # v4 real-estate portals/ledger fixtures,
-# v5 split brokers_usd / retirement_usd on historical snapshots) so `activate_demo_mode(reset=False)` auto-refreshes older
-# `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 5
+# v5 split brokers_usd / retirement_usd on historical snapshots,
+# v6 anchored net-worth history + account_balance_history + property_valuations, correlated multi-factor
+# benchmarks through current month, full taxable tax-lot coverage + YTD realized/dividend/interest/tax fixtures,
+# richer spending/category-rules, consistent real-estate cashflows/ledger entries, and sync_runs) so
+# `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
+DEMO_SEED_VERSION = 6
 
 
 def _demo_allocation_targets() -> list[AllocationTargetConfig]:
@@ -35,8 +39,17 @@ def _demo_allocation_targets() -> list[AllocationTargetConfig]:
     ]
 
 
-def ensure_demo_profile_defaults(profile: UserProfile | None, *, synced_at: str | None = None) -> None:
-    """Attach fictional demo Google Drive folder and 6-sleeve target defaults to an in-memory demo profile."""
+def ensure_demo_profile_defaults(
+    profile: UserProfile | None,
+    *,
+    synced_at: str | None = None,
+    existing_targets: list[dict[str, Any]] | None = None,
+) -> None:
+    """Attach fictional demo Google Drive folder and target defaults to an in-memory demo profile.
+
+    When `existing_targets` (from an already-seeded `demo_ledger.db`) is non-empty, hydrate
+    `profile.allocation_targets` from it so user customizations in Demo Mode survive restarts.
+    """
     if profile is None:
         return
     if not profile.gdrive_folders:
@@ -49,7 +62,19 @@ def ensure_demo_profile_defaults(profile: UserProfile | None, *, synced_at: str 
                 last_synced_at=synced_at or utc_now_iso(),
             )
         )
-    profile.allocation_targets = _demo_allocation_targets()
+    if existing_targets:
+        profile.allocation_targets = [
+            AllocationTargetConfig(
+                category=str(t["category"]),
+                target_pct=float(t["target_pct"]),
+                drift_band_abs_pct=float(t.get("drift_band_abs_pct", 2.0)),
+                drift_band_rel_pct=float(t.get("drift_band_rel_pct", 20.0)),
+                preferred_ticker=t.get("preferred_ticker"),
+            )
+            for t in existing_targets
+        ]
+    else:
+        profile.allocation_targets = _demo_allocation_targets()
 
 
 def is_demo_seed_current(repo: LedgerRepository) -> bool:
@@ -74,6 +99,16 @@ def _quarter_dates_ending_before(ref: date, count: int = 23) -> list[str]:
     return [d.isoformat() for d in out]
 
 
+def _previous_months(ref: date, count: int = 3) -> list[str]:
+    """Return `count` consecutive YYYY-MM strings strictly preceding `ref`'s month, newest first."""
+    cursor = ref.replace(day=1)
+    out: list[str] = []
+    for _ in range(count):
+        cursor = (cursor - timedelta(days=1)).replace(day=1)
+        out.append(cursor.strftime("%Y-%m"))
+    return out
+
+
 def seed_demo_data(
     repo: LedgerRepository,
     profile: UserProfile | None = None,
@@ -83,7 +118,7 @@ def seed_demo_data(
     """Populate a clean, deterministic demo ledger (USD + EUR household) atomically."""
     now_iso = utc_now_iso()
     with repo.immediate_transaction():
-        counts = _seed_demo_data_locked(repo, profile, reference_date=reference_date, now_iso=now_iso)
+        counts = _seed_demo_data_locked(repo, reference_date=reference_date, now_iso=now_iso)
     # Attach fictional Drive folder defaults strictly after SQLite commits (and only on in-memory demo profile)
     ensure_demo_profile_defaults(profile, synced_at=now_iso)
     return counts
@@ -91,7 +126,6 @@ def seed_demo_data(
 
 def _seed_demo_data_locked(
     repo: LedgerRepository,
-    profile: UserProfile | None = None,
     *,
     reference_date: date | None = None,
     now_iso: str,
@@ -179,7 +213,7 @@ def _seed_demo_data_locked(
         repo.upsert_institution(inst)
 
     # 3. Fictional Accounts (11 accounts including an intentional dedup_group shadow pair)
-    accounts = [
+    accounts: list[dict[str, Any]] = [
         {"id": "demo_ibkr_taxable", "institution_id": "demo_ibkr", "name": "Demo Taxable Brokerage", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 4200.0, "balance_as_of": as_of_str},
         {"id": "demo_ibkr_roth", "institution_id": "demo_ibkr", "name": "Demo Roth IRA", "account_type": "roth_ira", "tax_bucket": "tax_free", "currency": "USD", "balance_local": 1500.0, "balance_as_of": as_of_str},
         {"id": "demo_schwab_ira", "institution_id": "demo_schwab", "name": "Demo Traditional IRA", "account_type": "traditional_ira", "tax_bucket": "tax_deferred", "currency": "USD", "balance_local": 2100.0, "balance_as_of": as_of_str},
@@ -210,12 +244,14 @@ def _seed_demo_data_locked(
         ("demo_schwab_equity", "ACME", "Acme Tech Corp (Demo Stock)", "Growth", "USD", 550, 145.0, 215.0, 0.0, 0.4, "US", "Technology"),
         ("demo_rh_taxable", "QQQ", "Invesco QQQ Trust", "Growth", "USD", 95, 390.0, 520.0, 20.0, 0.6, "US", "Technology"),
         ("demo_eu_pension", "IEUR", "Demo Euro Equity Index Fund", "European Equity", "EUR", 980, 51.0, 64.0, 15.0, 2.5, "EU", "Broad"),
-        ("demo_eu_pension", "AGGH", "Demo Euro Aggregate Bond Fund", "US Fixed Income", "EUR", 450, 48.0, 49.0, 10.0, 3.2, "EU", "Fixed Income"),
+        ("demo_eu_pension", "AGGH", "Demo Global Aggregate Bond Fund (EUR-Hedged)", "US Fixed Income", "EUR", 450, 48.0, 49.0, 10.0, 3.2, "EU", "Fixed Income"),
     ]
+    holdings_local_by_acct: dict[str, float] = {}
     for acc_id, ticker, name, cat, ccy, qty, cost, price, mer, dy, geo, sec in holdings:
         mv_local = qty * price
         mv_usd = mv_local if ccy == "USD" else mv_local * DEMO_FX_USD_PER_EUR
         mv_eur = mv_usd / DEMO_FX_USD_PER_EUR
+        holdings_local_by_acct[acc_id] = holdings_local_by_acct.get(acc_id, 0.0) + mv_local
         repo.upsert_holding(
             {
                 "account_id": acc_id,
@@ -240,14 +276,18 @@ def _seed_demo_data_locked(
             }
         )
 
-    # 5. Tax Lots (6 open lots including unrealized losses on VNQ & BND + short-term ACME lot)
+    # 5. Tax Lots (9 open lots covering 100% of taxable holdings, incl. unrealized losses on VNQ & BND + short-term ACME,
+    #    plus 1 closed YTD long-term lot for realized-gain visibility)
     demo_lots = [
         ("demo_ibkr_taxable", "VOO", (today - timedelta(days=1500)).isoformat(), 220, 88000.0),
         ("demo_ibkr_taxable", "VOO", (today - timedelta(days=800)).isoformat(), 200, 84200.0),
-        ("demo_ibkr_taxable", "VNQ", (today - timedelta(days=900)).isoformat(), 620, 59520.0),  # Unrealized loss (-$4,960)
-        ("demo_ibkr_taxable", "BND", (today - timedelta(days=1100)).isoformat(), 1100, 84150.0), # Unrealized loss (-$4,950)
+        ("demo_ibkr_taxable", "VEA", (today - timedelta(days=1050)).isoformat(), 1800, 88200.0),
+        ("demo_ibkr_taxable", "VGK", (today - timedelta(days=980)).isoformat(), 1250, 77500.0),
+        ("demo_ibkr_taxable", "VNQ", (today - timedelta(days=900)).isoformat(), 620, 59520.0),   # Unrealized loss (-$4,960)
+        ("demo_ibkr_taxable", "BND", (today - timedelta(days=1100)).isoformat(), 1100, 84150.0),  # Unrealized loss (-$4,950)
         ("demo_schwab_equity", "ACME", (today - timedelta(days=1200)).isoformat(), 300, 39000.0),
-        ("demo_schwab_equity", "ACME", (today - timedelta(days=100)).isoformat(), 250, 40750.0), # Short-term lot
+        ("demo_schwab_equity", "ACME", (today - timedelta(days=100)).isoformat(), 250, 40750.0),  # Short-term lot
+        ("demo_rh_taxable", "QQQ", (today - timedelta(days=740)).isoformat(), 95, 37050.0),
     ]
     for acc_id, ticker, acq, qty, basis in demo_lots:
         repo.insert_tax_lot(
@@ -264,7 +304,26 @@ def _seed_demo_data_locked(
             }
         )
 
-    # 6. Fictional Real Estate Portals, Properties & Mortgages
+    jan_1 = date(today.year, 1, 1)
+    ytd_event_date = (jan_1 + timedelta(days=min(40, (today - jan_1).days))).isoformat()
+    repo.insert_tax_lot(
+        {
+            "account_id": "demo_ibkr_taxable",
+            "normalized_ticker": "VOO",
+            "acquired_date": (today - timedelta(days=1350)).isoformat(),
+            "quantity": 15,
+            "cost_basis_local": 5700.0,
+            "currency": "USD",
+            "fx_rate_at_acquisition": 1.0,
+            "cost_basis_usd": 5700.0,
+            "is_open": False,
+            "disposed_date": ytd_event_date,
+            "proceeds_usd": 8150.0,  # +$2,450 YTD long-term realized gain
+            "source": "demo",
+        }
+    )
+
+    # 6. Fictional Real Estate Portals, Properties, Mortgages, Statements & Ledger Entries
     property_portals = [
         {
             "id": "demo_pm_appfolio",
@@ -306,7 +365,7 @@ def _seed_demo_data_locked(
     for portal in property_portals:
         repo.upsert_property_portal(portal)
 
-    properties = [
+    properties: list[dict[str, Any]] = [
         {
             "id": "demo_primary_home",
             "name": "Demo Primary Residence (Coast)",
@@ -323,6 +382,8 @@ def _seed_demo_data_locked(
             "annual_property_tax": 1200.0,
             "annual_insurance": 650.0,
             "monthly_hoa": 180.0,
+            "acquired_date": f"{today.year - 8}-06-15",
+            "purchase_price_local": 335000.0,
         },
         {
             "id": "demo_us_rental_1",
@@ -344,6 +405,8 @@ def _seed_demo_data_locked(
             "annual_property_tax": 3200.0,
             "annual_insurance": 1450.0,
             "monthly_hoa": 85.0,
+            "acquired_date": f"{today.year - 7}-09-01",
+            "purchase_price_local": 230000.0,
         },
         {
             "id": "demo_eu_rental_1",
@@ -361,20 +424,72 @@ def _seed_demo_data_locked(
             "annual_property_tax": 550.0,
             "annual_insurance": 320.0,
             "monthly_hoa": 95.0,
+            "acquired_date": f"{today.year - 9}-11-01",
+            "purchase_price_local": 152000.0,
         },
     ]
     for prop in properties:
         repo.upsert_property(prop)
 
-    mortgages = [
-        {"id": "demo_mtg_primary", "property_id": "demo_primary_home", "servicer": "Demo Euro Bank", "currency": "EUR", "principal_balance": 165000.0, "interest_rate_pct": 2.45, "monthly_pi": 920.0, "monthly_escrow": 0.0, "maturity_date": f"{today.year + 15}-06-01", "balance_as_of": as_of_str},
-        {"id": "demo_mtg_us1", "property_id": "demo_us_rental_1", "servicer": "Demo Loan Servicer", "portal_id": "demo_mtg_servicer", "loan_suffix": "...4821", "currency": "USD", "principal_balance": 172000.0, "interest_rate_pct": 4.25, "monthly_pi": 1080.0, "monthly_escrow": 390.0, "escrow_balance": 2850.0, "maturity_date": f"{today.year + 23}-09-01", "balance_as_of": as_of_str},
-        {"id": "demo_mtg_eu1", "property_id": "demo_eu_rental_1", "servicer": "Demo Euro Bank", "currency": "EUR", "principal_balance": 42000.0, "interest_rate_pct": 2.10, "monthly_pi": 540.0, "monthly_escrow": 0.0, "maturity_date": f"{today.year + 7}-11-01", "balance_as_of": as_of_str},
+    # Note: `demo_us_rental_1` pays tax/insurance/HOA via property manager, so `demo_mtg_us1` has no mortgage escrow.
+    mortgages: list[dict[str, Any]] = [
+        {
+            "id": "demo_mtg_primary",
+            "property_id": "demo_primary_home",
+            "servicer": "Demo Euro Bank",
+            "currency": "EUR",
+            "principal_balance": 165000.0,
+            "interest_rate_pct": 2.45,
+            "monthly_pi": 920.0,
+            "monthly_escrow": 0.0,
+            "escrow_includes_tax": False,
+            "escrow_includes_insurance": False,
+            "origination_date": f"{today.year - 8}-06-15",
+            "original_principal": 235000.0,
+            "maturity_date": f"{today.year + 15}-06-01",
+            "balance_as_of": as_of_str,
+        },
+        {
+            "id": "demo_mtg_us1",
+            "property_id": "demo_us_rental_1",
+            "servicer": "Demo Loan Servicer",
+            "portal_id": "demo_mtg_servicer",
+            "loan_suffix": "...4821",
+            "currency": "USD",
+            "principal_balance": 172000.0,
+            "interest_rate_pct": 4.25,
+            "monthly_pi": 1080.0,
+            "monthly_escrow": 0.0,
+            "escrow_balance": None,
+            "escrow_includes_tax": False,
+            "escrow_includes_insurance": False,
+            "origination_date": f"{today.year - 7}-09-01",
+            "original_principal": 205000.0,
+            "maturity_date": f"{today.year + 23}-09-01",
+            "balance_as_of": as_of_str,
+        },
+        {
+            "id": "demo_mtg_eu1",
+            "property_id": "demo_eu_rental_1",
+            "servicer": "Demo Euro Bank",
+            "currency": "EUR",
+            "principal_balance": 42000.0,
+            "interest_rate_pct": 2.10,
+            "monthly_pi": 540.0,
+            "monthly_escrow": 0.0,
+            "escrow_includes_tax": False,
+            "escrow_includes_insurance": False,
+            "origination_date": f"{today.year - 9}-11-01",
+            "original_principal": 92000.0,
+            "maturity_date": f"{today.year + 7}-11-01",
+            "balance_as_of": as_of_str,
+        },
     ]
     for mtg in mortgages:
         repo.upsert_mortgage(mtg)
 
-    prev_month = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    prev_months = _previous_months(today, count=3)  # [newest, -1m, -2m]
+    prev_month = prev_months[0]
     sample_doc_hash = hashlib.sha256(f"demo-appfolio-statement-{prev_month}".encode("utf-8")).hexdigest()
     doc_id = repo.record_ingested_document(
         {
@@ -388,35 +503,90 @@ def _seed_demo_data_locked(
             "modified_time": now_iso,
             "parser_used": "appfolio_pdf",
             "status": "parsed",
-            "extracted_summary_json": {"property_id": "demo_us_rental_1", "month": prev_month, "gross_rent": 2150.0, "net_cashflow": 510.0},
+            "extracted_summary_json": {
+                "property_id": "demo_us_rental_1",
+                "month": prev_month,
+                "gross_rent": 2150.0,
+                "net_cashflow": 303.0,
+            },
         }
     )
-    repo.upsert_property_cashflow(
-        {
-            "property_id": "demo_us_rental_1",
-            "month": prev_month,
-            "currency": "USD",
-            "gross_rent": 2150.0,
-            "management_fee": 172.0,
-            "repairs_maintenance": 120.0,
-            "taxes_insurance_hoa": 475.0,
-            "debt_service": 1080.0,
-            "owner_draw": 303.0,
-            "beginning_reserve": 500.0,
-            "ending_reserve": 500.0,
-            "checksum_verified": True,
-            "source": "appfolio_pdf",
-            "source_document_id": doc_id,
-        }
-    )
+    # 3 months of AppFolio owner statements averaging exactly $1,383/mo NOI ($16,596/yr)
+    monthly_repairs = [120.0, 85.0, 155.0]
+    for idx_m, ym in enumerate(prev_months):
+        rep = monthly_repairs[idx_m]
+        draw = round(2150.0 - 172.0 - rep - 475.0 - 1080.0, 2)
+        repo.upsert_property_cashflow(
+            {
+                "property_id": "demo_us_rental_1",
+                "month": ym,
+                "currency": "USD",
+                "gross_rent": 2150.0,
+                "management_fee": 172.0,
+                "repairs_maintenance": rep,
+                "taxes_insurance_hoa": 475.0,
+                "debt_service": 1080.0,
+                "owner_draw": draw,
+                "beginning_reserve": 500.0,
+                "ending_reserve": 500.0,
+                "checksum_verified": True,
+                "source": "appfolio_pdf",
+                "source_document_id": doc_id if idx_m == 0 else None,
+            }
+        )
 
-    # 7. Sample Transactions (90 days USD + EUR + paired internal FX transfer + recent IRA BND DRIP)
+    # 3 months of mortgage_payment ledger entries for demo_us_rental_1 (HOA/tax/ins are paid by PM on the AppFolio statement)
+    running_bal = 172000.0
+    for ym in prev_months:
+        interest_amt = round(running_bal * (0.0425 / 12.0), 2)
+        principal_amt = round(1080.0 - interest_amt, 2)
+        repo.upsert_property_ledger_entry(
+            {
+                "property_id": "demo_us_rental_1",
+                "mortgage_id": "demo_mtg_us1",
+                "entry_date": f"{ym}-01",
+                "period_month": ym,
+                "entry_type": "mortgage_payment",
+                "currency": "USD",
+                "amount_total": 1080.0,
+                "principal_amount": principal_amt,
+                "interest_amount": interest_amt,
+                "escrow_amount": 0.0,
+                "ending_balance": round(running_bal, 2),
+                "payee": "Demo Loan Servicer",
+                "description": f"Monthly P&I payment ({ym})",
+                "external_ref": f"demo_mtg_us1_{ym}",
+                "source": "demo",
+            }
+        )
+        running_bal = round(running_bal + principal_amt, 2)
+
+    # 7. Sample Transactions (90 days USD + EUR spending, recurring bills, uncategorized triage item,
+    #    paired internal FX transfer, YTD dividend/interest/tax, and recent IRA BND DRIP)
     for m_offset in range(3):
         tx_date = (today - timedelta(days=30 * m_offset + 5)).isoformat()
+        util_date = (today - timedelta(days=30 * m_offset + 8)).isoformat()
+        dining_date = (today - timedelta(days=30 * m_offset + 12)).isoformat()
+        health_date = (today - timedelta(days=30 * m_offset + 3)).isoformat()
         repo.upsert_transaction({"account_id": "demo_us_checking", "external_tx_id": f"demo_sal_{m_offset}", "booking_date": tx_date, "amount_local": 9500.0, "currency": "USD", "amount_usd": 9500.0, "amount_eur": round(9500.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Employer Payroll", "category": "Salary", "tx_type": "income", "source": "demo"})
         repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": f"demo_groc_{m_offset}", "booking_date": tx_date, "amount_local": -640.0, "currency": "EUR", "amount_usd": round(-640.0 * DEMO_FX_USD_PER_EUR, 2), "amount_eur": -640.0, "merchant": "Demo Supermarket", "category": "Groceries", "tx_type": "spend", "source": "demo"})
+        repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": f"demo_dine_{m_offset}", "booking_date": dining_date, "amount_local": -340.0, "currency": "EUR", "amount_usd": round(-340.0 * DEMO_FX_USD_PER_EUR, 2), "amount_eur": -340.0, "merchant": "Demo Bistro & Cafe", "category": "Dining", "tx_type": "spend", "source": "demo"})
+        repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": f"demo_util_{m_offset}", "booking_date": util_date, "amount_local": -185.0, "currency": "EUR", "amount_usd": round(-185.0 * DEMO_FX_USD_PER_EUR, 2), "amount_eur": -185.0, "merchant": "Demo City Utilities", "category": "Utilities", "tx_type": "spend", "is_recurring": True, "source": "demo"})
+        repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": f"demo_trans_{m_offset}", "booking_date": dining_date, "amount_local": -150.0, "currency": "EUR", "amount_usd": round(-150.0 * DEMO_FX_USD_PER_EUR, 2), "amount_eur": -150.0, "merchant": "Demo Regional Rail & Fuel", "category": "Transport", "tx_type": "spend", "source": "demo"})
         repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": f"demo_cloud_{m_offset}", "booking_date": tx_date, "amount_local": -49.0, "currency": "USD", "amount_usd": -49.0, "amount_eur": round(-49.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Cloud Hosting", "category": "Subscriptions", "tx_type": "spend", "is_recurring": True, "source": "demo"})
+        repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": f"demo_health_{m_offset}", "booking_date": health_date, "amount_local": -380.0, "currency": "USD", "amount_usd": -380.0, "amount_eur": round(-380.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Health Plan", "category": "Healthcare", "tx_type": "spend", "is_recurring": True, "source": "demo"})
+        repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": f"demo_shop_{m_offset}", "booking_date": util_date, "amount_local": -310.0, "currency": "USD", "amount_usd": -310.0, "amount_eur": round(-310.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Home & Gear", "category": "Shopping", "tx_type": "spend", "source": "demo"})
 
+    # One-off recent travel & uncategorized triage item
+    repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": "demo_travel_0", "booking_date": (today - timedelta(days=18)).isoformat(), "amount_local": -480.0, "currency": "USD", "amount_usd": -480.0, "amount_eur": round(-480.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Regional Airways", "category": "Travel", "tx_type": "spend", "source": "demo"})
+    repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": "demo_uncat_0", "booking_date": (today - timedelta(days=7)).isoformat(), "amount_local": -45.0, "currency": "EUR", "amount_usd": round(-45.0 * DEMO_FX_USD_PER_EUR, 2), "amount_eur": -45.0, "merchant": "Demo Neighborhood Co-op", "description": "COMPRA TARJ. DEMO NEIGHBORHOOD CO-OP", "category": "Uncategorized", "tx_type": "spend", "source": "demo"})
+
+    # YTD investment dividend, bank interest, and foreign withholding tax
+    repo.upsert_transaction({"account_id": "demo_ibkr_taxable", "external_tx_id": "demo_ytd_div_0", "booking_date": ytd_event_date, "amount_local": 620.0, "currency": "USD", "amount_usd": 620.0, "amount_eur": round(620.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "VOO Quarterly Dividend", "category": "Dividends", "tx_type": "dividend", "normalized_ticker": "VOO", "source": "demo"})
+    repo.upsert_transaction({"account_id": "demo_us_checking", "external_tx_id": "demo_ytd_int_0", "booking_date": ytd_event_date, "amount_local": 95.0, "currency": "USD", "amount_usd": 95.0, "amount_eur": round(95.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo US Bank Interest", "category": "Interest", "tx_type": "interest", "source": "demo"})
+    repo.upsert_transaction({"account_id": "demo_ibkr_taxable", "external_tx_id": "demo_ytd_tax_0", "booking_date": ytd_event_date, "amount_local": -45.0, "currency": "USD", "amount_usd": -45.0, "amount_eur": round(-45.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Foreign Dividend Tax Withheld", "category": "Taxes", "tx_type": "tax", "normalized_ticker": "VGK", "source": "demo"})
+
+    # Recent IRA BND DRIP (triggers cross-account wash-sale warning on taxable BND loss lot)
     repo.upsert_transaction(
         {
             "account_id": "demo_schwab_ira",
@@ -425,72 +595,205 @@ def _seed_demo_data_locked(
             "amount_local": -145.0,
             "currency": "USD",
             "amount_usd": -145.0,
+            "amount_eur": round(-145.0 / DEMO_FX_USD_PER_EUR, 2),
             "merchant": "BND Dividend Reinvestment",
             "description": "DRIP BUY BND",
             "category": "Investment",
             "tx_type": "buy",
+            "normalized_ticker": "BND",
+            "quantity": 2.0,
             "source": "demo",
         }
     )
 
     fx_out_date = (today - timedelta(days=15)).isoformat()
     fx_in_date = (today - timedelta(days=14)).isoformat()
-    repo.upsert_transaction({"account_id": "demo_us_checking", "external_tx_id": "demo_fx_out", "booking_date": fx_out_date, "amount_local": -2280.0, "currency": "USD", "amount_usd": -2280.0, "merchant": "FX Wire Out", "category": "Transfer", "tx_type": "fx_conversion", "is_internal_transfer": True, "source": "demo"})
+    repo.upsert_transaction({"account_id": "demo_us_checking", "external_tx_id": "demo_fx_out", "booking_date": fx_out_date, "amount_local": -2280.0, "currency": "USD", "amount_usd": -2280.0, "amount_eur": -2000.0, "merchant": "FX Wire Out", "category": "Transfer", "tx_type": "fx_conversion", "is_internal_transfer": True, "source": "demo"})
     repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": "demo_fx_in", "booking_date": fx_in_date, "amount_local": 2000.0, "currency": "EUR", "amount_usd": 2280.0, "amount_eur": 2000.0, "merchant": "FX Wire In", "category": "Transfer", "tx_type": "fx_conversion", "is_internal_transfer": True, "source": "demo"})
+    with repo.connect() as conn:
+        fx_rows = conn.execute(
+            "SELECT id, external_tx_id FROM transactions WHERE external_tx_id IN ('demo_fx_out', 'demo_fx_in')"
+        ).fetchall()
+        fx_ids = {str(r["external_tx_id"]): int(r["id"]) for r in fx_rows}
+        if "demo_fx_out" in fx_ids and "demo_fx_in" in fx_ids:
+            conn.execute("UPDATE transactions SET transfer_pair_tx_id = ? WHERE id = ?", (fx_ids["demo_fx_in"], fx_ids["demo_fx_out"]))
+            conn.execute("UPDATE transactions SET transfer_pair_tx_id = ? WHERE id = ?", (fx_ids["demo_fx_out"], fx_ids["demo_fx_in"]))
+
+    # Sample category rules (keeping Demo Supermarket without a rule so UI rule-creation workflows work cleanly)
+    repo.upsert_category_rule("Demo Cloud Hosting", "Subscriptions", tx_type="spend", priority=50)
+    repo.upsert_category_rule("Demo City Utilities", "Utilities", tx_type="spend", priority=50)
 
     # 8. Allocation Targets (explicit 6 demo sleeves matching the 14 demo holdings)
     targets = _demo_allocation_targets()
     repo.replace_allocation_targets([t.model_dump() for t in targets])
 
-    # 9. Historical Net Worth Snapshots (23 quarterly points)
-    base_brokers = 252000.0
-    base_retirement = 168000.0
-    base_cash = 52000.0
-    base_primary = 180000.0
-    base_rental = 135000.0
+    # 9. Historical Net Worth Snapshots, Account Balance History & Property Valuations (23 quarterly points)
+    # Anchored backwards from exact current seeded balances so Q23 -> today has no artificial cliff,
+    # while including a realistic ~14% mid-period market drawdown so Analyst volatility/Sharpe/Sortino/MDD are meaningful.
+    eq_factors = [
+        0.540, 0.578, 0.612, 0.654, 0.690, 0.642, 0.596, 0.625,
+        0.668, 0.702, 0.684, 0.736, 0.778, 0.805, 0.842, 0.818,
+        0.858, 0.892, 0.918, 0.902, 0.935, 0.958, 0.976,
+    ]
+    n_q = len(fx_series)  # 23
+    primary_accounts = [a for a in accounts if a.get("is_dedup_primary", True)]
+    broker_acct_types = {"taxable", "brokerage"}
+    retirement_acct_types = {"roth_ira", "traditional_ira", "401k", "eu_pension", "hsa"}
+
     for idx, (dt_str, fx_rate) in enumerate(fx_series):
-        growth = 1.0 + 0.042 * idx + (0.03 if idx % 3 == 0 else -0.015)
-        brokers = round(base_brokers * growth, 2)
-        retirement = round(base_retirement * growth, 2)
-        cash = round(base_cash + 1400.0 * idx, 2)
-        primary = round(base_primary + 4800.0 * idx, 2)
-        rental = round(base_rental + 6500.0 * idx, 2)
-        debt = round(430000.0 - 1500.0 * idx, 2)
-        total_usd = round(brokers + retirement + cash + primary + rental, 2)
+        t = idx / float(n_q)  # 0.0 .. ~0.957 (1.0 = today)
+        eq_f = eq_factors[idx]
+        cash_f = 0.70 + 0.285 * t
+        re_val_f = 0.81 + 0.18 * t
+        mtg_bal_f = 1.15 - 0.142 * t
+
+        brokers_usd = 0.0
+        retirement_usd = 0.0
+        cash_usd = 0.0
+        card_debt_usd = 0.0
+
+        for acc in primary_accounts:
+            acc_id = str(acc["id"])
+            acc_type = str(acc["account_type"])
+            ccy = str(acc["currency"])
+            cur_cash = float(acc["balance_local"])
+            cur_hold = holdings_local_by_acct.get(acc_id, 0.0)
+            to_usd = 1.0 if ccy == "USD" else fx_rate
+
+            if acc_type in broker_acct_types:
+                h_local = round(cur_hold * eq_f, 2)
+                c_local = round(cur_cash * cash_f, 2)
+                brokers_usd += (h_local + c_local) * to_usd
+            elif acc_type in retirement_acct_types:
+                h_local = round(cur_hold * eq_f, 2)
+                c_local = round(cur_cash * cash_f, 2)
+                retirement_usd += (h_local + c_local) * to_usd
+            elif acc_type == "credit_card":
+                h_local = 0.0
+                c_local = round(cur_cash * (0.90 + 0.10 * ((idx % 3) / 2.0)), 2)
+                cash_usd += c_local * to_usd
+                card_debt_usd += abs(c_local) * to_usd
+            else:
+                h_local = 0.0
+                c_local = round(cur_cash * cash_f, 2)
+                cash_usd += c_local * to_usd
+
+            repo.upsert_account_balance_history(
+                {
+                    "account_id": acc_id,
+                    "as_of_date": dt_str,
+                    "currency": ccy,
+                    "cash_balance_local": c_local,
+                    "holdings_value_local": h_local,
+                    "total_value_local": round(c_local + h_local, 2),
+                    "source": "demo",
+                }
+            )
+
+        primary_net_usd = 0.0
+        rental_net_usd = 0.0
+        mtg_debt_usd = 0.0
+        mtg_by_prop = {str(m["property_id"]): m for m in mortgages}
+        for prop in properties:
+            pid = str(prop["id"])
+            p_ccy = str(prop["currency"])
+            p_to_usd = 1.0 if p_ccy == "USD" else fx_rate
+            val_local = round(float(prop["estimated_value"]) * re_val_f, 2)
+            repo.upsert_property_valuation(
+                {
+                    "property_id": pid,
+                    "as_of_date": dt_str,
+                    "value_local": val_local,
+                    "currency": p_ccy,
+                    "source": "demo",
+                }
+            )
+            mtg_row = mtg_by_prop.get(pid)
+            bal_local = round(float(mtg_row["principal_balance"]) * mtg_bal_f, 2) if mtg_row else 0.0
+            mtg_debt_usd += bal_local * p_to_usd
+            net_usd = (val_local - bal_local) * p_to_usd
+            if prop["property_role"] == "primary_residence":
+                primary_net_usd += net_usd
+            else:
+                rental_net_usd += net_usd
+
+        brokers_usd = round(brokers_usd, 2)
+        retirement_usd = round(retirement_usd, 2)
+        cash_usd = round(cash_usd, 2)
+        primary_net_usd = round(primary_net_usd, 2)
+        rental_net_usd = round(rental_net_usd, 2)
+        debt_usd = round(card_debt_usd + mtg_debt_usd, 2)
+        total_usd = round(brokers_usd + retirement_usd + cash_usd + primary_net_usd + rental_net_usd, 2)
         total_eur = round(total_usd / fx_rate, 2)
         repo.upsert_net_worth_snapshot(
             {
                 "as_of_date": dt_str,
                 "fx_usd_per_eur": fx_rate,
-                "brokers_usd": brokers,
-                "retirement_usd": retirement,
-                "cash_usd": cash,
-                "primary_residence_net_usd": primary,
-                "rental_real_estate_net_usd": rental,
-                "total_debt_usd": debt,
+                "brokers_usd": brokers_usd,
+                "retirement_usd": retirement_usd,
+                "cash_usd": cash_usd,
+                "primary_residence_net_usd": primary_net_usd,
+                "rental_real_estate_net_usd": rental_net_usd,
+                "total_debt_usd": debt_usd,
                 "total_usd": total_usd,
                 "total_eur": total_eur,
                 "source": "demo",
             }
         )
 
-    # 10. Monthly Benchmark Series (72 months / 6 years covering all 23 quarterly snapshots)
-    # Compound sequentially month-by-month so realistic volatilities (~10-20% ann.) emerge!
-    bench_prices = {"^GSPC": 3300.0, "^NDX": 10200.0, "VT": 76.0, "VGK": 51.0, "AGG": 92.0}
-    bench_monthly_drift = {"^GSPC": 0.0085, "^NDX": 0.0110, "VT": 0.0072, "VGK": 0.0058, "AGG": 0.0022}
-    bench_monthly_vol = {"^GSPC": 0.032, "^NDX": 0.044, "VT": 0.028, "VGK": 0.030, "AGG": 0.011}
-    cycle_pattern = [0.7, 0.9, -0.8, 0.4, -1.1, 0.8, 0.6, -0.5, 0.3, -0.9, 1.0, 0.5]
+    # 10. Monthly Benchmark Series (73 months / 6 years covering all 23 quarterly snapshots through current month)
+    # Uses a shared macro market factor + per-benchmark idiosyncratic component so equity indices correlate
+    # realistically (~0.80-0.93) while bonds (AGG) maintain low/diversifying correlation, and aligns with the
+    # portfolio's mid-period drawdown.
+    bench_prices = {"^GSPC": 3300.0, "^NDX": 10200.0, "VT": 76.0, "VGK": 51.0, "AGG": 95.0}
+    bench_monthly_drift = {"^GSPC": 0.0018, "^NDX": 0.0032, "VT": 0.0012, "VGK": 0.0008, "AGG": 0.0018}
+    bench_beta_macro = {"^GSPC": 1.00, "^NDX": 1.32, "VT": 0.88, "VGK": 0.82, "AGG": -0.10}
+    bench_idio_scale = {"^GSPC": 0.006, "^NDX": 0.016, "VT": 0.009, "VGK": 0.015, "AGG": 0.012}
+    # 73-month macro shock series (includes a mid-period bear drawdown around months 15..23 and smaller dips)
+    macro_base = [
+        0.022, 0.018, 0.015, 0.024, 0.012, -0.008, 0.026, 0.019, 0.011, 0.020, 0.014, 0.018,
+        0.016, 0.010, 0.008, -0.032, -0.026, -0.035, -0.028, -0.022, -0.018, 0.012, 0.020, 0.015,
+        0.024, 0.018, 0.022, 0.014, 0.019, -0.012, -0.018, 0.006, 0.026, 0.022, 0.019, 0.025,
+        0.018, 0.014, 0.021, 0.011, 0.016, 0.008, 0.019, 0.015, 0.012, -0.015, -0.012, 0.008,
+        0.022, 0.018, 0.014, 0.019, 0.012, 0.016, 0.011, 0.014, 0.009, -0.014, -0.008, 0.012,
+        0.018, 0.015, 0.011, 0.016, 0.010, 0.014, 0.012, 0.009, 0.015, 0.011, 0.013, 0.010,
+        0.012,
+    ]
+    idio_patterns = {
+        "^GSPC": [0.3, -0.2, 0.4, -0.3, 0.2, -0.1, 0.5, -0.4, 0.1, -0.2, 0.3, -0.3],
+        "^NDX": [0.8, 0.5, -0.7, 0.6, -0.9, 0.4, -0.5, 0.9, -0.6, 0.7, -0.4, 0.3],
+        "VT": [-0.3, 0.4, 0.2, -0.5, 0.3, 0.6, -0.4, 0.2, 0.5, -0.3, -0.2, 0.4],
+        "VGK": [-0.6, 0.8, 0.5, -0.7, 0.9, 0.3, -0.8, -0.4, 0.7, -0.5, 0.6, -0.2],
+        "AGG": [0.5, -0.6, 0.4, 0.7, -0.5, -0.8, 0.6, 0.3, -0.7, 0.8, -0.4, 0.2],
+    }
     start_year = today.year - 6
     start_month = today.month
-    for m in range(72):
+    for m in range(73):
         yr = start_year + (start_month - 1 + m) // 12
         mo = (start_month - 1 + m) % 12 + 1
-        d_str = f"{yr:04d}-{mo:02d}-01"
-        shock = cycle_pattern[m % len(cycle_pattern)]
+        d_str = as_of_str if m == 72 else f"{yr:04d}-{mo:02d}-01"
+        macro_ret = macro_base[m]
         for sym in bench_prices:
-            monthly_ret = bench_monthly_drift[sym] + shock * bench_monthly_vol[sym]
+            idio = idio_patterns[sym][m % 12] * bench_idio_scale[sym]
+            monthly_ret = bench_monthly_drift[sym] + bench_beta_macro[sym] * macro_ret + idio
             bench_prices[sym] = round(bench_prices[sym] * (1.0 + monthly_ret), 2)
             repo.upsert_benchmark_price(sym, d_str, bench_prices[sym], "USD", "demo")
+
+    # 11. Sample Sync Run record so Connections operational history is non-empty
+    repo.record_sync_run(
+        started_at=now_iso,
+        finished_at=now_iso,
+        scope_type="country",
+        scope_value="GLOBAL",
+        detected_ip_country="US",
+        status="ok",
+        summary={
+            "institutions_synced": len(institutions),
+            "accounts_updated": len(accounts),
+            "holdings_updated": len(holdings),
+            "source": "demo_seed",
+        },
+    )
 
     repo.set_user_version(DEMO_SEED_VERSION)
 
@@ -498,7 +801,7 @@ def _seed_demo_data_locked(
         "institutions": len(institutions),
         "accounts": len(accounts),
         "holdings": len(holdings),
-        "tax_lots": len(demo_lots),
+        "tax_lots": len(demo_lots) + 1,
         "properties": len(properties),
         "snapshots": len(fx_series),
     }

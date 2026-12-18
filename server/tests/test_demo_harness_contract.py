@@ -1190,8 +1190,8 @@ async def test_harness_asgi_reset_isolation_extras_and_offline_vpn_stubs() -> No
                 for r in rules
             )
             uncat_summary = spending_state["spending"]["uncategorized_summary"]
-            assert uncat_summary["tx_count"] == 3
-            assert uncat_summary["group_count"] == 2
+            assert uncat_summary["tx_count"] == 4
+            assert uncat_summary["group_count"] == 3
             group_names = [g["display_name"] for g in spending_state["spending"]["uncategorized_groups"]]
             assert "Demo Artisan Workshop" in group_names
             assert "Demo Bizum Friend Split" in group_names
