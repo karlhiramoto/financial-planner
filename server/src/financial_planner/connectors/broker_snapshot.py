@@ -238,15 +238,23 @@ def persist_broker_snapshot(
                         conn=c,
                     )
 
-            # Refresh open tax lots for accounts that supplied lot-level data (avoid duplicate inserts on re-sync)
+            # Refresh open tax lots for accounts that supplied lot-level data (avoid duplicate inserts on re-sync
+            # and prevent cross-source double-counting across IBKR Flex API / Flex XML / Activity CSV imports)
             lot_rows = parsed.get("tax_lots") or []
             if lot_rows:
+                ibkr_lot_sources = ("ibkr_flex", "ibkr_flex_file", "ibkr_activity_csv")
                 lot_acct_ids = {_resolve_acct(str(lot["account_external_id"])) for lot in lot_rows}
                 for acc_id in lot_acct_ids:
-                    c.execute(
-                        "DELETE FROM tax_lots WHERE account_id = ? AND source = ? AND is_open = 1",
-                        (acc_id, source_tag),
-                    )
+                    if source_tag in ibkr_lot_sources:
+                        c.execute(
+                            "DELETE FROM tax_lots WHERE account_id = ? AND source IN (?, ?, ?) AND is_open = 1",
+                            (acc_id, *ibkr_lot_sources),
+                        )
+                    else:
+                        c.execute(
+                            "DELETE FROM tax_lots WHERE account_id = ? AND source = ? AND is_open = 1",
+                            (acc_id, source_tag),
+                        )
                 for lot in lot_rows:
                     acc_id = _resolve_acct(str(lot["account_external_id"]))
                     ccy = str(lot.get("currency") or "USD").upper()

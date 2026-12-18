@@ -119,10 +119,11 @@ def test_ibkr_activity_csv_parses_lot_rows_and_cost_price_fallback(tmp_path: Pat
                 "Account Information,Data,Account,U8880001",
                 "Account Information,Data,Account Type,Individual",
                 "Account Information,Data,Base Currency,USD",
-                "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Cost Price,Cost Basis,Close Price,Value,Open Date/Time",
-                "Open Positions,Data,Summary,Stocks,USD,BND,100,75.00,,70.00,7000.00,",
-                'Open Positions,Data,Lot,Stocks,USD,BND,60,74.00,4440.00,70.00,4200.00,"2025-03-10, 09:30:00"',
-                'Open Positions,Data,Lot,Stocks,USD,BND,40,76.50,,70.00,2800.00,"2026-08-15, 09:30:00"',
+                "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Cost Price,Cost Basis,Close Price,Value,Open Date/Time",
+                "Open Positions,Data,Summary,Stocks,USD,BND,100,1,,,70.00,7000.00,",
+                'Open Positions,Data,Lot,Stocks,USD,BND,60,1,74.00,4440.00,70.00,4200.00,"2025-03-10, 09:30:00"',
+                'Open Positions,Data,Lot,Stocks,USD,BND,40,1,76.50,,70.00,2800.00,"2026-08-15, 09:30:00"',
+                "Open Positions,Data,Summary,Equity and Index Options,USD,OPT:TEST261218C00100000,2,100,3.50,,4.00,800.00,",
             ]
         ),
         encoding="utf-8",
@@ -138,9 +139,34 @@ def test_ibkr_activity_csv_parses_lot_rows_and_cost_price_fallback(tmp_path: Pat
     assert len(lots) == 2
     assert sorted(lot["cost_basis_local"] for lot in lots) == [3060.0, 4440.0]
     assert sorted(lot["acquired_date"] for lot in lots) == ["2025-03-10", "2026-08-15"]
-    holdings = repo.list_latest_holdings(primary_only=True)
-    assert len(holdings) == 1
-    assert holdings[0]["cost_basis_local"] == pytest.approx(7500.0)
+    holdings = {h["normalized_ticker"]: h for h in repo.list_latest_holdings(primary_only=True)}
+    # Summary row had blank Cost Basis and blank Cost Price, so 7500.0 can only come from lot rollup
+    assert holdings["BND"]["cost_basis_local"] == pytest.approx(7500.0)
+    # Option Summary row had Cost Price=3.50, Qty=2, Mult=100 -> 700.0 (not 7.0)
+    assert holdings["OPT:TEST261218C00100000"]["cost_basis_local"] == pytest.approx(700.0)
+
+    # Importing an IBKR Flex XML snapshot for the same account must replace ibkr_activity_csv open lots (no double-counting)
+    from financial_planner.connectors.broker_snapshot import persist_broker_snapshot
+
+    flex_xml = """
+    <FlexQueryResponse>
+      <FlexStatements>
+        <FlexStatement accountId="U8880001" toDate="20261217">
+          <AccountInformation accountId="U8880001" acctAlias="Demo" accountType="Individual" currency="USD" />
+          <OpenPositions>
+            <OpenPosition levelOfDetail="LOT" symbol="BND" description="VANGUARD TOTAL BOND" assetCategory="STK"
+                          currency="USD" position="100" costBasisMoney="7500" markPrice="70" positionValue="7000"
+                          openDateTime="20250310;093000" fxRateToBase="1" />
+          </OpenPositions>
+        </FlexStatement>
+      </FlexStatements>
+    </FlexQueryResponse>
+    """
+    flex_parsed = parse_ibkr_flex_xml(flex_xml)
+    persist_broker_snapshot(repo, inst_id="statement_imports", source_tag="ibkr_flex", parsed=flex_parsed)
+    lots_after = repo.list_open_tax_lots(primary_only=True)
+    assert len(lots_after) == 1
+    assert lots_after[0]["source"] == "ibkr_flex"
 
 
 def test_schwab_eac_pdf_parses_deposits_sales_and_tlh(
@@ -181,9 +207,15 @@ def test_schwab_eac_pdf_parses_deposits_sales_and_tlh(
                 "2026-09-14",
                 "Sale RS71811 07/25/26 -- $320.00 $0.00 (10.0000) $345.00 $3,450.00",
                 "13:09:21",
+            ]
+        ),
+        # Continuation page WITHOUT repeated "Stock Transaction Summary:" header
+        "\n".join(
+            [
                 "2026-07-29",
                 "Deposit RS71811 07/25/26 -- $320.00 $0.00 10.0000 -- --",
                 "06:53:03",
+                "Page4of5",
             ]
         ),
         "\n".join(
@@ -203,17 +235,61 @@ def test_schwab_eac_pdf_parses_deposits_sales_and_tlh(
 
     monkeypatch.setattr(pdfplumber, "open", lambda _p: _FakePdfDoc(pages))
 
+    # A Plaid aggregator named Schwab must NOT claim schwab_equity_awards
+    repo.upsert_institution(
+        {
+            "id": "plaid_schwab",
+            "name": "Charles Schwab (Plaid)",
+            "connector_type": "plaid",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "enabled": True,
+        }
+    )
+
     doc_id = _seed_doc(repo, pdf_path.name, ".pdf")
     with repo.connect() as conn:
         res = dispatch_statement_parser(pdf_path, repo, document_id=doc_id, conn=conn)
     assert res is not None
     parser_name, summary = res
     assert parser_name == "schwab_eac_pdf"
+    assert summary["institution_id"] == "statement_imports"
     assert summary["open_lots_count"] == 1
     assert summary["closed_lots_count"] == 1
     assert summary["open_shares"] == pytest.approx(15.0)
     assert summary["open_cost_basis_usd"] == pytest.approx(5100.0)
     assert summary["holding_basis_updated"] is True
+
+    # First-import cash balance must be persisted (not blocked by today's balance_as_of)
+    eac_acct = repo.get_account("schwab_equity_awards")
+    assert eac_acct is not None
+    assert eac_acct["balance_local"] == pytest.approx(100.0)
+    assert eac_acct["balance_as_of"] == "2026-09-30"
+
+    # Two-leg RSU vest: verify matching external deposit contribution leg exists for TWR
+    txs = [t for t in repo.list_transactions() if t["account_id"] == "schwab_equity_awards"]
+    vest_contribs = [t for t in txs if str(t.get("external_tx_id") or "").startswith("schwab_eac_vest_contrib_")]
+    assert len(vest_contribs) == 2
+    assert sorted(t["amount_local"] for t in vest_contribs) == [3200.0, 5100.0]
+
+    # Importing a CSV with the same 2026-09-15 -$3,449.50 Journal under a different description must dedup (not double-count)
+    same_journal_csv = tmp_path / "EquityAwardsCenter_Transactions_20260930.csv"
+    same_journal_csv.write_text(
+        '"Transaction Details for Equity Awards Center account as of 09/30/2026"\n'
+        '"Date","Action","Symbol","Description","Quantity","Fees & Commissions","Disbursement Election","Amount"\n'
+        '"09/15/2026","Journal","ACME","Journal To Account ...458","","","","-$3449.50"\n',
+        encoding="utf-8",
+    )
+    doc_id_csv = _seed_doc(repo, same_journal_csv.name, ".csv")
+    with repo.connect() as conn:
+        csv_res = parse_schwab_eac_csv(same_journal_csv, repo, document_id=doc_id_csv, conn=conn)
+    assert csv_res is not None
+    assert csv_res[1]["cash_events_ingested"] == 1
+    withdrawals = [
+        t for t in repo.list_transactions()
+        if t["account_id"] == "schwab_equity_awards" and t["tx_type"] == "withdrawal"
+    ]
+    assert len(withdrawals) == 1
 
     # Re-importing a duplicate copy of the exact same PDF must stay 100% idempotent
     dup_path = tmp_path / "Account Statement_2026-09-30 (1).PDF"

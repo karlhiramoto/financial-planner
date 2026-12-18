@@ -26,7 +26,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from ...db.repository import LedgerRepository, utc_now_iso
+from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ...util.dates import ISO_DATE_RE
 from ..asset_classification import infer_asset_category
@@ -125,28 +125,37 @@ def _resolve_schwab_eac_account(
     repo: LedgerRepository,
     conn: sqlite3.Connection,
 ) -> tuple[str, str]:
-    """Resolve active `(account_id, institution_id)` for Schwab Equity Award Center without creating duplicates."""
+    """Resolve `(account_id, institution_id)` for Schwab Equity Award Center without creating duplicates.
+
+    Checks both active and inactive rows so a previously deactivated account is reactivated in-place
+    without wiping its stored balance, and attaches newly created accounts only to non-aggregator
+    Schwab institutions (locking `institution_locked = 1`) or `statement_imports`.
+    """
     existing = conn.execute(
         """
-        SELECT id, institution_id
+        SELECT id, institution_id, active
         FROM accounts
-        WHERE active = 1
-          AND (
-              id = 'schwab_equity_awards'
-              OR (LOWER(name) LIKE '%equity award%' AND LOWER(institution_id) LIKE '%schwab%')
-          )
-        ORDER BY CASE WHEN id = 'schwab_equity_awards' THEN 0 ELSE 1 END, id
+        WHERE id = 'schwab_equity_awards'
+           OR (LOWER(name) LIKE '%equity award%' AND LOWER(institution_id) LIKE '%schwab%')
+        ORDER BY active DESC, CASE WHEN id = 'schwab_equity_awards' THEN 0 ELSE 1 END, id
         LIMIT 1
         """
     ).fetchone()
     if existing is not None:
-        return str(existing["id"]), str(existing["institution_id"])
+        acc_id = str(existing["id"])
+        inst_id = str(existing["institution_id"])
+        if not existing["active"]:
+            repo.prepare_account_reactivation(conn, acc_id)
+            conn.execute("UPDATE accounts SET active = 1 WHERE id = ?", (acc_id,))
+        return acc_id, inst_id
 
     inst_row = conn.execute(
         """
         SELECT id
         FROM institutions
-        WHERE enabled = 1 AND (LOWER(id) = 'schwab' OR LOWER(name) LIKE '%schwab%' OR connector_type IN ('schwab_api', 'schwab_mcp'))
+        WHERE enabled = 1
+          AND connector_type IN ('browser_fallback', 'schwab_api', 'schwab_mcp')
+          AND (LOWER(id) = 'schwab' OR LOWER(name) LIKE '%schwab%' OR connector_type IN ('schwab_api', 'schwab_mcp'))
         ORDER BY CASE WHEN LOWER(id) = 'schwab' THEN 0 ELSE 1 END, id
         LIMIT 1
         """
@@ -179,7 +188,9 @@ def _resolve_schwab_eac_account(
             "tax_bucket": "taxable",
             "currency": "USD",
             "balance_local": 0.0,
-            "balance_as_of": utc_now_iso()[:10],
+            "balance_as_of": None,
+            "institution_locked": inst_id != "statement_imports",
+            "origin_institution_id": "statement_imports" if inst_id != "statement_imports" else None,
         },
         conn=conn,
     )
@@ -560,6 +571,31 @@ def _persist_eac_bundle(
             },
             conn=conn,
         )
+        # Paired external contribution leg for RSU vests so TWR/XIRR treats newly vested FMV
+        # as an external inflow rather than inflated market return (mirrors troweprice_csv two-leg pattern)
+        if kind == "deposit" and abs(amt_local) > 1e-9:
+            contrib_usd = abs(amt_local)
+            contrib_eur = round(contrib_usd / fx_usd_per_eur, 2) if fx_usd_per_eur > 0 else contrib_usd
+            repo.upsert_transaction(
+                {
+                    "account_id": account_id,
+                    "external_tx_id": f"schwab_eac_vest_contrib_{digest}",
+                    "booking_date": tx_date,
+                    "amount_local": contrib_usd,
+                    "currency": "USD",
+                    "amount_usd": contrib_usd,
+                    "amount_eur": contrib_eur,
+                    "merchant": ev_ticker,
+                    "description": f"RSU Vest Contribution {grant_id} ({ev_ticker})",
+                    "category": "Transfer",
+                    "tx_type": "deposit",
+                    "normalized_ticker": None,
+                    "quantity": None,
+                    "source": profile,
+                    "source_document_id": document_id,
+                },
+                conn=conn,
+            )
         lot_txs_ingested += 1
 
     # 3. Persist deduplicated cash transactions (dividends, fees, journals)
@@ -572,7 +608,8 @@ def _persist_eac_bundle(
         tx_type = str(cev["tx_type"])
         cat = str(cev["category"])
         cev_ticker = normalize_ticker_for_yahoo(str(cev.get("ticker") or ticker).strip().upper())
-        sig = f"{account_id}:{tx_date}:{tx_type}:{amt_local:.2f}:{desc.lower()}"
+        # Key strictly on format-independent fields (no free-text description) so PDF + CSV dedup identically
+        sig = f"{account_id}:{tx_date}:{tx_type}:{amt_local:.2f}"
         occ = seen_cash_occ.get(sig, 0)
         seen_cash_occ[sig] = occ + 1
         digest = hashlib.sha256(f"{sig}:{occ}".encode()).hexdigest()[:24]
@@ -734,12 +771,14 @@ def parse_schwab_eac_pdf(
                     section = ""
 
     # Parse Stock Transaction Summary & Cash Transaction Summary across all pages
+    # (keep `mode` across continuation pages that omit the repeated section header)
     lot_events: list[dict[str, Any]] = []
     cash_events: list[dict[str, Any]] = []
+    mode = ""
+    pending_date: str | None = None
     for p_text in page_texts:
         lines = p_text.splitlines()
-        mode = ""
-        pending_date: str | None = None
+        pending_date = None
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -750,6 +789,10 @@ def parse_schwab_eac_pdf(
                 continue
             if re.search(r"^Cash\s*Transaction\s*Summary", stripped, re.IGNORECASE):
                 mode = "cash_tx"
+                pending_date = None
+                continue
+            if re.search(r"^(?:Terms\s+and\s+Conditions|Account\s*Summary\s*:)", stripped, re.IGNORECASE):
+                mode = ""
                 pending_date = None
                 continue
             if stripped.startswith("©") or re.match(r"^Page\s*\d+\s*of\s*\d+$", stripped, re.IGNORECASE):

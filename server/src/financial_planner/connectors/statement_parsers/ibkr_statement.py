@@ -306,7 +306,10 @@ def parse_ibkr_activity_csv(
             if abs(cost_basis) < 1e-9:
                 cost_px = parse_number(vals.get("Cost Price") or vals.get("Open Price") or "") or 0.0
                 if abs(cost_px) > 1e-9:
-                    cost_basis = cost_px * qty
+                    mult = parse_number(vals.get("Mult") or "") or 1.0
+                    if abs(mult) < 1e-9:
+                        mult = 1.0
+                    cost_basis = cost_px * qty * mult
             if discriminator == "lot":
                 if qty <= 0.0:
                     continue
