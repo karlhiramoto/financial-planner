@@ -9,6 +9,7 @@ from typing import Any
 from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from .appfolio_pdf import parse_appfolio_owner_pdf
+from .bankofamerica_csv import parse_bankofamerica_csv
 from .broker_csv_ofx import parse_broker_or_bank_csv, parse_ofx_qfx_statement
 from .clicktrade_xlsx import parse_clicktrade_xlsx
 from .guideline import parse_guideline_csv, parse_guideline_statement_pdf
@@ -330,6 +331,15 @@ def dispatch_statement_parser(
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             )
+        if hint in {"bankofamerica", "bankofamerica_csv", "bofa", "bofa_csv"}:
+            return parse_bankofamerica_csv(
+                path,
+                repo,
+                document_id=document_id,
+                default_account_id=default_account_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
         if hint == "auto":
             for re_csv_fn in (
                 lambda: parse_ibkr_activity_csv(
@@ -343,6 +353,14 @@ def dispatch_statement_parser(
                     path,
                     repo,
                     document_id=document_id,
+                    fx_usd_per_eur=fx_usd_per_eur,
+                    conn=conn,
+                ),
+                lambda: parse_bankofamerica_csv(
+                    path,
+                    repo,
+                    document_id=document_id,
+                    default_account_id=default_account_id,
                     fx_usd_per_eur=fx_usd_per_eur,
                     conn=conn,
                 ),
