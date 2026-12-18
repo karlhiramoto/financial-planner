@@ -935,6 +935,40 @@ async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path
     assert de_row is not None and de_row["country_group"] == "DE"
     await mcp.call_tool("app_delete_institution", {"institution_id": "demo_de_bank"})
 
+    # Verify legacy EU VPN pre-flight fallback works even when default profile omits EU from country_groups
+    from financial_planner.connectors.base import IpCountryChecker, SyncOrchestrator
+    from financial_planner.profile import UserProfile, resolve_expected_ip_countries
+
+    default_profile = UserProfile()
+    assert "EU" not in default_profile.country_groups
+    assert "ES" in resolve_expected_ip_countries(default_profile.country_groups, "EU")
+
+    class _StaticIpChecker(IpCountryChecker):
+        def __init__(self, country: str) -> None:
+            super().__init__()
+            self._country = country
+
+        async def detect_country(self) -> str | None:
+            return self._country
+
+    runtime.repo.upsert_institution(
+        {
+            "id": "legacy_eu_vpn_check",
+            "name": "Legacy EU VPN Check",
+            "connector_type": "enable_banking",
+            "country_group": "EU",
+            "require_vpn_match": True,
+            "enabled": True,
+        }
+    )
+    orch_es = SyncOrchestrator(runtime.repo, default_profile, ip_checker=_StaticIpChecker("ES"))
+    res_es = await orch_es.run_sync(country="EU", force=True)
+    assert all(r["status"] != "vpn_mismatch" for r in res_es["results"])
+    orch_us = SyncOrchestrator(runtime.repo, default_profile, ip_checker=_StaticIpChecker("US"))
+    res_us = await orch_us.run_sync(country="EU", force=True)
+    assert any(r["institution_id"] == "legacy_eu_vpn_check" and r["status"] == "vpn_mismatch" for r in res_us["results"])
+    await mcp.call_tool("app_delete_institution", {"institution_id": "legacy_eu_vpn_check"})
+
     # Seed a legacy EU row directly in SQLite to test S5 (EU must NOT be passed to Enable Banking as country code)
     # and verify mode="create" rejects duplicates (S8), mode="update" preserves legacy EU and merges server config (S7)
     runtime.repo.upsert_institution(

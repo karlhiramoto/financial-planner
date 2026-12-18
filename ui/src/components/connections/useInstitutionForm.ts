@@ -74,6 +74,7 @@ export function useInstitutionForm({
   const [instName, setInstName] = useState('');
   const [instConnector, setInstConnector] = useState('ibkr_flex');
   const [instCountrySelect, setInstCountrySelect] = useState('US');
+  const instCountrySelectRef = useRef('US');
   const [instCustomCountry, setInstCustomCountry] = useState('');
   const [instInitialCountry, setInstInitialCountry] = useState('');
   const [countryError, setCountryError] = useState<string | null>(null);
@@ -114,6 +115,7 @@ export function useInstitutionForm({
     setInstId('');
     setInstName('');
     setInstConnector('ibkr_flex');
+    instCountrySelectRef.current = 'US';
     setInstCountrySelect('US');
     setInstCustomCountry('');
     setInstInitialCountry('');
@@ -156,6 +158,21 @@ export function useInstitutionForm({
     instFormSeqRef.current += 1;
     editingInstIdRef.current = null;
     setEditingInstId(null);
+    setInstInitialCountry('');
+    setCountryError(null);
+    const curSelect = instCountrySelectRef.current;
+    if (curSelect !== 'US' && curSelect !== 'ES' && curSelect !== 'GLOBAL' && curSelect !== OTHER_COUNTRY_OPTION) {
+      if (isValidIsoCountryCode(curSelect)) {
+        instCountrySelectRef.current = OTHER_COUNTRY_OPTION;
+        setInstCountrySelect(OTHER_COUNTRY_OPTION);
+        setInstCustomCountry(curSelect);
+      } else {
+        instCountrySelectRef.current = 'US';
+        setInstCountrySelect('US');
+        setInstCustomCountry('');
+        setInstVpn(true);
+      }
+    }
     setInstEnableSessionId('');
     setShowEnableSessionId(false);
   }, []);
@@ -178,6 +195,7 @@ export function useInstitutionForm({
   );
 
   const handleCountryChange = useCallback((nextCountry: string) => {
+    instCountrySelectRef.current = nextCountry;
     setInstCountrySelect(nextCountry);
     setCountryError(null);
     if (nextCountry !== OTHER_COUNTRY_OPTION) {
@@ -241,10 +259,12 @@ export function useInstitutionForm({
       setInstConnector(inst.connector_type);
       setInstInitialCountry(normalizedCountry);
       setCountryError(null);
-      if (presets.includes(normalizedCountry) || normalizedCountry === 'EU') {
+      if (presets.includes(normalizedCountry) || !isValidIsoCountryCode(normalizedCountry)) {
+        instCountrySelectRef.current = normalizedCountry;
         setInstCountrySelect(normalizedCountry);
         setInstCustomCountry('');
       } else {
+        instCountrySelectRef.current = OTHER_COUNTRY_OPTION;
         setInstCountrySelect(OTHER_COUNTRY_OPTION);
         setInstCustomCountry(normalizedCountry);
       }
@@ -285,11 +305,15 @@ export function useInstitutionForm({
   const handleAddInstitution = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingInstRef.current || modeSwitchingRef?.current || !instId.trim() || !instName.trim()) return;
-    if (instCountrySelect === OTHER_COUNTRY_OPTION && !isValidIsoCountryCode(instCountry)) {
+    const isEditing = editingInstIdRef.current !== null;
+    if (
+      instCountrySelect === OTHER_COUNTRY_OPTION &&
+      !isValidIsoCountryCode(instCountry) &&
+      !(isEditing && instCountry === instInitialCountry)
+    ) {
       setCountryError('Enter a valid 2-letter ISO country code (e.g. DE, FR, GB).');
       return;
     }
-    const isEditing = editingInstIdRef.current !== null;
     const formSeq = instFormSeqRef.current;
     const startMode = dataModeRef.current;
     const saveSeq = ++saveSeqRef.current;

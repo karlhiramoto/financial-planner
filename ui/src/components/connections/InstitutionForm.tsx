@@ -7,7 +7,7 @@
  */
 import React, { useId } from 'react';
 import { CheckCircle2, ExternalLink, Eye, EyeOff, Info, KeyRound, Plus, X } from 'lucide-react';
-import { getIsoCountryName } from '../../lib/isoCountries';
+import { getIsoCountryName, isValidIsoCountryCode } from '../../lib/isoCountries';
 import type { ConnectionsPayload } from '../../types';
 import {
   CONNECTOR_TYPE_OPTIONS,
@@ -98,7 +98,11 @@ export function InstitutionForm({
   } = form;
 
   const presetCountryOptions = getPresetCountryOptions(connections.country_groups);
-  const showLegacyEuOption = editingInstId !== null && instInitialCountry === 'EU';
+  const showLegacyCountryOption =
+    editingInstId !== null &&
+    Boolean(instInitialCountry) &&
+    !presetCountryOptions.includes(instInitialCountry) &&
+    !isValidIsoCountryCode(instInitialCountry);
   const customCountryName =
     instCountrySelect === OTHER_COUNTRY_OPTION ? getIsoCountryName(instCustomCountry) : null;
 
@@ -184,7 +188,9 @@ export function InstitutionForm({
               Country: {code}
             </option>
           ))}
-          {showLegacyEuOption && <option value="EU">Country: EU (Legacy)</option>}
+          {showLegacyCountryOption && (
+            <option value={instInitialCountry}>Country: {instInitialCountry} (Legacy)</option>
+          )}
           <option value={OTHER_COUNTRY_OPTION}>Other (2-letter ISO code)…</option>
         </select>
         {instCountrySelect === OTHER_COUNTRY_OPTION && (

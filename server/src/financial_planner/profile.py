@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -100,6 +101,25 @@ class PlanningAssumptions(BaseModel):
     social_security_annual_usd: float = Field(default=28000.0, ge=0.0)
     eu_pension_age: int = Field(default=65, ge=55, le=75)
     eu_pension_annual_eur: float = Field(default=14000.0, ge=0.0)
+
+
+LEGACY_EU_EXPECTED_IP_COUNTRIES: tuple[str, ...] = ("ES", "DE", "FR", "NL", "IE", "PT", "IT")
+
+
+def resolve_expected_ip_countries(
+    country_groups: Mapping[str, CountryGroupConfig],
+    country_group: str,
+) -> list[str]:
+    """Resolve allowed outbound IP ISO codes for a country_group, preserving legacy EU fallback."""
+    cg = country_group.strip().upper()
+    if not cg or cg == "GLOBAL":
+        return []
+    group_cfg = country_groups.get(cg)
+    if group_cfg is not None:
+        return [c.upper() for c in group_cfg.expected_ip_countries]
+    if cg == "EU":
+        return list(LEGACY_EU_EXPECTED_IP_COUNTRIES)
+    return [cg]
 
 
 def _default_country_groups() -> dict[str, CountryGroupConfig]:

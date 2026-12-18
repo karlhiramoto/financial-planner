@@ -26,6 +26,7 @@ from ..engines.tax_planner import (
     analyze_tax_loss_harvesting as compute_tax_loss_harvesting,
     simulate_tax_plan as compute_tax_plan_simulation,
 )
+from ..profile import resolve_expected_ip_countries
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from ..util.currency import resolve_display_currency
@@ -129,8 +130,7 @@ def register(ctx: ToolContext) -> None:
                     for inst in ibkr_insts:
                         if pinned_profile.ip_preflight_enabled and not skip_vpn_check and inst.get("require_vpn_match"):
                             cg = str(inst.get("country_group") or "US").upper()
-                            group_cfg = pinned_profile.country_groups.get(cg)
-                            expected = [c.upper() for c in (group_cfg.expected_ip_countries if group_cfg else [cg])]
+                            expected = resolve_expected_ip_countries(pinned_profile.country_groups, cg)
                             if expected and detected_country not in expected:
                                 msg = (
                                     f"VPN pre-flight blocked IBKR Flex backfill for '{inst['name']}': detected IP "
