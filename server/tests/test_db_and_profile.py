@@ -441,13 +441,21 @@ def test_demo_seed_v6_history_continuity_rebuild_consistency_and_restart_preserv
     assert 0.95 <= (q23["retirement_usd"] / today_snap["retirement_usd"]) <= 1.02
     assert q23["total_debt_usd"] >= today_snap["total_debt_usd"]
 
-    # 2. rebuild_net_worth_history produces smooth curve with zero fake crash
+    # 2. rebuild_net_worth_history produces a smooth full-range curve (2020-01 .. today) with zero
+    #    pre-Q0 coverage cliff and zero mortgage-debt sawtooth between demo quarters and reconstructed months
     rb = rebuild_net_worth_history(repo)
     assert rb["status"] == "ok"
     rebuilt_snaps = repo.list_net_worth_snapshots()
-    recent_reconstructed = [s for s in rebuilt_snaps if s["source"] == "reconstructed" and s["as_of_date"] > q23["as_of_date"]]
-    for s in recent_reconstructed:
-        assert s["total_usd"] >= q23["total_usd"] * 0.90
+    assert len(rebuilt_snaps) >= 24
+    for s in rebuilt_snaps:
+        assert s["brokers_usd"] > 0.0
+        assert s["retirement_usd"] > 0.0
+        assert s["cash_usd"] > 0.0
+    for prev_s, cur_s in zip(rebuilt_snaps, rebuilt_snaps[1:], strict=False):
+        tot_jump_pct = abs(cur_s["total_usd"] - prev_s["total_usd"]) / max(prev_s["total_usd"], 1.0) * 100.0
+        debt_jump_pct = abs(cur_s["total_debt_usd"] - prev_s["total_debt_usd"]) / max(prev_s["total_debt_usd"], 1.0) * 100.0
+        assert tot_jump_pct < 8.0, f"Unexpected Net Worth jump {tot_jump_pct:.2f}% from {prev_s['as_of_date']} to {cur_s['as_of_date']}"
+        assert debt_jump_pct < 8.0, f"Unexpected debt sawtooth {debt_jump_pct:.2f}% from {prev_s['as_of_date']} to {cur_s['as_of_date']}"
 
     # 3. Benchmarks cover through today and are not 1.00-correlated clones
     gspc_rows = repo.list_benchmark_prices("^GSPC")

@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from .db.repository import LedgerRepository, utc_now_iso
+from .engines.real_estate import reconstruct_mortgage_balance_history
 from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
 from .util.dates import utc_today
 
@@ -630,6 +631,8 @@ def _seed_demo_data_locked(
     # 9. Historical Net Worth Snapshots, Account Balance History & Property Valuations (23 quarterly points)
     # Anchored backwards from exact current seeded balances so Q23 -> today has no artificial cliff,
     # while including a realistic ~14% mid-period market drawdown so Analyst volatility/Sharpe/Sortino/MDD are meaningful.
+    # Mortgage balances use `reconstruct_mortgage_balance_history` (the exact same reverse-amortization engine
+    # used by `rebuild_net_worth_history`) so seeded quarters and reconstructed months agree with zero sawtooth.
     eq_factors = [
         0.540, 0.578, 0.612, 0.654, 0.690, 0.642, 0.596, 0.625,
         0.668, 0.702, 0.684, 0.736, 0.778, 0.805, 0.842, 0.818,
@@ -639,13 +642,98 @@ def _seed_demo_data_locked(
     primary_accounts = [a for a in accounts if a.get("is_dedup_primary", True)]
     broker_acct_types = {"taxable", "brokerage"}
     retirement_acct_types = {"roth_ira", "traditional_ira", "401k", "eu_pension", "hsa"}
+    mtg_by_prop = {str(m["property_id"]): m for m in mortgages}
+    q_months = [dt_str[:7] for dt_str, _ in fx_series]
+    all_ledger_entries = repo.list_property_ledger_entries()
+    mtg_hist_by_prop: dict[str, dict[str, float]] = {}
+    for prop in properties:
+        pid = str(prop["id"])
+        mtg_row = mtg_by_prop.get(pid)
+        if mtg_row is None:
+            continue
+        mid = str(mtg_row["id"])
+        m_les = [
+            e
+            for e in all_ledger_entries
+            if str(e.get("property_id") or "") == pid
+            and (str(e.get("mortgage_id") or "") == mid or not str(e.get("mortgage_id") or ""))
+        ]
+        acq_raw = str(prop.get("acquired_date") or "").strip()[:7] or None
+        m_hist, _, _ = reconstruct_mortgage_balance_history(
+            mtg_row,
+            m_les,
+            months=q_months,
+            property_start_month=acq_raw,
+            is_sole_mortgage=True,
+        )
+        mtg_hist_by_prop[pid] = m_hist
+
+    # Seed quarterly checkpoints from 2019-12-31 up to (strictly before) Q0 for FX, account_balance_history,
+    # and property_valuations so every consecutive gap is <= ~92 days (< MAX_INTERPOLATION_GAP_DAYS = 400)
+    # and `rebuild_net_worth_history(start_date="2020-01-01")` has 100% account + property coverage from
+    # its very first month (2020-01-31) regardless of what year `today` is.
+    pre_q_dates: list[str] = []
+    if q_dates[0] > "2019-12-31":
+        q0_dt = date.fromisoformat(q_dates[0])
+        yr_cursor = 2019
+        while yr_cursor <= q0_dt.year:
+            for mo, day in ((3, 31), (6, 30), (9, 30), (12, 31)):
+                cand = date(yr_cursor, mo, day)
+                if cand >= date(2019, 12, 31) and cand < q0_dt:
+                    pre_q_dates.append(cand.isoformat())
+            yr_cursor += 1
+    if pre_q_dates:
+        n_pre = len(pre_q_dates)
+        for p_idx, pre_dt in enumerate(pre_q_dates):
+            # Smoothly ramp from pre-2020 baseline up to Q0's starting factors (eq=0.54, cash=0.70, re=0.81, fx=1.17)
+            frac = p_idx / float(n_pre)
+            pre_fx = round(1.12 + (fx_pattern[0] - 1.12) * frac, 4)
+            pre_eq_f = 0.46 + (eq_factors[0] - 0.46) * frac
+            pre_cash_f = 0.64 + (0.70 - 0.64) * frac
+            pre_re_f = 0.77 + (0.81 - 0.77) * frac
+            repo.upsert_fx_rate(pre_dt, "EUR", "USD", pre_fx, "demo")
+            for acc in primary_accounts:
+                acc_id = str(acc["id"])
+                acc_type = str(acc["account_type"])
+                ccy = str(acc["currency"])
+                cur_cash = float(acc["balance_local"])
+                cur_hold = holdings_local_by_acct.get(acc_id, 0.0)
+                if acc_type in broker_acct_types or acc_type in retirement_acct_types:
+                    h_local = round(cur_hold * pre_eq_f, 2)
+                    c_local = round(cur_cash * pre_cash_f, 2)
+                elif acc_type == "credit_card":
+                    h_local = 0.0
+                    c_local = round(cur_cash * 0.90, 2)
+                else:
+                    h_local = 0.0
+                    c_local = round(cur_cash * pre_cash_f, 2)
+                repo.upsert_account_balance_history(
+                    {
+                        "account_id": acc_id,
+                        "as_of_date": pre_dt,
+                        "currency": ccy,
+                        "cash_balance_local": c_local,
+                        "holdings_value_local": h_local,
+                        "total_value_local": round(c_local + h_local, 2),
+                        "source": "demo",
+                    }
+                )
+            for prop in properties:
+                repo.upsert_property_valuation(
+                    {
+                        "property_id": str(prop["id"]),
+                        "as_of_date": pre_dt,
+                        "value_local": round(float(prop["estimated_value"]) * pre_re_f, 2),
+                        "currency": str(prop["currency"]),
+                        "source": "demo",
+                    }
+                )
 
     for idx, (dt_str, fx_rate) in enumerate(fx_series):
         t = idx / float(n_q)  # 0.0 .. ~0.957 (1.0 = today)
         eq_f = eq_factors[idx]
         cash_f = 0.70 + 0.285 * t
         re_val_f = 0.81 + 0.18 * t
-        mtg_bal_f = 1.15 - 0.142 * t
 
         brokers_usd = 0.0
         retirement_usd = 0.0
@@ -693,7 +781,7 @@ def _seed_demo_data_locked(
         primary_net_usd = 0.0
         rental_net_usd = 0.0
         mtg_debt_usd = 0.0
-        mtg_by_prop = {str(m["property_id"]): m for m in mortgages}
+        ym = dt_str[:7]
         for prop in properties:
             pid = str(prop["id"])
             p_ccy = str(prop["currency"])
@@ -709,7 +797,13 @@ def _seed_demo_data_locked(
                 }
             )
             mtg_row = mtg_by_prop.get(pid)
-            bal_local = round(float(mtg_row["principal_balance"]) * mtg_bal_f, 2) if mtg_row else 0.0
+            if mtg_row is not None:
+                bal_local = round(
+                    float(mtg_hist_by_prop.get(pid, {}).get(ym, mtg_row["principal_balance"])),
+                    2,
+                )
+            else:
+                bal_local = 0.0
             mtg_debt_usd += bal_local * p_to_usd
             net_usd = (val_local - bal_local) * p_to_usd
             if prop["property_role"] == "primary_residence":
