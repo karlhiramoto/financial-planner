@@ -65,6 +65,30 @@ FORBIDDEN_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".
 
 
 def _iter_repo_files() -> list[Path]:
+    """Enumerate git-tracked files (excluding build/cache dirs), falling back to rglob outside git."""
+    if (REPO_ROOT / ".git").exists():
+        git_bin = shutil.which("git")
+        if git_bin:
+            res = subprocess.run(
+                [git_bin, "-C", str(REPO_ROOT), "ls-files", "-z"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            if res.returncode == 0:
+                tracked: list[Path] = []
+                for entry in res.stdout.split("\0"):
+                    if not entry:
+                        continue
+                    rel_parts = Path(entry).parts
+                    if any(part in EXCLUDED_DIRS for part in rel_parts):
+                        continue
+                    full = REPO_ROOT / entry
+                    if full.is_file():
+                        tracked.append(full)
+                return tracked
+
     files: list[Path] = []
     for path in REPO_ROOT.rglob("*"):
         rel_parts = path.relative_to(REPO_ROOT).parts
@@ -160,3 +184,25 @@ def test_forbidden_patterns_catch_synthetic_leaks_and_allow_placeholders() -> No
     for clean in clean_samples:
         for label, pat in FORBIDDEN_PATTERNS:
             assert not pat.search(clean), f"Pattern '{label}' false-positived on clean placeholder: {clean}"
+
+
+def test_iter_repo_files_only_scans_git_tracked_files() -> None:
+    """Zero-leak scanner must enumerate `git ls-files` so gitignored local exports never fail developer pytest."""
+    if not (REPO_ROOT / ".git").exists():
+        return
+    git_bin = shutil.which("git")
+    if not git_bin:
+        pytest.skip("git executable not available on PATH")
+    res = subprocess.run(
+        [git_bin, "-C", str(REPO_ROOT), "ls-files", "-z"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert res.returncode == 0
+    tracked_set = {(REPO_ROOT / entry).resolve() for entry in res.stdout.split("\0") if entry}
+    scanned = _iter_repo_files()
+    assert scanned, "Expected tracked repository files to be scanned"
+    for p in scanned:
+        assert p.resolve() in tracked_set, f"Untracked/gitignored path should not be scanned: {p}"

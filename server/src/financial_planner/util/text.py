@@ -13,7 +13,10 @@ LONG_DIGITS_RE = re.compile(r"\b\d{6,}\b")
 """Runs of 6+ digits treated as account-like identifiers in connector error messages."""
 
 SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-SSN_SPACED_RE = re.compile(r"\b\d{3} \d{2} \d{4}\b")
+SSN_LABELED_SPACED_RE = re.compile(
+    r"(?i)\b((?:ssn|social[ \t]+security(?:[ \t]+(?:number|no\.?|#))?|tax[ \t]+id(?:[ \t]+(?:number|no\.?|#))?)"
+    r"(?:[ \t]{0,4}[:\-][ \t]{0,4}|[ \t]{1,4}))(\d{3} \d{2} \d{4})(?!\.\d)\b"
+)
 EIN_RE = re.compile(r"\b\d{2}-\d{7}\b")
 ES_DNI_NIE_RE = re.compile(r"\b(?:[XYZ]-?\d{7}|\d{8})-?[A-HJ-NP-TV-Z]\b", re.IGNORECASE)
 CARD_NUMBER_RE = re.compile(r"\b(?:\d{4}[- \t]){3}\d{4}\b|\b\d{4}[- \t]\d{6}[- \t]\d{5}\b")

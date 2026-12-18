@@ -40,8 +40,8 @@ from ..util.text import EIN_RE as _EIN_RE
 from ..util.text import EMAIL_RE as _EMAIL_RE
 from ..util.text import ES_DNI_NIE_RE as _ES_DNI_NIE_RE
 from ..util.text import PII_LONG_DIGITS_RE as _LONG_DIGIT_RE
+from ..util.text import SSN_LABELED_SPACED_RE as _SSN_LABELED_SPACED_RE
 from ..util.text import SSN_RE as _SSN_RE
-from ..util.text import SSN_SPACED_RE as _SSN_SPACED_RE
 from ..util.text import sha256_file
 from .base import redact_secrets
 from .market_data import normalize_ticker_for_yahoo
@@ -71,7 +71,24 @@ _LABELED_ACCT_RE = re.compile(
 )
 _EXPLICIT_ID_PREFIX_RE = re.compile(r"(?i)\b(?:number|no\.?|#|id|routing|iban|ssn|tin|dni|nie|nif|tax[ \t]+id)\b")
 _OS_HOME_PATH_RE = re.compile(r"(?:[A-Za-z]:[/\\]Users[/\\]|/Users/|/home/)[A-Za-z0-9._-]+", re.IGNORECASE)
+_MAX_PRE_REDACT_ERROR_CHARS = 32_768
 _MAX_SANITIZED_ERROR_CHARS = 2000
+
+
+def _passes_luhn(digits: str) -> bool:
+    """Return True when an all-digit ASCII card candidate satisfies the Luhn checksum."""
+    if not (digits.isascii() and digits.isdigit()) or len(digits) not in {15, 16}:
+        return False
+    total = 0
+    parity = len(digits) % 2
+    for idx, ch in enumerate(digits):
+        d = ord(ch) - 48
+        if idx % 2 == parity:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
 
 
 def _validate_source_url(raw_url: Any) -> str | None:
@@ -98,7 +115,7 @@ def _redact_sensitive_preview(text: str) -> str:
     if not text:
         return ""
     out = _SSN_RE.sub("[REDACTED-SSN]", text)
-    out = _SSN_SPACED_RE.sub("[REDACTED-SSN]", out)
+    out = _SSN_LABELED_SPACED_RE.sub(r"\1[REDACTED-SSN]", out)
     out = _EIN_RE.sub("[REDACTED-TIN]", out)
     out = _ES_DNI_NIE_RE.sub("[REDACTED-ID]", out)
     out = _EMAIL_RE.sub("[REDACTED-EMAIL]", out)
@@ -110,7 +127,13 @@ def _redact_sensitive_preview(text: str) -> str:
         return match.group(0)
 
     def _mask_card(match: re.Match[str]) -> str:
-        digits = re.sub(r"\D", "", match.group(0))
+        raw_match = match.group(0)
+        groups = re.split(r"[- \t]+", raw_match)
+        if len(groups) == 4 and all(len(g) == 4 and 1900 <= int(g) <= 2099 for g in groups):
+            return raw_match
+        digits = "".join(groups)
+        if not _passes_luhn(digits):
+            return raw_match
         return f"****{digits[-4:]}"
 
     out = _IBAN_RE.sub(_mask_iban, out)
@@ -140,10 +163,13 @@ def _sanitize_ingestion_error(exc: Exception) -> str:
         raw = f"{type(exc).__name__}: {exc.strerror or type(exc).__name__}"
     else:
         raw = f"{type(exc).__name__}: {exc}"
-    bounded = raw[:_MAX_SANITIZED_ERROR_CHARS]
-    scrubbed = redact_secrets(bounded) or bounded
+    # Redact on a generous window BEFORE truncating to final display length so a secret
+    # spanning the 2000-char boundary never loses its closing quote and leaks unredacted.
+    pre_bounded = raw[:_MAX_PRE_REDACT_ERROR_CHARS]
+    scrubbed = redact_secrets(pre_bounded) or pre_bounded
     scrubbed = _OS_HOME_PATH_RE.sub("[REDACTED-PATH]", scrubbed)
-    return _redact_sensitive_preview(scrubbed)
+    scrubbed = _redact_sensitive_preview(scrubbed)
+    return scrubbed[:_MAX_SANITIZED_ERROR_CHARS]
 
 
 def _format_byte_limit(limit_bytes: int) -> str:

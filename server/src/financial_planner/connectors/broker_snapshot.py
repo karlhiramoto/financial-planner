@@ -29,6 +29,9 @@ def is_stale_statement_date(as_of_date: str) -> bool:
     return bool(as_of_date) and as_of_date[:10] < cutoff.isoformat()
 
 
+_BROKER_NAME_ACCT_NUM_RE = re.compile(r"(?i)\b(?:[a-z]{1,3}-?)?\d(?:[\d-]{3,})\d\b")
+
+
 def mask_broker_account_label(external_id: str) -> str:
     """Return a masked display label (`...last4`) when `external_id` contains 5+ digits."""
     ext = str(external_id or "").strip()
@@ -36,6 +39,26 @@ def mask_broker_account_label(external_id: str) -> str:
     if len(digits) >= 5:
         return f"...{''.join(digits[-4:])}"
     return ext
+
+
+def mask_broker_account_name(raw_name: str, external_id: str, broker_prefix: str) -> str:
+    """Mask any 5+ digit account number (including letter-prefixed or dashed forms) in a broker display name."""
+    cleaned_name = str(raw_name or "").strip()
+    masked_ext = mask_broker_account_label(external_id)
+    if not cleaned_name:
+        return f"{broker_prefix} {masked_ext}"
+
+    def _mask_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        digits = re.sub(r"\D", "", token)
+        if len(digits) >= 5:
+            return f"...{digits[-4:]}"
+        return token
+
+    scrubbed = _BROKER_NAME_ACCT_NUM_RE.sub(_mask_token, cleaned_name)
+    if scrubbed == masked_ext and masked_ext.startswith("..."):
+        return f"{broker_prefix} {masked_ext}"
+    return scrubbed
 
 
 def resolve_broker_account_id(
@@ -47,21 +70,23 @@ def resolve_broker_account_id(
 ) -> str:
     """Resolve a deterministic, PII-free local account ID while preserving legacy rows on upgrade."""
     ext = str(external_id).strip()
-    legacy_id = f"{inst_id}_{ext}".lower().replace(" ", "_")
+    norm_ext = ext.lower()
+    legacy_id = f"{inst_id}_{norm_ext}".lower().replace(" ", "_")
     needs_hash = len(re.findall(r"\d", ext)) >= 5
-    hashed_id = f"{inst_id}_bh_{stable_id(inst_id, ext, length=12)}" if needs_hash else legacy_id
+    hashed_id = f"{inst_id.lower()}_bh_{stable_id(inst_id.lower(), norm_ext, length=12)}" if needs_hash else legacy_id
 
     def _find_existing(c: Any) -> str | None:
         # Prefer this institution's own deterministic IDs (hashed or legacy) before falling back
-        # to `(institution_id, external_id)` so a reassigned account from another institution cannot
-        # hijack this institution's own row.
+        # to `(institution_id, LOWER(TRIM(external_id)))` so a reassigned account from another
+        # institution cannot hijack this institution's own row.
         if needs_hash and repo.get_account(hashed_id, conn=c) is not None:
             return hashed_id
         if repo.get_account(legacy_id, conn=c) is not None:
             return legacy_id
         row = c.execute(
-            "SELECT id FROM accounts WHERE institution_id = ? AND external_id = ? ORDER BY active DESC, id ASC LIMIT 1",
-            (inst_id, ext),
+            "SELECT id FROM accounts WHERE institution_id = ? AND LOWER(TRIM(external_id)) = ? "
+            "ORDER BY active DESC, id ASC LIMIT 1",
+            (inst_id, norm_ext),
         ).fetchone()
         if row is not None and row["id"]:
             return str(row["id"])
@@ -116,7 +141,7 @@ def persist_broker_snapshot(
         for acc in parsed.get("accounts", []):
             ext = str(acc["external_id"]).strip()
             local_id = resolve_broker_account_id(repo, inst_id=inst_id, external_id=ext, conn=c)
-            ext_to_id[ext] = local_id
+            ext_to_id[ext.lower()] = local_id
             as_of_d = acc.get("balance_as_of") or today_iso
             synced_acct_dates[local_id] = as_of_d
             if acc.get("_cash_warning"):
@@ -152,10 +177,11 @@ def persist_broker_snapshot(
 
         def _resolve_acct(ext_id: str) -> str:
             clean_ext = str(ext_id).strip()
-            if clean_ext in ext_to_id:
-                return ext_to_id[clean_ext]
+            ext_key = clean_ext.lower()
+            if ext_key in ext_to_id:
+                return ext_to_id[ext_key]
             fallback = resolve_broker_account_id(repo, inst_id=inst_id, external_id=clean_ext, conn=c)
-            ext_to_id[clean_ext] = fallback
+            ext_to_id[ext_key] = fallback
             today_d = utc_now_iso()[:10]
             synced_acct_dates[fallback] = today_d
             if not (historical_only and repo.get_account(fallback, conn=c) is not None):

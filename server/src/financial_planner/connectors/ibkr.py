@@ -31,7 +31,7 @@ from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endp
 from .broker_mcp import ReadOnlyBrokerMcpConnector
 from .broker_snapshot import (
     extract_list as _extract_list,
-    mask_broker_account_label as _mask_broker_account_label,
+    mask_broker_account_name as _mask_broker_account_name,
     persist_broker_snapshot as _persist_broker_snapshot,
 )
 from .market_data import normalize_ticker_for_yahoo
@@ -820,13 +820,7 @@ def normalize_generic_broker_mcp_payload(
             if row.get("cash_balance") is not None
             else row.get("cash", balance_by_acct.get(ext_id, 0.0))
         )
-        masked_ext = _mask_broker_account_label(ext_id)
-        if raw_name and masked_ext != ext_id and ext_id in raw_name:
-            safe_name = raw_name.replace(ext_id, masked_ext)
-            if safe_name == masked_ext:
-                safe_name = f"{broker_prefix} {masked_ext}"
-        else:
-            safe_name = raw_name or f"{broker_prefix} {masked_ext}"
+        safe_name = _mask_broker_account_name(raw_name, ext_id, broker_prefix)
         accounts.append(
             {
                 "external_id": ext_id,

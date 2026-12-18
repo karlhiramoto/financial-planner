@@ -187,19 +187,82 @@ def test_generic_broker_mcp_masks_account_number_in_default_and_echoed_names() -
             {"account_id": "U99887766", "cash_balance": 100.0, "currency": "USD"},
             {"account_id": "U11223344", "name": "U11223344", "cash_balance": 50.0, "currency": "USD"},
             {"account_id": "U55667788", "name": "Individual U55667788", "cash_balance": 25.0, "currency": "USD"},
+            {"account_id": "U55667788", "name": "Individual 55667788", "cash_balance": 10.0, "currency": "USD"},
+            {"account_id": "U55667788", "name": "Individual u55667788", "cash_balance": 10.0, "currency": "USD"},
+            {"account_id": "U55667788", "name": "Account 1234-5678", "cash_balance": 10.0, "currency": "USD"},
+            {"account_id": "DU1234567", "name": "Individual DU1234567", "cash_balance": 10.0, "currency": "USD"},
+            {"account_id": "DF7654321", "name": "DF7654321", "cash_balance": 10.0, "currency": "USD"},
+            {"account_id": "U55667788", "name": "401(k) Plan", "cash_balance": 10.0, "currency": "USD"},
         ],
         raw_positions=[],
         raw_balances=[],
         raw_transactions=[],
     )
-    assert len(parsed["accounts"]) == 3
+    assert len(parsed["accounts"]) == 9
     names = [a["name"] for a in parsed["accounts"]]
     assert names[0] == "IBKR ...7766"
     assert names[1] == "IBKR ...3344"
     assert names[2] == "Individual ...7788"
-    for raw in ("U99887766", "U11223344", "U55667788"):
+    assert names[3] == "Individual ...7788"
+    assert names[4] == "Individual ...7788"
+    assert names[5] == "Account ...5678"
+    assert names[6] == "Individual ...4567"
+    assert names[7] == "IBKR ...4321"
+    assert names[8] == "401(k) Plan"
+    for raw in ("U99887766", "U11223344", "U55667788", "55667788", "1234-5678", "DU1234567", "DF7654321"):
         assert all(raw not in n for n in names)
     assert mask_broker_account_label("rh_primary") == "rh_primary"
+
+
+def test_persist_broker_snapshot_merges_case_variant_external_ids(tmp_path: Path) -> None:
+    """Case variants (`U9876543` vs `u9876543`) must resolve to a single hashed broker account."""
+    repo = _make_repo(tmp_path)
+    repo.upsert_institution(
+        {"id": "ibkr_case", "name": "IBKR Case", "connector_type": "ibkr_flex", "country_group": "US", "enabled": True}
+    )
+    assert resolve_broker_account_id(repo, inst_id="ibkr_case", external_id="U9876543") == resolve_broker_account_id(
+        repo, inst_id="ibkr_case", external_id="u9876543"
+    )
+    res = persist_broker_snapshot(
+        repo,
+        inst_id="ibkr_case",
+        source_tag="ibkr_flex",
+        parsed={
+            "accounts": [
+                {
+                    "external_id": "U9876543",
+                    "name": "IBKR (...6543)",
+                    "account_type": "taxable",
+                    "tax_bucket": "taxable",
+                    "currency": "USD",
+                    "balance_local": 500.0,
+                    "balance_as_of": "2026-12-18",
+                }
+            ],
+            "holdings": [
+                {
+                    "account_external_id": "u9876543",
+                    "ticker": "VOO",
+                    "normalized_ticker": "VOO",
+                    "name": "Vanguard S&P 500 ETF",
+                    "quantity": 2.0,
+                    "cost_basis_local": 1000.0,
+                    "market_price_local": 550.0,
+                    "market_value_local": 1100.0,
+                    "currency": "USD",
+                    "as_of_date": "2026-12-18",
+                }
+            ],
+            "tax_lots": [],
+            "transactions": [],
+        },
+    )
+    assert res.status == "ok"
+    accounts = repo.list_accounts(active_only=False)
+    assert len(accounts) == 1
+    holdings = repo.list_latest_holdings()
+    assert len(holdings) == 1
+    assert holdings[0]["account_id"] == accounts[0]["id"]
 
 
 def test_resolve_broker_account_id_prefers_own_deterministic_id_over_reassigned_row(tmp_path: Path) -> None:
@@ -289,13 +352,14 @@ def test_ibkr_statement_should_use_historical_only_recognizes_hashed_account(tmp
     [
         ("Taxpayer SSN: 123-45-6789", "123-45-6789", "[REDACTED-SSN]"),
         ("Taxpayer SSN: 123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
+        ("Social Security Number 123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
         ("DNI titular: 12345678Z", "12345678Z", "[REDACTED-ID]"),
         ("DNI lowercase: 12345678z", "12345678z", "[REDACTED-ID]"),
         ("NIE titular: X1234567L", "X1234567L", "[REDACTED-ID]"),
         ("NIE lowercase: x1234567l", "x1234567l", "[REDACTED-ID]"),
         ("NIF: Y-7654321-T", "Y-7654321-T", "[REDACTED-ID]"),
-        ("Card Number: 4111-2222-3333-4444", "4111-2222-3333", "****4444"),
-        ("Visa 4111 2222 3333 4444 ending", "4111 2222 3333", "****4444"),
+        ("Card Number: 4111-1111-1111-1111", "4111-1111-1111", "****1111"),
+        ("Visa 4111 1111 1111 1111 ending", "4111 1111 1111", "****1111"),
         ("Amex 3782 822463 10005 charged", "3782 822463", "****0005"),
         ("Contact: alice.demo@example.org for billing", "alice.demo@example.org", "[REDACTED-EMAIL]"),
         ("IBAN ES91 2100 0418 4502 0005 1332", "2100 0418", "[REDACTED-IBAN]"),
@@ -307,10 +371,13 @@ def test_redact_sensitive_preview_scrubs_pii(raw_text: str, forbidden_fragment: 
     assert expected_marker in redacted
 
 
-def test_redact_sensitive_preview_preserves_dates_amounts_tickers_cards_and_multiline_years() -> None:
+def test_redact_sensitive_preview_preserves_dates_amounts_tickers_cards_and_table_rows() -> None:
     sample = (
         "Statement Date: 2026-12-18 | Ticker: VOO | ISIN: US9229083632 | Amount: $12,345.67 | EUR 9,876.54\n"
         "Card: Visa | Credit Card: Chase Sapphire\n"
+        "Tax Year 2023 2024 2025 2026\n"
+        "Ref 1000 2000 3000 4001\n"
+        "VOO 100 55 5500.00\n"
         "2023\n2024\n2025\n2026"
     )
     redacted = _redact_sensitive_preview(sample)
@@ -321,6 +388,9 @@ def test_redact_sensitive_preview_preserves_dates_amounts_tickers_cards_and_mult
     assert "EUR 9,876.54" in redacted
     assert "Card: Visa" in redacted
     assert "Credit Card: Chase Sapphire" in redacted
+    assert "Tax Year 2023 2024 2025 2026" in redacted
+    assert "Ref 1000 2000 3000 4001" in redacted
+    assert "VOO 100 55 5500.00" in redacted
     assert "2023\n2024\n2025\n2026" in redacted
 
 
@@ -334,32 +404,40 @@ def test_redact_sensitive_preview_email_regex_is_linear_time() -> None:
     assert elapsed < 0.25
 
 
+def _make_luhn_16(prefix15: str) -> str:
+    total = 0
+    for idx, ch in enumerate(prefix15):
+        d = ord(ch) - 48
+        if idx % 2 == 0:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    check = (10 - (total % 10)) % 10
+    return f"{prefix15}{check}"
+
+
 @settings(max_examples=50)
 @given(
     dni_digits=st.integers(min_value=10_000_000, max_value=99_999_999),
     dni_letter=st.sampled_from(list("ABCDEFGHJKLMNPQRSTVWXYZ")),
-    card_g1=st.integers(min_value=1000, max_value=9999),
-    card_g2=st.integers(min_value=1000, max_value=9999),
-    card_g3=st.integers(min_value=1000, max_value=9999),
-    card_g4=st.integers(min_value=1000, max_value=9999),
+    card_prefix=st.integers(min_value=400_000_000_000_000, max_value=599_999_999_999_999),
     sep=st.sampled_from(["-", " "]),
 )
 def test_redact_sensitive_preview_property_dni_and_cards(
     dni_digits: int,
     dni_letter: str,
-    card_g1: int,
-    card_g2: int,
-    card_g3: int,
-    card_g4: int,
+    card_prefix: int,
     sep: str,
 ) -> None:
     dni = f"{dni_digits}{dni_letter}"
-    card = f"{card_g1}{sep}{card_g2}{sep}{card_g3}{sep}{card_g4}"
+    pan = _make_luhn_16(str(card_prefix))
+    card = sep.join(pan[i : i + 4] for i in range(0, 16, 4))
     text = f"Titular {dni} pago tarjeta {card} fecha 2026-12-18"
     out = _redact_sensitive_preview(text)
     assert dni not in out
-    assert f"{card_g1}{sep}{card_g2}" not in out
-    assert f"****{card_g4}" in out
+    assert f"{pan[:4]}{sep}{pan[4:8]}" not in out
+    assert f"****{pan[-4:]}" in out
     assert "2026-12-18" in out
 
 
@@ -410,6 +488,14 @@ def test_sanitize_ingestion_error_redacts_pii_secrets_and_os_paths() -> None:
     assert "top-secret-val" not in sanitized_val
     assert "[REDACTED-SSN]" in sanitized_val
     assert "[REDACTED]" in sanitized_val
+
+    # Secret spanning the 2000-char truncation boundary MUST be redacted BEFORE truncation
+    tok_prefix = "ya29."
+    long_body = ("x" * 1980) + f'{{"access_token": "{tok_prefix}a0AfB_byC_secret_boundary_value_9999"}}' + ("y" * 500)
+    sanitized_long = _sanitize_ingestion_error(ValueError(f"bad response: {long_body}"))
+    assert "ya29" not in sanitized_long
+    assert "secret_boundary_value" not in sanitized_long
+    assert len(sanitized_long) <= 2000
 
 
 def test_ingest_local_documents_redacts_parser_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
