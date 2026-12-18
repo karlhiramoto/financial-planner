@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "test": "vitest",
     "harness": "uv run --directory ../server financial-planner-harness --port 8765",
+    "screenshots": "npm run build && node scripts/capture-readme-screenshots.mjs",
     "test:e2e": "npm run build && playwright test",
     "test:e2e:headed": "npm run build && playwright test --headed"
   },
