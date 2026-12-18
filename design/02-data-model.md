@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS ingested_documents (
     file_hash_sha256 TEXT NOT NULL,
     modified_time TEXT,
     parser_used TEXT,
-    status TEXT NOT NULL,                    -- parsed|needs_review|skipped_duplicate|failed
+    status TEXT NOT NULL,                    -- parsed|needs_review|ignored|skipped_duplicate|failed
     extracted_summary_json TEXT,
     raw_preview_text TEXT,                   -- Truncated text preview for needs_review chat verification
     ingested_at TEXT NOT NULL,

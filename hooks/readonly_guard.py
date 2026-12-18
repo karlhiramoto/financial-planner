@@ -105,6 +105,8 @@ LOCAL_SAFE_TOOLS = {
     "sync_sources",
     "import_sheets_bootstrap",
     "ingest_documents",
+    "list_ingested_documents",
+    "update_ingested_documents_status",
     "record_parsed_statement",
     "record_account_balance_checkpoints",
     "load_demo_data",
@@ -155,6 +157,9 @@ LOCAL_SAFE_TOOLS = {
     "app_inspect_backup",
     "app_rebuild_net_worth_history",
     "app_upsert_balance_checkpoint",
+    "app_list_ingested_documents",
+    "app_get_ingested_document_preview",
+    "app_update_ingested_documents_status",
 }
 
 # Verified local financial-planner tools that overwrite/merge local ledger.db / profile.yaml

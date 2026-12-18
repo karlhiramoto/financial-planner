@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -3238,22 +3238,90 @@ class LedgerRepository:
             row = conn.execute("SELECT * FROM ingested_documents WHERE id = ?", (document_id,)).fetchone()
         return dict(row) if row else None
 
-    def count_ingested_documents(self, status: str | None = None) -> int:
-        where = "WHERE status = ?" if status else ""
-        params: list[Any] = [status] if status else []
-        with self.connect() as conn:
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM ingested_documents {where}",  # noqa: S608
-                params,
-            ).fetchone()
+    def count_ingested_documents(
+        self,
+        status: str | None = None,
+        *,
+        document_ids: Sequence[int] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if document_ids is not None:
+            unique_ids = list(dict.fromkeys(int(i) for i in document_ids))
+            if not unique_ids:
+                return 0
+            placeholders = ",".join("?" for _ in unique_ids)
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(unique_ids)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT COUNT(*) FROM ingested_documents {where}"  # noqa: S608
+        if conn is not None:
+            row = conn.execute(sql, params).fetchone()
+        else:
+            with self.connect() as c:
+                row = c.execute(sql, params).fetchone()
         return int(row[0]) if row else 0
+
+    def count_ingested_documents_by_status(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, int]:
+        counts: dict[str, int] = {"parsed": 0, "needs_review": 0, "ignored": 0}
+        sql = "SELECT status, COUNT(*) AS cnt FROM ingested_documents GROUP BY status"
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql).fetchall()
+        total = 0
+        for r in rows:
+            st = str(r["status"] or "")
+            cnt = int(r["cnt"] or 0)
+            counts[st] = cnt
+            total += cnt
+        counts["total"] = total
+        return counts
+
+    def bulk_update_ingested_document_status(
+        self,
+        document_ids: Sequence[int],
+        *,
+        status: str,
+        allowed_from_statuses: Sequence[str] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        unique_ids = list(dict.fromkeys(int(i) for i in document_ids))
+        if not unique_ids:
+            return 0
+        id_placeholders = ",".join("?" for _ in unique_ids)
+        params: list[Any] = [status, *unique_ids]
+        sql = f"UPDATE ingested_documents SET status = ? WHERE id IN ({id_placeholders})"  # noqa: S608
+        if allowed_from_statuses:
+            from_list = list(dict.fromkeys(str(s) for s in allowed_from_statuses))
+            st_placeholders = ",".join("?" for _ in from_list)
+            sql += f" AND status IN ({st_placeholders})"
+            params.extend(from_list)
+        if conn is not None:
+            cur = conn.execute(sql, params)
+            return int(cur.rowcount)
+        with self.connect() as c:
+            cur = c.execute(sql, params)
+            return int(cur.rowcount)
 
     def list_ingested_documents(
         self,
         limit: int = 50,
         status: str | None = None,
         *,
+        document_ids: Sequence[int] | None = None,
+        offset: int = 0,
         include_preview: bool = False,
+        conn: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         cols = (
             "*"
@@ -3261,14 +3329,26 @@ class LedgerRepository:
             else "id, source_type, external_id, source_url, folder_id, filename, mime_type, "
             "file_hash_sha256, modified_time, parser_used, status, extracted_summary_json, ingested_at"
         )
-        where = "WHERE status = ?" if status else ""
-        params: list[Any] = [status] if status else []
-        params.append(limit)
-        with self.connect() as conn:
-            rows = conn.execute(
-                f"SELECT {cols} FROM ingested_documents {where} ORDER BY ingested_at DESC, id DESC LIMIT ?",  # noqa: S608
-                params,
-            ).fetchall()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if document_ids is not None:
+            unique_ids = list(dict.fromkeys(int(i) for i in document_ids))
+            if not unique_ids:
+                return []
+            placeholders = ",".join("?" for _ in unique_ids)
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(unique_ids)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend([limit, max(0, int(offset))])
+        sql = f"SELECT {cols} FROM ingested_documents {where} ORDER BY ingested_at DESC, id DESC LIMIT ? OFFSET ?"  # noqa: S608
+        if conn is not None:
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            with self.connect() as c:
+                rows = c.execute(sql, params).fetchall()
         out = []
         for r in rows:
             item = dict(r)
