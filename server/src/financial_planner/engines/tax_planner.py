@@ -428,6 +428,37 @@ def analyze_tax_loss_harvesting(
     status_order = {"ready": 0, "es_antiaplicacion_blocked": 1, "wash_sale_blocked": 2}
     opportunities.sort(key=lambda o: (status_order.get(o["status"], 9), o["unrealized_gain_usd"], o["lot_id"]))
 
+    # Surface taxable holdings with position-level unrealized losses that lack lot-level tax_lots rows
+    lot_acct_tickers = {
+        (str(lot["account_id"]), str(lot["normalized_ticker"]).strip().upper())
+        for lot in taxable_lots
+    }
+    for h in holdings:
+        acc_id = str(h.get("account_id") or "")
+        h_acc = active_accounts.get(acc_id)
+        if h_acc is None or str(h_acc.get("tax_bucket") or "").lower() != "taxable":
+            continue
+        norm = str(h.get("normalized_ticker") or "").strip().upper()
+        if not norm or (acc_id, norm) in lot_acct_tickers:
+            continue
+        cb_local = float(h.get("cost_basis_local") or 0.0)
+        if cb_local <= 0.0:
+            continue
+        ccy = str(h.get("currency") or "USD").upper()
+        cb_usd, _ = repo.convert_to_usd(cb_local, ccy)
+        mv_usd, _ = _holding_value_usd(repo, h)
+        if cb_usd <= 0.0 or mv_usd <= 0.0:
+            continue
+        gain_usd = mv_usd - cb_usd
+        gain_pct = (gain_usd / cb_usd) * 100.0
+        if gain_usd < 0.0 and (gain_usd <= -min_loss_usd_val or gain_pct <= -min_loss_pct_val):
+            acct_label = str(h_acc.get("display_name") or h_acc["name"])
+            warnings.append(
+                f"Position-level unrealized loss without tax lots: {norm} in {acct_label} "
+                f"(est. -${abs(gain_usd):,.2f}, {gain_pct:.2f}%). Import lot-level statements or enable "
+                "broker LOT detail to evaluate wash-sale clearance."
+            )
+
     clean_opps = [o for o in opportunities if o["status"] == "ready"]
     blocked_opps = [o for o in opportunities if o["status"] != "ready"]
 

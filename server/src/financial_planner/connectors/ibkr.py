@@ -153,6 +153,34 @@ def _parse_xml_safely(xml_text: str) -> ET.Element:
     return ET.fromstring(xml_text)  # noqa: S314
 
 
+def _extract_ibkr_open_position_cost_basis(
+    attrib: dict[str, str],
+    *,
+    qty: float,
+    pos_val: float,
+) -> float:
+    """Extract IBKR Flex OpenPosition cost basis with multi-field fallbacks."""
+    cost_basis = _safe_float(attrib.get("costBasisMoney"))
+    if abs(cost_basis) > 1e-9:
+        return cost_basis
+    mult = _safe_float(attrib.get("multiplier"), 1.0)
+    if abs(mult) < 1e-9:
+        mult = 1.0
+    cost_px = _safe_float(attrib.get("costBasisPrice"))
+    if abs(cost_px) > 1e-9:
+        return cost_px * qty * mult
+    open_px = _safe_float(attrib.get("openPrice"))
+    if abs(open_px) > 1e-9:
+        return open_px * qty * mult
+    raw_pnl = attrib.get("fifoPnlUnrealized")
+    if qty > 0.0 and pos_val > 0.0 and raw_pnl not in (None, ""):
+        pnl = _safe_float(raw_pnl)
+        derived = pos_val - pnl
+        if derived > 0.0:
+            return derived
+    return 0.0
+
+
 def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
     """Parse IBKR Flex Query XML into normalized accounts, holdings, tax lots, and transactions."""
     root = _parse_xml_safely(xml_text)
@@ -170,6 +198,9 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
     tax_lots: list[dict[str, Any]] = []
     transactions: list[dict[str, Any]] = []
     balance_history: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    saw_summary_positions = False
+    saw_lot_positions = False
 
     statements = root.findall(".//FlexStatement")
     if not statements and root.tag == "FlexStatement":
@@ -225,6 +256,38 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
         open_pos_nodes = stmt.findall(".//OpenPosition")
         summary_nodes = [n for n in open_pos_nodes if (n.attrib.get("levelOfDetail") or "SUMMARY").upper() == "SUMMARY"]
         lot_nodes = [n for n in open_pos_nodes if (n.attrib.get("levelOfDetail") or "").upper() == "LOT"]
+        if summary_nodes:
+            saw_summary_positions = True
+        if lot_nodes:
+            saw_lot_positions = True
+
+        # Parse LOT rows first so we can backfill SUMMARY holdings when SUMMARY omits cost basis
+        lot_cost_basis_by_key: dict[tuple[str, str], float] = {}
+        for node in lot_nodes:
+            a = node.attrib
+            raw_sym = (a.get("symbol") or "").strip()
+            qty = _safe_float(a.get("position"))
+            if not raw_sym or qty <= 0:
+                continue
+            pos_acct = a.get("accountId") or acct_code
+            ccy = (a.get("currency") or acct_ccy).upper()
+            norm = normalize_ticker_for_yahoo(raw_sym)
+            mark_px = _safe_float(a.get("markPrice"))
+            pos_val = _safe_float(a.get("positionValue")) or (qty * mark_px)
+            cost_basis = _extract_ibkr_open_position_cost_basis(a, qty=qty, pos_val=pos_val)
+            lot_cost_basis_by_key[(pos_acct, norm)] = lot_cost_basis_by_key.get((pos_acct, norm), 0.0) + cost_basis
+            fx_to_base = _safe_float(a.get("fxRateToBase"), 1.0)
+            tax_lots.append(
+                {
+                    "account_external_id": pos_acct,
+                    "normalized_ticker": norm,
+                    "acquired_date": _normalize_ibkr_date(a.get("openDateTime") or a.get("holdingPeriodDateTime") or stmt_date),
+                    "quantity": qty,
+                    "cost_basis_local": round(cost_basis, 2),
+                    "currency": ccy,
+                    "fx_rate_at_acquisition": fx_to_base if fx_to_base > 0 else None,
+                }
+            )
 
         # Aggregate holdings from SUMMARY rows when present, else aggregate from LOT rows
         source_pos_nodes = summary_nodes if summary_nodes else lot_nodes
@@ -240,9 +303,7 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
             norm = normalize_ticker_for_yahoo(raw_sym)
             mark_px = _safe_float(a.get("markPrice"))
             pos_val = _safe_float(a.get("positionValue")) or (qty * mark_px)
-            cost_basis = _safe_float(a.get("costBasisMoney"))
-            if cost_basis == 0.0 and a.get("costBasisPrice"):
-                cost_basis = _safe_float(a.get("costBasisPrice")) * qty
+            cost_basis = _extract_ibkr_open_position_cost_basis(a, qty=qty, pos_val=pos_val)
             as_of = _normalize_ibkr_date(a.get("reportDate") or stmt_date)
 
             key = (pos_acct, norm)
@@ -274,29 +335,11 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
             if mark_px > 0:
                 agg_positions[key]["market_price_local"] = mark_px
 
-        holdings.extend(agg_positions.values())
+        for key, pos in agg_positions.items():
+            if abs(float(pos["cost_basis_local"])) < 1e-9 and abs(lot_cost_basis_by_key.get(key, 0.0)) > 1e-9:
+                pos["cost_basis_local"] = round(lot_cost_basis_by_key[key], 2)
 
-        for node in lot_nodes:
-            a = node.attrib
-            raw_sym = (a.get("symbol") or "").strip()
-            qty = _safe_float(a.get("position"))
-            if not raw_sym or qty <= 0:
-                continue
-            pos_acct = a.get("accountId") or acct_code
-            ccy = (a.get("currency") or acct_ccy).upper()
-            cost_basis = _safe_float(a.get("costBasisMoney")) or (_safe_float(a.get("costBasisPrice")) * qty)
-            fx_to_base = _safe_float(a.get("fxRateToBase"), 1.0)
-            tax_lots.append(
-                {
-                    "account_external_id": pos_acct,
-                    "normalized_ticker": normalize_ticker_for_yahoo(raw_sym),
-                    "acquired_date": _normalize_ibkr_date(a.get("openDateTime") or a.get("holdingPeriodDateTime") or stmt_date),
-                    "quantity": qty,
-                    "cost_basis_local": round(cost_basis, 2),
-                    "currency": ccy,
-                    "fx_rate_at_acquisition": fx_to_base if fx_to_base > 0 else None,
-                }
-            )
+        holdings.extend(agg_positions.values())
 
         # 4. Trades & CashTransactions (dividends, deposits, withdrawals)
         for trade in stmt.findall(".//Trade"):
@@ -418,12 +461,24 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
                 }
             )
 
+    if holdings and all(abs(float(h.get("cost_basis_local") or 0.0)) < 1e-9 for h in holdings):
+        warnings.append(
+            "IBKR Flex OpenPositions returned $0 cost basis for all holdings. In IBKR Client Portal -> Flex Queries -> "
+            "Open Positions, enable 'Cost Basis Money', 'Cost Basis Price', 'Open Price', and 'FIFO P&L Unrealized'."
+        )
+    if saw_summary_positions and not saw_lot_positions:
+        warnings.append(
+            "IBKR Flex OpenPositions returned SUMMARY rows only (no LOT rows). Enable 'Level of Detail: Lot' "
+            "(alongside Summary) in your IBKR Flex Query for lot-level Tax-Loss Harvesting."
+        )
+
     return {
         "accounts": list(accounts.values()),
         "holdings": holdings,
         "tax_lots": tax_lots,
         "transactions": transactions,
         "balance_history": balance_history,
+        "warnings": warnings,
     }
 
 
@@ -530,7 +585,13 @@ class IbkrFlexConnector:
                     )
 
             parsed = parse_ibkr_flex_xml(xml_payload)
-            return _persist_broker_snapshot(repo, inst_id=inst_id, source_tag="ibkr_flex", parsed=parsed)
+            return _persist_broker_snapshot(
+                repo,
+                inst_id=inst_id,
+                source_tag="ibkr_flex",
+                parsed=parsed,
+                extra_warnings=parsed.get("warnings"),
+            )
         except Exception as exc:  # noqa: BLE001
             safe = redact_secrets(f"{type(exc).__name__}: {exc}") or "IBKR Flex sync error"
             return SyncResult(institution_id=inst_id, status="error", error=safe)

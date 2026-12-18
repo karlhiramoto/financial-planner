@@ -149,6 +149,7 @@ def parse_ibkr_flex_xml_file(
         inst_id=inst_id,
         source_tag="ibkr_flex_file",
         parsed=parsed,
+        extra_warnings=None if hist_only else parsed.get("warnings"),
         historical_only=hist_only,
         source_document_id=document_id,
         conn=conn,
@@ -225,6 +226,8 @@ def parse_ibkr_activity_csv(
     nav_stock = 0.0
     nav_total: float | None = None
     holdings: list[dict[str, Any]] = []
+    tax_lots: list[dict[str, Any]] = []
+    lot_cost_basis_by_ticker: dict[str, float] = {}
     transactions: list[dict[str, Any]] = []
 
     try:
@@ -293,23 +296,53 @@ def parse_ibkr_activity_csv(
                 continue
             vals = dict(zip(hdrs, row[2:], strict=False))
             discriminator = (vals.get("DataDiscriminator") or "Summary").strip().lower()
-            if discriminator not in {"summary", ""}:
-                continue
             sym = (vals.get("Symbol") or "").strip()
             qty = parse_number(vals.get("Quantity") or "") or 0.0
             if not sym or abs(qty) < 1e-9:
                 continue
             ccy = _strict_iso_currency(vals.get("Currency"), acct_ccy)
+            norm = normalize_ticker_for_yahoo(sym)
+            cost_basis = parse_number(vals.get("Cost Basis") or "") or 0.0
+            if abs(cost_basis) < 1e-9:
+                cost_px = parse_number(vals.get("Cost Price") or vals.get("Open Price") or "") or 0.0
+                if abs(cost_px) > 1e-9:
+                    mult = parse_number(vals.get("Mult") or "") or 1.0
+                    if abs(mult) < 1e-9:
+                        mult = 1.0
+                    cost_basis = cost_px * qty * mult
+            if discriminator == "lot":
+                if qty <= 0.0:
+                    continue
+                open_dt_raw = (vals.get("Open Date/Time") or vals.get("Date/Time") or "").strip()
+                open_dt = (
+                    _strict_iso_date(open_dt_raw.split(",")[0].split(" ")[0].strip())
+                    if open_dt_raw
+                    else None
+                ) or stmt_end_date or _normalize_ibkr_date(None)
+                tax_lots.append(
+                    {
+                        "account_external_id": acct_code,
+                        "normalized_ticker": norm,
+                        "acquired_date": open_dt,
+                        "quantity": qty,
+                        "cost_basis_local": round(cost_basis, 2),
+                        "currency": ccy,
+                        "fx_rate_at_acquisition": None,
+                    }
+                )
+                lot_cost_basis_by_ticker[norm] = lot_cost_basis_by_ticker.get(norm, 0.0) + cost_basis
+                continue
+            if discriminator not in {"summary", ""}:
+                continue
             close_px = parse_number(vals.get("Close Price") or vals.get("Mark Price") or "") or 0.0
             mv = parse_number(vals.get("Value") or "") or (qty * close_px)
-            cost_basis = parse_number(vals.get("Cost Basis") or "") or 0.0
             raw_cls = (vals.get("Asset Category") or "").strip().upper() or None
             holdings.append(
                 {
                     "account_external_id": acct_code,
                     "as_of_date": stmt_end_date or _normalize_ibkr_date(None),
                     "ticker": sym,
-                    "normalized_ticker": normalize_ticker_for_yahoo(sym),
+                    "normalized_ticker": norm,
                     "name": sym,
                     "asset_category": _map_ibkr_asset_category(raw_cls, ccy, ticker=sym),
                     "raw_asset_class": raw_cls,
@@ -419,12 +452,18 @@ def parse_ibkr_activity_csv(
             }
         )
 
+    for h in holdings:
+        if abs(float(h.get("cost_basis_local") or 0.0)) < 1e-9:
+            lot_cb = lot_cost_basis_by_ticker.get(str(h["normalized_ticker"]), 0.0)
+            if abs(lot_cb) > 1e-9:
+                h["cost_basis_local"] = round(lot_cb, 2)
+
     inst_id = _resolve_ibkr_institution_id(repo, conn, account_external_ids=[acct_code])
     hist_only = _should_use_historical_only(repo, inst_id=inst_id, accounts=accounts, conn=conn)
     parsed_bundle = {
         "accounts": accounts,
         "holdings": holdings,
-        "tax_lots": [],
+        "tax_lots": tax_lots,
         "transactions": transactions,
         "balance_history": balance_history,
     }

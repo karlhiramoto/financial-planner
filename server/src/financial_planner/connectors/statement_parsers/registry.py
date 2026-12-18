@@ -22,6 +22,7 @@ from .property_statements import (
 )
 from .propertyware_pdf import parse_propertyware_owner_pdf
 from .santander_pension_pdf import parse_santander_pension_pdf
+from .schwab_eac import parse_schwab_eac_csv, parse_schwab_eac_pdf
 
 TEXT_STATEMENT_EXTENSIONS = {".csv", ".tsv", ".txt"}
 XLSX_MIME_MARKER = "spreadsheetml.sheet"
@@ -144,6 +145,15 @@ def dispatch_statement_parser(
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             )
+        if hint in {"schwab_eac", "schwab_eac_pdf"}:
+            return parse_schwab_eac_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
         pdf_parsers = (
             lambda: parse_propertyware_owner_pdf(
                 path,
@@ -199,6 +209,14 @@ def dispatch_statement_parser(
                 document_id=document_id,
                 parser_hint=hint,
                 portal_id=portal_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            ),
+            lambda: parse_schwab_eac_pdf(
+                path,
+                repo,
+                document_id=document_id,
+                parser_hint=hint,
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             ),
@@ -304,9 +322,24 @@ def dispatch_statement_parser(
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             )
+        if hint in {"schwab_eac", "schwab_eac_csv"}:
+            return parse_schwab_eac_csv(
+                path,
+                repo,
+                document_id=document_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
         if hint == "auto":
             for re_csv_fn in (
                 lambda: parse_ibkr_activity_csv(
+                    path,
+                    repo,
+                    document_id=document_id,
+                    fx_usd_per_eur=fx_usd_per_eur,
+                    conn=conn,
+                ),
+                lambda: parse_schwab_eac_csv(
                     path,
                     repo,
                     document_id=document_id,
