@@ -173,9 +173,10 @@ def _extract_ibkr_open_position_cost_basis(
     if abs(open_px) > 1e-9:
         return open_px * qty * mult
     raw_pnl = attrib.get("fifoPnlUnrealized")
+    explicit_zero_cb = attrib.get("costBasisMoney") not in (None, "")
     if qty > 0.0 and pos_val > 0.0 and raw_pnl not in (None, ""):
         pnl = _safe_float(raw_pnl)
-        if abs(pnl) > 1e-9:
+        if not (explicit_zero_cb and abs(pnl) <= 1e-9):
             derived = pos_val - pnl
             if derived > 0.0:
                 return derived

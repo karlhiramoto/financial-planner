@@ -1010,6 +1010,45 @@ def parse_schwab_eac_csv(
                         "ticker": symbol or primary_ticker,
                     }
                 )
+            if is_flat_eac_header and tx_date and action in {"deposit", "sale"}:
+                inline_sym = (symbol or primary_ticker or "").strip().upper()
+                inline_vest_dt = _parse_eac_date(vals.get("vestdate"))
+                inline_vest_fmv = _parse_money_cell(vals.get("vestfmv") or vals.get("vestfairmarketvalue"))
+                if inline_sym and inline_vest_dt and inline_vest_fmv is not None and inline_vest_fmv > 0.0:
+                    if action == "deposit":
+                        inline_dep_qty = parse_number(vals.get("shares") or "") or qty
+                        if inline_dep_qty is not None and abs(float(inline_dep_qty)) > 1e-9:
+                            lot_events.append(
+                                {
+                                    "kind": "deposit",
+                                    "ticker": inline_sym,
+                                    "tx_date": tx_date,
+                                    "vest_date": inline_vest_dt,
+                                    "grant_id": (vals.get("awardid") or vals.get("grantid") or "RSU").strip(),
+                                    "quantity": abs(float(inline_dep_qty)),
+                                    "fmv": abs(float(inline_vest_fmv)),
+                                    "sale_price": 0.0,
+                                    "proceeds": 0.0,
+                                }
+                            )
+                    elif action == "sale":
+                        inline_sold_qty = parse_number(vals.get("shares") or "") or qty
+                        if inline_sold_qty is not None and abs(float(inline_sold_qty)) > 1e-9:
+                            sale_px = _parse_money_cell(vals.get("saleprice")) or 0.0
+                            proceeds = _parse_money_cell(vals.get("grossproceeds"))
+                            lot_events.append(
+                                {
+                                    "kind": "sale",
+                                    "ticker": inline_sym,
+                                    "tx_date": tx_date,
+                                    "vest_date": inline_vest_dt,
+                                    "grant_id": (vals.get("grantid") or vals.get("awardid") or "RSU").strip(),
+                                    "quantity": abs(float(inline_sold_qty)),
+                                    "fmv": abs(float(inline_vest_fmv)),
+                                    "sale_price": abs(float(sale_px)),
+                                    "proceeds": abs(float(proceeds)) if proceeds is not None else round(abs(float(inline_sold_qty)) * abs(float(sale_px)), 2),
+                                }
+                            )
             continue
 
         # Indented sub-row (empty first cell)

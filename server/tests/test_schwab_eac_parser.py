@@ -124,6 +124,25 @@ def test_ibkr_flex_xml_emits_warnings_when_basis_and_lots_missing() -> None:
     assert parsed_zero["holdings"][0]["cost_basis_local"] == 0.0
     assert any("$0 cost basis" in w for w in parsed_zero["warnings"])
 
+    # Genuine breakeven lot (costBasisMoney omitted, fifoPnlUnrealized="0") keeps positionValue - 0.0
+    xml_breakeven = """
+    <FlexQueryResponse>
+      <FlexStatements>
+        <FlexStatement accountId="U9990004" toDate="20261217">
+          <AccountInformation accountId="U9990004" acctAlias="Demo Taxable" accountType="Individual" currency="USD" />
+          <OpenPositions>
+            <OpenPosition levelOfDetail="LOT" symbol="BND" description="VANGUARD TOTAL BOND" assetCategory="STK"
+                          currency="USD" position="100" markPrice="70" positionValue="7000"
+                          fifoPnlUnrealized="0" openDateTime="20261217;093000" fxRateToBase="1" />
+          </OpenPositions>
+        </FlexStatement>
+      </FlexStatements>
+    </FlexQueryResponse>
+    """
+    parsed_be = parse_ibkr_flex_xml(xml_breakeven)
+    assert parsed_be["holdings"][0]["cost_basis_local"] == pytest.approx(7000.0)
+    assert parsed_be["tax_lots"][0]["cost_basis_local"] == pytest.approx(7000.0)
+
 
 def test_ibkr_activity_csv_parses_lot_rows_and_cost_price_fallback(tmp_path: Path) -> None:
     """Verify IBKR Activity Statement CSV extracts Open Positions Lot rows and Cost Price fallback."""
@@ -410,6 +429,7 @@ def test_schwab_eac_csv_2026_flat_header_format(tmp_path: Path) -> None:
                 '"","","","","","","","","03/08/2023","C100001","11/25/2026","$276.58","","","","","","","","","","","","","",""',
                 '"12/05/2026","Sale","ACME","Share Sale","4.0","$0.10","Journal","$1,200.00","","","","","","","","","","","","","","","","","",""',
                 '"","","","","","","","","","","11/25/2026","$276.58","RS","4.0","$300.00","","","","","","","C100001","$1,200.00","","",""',
+                '"12/10/2026","Deposit","ACME","RS","2.0","","","","03/08/2023","C100001","12/08/2026","$280.00","","2.0","","","","","","","","","","","",""',
             ]
         ),
         encoding="utf-8",
@@ -420,10 +440,57 @@ def test_schwab_eac_csv_2026_flat_header_format(tmp_path: Path) -> None:
     assert res is not None
     parser_name, summary = res
     assert parser_name == "schwab_eac_csv"
-    assert summary["open_lots_count"] == 1
+    assert summary["open_lots_count"] == 2
     assert summary["closed_lots_count"] == 1
-    assert summary["open_shares"] == pytest.approx(6.0)
-    assert summary["open_cost_basis_usd"] == pytest.approx(6.0 * 276.58, abs=0.02)
+    assert summary["open_shares"] == pytest.approx(8.0)
+    assert summary["open_cost_basis_usd"] == pytest.approx(6.0 * 276.58 + 2.0 * 280.0, abs=0.02)
+
+
+def test_ibkr_multi_account_activity_csv_preserves_both_accounts(tmp_path: Path) -> None:
+    """Verify multi-account IBKR Activity CSV (MULTI_*.csv) keeps each account's holdings separate."""
+    repo = _make_repo(tmp_path)
+    csv_path = tmp_path / "MULTI_20261217.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "Statement,Header,Field Name,Field Value",
+                "Statement,Data,BrokerName,Interactive Brokers LLC",
+                "Statement,Data,Period,December 17, 2026",
+                "Account Information,Header,Field Name,Field Value",
+                "Account Information,Data,Account Alias,Trust",
+                "Account Information,Data,Account,U7770001",
+                "Account Information,Data,Account Type,Individual",
+                "Account Information,Data,Base Currency,USD",
+                "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Cost Price,Cost Basis,Close Price,Value",
+                "Open Positions,Data,Summary,Stocks,USD,BND,100,1,73.00,7300.00,70.00,7000.00",
+                "Account Information,Header,Field Name,Field Value",
+                "Account Information,Data,Account Alias,Roth IRA",
+                "Account Information,Data,Account,U7770002",
+                "Account Information,Data,Account Type,Individual",
+                "Account Information,Data,Base Currency,USD",
+                "Open Positions,Header,DataDiscriminator,Asset Category,Currency,Symbol,Quantity,Mult,Cost Price,Cost Basis,Close Price,Value",
+                "Open Positions,Data,Summary,Stocks,USD,VNQ,50,1,80.00,4000.00,90.00,4500.00",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    doc_id = _seed_doc(repo, csv_path.name, ".csv")
+    with repo.connect() as conn:
+        res = parse_ibkr_activity_csv(csv_path, repo, document_id=doc_id, conn=conn)
+    assert res is not None
+    assert res[1]["accounts_updated"] == 2
+    accts = {a["id"]: a for a in repo.list_accounts()}
+    assert set(accts.keys()) == {"statement_imports_u7770001", "statement_imports_u7770002"}
+    assert accts["statement_imports_u7770001"]["name"] == "Trust"
+    assert accts["statement_imports_u7770001"]["tax_bucket"] == "taxable"
+    assert accts["statement_imports_u7770002"]["name"] == "Roth IRA"
+    assert accts["statement_imports_u7770002"]["tax_bucket"] == "tax_free"
+    by_acct = {h["account_id"]: h for h in repo.list_latest_holdings(primary_only=True)}
+    assert set(by_acct.keys()) == {"statement_imports_u7770001", "statement_imports_u7770002"}
+    assert by_acct["statement_imports_u7770001"]["normalized_ticker"] == "BND"
+    assert by_acct["statement_imports_u7770001"]["cost_basis_local"] == pytest.approx(7300.0)
+    assert by_acct["statement_imports_u7770002"]["normalized_ticker"] == "VNQ"
+    assert by_acct["statement_imports_u7770002"]["cost_basis_local"] == pytest.approx(4000.0)
 
 
 def test_tlh_warns_on_position_level_loss_without_tax_lots(tmp_path: Path) -> None:

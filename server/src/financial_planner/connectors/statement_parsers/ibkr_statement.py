@@ -216,18 +216,17 @@ def parse_ibkr_activity_csv(
         return None
     reader = csv.reader(io.StringIO(text))
     headers_by_section: dict[str, list[str]] = {}
-    acct_code = "IBKR"
+    acct_code = ""
     acct_alias = ""
     acct_raw_type = ""
     acct_ccy = "USD"
     stmt_end_date: str | None = None
 
-    nav_cash = 0.0
-    nav_stock = 0.0
-    nav_total: float | None = None
+    accounts_meta: dict[str, dict[str, str]] = {}
+    nav_by_acct: dict[str, dict[str, float | None]] = {}
     holdings: list[dict[str, Any]] = []
     tax_lots: list[dict[str, Any]] = []
-    lot_cost_basis_by_ticker: dict[str, float] = {}
+    lot_cost_basis_by_key: dict[tuple[str, str], float] = {}
     transactions: list[dict[str, Any]] = []
 
     try:
@@ -255,6 +254,11 @@ def parse_ibkr_activity_csv(
         row_type = row[1].strip()
         if row_type == "Header":
             headers_by_section[section] = [c.strip() for c in row[2:]]
+            if section == "Account Information":
+                acct_code = ""
+                acct_alias = ""
+                acct_raw_type = ""
+                acct_ccy = "USD"
             continue
         if row_type != "Data":
             continue
@@ -275,6 +279,12 @@ def parse_ibkr_activity_csv(
                 acct_raw_type = fval
             elif fname == "base currency" and len(fval) == 3:
                 acct_ccy = fval.upper()
+            if acct_code:
+                accounts_meta[acct_code] = {
+                    "alias": acct_alias,
+                    "raw_type": acct_raw_type,
+                    "currency": acct_ccy,
+                }
         elif section == "Net Asset Value":
             hdrs = headers_by_section.get(section, [])
             if not hdrs:
@@ -284,12 +294,14 @@ def parse_ibkr_activity_csv(
             curr_total = parse_number(vals.get("Current Total") or vals.get("Total") or "")
             if curr_total is None:
                 continue
+            nav_acct = acct_code or "IBKR"
+            nav_entry = nav_by_acct.setdefault(nav_acct, {"cash": 0.0, "stock": 0.0, "total": None})
             if asset_cls == "cash":
-                nav_cash = curr_total
+                nav_entry["cash"] = curr_total
             elif asset_cls in {"stock", "stocks", "options", "bonds", "funds"}:
-                nav_stock += curr_total
+                nav_entry["stock"] = float(nav_entry["stock"] or 0.0) + curr_total
             elif asset_cls == "total":
-                nav_total = curr_total
+                nav_entry["total"] = curr_total
         elif section == "Open Positions":
             hdrs = headers_by_section.get(section, [])
             if not hdrs:
@@ -330,7 +342,7 @@ def parse_ibkr_activity_csv(
                         "fx_rate_at_acquisition": None,
                     }
                 )
-                lot_cost_basis_by_ticker[norm] = lot_cost_basis_by_ticker.get(norm, 0.0) + cost_basis
+                lot_cost_basis_by_key[(acct_code, norm)] = lot_cost_basis_by_key.get((acct_code, norm), 0.0) + cost_basis
                 continue
             if discriminator not in {"summary", ""}:
                 continue
@@ -421,44 +433,57 @@ def parse_ibkr_activity_csv(
                 }
             )
 
-    if nav_total is None and not holdings and not transactions:
+    if not nav_by_acct and not holdings and not transactions:
         return None
 
     as_of = stmt_end_date or _normalize_ibkr_date(None)
-    masked_code = f"...{acct_code[-4:]}" if len(acct_code) > 4 else acct_code
-    acct_type, tax_bucket = _map_ibkr_account_type(acct_raw_type, acct_alias=acct_alias or None)
-    accounts = [
-        {
-            "external_id": acct_code,
-            "name": acct_alias or f"IBKR ({masked_code})",
-            "account_type": acct_type,
-            "tax_bucket": tax_bucket,
-            "currency": acct_ccy,
-            "balance_local": round(nav_cash, 2),
-            "balance_as_of": as_of,
-        }
-    ]
+    if not accounts_meta:
+        fallback_code = acct_code or "IBKR"
+        accounts_meta[fallback_code] = {"alias": acct_alias, "raw_type": acct_raw_type, "currency": acct_ccy}
+
+    accounts: list[dict[str, Any]] = []
     balance_history: list[dict[str, Any]] = []
-    if nav_total is not None:
-        balance_history.append(
+    for code, meta in accounts_meta.items():
+        masked_code = f"...{code[-4:]}" if len(code) > 4 else code
+        alias = meta.get("alias") or ""
+        raw_t = meta.get("raw_type") or ""
+        ccy_a = meta.get("currency") or "USD"
+        acct_type, tax_bucket = _map_ibkr_account_type(raw_t, acct_alias=alias or None)
+        nav_entry = nav_by_acct.get(code, {})
+        n_cash = float(nav_entry.get("cash") or 0.0)
+        n_stock = float(nav_entry.get("stock") or 0.0)
+        n_total = nav_entry.get("total")
+        accounts.append(
             {
-                "account_external_id": acct_code,
-                "as_of_date": as_of,
-                "currency": acct_ccy,
-                "cash_balance_local": round(nav_cash, 2),
-                "holdings_value_local": round(nav_stock if nav_stock != 0.0 else (nav_total - nav_cash), 2),
-                "total_value_local": round(nav_total, 2),
-                "source": "ibkr_activity_csv",
+                "external_id": code,
+                "name": alias or f"IBKR ({masked_code})",
+                "account_type": acct_type,
+                "tax_bucket": tax_bucket,
+                "currency": ccy_a,
+                "balance_local": round(n_cash, 2),
+                "balance_as_of": as_of,
             }
         )
+        if n_total is not None:
+            balance_history.append(
+                {
+                    "account_external_id": code,
+                    "as_of_date": as_of,
+                    "currency": ccy_a,
+                    "cash_balance_local": round(n_cash, 2),
+                    "holdings_value_local": round(n_stock if n_stock != 0.0 else (float(n_total) - n_cash), 2),
+                    "total_value_local": round(float(n_total), 2),
+                    "source": "ibkr_activity_csv",
+                }
+            )
 
     for h in holdings:
         if abs(float(h.get("cost_basis_local") or 0.0)) < 1e-9:
-            lot_cb = lot_cost_basis_by_ticker.get(str(h["normalized_ticker"]), 0.0)
+            lot_cb = lot_cost_basis_by_key.get((str(h["account_external_id"]), str(h["normalized_ticker"])), 0.0)
             if abs(lot_cb) > 1e-9:
                 h["cost_basis_local"] = round(lot_cb, 2)
 
-    inst_id = _resolve_ibkr_institution_id(repo, conn, account_external_ids=[acct_code])
+    inst_id = _resolve_ibkr_institution_id(repo, conn, account_external_ids=list(accounts_meta.keys()))
     hist_only = _should_use_historical_only(repo, inst_id=inst_id, accounts=accounts, conn=conn)
     parsed_bundle = {
         "accounts": accounts,
