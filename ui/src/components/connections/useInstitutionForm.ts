@@ -12,8 +12,20 @@
  */
 import React, { useCallback, useRef, useState, type RefObject } from 'react';
 import { errMsg } from '../../lib/format';
+import { isValidIsoCountryCode } from '../../lib/isoCountries';
 import type { HostBridge, InstitutionItem } from '../../types';
 import type { ConnectionsFeedback } from './types';
+
+export const OTHER_COUNTRY_OPTION = '__OTHER__';
+
+export function getPresetCountryOptions(
+  countryGroups?: Record<string, unknown> | null,
+): string[] {
+  const configured = Object.keys(countryGroups || {})
+    .map((c) => c.trim().toUpperCase())
+    .filter((c) => Boolean(c) && c !== 'EU' && (c === 'GLOBAL' || isValidIsoCountryCode(c)));
+  return Array.from(new Set(['US', 'ES', 'GLOBAL', ...configured]));
+}
 
 export interface UseInstitutionFormOptions {
   bridge: HostBridge;
@@ -61,7 +73,10 @@ export function useInstitutionForm({
   const [instId, setInstId] = useState('');
   const [instName, setInstName] = useState('');
   const [instConnector, setInstConnector] = useState('ibkr_flex');
-  const [instCountry, setInstCountry] = useState('US');
+  const [instCountrySelect, setInstCountrySelect] = useState('US');
+  const [instCustomCountry, setInstCustomCountry] = useState('');
+  const [instInitialCountry, setInstInitialCountry] = useState('');
+  const [countryError, setCountryError] = useState<string | null>(null);
   const [instVpn, setInstVpn] = useState(true);
   const [instPortal, setInstPortal] = useState('');
   const [instExtraConfig, setInstExtraConfig] = useState('');
@@ -99,7 +114,10 @@ export function useInstitutionForm({
     setInstId('');
     setInstName('');
     setInstConnector('ibkr_flex');
-    setInstCountry('US');
+    setInstCountrySelect('US');
+    setInstCustomCountry('');
+    setInstInitialCountry('');
+    setCountryError(null);
     setInstVpn(true);
     setInstPortal('');
     setInstExtraConfig('');
@@ -160,12 +178,31 @@ export function useInstitutionForm({
   );
 
   const handleCountryChange = useCallback((nextCountry: string) => {
-    setInstCountry(nextCountry);
+    setInstCountrySelect(nextCountry);
+    setCountryError(null);
+    if (nextCountry !== OTHER_COUNTRY_OPTION) {
+      setInstCustomCountry('');
+    }
     setInstVpn(nextCountry !== 'GLOBAL');
   }, []);
 
+  const handleCustomCountryChange = useCallback((rawValue: string) => {
+    const cleaned = rawValue.replace(/[^a-zA-Z]/g, '').slice(0, 2).toUpperCase();
+    setInstCustomCountry(cleaned);
+    if (cleaned.length === 2 && !isValidIsoCountryCode(cleaned)) {
+      setCountryError('Enter a valid 2-letter ISO country code (e.g. DE, FR, GB).');
+    } else {
+      setCountryError(null);
+    }
+  }, []);
+
+  const instCountry =
+    instCountrySelect === OTHER_COUNTRY_OPTION
+      ? instCustomCountry.trim().toUpperCase()
+      : instCountrySelect;
+
   const loadInstitutionForEdit = useCallback(
-    (inst: InstitutionItem) => {
+    (inst: InstitutionItem, presetCountryCodes?: ReadonlyArray<string>) => {
       const cfg = inst.config || {};
       const initAppId = String(cfg.application_id || cfg.app_id || '').trim();
       const initAspspName = String(cfg.aspsp_name || '').trim();
@@ -197,11 +234,21 @@ export function useInstitutionForm({
         mcp_url: initMcpUrl,
         environment: initEnv,
       });
+      const normalizedCountry = (inst.country_group || 'GLOBAL').trim().toUpperCase() || 'GLOBAL';
+      const presets = presetCountryCodes ?? ['US', 'ES', 'GLOBAL'];
       setInstId(inst.id);
       setInstName(inst.name);
       setInstConnector(inst.connector_type);
-      setInstCountry(inst.country_group);
-      setInstVpn(inst.country_group === 'GLOBAL' ? false : inst.require_vpn_match);
+      setInstInitialCountry(normalizedCountry);
+      setCountryError(null);
+      if (presets.includes(normalizedCountry) || normalizedCountry === 'EU') {
+        setInstCountrySelect(normalizedCountry);
+        setInstCustomCountry('');
+      } else {
+        setInstCountrySelect(OTHER_COUNTRY_OPTION);
+        setInstCustomCountry(normalizedCountry);
+      }
+      setInstVpn(normalizedCountry === 'GLOBAL' ? false : inst.require_vpn_match);
       setInstPortal(inst.portal_url || '');
       setInstEnableSessionId('');
       setShowEnableSessionId(false);
@@ -238,6 +285,10 @@ export function useInstitutionForm({
   const handleAddInstitution = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingInstRef.current || modeSwitchingRef?.current || !instId.trim() || !instName.trim()) return;
+    if (instCountrySelect === OTHER_COUNTRY_OPTION && !isValidIsoCountryCode(instCountry)) {
+      setCountryError('Enter a valid 2-letter ISO country code (e.g. DE, FR, GB).');
+      return;
+    }
     const isEditing = editingInstIdRef.current !== null;
     const formSeq = instFormSeqRef.current;
     const startMode = dataModeRef.current;
@@ -379,7 +430,12 @@ export function useInstitutionForm({
     instConnector,
     handleConnectorChange,
     instCountry,
+    instCountrySelect,
+    instCustomCountry,
+    instInitialCountry,
+    countryError,
     handleCountryChange,
+    handleCustomCountryChange,
     instVpn,
     setInstVpn,
     instPortal,

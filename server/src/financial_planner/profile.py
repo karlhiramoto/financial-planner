@@ -106,7 +106,6 @@ def _default_country_groups() -> dict[str, CountryGroupConfig]:
     return {
         "US": CountryGroupConfig(label="United States", expected_ip_countries=["US"]),
         "ES": CountryGroupConfig(label="Spain / EU", expected_ip_countries=["ES"]),
-        "EU": CountryGroupConfig(label="European Union", expected_ip_countries=["ES", "DE", "FR", "NL", "IE", "PT", "IT"]),
         "GLOBAL": CountryGroupConfig(label="Global (No VPN Required)", expected_ip_countries=[]),
     }
 

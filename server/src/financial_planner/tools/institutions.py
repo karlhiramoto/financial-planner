@@ -50,6 +50,7 @@ from ..db.enums import AccountType, TaxBucket
 from ..engines.accounts import _mask_external_id, compute_accounts_overview
 from ..engines.net_worth import compute_net_worth_summary
 from ..engines.net_worth_history import maybe_refresh_reconstructed_history
+from ..iso_countries import is_valid_iso_country_code
 from ..profile import (
     GDriveFolderConfig,
     UserProfile,
@@ -189,6 +190,16 @@ def register(ctx: ToolContext) -> None:
                 raise ValueError(
                     f"Cannot change connector_type of existing institution '{raw_id}' "
                     f"from '{existing['connector_type']}' to '{connector_type}'."
+                )
+            existing_country = str(existing.get("country_group") or "").strip().upper() if existing is not None else ""
+            if (
+                country_group != "GLOBAL"
+                and not is_valid_iso_country_code(country_group)
+                and not (existing is not None and country_group == existing_country)
+            ):
+                raise ValueError(
+                    f"Invalid country_group '{country_group}'. "
+                    "Expected 'GLOBAL' or a valid 2-letter ISO 3166-1 country code (e.g. 'US', 'ES', 'DE', 'GB')."
                 )
 
             eb_session_to_store: str | None = None

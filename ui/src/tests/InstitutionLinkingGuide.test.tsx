@@ -198,13 +198,13 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     // and derives the sync action label from actual country_groups (never nonexistent "Sync ES/EU")
     fireEvent.change(connectorSelect, { target: { value: 'enable_banking' } });
     let guideRegion = within(addForm).getByRole('region', { name: /Next Steps to Link: Enable Banking/i });
-    expect(guideRegion).toHaveTextContent(/Country \/ VPN Group is currently US — switch it to ES or EU/i);
+    expect(guideRegion).toHaveTextContent(/Country \/ VPN Group is currently US — switch it to ES or your bank’s 2-letter ISO country code/i);
     expect(guideRegion).toHaveTextContent(/Click Sync ES at the top of this tab/i);
     expect(guideRegion).not.toHaveTextContent(/Sync ES\/EU/i);
 
     // Switching Country to ES clears the country tip
     fireEvent.change(countrySelect, { target: { value: 'ES' } });
-    expect(guideRegion).not.toHaveTextContent(/switch it to ES or EU/i);
+    expect(guideRegion).not.toHaveTextContent(/switch it to ES or your bank’s 2-letter ISO country code/i);
     expect(guideRegion).toHaveTextContent(/Sync ES/i);
 
     // Typing reserved slug 'enable_banking' surfaces proactive reserved-slug warning
@@ -710,7 +710,7 @@ describe('Institution Linking Guide (Add / Edit Institution explainer)', () => {
     const ebStep2Text = ebEditGuide.steps[1]
       .map((s) => (typeof s === 'string' ? s : 'code' in s ? s.code : s.strong))
       .join('');
-    expect(ebStep2Text).toMatch(/Verify Country ES or EU and click Save Changes/i);
+    expect(ebStep2Text).toMatch(/Verify Country \(ES or your bank’s 2-letter ISO code\) and click Save Changes/i);
     expect(ebStep2Text).not.toMatch(/Enter a per-bank slug/i);
 
     // browser_fallback with empty importsDir falls back to ${PLUGIN_DATA}/imports/manual/<slug>/

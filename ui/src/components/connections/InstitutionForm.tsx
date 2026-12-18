@@ -7,6 +7,7 @@
  */
 import React, { useId } from 'react';
 import { CheckCircle2, ExternalLink, Eye, EyeOff, Info, KeyRound, Plus, X } from 'lucide-react';
+import { getIsoCountryName } from '../../lib/isoCountries';
 import type { ConnectionsPayload } from '../../types';
 import {
   CONNECTOR_TYPE_OPTIONS,
@@ -15,7 +16,11 @@ import {
   getInstitutionLinkingGuide,
   resolveKeyringShortcutSlug,
 } from '../institutionGuides';
-import type { InstitutionFormState } from './useInstitutionForm';
+import {
+  OTHER_COUNTRY_OPTION,
+  getPresetCountryOptions,
+  type InstitutionFormState,
+} from './useInstitutionForm';
 
 function renderGuideSegments(segments: ReadonlyArray<GuideSegment>): React.ReactNode {
   return segments.map((seg, idx) => {
@@ -56,7 +61,12 @@ export function InstitutionForm({
     instConnector,
     handleConnectorChange,
     instCountry,
+    instCountrySelect,
+    instCustomCountry,
+    instInitialCountry,
+    countryError,
     handleCountryChange,
+    handleCustomCountryChange,
     instVpn,
     setInstVpn,
     instPortal,
@@ -87,10 +97,17 @@ export function InstitutionForm({
     handleOpenGuideLink,
   } = form;
 
+  const presetCountryOptions = getPresetCountryOptions(connections.country_groups);
+  const showLegacyEuOption = editingInstId !== null && instInitialCountry === 'EU';
+  const customCountryName =
+    instCountrySelect === OTHER_COUNTRY_OPTION ? getIsoCountryName(instCustomCountry) : null;
+
   const linkingGuide = getInstitutionLinkingGuide(instConnector, {
     slug: instId,
-    countryGroup: instCountry,
-    countryGroupCodes: Object.keys(connections.country_groups),
+    countryGroup: instCountry || 'GLOBAL',
+    countryGroupCodes: Object.keys(connections.country_groups).filter(
+      (c) => c.trim().toUpperCase() !== 'EU',
+    ),
     isEditing: editingInstId !== null,
     sharedEnableBanking: connections.shared_enable_banking,
     sharedPlaid: connections.shared_plaid,
@@ -159,25 +176,46 @@ export function InstitutionForm({
         <select
           aria-label="Country / VPN Group"
           className="fp-select"
-          value={instCountry}
+          value={instCountrySelect}
           onChange={(e) => handleCountryChange(e.target.value)}
         >
-          {Array.from(
-            new Set([
-              'US',
-              'ES',
-              'EU',
-              'GLOBAL',
-              ...Object.keys(connections.country_groups).map((c) => c.trim().toUpperCase()),
-              instCountry,
-            ].filter(Boolean)),
-          ).map((code) => (
+          {presetCountryOptions.map((code) => (
             <option key={code} value={code}>
               Country: {code}
             </option>
           ))}
+          {showLegacyEuOption && <option value="EU">Country: EU (Legacy)</option>}
+          <option value={OTHER_COUNTRY_OPTION}>Other (2-letter ISO code)…</option>
         </select>
+        {instCountrySelect === OTHER_COUNTRY_OPTION && (
+          <>
+            <input
+              aria-label="Other ISO Country Code"
+              aria-invalid={countryError ? true : undefined}
+              required
+              maxLength={2}
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              className="fp-input"
+              style={{ width: 145 }}
+              placeholder="ISO code (e.g. DE)"
+              value={instCustomCountry}
+              onChange={(e) => handleCustomCountryChange(e.target.value)}
+            />
+            {customCountryName && (
+              <span className="fp-kpi-sub" style={{ alignSelf: 'center' }}>
+                {customCountryName}
+              </span>
+            )}
+          </>
+        )}
       </div>
+      {countryError && (
+        <div role="alert" className="fp-alert fp-alert--danger" style={{ marginTop: 4 }}>
+          {countryError}
+        </div>
+      )}
       {(instConnector === 'ibkr_flex' || instConnector.endsWith('_mcp')) && (
         <div className="fp-form-row">
           <input

@@ -480,10 +480,78 @@ describe('Add Institution (create)', () => {
     expect(select('Plaid Environment').value).toBe('production');
   });
 
-  it('lists the default and configured country groups (trimmed, uppercased) once each', () => {
+  it('lists the default and configured non-EU country groups once each, omits EU, and includes Other', () => {
     renderTab();
     const options = Array.from(select('Country / VPN Group').options).map((o) => o.value);
-    expect(options).toEqual(['US', 'ES', 'EU', 'GLOBAL', 'CA']);
+    expect(options).toEqual(['US', 'ES', 'GLOBAL', 'CA', '__OTHER__']);
+    expect(options).not.toContain('EU');
+  });
+
+  it('supports Other country with valid 2-letter ISO code and rejects invalid codes', async () => {
+    const h = renderTab();
+    type('Institution Slug', 'synthetic_de_bank');
+    type('Institution Display Name', 'Synthetic Germany Bank');
+    choose('Country / VPN Group', '__OTHER__');
+    expect(vpnBox().checked).toBe(true);
+    expect(vpnBox()).not.toBeDisabled();
+
+    // Invalid 2-letter code shows inline error and blocks submit
+    type('Other ISO Country Code', 'xx');
+    expect(input('Other ISO Country Code').value).toBe('XX');
+    expect(within(form()).getByRole('alert')).toHaveTextContent(/valid 2-letter ISO country code/i);
+    await submit();
+    expect(addCalls(h)).toHaveLength(0);
+
+    // EU is not a valid ISO 3166-1 alpha-2 country code
+    type('Other ISO Country Code', 'eu');
+    expect(within(form()).getByRole('alert')).toHaveTextContent(/valid 2-letter ISO country code/i);
+    await submit();
+    expect(addCalls(h)).toHaveLength(0);
+
+    // Valid ISO code clears error, previews country name, and submits uppercase code
+    type('Other ISO Country Code', 'de');
+    expect(input('Other ISO Country Code').value).toBe('DE');
+    expect(within(form()).queryByRole('alert')).toBeNull();
+    expect(within(form()).getByText('Germany')).toBeInTheDocument();
+    await submit();
+    expect(lastPayload(h)).toMatchObject({
+      mode: 'create',
+      id: 'synthetic_de_bank',
+      country_group: 'DE',
+      require_vpn_match: true,
+    });
+  });
+
+  it('only renders Sync <country> buttons for countries with institutions and includes custom ISO countries', () => {
+    const conns = makeConnections({
+      country_groups: {
+        US: { label: 'United States', expected_ip_countries: ['US'] },
+        ES: { label: 'Spain / EU', expected_ip_countries: ['ES'] },
+        EU: { label: 'European Union', expected_ip_countries: ['ES', 'DE'] },
+        GLOBAL: { label: 'Global (No VPN Required)', expected_ip_countries: [] },
+      },
+      institutions: [
+        makeInstitution({ id: 'syn_us', name: 'Syn US', country_group: 'US' }),
+        makeInstitution({ id: 'syn_de', name: 'Syn DE', country_group: 'DE' }),
+      ],
+    });
+    const h = renderTab();
+    h.rerenderWith({}, conns);
+    expect(screen.getByRole('button', { name: /Sync US \(United States\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Sync DE \(Germany\)/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Sync ES/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Sync EU/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Sync GLOBAL/i })).not.toBeInTheDocument();
+  });
+
+  it('shows empty-state sync guidance when no institutions exist', () => {
+    const conns = makeConnections({ institutions: [] });
+    const h = renderTab();
+    h.rerenderWith({}, conns);
+    const syncHeading = screen.getByRole('heading', { name: /VPN-Safe On-Demand Sync/i });
+    const syncCard = syncHeading.closest('.fp-card') as HTMLElement;
+    expect(within(syncCard).queryByRole('button', { name: /^Sync /i })).not.toBeInTheDocument();
+    expect(within(syncCard).getByText(/No institutions configured yet/i)).toBeInTheDocument();
   });
 
   it('ignores a submit while a save is in flight, and one with a blank slug or name', async () => {
@@ -651,8 +719,25 @@ describe('Edit Institution', () => {
     expect(within(select('Connector Type')).getByRole('option', { name: 'synthetic_custom_type' })).toBeInTheDocument();
 
     await editRow('Synthetic JP Bank');
-    expect(select('Country / VPN Group').value).toBe('JP');
-    expect(within(select('Country / VPN Group')).getByRole('option', { name: 'Country: JP' })).toBeInTheDocument();
+    expect(select('Country / VPN Group').value).toBe('__OTHER__');
+    expect(input('Other ISO Country Code').value).toBe('JP');
+    expect(within(form()).getByText('Japan')).toBeInTheDocument();
+  });
+
+  it('shows Country: EU (Legacy) only when editing an existing legacy EU institution', async () => {
+    const legacyConns = makeConnections({
+      institutions: [
+        makeInstitution({ id: 'legacy_eu_bank', name: 'Legacy EU Bank', connector_type: 'enable_banking', country_group: 'EU' }),
+      ],
+    });
+    const h = renderTab();
+    h.rerenderWith({}, legacyConns);
+    // Add mode must NOT expose EU
+    expect(within(select('Country / VPN Group')).queryByRole('option', { name: /EU/i })).toBeNull();
+    // Edit mode preserves legacy EU so existing rows can be edited or migrated
+    await editRow('Legacy EU Bank');
+    expect(select('Country / VPN Group').value).toBe('EU');
+    expect(within(select('Country / VPN Group')).getByRole('option', { name: 'Country: EU (Legacy)' })).toBeInTheDocument();
   });
 
   it('starting another edit clears a typed session ID', async () => {
