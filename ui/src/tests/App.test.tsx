@@ -2352,10 +2352,12 @@ describe('Financial Planner MCP App', () => {
     await Promise.resolve();
     expect(within(authPanelB).queryByDisplayValue(/bank-a-stale/i)).not.toBeInTheDocument();
 
-    // 2. Edit Bank B (country_group='DE') -> select MUST keep 'DE' instead of resetting to 'US'!
+    // 2. Edit Bank B (country_group='DE') -> select MUST open 'Other' with 'DE' instead of resetting to 'US'!
     fireEvent.click(screen.getByRole('button', { name: /Edit Bank B Germany/i }));
     const editForm = screen.getByRole('form', { name: /Edit Institution/i });
-    expect((within(editForm).getByLabelText(/Country \/ VPN Group/i) as HTMLSelectElement).value).toBe('DE');
+    expect((within(editForm).getByLabelText(/Country \/ VPN Group/i) as HTMLSelectElement).value).toBe('__OTHER__');
+    expect((within(editForm).getByLabelText(/Other ISO Country Code/i) as HTMLInputElement).value).toBe('DE');
+    expect(within(editForm).getByText('Germany')).toBeInTheDocument();
 
     // 3. M9: Delete returning status='not_found' shows honest warning instead of 'Deleted...'
     fireEvent.click(screen.getByRole('button', { name: /Delete Bank A Spain/i }));

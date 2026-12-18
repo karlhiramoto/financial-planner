@@ -11,7 +11,7 @@ import httpx
 from pydantic import BaseModel, Field, PrivateAttr
 
 from ..db.repository import LedgerRepository, utc_now_iso
-from ..profile import UserProfile
+from ..profile import UserProfile, resolve_expected_ip_countries
 from .residual_cash import ResidualCashWatch
 
 URL_CREDS_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+@)", re.IGNORECASE)
@@ -229,8 +229,7 @@ class SyncOrchestrator:
                 continue
 
             if self.profile.ip_preflight_enabled and not skip_vpn_check and inst["require_vpn_match"]:
-                group_cfg = self.profile.country_groups.get(inst["country_group"].upper())
-                expected = [c.upper() for c in (group_cfg.expected_ip_countries if group_cfg else [inst["country_group"]])]
+                expected = resolve_expected_ip_countries(self.profile.country_groups, inst["country_group"])
                 if expected and detected_country not in expected:
                     blocked_any_vpn = True
                     msg = (

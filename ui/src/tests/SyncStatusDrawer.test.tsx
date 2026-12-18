@@ -920,11 +920,26 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
         return {
           server_api_version: EXPECTED_SERVER_API_VERSION,
           server_app_tools: [...REQUIRED_APP_TOOLS],
-          connections: makeConnections(),
+          connections: connsWithDisabledEs,
         };
       }
       return {};
     });
+
+    const baseConns = makeConnections();
+    const connsWithDisabledEs = {
+      ...baseConns,
+      institutions: [
+        ...baseConns.institutions,
+        {
+          ...baseConns.institutions[0],
+          id: 'disabled_es_bank',
+          name: 'Disabled ES Bank',
+          country_group: 'ES',
+          enabled: false,
+        },
+      ],
+    };
 
     render(
       <App
@@ -933,7 +948,7 @@ describe('Sticky bottom SyncStatusDrawer integration in App', () => {
           active_tab: 'connections',
           currency: 'USD',
           data_mode: 'live',
-          connections: makeConnections(),
+          connections: connsWithDisabledEs,
         }}
       />,
     );

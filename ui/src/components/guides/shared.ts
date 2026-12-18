@@ -38,7 +38,7 @@ export function buildEuSyncActionSegments(country: string, countryGroupCodes?: s
     .filter((c) => Boolean(c) && c !== 'US' && c !== 'GLOBAL');
   const uniqueEuCodes = Array.from(new Set(euCodes));
   if (uniqueEuCodes.length === 0) {
-    return [{ strong: 'Sync ES' }, ' or ', { strong: 'Sync EU' }];
+    return [{ strong: 'Sync ES' }];
   }
   const prioritized = [
     ...['ES', 'EU'].filter((code) => uniqueEuCodes.includes(code)),

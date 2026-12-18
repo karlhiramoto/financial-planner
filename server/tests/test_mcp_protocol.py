@@ -890,21 +890,97 @@ async def test_institution_edit_delete_and_enable_banking_sca_mcp_tools(tmp_path
         {"connector_id": "enable_banking", "field": "redirect_url", "value": "https://callback.example/"},
     )
 
-    # 3. Create mode rejects duplicates (S8); update mode rejects connector_type change and merges server config (S7)
+    # 3. Create mode rejects EU & invalid ISO codes; legacy EU rows remain updatable (and S5 guards Enable Banking)
+    with pytest.raises(Exception, match="Invalid country_group 'EU'"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "rejected_eu",
+                    "name": "Rejected EU",
+                    "connector_type": "enable_banking",
+                    "country_group": "EU",
+                }
+            },
+        )
+    with pytest.raises(Exception, match="Invalid country_group 'XX'"):
+        await mcp.call_tool(
+            "app_add_institution",
+            {
+                "payload": {
+                    "mode": "create",
+                    "id": "rejected_xx",
+                    "name": "Rejected XX",
+                    "connector_type": "manual",
+                    "country_group": "XX",
+                }
+            },
+        )
+    # Valid 2-letter ISO 3166-1 alpha-2 codes (e.g. 'de' -> 'DE') are accepted
     await mcp.call_tool(
         "app_add_institution",
         {
             "payload": {
                 "mode": "create",
-                "id": "openbank_es",
-                "name": "Openbank Draft",
-                "connector_type": "enable_banking",
-                "country_group": "EU",  # Tests S5: EU must NOT be passed to Enable Banking as country code!
+                "id": "demo_de_bank",
+                "name": "Demo Germany Bank",
+                "connector_type": "manual",
+                "country_group": "de",
                 "require_vpn_match": True,
-                "portal_url": "https://www.openbank.es",
-                "config": {"aspsp_name": "Openbank", "tx_lookback_days": 120},
             }
         },
+    )
+    de_row = runtime.repo.get_institution("demo_de_bank")
+    assert de_row is not None and de_row["country_group"] == "DE"
+    await mcp.call_tool("app_delete_institution", {"institution_id": "demo_de_bank"})
+
+    # Verify legacy EU VPN pre-flight fallback works even when default profile omits EU from country_groups
+    from financial_planner.connectors.base import IpCountryChecker, SyncOrchestrator
+    from financial_planner.profile import UserProfile, resolve_expected_ip_countries
+
+    default_profile = UserProfile()
+    assert "EU" not in default_profile.country_groups
+    assert "ES" in resolve_expected_ip_countries(default_profile.country_groups, "EU")
+
+    class _StaticIpChecker(IpCountryChecker):
+        def __init__(self, country: str) -> None:
+            super().__init__()
+            self._country = country
+
+        async def detect_country(self) -> str | None:
+            return self._country
+
+    runtime.repo.upsert_institution(
+        {
+            "id": "legacy_eu_vpn_check",
+            "name": "Legacy EU VPN Check",
+            "connector_type": "enable_banking",
+            "country_group": "EU",
+            "require_vpn_match": True,
+            "enabled": True,
+        }
+    )
+    orch_es = SyncOrchestrator(runtime.repo, default_profile, ip_checker=_StaticIpChecker("ES"))
+    res_es = await orch_es.run_sync(country="EU", force=True)
+    assert all(r["status"] != "vpn_mismatch" for r in res_es["results"])
+    orch_us = SyncOrchestrator(runtime.repo, default_profile, ip_checker=_StaticIpChecker("US"))
+    res_us = await orch_us.run_sync(country="EU", force=True)
+    assert any(r["institution_id"] == "legacy_eu_vpn_check" and r["status"] == "vpn_mismatch" for r in res_us["results"])
+    await mcp.call_tool("app_delete_institution", {"institution_id": "legacy_eu_vpn_check"})
+
+    # Seed a legacy EU row directly in SQLite to test S5 (EU must NOT be passed to Enable Banking as country code)
+    # and verify mode="create" rejects duplicates (S8), mode="update" preserves legacy EU and merges server config (S7)
+    runtime.repo.upsert_institution(
+        {
+            "id": "openbank_es",
+            "name": "Openbank Draft",
+            "connector_type": "enable_banking",
+            "country_group": "EU",
+            "require_vpn_match": True,
+            "portal_url": "https://www.openbank.es",
+            "config_json": json.dumps({"aspsp_name": "Openbank", "tx_lookback_days": 120}),
+        }
     )
     with pytest.raises(Exception, match="already exists"):
         await mcp.call_tool(

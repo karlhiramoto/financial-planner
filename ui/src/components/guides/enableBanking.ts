@@ -83,9 +83,13 @@ export function buildEnableBankingGuide(base: GuideBase): InstitutionLinkingGuid
           { code: country },
           ' — switch it to ',
           { code: 'ES' },
-          ' or ',
-          { code: 'EU' },
-          ' for European PSD2 banks.',
+          ' or your bank’s 2-letter ISO country code (via ',
+          { strong: 'Other' },
+          ', e.g. ',
+          { code: 'DE' },
+          ', ',
+          { code: 'FR' },
+          ') for European PSD2 banks.',
         ]
       : undefined;
 
@@ -99,11 +103,9 @@ export function buildEnableBankingGuide(base: GuideBase): InstitutionLinkingGuid
       sharedSetupStep,
       ctx.isEditing
         ? [
-            'Verify Country ',
+            'Verify Country (',
             { code: 'ES' },
-            ' or ',
-            { code: 'EU' },
-            ' and click ',
+            ' or your bank’s 2-letter ISO code) and click ',
             { strong: saveAction },
             ' if you updated any settings above.',
           ]
@@ -117,8 +119,8 @@ export function buildEnableBankingGuide(base: GuideBase): InstitutionLinkingGuid
             '), pick Country ',
             { code: 'ES' },
             ' or ',
-            { code: 'EU' },
-            ', and click ',
+            { strong: 'Other' },
+            ' (any 2-letter ISO country code), and click ',
             { strong: saveAction },
             ' (leave per-bank App ID & Session ID blank).',
           ],

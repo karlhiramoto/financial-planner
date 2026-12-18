@@ -21,6 +21,7 @@ import {
   isSafeHttpUrl,
 } from '../types';
 import { errMsg } from '../lib/format';
+import { getIsoCountryName } from '../lib/isoCountries';
 import { BackupRestoreCard } from './BackupRestoreCard';
 import { CredentialForm } from './connections/CredentialForm';
 import { DriveFoldersCard } from './connections/DriveFoldersCard';
@@ -31,7 +32,7 @@ import { PlaidLinkPanel } from './connections/PlaidLinkPanel';
 import { RobinhoodAuthPanel } from './connections/RobinhoodAuthPanel';
 import { useCredentialForm } from './connections/useCredentialForm';
 import { useEnableBankingAuth } from './connections/useEnableBankingAuth';
-import { useInstitutionForm } from './connections/useInstitutionForm';
+import { getPresetCountryOptions, useInstitutionForm } from './connections/useInstitutionForm';
 import { usePlaidLink } from './connections/usePlaidLink';
 import { useRobinhoodAuth } from './connections/useRobinhoodAuth';
 import type { ConnectionsFeedback } from './connections/types';
@@ -236,6 +237,53 @@ export const ConnectionsTab: React.FC<Props> = ({
     };
   }, [connections?.institutions, instSort]);
 
+  const visibleSyncCountries = useMemo(() => {
+    const institutions = connections?.institutions ?? [];
+    const activeCodes = new Set<string>();
+    for (const inst of institutions) {
+      const code = (inst.country_group || '').trim().toUpperCase();
+      if (code) activeCodes.add(code);
+    }
+    if (syncingCountry) {
+      const inFlight = syncingCountry.trim().toUpperCase();
+      if (inFlight) activeCodes.add(inFlight);
+    }
+    if (activeCodes.size === 0) return [];
+
+    const configuredEntries = Object.entries(connections?.country_groups ?? {});
+    const configuredLabelByCode = new Map<string, string>();
+    const ordered: Array<{ code: string; label: string | null }> = [];
+    const seen = new Set<string>();
+
+    for (const [rawCode, grp] of configuredEntries) {
+      const code = rawCode.trim().toUpperCase();
+      if (!code) continue;
+      const lbl = (grp?.label || '').trim();
+      if (lbl && !configuredLabelByCode.has(code)) {
+        configuredLabelByCode.set(code, lbl);
+      }
+      if (activeCodes.has(code) && !seen.has(code)) {
+        seen.add(code);
+        ordered.push({
+          code,
+          label: lbl || getIsoCountryName(code),
+        });
+      }
+    }
+
+    const extraCodes = Array.from(activeCodes)
+      .filter((code) => !seen.has(code))
+      .sort((a, b) => a.localeCompare(b));
+    for (const code of extraCodes) {
+      seen.add(code);
+      ordered.push({
+        code,
+        label: configuredLabelByCode.get(code) || getIsoCountryName(code),
+      });
+    }
+    return ordered;
+  }, [connections?.institutions, connections?.country_groups, syncingCountry]);
+
   if (!connections) {
     return <LoadingCard message="Loading connections & sync status..." />;
   }
@@ -252,7 +300,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   };
 
   const startEditInstitution = (inst: InstitutionItem) => {
-    loadInstitutionForEdit(inst);
+    loadInstitutionForEdit(inst, getPresetCountryOptions(connections?.country_groups));
     setConfirmDeleteInst(null);
     resetEnableBankingAuthState();
     resetRobinhoodAuthState();
@@ -589,41 +637,53 @@ export const ConnectionsTab: React.FC<Props> = ({
           Zero automatic startup polling. Connect your VPN to the matching country first, then sync that country group on demand.
         </p>
         <div className="fp-form-row">
-          {Object.entries(connections.country_groups).map(([code, grp]) => {
-            const isSyncingThis =
-              syncingCountry !== null &&
-              syncingCountry.trim().toUpperCase() === code.trim().toUpperCase();
-            return (
-              <button
-                key={code}
-                type="button"
-                className={`fp-btn ${code === 'GLOBAL' ? 'fp-btn--primary' : ''}`}
-                disabled={!canSync || syncPending || syncingCountry !== null || syncingInstitutionId !== null}
-                aria-busy={isSyncingThis || undefined}
-                title={
-                  !canSync
-                    ? 'Sync unavailable: host server tools are not connected.'
-                    : syncingInstitutionId !== null || (syncingCountry !== null && !isSyncingThis)
-                      ? 'Waiting for the current sync request to finish.'
-                      : syncPending && syncingCountry === null
-                        ? 'Waiting for the previous sync request to finish.'
-                        : undefined
-                }
-                onClick={(e) => runCountrySync(code, e.currentTarget)}
-              >
-                {isSyncingThis ? (
-                  <RefreshCw size={13} aria-hidden="true" className="fp-spin" />
-                ) : (
-                  <Globe size={13} aria-hidden="true" />
-                )}{' '}
-                {isSyncingThis ? `Syncing ${code}...` : `Sync ${code} (${grp.label})`}
-              </button>
-            );
-          })}
-          <label className="fp-kpi-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <input type="checkbox" checked={forceSync} onChange={(e) => setForceSync(e.target.checked)} />
-            Force refresh (&lt;24h)
-          </label>
+          {visibleSyncCountries.length === 0 ? (
+            <span className="fp-kpi-sub">
+              No institutions configured yet. Add an institution below to enable country sync.
+            </span>
+          ) : (
+            <>
+              {visibleSyncCountries.map(({ code, label }) => {
+                const isSyncingThis =
+                  syncingCountry !== null &&
+                  syncingCountry.trim().toUpperCase() === code.trim().toUpperCase();
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    className={`fp-btn ${code === 'GLOBAL' ? 'fp-btn--primary' : ''}`}
+                    disabled={!canSync || syncPending || syncingCountry !== null || syncingInstitutionId !== null}
+                    aria-busy={isSyncingThis || undefined}
+                    title={
+                      !canSync
+                        ? 'Sync unavailable: host server tools are not connected.'
+                        : syncingInstitutionId !== null || (syncingCountry !== null && !isSyncingThis)
+                          ? 'Waiting for the current sync request to finish.'
+                          : syncPending && syncingCountry === null
+                            ? 'Waiting for the previous sync request to finish.'
+                            : undefined
+                    }
+                    onClick={(e) => runCountrySync(code, e.currentTarget)}
+                  >
+                    {isSyncingThis ? (
+                      <RefreshCw size={13} aria-hidden="true" className="fp-spin" />
+                    ) : (
+                      <Globe size={13} aria-hidden="true" />
+                    )}{' '}
+                    {isSyncingThis
+                      ? `Syncing ${code}...`
+                      : label
+                        ? `Sync ${code} (${label})`
+                        : `Sync ${code}`}
+                  </button>
+                );
+              })}
+              <label className="fp-kpi-sub" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <input type="checkbox" checked={forceSync} onChange={(e) => setForceSync(e.target.checked)} />
+                Force refresh (&lt;24h)
+              </label>
+            </>
+          )}
         </div>
         {syncPending && syncingCountry === null && syncingInstitutionId === null && (
           <p className="fp-kpi-sub" role="status" style={{ margin: 0 }}>

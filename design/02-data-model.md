@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS institutions (
     id TEXT PRIMARY KEY,                     -- slug e.g. 'ibkr', 'schwab', 'eu_bank_a'
     name TEXT NOT NULL,
     connector_type TEXT NOT NULL,            -- ibkr_flex|ibkr_mcp|schwab_api|schwab_mcp|robinhood_mcp|enable_banking|simplefin|plaid|teller(deprecated)|gdrive_folder|browser_fallback|sheets_bootstrap|manual
-    country_group TEXT NOT NULL DEFAULT 'GLOBAL', -- US|ES|EU|UK|GLOBAL|custom
+    country_group TEXT NOT NULL DEFAULT 'GLOBAL', -- GLOBAL or valid ISO 3166-1 alpha-2 code (US|ES|DE|GB|...; legacy EU preserved on existing rows)
     require_vpn_match INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     sync_cadence_hours INTEGER NOT NULL DEFAULT 24,
