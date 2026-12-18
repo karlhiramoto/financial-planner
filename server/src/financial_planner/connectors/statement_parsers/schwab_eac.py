@@ -909,11 +909,12 @@ def parse_schwab_eac_csv(
         return None
 
     head_block = "\n".join(lines[:10]).lower()
+    head_compact = re.sub(r"[\s_]+", "", head_block)
     has_title = "equity awards center" in head_block
     has_parent_cols = (
-        "disbursement election" in head_block
-        and "action" in head_block
-        and "symbol" in head_block
+        "disbursementelection" in head_compact
+        and "action" in head_compact
+        and "symbol" in head_compact
     )
     if not (has_title or has_parent_cols):
         return None
@@ -925,27 +926,35 @@ def parse_schwab_eac_csv(
     if len(rows) > MAX_EAC_CSV_ROWS or any(len(r) > MAX_EAC_CSV_COLS for r in rows):
         return None
 
-    # Locate parent header row
+    # Locate parent header row (supports both legacy spaced headers and 2026 compact CamelCase headers)
     header_idx: int | None = None
     parent_headers: list[str] = []
     for idx, row in enumerate(rows[:10]):
-        norm_cols = [c.strip().lower() for c in row]
+        norm_cols = [re.sub(r"[\s_]+", "", c.strip().lower()) for c in row]
         if "date" in norm_cols and "action" in norm_cols and "symbol" in norm_cols:
             header_idx = idx
-            parent_headers = [c.strip().lower() for c in row]
+            parent_headers = norm_cols
             break
     if header_idx is None:
         return None
 
-    # Require at least one EAC detail sub-header ("Vest Date" + "Vest FMV") for strict isolation
+    is_flat_eac_header = "vestdate" in parent_headers and (
+        "vestfairmarketvalue" in parent_headers or "vestfmv" in parent_headers
+    )
+    # Require either the EAC title, flat 2026 EAC columns, or an indented ("Vest Date" + "Vest FMV") sub-header
     has_vest_subrow = any(
         len(r) >= 4
         and not r[0].strip()
-        and "vest date" in {c.strip().lower() for c in r}
-        and "vest fmv" in {c.strip().lower() for c in r}
+        and (
+            "vestdate" in {re.sub(r"[\s_]+", "", c.strip().lower()) for c in r}
+            and (
+                "vestfmv" in {re.sub(r"[\s_]+", "", c.strip().lower()) for c in r}
+                or "vestfairmarketvalue" in {re.sub(r"[\s_]+", "", c.strip().lower()) for c in r}
+            )
+        )
         for r in rows[header_idx + 1 :]
     )
-    if not (has_title or has_vest_subrow):
+    if not (has_title or is_flat_eac_header or has_vest_subrow):
         return None
 
     lot_events: list[dict[str, Any]] = []
@@ -1001,24 +1010,66 @@ def parse_schwab_eac_csv(
                         "ticker": symbol or primary_ticker,
                     }
                 )
+            if is_flat_eac_header and tx_date and action in {"deposit", "sale"}:
+                inline_sym = (symbol or primary_ticker or "").strip().upper()
+                inline_vest_dt = _parse_eac_date(vals.get("vestdate"))
+                inline_vest_fmv = _parse_money_cell(vals.get("vestfmv") or vals.get("vestfairmarketvalue"))
+                if inline_sym and inline_vest_dt and inline_vest_fmv is not None and inline_vest_fmv > 0.0:
+                    if action == "deposit":
+                        inline_dep_qty = parse_number(vals.get("shares") or "") or qty
+                        if inline_dep_qty is not None and abs(float(inline_dep_qty)) > 1e-9:
+                            lot_events.append(
+                                {
+                                    "kind": "deposit",
+                                    "ticker": inline_sym,
+                                    "tx_date": tx_date,
+                                    "vest_date": inline_vest_dt,
+                                    "grant_id": (vals.get("awardid") or vals.get("grantid") or "RSU").strip(),
+                                    "quantity": abs(float(inline_dep_qty)),
+                                    "fmv": abs(float(inline_vest_fmv)),
+                                    "sale_price": 0.0,
+                                    "proceeds": 0.0,
+                                }
+                            )
+                    elif action == "sale":
+                        inline_sold_qty = parse_number(vals.get("shares") or "") or qty
+                        if inline_sold_qty is not None and abs(float(inline_sold_qty)) > 1e-9:
+                            sale_px = _parse_money_cell(vals.get("saleprice")) or 0.0
+                            proceeds = _parse_money_cell(vals.get("grossproceeds"))
+                            lot_events.append(
+                                {
+                                    "kind": "sale",
+                                    "ticker": inline_sym,
+                                    "tx_date": tx_date,
+                                    "vest_date": inline_vest_dt,
+                                    "grant_id": (vals.get("grantid") or vals.get("awardid") or "RSU").strip(),
+                                    "quantity": abs(float(inline_sold_qty)),
+                                    "fmv": abs(float(inline_vest_fmv)),
+                                    "sale_price": abs(float(sale_px)),
+                                    "proceeds": abs(float(proceeds)) if proceeds is not None else round(abs(float(inline_sold_qty)) * abs(float(sale_px)), 2),
+                                }
+                            )
             continue
 
         # Indented sub-row (empty first cell)
         if current_parent is None:
             continue
-        lower_cells = [c.strip().lower() for c in row[1:]]
-        if "vest date" in lower_cells and "vest fmv" in lower_cells:
+        lower_cells = [re.sub(r"[\s_]+", "", c.strip().lower()) for c in row[1:]]
+        if "vestdate" in lower_cells and ("vestfmv" in lower_cells or "vestfairmarketvalue" in lower_cells):
             sub_headers = lower_cells
             continue
-        if not sub_headers:
+        if sub_headers:
+            svals = _first_col_wins_dict(sub_headers, row[1:])
+        elif is_flat_eac_header:
+            svals = _first_col_wins_dict(parent_headers, row)
+        else:
             continue
 
-        svals = _first_col_wins_dict(sub_headers, row[1:])
         tx_date = current_parent.get("tx_date")
         action = str(current_parent.get("action") or "")
         parent_sym = str(current_parent.get("symbol") or primary_ticker or "").strip().upper()
-        vest_date = _parse_eac_date(svals.get("vest date"))
-        vest_fmv = _parse_money_cell(svals.get("vest fmv"))
+        vest_date = _parse_eac_date(svals.get("vestdate"))
+        vest_fmv = _parse_money_cell(svals.get("vestfmv") or svals.get("vestfairmarketvalue"))
         if not tx_date or not vest_date or vest_fmv is None or vest_fmv <= 0.0 or not parent_sym:
             continue
 
@@ -1026,7 +1077,7 @@ def parse_schwab_eac_csv(
             dep_qty = parse_number(svals.get("shares") or "") or current_parent.get("quantity")
             if dep_qty is None or abs(float(dep_qty)) < 1e-9:
                 continue
-            grant_id = (svals.get("award id") or svals.get("grant id") or "RSU").strip()
+            grant_id = (svals.get("awardid") or svals.get("grantid") or "RSU").strip()
             lot_events.append(
                 {
                     "kind": "deposit",
@@ -1044,9 +1095,9 @@ def parse_schwab_eac_csv(
             sold_qty = parse_number(svals.get("shares") or "")
             if sold_qty is None or abs(float(sold_qty)) < 1e-9:
                 continue
-            sale_px = _parse_money_cell(svals.get("sale price")) or 0.0
-            proceeds = _parse_money_cell(svals.get("gross proceeds"))
-            grant_id = (svals.get("grant id") or svals.get("award id") or "RSU").strip()
+            sale_px = _parse_money_cell(svals.get("saleprice")) or 0.0
+            proceeds = _parse_money_cell(svals.get("grossproceeds"))
+            grant_id = (svals.get("grantid") or svals.get("awardid") or "RSU").strip()
             lot_events.append(
                 {
                     "kind": "sale",
