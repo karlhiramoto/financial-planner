@@ -231,6 +231,7 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             "gdrive_folders": [f.model_dump() for f in runtime.profile.gdrive_folders],
             "gdrive_standalone_oauth_configured": runtime.secrets.has_secret("gdrive_oauth", "token_json"),
             "recent_documents": runtime.repo.list_ingested_documents(limit=25, include_preview=False),
+            "document_status_counts": runtime.repo.count_ingested_documents_by_status(),
             "recent_sync_runs": runtime.repo.list_recent_sync_runs(limit=10),
         }
         if include_ui_config:

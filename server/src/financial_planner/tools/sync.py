@@ -19,6 +19,7 @@ from ..connectors.asset_classification import (
     canonicalize_investment_category,
 )
 from ..connectors.gdrive_statements import (
+    _redact_sensitive_preview,
     commit_reviewed_statement,
     ingest_document_manifest,
     resolve_confined_path,
@@ -49,6 +50,7 @@ from . import ToolContext
 def register(ctx: ToolContext) -> None:
     mcp = ctx.mcp
     runtime = ctx.runtime
+    _app_tool = ctx.app_tool
     _build_connections_payload = ctx.build_connections_payload
 
     @mcp.tool(name="get_connections_status", title="Get Financial Connections Status")
@@ -532,3 +534,181 @@ def register(ctx: ToolContext) -> None:
             else:
                 runtime.activate_live_mode()
         return {"status": "switched", "data_mode": "demo" if runtime.demo else "live"}
+
+    def _list_ingested_documents_impl(
+        *,
+        status: Literal["all", "needs_review", "parsed", "ignored"] = "needs_review",
+        limit: int = 100,
+        offset: int = 0,
+        include_preview: bool = False,
+    ) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 200):
+            raise ValueError("limit must be an integer between 1 and 200.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= 100_000):
+            raise ValueError("offset must be an integer between 0 and 100000.")
+        if not isinstance(include_preview, bool):
+            raise ValueError("include_preview must be a boolean.")
+        status_filter = None if status == "all" else status
+        with runtime._lifecycle_lock:
+            target_repo = runtime.repo
+            with target_repo.connect() as conn:
+                status_counts = target_repo.count_ingested_documents_by_status(conn=conn)
+                docs = target_repo.list_ingested_documents(
+                    limit=limit,
+                    status=status_filter,
+                    offset=offset,
+                    include_preview=include_preview,
+                    conn=conn,
+                )
+        if include_preview:
+            remaining_chars = 24_000
+            for doc in docs:
+                raw_txt = doc.get("raw_preview_text")
+                if isinstance(raw_txt, str):
+                    cap = min(1_500, remaining_chars)
+                    redacted = _redact_sensitive_preview(raw_txt[: cap + 256]) if cap > 0 else ""
+                    if len(redacted) > cap or len(raw_txt) > cap:
+                        doc["raw_preview_text"] = redacted[:cap]
+                        doc["preview_truncated"] = True
+                    else:
+                        doc["raw_preview_text"] = redacted
+                        doc["preview_truncated"] = False
+                    remaining_chars = max(0, remaining_chars - len(doc["raw_preview_text"]))
+        total_for_filter = status_counts["total"] if status == "all" else int(status_counts.get(status, 0))
+        return {
+            "status_filter": status,
+            "status_counts": status_counts,
+            "total": total_for_filter,
+            "limit": limit,
+            "offset": offset,
+            "documents": docs,
+        }
+
+    def _update_ingested_documents_status_impl(
+        *,
+        document_ids: list[int],
+        action: Literal["ignore", "restore"],
+    ) -> dict[str, Any]:
+        if not isinstance(document_ids, list) or not document_ids:
+            raise ValueError("document_ids must be a non-empty list of document IDs.")
+        if len(document_ids) > 200:
+            raise ValueError("document_ids cannot exceed 200 items per call.")
+        unique_ids: list[int] = []
+        seen: set[int] = set()
+        for idx, raw_id in enumerate(document_ids):
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not (1 <= raw_id <= _SQLITE_MAX_INT64):
+                raise ValueError(f"document_ids[{idx}] must be a positive 64-bit integer.")
+            if raw_id not in seen:
+                seen.add(raw_id)
+                unique_ids.append(raw_id)
+        if action == "ignore":
+            target_status = "ignored"
+            allowed_from = ("needs_review",)
+        elif action == "restore":
+            target_status = "needs_review"
+            allowed_from = ("ignored",)
+        else:
+            raise ValueError("action must be 'ignore' or 'restore'.")
+
+        with runtime.sync_lease() as lease:
+            target_repo = lease.repo
+            with target_repo.immediate_transaction() as conn:
+                updated = target_repo.bulk_update_ingested_document_status(
+                    unique_ids,
+                    status=target_status,
+                    allowed_from_statuses=allowed_from,
+                    conn=conn,
+                )
+                status_counts = target_repo.count_ingested_documents_by_status(conn=conn)
+        return {
+            "action": action,
+            "requested_count": len(unique_ids),
+            "updated_count": updated,
+            "skipped_count": len(unique_ids) - updated,
+            "status_counts": status_counts,
+        }
+
+    @mcp.tool(name="list_ingested_documents", title="List Ingested Statement Documents")
+    def list_ingested_documents(
+        status: Literal["all", "needs_review", "parsed", "ignored"] = "needs_review",
+        limit: StrictInt = 100,
+        offset: StrictInt = 0,
+        include_preview: StrictBool = False,
+    ) -> dict[str, Any]:
+        """List ingested statement documents filtered by status (`needs_review`, `parsed`, `ignored`, or `all`)."""
+        return _list_ingested_documents_impl(
+            status=status,
+            limit=limit,
+            offset=offset,
+            include_preview=include_preview,
+        )
+
+    @mcp.tool(name="update_ingested_documents_status", title="Dismiss or Restore Review Statement Documents")
+    def update_ingested_documents_status(
+        document_ids: list[StrictInt],
+        action: Literal["ignore", "restore"],
+    ) -> dict[str, Any]:
+        """Dismiss `needs_review` documents (`ignore`) or restore `ignored` documents back to `needs_review` (`restore`). Never alters `parsed` documents."""
+        return _update_ingested_documents_status_impl(document_ids=document_ids, action=action)
+
+    @_app_tool("app_list_ingested_documents")
+    def app_list_ingested_documents(
+        status: Literal["all", "needs_review", "parsed", "ignored"] = "needs_review",
+        limit: StrictInt = 100,
+        offset: StrictInt = 0,
+    ) -> dict[str, Any]:
+        """List ingested statement documents for the Connections tab review queue."""
+        return _list_ingested_documents_impl(
+            status=status,
+            limit=limit,
+            offset=offset,
+            include_preview=False,
+        )
+
+    @_app_tool("app_get_ingested_document_preview")
+    def app_get_ingested_document_preview(document_id: StrictInt) -> dict[str, Any]:
+        """Return redacted preview text and extracted summary for one ingested document in the Connections tab UI."""
+        if isinstance(document_id, bool) or not isinstance(document_id, int) or not (1 <= document_id <= _SQLITE_MAX_INT64):
+            raise ValueError("document_id must be a positive 64-bit integer.")
+        with runtime._lifecycle_lock:
+            doc = runtime.repo.get_ingested_document(document_id)
+        if doc is None:
+            raise ValueError(f"Document ID {document_id} not found.")
+        extracted_summary: Any = None
+        raw_summary = doc.get("extracted_summary_json")
+        if isinstance(raw_summary, str) and raw_summary.strip():
+            try:
+                extracted_summary = json.loads(raw_summary)
+            except json.JSONDecodeError:
+                extracted_summary = None
+        raw_preview = doc.get("raw_preview_text")
+        preview_truncated = False
+        if isinstance(raw_preview, str):
+            redacted_preview = _redact_sensitive_preview(raw_preview[:8_256])
+            if len(redacted_preview) > 8_000 or len(raw_preview) > 8_000:
+                raw_preview = redacted_preview[:8_000]
+                preview_truncated = True
+            else:
+                raw_preview = redacted_preview
+        return {
+            "id": int(doc["id"]),
+            "source_type": str(doc.get("source_type") or ""),
+            "external_id": doc.get("external_id"),
+            "source_url": doc.get("source_url"),
+            "filename": str(doc.get("filename") or ""),
+            "mime_type": doc.get("mime_type"),
+            "parser_used": doc.get("parser_used"),
+            "status": str(doc.get("status") or ""),
+            "ingested_at": str(doc.get("ingested_at") or ""),
+            "extracted_summary": extracted_summary,
+            "raw_preview_text": raw_preview if isinstance(raw_preview, str) else None,
+            "preview_truncated": preview_truncated,
+        }
+
+    @_app_tool("app_update_ingested_documents_status")
+    def app_update_ingested_documents_status(
+        document_ids: list[StrictInt],
+        action: Literal["ignore", "restore"],
+    ) -> dict[str, Any]:
+        """Dismiss `needs_review` documents or restore `ignored` documents from the Connections tab UI."""
+        return _update_ingested_documents_status_impl(document_ids=document_ids, action=action)

@@ -57,14 +57,18 @@ interface Harness {
   onRefresh: ReturnType<typeof vi.fn>;
 }
 
-function renderTab(connections: ConnectionsPayload, bridgeOverrides: Partial<HostBridge> = {}): Harness {
+function renderTab(
+  connections: ConnectionsPayload,
+  bridgeOverrides: Partial<HostBridge> = {},
+  options: { canSync?: boolean } = {},
+): Harness {
   const bridge = makeBridge(bridgeOverrides);
   const onRefresh = vi.fn(async () => {});
   render(
     <ConnectionsTab
       connections={connections}
       bridge={bridge}
-      canSync
+      canSync={options.canSync ?? true}
       syncPending={false}
       syncingCountry={null}
       onSyncCountry={vi.fn(async () => {})}
@@ -315,11 +319,11 @@ describe('Recent Ingested Documents & Provenance card', () => {
   });
 
   it('lists documents with parser fallback, status badge tone, minute-precision time, and Open links', () => {
-    renderTab(makeConnections({ recent_documents: DOCUMENTS }));
+    renderTab(makeConnections({ recent_documents: DOCUMENTS }), {}, { canSync: false });
     const table = within(documentsCard()).getByRole('table');
     const rows = within(table).getAllByRole('row');
     expect(rows.map((r) => Array.from(r.querySelectorAll('td, th')).map((c) => c.textContent?.trim()))).toEqual([
-      ['File', 'Source', 'Parser', 'Status', 'Ingested', 'Link'],
+      ['File', 'Source', 'Parser', 'Status', 'Ingested', 'Actions'],
       ['synthetic_owner_statement.pdf', 'gdrive', 'appfolio_pdf', 'parsed', '2026-12-01T09:30', 'Open'],
       ['synthetic_broker_export.csv', 'imports_dir', 'pending', 'needs_review', '2026-12-02T14:05', '—'],
     ]);
@@ -329,7 +333,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
   });
 
   it('hides Open links when the host cannot open links', () => {
-    renderTab(makeConnections({ recent_documents: DOCUMENTS }), { canOpenLinks: false });
+    renderTab(makeConnections({ recent_documents: DOCUMENTS }), { canOpenLinks: false }, { canSync: false });
     const card = documentsCard();
     expect(within(card).queryByRole('button', { name: /Open/ })).not.toBeInTheDocument();
     const rows = within(within(card).getByRole('table')).getAllByRole('row');
@@ -341,7 +345,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
       .fn<(url: string) => Promise<void>>()
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error('Blocked by host'));
-    renderTab(makeConnections({ recent_documents: DOCUMENTS }), { openLink });
+    renderTab(makeConnections({ recent_documents: DOCUMENTS }), { openLink }, { canSync: false });
     const open = within(documentsCard()).getByRole('button', { name: /Open/ });
 
     await act(async () => {
@@ -357,5 +361,288 @@ describe('Recent Ingested Documents & Provenance card', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('Could not open link: Blocked by host');
     });
     expect(openLink).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports filtering, inspecting preview, sending to chat, dismissing, and restoring documents', async () => {
+    let doc2Status: 'needs_review' | 'ignored' = 'needs_review';
+    const currentCounts = () => ({
+      parsed: 1,
+      needs_review: doc2Status === 'needs_review' ? 1 : 0,
+      ignored: doc2Status === 'ignored' ? 1 : 0,
+      total: 2,
+    });
+    const callServerTool = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+      if (name === 'app_list_ingested_documents') {
+        const st = args?.status;
+        const allDocs = [DOCUMENTS[0], { ...DOCUMENTS[1], status: doc2Status }];
+        const docs = st === 'all' ? allDocs : allDocs.filter((d) => d.status === st);
+        return {
+          structuredContent: {
+            status_filter: st,
+            status_counts: currentCounts(),
+            total: docs.length,
+            limit: 100,
+            offset: 0,
+            documents: docs,
+          },
+        };
+      }
+      if (name === 'app_get_ingested_document_preview') {
+        return {
+          structuredContent: {
+            ...DOCUMENTS[1],
+            status: doc2Status,
+            extracted_summary: { warnings: ['Unrecognized broker layout'] },
+            raw_preview_text: 'Synthetic preview body',
+            preview_truncated: false,
+          },
+        };
+      }
+      if (name === 'app_update_ingested_documents_status') {
+        const action = args?.action;
+        doc2Status = action === 'ignore' ? 'ignored' : 'needs_review';
+        return {
+          structuredContent: {
+            action,
+            requested_count: 1,
+            updated_count: 1,
+            skipped_count: 0,
+            status_counts: currentCounts(),
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+    const sendMessage = vi.fn(async () => {});
+
+    const { onRefresh } = renderTab(
+      makeConnections({
+        recent_documents: DOCUMENTS,
+        document_status_counts: { parsed: 1, needs_review: 1, ignored: 0, total: 2 },
+      }),
+      { callServerTool, sendMessage },
+    );
+
+    const card = documentsCard();
+    // Defaults to Needs Review when document_status_counts.needs_review > 0
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_list_ingested_documents', {
+        status: 'needs_review',
+        limit: 100,
+        offset: 0,
+      });
+    });
+
+    // Inspect opens inline preview and allows handing off to chat
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: 'Inspect synthetic_broker_export.csv' }));
+    });
+    await waitFor(() => {
+      expect(within(card).getByText(/Synthetic preview body/)).toBeInTheDocument();
+    });
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: /Review in Chat/i }));
+    });
+    expect(sendMessage).toHaveBeenCalledWith(expect.stringContaining('document #2'));
+
+    // Dismissing calls app_update_ingested_documents_status and refreshes parent
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: 'Dismiss synthetic_broker_export.csv' }));
+    });
+    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_documents_status', {
+      document_ids: [2],
+      action: 'ignore',
+    });
+    expect(onRefresh).toHaveBeenCalled();
+
+    // Switching to Ignored and restoring calls action: 'restore'
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: /Ignored \(1\)/i }));
+    });
+    const restoreBtn = await within(card).findByRole('button', {
+      name: 'Restore synthetic_broker_export.csv',
+    });
+    await act(async () => {
+      fireEvent.click(restoreBtn);
+    });
+    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_documents_status', {
+      document_ids: [2],
+      action: 'restore',
+    });
+  });
+
+  it('supports bulk select/dismiss, chat sanitization, unsafe URL filtering, and page-2 clamping', async () => {
+    const page1Docs: IngestedDocItem[] = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      source_type: 'browser_download',
+      external_id: null,
+      source_url: i === 0 ? 'javascript:alert(1)' : null,
+      filename: i === 0 ? 'bad\u202e"name.pdf' : `synthetic_doc_${i + 1}.pdf`,
+      parser_used: null,
+      status: 'needs_review',
+      ingested_at: '2026-12-02T14:05:59Z',
+    }));
+    let hasPage2Item = true;
+    const callServerTool = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+      if (name === 'app_list_ingested_documents') {
+        const off = Number(args?.offset ?? 0);
+        const total = hasPage2Item ? 101 : 100;
+        const docs =
+          off === 0
+            ? page1Docs
+            : hasPage2Item
+              ? [
+                  {
+                    id: 101,
+                    source_type: 'browser_download',
+                    external_id: null,
+                    source_url: null,
+                    filename: 'synthetic_page2_last.pdf',
+                    parser_used: null,
+                    status: 'needs_review',
+                    ingested_at: '2026-12-02T14:05:59Z',
+                  },
+                ]
+              : [];
+        return {
+          structuredContent: {
+            status_filter: 'needs_review',
+            status_counts: { parsed: 0, needs_review: total, ignored: hasPage2Item ? 0 : 1, total: 101 },
+            total,
+            limit: 100,
+            offset: off,
+            documents: docs,
+          },
+        };
+      }
+      if (name === 'app_get_ingested_document_preview') {
+        return {
+          structuredContent: {
+            ...page1Docs[0],
+            raw_preview_text: 'Synthetic preview',
+            preview_truncated: false,
+          },
+        };
+      }
+      if (name === 'app_update_ingested_documents_status') {
+        hasPage2Item = false;
+        return {
+          structuredContent: {
+            action: 'ignore',
+            requested_count: 1,
+            updated_count: 1,
+            skipped_count: 0,
+            status_counts: { parsed: 0, needs_review: 100, ignored: 1, total: 101 },
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+    const sendMessage = vi.fn(async () => {});
+
+    renderTab(
+      makeConnections({
+        recent_documents: page1Docs.slice(0, 25),
+        document_status_counts: { parsed: 0, needs_review: 101, ignored: 0, total: 101 },
+      }),
+      { callServerTool, sendMessage },
+    );
+
+    const card = documentsCard();
+    await waitFor(() => {
+      expect(within(card).getByText('Showing 1–100 of 101')).toBeInTheDocument();
+    });
+    // javascript: URL must NOT render an Open button
+    expect(within(card).queryByRole('button', { name: /Open bad/i })).not.toBeInTheDocument();
+
+    // Inspect + Review in Chat sanitizes bidi and quotes
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: /Inspect bad/i }));
+    });
+    await waitFor(() => {
+      expect(within(card).getByRole('button', { name: /Review in Chat/i })).toBeInTheDocument();
+    });
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: /Review in Chat/i }));
+    });
+    expect(sendMessage).toHaveBeenCalledWith(expect.stringContaining('("bad name.pdf")'));
+
+    // Navigate to page 2 and dismiss the only item -> clamps back to page 1 (offset 0)
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: 'Next' }));
+    });
+    const dismissLast = await within(card).findByRole('button', {
+      name: 'Dismiss synthetic_page2_last.pdf',
+    });
+    await act(async () => {
+      fireEvent.click(dismissLast);
+    });
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenLastCalledWith('app_list_ingested_documents', {
+        status: 'needs_review',
+        limit: 100,
+        offset: 0,
+      });
+    });
+  });
+
+  it('resets loadingList cleanly when dataModeResetSeq increments during an in-flight list fetch', async () => {
+    const pendingList = deferred<Record<string, unknown>>();
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_list_ingested_documents') return pendingList.promise;
+      return { structuredContent: {} };
+    });
+    const bridge = makeBridge({ callServerTool });
+    const { rerender } = render(
+      <ConnectionsTab
+        connections={makeConnections({
+          recent_documents: DOCUMENTS,
+          document_status_counts: { parsed: 1, needs_review: 1, ignored: 0, total: 2 },
+        })}
+        bridge={bridge}
+        dataMode="live"
+        dataModeResetSeq={0}
+        canSync
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+        onLoadDemo={vi.fn(async () => {})}
+        onSwitchToLive={vi.fn(async () => {})}
+      />,
+    );
+
+    // Initial fetch is in flight -> filter buttons disabled while loading
+    const card = documentsCard();
+    expect(within(card).getByRole('button', { name: /All \(2\)/i })).toBeDisabled();
+
+    // Switch data mode to a mode with 0 needs_review while request is still pending
+    rerender(
+      <ConnectionsTab
+        connections={makeConnections({
+          recent_documents: [DOCUMENTS[0]],
+          document_status_counts: { parsed: 1, needs_review: 0, ignored: 0, total: 1 },
+        })}
+        bridge={bridge}
+        dataMode="demo"
+        dataModeResetSeq={1}
+        canSync
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+        onLoadDemo={vi.fn(async () => {})}
+        onSwitchToLive={vi.fn(async () => {})}
+      />,
+    );
+
+    // Filter buttons must immediately unlock (not stay stuck disabled)
+    expect(within(card).getByRole('button', { name: /All \(1\)/i })).not.toBeDisabled();
+
+    // Resolving the stale request afterwards must not mutate state
+    await act(async () => {
+      pendingList.resolve({ structuredContent: { documents: [], total: 0 } });
+    });
+    expect(within(card).getByRole('button', { name: /All \(1\)/i })).not.toBeDisabled();
   });
 });

@@ -334,7 +334,7 @@ def ingest_document_manifest(
                     file_hash_sha256=file_hash,
                     conn=conn,
                 )
-                if existing and existing["status"] == "parsed":
+                if existing and existing["status"] in {"parsed", "ignored"}:
                     skipped_count += 1
                     continue
                 existing_mime = str(existing.get("mime_type") or "").lower() if existing else ""
