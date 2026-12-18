@@ -17,11 +17,11 @@ from .residual_cash import ResidualCashWatch
 URL_CREDS_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+@)", re.IGNORECASE)
 AUTH_HEADER_RE = re.compile(r"((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 QUERY_SECRET_RE = re.compile(
-    r"([?&](?:t|token|access_token|refresh_token|api_key|apikey|secret|password|key)=)[^&\s]+",
+    r"([?&](?:t|token|access_token|refresh_token|id_token|public_token|link_token|api_key|apikey|secret|client_secret|sandbox_secret|password|key|code|session_id)=)[^&\s]+",
     re.IGNORECASE,
 )
 JSON_SECRET_RE = re.compile(
-    r'("(?:access_token|refresh_token|client_secret|token|api_key|password|private_key(?:_pem)?)"\s*:\s*")[^"]+(")',
+    r"""(["'](?:access_token|refresh_token|id_token|public_token|link_token|client_secret|sandbox_secret|secret|session_id|token|api_key|password|private_key(?:_pem)?)["']\s*:\s*)(?:"(?:[^"\\]|\\.)+"|'(?:[^'\\]|\\.)+')""",
     re.IGNORECASE,
 )
 
@@ -41,7 +41,7 @@ def redact_secrets(text: str | None) -> str | None:
     out = URL_CREDS_RE.sub(r"\1[REDACTED]@", text)
     out = AUTH_HEADER_RE.sub(r"\1[REDACTED]", out)
     out = QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
-    out = JSON_SECRET_RE.sub(r"\1[REDACTED]\2", out)
+    out = JSON_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(0)[-1]}[REDACTED]{m.group(0)[-1]}", out)
     return out
 
 

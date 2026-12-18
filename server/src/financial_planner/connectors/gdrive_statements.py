@@ -35,10 +35,15 @@ from ..db.repository import (
 )
 from ..profile import GDriveFolderConfig
 from ..secrets import SecretStore
+from ..util.text import CARD_NUMBER_RE as _CARD_NUMBER_RE
 from ..util.text import EIN_RE as _EIN_RE
+from ..util.text import EMAIL_RE as _EMAIL_RE
+from ..util.text import ES_DNI_NIE_RE as _ES_DNI_NIE_RE
 from ..util.text import PII_LONG_DIGITS_RE as _LONG_DIGIT_RE
 from ..util.text import SSN_RE as _SSN_RE
+from ..util.text import SSN_SPACED_RE as _SSN_SPACED_RE
 from ..util.text import sha256_file
+from .base import redact_secrets
 from .market_data import normalize_ticker_for_yahoo
 from .statement_parsers import _common as _statement_parsers_common
 from .statement_parsers.registry import dispatch_statement_parser
@@ -58,13 +63,15 @@ ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 GDRIVE_EXTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ \t\-]?[A-Z0-9]{2,4}){3,8}\b")
 _LABELED_ACCT_RE = re.compile(
-    r"(?i)\b((?:loan|account|acct|mortgage|routing|iban)"
+    r"(?i)\b((?:loan|account|acct|mortgage|routing|iban|card|ssn|tin|dni|nie|nif|tax[ \t]+id)"
     r"(?:[ \t]{1,8}(?:number|no\.?|#|id)(?:[ \t]{0,8}[:\-][ \t]{0,8}|[ \t]{1,8})"
     r"|[ \t]{0,8}[:\-][ \t]{0,8}"
     r"|[ \t]{1,8}(?=[*•xX0-9]{2,}[0-9])))"
     r"([A-Za-z0-9*•.\-]{2,24}(?:[ \t][0-9]{2,6}){0,6})"
 )
-_EXPLICIT_ID_PREFIX_RE = re.compile(r"(?i)\b(?:number|no\.?|#|id|routing|iban)\b")
+_EXPLICIT_ID_PREFIX_RE = re.compile(r"(?i)\b(?:number|no\.?|#|id|routing|iban|ssn|tin|dni|nie|nif|tax[ \t]+id)\b")
+_OS_HOME_PATH_RE = re.compile(r"(?:[A-Za-z]:[/\\]Users[/\\]|/Users/|/home/)[A-Za-z0-9._-]+", re.IGNORECASE)
+_MAX_SANITIZED_ERROR_CHARS = 2000
 
 
 def _validate_source_url(raw_url: Any) -> str | None:
@@ -87,11 +94,14 @@ def _validate_source_url(raw_url: Any) -> str | None:
 
 
 def _redact_sensitive_preview(text: str) -> str:
-    """Redact SSNs, TINs, IBANs, and long loan/account numbers from stored preview text."""
+    """Redact SSNs, TINs, DNI/NIE, emails, IBANs, payment cards, and long loan/account numbers from preview text."""
     if not text:
         return ""
     out = _SSN_RE.sub("[REDACTED-SSN]", text)
+    out = _SSN_SPACED_RE.sub("[REDACTED-SSN]", out)
     out = _EIN_RE.sub("[REDACTED-TIN]", out)
+    out = _ES_DNI_NIE_RE.sub("[REDACTED-ID]", out)
+    out = _EMAIL_RE.sub("[REDACTED-EMAIL]", out)
 
     def _mask_iban(match: re.Match[str]) -> str:
         compact = re.sub(r"[^A-Z0-9]", "", match.group(0))
@@ -99,7 +109,12 @@ def _redact_sensitive_preview(text: str) -> str:
             return "[REDACTED-IBAN]"
         return match.group(0)
 
+    def _mask_card(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(0))
+        return f"****{digits[-4:]}"
+
     out = _IBAN_RE.sub(_mask_iban, out)
+    out = _CARD_NUMBER_RE.sub(_mask_card, out)
 
     def _mask_labeled(match: re.Match[str]) -> str:
         prefix, val = match.group(1), match.group(2)
@@ -117,6 +132,18 @@ def _redact_sensitive_preview(text: str) -> str:
     out = _LABELED_ACCT_RE.sub(_mask_labeled, out)
     out = _LONG_DIGIT_RE.sub(lambda m: f"****{m.group(0)[-4:]}", out)
     return out
+
+
+def _sanitize_ingestion_error(exc: Exception) -> str:
+    """Redact secrets, PII, and OS filesystem paths from ingestion/preview error messages."""
+    if isinstance(exc, OSError):
+        raw = f"{type(exc).__name__}: {exc.strerror or type(exc).__name__}"
+    else:
+        raw = f"{type(exc).__name__}: {exc}"
+    bounded = raw[:_MAX_SANITIZED_ERROR_CHARS]
+    scrubbed = redact_secrets(bounded) or bounded
+    scrubbed = _OS_HOME_PATH_RE.sub("[REDACTED-PATH]", scrubbed)
+    return _redact_sensitive_preview(scrubbed)
 
 
 def _format_byte_limit(limit_bytes: int) -> str:
@@ -165,7 +192,7 @@ def _read_bounded_text_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -
         decoded = raw_bytes.decode("utf-8", errors="replace")[: max(0, max_chars)]
         return _redact_sensitive_preview(decoded)
     except OSError as exc:
-        return f"[Text preview unavailable: {exc}]"
+        return f"[Text preview unavailable: {_sanitize_ingestion_error(exc)}]"
 
 
 def resolve_confined_path(raw_path: str | Path, allowed_root: Path) -> Path:
@@ -190,7 +217,7 @@ def extract_pdf_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
         if st.st_size > MAX_PDF_BYTES:
             return "[PDF preview skipped: file exceeds 25 MiB limit]"
     except OSError as exc:
-        return f"[PDF text extraction unavailable: {exc}]"
+        return f"[PDF text extraction unavailable: {_sanitize_ingestion_error(exc)}]"
     try:
         import pdfplumber  # noqa: PLC0415
 
@@ -206,7 +233,7 @@ def extract_pdf_preview(path: Path, max_chars: int = MAX_PREVIEW_CHARS) -> str:
                         break
         return _redact_sensitive_preview("\n\n".join(chunks)[:max_chars])
     except Exception as exc:  # noqa: BLE001
-        return f"[PDF text extraction unavailable: {exc}]"
+        return f"[PDF text extraction unavailable: {_sanitize_ingestion_error(exc)}]"
 
 
 def _infer_portal_from_path(
@@ -294,7 +321,9 @@ def ingest_document_manifest(
         try:
             file_hash = sha256_file(local_path)
         except OSError as exc:
-            errors.append({"filename": filename, "error": f"Could not read file '{filename}': {exc}"})
+            errors.append(
+                {"filename": filename, "error": f"Could not read file '{filename}': {_sanitize_ingestion_error(exc)}"}
+            )
             continue
         if file_hash in seen_hashes_in_batch:
             skipped_count += 1
@@ -525,7 +554,7 @@ def ingest_document_manifest(
                         }
                     )
         except Exception as exc:  # noqa: BLE001
-            errors.append({"filename": filename, "error": f"{type(exc).__name__}: {exc}"})
+            errors.append({"filename": filename, "error": _sanitize_ingestion_error(exc)})
 
     result: dict[str, Any] = {
         "source": source,

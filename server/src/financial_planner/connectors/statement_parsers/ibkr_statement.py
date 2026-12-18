@@ -20,7 +20,7 @@ from typing import Any
 from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ...util.dates import ISO_DATE_RE
-from ..broker_snapshot import is_stale_statement_date, persist_broker_snapshot
+from ..broker_snapshot import is_stale_statement_date, persist_broker_snapshot, resolve_broker_account_id
 from ..ibkr import (
     MAX_FLEX_XML_BYTES,
     _map_ibkr_account_type,
@@ -105,7 +105,7 @@ def _should_use_historical_only(
         if is_stale_statement_date(str(acc.get("balance_as_of") or "")):
             return True
         ext = str(acc.get("external_id") or "")
-        local_id = f"{inst_id}_{ext}".lower().replace(" ", "_")
+        local_id = resolve_broker_account_id(repo, inst_id=inst_id, external_id=ext, conn=conn)
         existing = repo.get_account(local_id, conn=conn)
         if existing is not None:
             prev_as_of = str(existing.get("balance_as_of") or "")

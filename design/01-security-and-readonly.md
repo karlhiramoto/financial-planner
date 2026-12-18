@@ -123,9 +123,13 @@ Configured inline in `.claude-plugin/plugin.json` (never `hooks/hooks.json`, whi
 ## 4. Open-Source Zero-Leak Protection
 
 1. `.gitignore` blocks all databases, `.env`, key files, `profile.yaml`, `credentials.enc`, `*.enc`, `imports/`, `backups/`, `*.fpbackup`, `financial-planner-backup-*.zip`, `financial-planner-connections-*.zip`, `pre-import-*.zip`, and raw statements (`.pdf`, `.csv`, `.ofx`, `.qfx`, `.xlsx`) except anonymized fixtures under `server/tests/fixtures/`.
-2. Automated test `server/tests/test_zero_leak.py` scans all `git ls-files` tracked files and fails if any tracked file contains:
+2. Automated test `server/tests/test_zero_leak.py` scans all `git ls-files` tracked text files (`.py`, `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.json`, `.md`, `.sql`, `.yaml`, `.yml`, `.toml`, `.css`, `.html`, `.svg`, `.csv`, `.xml`, `.txt`, `.sh`, `.ps1`) and fails if any tracked file contains:
    - Private keys (`-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----`)
-   - Live API tokens / OAuth bearer secrets / Plaid live production access tokens (`access-production-<uuid>`) / SimpleFIN access URLs (`https://.*:.*@bridge\.simplefin\.org`)
+   - Live API tokens / OAuth bearer secrets / JWTs (`eyJ...`) / AWS or LLM keys (`AKIA...`, `sk-...`) / Plaid live production access tokens (`access-production-<uuid>`) / SimpleFIN access URLs (`https://.*:.*@bridge\.simplefin\.org`)
    - Google Drive / Sheets IDs that appear outside obvious placeholder examples (`YOUR_SPREADSHEET_ID`, `DEMO_FOLDER_ID`)
    - Hardcoded real account numbers or personal email addresses outside Apache-2.0 / plugin author metadata.
 3. All `profile.yaml` and `ledger.db` files live strictly inside `${PLUGIN_DATA}`, never inside `${PLUGIN_ROOT}`.
+4. **Runtime PII & Secret Redaction:**
+   - `connectors/broker_snapshot.py::resolve_broker_account_id` hashes new broker `external_id` values containing 5+ digits into deterministic PII-free IDs (`<inst_id>_bh_<hash12>`) while preserving legacy rows on upgrade, and masks fallback account display names to `...<last4>` so raw brokerage account numbers never leak via `accounts.id` or `accounts.name`.
+   - `connectors/gdrive_statements.py::_redact_sensitive_preview` redacts US SSNs (hyphen or space separated), EINs, Spanish DNI/NIE/NIF, email addresses, IBANs, 15/16-digit payment card numbers, labeled account/tax/card identifiers, and 7+ digit runs from `raw_preview_text` and ingestion error messages (`_sanitize_ingestion_error`).
+   - `connectors/base.py::redact_secrets` scrubs URL userinfo, Bearer/Basic headers, OAuth/Plaid query params (`code`, `client_secret`, `session_id`, `token`, etc.), and both JSON double-quoted and Python single-quoted secret fields (`secret`, `sandbox_secret`, `public_token`, `link_token`, `session_id`, `id_token`, `access_token`, `refresh_token`, `client_secret`, `private_key`).

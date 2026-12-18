@@ -18,6 +18,7 @@ from pydantic import StrictBool, StrictInt
 from ..connectors.asset_classification import (
     canonicalize_investment_category,
 )
+from ..connectors.base import redact_secrets
 from ..connectors.gdrive_statements import (
     commit_reviewed_statement,
     ingest_document_manifest,
@@ -123,8 +124,12 @@ def register(ctx: ToolContext) -> None:
                 raise ValueError(f"{label} file not found inside imports directory: '{resolved.name}'.")
             try:
                 parsed_json = json.loads(resolved.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(f"{label} is not a readable UTF-8 JSON file: {exc}") from exc
+            except OSError as exc:
+                detail = exc.strerror or type(exc).__name__
+                raise ValueError(f"{label} is not a readable UTF-8 JSON file: {detail}") from exc
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                safe_err = redact_secrets(str(exc)) or type(exc).__name__
+                raise ValueError(f"{label} is not a readable UTF-8 JSON file: {safe_err}") from exc
             if not (
                 isinstance(parsed_json, list)
                 or (isinstance(parsed_json, dict) and isinstance(parsed_json.get("values"), list))

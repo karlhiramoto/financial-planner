@@ -29,8 +29,11 @@ from .asset_classification import (
 )
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .broker_mcp import ReadOnlyBrokerMcpConnector
-from .broker_snapshot import extract_list as _extract_list
-from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
+from .broker_snapshot import (
+    extract_list as _extract_list,
+    mask_broker_account_label as _mask_broker_account_label,
+    persist_broker_snapshot as _persist_broker_snapshot,
+)
 from .market_data import normalize_ticker_for_yahoo
 
 IBKR_FLEX_DEFAULT_BASE_URL = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService"
@@ -817,10 +820,17 @@ def normalize_generic_broker_mcp_payload(
             if row.get("cash_balance") is not None
             else row.get("cash", balance_by_acct.get(ext_id, 0.0))
         )
+        masked_ext = _mask_broker_account_label(ext_id)
+        if raw_name and masked_ext != ext_id and ext_id in raw_name:
+            safe_name = raw_name.replace(ext_id, masked_ext)
+            if safe_name == masked_ext:
+                safe_name = f"{broker_prefix} {masked_ext}"
+        else:
+            safe_name = raw_name or f"{broker_prefix} {masked_ext}"
         accounts.append(
             {
                 "external_id": ext_id,
-                "name": raw_name or f"{broker_prefix} {ext_id}",
+                "name": safe_name,
                 "account_type": acct_type,
                 "tax_bucket": tax_bucket,
                 "currency": str(row.get("currency") or "USD").upper(),

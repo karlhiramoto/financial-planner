@@ -34,7 +34,7 @@ _IBAN_PREFIX_RE = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{8,30}$")
 _EBIH_PREFIX_RE = re.compile(r"^(ebih:[0-9a-f]{8,})(?::(.*))?$", re.IGNORECASE)
 _PREFIX_HASH_RE = re.compile(r"^(?:ebih:|plaid:)[0-9a-f]{8,}(?::|$)", re.IGNORECASE)
 _ID_HASH_TAIL_RE = re.compile(
-    r"(?:^|_)(?:ih_[0-9a-f]{8}|acct_(?=[0-9a-f]*[a-f])[0-9a-f]{8})(?:_[a-z]{3})?(?:_[0-9a-f]{8})?(?:_\d+)?$",
+    r"(?:^|_)(?:ih_[0-9a-f]{8}|bh_[0-9a-f]{12}|acct_(?=[0-9a-f]*[a-f])[0-9a-f]{8})(?:_[a-z]{3})?(?:_[0-9a-f]{8})?(?:_\d+)?$",
     re.IGNORECASE,
 )
 _MULTI_POCKET_HASH_TAIL_RE = re.compile(r"_[a-z]{3}_[0-9a-f]{8}(?:_\d+)?$", re.IGNORECASE)

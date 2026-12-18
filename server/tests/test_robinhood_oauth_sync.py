@@ -1147,9 +1147,12 @@ async def test_robinhood_data_envelope_rhs_account_number_and_zero_accounts_warn
     assert accts["5RH11111"]["balance_local"] == pytest.approx(125.50)
     assert accts["5RH22222"]["balance_local"] == pytest.approx(350.00)
 
+    id_1 = accts["5RH11111"]["id"]
+    id_2 = accts["5RH22222"]["id"]
+    assert "5rh11111" not in id_1.lower() and "5rh22222" not in id_2.lower()
     holdings = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings()}
-    assert ("robinhood_5rh22222", "VOO") in holdings
-    assert ("robinhood_5rh11111", "ETH-USD") in holdings
+    assert (id_2, "VOO") in holdings
+    assert (id_1, "ETH-USD") in holdings
 
     # Verify 0-account response emits a clear warning instead of silent ok
     empty_session = FakeSchemaMcpSession(
@@ -1303,12 +1306,15 @@ async def test_robinhood_review_followups_rhs_lots_uuid_aliases_credit_account_a
     assert accts["cc_gold_9"]["balance_local"] == pytest.approx(-250.00)
 
     # Global crypto list is not double-counted across the per-account loop
+    id_1 = accts["5RH11111"]["id"]
+    id_2 = accts["5RH22222"]["id"]
+    assert "5rh11111" not in id_1.lower() and "5rh22222" not in id_2.lower()
     holdings = {(h["account_id"], h["normalized_ticker"]): h for h in repo.list_latest_holdings()}
     crypto = {k: v for k, v in holdings.items() if k[1] in {"ETH-USD", "BTC-USD"}}
-    assert set(crypto) == {("robinhood_5rh11111", "ETH-USD"), ("robinhood_5rh22222", "BTC-USD")}
-    assert crypto[("robinhood_5rh11111", "ETH-USD")]["quantity"] == pytest.approx(1.5)
-    assert crypto[("robinhood_5rh22222", "BTC-USD")]["quantity"] == pytest.approx(0.1)
+    assert set(crypto) == {(id_1, "ETH-USD"), (id_2, "BTC-USD")}
+    assert crypto[(id_1, "ETH-USD")]["quantity"] == pytest.approx(1.5)
+    assert crypto[(id_2, "BTC-USD")]["quantity"] == pytest.approx(0.1)
 
     # Lots returned with rhs_account_number are re-keyed to the canonical accounts
     lots = {(lot["account_id"], lot["normalized_ticker"]) for lot in repo.list_open_tax_lots()}
-    assert lots == {("robinhood_5rh11111", "ETH-USD"), ("robinhood_5rh22222", "BTC-USD")}
+    assert lots == {(id_1, "ETH-USD"), (id_2, "BTC-USD")}
