@@ -101,10 +101,10 @@
 
 #### `list_ingested_documents`
 - **Phase:** 5+
-- **Arguments:** `status: Literal["all","needs_review","parsed","ignored"] = "needs_review"`, `limit: StrictInt = 100` (`1..200`), `offset: StrictInt = 0` (`0..100000`), `include_preview: StrictBool = False`
+- **Arguments:** `status: Literal["all","needs_review","parsed","ignored"] = "needs_review"`, `document_ids: list[StrictInt] | None = None` (`1..200` positive 64-bit IDs), `limit: StrictInt = 100` (`1..200`), `offset: StrictInt = 0` (`0..100000`), `include_preview: StrictBool = False`
 - **Output (`structuredContent`):**
-  - Lists ingested statement documents filtered by status with total `status_counts` (`parsed`, `needs_review`, `ignored`, `total`) and pagination metadata (`total`, `limit`, `offset`).
-  - When `include_preview=True`, bounds `raw_preview_text` to `1,500` chars per document and `24,000` chars total per page (setting `preview_truncated`).
+  - Lists ingested statement documents filtered by status and/or explicit `document_ids` with total `status_counts` (`parsed`, `needs_review`, `ignored`, `total`) and pagination metadata (`total`, `limit`, `offset`).
+  - When `include_preview=True`, redacts the full stored `raw_preview_text` before truncating (`8,000` chars when fetching a single explicit `document_ids=[id]`, otherwise `1,500` chars per document, and `24,000` chars total per page, setting `preview_truncated`).
 
 #### `update_ingested_documents_status`
 - **Phase:** 5+

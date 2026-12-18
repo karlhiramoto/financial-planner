@@ -3238,14 +3238,32 @@ class LedgerRepository:
             row = conn.execute("SELECT * FROM ingested_documents WHERE id = ?", (document_id,)).fetchone()
         return dict(row) if row else None
 
-    def count_ingested_documents(self, status: str | None = None) -> int:
-        where = "WHERE status = ?" if status else ""
-        params: list[Any] = [status] if status else []
-        with self.connect() as conn:
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM ingested_documents {where}",  # noqa: S608
-                params,
-            ).fetchone()
+    def count_ingested_documents(
+        self,
+        status: str | None = None,
+        *,
+        document_ids: Sequence[int] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if document_ids is not None:
+            unique_ids = list(dict.fromkeys(int(i) for i in document_ids))
+            if not unique_ids:
+                return 0
+            placeholders = ",".join("?" for _ in unique_ids)
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(unique_ids)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT COUNT(*) FROM ingested_documents {where}"  # noqa: S608
+        if conn is not None:
+            row = conn.execute(sql, params).fetchone()
+        else:
+            with self.connect() as c:
+                row = c.execute(sql, params).fetchone()
         return int(row[0]) if row else 0
 
     def count_ingested_documents_by_status(
@@ -3300,6 +3318,7 @@ class LedgerRepository:
         limit: int = 50,
         status: str | None = None,
         *,
+        document_ids: Sequence[int] | None = None,
         offset: int = 0,
         include_preview: bool = False,
         conn: sqlite3.Connection | None = None,
@@ -3310,8 +3329,19 @@ class LedgerRepository:
             else "id, source_type, external_id, source_url, folder_id, filename, mime_type, "
             "file_hash_sha256, modified_time, parser_used, status, extracted_summary_json, ingested_at"
         )
-        where = "WHERE status = ?" if status else ""
-        params: list[Any] = [status] if status else []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if document_ids is not None:
+            unique_ids = list(dict.fromkeys(int(i) for i in document_ids))
+            if not unique_ids:
+                return []
+            placeholders = ",".join("?" for _ in unique_ids)
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(unique_ids)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([limit, max(0, int(offset))])
         sql = f"SELECT {cols} FROM ingested_documents {where} ORDER BY ingested_at DESC, id DESC LIMIT ? OFFSET ?"  # noqa: S608
         if conn is not None:

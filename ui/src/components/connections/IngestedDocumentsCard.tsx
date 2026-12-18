@@ -34,12 +34,6 @@ interface IngestedDocumentsCardProps {
   onRefresh: () => Promise<void>;
 }
 
-const UNSAFE_CHAT_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069"]/g;
-
-function sanitizeForChat(value: string): string {
-  return value.replace(UNSAFE_CHAT_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
-}
-
 function deriveCounts(
   documents: IngestedDocItem[],
   statusCounts?: DocumentStatusCounts,
@@ -113,6 +107,13 @@ export function IngestedDocumentsCard({
   const loadedDocsRef = useRef<IngestedDocItem[] | null>(loadedDocs);
   loadedDocsRef.current = loadedDocs;
   const prevDocumentsRef = useRef<IngestedDocItem[]>(documents);
+  const prevStatusCountsRef = useRef<DocumentStatusCounts | undefined>(statusCounts);
+  const prevResetSeqRef = useRef<number>(dataModeResetSeq);
+  const pendingResetRef = useRef(false);
+  const resetSnapshotRef = useRef<{
+    docs: IngestedDocItem[];
+    counts: DocumentStatusCounts | undefined;
+  }>({ docs: documents, counts: statusCounts });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -166,7 +167,28 @@ export function IngestedDocumentsCard({
     }
   };
 
+  const applyDefaultFilterForPayload = (
+    nextDocs: IngestedDocItem[],
+    nextCounts: DocumentStatusCounts | undefined,
+  ) => {
+    const nextFilter: DocStatusFilter =
+      nextCounts && nextCounts.needs_review > 0 ? 'needs_review' : 'all';
+    setStatusFilter(nextFilter);
+    statusFilterRef.current = nextFilter;
+    setOffset(0);
+    offsetRef.current = 0;
+    const needsServerPage =
+      nextFilter === 'needs_review' ||
+      Boolean(nextCounts && nextCounts.total > nextDocs.length);
+    if (canCallServerTools && needsServerPage) {
+      void fetchDocumentPage(nextFilter, 0);
+    }
+  };
+
   // Single combined reset + initial/post-mode-switch auto-load effect.
+  // When `dataModeResetSeq` bumps BEFORE the new mode's `connections` payload arrives
+  // (as in `App.switchDataMode`), defer picking the default filter until the next
+  // `documents`/`statusCounts` update so we never pick from the previous mode's counts.
   useEffect(() => {
     loadSeqRef.current += 1;
     previewSeqRef.current += 1;
@@ -180,7 +202,6 @@ export function IngestedDocumentsCard({
     setMutating(false);
     setLoadedDocs(null);
     setLoadedTotal(null);
-    setLiveCounts(statusCounts ?? null);
     setOffset(0);
     setSearchQuery('');
     setSelectedIds(new Set());
@@ -189,26 +210,62 @@ export function IngestedDocumentsCard({
     setChatPendingId(null);
     setCardNotice(null);
 
-    const nextFilter: DocStatusFilter =
-      statusCounts && statusCounts.needs_review > 0 ? 'needs_review' : 'all';
-    setStatusFilter(nextFilter);
-    statusFilterRef.current = nextFilter;
-    offsetRef.current = 0;
-    prevDocumentsRef.current = documents;
+    if (dataModeResetSeq === prevResetSeqRef.current) {
+      pendingResetRef.current = false;
+      setLiveCounts(statusCounts ?? null);
+      prevDocumentsRef.current = documents;
+      prevStatusCountsRef.current = statusCounts;
+      applyDefaultFilterForPayload(documents, statusCounts);
+      return;
+    }
+    prevResetSeqRef.current = dataModeResetSeq;
 
-    if (nextFilter === 'needs_review' && canCallServerTools) {
-      void fetchDocumentPage('needs_review', 0);
+    const payloadAlreadyUpdated =
+      documents !== prevDocumentsRef.current || statusCounts !== prevStatusCountsRef.current;
+    prevDocumentsRef.current = documents;
+    prevStatusCountsRef.current = statusCounts;
+    if (payloadAlreadyUpdated) {
+      pendingResetRef.current = false;
+      setLiveCounts(statusCounts ?? null);
+      applyDefaultFilterForPayload(documents, statusCounts);
+    } else {
+      pendingResetRef.current = true;
+      resetSnapshotRef.current = { docs: documents, counts: statusCounts };
+      setLiveCounts(null);
     }
   }, [dataModeResetSeq]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Sync counts and refresh any already-loaded server page when parent documents refresh (e.g. sync/backup).
+  // Sync counts, finalize deferred mode-switch resets, and refresh any loaded page on parent updates.
   useEffect(() => {
+    const docsChanged = prevDocumentsRef.current !== documents;
+    const countsChanged = prevStatusCountsRef.current !== statusCounts;
+    prevDocumentsRef.current = documents;
+    prevStatusCountsRef.current = statusCounts;
+
+    if (pendingResetRef.current) {
+      const arrivedNewPayload =
+        documents !== resetSnapshotRef.current.docs ||
+        statusCounts !== resetSnapshotRef.current.counts;
+      if (arrivedNewPayload) {
+        pendingResetRef.current = false;
+        setLiveCounts(statusCounts ?? null);
+        applyDefaultFilterForPayload(documents, statusCounts);
+      }
+      return;
+    }
+
     if (statusCounts) {
       setLiveCounts(statusCounts);
     }
-    const docsChanged = prevDocumentsRef.current !== documents;
-    prevDocumentsRef.current = documents;
-    if (docsChanged && loadedDocsRef.current !== null && canCallServerTools && !mutatingRef.current) {
+    const grewBeyondRecent =
+      statusFilterRef.current === 'all' &&
+      Boolean(statusCounts && statusCounts.total > documents.length);
+    if (
+      (docsChanged || countsChanged) &&
+      (loadedDocsRef.current !== null || grewBeyondRecent) &&
+      canCallServerTools &&
+      !mutatingRef.current
+    ) {
       void fetchDocumentPage(statusFilterRef.current, offsetRef.current);
     }
   }, [documents, statusCounts]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -397,15 +454,16 @@ export function IngestedDocumentsCard({
     setChatPendingId(doc.id);
     setCardNotice(null);
     const startResetSeq = resetSeqRef.current;
-    const safeName = sanitizeForChat(doc.filename) || `document-${doc.id}`;
     try {
+      // Send only the integer document ID (never untrusted filenames from shared Drive / downloads)
+      // so external filenames cannot inject instructions into a user-role chat message.
       await bridge.sendMessage(
-        `Review ingested statement document #${doc.id} ("${safeName}") using list_ingested_documents / record_parsed_statement (or update_ingested_documents_status if it should be dismissed).`,
+        `Review ingested statement document #${doc.id} using list_ingested_documents(status="all", document_ids=[${doc.id}], include_preview=True) and record_parsed_statement (or update_ingested_documents_status if it should be dismissed).`,
       );
       if (mountedRef.current && seq === chatSeqRef.current && startResetSeq === resetSeqRef.current) {
         setCardNotice({
           kind: 'ok',
-          text: `Sent document #${doc.id} (${safeName}) to chat for review.`,
+          text: `Sent document #${doc.id} to chat for review.`,
         });
       }
     } catch (err) {

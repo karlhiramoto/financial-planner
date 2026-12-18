@@ -538,6 +538,7 @@ def register(ctx: ToolContext) -> None:
     def _list_ingested_documents_impl(
         *,
         status: Literal["all", "needs_review", "parsed", "ignored"] = "needs_review",
+        document_ids: list[int] | None = None,
         limit: int = 100,
         offset: int = 0,
         include_preview: bool = False,
@@ -548,6 +549,20 @@ def register(ctx: ToolContext) -> None:
             raise ValueError("offset must be an integer between 0 and 100000.")
         if not isinstance(include_preview, bool):
             raise ValueError("include_preview must be a boolean.")
+        unique_ids: list[int] | None = None
+        if document_ids is not None:
+            if not isinstance(document_ids, list) or not document_ids:
+                raise ValueError("document_ids must be a non-empty list when provided.")
+            if len(document_ids) > 200:
+                raise ValueError("document_ids cannot exceed 200 items per call.")
+            unique_ids = []
+            seen: set[int] = set()
+            for idx, raw_id in enumerate(document_ids):
+                if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not (1 <= raw_id <= _SQLITE_MAX_INT64):
+                    raise ValueError(f"document_ids[{idx}] must be a positive 64-bit integer.")
+                if raw_id not in seen:
+                    seen.add(raw_id)
+                    unique_ids.append(raw_id)
         status_filter = None if status == "all" else status
         with runtime._lifecycle_lock:
             target_repo = runtime.repo
@@ -556,29 +571,41 @@ def register(ctx: ToolContext) -> None:
                 docs = target_repo.list_ingested_documents(
                     limit=limit,
                     status=status_filter,
+                    document_ids=unique_ids,
                     offset=offset,
                     include_preview=include_preview,
                     conn=conn,
                 )
+                filtered_total = (
+                    target_repo.count_ingested_documents(
+                        status=status_filter,
+                        document_ids=unique_ids,
+                        conn=conn,
+                    )
+                    if unique_ids is not None
+                    else (status_counts["total"] if status == "all" else int(status_counts.get(status, 0)))
+                )
         if include_preview:
+            per_doc_cap = 8_000 if (unique_ids is not None and len(unique_ids) == 1) else 1_500
             remaining_chars = 24_000
             for doc in docs:
                 raw_txt = doc.get("raw_preview_text")
                 if isinstance(raw_txt, str):
-                    cap = min(1_500, remaining_chars)
-                    redacted = _redact_sensitive_preview(raw_txt[: cap + 256]) if cap > 0 else ""
-                    if len(redacted) > cap or len(raw_txt) > cap:
+                    cap = min(per_doc_cap, remaining_chars)
+                    # Redact full stored preview BEFORE truncating so redaction shrinkage
+                    # cannot pull a half-sliced IBAN/account token back inside the cut window.
+                    redacted = _redact_sensitive_preview(raw_txt) if cap > 0 else ""
+                    if len(redacted) > cap or (cap == 0 and len(raw_txt) > 0):
                         doc["raw_preview_text"] = redacted[:cap]
                         doc["preview_truncated"] = True
                     else:
                         doc["raw_preview_text"] = redacted
                         doc["preview_truncated"] = False
                     remaining_chars = max(0, remaining_chars - len(doc["raw_preview_text"]))
-        total_for_filter = status_counts["total"] if status == "all" else int(status_counts.get(status, 0))
         return {
             "status_filter": status,
             "status_counts": status_counts,
-            "total": total_for_filter,
+            "total": filtered_total,
             "limit": limit,
             "offset": offset,
             "documents": docs,
@@ -631,13 +658,15 @@ def register(ctx: ToolContext) -> None:
     @mcp.tool(name="list_ingested_documents", title="List Ingested Statement Documents")
     def list_ingested_documents(
         status: Literal["all", "needs_review", "parsed", "ignored"] = "needs_review",
+        document_ids: list[StrictInt] | None = None,
         limit: StrictInt = 100,
         offset: StrictInt = 0,
         include_preview: StrictBool = False,
     ) -> dict[str, Any]:
-        """List ingested statement documents filtered by status (`needs_review`, `parsed`, `ignored`, or `all`)."""
+        """List ingested statement documents filtered by status and/or explicit `document_ids`."""
         return _list_ingested_documents_impl(
             status=status,
+            document_ids=document_ids,
             limit=limit,
             offset=offset,
             include_preview=include_preview,
@@ -684,8 +713,8 @@ def register(ctx: ToolContext) -> None:
         raw_preview = doc.get("raw_preview_text")
         preview_truncated = False
         if isinstance(raw_preview, str):
-            redacted_preview = _redact_sensitive_preview(raw_preview[:8_256])
-            if len(redacted_preview) > 8_000 or len(raw_preview) > 8_000:
+            redacted_preview = _redact_sensitive_preview(raw_preview)
+            if len(redacted_preview) > 8_000:
                 raw_preview = redacted_preview[:8_000]
                 preview_truncated = True
             else:

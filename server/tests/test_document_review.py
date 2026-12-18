@@ -317,3 +317,67 @@ def test_document_review_bounds_dedup_and_restore_reprocess(tmp_path: Path) -> N
     )
     assert reprocessed["skipped_duplicate"] == 0
     assert reprocessed["needs_review_count"] == 1
+
+
+def test_list_ingested_documents_by_ids_and_redact_before_truncate(tmp_path: Path) -> None:
+    mcp, runtime, ids = _seed_documents(tmp_path)
+    repo = runtime.repo
+
+    # Construct a legacy preview where redacting 30 IBANs shrinks length by 270 chars
+    # (900 -> 630), placing trailing_iban at raw offset 1748 (half-sliced across the old
+    # 1,756-char cut point) and redacted offset 1478 (inside the 1,500-char output).
+    iban_line = "IBAN ES9121000418450200051332 "  # 30 chars -> shrinks to 21 chars
+    filler = ("A" * 847) + " "
+    trailing_iban = "DE89370400440532013000"
+    legacy_text = (iban_line * 30) + filler + trailing_iban + " " + ("B" * 500)
+    shrink_id = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "external_id": "file-shrink-boundary",
+            "source_url": None,
+            "filename": "synthetic_shrink_boundary.pdf",
+            "mime_type": "application/pdf",
+            "file_hash_sha256": "e" * 64,
+            "modified_time": "2026-10-06T10:00:00Z",
+            "parser_used": None,
+            "status": "needs_review",
+            "extracted_summary_json": None,
+            "raw_preview_text": legacy_text,
+        }
+    )
+
+    # Multi-doc listing (1,500-char cap) must redact all 31 IBANs without leaking any fragment
+    listed = _call(
+        mcp,
+        "list_ingested_documents",
+        {"status": "all", "document_ids": [shrink_id, ids["review_1"]], "limit": 1, "offset": 0, "include_preview": True},
+    )
+    assert listed["total"] == 2
+    assert len(listed["documents"]) == 1
+
+    listed_both = _call(
+        mcp,
+        "list_ingested_documents",
+        {"status": "all", "document_ids": [shrink_id, ids["review_1"]], "include_preview": True},
+    )
+    assert listed_both["total"] == 2
+    shrink_row = next(d for d in listed_both["documents"] if d["id"] == shrink_id)
+    assert "DE89" not in (shrink_row["raw_preview_text"] or "")
+    assert "ES91" not in (shrink_row["raw_preview_text"] or "")
+    assert (shrink_row["raw_preview_text"] or "").count("[REDACTED-IBAN]") == 31
+    assert len(shrink_row["raw_preview_text"]) == 1_500
+    assert shrink_row["preview_truncated"] is True
+
+    # Single-doc explicit document_ids=[id] lookup returns up to 8,000 chars of redacted preview
+    single = _call(
+        mcp,
+        "list_ingested_documents",
+        {"status": "all", "document_ids": [ids["review_1"]], "include_preview": True},
+    )
+    assert single["total"] == 1
+    assert len(single["documents"]) == 1
+    assert len(single["documents"][0]["raw_preview_text"]) == 8_000
+    assert single["documents"][0]["preview_truncated"] is True
+
+    with pytest.raises(Exception, match="non-empty"):
+        _call(mcp, "list_ingested_documents", {"status": "all", "document_ids": []})

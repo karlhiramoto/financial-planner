@@ -555,7 +555,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
     // javascript: URL must NOT render an Open button
     expect(within(card).queryByRole('button', { name: /Open bad/i })).not.toBeInTheDocument();
 
-    // Inspect + Review in Chat sanitizes bidi and quotes
+    // Inspect + Review in Chat sends only document ID (never untrusted filename text)
     await act(async () => {
       fireEvent.click(within(card).getByRole('button', { name: /Inspect bad/i }));
     });
@@ -565,7 +565,10 @@ describe('Recent Ingested Documents & Provenance card', () => {
     await act(async () => {
       fireEvent.click(within(card).getByRole('button', { name: /Review in Chat/i }));
     });
-    expect(sendMessage).toHaveBeenCalledWith(expect.stringContaining('("bad name.pdf")'));
+    expect(sendMessage).toHaveBeenCalledWith(
+      expect.stringContaining('list_ingested_documents(status="all", document_ids=[1], include_preview=True)'),
+    );
+    expect(sendMessage).not.toHaveBeenCalledWith(expect.stringContaining('bad'));
 
     // Navigate to page 2 and dismiss the only item -> clamps back to page 1 (offset 0)
     await act(async () => {
@@ -644,5 +647,139 @@ describe('Recent Ingested Documents & Provenance card', () => {
       pendingList.resolve({ structuredContent: { documents: [], total: 0 } });
     });
     expect(within(card).getByRole('button', { name: /All \(1\)/i })).not.toBeDisabled();
+  });
+
+  it('auto-fetches page 0 on All default when total > recent_documents length and defers filter selection across two-phase mode switches', async () => {
+    const recent25: IngestedDocItem[] = Array.from({ length: 25 }, (_, i) => ({
+      id: i + 1,
+      source_type: 'gdrive',
+      external_id: `f-${i + 1}`,
+      source_url: null,
+      filename: `parsed_${i + 1}.pdf`,
+      parser_used: 'appfolio_pdf',
+      status: 'parsed',
+      ingested_at: '2026-12-01T09:30:00Z',
+    }));
+    const page100: IngestedDocItem[] = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      source_type: 'gdrive',
+      external_id: `f-${i + 1}`,
+      source_url: null,
+      filename: `parsed_${i + 1}.pdf`,
+      parser_used: 'appfolio_pdf',
+      status: 'parsed',
+      ingested_at: '2026-12-01T09:30:00Z',
+    }));
+    const callServerTool = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+      if (name === 'app_list_ingested_documents') {
+        if (args?.status === 'needs_review') {
+          return {
+            structuredContent: {
+              status_filter: 'needs_review',
+              status_counts: { parsed: 1, needs_review: 1, ignored: 0, total: 2 },
+              total: 1,
+              limit: 100,
+              offset: 0,
+              documents: [DOCUMENTS[1]],
+            },
+          };
+        }
+        return {
+          structuredContent: {
+            status_filter: 'all',
+            status_counts: { parsed: 300, needs_review: 0, ignored: 0, total: 300 },
+            total: 300,
+            limit: 100,
+            offset: 0,
+            documents: page100,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+    const bridge = makeBridge({ callServerTool });
+    const initialConnections = makeConnections({
+      recent_documents: recent25,
+      document_status_counts: { parsed: 300, needs_review: 0, ignored: 0, total: 300 },
+    });
+
+    const { rerender } = render(
+      <ConnectionsTab
+        connections={initialConnections}
+        bridge={bridge}
+        dataMode="demo"
+        dataModeResetSeq={0}
+        canSync
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+        onLoadDemo={vi.fn(async () => {})}
+        onSwitchToLive={vi.fn(async () => {})}
+      />,
+    );
+
+    const card = documentsCard();
+    // 0 needs_review but 300 total -> auto-fetches 'all' page 0 and renders Next button immediately
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_list_ingested_documents', {
+        status: 'all',
+        limit: 100,
+        offset: 0,
+      });
+    });
+    expect(within(card).getByText('Showing 1–100 of 300')).toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: 'Next' })).toBeEnabled();
+
+    callServerTool.mockClear();
+
+    // Phase 1 of two-phase mode switch: dataModeResetSeq increments BEFORE new connections payload arrives
+    rerender(
+      <ConnectionsTab
+        connections={initialConnections}
+        bridge={bridge}
+        dataMode="live"
+        dataModeResetSeq={1}
+        canSync
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+        onLoadDemo={vi.fn(async () => {})}
+        onSwitchToLive={vi.fn(async () => {})}
+      />,
+    );
+    expect(callServerTool).not.toHaveBeenCalled();
+
+    // Phase 2: new live connections payload arrives with needs_review > 0 -> switches to Needs Review and fetches
+    rerender(
+      <ConnectionsTab
+        connections={makeConnections({
+          recent_documents: DOCUMENTS,
+          document_status_counts: { parsed: 1, needs_review: 1, ignored: 0, total: 2 },
+        })}
+        bridge={bridge}
+        dataMode="live"
+        dataModeResetSeq={1}
+        canSync
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+        onLoadDemo={vi.fn(async () => {})}
+        onSwitchToLive={vi.fn(async () => {})}
+      />,
+    );
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_list_ingested_documents', {
+        status: 'needs_review',
+        limit: 100,
+        offset: 0,
+      });
+    });
+    expect(within(card).getByRole('button', { name: /Needs Review \(1\)/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
   });
 });
