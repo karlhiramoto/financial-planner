@@ -8,7 +8,7 @@ Uses exclusively anonymized synthetic fixtures and mocked transports (zero netwo
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from typing import Any
 
@@ -1384,7 +1384,7 @@ def test_brokerage_cash_is_walked_back_across_holdings_snapshots(ledger_repo: Le
     """A flat broker with idle cash shows no jump on today's row, and later deposits are backed out of earlier dates."""
     _seed_basic_fx(ledger_repo)
     make_institution(ledger_repo, inst_id="b_cash", name="Broker", connector_type="manual")
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(UTC).date()
     for acct, cash in (("acct_flat", 50000.0), ("acct_dep", 30000.0)):
         make_account(
             ledger_repo, account_id=acct, institution_id="b_cash", name=acct, account_type="taxable",
@@ -1556,7 +1556,7 @@ def _ibkr_csv(year: int, *, trades: str = "", deposits: str = "") -> str:
 def test_old_ibkr_statements_never_reach_live_net_worth(ledger_repo: LedgerRepository, tmp_path: Path) -> None:
     """Consecutive years-old statements for an unknown account only feed history; a recent one still goes live."""
     _seed_basic_fx(ledger_repo)
-    this_year = datetime.now(timezone.utc).year
+    this_year = datetime.now(UTC).year
     for year in (this_year - 5, this_year - 4):
         path = tmp_path / f"ibkr_{year}.csv"
         path.write_text(_ibkr_csv(year), encoding="utf-8")
@@ -1682,7 +1682,7 @@ async def test_history_fx_covers_sold_properties_and_checkpoint_currencies(ledge
 
 def test_scheduled_sale_date_takes_effect_in_every_engine_at_once(ledger_repo: LedgerRepository) -> None:
     """Once a future `disposed_date` passes, the property leaves active listings and joins sold ones together."""
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(UTC).date()
     for pid, disposed in (("prop_past", today), ("prop_future", today + timedelta(days=30))):
         ledger_repo.upsert_property(
             {

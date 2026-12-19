@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 from typing import Any
 
 import pytest
@@ -28,14 +28,14 @@ PROP_SETTINGS = settings(max_examples=150, deadline=None)
 @pytest.mark.parametrize(
     ("fixed_utc", "expected"),
     [
-        pytest.param(datetime(2026, 2, 28, 23, 30, tzinfo=timezone.utc), date(2026, 2, 28), id="late-utc-month-end"),
-        pytest.param(datetime(2026, 3, 1, 0, 30, tzinfo=timezone.utc), date(2026, 3, 1), id="early-utc-next-month"),
+        pytest.param(datetime(2026, 2, 28, 23, 30, tzinfo=UTC), date(2026, 2, 28), id="late-utc-month-end"),
+        pytest.param(datetime(2026, 3, 1, 0, 30, tzinfo=UTC), date(2026, 3, 1), id="early-utc-next-month"),
     ],
 )
 def test_utc_today_returns_utc_calendar_day(
     monkeypatch: pytest.MonkeyPatch, fixed_utc: datetime, expected: date
 ) -> None:
-    """`utc_today` queries `datetime.now(timezone.utc)` and returns a plain `date`."""
+    """`utc_today` queries `datetime.now(UTC)` and returns a plain `date`."""
     seen_tz: list[Any] = []
 
     class _FixedUtcDatetime:
@@ -47,7 +47,7 @@ def test_utc_today_returns_utc_calendar_day(
     monkeypatch.setattr(dates_mod, "datetime", _FixedUtcDatetime)
 
     result = utc_today()
-    assert seen_tz == [timezone.utc]
+    assert seen_tz == [UTC]
     assert type(result) is date
     assert result == expected
 

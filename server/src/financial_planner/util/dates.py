@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import calendar
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 
 ISO_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 """Strict ASCII ``YYYY-MM-DD`` shape (no time component, no trailing newline)."""
@@ -19,7 +19,7 @@ def utc_today() -> date:
     parsers default ``as_of_date`` to ``utc_now_iso()[:10]``. Use this instead of ``date.today()``
     (the local day) wherever a date is written to or compared with those snapshots.
     """
-    return datetime.now(timezone.utc).date()
+    return datetime.now(UTC).date()
 
 
 def add_months(d: date, months: int) -> date:

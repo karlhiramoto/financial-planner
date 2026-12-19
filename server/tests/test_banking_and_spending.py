@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 from pathlib import Path
 
 import httpx
@@ -59,7 +59,7 @@ def _generate_ephemeral_self_signed_cert() -> tuple[str, str]:
     """Generate a throwaway in-memory self-signed X.509 cert + key for testing mTLS context loading."""
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synthetic-test.example")])
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
@@ -99,7 +99,7 @@ async def test_enable_banking_rs256_jwt_pagination_consent_warning_and_zero_pis(
     assert "payments" not in json.dumps(auth_payload).lower()
     assert auth_payload["aspsp"] == {"name": "Demo Euro Bank", "country": "ES"}
     valid_until_dt = datetime.fromisoformat(auth_payload["access"]["valid_until"].replace("Z", "+00:00"))
-    assert (valid_until_dt - datetime.now(timezone.utc)).days <= 180
+    assert (valid_until_dt - datetime.now(UTC)).days <= 180
     with pytest.raises(ValueError, match="HTTPS"):
         build_ais_authorization_payload("Bank", "ES", "http://insecure.example/cb")
 
@@ -118,7 +118,7 @@ async def test_enable_banking_rs256_jwt_pagination_consent_warning_and_zero_pis(
     secrets = MemorySecretStore()
     secrets.set_secret(inst_id, "private_key_pem", priv_pem)
 
-    exp_soon = (datetime.now(timezone.utc) + timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    exp_soon = (datetime.now(UTC) + timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     verified_jwt_claims: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -274,7 +274,7 @@ async def test_enable_banking_rs256_jwt_pagination_consent_warning_and_zero_pis(
 
     # 4. Expired consent (never clobbers last_sync_status/last_sync_error mid-sync!) + HTTP 401/403
     repo.update_institution_sync_state(inst_id, status="error", error="prior_error")
-    expired_iso = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expired_iso = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     expired_conn = EnableBankingConnector(
         secrets,
         http_transport=httpx.MockTransport(
@@ -400,12 +400,12 @@ async def test_enable_banking_shared_credentials_multicurrency_same_iban_and_ais
         "Short Cap Bank", "ES", "https://callback.example/eb", valid_days=180, max_validity_seconds=1800
     )
     short_dt = datetime.fromisoformat(short_payload["access"]["valid_until"].replace("Z", "+00:00"))
-    assert 0 < (short_dt - datetime.now(timezone.utc)).total_seconds() <= 1800
+    assert 0 < (short_dt - datetime.now(UTC)).total_seconds() <= 1800
     tiny_payload = build_ais_authorization_payload(
         "Tiny Cap Bank", "ES", "https://callback.example/eb", valid_days=180, max_validity_seconds=120
     )
     tiny_dt = datetime.fromisoformat(tiny_payload["access"]["valid_until"].replace("Z", "+00:00"))
-    assert 0 < (tiny_dt - datetime.now(timezone.utc)).total_seconds() <= 125
+    assert 0 < (tiny_dt - datetime.now(UTC)).total_seconds() <= 125
 
     # aspsp_name control-char validation
     with pytest.raises(ValueError, match="control characters"):
@@ -1213,8 +1213,8 @@ async def test_simplefin_setup_token_auto_claim_classification_and_ssrf_guards(t
 
     # 2. End-to-end auto-claim inside SimpleFinConnector.sync() + account classification + non-numeric `posted`
     secrets.set_secret(inst_id, "setup_token", setup_token)
-    bal_ts = int(datetime(2026, 6, 15, tzinfo=timezone.utc).timestamp())
-    tx_ts = int(datetime(2026, 6, 10, tzinfo=timezone.utc).timestamp())
+    bal_ts = int(datetime(2026, 6, 15, tzinfo=UTC).timestamp())
+    tx_ts = int(datetime(2026, 6, 10, tzinfo=UTC).timestamp())
 
     def combined_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":

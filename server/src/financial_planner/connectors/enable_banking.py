@@ -19,7 +19,7 @@ import re
 import secrets as py_secrets
 import time
 from collections import Counter
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -213,7 +213,7 @@ def build_ais_authorization_payload(
         effective_seconds = min(requested_seconds, safe_max)
     else:
         effective_seconds = requested_seconds
-    valid_until = (datetime.now(timezone.utc) + timedelta(seconds=effective_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    valid_until = (datetime.now(UTC) + timedelta(seconds=effective_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     return {
         "access": {
@@ -451,7 +451,7 @@ async def start_enable_banking_ais_auth(
 
     valid_until = payload["access"]["valid_until"]
     eff_dt = parse_iso_utc(valid_until)
-    eff_days = max(1, (eff_dt - datetime.now(timezone.utc)).days + 1) if eff_dt else min(valid_days, MAX_PSD2_CONSENT_DAYS)
+    eff_days = max(1, (eff_dt - datetime.now(UTC)).days + 1) if eff_dt else min(valid_days, MAX_PSD2_CONSENT_DAYS)
     return {
         "auth_url": auth_url,
         "state": payload["state"],
@@ -1016,7 +1016,7 @@ class EnableBankingConnector:
         has_key = bool(private_key_pem)
         consent_exp = institution.get("consent_expires_at")
         exp_dt = parse_iso_utc(consent_exp)
-        expired = exp_dt is not None and exp_dt <= datetime.now(timezone.utc)
+        expired = exp_dt is not None and exp_dt <= datetime.now(UTC)
 
         if not has_key or not app_id:
             msg = (
@@ -1111,7 +1111,7 @@ class EnableBankingConnector:
                 ) or session_data.get("valid_until")
                 valid_until = normalize_iso_utc(str(raw_valid_until)) if raw_valid_until else None
                 valid_dt = parse_iso_utc(valid_until)
-                now_utc = datetime.now(timezone.utc)
+                now_utc = datetime.now(UTC)
 
                 # Column-only update so mid-sync metadata persistence never clobbers last_sync_status/error
                 if valid_until:

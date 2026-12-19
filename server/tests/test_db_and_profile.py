@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import date
+from datetime import date, UTC
 from pathlib import Path
 
 import pytest
@@ -367,18 +367,18 @@ def test_demo_seed_dates_snapshots_on_utc_day_when_local_date_is_ahead(
     midnight. Before the fix the seed used ``date.today()``, so its snapshots were a day newer
     than a statement recorded "today" and post-write price resolution skipped it.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     import financial_planner.demo_seed as demo_seed_mod
     import financial_planner.util.dates as dates_mod
 
-    fixed_utc_now = datetime(2026, 2, 28, 23, 30, tzinfo=timezone.utc)
+    fixed_utc_now = datetime(2026, 2, 28, 23, 30, tzinfo=UTC)
     expected_utc_str = "2026-02-28"
 
     class _FixedUtcDatetime:
         @classmethod
         def now(cls, tz: object = None) -> datetime:
-            assert tz is timezone.utc
+            assert tz is UTC
             return fixed_utc_now
 
     class _LocalAheadOfUtcDate(date):

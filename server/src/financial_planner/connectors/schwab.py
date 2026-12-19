@@ -13,7 +13,7 @@ import hashlib
 import json
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from typing import Any
 
 import httpx
@@ -279,7 +279,7 @@ class SchwabApiConnector:
                 holdings: list[dict[str, Any]] = []
                 transactions: list[dict[str, Any]] = []
 
-                now_utc = datetime.now(timezone.utc)
+                now_utc = datetime.now(UTC)
                 start_iso = (now_utc - timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
                 end_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 

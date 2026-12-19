@@ -10,7 +10,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 from pathlib import Path
 from typing import Any
 
@@ -176,11 +176,11 @@ def normalize_loan_suffix(raw: Any) -> str | None:
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_iso_utc(value: str | None) -> datetime | None:
-    """Parse an ISO-8601 UTC timestamp string safely (including >6-digit fractional seconds on Python 3.10+)."""
+    """Parse an ISO-8601 UTC timestamp string safely (including >6-digit fractional seconds)."""
     if not value:
         return None
     cleaned = str(value).strip()
@@ -192,8 +192,8 @@ def parse_iso_utc(value: str | None) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def normalize_iso_utc(value: str | None) -> str | None:
@@ -699,7 +699,7 @@ class LedgerRepository:
             return False
         if institution.get("last_sync_status") not in {"ok", "skipped_fresh"}:
             return False
-        ref = now or datetime.now(timezone.utc)
+        ref = now or datetime.now(UTC)
         cadence_hours = int(institution.get("sync_cadence_hours") or 24)
         return (ref - last_dt) < timedelta(hours=cadence_hours)
 

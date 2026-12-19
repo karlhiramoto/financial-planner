@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Any
 
 # Refresh this many seconds before the recorded expiry to absorb clock skew and request latency.
@@ -38,7 +38,7 @@ def expires_at_to_iso(raw: Any) -> str | None:
     if expires_at <= 0:
         return None
     try:
-        return datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return datetime.fromtimestamp(expires_at, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     except (OverflowError, OSError, ValueError):
         return None
 

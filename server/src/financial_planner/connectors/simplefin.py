@@ -15,7 +15,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -52,7 +52,7 @@ def _epoch_to_iso_date(raw: Any) -> str:
         ts = int(float(raw))
         if ts <= 0:
             return utc_now_iso()[:10]
-        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
     except (ValueError, OSError, OverflowError):
         return utc_now_iso()[:10]
 
@@ -286,7 +286,7 @@ class SimpleFinConnector:
                 ),
             )
 
-        start_epoch = int((datetime.now(timezone.utc) - timedelta(days=lookback_days)).timestamp())
+        start_epoch = int((datetime.now(UTC) - timedelta(days=lookback_days)).timestamp())
         fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
         warnings: list[str] = []
         accounts_to_persist: list[dict[str, Any]] = []

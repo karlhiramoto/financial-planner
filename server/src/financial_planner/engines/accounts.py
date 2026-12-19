@@ -8,7 +8,7 @@ reconciles to the exact cent with `compute_net_worth_summary`.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Any, Literal
 
 from ..connectors.market_data import normalize_ticker_for_yahoo
@@ -243,7 +243,7 @@ def compute_accounts_overview(
 
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     to_eur = (lambda usd: usd / fx_rate) if fx_rate > 0 else (lambda usd: usd)
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
 
     all_institutions = repo.list_institutions(enabled_only=False)
     inst_by_id = {str(inst["id"]): inst for inst in all_institutions}

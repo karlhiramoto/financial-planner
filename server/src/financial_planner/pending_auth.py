@@ -19,20 +19,18 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Generic, TypeVar
 
 PendingAuthKey = tuple[bool, str]
-_P = TypeVar("_P")
 
 
 @dataclass
-class _PendingEntry(Generic[_P]):
-    payload: _P
+class _PendingEntry[P]:
+    payload: P
     expires_at: float
     lease_token: str | None = None
 
 
-class PendingAuthStore(Generic[_P]):
+class PendingAuthStore[P]:
     """Thread-safe `(demo_mode, institution_id) -> payload` map with TTL purge, size cap and leases."""
 
     def __init__(self, *, ttl_seconds: float, max_entries: int) -> None:
@@ -48,14 +46,14 @@ class PendingAuthStore(Generic[_P]):
         self._ttl_seconds = float(ttl_seconds)
         self._max_entries = max_entries
         self._lock = threading.Lock()
-        self._entries: dict[PendingAuthKey, _PendingEntry[_P]] = {}
+        self._entries: dict[PendingAuthKey, _PendingEntry[P]] = {}
 
     def _purge_expired(self, now: float) -> None:
         expired = [k for k, entry in self._entries.items() if entry.expires_at <= now]
         for k in expired:
             self._entries.pop(k, None)
 
-    def put(self, key: PendingAuthKey, payload: _P) -> None:
+    def put(self, key: PendingAuthKey, payload: P) -> None:
         """Store (or replace) `key`, evicting the entry closest to expiry when the store is full."""
         with self._lock:
             now = time.monotonic()
@@ -71,8 +69,8 @@ class PendingAuthStore(Generic[_P]):
         *,
         missing_message: str,
         busy_message: str,
-        validate: Callable[[_P], None] | None = None,
-    ) -> tuple[_P, str]:
+        validate: Callable[[P], None] | None = None,
+    ) -> tuple[P, str]:
         """Validate and lease `key`'s entry; returns `(payload, lease_token)`.
 
         Raises `ValueError(missing_message)` if absent or expired, whatever `validate(payload)` raises

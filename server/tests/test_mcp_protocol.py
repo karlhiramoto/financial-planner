@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC
 import json
 import re
 import threading
@@ -2765,11 +2766,11 @@ async def test_import_sheets_bootstrap_row_warnings_targets_last_and_demo_source
 
 async def test_ingestion_and_reviewed_holding_auto_unblock_prices(tmp_path: Path) -> None:
     """ingest_documents, record_parsed_statement, and import_sheets_bootstrap auto-unblock unpriced holdings via market_data_global."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from financial_planner.connectors.market_data import MarketDataConnector
 
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
     quoted: list[str] = []
     md_mock = MarketDataConnector(
         benchmarks=["^GSPC"],
@@ -2863,12 +2864,12 @@ async def test_ingestion_and_reviewed_holding_auto_unblock_prices(tmp_path: Path
 async def test_post_write_price_unblock_lifecycle_demo_scoping_and_recommit_regressions(tmp_path: Path) -> None:
     """PR #33 deep-review MCP regressions: async lifecycle lock, Demo Mode zero-network guard, record_parsed_statement summary refresh & re-commit, reprocessed needs_review scoping, and offline bootstrap warning merge."""
     import asyncio
-    from datetime import datetime, timezone
+    from datetime import datetime
     from typing import Any
 
     from financial_planner.connectors.market_data import MarketDataConnector
 
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
 
     # 1. Lifecycle concurrency guard: switch_data_mode / load_demo_data blocked while ingest_documents awaits Yahoo!
     in_flight = asyncio.Event()

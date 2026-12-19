@@ -34,7 +34,7 @@ import threading
 import zipfile
 import zlib
 from collections.abc import Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 from typing import Any, Literal
@@ -1890,7 +1890,7 @@ def list_available_backups(backups_dir: Path, imports_dir: Path) -> list[dict[st
                 st = child.stat()
             except OSError:
                 continue
-            mod_iso = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            mod_iso = datetime.fromtimestamp(st.st_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             entry: dict[str, Any] = {
                 "filename": child.name,
                 "location": loc,
@@ -1968,7 +1968,7 @@ def create_backup_archive(
         _validate_passphrase(passphrase)
 
     exported_at = utc_now_iso()
-    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
+    ts_slug = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
     prefix = filename_prefix or (
         "financial-planner-backup" if scope == "full" else "financial-planner-connections"
     )

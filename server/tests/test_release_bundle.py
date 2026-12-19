@@ -520,3 +520,36 @@ def test_two_way_zip_path_sanitizer_parity(member: str, should_fail: bool) -> No
                 fn(member)
         else:
             assert fn(member) == member, label
+
+
+def test_install_plugin_min_python_guard_and_py39_import_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """scripts/install_plugin.py stays import-safe on Python 3.9-3.11 and exits cleanly with Python 3.12+ guidance."""
+    import ast
+
+    raw = (REPO_ROOT / "scripts" / "install_plugin.py").read_text(encoding="utf-8")
+    tree = ast.parse(raw, feature_version=(3, 9))
+    forbidden_top_level = {"tomllib", "UTC", "StrEnum"}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_top_level
+        elif isinstance(node, ast.ImportFrom):
+            assert (node.module or "").split(".")[0] not in forbidden_top_level
+            for alias in node.names:
+                assert alias.name not in forbidden_top_level
+
+    installer = _load_script("scripts/install_plugin.py", "fp_install_min_py_test")
+
+    class _FakeVersionInfo(tuple):  # type: ignore[type-arg]
+        major = 3
+        minor = 11
+        micro = 9
+
+    monkeypatch.setattr(installer.sys, "version_info", _FakeVersionInfo((3, 11, 9)))
+    rc = installer.main([])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Python 3.12+" in captured.err

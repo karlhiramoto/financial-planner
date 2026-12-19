@@ -10,10 +10,10 @@ never crash analytics.
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 
-class AccountType(str, Enum):
+class AccountType(StrEnum):
     """Canonical account types supported by the local SQLite ledger."""
 
     CHECKING = "checking"
@@ -30,11 +30,8 @@ class AccountType(str, Enum):
     LOAN = "loan"
     OTHER = "other"
 
-    def __str__(self) -> str:
-        return self.value
 
-
-class TaxBucket(str, Enum):
+class TaxBucket(StrEnum):
     """Canonical tax-treatment buckets used for asset location and net worth rollups."""
 
     TAXABLE = "taxable"
@@ -44,20 +41,14 @@ class TaxBucket(str, Enum):
     CASH = "cash"
     DEBT = "debt"
 
-    def __str__(self) -> str:
-        return self.value
 
-
-class AccountGroup(str, Enum):
+class AccountGroup(StrEnum):
     """High-level presentation group used by Accounts & Holdings Overview."""
 
     BROKER = "broker"
     RETIREMENT = "retirement"
     BANK = "bank"
     DEBT = "debt"
-
-    def __str__(self) -> str:
-        return self.value
 
 
 BROKER_ACCOUNT_TYPES: frozenset[str] = frozenset(

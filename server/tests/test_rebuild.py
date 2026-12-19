@@ -105,10 +105,18 @@ def test_rebuild_script_packaging_lf_shebang_gitattributes_and_py39_import_safet
     gitattributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
     assert "rebuild.py text eol=lf" in gitattributes
 
-    # Verify zero module-level runtime PEP 604 `X | Y` expressions outside `if TYPE_CHECKING:`
-    # so Python 3.9 (default macOS /usr/bin/python3) reaches main()'s friendly Python 3.10+ message.
-    tree = ast.parse(raw.decode("utf-8"))
+    # Verify Python 3.9 syntax & zero top-level 3.11+ imports or runtime PEP 604 `X | Y` expressions
+    # outside `if TYPE_CHECKING:` so older Python reaches main()'s friendly Python 3.12+ message.
+    tree = ast.parse(raw.decode("utf-8"), feature_version=(3, 9))
+    forbidden_top_level = {"tomllib", "UTC", "StrEnum"}
     for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_top_level
+        elif isinstance(node, ast.ImportFrom):
+            assert (node.module or "").split(".")[0] not in forbidden_top_level
+            for alias in node.names:
+                assert alias.name not in forbidden_top_level
         if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
             continue
         if isinstance(node, ast.Assign):
@@ -147,10 +155,10 @@ def test_check_toolchains_reports_os_specific_missing_prereqs_and_python_path_wa
         platform_name=plat,
         which=_fake_which_factory({}),
         runner=_version_runner({}),
-        python_version=(3, 9, 18),
+        python_version=(3, 11, 9),
     )
     joined = "\n".join(errors)
-    assert "Python 3.10+" in joined
+    assert "Python 3.12+" in joined
     assert expected_uv_hint in joined
     assert "Node.js 22.12+" in joined
     assert "`npm`" in joined
@@ -212,8 +220,8 @@ def test_check_toolchains_probes_only_needed_tools_catches_git_stub_and_old_pyth
         need_npx=False,
         platform_name="linux",
         which=_fake_which_factory(bins),
-        runner=_version_runner({"uv": "uv 0.13.7", "node": "v20.19.0", "npm": "10.8.0", "python": "Python 3.11.5"}),
-        python_version=(3, 11, 5),
+        runner=_version_runner({"uv": "uv 0.13.7", "node": "v20.19.0", "npm": "10.8.0", "python": "Python 3.12.5"}),
+        python_version=(3, 12, 5),
     )
     assert any("Node.js 22.12+ is required, but found v20.19.0" in e for e in errors_old_node)
 
@@ -401,16 +409,18 @@ def test_clean_and_install_ui_unlink_symlink_or_junction_without_deleting_target
     assert sentinel.read_text(encoding="utf-8") == "must survive"
 
 
-def test_parse_pyproject_scripts_fallback_handles_py310_toml() -> None:
-    sample = (
+def test_parse_pyproject_scripts_reads_tomllib_console_scripts(tmp_path: Path) -> None:
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
         '[project]\nname = "demo"\n'
         "[project.scripts]\n"
         'financial-planner-mcp = "financial_planner.main:cli" # comment\n'
         'financial-planner-harness = "financial_planner.harness:cli"\n'
         "[tool.pytest.ini_options]\n"
-        'testpaths = ["tests"]\n'
+        'testpaths = ["tests"]\n',
+        encoding="utf-8",
     )
-    assert rebuild._parse_pyproject_scripts_fallback(sample) == [
+    assert rebuild.parse_pyproject_scripts(pyproject) == [
         "financial-planner-harness",
         "financial-planner-mcp",
     ]
@@ -427,7 +437,7 @@ def test_sync_python_server_windows_locked_launcher_fallback_and_strict_failures
 
     toolchain = rebuild.ToolchainInfo(
         platform_name="windows",
-        python_version=(3, 10, 11),
+        python_version=(3, 12, 8),
         python_executable=sys.executable,
         uv_path="uv.exe",
         uv_version="uv 0.13.7",
@@ -441,7 +451,7 @@ def test_sync_python_server_windows_locked_launcher_fallback_and_strict_failures
         git_path="git.exe",
         git_version="git version 2.47.0",
         python_on_path="python.exe",
-        python_on_path_version="Python 3.10.11",
+        python_on_path_version="Python 3.12.8",
     )
 
     def make_runner(*, locked_file: str, probe_path: Path, fallback_rc: int):

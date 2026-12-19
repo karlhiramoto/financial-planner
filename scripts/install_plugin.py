@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.12"
 # dependencies = []
 # ///
 """Zero-Node.js, zero-git installer and updater for Financial Planner (Google Antigravity).
@@ -43,7 +43,6 @@ import urllib.request
 import zipfile
 import zlib
 from collections.abc import Callable
-from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -53,6 +52,7 @@ GITHUB_REPO_NAME = "financial-planner"
 GITHUB_API_BASE = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
 PLUGIN_DIR_NAME = "financial-planner"
 INSTALL_SOURCE_RELEASE_INSTALLER = "github_release_installer"
+MIN_PYTHON = (3, 12)
 
 ALLOWED_API_HOSTS: frozenset[str] = frozenset({"api.github.com"})
 ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
@@ -595,7 +595,9 @@ def sync_staged_tree_into_target(
         if rollback_errors:
             preserved_note = ""
             if failed_rollback_parent is not None and resolved_rollback.is_dir():
-                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                from datetime import UTC, datetime
+
+                ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
                 try:
                     preserved_dir = Path(
                         tempfile.mkdtemp(
@@ -776,6 +778,12 @@ def install_from_release(
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.version_info < MIN_PYTHON:
+        sys.stderr.write(
+            f"[ERROR] Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ is required to run install_plugin.py "
+            f"(detected {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}).\n"
+        )
+        return 1
     parser = argparse.ArgumentParser(
         description="Install or update Financial Planner from GitHub Releases (zero Node.js / zero git required)."
     )

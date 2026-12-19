@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Any, Literal, Protocol, overload
 from urllib.parse import urlparse
 
@@ -171,7 +171,7 @@ class SyncOrchestrator:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         started_at = utc_now_iso()
-        ref_now = now or datetime.now(timezone.utc)
+        ref_now = now or datetime.now(UTC)
 
         all_enabled = self.repo.list_institutions(enabled_only=True)
         if institution_ids:
