@@ -479,18 +479,23 @@ def test_ibkr_multi_account_activity_csv_preserves_both_accounts(tmp_path: Path)
         res = parse_ibkr_activity_csv(csv_path, repo, document_id=doc_id, conn=conn)
     assert res is not None
     assert res[1]["accounts_updated"] == 2
-    accts = {a["id"]: a for a in repo.list_accounts()}
-    assert set(accts.keys()) == {"statement_imports_u7770001", "statement_imports_u7770002"}
-    assert accts["statement_imports_u7770001"]["name"] == "Trust"
-    assert accts["statement_imports_u7770001"]["tax_bucket"] == "taxable"
-    assert accts["statement_imports_u7770002"]["name"] == "Roth IRA"
-    assert accts["statement_imports_u7770002"]["tax_bucket"] == "tax_free"
+    accts = {a["external_id"]: a for a in repo.list_accounts()}
+    assert set(accts.keys()) == {"U7770001", "U7770002"}
+    for ext_id, acct in accts.items():
+        assert ext_id.lower() not in acct["id"].lower()
+        assert acct["id"].startswith("statement_imports_bh_")
+    id_trust = accts["U7770001"]["id"]
+    id_roth = accts["U7770002"]["id"]
+    assert accts["U7770001"]["name"] == "Trust"
+    assert accts["U7770001"]["tax_bucket"] == "taxable"
+    assert accts["U7770002"]["name"] == "Roth IRA"
+    assert accts["U7770002"]["tax_bucket"] == "tax_free"
     by_acct = {h["account_id"]: h for h in repo.list_latest_holdings(primary_only=True)}
-    assert set(by_acct.keys()) == {"statement_imports_u7770001", "statement_imports_u7770002"}
-    assert by_acct["statement_imports_u7770001"]["normalized_ticker"] == "BND"
-    assert by_acct["statement_imports_u7770001"]["cost_basis_local"] == pytest.approx(7300.0)
-    assert by_acct["statement_imports_u7770002"]["normalized_ticker"] == "VNQ"
-    assert by_acct["statement_imports_u7770002"]["cost_basis_local"] == pytest.approx(4000.0)
+    assert set(by_acct.keys()) == {id_trust, id_roth}
+    assert by_acct[id_trust]["normalized_ticker"] == "BND"
+    assert by_acct[id_trust]["cost_basis_local"] == pytest.approx(7300.0)
+    assert by_acct[id_roth]["normalized_ticker"] == "VNQ"
+    assert by_acct[id_roth]["cost_basis_local"] == pytest.approx(4000.0)
 
 
 def test_tlh_warns_on_position_level_loss_without_tax_lots(tmp_path: Path) -> None:

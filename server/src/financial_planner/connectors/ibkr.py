@@ -29,8 +29,11 @@ from .asset_classification import (
 )
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .broker_mcp import ReadOnlyBrokerMcpConnector
-from .broker_snapshot import extract_list as _extract_list
-from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
+from .broker_snapshot import (
+    extract_list as _extract_list,
+    mask_broker_account_name as _mask_broker_account_name,
+    persist_broker_snapshot as _persist_broker_snapshot,
+)
 from .market_data import normalize_ticker_for_yahoo
 
 IBKR_FLEX_DEFAULT_BASE_URL = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService"
@@ -217,7 +220,8 @@ def parse_ibkr_flex_xml(xml_text: str) -> dict[str, Any]:
         info_attr = acct_info.attrib if acct_info is not None else {}
         acct_code = info_attr.get("accountId") or stmt_acct_id
         masked_code = f"...{acct_code[-4:]}" if len(acct_code) > 4 else acct_code
-        acct_alias = info_attr.get("acctAlias") or f"IBKR ({masked_code})"
+        raw_alias = str(info_attr.get("acctAlias") or "").strip()
+        acct_alias = _mask_broker_account_name(raw_alias, acct_code, "IBKR") if raw_alias else f"IBKR ({masked_code})"
         acct_ccy = (info_attr.get("currency") or "USD").upper()
         acct_type, tax_bucket = _map_ibkr_account_type(
             info_attr.get("accountType") or info_attr.get("ibEntity"),
@@ -817,10 +821,11 @@ def normalize_generic_broker_mcp_payload(
             if row.get("cash_balance") is not None
             else row.get("cash", balance_by_acct.get(ext_id, 0.0))
         )
+        safe_name = _mask_broker_account_name(raw_name, ext_id, broker_prefix)
         accounts.append(
             {
                 "external_id": ext_id,
-                "name": raw_name or f"{broker_prefix} {ext_id}",
+                "name": safe_name,
                 "account_type": acct_type,
                 "tax_bucket": tax_bucket,
                 "currency": str(row.get("currency") or "USD").upper(),
