@@ -202,12 +202,14 @@ Requires only **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/). Downloads
 ```bash
 curl -fsSLO https://github.com/karlhiramoto/financial-planner/releases/latest/download/install_plugin.py
 python3 install_plugin.py
+rm -f install_plugin.py
 ```
 
 **Windows (PowerShell):**
 ```powershell
 Invoke-WebRequest -Uri https://github.com/karlhiramoto/financial-planner/releases/latest/download/install_plugin.py -OutFile install_plugin.py
 python install_plugin.py
+Remove-Item install_plugin.py
 ```
 
 *(Every published GitHub Release also lists `install_plugin.py` in `SHA256SUMS.txt`. On macOS/Linux, ensure `python` — not just `python3` — is on `PATH` for Antigravity's `PreToolUse` safety hook, e.g., `python-is-python3` on Debian/Ubuntu or a `python -> python3` symlink on macOS.)*
@@ -247,21 +249,6 @@ python3 rebuild.py --register   # or `python rebuild.py --register` on Windows
 
 Then open **Financial Planner** from Antigravity's side-pane `+` menu, the left sidebar, or one of the plugin's starter prompts — and click **Load Isolated Demo Data** (or ask *"load demo data"*) to start exploring with your AI advisor.
 
-### Option C: Install in Claude Code
-
-Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and `git` (no Node.js required; Claude Code uses chat tools without the Antigravity UI pane). Clone the repository and register its native Claude Code plugin (`.claude-plugin/`):
-
-```bash
-git clone https://github.com/karlhiramoto/financial-planner.git
-claude plugin marketplace add ./financial-planner
-claude plugin install financial-planner@financial-planner
-
-# Or test directly for a single session without installing:
-claude --plugin-dir ./financial-planner
-```
-
-In Claude Code you get all MCP tools, all 10 namespaced skills (`/financial-planner:<skill>`), runtime guardrails (injected via `SessionStart`), and the exact same deterministic `PreToolUse` read-only safety gate. Interactive dashboard UI views are Antigravity-only for now; in Claude Code, start with `load_demo_data`, ingest statements (`ingest_documents`, `import_sheets_bootstrap`, `manage_real_estate_asset`), or point `FINANCIAL_PLANNER_DATA_DIR` at an existing private data directory.
-
 <details>
 <summary><strong>Common <code>rebuild.py</code> flags &amp; manual build commands</strong></summary>
 
@@ -283,6 +270,22 @@ cd ../ui && npm ci && npm run build
 ```
 
 </details>
+
+### Option C: Install in Claude Code
+
+Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and `git` (no Node.js required; Claude Code uses chat tools without the Antigravity UI pane). Clone the repository, sync the Python environment for the offline safety hooks (skip `uv sync` if you already ran `python3 rebuild.py` in Option B), and register its native Claude Code plugin (`.claude-plugin/`):
+
+```bash
+git clone https://github.com/karlhiramoto/financial-planner.git
+uv --directory ./financial-planner/server sync --locked
+claude plugin marketplace add ./financial-planner
+claude plugin install financial-planner@financial-planner
+
+# Or test directly for a single session without installing:
+claude --plugin-dir ./financial-planner
+```
+
+In Claude Code you get all MCP tools, all 10 namespaced skills (`/financial-planner:<skill>`), runtime guardrails (injected via `SessionStart`), and the exact same deterministic `PreToolUse` read-only safety gate. Interactive dashboard UI views are Antigravity-only for now; in Claude Code, start with `load_demo_data`, ingest statements (`ingest_documents`, `import_sheets_bootstrap`, `manage_real_estate_asset`), or point `FINANCIAL_PLANNER_DATA_DIR` at an existing private data directory.
 
 ---
 
