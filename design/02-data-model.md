@@ -436,7 +436,7 @@ base_currency: USD
 secondary_currency: EUR
 tax_residency_pack: US_ES           # US | ES | US_ES | EU_GENERIC
 ip_preflight_enabled: true          # Warn/block if outbound IP country != institution country_group
-auto_check_updates: true            # Automatic 24h GitHub Releases check after opening dashboard in Live Mode (server startup & Demo Mode stay zero-network)
+auto_check_updates: true            # Default for new profiles: 24h GitHub Releases check after opening dashboard in Live Mode (existing profile.yaml false values preserved; server startup & Demo Mode stay zero-network)
 default_sync_cadence_hours: 24
 
 country_groups:

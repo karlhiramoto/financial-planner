@@ -1649,7 +1649,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               v{displayVersion}
             </span>
           )}
-          {hasPluginUpdateBadge && (
+          {dataMode === 'live' && hasPluginUpdateBadge && (
             <button
               type="button"
               className="fp-badge fp-badge--warn fp-badge--action"

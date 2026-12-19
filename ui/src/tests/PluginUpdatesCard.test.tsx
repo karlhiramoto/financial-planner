@@ -319,7 +319,7 @@ describe('PluginUpdatesCard', () => {
     expect(screen.queryByTestId('header-update-badge')).not.toBeInTheDocument();
   });
 
-  it('App does not run background GitHub update check in Demo Mode even if should_auto_check is true', async () => {
+  it('App hides header update pill and skips background GitHub check in Demo Mode', async () => {
     const callServerTool = vi.fn(async () => ({ status: 'ok' }));
     render(
       <App
@@ -330,6 +330,8 @@ describe('PluginUpdatesCard', () => {
           plugin_update: makeUpdateStatus({
             current_version: '1.0.0',
             running_version: '1.0.0',
+            latest_version: '1.4.0',
+            update_available: true,
             auto_check_updates: true,
             should_auto_check: true,
           }),
@@ -337,7 +339,13 @@ describe('PluginUpdatesCard', () => {
       />,
     );
 
-    await new Promise((r) => setTimeout(r, 20));
+    // Flush effects deterministically and assert positive settled UI signals before checking negative call guard.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('header-version-badge')).toHaveTextContent('v1.0.0');
+    expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
+    expect(screen.queryByTestId('header-update-badge')).not.toBeInTheDocument();
     expect(callServerTool).not.toHaveBeenCalledWith('app_check_plugin_updates', expect.anything());
   });
 

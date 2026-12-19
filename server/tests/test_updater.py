@@ -893,3 +893,20 @@ def test_connections_only_backup_preserves_auto_check_updates() -> None:
     imported = UserProfile(auto_check_updates=True)
     merged = _merge_profiles_for_connections_only(current, imported, apply_preferences=False)
     assert merged.auto_check_updates is True
+
+
+def test_existing_profile_with_auto_check_updates_false_is_preserved(tmp_path: Path) -> None:
+    """An existing profile.yaml with auto_check_updates: false must stay false and suppress should_auto_check."""
+    from financial_planner.main import create_server
+    from financial_planner.profile import UserProfile, load_profile, save_profile
+    from financial_planner.secrets import MemorySecretStore
+
+    save_profile(tmp_path, UserProfile(auto_check_updates=False))
+    loaded = load_profile(tmp_path)
+    assert loaded.auto_check_updates is False
+
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    assert runtime.live_profile.auto_check_updates is False
+    state = asyncio.run(mcp.call_tool("app_get_dashboard_state", {"tab": "overview", "filters": {}}))
+    assert state.structured_content["plugin_update"]["auto_check_updates"] is False
+    assert state.structured_content["plugin_update"]["should_auto_check"] is False
