@@ -336,7 +336,11 @@ def register(ctx: ToolContext) -> None:
             cadence_val = (
                 explicit_cadence
                 if explicit_cadence is not None
-                else (int(existing["sync_cadence_hours"]) if existing is not None else 24)
+                else (
+                    int(existing["sync_cadence_hours"])
+                    if existing is not None
+                    else int(runtime.profile.default_sync_cadence_hours)
+                )
             )
 
             # Persist keyring session before stripping/overwriting config_json so legacy sessions are never lost.

@@ -626,6 +626,17 @@ class LedgerRepository:
             )
             return cur.rowcount > 0
 
+    def update_default_institution_sync_cadence(self, old_cadence: int, new_cadence: int) -> int:
+        """Update institutions still using `old_cadence` to `new_cadence`."""
+        if old_cadence == new_cadence:
+            return 0
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE institutions SET sync_cadence_hours = ? WHERE sync_cadence_hours = ?",
+                (int(new_cadence), int(old_cadence)),
+            )
+            return int(cur.rowcount)
+
     def update_institution_sync_state(
         self,
         institution_id: str,

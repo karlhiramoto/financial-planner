@@ -489,6 +489,7 @@ gdrive_folders:
   #   property_id: null
 
 planning_assumptions:
+  birth_date: null                    # optional ISO YYYY-MM-DD; when set, dynamically derives effective current_age
   current_age: 42
   retirement_age: 55
   life_expectancy: 92

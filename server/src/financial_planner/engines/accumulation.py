@@ -84,7 +84,7 @@ def simulate_working_years_plan(
     target_stock_pct = _validate_finite("target_single_stock_pct", target_single_stock_pct, min_val=1.0, max_val=100.0)
 
     pa = profile.planning_assumptions
-    current_age = int(pa.current_age)
+    current_age = pa.effective_current_age()
     retirement_age = int(pa.retirement_age)
     base_year = date.today().year
 
@@ -392,6 +392,8 @@ def simulate_working_years_plan(
     return {
         "fx_usd_per_eur": round(fx_rate, 6),
         "inputs": {
+            "current_age": current_age,
+            "birth_date": pa.birth_date,
             "monthly_surplus_usd": round(surplus, 2),
             "horizon_years": horizon,
             "extra_mortgage_usd": round(extra_mtg, 2),

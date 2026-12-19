@@ -12,14 +12,17 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from datetime import date, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 GDRIVE_FOLDER_URL_RE = re.compile(r"/folders/([a-zA-Z0-9_-]{10,})")
 GDRIVE_RAW_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
+ISO_BIRTH_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -86,11 +89,14 @@ class GDriveFolderConfig(BaseModel):
 
 
 class PlanningAssumptions(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    birth_date: str | None = Field(default=None)
     current_age: int = Field(default=42, ge=18, le=100)
     retirement_age: int = Field(default=55, ge=25, le=100)
     life_expectancy: int = Field(default=92, ge=50, le=120)
-    annual_spend_usd: float = Field(default=45000.0, ge=0.0)
-    annual_spend_eur: float = Field(default=42000.0, ge=0.0)
+    annual_spend_usd: float = Field(default=45000.0, ge=0.0, le=1e9)
+    annual_spend_eur: float = Field(default=42000.0, ge=0.0, le=1e9)
     expected_equity_return_real: float = Field(default=0.055, ge=-0.05, le=0.20)
     expected_bond_return_real: float = Field(default=0.018, ge=-0.05, le=0.15)
     equity_volatility: float = Field(default=0.16, ge=0.01, le=0.60)
@@ -98,9 +104,47 @@ class PlanningAssumptions(BaseModel):
     inflation_rate: float = Field(default=0.025, ge=0.0, le=0.15)
     withdrawal_strategy: Literal["fixed_real", "guardrails", "vpw"] = "guardrails"
     social_security_age: int = Field(default=67, ge=62, le=75)
-    social_security_annual_usd: float = Field(default=28000.0, ge=0.0)
+    social_security_annual_usd: float = Field(default=28000.0, ge=0.0, le=1e9)
     eu_pension_age: int = Field(default=65, ge=55, le=75)
-    eu_pension_annual_eur: float = Field(default=14000.0, ge=0.0)
+    eu_pension_annual_eur: float = Field(default=14000.0, ge=0.0, le=1e9)
+
+    @field_validator("birth_date", mode="before")
+    @classmethod
+    def _validate_birth_date(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, date) and not isinstance(value, datetime):
+            cleaned = value.isoformat()
+        elif isinstance(value, str):
+            if _CONTROL_CHAR_RE.search(value):
+                raise ValueError("birth_date cannot contain control characters.")
+            cleaned = value.strip()
+            if not cleaned:
+                return None
+        else:
+            raise ValueError("birth_date must be an ISO YYYY-MM-DD string or null.")
+        if not ISO_BIRTH_DATE_RE.match(cleaned):
+            raise ValueError("birth_date must be formatted as YYYY-MM-DD.")
+        try:
+            dob = date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid birth_date '{cleaned}': {exc}") from exc
+        today = date.today()
+        if dob > today:
+            raise ValueError("birth_date cannot be in the future.")
+        age_years = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+        if age_years < 18 or age_years > 119:
+            raise ValueError(f"birth_date '{cleaned}' implies age {age_years}, which must be between 18 and 119.")
+        return dob.isoformat()
+
+    def effective_current_age(self, as_of: date | None = None) -> int:
+        """Return effective current age, dynamically computed from `birth_date` when configured."""
+        if self.birth_date:
+            dob = date.fromisoformat(self.birth_date)
+            today = as_of or date.today()
+            years = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+            return max(18, min(100, years))
+        return int(self.current_age)
 
 
 LEGACY_EU_EXPECTED_IP_COUNTRIES: tuple[str, ...] = ("ES", "DE", "FR", "NL", "IE", "PT", "IT")

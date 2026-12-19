@@ -1061,7 +1061,7 @@ def simulate_tax_plan(
             mv_usd, _ = _holding_value_usd(repo, h)
             tax_deferred_balance_usd += max(0.0, mv_usd)
 
-    current_age = int(profile.planning_assumptions.current_age)
+    current_age = profile.planning_assumptions.effective_current_age()
     years_until_rmd = max(0, rmd_age - current_age)
     marginal_rate = marginal_rate_pct / 100.0
 
