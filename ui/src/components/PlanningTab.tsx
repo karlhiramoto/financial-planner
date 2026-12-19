@@ -17,10 +17,11 @@ import {
   Compass,
   Flame,
   MessageSquare,
+  Settings,
   ShieldCheck,
   TrendingUp,
 } from 'lucide-react';
-import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
+import { CurrencyCode, HostBridge, SettingsSectionId, formatMoney, formatSignedCurrency } from '../types';
 import { errMsg, resolveFx as resolveFxRate } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
@@ -152,6 +153,7 @@ export interface PlanningTabProps {
   filters: PlanningTabFilters;
   bridge: HostBridge;
   onRecalculate: (next: PlanningTabFilters) => Promise<void>;
+  onOpenSettings?: (section: SettingsSectionId) => void;
 }
 
 const DEFAULT_DISCLAIMER =
@@ -221,6 +223,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   filters,
   bridge,
   onRecalculate,
+  onOpenSettings,
 }) => {
   const [activeMode, setActiveMode] = useState<'accumulation' | 'drawdown'>(filters.mode);
 
@@ -317,7 +320,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       setActionError(retAgeRes.error);
       return null;
     }
-    const lifeExpRes = parseStrictNumber(lifeExpectancy, 'Life Expectancy', 25, 110);
+    const lifeExpRes = parseStrictNumber(lifeExpectancy, 'Life Expectancy', 25, 120);
     if (!lifeExpRes.ok) {
       setActionError(lifeExpRes.error);
       return null;
@@ -487,6 +490,19 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       ? formatSignedCurrency(val, currency, 0)
       : String(val ?? '—');
 
+  const activeCurrentAge =
+    typeof drawdown?.inputs?.current_age === 'number'
+      ? drawdown.inputs.current_age
+      : typeof accumulation?.inputs?.current_age === 'number'
+        ? accumulation.inputs.current_age
+        : null;
+  const activeBirthDate =
+    typeof drawdown?.inputs?.birth_date === 'string' && drawdown.inputs.birth_date
+      ? drawdown.inputs.birth_date
+      : typeof accumulation?.inputs?.birth_date === 'string' && accumulation.inputs.birth_date
+        ? accumulation.inputs.birth_date
+        : null;
+
   return (
     <>
       <div className="fp-card">
@@ -496,6 +512,22 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
             Independence & Retirement Planning
           </h3>
           <div className="fp-form-row">
+            {activeCurrentAge !== null && (
+              <span className="fp-badge" data-testid="planning-age-badge">
+                Age {activeCurrentAge}
+                {activeBirthDate ? ` (DOB ${activeBirthDate})` : ' (profile)'}
+              </span>
+            )}
+            {onOpenSettings && (
+              <button
+                type="button"
+                className="fp-btn"
+                data-testid="planning-edit-assumptions-btn"
+                onClick={() => onOpenSettings('planning')}
+              >
+                <Settings size={13} aria-hidden="true" /> Edit Assumptions
+              </button>
+            )}
             <span className="fp-badge fp-badge--readonly">
               <ShieldCheck size={12} aria-hidden="true" /> Read-Only Simulator
             </span>
@@ -609,7 +641,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                 id="fp-plan-life-exp"
                 type="number"
                 min={25}
-                max={110}
+                max={120}
                 className="fp-input"
                 style={{ width: 64 }}
                 value={lifeExpectancy}

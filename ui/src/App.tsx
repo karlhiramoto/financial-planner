@@ -15,6 +15,7 @@ import {
   Receipt,
   RefreshCw,
   Scale,
+  Settings,
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
@@ -25,6 +26,7 @@ import { ConnectionsTab } from './components/ConnectionsTab';
 import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
+import { ProfileSaveSection, SettingsDialog } from './components/SettingsDialog';
 import { SpendingTab } from './components/SpendingTab';
 import { SyncStatusDrawer } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
@@ -64,6 +66,7 @@ import {
   ReclassifyHoldingsResult,
   SetTickerCategoryRequest,
   SetTickerCategoryResult,
+  SettingsSectionId,
   SpendingAnalysisReport,
   SpendingTabFilters,
   TabId,
@@ -72,6 +75,7 @@ import {
   TaxTabFilters,
   TickerCategoryMapping,
   TimeframeId,
+  UserProfileConfig,
   isSafeHttpUrl,
 } from './types';
 export { isSafeHttpUrl } from './types';
@@ -108,6 +112,7 @@ interface AppProps {
     real_estate?: RealEstateSummaryReport;
     accumulation?: AccumulationPlanReport;
     drawdown?: DrawdownSimulationReport;
+    profile?: UserProfileConfig;
   };
 }
 
@@ -195,6 +200,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [drawdown, setDrawdown] = useState<DrawdownSimulationReport | null>(
     initialState?.drawdown || null,
   );
+  const [profile, setProfile] = useState<UserProfileConfig | null>(initialState?.profile || null);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general');
   const [allocationFilters, setAllocationFilters] = useState<{
     contribution_usd: number;
     mode: RebalancingPlan['mode'];
@@ -578,6 +586,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     (nextMode: 'demo' | 'live') => {
       dataModeRef.current = nextMode;
       clearSyncSession();
+      setSettingsOpen(false);
+      setProfile(null);
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
       setAccountsFocusGroup('all');
@@ -692,6 +702,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           realEstatePeriodRef.current = re.period.trim().toUpperCase();
           setRealEstatePeriod(re.period.trim().toUpperCase());
         }
+      }
+      if (isPlainObject(data.profile)) {
+        setProfile(data.profile as unknown as UserProfileConfig);
       }
       if (isPlainObject(data.accumulation)) {
         const acc = data.accumulation as unknown as AccumulationPlanReport;
@@ -1069,6 +1082,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         return;
       }
 
+      if (isPlainObject(res.profile)) {
+        setProfile(res.profile as unknown as UserProfileConfig);
+      }
       let updatedAccounts = false;
       if (isPlainObject(res.accounts_overview)) {
         setAccountsOverview(res.accounts_overview as unknown as AccountsOverviewReport);
@@ -1131,6 +1147,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         return;
       }
 
+      if (isPlainObject(res.profile)) {
+        setProfile(res.profile as unknown as UserProfileConfig);
+      }
       let updatedAccounts = false;
       let updatedRebalancing = false;
       if (isPlainObject(res.accounts_overview)) {
@@ -1259,6 +1278,68 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       await applyCategoryMutationResponse(res, token);
     },
     [bridge, beginMutation, applyCategoryMutationResponse],
+  );
+
+  const handleSaveProfileSection = useCallback(
+    async (section: ProfileSaveSection, payload: Record<string, unknown>): Promise<boolean> => {
+      const token = beginMutation('Saving settings is unavailable because host server tools are disabled.');
+
+      let res: Record<string, unknown>;
+      try {
+        res = await bridge.callServerTool('app_save_profile_settings', {
+          section,
+          payload,
+        });
+      } catch (err) {
+        if (mutationOutcome(token) === 'dropped') return false;
+        throw err;
+      }
+      const outcome = mutationOutcome(token);
+      if (outcome === 'dropped') return false;
+      if (outcome === 'stale') {
+        void fetchTabStateRef.current(activeTabRef.current, currencyRef.current);
+        return true;
+      }
+
+      const structured = extractStructured(res);
+      if (isPlainObject(structured.profile)) {
+        const nextProfile = structured.profile as unknown as UserProfileConfig;
+        setProfile(nextProfile);
+        if (section === 'planning_assumptions' && nextProfile.planning_assumptions) {
+          const pa = nextProfile.planning_assumptions;
+          planningUserEditedRef.current = false;
+          setPlanningFilters((prev) => ({
+            ...prev,
+            retirement_age: pa.retirement_age,
+            life_expectancy: pa.life_expectancy,
+            annual_spend_usd: pa.annual_spend_usd,
+            annual_spend_eur: pa.annual_spend_eur,
+            strategy: pa.withdrawal_strategy,
+          }));
+        }
+        if (section === 'general') {
+          setTaxFilters((prev) => ({ ...prev, tax_residency_pack: '' }));
+        }
+      }
+
+      const currentTab = activeTabRef.current;
+      let nextFilters: Record<string, unknown> | undefined;
+      if (section === 'planning_assumptions' && currentTab === 'planning') {
+        nextFilters = {
+          mode: planningFilters.mode,
+          monthly_surplus_usd: planningFilters.monthly_surplus_usd,
+          horizon_years: planningFilters.horizon_years,
+          extra_mortgage_usd: planningFilters.extra_mortgage_usd,
+          runs: planningFilters.runs,
+          fx_stress_pct: planningFilters.fx_stress_pct,
+        };
+      } else if (section === 'general' && currentTab === 'tax') {
+        nextFilters = buildTaxFiltersArg({ ...taxFilters, tax_residency_pack: '' });
+      }
+      await fetchTabStateRef.current(currentTab, currencyRef.current, nextFilters);
+      return true;
+    },
+    [bridge, beginMutation, mutationOutcome, planningFilters, taxFilters],
   );
 
   const handleRebuildHistory = useCallback(
@@ -1397,6 +1478,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const handleBackupImported = async (mode: 'full' | 'connections_only' | 'credentials_only') => {
     if (mode === 'full' || mode === 'connections_only') {
       planningUserEditedRef.current = false;
+      setProfile(null);
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
       setAccountsFocusGroup('all');
@@ -1484,6 +1566,20 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           <span id={refreshDescId} className="fp-sr-only">
             {refreshStatusDescription}
           </span>
+          <button
+            type="button"
+            className="fp-btn"
+            data-testid="open-settings-btn"
+            aria-label="Open settings and assumptions"
+            title="Settings & Planning Assumptions"
+            onClick={() => {
+              setSettingsSection(activeTab === 'planning' ? 'planning' : 'general');
+              setSettingsOpen(true);
+            }}
+          >
+            <Settings size={13} aria-hidden="true" />
+            Settings
+          </button>
           <div className="fp-controls" role="group" aria-label="Display Currency">
             <button
               type="button"
@@ -1863,6 +1959,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             currency={currency}
             filters={planningFilters}
             bridge={bridge}
+            onOpenSettings={(sec) => {
+              setSettingsSection(sec);
+              setSettingsOpen(true);
+            }}
             onRecalculate={async (next) => {
               planningUserEditedRef.current = true;
               setPlanningFilters(next);
@@ -1886,6 +1986,19 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           onDismiss={handleDismissSyncDrawer}
         />
       )}
+
+      <SettingsDialog
+        open={settingsOpen}
+        initialSection={settingsSection}
+        profile={profile}
+        dataMode={dataMode}
+        canEdit={connected && canCallServerTools}
+        onClose={() => setSettingsOpen(false)}
+        onSaveSection={handleSaveProfileSection}
+        onNavigateTab={(tab) => {
+          void handleSelectTab(tab);
+        }}
+      />
     </div>
   );
 };

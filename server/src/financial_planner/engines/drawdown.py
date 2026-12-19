@@ -238,16 +238,22 @@ def simulate_retirement_drawdown(
 ) -> dict[str, Any]:
     """Run seeded Monte Carlo retirement drawdown simulation with mortgage payoffs, RMDs, and stress tests."""
     pa = profile.planning_assumptions
-    current_age = int(pa.current_age)
-    ret_age = (
-        _validate_int("retirement_age", retirement_age, min_val=18, max_val=109)
-        if retirement_age is not None
-        else int(pa.retirement_age)
-    )
+    current_age = pa.effective_current_age()
+    rollover_warning: str | None = None
+    if retirement_age is not None:
+        ret_age = _validate_int("retirement_age", retirement_age, min_val=18, max_val=119)
+    else:
+        ret_age = int(pa.retirement_age)
+        if ret_age < current_age:
+            rollover_warning = (
+                f"Saved retirement_age ({ret_age}) is below effective current_age ({current_age}); "
+                f"modeling immediate retirement starting at age {current_age}."
+            )
+            ret_age = current_age
     life_exp = (
-        _validate_int("life_expectancy", life_expectancy, min_val=19, max_val=110)
+        _validate_int("life_expectancy", life_expectancy, min_val=19, max_val=120)
         if life_expectancy is not None
-        else _validate_int("life_expectancy", int(pa.life_expectancy), min_val=19, max_val=110)
+        else _validate_int("life_expectancy", int(pa.life_expectancy), min_val=19, max_val=120)
     )
 
     if current_age < 18 or current_age > ret_age:
@@ -279,6 +285,8 @@ def simulate_retirement_drawdown(
     nw = compute_net_worth_summary(repo, currency="USD", persist_snapshot=False)
     re_data = get_real_estate_summary(repo, currency="USD")
     warnings: list[str] = list(re_data.get("warnings") or [])
+    if rollover_warning:
+        warnings.append(rollover_warning)
 
     base_fx = float(nw["fx_usd_per_eur"])
     fx_scale = 1.0 + fx_stress / 100.0
@@ -577,6 +585,7 @@ def simulate_retirement_drawdown(
         "fx_usd_per_eur": round(base_fx, 6),
         "inputs": {
             "current_age": current_age,
+            "birth_date": pa.birth_date,
             "retirement_age": ret_age,
             "life_expectancy": life_exp,
             "annual_spend_usd": round(spend_usd, 2),

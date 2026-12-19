@@ -11,6 +11,7 @@ with `tools/sync.py` and `tools/backup.py` lives in `connections_payload.py` and
 from __future__ import annotations
 
 import math
+import re
 from datetime import date
 from typing import Any, Literal
 
@@ -57,6 +58,7 @@ from ..engines.tax_planner import (
 )
 from ..profile import (
     AllocationTargetConfig,
+    CountryGroupConfig,
     PlanningAssumptions,
     UserProfile,
 )
@@ -70,6 +72,9 @@ from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES
 from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE
 from . import ToolContext
+
+_COUNTRY_GROUP_CODE_RE = re.compile(r"^[A-Z0-9_-]{1,16}$")
+_ISO_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 
 
 def register(ctx: ToolContext) -> None:
@@ -119,6 +124,7 @@ def register(ctx: ToolContext) -> None:
             "net_worth": nw,
             "rebalancing": rebal,
             "connections": conns,
+            "profile": runtime.profile.model_dump(mode="json"),
             "ticker_categories": runtime.repo.list_ticker_categories(),
             "available_categories": runtime.repo.list_available_investment_categories(),
         }
@@ -175,7 +181,7 @@ def register(ctx: ToolContext) -> None:
             structured["drawdown"] = compute_retirement_drawdown(
                 runtime.repo,
                 runtime.profile,
-                retirement_age=int(pa.retirement_age),
+                retirement_age=None,
                 life_expectancy=int(pa.life_expectancy),
                 annual_spend_usd=float(pa.annual_spend_usd),
                 annual_spend_eur=float(pa.annual_spend_eur),
@@ -480,19 +486,24 @@ def register(ctx: ToolContext) -> None:
             extra_mortgage = _parse_non_negative_float(
                 f.get("extra_mortgage_usd"), field="extra_mortgage_usd", default=0.0
             )
-            retirement_age = _parse_int_range(
-                f.get("retirement_age"),
-                field="retirement_age",
-                default=int(pa.retirement_age),
-                min_val=18,
-                max_val=109,
+            raw_ret_age = f.get("retirement_age")
+            retirement_age: int | None = (
+                None
+                if raw_ret_age is None or (isinstance(raw_ret_age, str) and not raw_ret_age.strip())
+                else _parse_int_range(
+                    raw_ret_age,
+                    field="retirement_age",
+                    default=int(pa.retirement_age),
+                    min_val=18,
+                    max_val=119,
+                )
             )
             life_expectancy = _parse_int_range(
                 f.get("life_expectancy"),
                 field="life_expectancy",
                 default=int(pa.life_expectancy),
                 min_val=19,
-                max_val=110,
+                max_val=120,
             )
             annual_spend_usd = _parse_non_negative_float(
                 f.get("annual_spend_usd"), field="annual_spend_usd", default=float(pa.annual_spend_usd)
@@ -545,15 +556,73 @@ def register(ctx: ToolContext) -> None:
     @_app_tool("app_save_profile_settings")
     def app_save_profile_settings(section: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Persist validated profile edits eagerly from the MCP App UI into `${PLUGIN_DATA}/profile.yaml`."""
-        if section not in {"general", "allocation_targets", "planning_assumptions"}:
+        allowed_sections = {"general", "allocation_targets", "planning_assumptions", "swap_pairs", "country_groups"}
+        if section not in allowed_sections:
             raise ValueError(f"Unsupported profile section: {section}")
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object.")
 
         validated_targets_list: list[AllocationTargetConfig] | None = None
+        validated_swap_pairs: dict[str, list[str]] | None = None
+        validated_country_groups: dict[str, CountryGroupConfig] | None = None
+        validated_general: dict[str, Any] | None = None
         alloc_contrib = 0.0
         alloc_mode: Literal["cash_only", "tax_advantaged_first", "full_tax_aware"] = "cash_only"
         alloc_max_drift: float | None = None
+
+        if section == "general":
+            allowed_general_keys = {
+                "base_currency",
+                "secondary_currency",
+                "tax_residency_pack",
+                "ip_preflight_enabled",
+                "default_sync_cadence_hours",
+            }
+            unknown_general = sorted(set(payload.keys()) - allowed_general_keys)
+            if unknown_general:
+                raise ValueError(f"Unsupported general profile field(s): {', '.join(unknown_general)}.")
+            validated_general = {}
+            for key in ("base_currency", "secondary_currency"):
+                if key in payload:
+                    raw_ccy = payload[key]
+                    if (
+                        not isinstance(raw_ccy, str)
+                        or CONTROL_CHAR_RE.search(raw_ccy)
+                        or raw_ccy.strip().upper() not in SUPPORTED_DISPLAY_CURRENCIES
+                    ):
+                        raise ValueError(f"{key} must be 'USD' or 'EUR'.")
+                    validated_general[key] = raw_ccy.strip().upper()
+            if "tax_residency_pack" in payload:
+                raw_pack = payload["tax_residency_pack"]
+                if (
+                    not isinstance(raw_pack, str)
+                    or CONTROL_CHAR_RE.search(raw_pack)
+                    or raw_pack.strip().upper()
+                    not in {
+                        "US",
+                        "ES",
+                        "US_ES",
+                        "EU_GENERIC",
+                    }
+                ):
+                    raise ValueError("tax_residency_pack must be one of US, ES, US_ES, EU_GENERIC.")
+                validated_general["tax_residency_pack"] = raw_pack.strip().upper()
+            if "ip_preflight_enabled" in payload:
+                validated_general["ip_preflight_enabled"] = _parse_strict_bool(
+                    payload["ip_preflight_enabled"],
+                    field="ip_preflight_enabled",
+                )
+            if "default_sync_cadence_hours" in payload:
+                raw_cadence = payload["default_sync_cadence_hours"]
+                if raw_cadence is None or (isinstance(raw_cadence, str) and not raw_cadence.strip()):
+                    raise ValueError("default_sync_cadence_hours must be an integer between 1 and 720.")
+                validated_general["default_sync_cadence_hours"] = _parse_int_range(
+                    raw_cadence,
+                    field="default_sync_cadence_hours",
+                    default=24,
+                    min_val=1,
+                    max_val=720,
+                )
 
         if section == "allocation_targets":
             alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(payload.get("allocation_filters"))
@@ -626,20 +695,162 @@ def register(ctx: ToolContext) -> None:
                     )
                 )
 
+        if section == "swap_pairs":
+            unknown_sp = sorted(set(payload.keys()) - {"pairs"})
+            if unknown_sp:
+                raise ValueError(f"Unsupported swap_pairs field(s): {', '.join(unknown_sp)}.")
+            raw_pairs = payload.get("pairs")
+            if not isinstance(raw_pairs, dict):
+                raise ValueError("payload.pairs must be a JSON object mapping ticker to replacement tickers.")
+            if len(raw_pairs) > 200:
+                raise ValueError("Cannot configure more than 200 swap pair entries.")
+            validated_swap_pairs = {}
+            for raw_key, raw_repls in raw_pairs.items():
+                if not isinstance(raw_key, str) or CONTROL_CHAR_RE.search(raw_key):
+                    raise ValueError("Swap pair ticker must be a valid string without control characters.")
+                clean_key = raw_key.strip().upper()
+                if not clean_key or len(clean_key) > 32 or "," in clean_key or any(ch.isspace() for ch in clean_key):
+                    raise ValueError("Swap pair ticker must be 1..32 non-whitespace characters without commas.")
+                if clean_key in validated_swap_pairs:
+                    raise ValueError(f"Duplicate swap pair ticker '{clean_key}'.")
+                if not isinstance(raw_repls, list):
+                    raise ValueError(f"Replacements for '{clean_key}' must be a list of tickers.")
+                if len(raw_repls) > 20:
+                    raise ValueError(f"Replacements for '{clean_key}' cannot exceed 20 tickers.")
+                cleaned_repls: list[str] = []
+                seen_repls: set[str] = set()
+                for rep in raw_repls:
+                    if not isinstance(rep, str) or CONTROL_CHAR_RE.search(rep):
+                        raise ValueError(f"Replacement ticker for '{clean_key}' must be a valid string.")
+                    clean_rep = rep.strip().upper()
+                    if not clean_rep or len(clean_rep) > 32 or "," in clean_rep or any(ch.isspace() for ch in clean_rep):
+                        raise ValueError(
+                            f"Replacement ticker for '{clean_key}' must be 1..32 non-whitespace characters without commas."
+                        )
+                    if clean_rep == clean_key:
+                        raise ValueError(f"Ticker '{clean_key}' cannot list itself as a swap replacement.")
+                    if clean_rep not in seen_repls:
+                        seen_repls.add(clean_rep)
+                        cleaned_repls.append(clean_rep)
+                if not cleaned_repls:
+                    raise ValueError(f"Ticker '{clean_key}' must have at least one replacement ticker.")
+                validated_swap_pairs[clean_key] = cleaned_repls
+
+        if section == "country_groups":
+            unknown_cg = sorted(set(payload.keys()) - {"groups"})
+            if unknown_cg:
+                raise ValueError(f"Unsupported country_groups field(s): {', '.join(unknown_cg)}.")
+            raw_groups = payload.get("groups")
+            if not isinstance(raw_groups, dict):
+                raise ValueError("payload.groups must be a JSON object mapping group code to config.")
+            if len(raw_groups) > 50:
+                raise ValueError("Cannot configure more than 50 country groups.")
+            validated_country_groups = {}
+            for raw_code, raw_cfg in raw_groups.items():
+                if not isinstance(raw_code, str) or CONTROL_CHAR_RE.search(raw_code):
+                    raise ValueError("Country group code must be a valid string.")
+                clean_code = raw_code.strip().upper()
+                if not _COUNTRY_GROUP_CODE_RE.match(clean_code):
+                    preview = raw_code[:32]
+                    raise ValueError(
+                        f"Invalid country group code '{preview}'. Use 1..16 uppercase letters, digits, '_' or '-'."
+                    )
+                if clean_code in validated_country_groups:
+                    raise ValueError(f"Duplicate country group code '{clean_code}'.")
+                if not isinstance(raw_cfg, dict):
+                    raise ValueError(f"Country group '{clean_code}' config must be a JSON object.")
+                unknown_cfg_keys = sorted(set(raw_cfg.keys()) - {"label", "expected_ip_countries"})
+                if unknown_cfg_keys:
+                    raise ValueError(
+                        f"Unsupported field(s) in country group '{clean_code}': {', '.join(unknown_cfg_keys)}."
+                    )
+                raw_label = raw_cfg.get("label")
+                if not isinstance(raw_label, str) or CONTROL_CHAR_RE.search(raw_label) or not raw_label.strip():
+                    raise ValueError(f"Country group '{clean_code}' requires a non-empty label.")
+                clean_label = raw_label.strip()
+                if len(clean_label) > 80:
+                    raise ValueError(f"Country group '{clean_code}' label must be <= 80 characters.")
+                raw_ips = raw_cfg.get("expected_ip_countries", [])
+                if not isinstance(raw_ips, list):
+                    raise ValueError(f"expected_ip_countries for '{clean_code}' must be a list of ISO codes.")
+                if len(raw_ips) > 40:
+                    raise ValueError(f"expected_ip_countries for '{clean_code}' cannot exceed 40 codes.")
+                cleaned_ips: list[str] = []
+                seen_ips: set[str] = set()
+                for ip_code in raw_ips:
+                    if not isinstance(ip_code, str) or CONTROL_CHAR_RE.search(ip_code):
+                        raise ValueError(f"Invalid IP country code in '{clean_code}'.")
+                    clean_ip = ip_code.strip().upper()
+                    if not _ISO_COUNTRY_RE.match(clean_ip):
+                        ip_preview = ip_code[:32]
+                        raise ValueError(
+                            f"Invalid ISO country code '{ip_preview}' in '{clean_code}'. Expected 2-letter code (e.g. US, ES)."
+                        )
+                    if clean_ip not in seen_ips:
+                        seen_ips.add(clean_ip)
+                        cleaned_ips.append(clean_ip)
+                if clean_code == "GLOBAL" and cleaned_ips:
+                    raise ValueError("Country group 'GLOBAL' must have an empty expected_ip_countries list.")
+                validated_country_groups[clean_code] = CountryGroupConfig(
+                    label=clean_label,
+                    expected_ip_countries=cleaned_ips,
+                )
+            if "GLOBAL" not in validated_country_groups:
+                raise ValueError("Country group 'GLOBAL' is required and cannot be removed.")
+
         def _apply(profile: UserProfile) -> UserProfile:
             current_data = profile.model_dump(mode="json")
             if section == "general":
-                for key in ("base_currency", "secondary_currency", "ip_preflight_enabled", "tax_residency_pack"):
-                    if key in payload:
-                        val = str(payload[key]).upper() if key.endswith("currency") else payload[key]
-                        current_data[key] = val
+                if validated_general is None:
+                    raise RuntimeError("general settings were not validated before profile mutation.")
+                current_data.update(validated_general)
                 return UserProfile.model_validate(current_data)
             if section == "allocation_targets":
                 if validated_targets_list is None:
                     raise RuntimeError("allocation_targets were not validated before profile mutation.")
                 current_data["allocation_targets"] = [t.model_dump(mode="json") for t in validated_targets_list]
                 return UserProfile.model_validate(current_data)
-            assumptions = PlanningAssumptions.model_validate(payload)
+            if section == "swap_pairs":
+                if validated_swap_pairs is None:
+                    raise RuntimeError("swap_pairs were not validated before profile mutation.")
+                current_data["swap_pairs"] = validated_swap_pairs
+                return UserProfile.model_validate(current_data)
+            if section == "country_groups":
+                if validated_country_groups is None:
+                    raise RuntimeError("country_groups were not validated before profile mutation.")
+                current_data["country_groups"] = {
+                    code: cfg.model_dump(mode="json") for code, cfg in validated_country_groups.items()
+                }
+                return UserProfile.model_validate(current_data)
+            allowed_pa_keys = set(PlanningAssumptions.model_fields.keys())
+            unknown_pa = sorted(set(payload.keys()) - allowed_pa_keys)
+            if unknown_pa:
+                raise ValueError(f"Unsupported planning_assumptions field(s): {', '.join(unknown_pa)}.")
+            for k, v in payload.items():
+                if isinstance(v, bool):
+                    raise ValueError(f"planning_assumptions.{k} cannot be a boolean.")
+                if isinstance(v, float) and not math.isfinite(v):
+                    raise ValueError(f"planning_assumptions.{k} must be a finite number.")
+            merged_pa = dict(current_data.get("planning_assumptions") or {})
+            merged_pa.update(payload)
+            assumptions = PlanningAssumptions.model_validate(merged_pa)
+            effective_age = assumptions.effective_current_age()
+            if assumptions.birth_date:
+                dob = date.fromisoformat(assumptions.birth_date)
+                today = date.today()
+                raw_age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+                if raw_age < 18 or raw_age > 100:
+                    raise ValueError(f"birth_date implies age {raw_age}, which must be between 18 and 100.")
+                assumptions.current_age = effective_age
+            if assumptions.retirement_age < effective_age:
+                raise ValueError(
+                    f"retirement_age ({assumptions.retirement_age}) must be >= current_age ({effective_age})."
+                )
+            if assumptions.life_expectancy <= assumptions.retirement_age:
+                raise ValueError(
+                    f"life_expectancy ({assumptions.life_expectancy}) must be strictly greater than "
+                    f"retirement_age ({assumptions.retirement_age})."
+                )
             current_data["planning_assumptions"] = assumptions.model_dump(mode="json")
             return UserProfile.model_validate(current_data)
 
@@ -647,10 +858,12 @@ def register(ctx: ToolContext) -> None:
             _apply,
             force_sync_targets=(section == "allocation_targets"),
         )
+        profile_dump = runtime.profile.model_dump(mode="json")
         if section == "allocation_targets":
             return {
                 "status": "saved",
                 "section": section,
+                "profile": profile_dump,
                 "rebalancing": compute_rebalancing_plan(
                     runtime.repo,
                     contribution_usd=alloc_contrib,
@@ -660,7 +873,7 @@ def register(ctx: ToolContext) -> None:
                 "available_categories": runtime.repo.list_available_investment_categories(),
                 "ticker_categories": runtime.repo.list_ticker_categories(),
             }
-        return {"status": "saved", "section": section}
+        return {"status": "saved", "section": section, "profile": profile_dump}
 
     @_app_tool("app_set_ticker_category")
     def app_set_ticker_category(
