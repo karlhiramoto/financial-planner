@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "financial-planner-mcp"
-version = "0.1.0"
+version = "1.0.0"
 description = "Strictly read-only local-first Financial Planner MCP server and Antigravity MCP App"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
