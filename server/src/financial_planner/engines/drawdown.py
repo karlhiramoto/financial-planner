@@ -21,6 +21,12 @@ import numpy as np
 
 from ..db.repository import LedgerRepository
 from ..profile import UserProfile
+from ..util.currency import (
+    SUPPORTED_DISPLAY_CURRENCIES,
+    DisplayCurrency,
+    format_fx_pair,
+    resolve_display_currency,
+)
 from ..util.numbers import validate_finite as _validate_finite
 from ..util.numbers import validate_int_range as _validate_int
 from .accumulation import _estimate_equity_bond_mix
@@ -228,6 +234,8 @@ def simulate_retirement_drawdown(
     *,
     retirement_age: int | None = None,
     life_expectancy: int | None = None,
+    annual_spend: float | None = None,
+    annual_spend_currency: DisplayCurrency | str | None = None,
     annual_spend_usd: float | None = None,
     annual_spend_eur: float | None = None,
     strategy: Literal["fixed_real", "guardrails", "vpw"] = "guardrails",
@@ -261,16 +269,47 @@ def simulate_retirement_drawdown(
     if ret_age >= life_exp:
         raise ValueError(f"life_expectancy ({life_exp}) must be strictly greater than retirement_age ({ret_age}).")
 
-    spend_usd = _validate_finite(
-        "annual_spend_usd",
-        annual_spend_usd if annual_spend_usd is not None else float(pa.annual_spend_usd),
-        min_val=0.0,
-    )
-    spend_eur = _validate_finite(
-        "annual_spend_eur",
-        annual_spend_eur if annual_spend_eur is not None else float(pa.annual_spend_eur),
-        min_val=0.0,
-    )
+    has_unified_arg = annual_spend is not None or annual_spend_currency is not None
+    has_legacy_arg = annual_spend_usd is not None or annual_spend_eur is not None
+    if has_unified_arg and has_legacy_arg:
+        raise ValueError(
+            "Pass either annual_spend/annual_spend_currency OR legacy annual_spend_usd/annual_spend_eur, not both."
+        )
+
+    legacy_spend_usd: float | None = None
+    legacy_spend_eur: float | None = None
+    if has_legacy_arg:
+        legacy_spend_usd = _validate_finite(
+            "annual_spend_usd",
+            annual_spend_usd if annual_spend_usd is not None else 0.0,
+            min_val=0.0,
+            max_val=1e11,
+        )
+        legacy_spend_eur = _validate_finite(
+            "annual_spend_eur",
+            annual_spend_eur if annual_spend_eur is not None else 0.0,
+            min_val=0.0,
+            max_val=1e11,
+        )
+        spend_amount = 0.0
+        spend_ccy = "EUR" if (legacy_spend_usd == 0.0 and legacy_spend_eur > 0.0) else "USD"
+    else:
+        spend_amount = _validate_finite(
+            "annual_spend",
+            annual_spend if annual_spend is not None else float(pa.annual_spend),
+            min_val=0.0,
+            max_val=1e11,
+        )
+        if annual_spend_currency is None:
+            spend_ccy = resolve_display_currency(pa.annual_spend_currency)
+        elif isinstance(annual_spend_currency, str):
+            stripped_ccy = annual_spend_currency.strip()
+            spend_ccy = resolve_display_currency(stripped_ccy if stripped_ccy else pa.annual_spend_currency)
+        else:
+            raise ValueError(
+                f"annual_spend_currency must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}."
+            )
+
     if strategy not in VALID_STRATEGIES:
         raise ValueError(f"Unsupported strategy '{strategy}'. Expected one of {sorted(VALID_STRATEGIES)}.")
     n_runs = _validate_int("runs", runs, min_val=100, max_val=10000)
@@ -284,6 +323,7 @@ def simulate_retirement_drawdown(
 
     nw = compute_net_worth_summary(repo, currency="USD", persist_snapshot=False)
     re_data = get_real_estate_summary(repo, currency="USD")
+    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
     warnings: list[str] = list(re_data.get("warnings") or [])
     if rollover_warning:
         warnings.append(rollover_warning)
@@ -291,6 +331,13 @@ def simulate_retirement_drawdown(
     base_fx = float(nw["fx_usd_per_eur"])
     fx_scale = 1.0 + fx_stress / 100.0
     fx_stressed = base_fx * fx_scale
+    spend_fx_usd = fx_rates_usd.get(spend_ccy, 1.0)
+    if spend_ccy != "USD" and fx_as_of_by_ccy.get(spend_ccy) == "fallback":
+        warnings.append(
+            f"No cached {spend_ccy}/USD FX rates found; using fallback rate "
+            f"({format_fx_pair(spend_ccy, spend_fx_usd)}) for retirement spend until GLOBAL market sync runs."
+        )
+    spend_fx_stressed = (spend_fx_usd * fx_scale) if spend_ccy != "USD" else 1.0
 
     # Portfolio asset mix & expected real return / volatility
     w_eq, w_bond = _estimate_equity_bond_mix(repo)
@@ -335,7 +382,7 @@ def simulate_retirement_drawdown(
     base_rental_net_usd = 0.0
     for prop in re_data["rentals"]:
         p_ccy = str(prop["currency"]).upper()
-        ccy_factor = fx_scale if p_ccy == "EUR" else 1.0
+        ccy_factor = fx_scale if p_ccy != "USD" else 1.0
         base_rental_net_usd += float(prop["annual_net_cashflow_usd"]) * ccy_factor
         for m in prop.get("mortgages") or []:
             # Skip paid-off or non-amortizing mortgages so we never emit phantom payoff step-ups
@@ -351,7 +398,7 @@ def simulate_retirement_drawdown(
             except ValueError:
                 continue
             m_ccy = str(m.get("currency") or p_ccy).upper()
-            m_factor = fx_scale if m_ccy == "EUR" else 1.0
+            m_factor = fx_scale if m_ccy != "USD" else 1.0
             stepup_usd = 12.0 * float(m.get("monthly_pi_usd") or 0.0) * m_factor
             if stepup_usd <= 0.0:
                 continue
@@ -384,7 +431,7 @@ def simulate_retirement_drawdown(
             except ValueError:
                 continue
             m_ccy = str(m.get("currency") or p_ccy).upper()
-            m_factor = fx_scale if m_ccy == "EUR" else 1.0
+            m_factor = fx_scale if m_ccy != "USD" else 1.0
             stepup_usd = 12.0 * float(m.get("monthly_pi_usd") or 0.0) * m_factor
             if stepup_usd <= 0.0:
                 continue
@@ -416,7 +463,14 @@ def simulate_retirement_drawdown(
             pen += float(pa.eu_pension_annual_eur) * fx_stressed
         pensions_by_year.append(pen)
 
-    base_spend_usd = spend_usd + spend_eur * fx_stressed
+    if has_legacy_arg and legacy_spend_usd is not None and legacy_spend_eur is not None:
+        base_spend_usd = legacy_spend_usd + legacy_spend_eur * fx_stressed
+        if spend_ccy == "EUR":
+            spend_amount = legacy_spend_eur
+        else:
+            spend_amount = legacy_spend_usd + legacy_spend_eur * base_fx
+    else:
+        base_spend_usd = spend_amount * spend_fx_stressed
     init_withdrawal = max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0])
     initial_wr_pct = (init_withdrawal / starting_portfolio_at_ret * 100.0) if starting_portfolio_at_ret > 0.0 else 0.0
 
@@ -583,13 +637,14 @@ def simulate_retirement_drawdown(
 
     return {
         "fx_usd_per_eur": round(base_fx, 6),
+        "fx_rates_usd": fx_rates_usd,
         "inputs": {
             "current_age": current_age,
             "birth_date": pa.birth_date,
             "retirement_age": ret_age,
             "life_expectancy": life_exp,
-            "annual_spend_usd": round(spend_usd, 2),
-            "annual_spend_eur": round(spend_eur, 2),
+            "annual_spend": round(spend_amount, 2),
+            "annual_spend_currency": spend_ccy,
             "total_annual_spend_usd": round(base_spend_usd, 2),
             "strategy": strategy,
             "runs": n_runs,
@@ -605,6 +660,9 @@ def simulate_retirement_drawdown(
             "starting_portfolio_at_retirement_usd": round(starting_portfolio_at_ret, 2),
             "initial_withdrawal_rate_pct": round(initial_wr_pct, 2),
             "fx_usd_per_eur_stressed": round(fx_stressed, 6),
+            "spend_fx_currency": spend_ccy,
+            "spend_fx_usd_rate": round(spend_fx_usd, 8),
+            "spend_fx_usd_stressed": round(spend_fx_stressed, 8),
             "mortgage_payoff_events": mortgage_payoff_events,
         },
         "trajectories": trajectories,

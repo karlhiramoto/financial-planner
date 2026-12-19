@@ -70,7 +70,11 @@ from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from ..tool_args import parse_strict_bool as _parse_strict_bool
 from ..tool_args import resolve_spending_window as _resolve_spending_window
-from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES
+from ..util.currency import (
+    SUPPORTED_DISPLAY_CURRENCIES,
+    format_fx_pair,
+    resolve_display_currency,
+)
 from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE
 from . import ToolContext
@@ -187,8 +191,8 @@ def register(ctx: ToolContext) -> None:
                 runtime.profile,
                 retirement_age=None,
                 life_expectancy=int(pa.life_expectancy),
-                annual_spend_usd=float(pa.annual_spend_usd),
-                annual_spend_eur=float(pa.annual_spend_eur),
+                annual_spend=float(pa.annual_spend),
+                annual_spend_currency=pa.annual_spend_currency,
                 strategy=pa.withdrawal_strategy,
                 runs=2000,
                 seed=42,
@@ -203,10 +207,16 @@ def register(ctx: ToolContext) -> None:
                 "(interactive dashboard UI is Antigravity-only)."
             )
         )
+        fx_rates = nw.get("fx_rates_usd") or {}
+        fx_label = (
+            format_fx_pair(active_ccy, float(fx_rates.get(active_ccy, 1.0)))
+            if active_ccy != "USD"
+            else f"EUR/USD {nw['fx_usd_per_eur']:.4f}"
+        )
         summary_text = (
             f"{headline} "
             f"Net Worth: ${totals['total_usd']:,.0f} / €{totals['total_eur']:,.0f} "
-            f"(FX EUR/USD {nw['fx_usd_per_eur']:.4f}); "
+            f"({active_ccy} {totals['display_total']:,.0f}, FX {fx_label}); "
             f"Drift alerts: {len(rebal['drift_alerts'])}; "
             f"Linked institutions: {len(conns['institutions'])}, Drive folders: {len(conns['gdrive_folders'])}."
         )
@@ -218,12 +228,13 @@ def register(ctx: ToolContext) -> None:
     # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
     def _resolve_strict_currency(currency: str | None) -> str:
+        allowed = sorted(SUPPORTED_DISPLAY_CURRENCIES)
         if currency is not None and not isinstance(currency, str):
-            raise ValueError("currency must be 'USD' or 'EUR'.")
+            raise ValueError(f"currency must be one of {allowed}.")
         clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
         req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
         if req_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
-            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected 'USD' or 'EUR'.")
+            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected one of {allowed}.")
         return req_ccy
 
     def _parse_allocation_filters(
@@ -510,12 +521,43 @@ def register(ctx: ToolContext) -> None:
                 min_val=19,
                 max_val=120,
             )
-            annual_spend_usd = _parse_non_negative_float(
-                f.get("annual_spend_usd"), field="annual_spend_usd", default=float(pa.annual_spend_usd)
+            has_unified_spend = (
+                f.get("annual_spend") is not None or f.get("annual_spend_currency") is not None
             )
-            annual_spend_eur = _parse_non_negative_float(
-                f.get("annual_spend_eur"), field="annual_spend_eur", default=float(pa.annual_spend_eur)
+            has_legacy_spend = (
+                f.get("annual_spend_usd") is not None or f.get("annual_spend_eur") is not None
             )
+            if has_unified_spend and has_legacy_spend:
+                raise ValueError(
+                    "Pass either annual_spend/annual_spend_currency OR legacy annual_spend_usd/annual_spend_eur, not both."
+                )
+            drawdown_spend_kwargs: dict[str, Any]
+            if has_legacy_spend:
+                drawdown_spend_kwargs = {
+                    "annual_spend_usd": _parse_non_negative_float(
+                        f.get("annual_spend_usd"), field="annual_spend_usd", default=0.0, max_value=1e11
+                    ),
+                    "annual_spend_eur": _parse_non_negative_float(
+                        f.get("annual_spend_eur"), field="annual_spend_eur", default=0.0, max_value=1e11
+                    ),
+                }
+            else:
+                annual_spend = _parse_non_negative_float(
+                    f.get("annual_spend"), field="annual_spend", default=float(pa.annual_spend), max_value=1e11
+                )
+                raw_spend_ccy = f.get("annual_spend_currency")
+                if raw_spend_ccy is None or (isinstance(raw_spend_ccy, str) and not raw_spend_ccy.strip()):
+                    spend_ccy = pa.annual_spend_currency
+                elif isinstance(raw_spend_ccy, str):
+                    spend_ccy = resolve_display_currency(raw_spend_ccy)  # type: ignore[assignment]
+                else:
+                    raise ValueError(
+                        f"annual_spend_currency must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}."
+                    )
+                drawdown_spend_kwargs = {
+                    "annual_spend": annual_spend,
+                    "annual_spend_currency": spend_ccy,
+                }
             raw_strat = f.get("strategy")
             if raw_strat is None:
                 strat_val: Literal["fixed_real", "guardrails", "vpw"] = pa.withdrawal_strategy
@@ -542,8 +584,7 @@ def register(ctx: ToolContext) -> None:
                 runtime.profile,
                 retirement_age=retirement_age,
                 life_expectancy=life_expectancy,
-                annual_spend_usd=annual_spend_usd,
-                annual_spend_eur=annual_spend_eur,
+                **drawdown_spend_kwargs,
                 strategy=strat_val,
                 runs=runs,
                 seed=seed,
@@ -600,7 +641,7 @@ def register(ctx: ToolContext) -> None:
                         or CONTROL_CHAR_RE.search(raw_ccy)
                         or raw_ccy.strip().upper() not in SUPPORTED_DISPLAY_CURRENCIES
                     ):
-                        raise ValueError(f"{key} must be 'USD' or 'EUR'.")
+                        raise ValueError(f"{key} must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}.")
                     validated_general[key] = raw_ccy.strip().upper()
             if "tax_residency_pack" in payload:
                 raw_pack = payload["tax_residency_pack"]

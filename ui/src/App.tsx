@@ -52,6 +52,7 @@ import {
   AccountsOverviewReport,
   AccumulationPlanReport,
   AllocationTargetInput,
+  CURRENCY_META,
   ConnectionsPayload,
   CurrencyCode,
   DrawdownSimulationReport,
@@ -77,6 +78,7 @@ import {
   TickerCategoryMapping,
   TimeframeId,
   UserProfileConfig,
+  isCurrencyCode,
   isSafeHttpUrl,
 } from './types';
 export { isSafeHttpUrl } from './types';
@@ -274,14 +276,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       typeof initialState?.drawdown?.inputs?.life_expectancy === 'number'
         ? initialState.drawdown.inputs.life_expectancy
         : 92,
-    annual_spend_usd:
-      typeof initialState?.drawdown?.inputs?.annual_spend_usd === 'number'
-        ? initialState.drawdown.inputs.annual_spend_usd
-        : 45000,
-    annual_spend_eur:
-      typeof initialState?.drawdown?.inputs?.annual_spend_eur === 'number'
-        ? initialState.drawdown.inputs.annual_spend_eur
-        : 42000,
+    annual_spend:
+      typeof initialState?.drawdown?.inputs?.annual_spend === 'number'
+        ? initialState.drawdown.inputs.annual_spend
+        : 90000,
+    annual_spend_currency: isCurrencyCode(initialState?.drawdown?.inputs?.annual_spend_currency)
+      ? initialState.drawdown.inputs.annual_spend_currency
+      : 'USD',
     strategy:
       initialState?.drawdown?.inputs?.strategy === 'fixed_real' ||
       initialState?.drawdown?.inputs?.strategy === 'guardrails' ||
@@ -618,7 +619,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         activeTabRef.current = data.active_tab;
         setActiveTab(data.active_tab);
       }
-      if (data.currency === 'USD' || data.currency === 'EUR') {
+      if (isCurrencyCode(data.currency)) {
         currencyRef.current = data.currency;
         currencyInitializedRef.current = true;
         setCurrency(data.currency);
@@ -757,10 +758,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               typeof dd.inputs.retirement_age === 'number' ? dd.inputs.retirement_age : prev.retirement_age,
             life_expectancy:
               typeof dd.inputs.life_expectancy === 'number' ? dd.inputs.life_expectancy : prev.life_expectancy,
-            annual_spend_usd:
-              typeof dd.inputs.annual_spend_usd === 'number' ? dd.inputs.annual_spend_usd : prev.annual_spend_usd,
-            annual_spend_eur:
-              typeof dd.inputs.annual_spend_eur === 'number' ? dd.inputs.annual_spend_eur : prev.annual_spend_eur,
+            annual_spend:
+              typeof dd.inputs.annual_spend === 'number' ? dd.inputs.annual_spend : prev.annual_spend,
+            annual_spend_currency: isCurrencyCode(dd.inputs.annual_spend_currency)
+              ? dd.inputs.annual_spend_currency
+              : prev.annual_spend_currency,
             strategy:
               dd.inputs.strategy === 'fixed_real' ||
               dd.inputs.strategy === 'guardrails' ||
@@ -1325,7 +1327,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
       const structured = extractStructured(res);
       let nextPlanningForFetch: PlanningTabFilters | null = null;
+      let nextCurrencyForFetch: CurrencyCode = currencyRef.current;
       if (isPlainObject(structured.profile)) {
+        const prevBaseCcy = profile?.base_currency;
         const nextProfile = structured.profile as unknown as UserProfileConfig;
         setProfile(nextProfile);
         if (section === 'planning_assumptions' && nextProfile.planning_assumptions) {
@@ -1334,14 +1338,28 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             ...planningFilters,
             retirement_age: pa.retirement_age,
             life_expectancy: pa.life_expectancy,
-            annual_spend_usd: pa.annual_spend_usd,
-            annual_spend_eur: pa.annual_spend_eur,
+            annual_spend: pa.annual_spend,
+            annual_spend_currency: isCurrencyCode(pa.annual_spend_currency) ? pa.annual_spend_currency : 'USD',
             strategy: pa.withdrawal_strategy,
           };
           setPlanningFilters(nextPlanningForFetch);
         }
         if (section === 'general') {
           setTaxFilters((prev) => ({ ...prev, tax_residency_pack: '' }));
+          const nextBase: CurrencyCode = isCurrencyCode(nextProfile.base_currency)
+            ? nextProfile.base_currency
+            : 'USD';
+          const nextSecondary: CurrencyCode = isCurrencyCode(nextProfile.secondary_currency)
+            ? nextProfile.secondary_currency
+            : 'EUR';
+          const baseChanged = prevBaseCcy !== undefined && prevBaseCcy !== nextBase;
+          const activeDropped = currencyRef.current !== nextBase && currencyRef.current !== nextSecondary;
+          if (baseChanged || activeDropped) {
+            nextCurrencyForFetch = nextBase;
+            currencyRef.current = nextBase;
+            currencyInitializedRef.current = true;
+            setCurrency(nextBase);
+          }
         }
       }
 
@@ -1361,10 +1379,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       } else if (section === 'general' && currentTab === 'tax') {
         nextFilters = buildTaxFiltersArg({ ...taxFilters, tax_residency_pack: '' });
       }
-      await fetchTabStateRef.current(currentTab, currencyRef.current, nextFilters);
+      await fetchTabStateRef.current(currentTab, nextCurrencyForFetch, nextFilters);
       return true;
     },
-    [bridge, beginMutation, mutationOutcome, planningFilters, taxFilters],
+    [bridge, beginMutation, mutationOutcome, planningFilters, profile, taxFilters],
   );
 
   const handleRebuildHistory = useCallback(
@@ -1632,6 +1650,17 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           ? `Reload ${TAB_LABELS[activeTab]} data from local ledger (last loaded ${activeTabLastLoaded}).`
           : `Reload ${TAB_LABELS[activeTab]} data from local ledger.`;
 
+  const configuredBaseCcy: CurrencyCode = isCurrencyCode(profile?.base_currency)
+    ? profile.base_currency
+    : 'USD';
+  const configuredSecCcy: CurrencyCode = isCurrencyCode(profile?.secondary_currency)
+    ? profile.secondary_currency
+    : 'EUR';
+  const alternateSubtitleCcy: CurrencyCode =
+    currency === configuredBaseCcy
+      ? configuredSecCcy
+      : configuredBaseCcy;
+
   return (
     <div className="fp-shell">
       <header className="fp-header">
@@ -1705,22 +1734,26 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             Settings
           </button>
           <div className="fp-controls" role="group" aria-label="Display Currency">
-            <button
-              type="button"
-              aria-pressed={currency === 'USD'}
-              className={`fp-btn ${currency === 'USD' ? 'fp-btn--primary' : ''}`}
-              onClick={() => handleToggleCurrency('USD')}
-            >
-              USD ($)
-            </button>
-            <button
-              type="button"
-              aria-pressed={currency === 'EUR'}
-              className={`fp-btn ${currency === 'EUR' ? 'fp-btn--primary' : ''}`}
-              onClick={() => handleToggleCurrency('EUR')}
-            >
-              EUR (€)
-            </button>
+            {(() => {
+              const toggleCurrencies: CurrencyCode[] = [configuredBaseCcy];
+              if (!toggleCurrencies.includes(configuredSecCcy)) {
+                toggleCurrencies.push(configuredSecCcy);
+              }
+              if (!toggleCurrencies.includes(currency)) {
+                toggleCurrencies.push(currency);
+              }
+              return toggleCurrencies.map((ccy) => (
+                <button
+                  key={ccy}
+                  type="button"
+                  aria-pressed={currency === ccy}
+                  className={`fp-btn ${currency === ccy ? 'fp-btn--primary' : ''}`}
+                  onClick={() => handleToggleCurrency(ccy)}
+                >
+                  {CURRENCY_META[ccy].label}
+                </button>
+              ));
+            })()}
           </div>
         </div>
       </header>
@@ -1877,6 +1910,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             key={dataMode}
             netWorth={netWorth}
             currency={currency}
+            secondaryCurrency={alternateSubtitleCcy}
             bridge={bridge}
             dataModeResetSeq={dataModeResetSeq}
             onLoadDemo={handleLoadDemo}
@@ -2001,6 +2035,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             key={dataMode}
             spending={spending}
             currency={currency}
+            secondaryCurrency={alternateSubtitleCcy}
             filters={spendingFilters}
             bridge={bridge}
             onChangeFilters={async (next) => {

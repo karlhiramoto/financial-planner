@@ -54,19 +54,30 @@ def test_supported_display_currencies_match_every_engine() -> None:
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
-    [(None, "USD"), ("", "USD"), ("   ", "USD"), (" eur ", "EUR"), ("usd", "USD")],
+    [
+        (None, "USD"),
+        ("", "USD"),
+        ("   ", "USD"),
+        (" eur ", "EUR"),
+        ("usd", "USD"),
+        (" gbp ", "GBP"),
+        ("chf", "CHF"),
+        (" jpy ", "JPY"),
+    ],
 )
 def test_resolve_display_currency_normalises(raw: Any, expected: str) -> None:
     """Blank/whitespace requests default to USD and codes are trimmed and upper-cased."""
     assert resolve_display_currency(raw) == expected
 
 
-@pytest.mark.parametrize("bad", [" gbp ", "CHF", "usdx"])
+@pytest.mark.parametrize("bad", [" cad ", "AUD", "usdx"])
 def test_resolve_display_currency_error_matches_all_five_engines(bad: str) -> None:
     """Unsupported currencies raise the exact same message as all five display-currency engines."""
     with pytest.raises(ValueError) as util_exc:
         resolve_display_currency(bad)
-    expected_msg = f"Unsupported currency '{bad.strip().upper()}'. Expected one of ['EUR', 'USD']."
+    expected_msg = (
+        f"Unsupported currency '{bad.strip().upper()}'. Expected one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}."
+    )
     assert str(util_exc.value) == expected_msg
     for name, fn in ENGINE_CURRENCY_ENTRYPOINTS.items():
         with pytest.raises(ValueError) as eng_exc:

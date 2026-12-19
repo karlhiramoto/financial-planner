@@ -1642,7 +1642,7 @@ async def test_live_and_raw_db_blocked_in_demo_mode_plaid_token_reset_and_pre_im
 
 
 def test_server_api_version_and_manifest_constants_sanity() -> None:
-    assert SERVER_API_VERSION == 14
+    assert SERVER_API_VERSION == 15
     assert CURRENT_SCHEMA_VERSION == 8
     assert BACKUP_FORMAT == "financial-planner-backup"
     assert BACKUP_FORMAT_VERSION == 1

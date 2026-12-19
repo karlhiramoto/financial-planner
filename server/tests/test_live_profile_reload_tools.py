@@ -186,8 +186,8 @@ async def test_simulate_working_years_plan_reflects_external_profile_edit(tmp_pa
         {
             "planning_assumptions": {
                 "current_age": 50,
-                "annual_spend_usd": 80000.0,
-                "annual_spend_eur": 0.0,
+                "annual_spend": 80000.0,
+                "annual_spend_currency": "USD",
             }
         },
     )
@@ -211,8 +211,8 @@ async def test_simulate_retirement_drawdown_reflects_external_profile_edit(tmp_p
             "planning_assumptions": {
                 "retirement_age": 62,
                 "life_expectancy": 96,
-                "annual_spend_usd": 60000.0,
-                "annual_spend_eur": 15000.0,
+                "annual_spend": 75000.0,
+                "annual_spend_currency": "EUR",
             }
         },
     )
@@ -221,8 +221,8 @@ async def test_simulate_retirement_drawdown_reflects_external_profile_edit(tmp_p
     inputs = second.structured_content["inputs"]
     assert inputs["retirement_age"] == 62
     assert inputs["life_expectancy"] == 96
-    assert inputs["annual_spend_usd"] == pytest.approx(60000.0)
-    assert inputs["annual_spend_eur"] == pytest.approx(15000.0)
+    assert inputs["annual_spend"] == pytest.approx(75000.0)
+    assert inputs["annual_spend_currency"] == "EUR"
 
 
 async def test_get_connections_status_reflects_external_profile_edit(tmp_path: Path) -> None:
@@ -467,8 +467,8 @@ async def test_corrupt_profile_yaml_keeps_last_valid_profile_gracefully(tmp_path
             "ip_preflight_enabled": False,
             "planning_assumptions": {
                 "retirement_age": 61,
-                "annual_spend_usd": 72000.0,
-                "annual_spend_eur": 0.0,
+                "annual_spend": 72000.0,
+                "annual_spend_currency": "USD",
             },
         },
     )

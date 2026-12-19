@@ -36,6 +36,7 @@ def compute_rebalancing_plan(
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported rebalancing mode '{mode}'. Expected one of {sorted(VALID_MODES)}.")
 
+    fx_rates_usd, _ = repo.get_display_fx_rates()
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     holdings = repo.list_latest_holdings(primary_only=True)
     targets = repo.list_allocation_targets()
@@ -480,6 +481,7 @@ def compute_rebalancing_plan(
         "read_only_notice": "Read-only rebalancing plan. No trades have been placed or drafted.",
         "mode": mode,
         "fx_usd_per_eur": round(fx_rate, 6),
+        "fx_rates_usd": fx_rates_usd,
         "fx_as_of": fx_as_of,
         "total_value_usd": round(total_value_usd, 2),
         "contribution_usd": round(contribution_usd, 2),

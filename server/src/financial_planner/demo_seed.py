@@ -17,15 +17,19 @@ from .profile import AllocationTargetConfig, GDriveFolderConfig, UserProfile
 from .util.dates import utc_today
 
 DEMO_FX_USD_PER_EUR = 1.14
+DEMO_FX_USD_PER_GBP = 1.28
+DEMO_FX_USD_PER_CHF = 1.13
+DEMO_FX_USD_PER_JPY = round(1.0 / 150.0, 8)
 # Bump whenever the synthetic demo dataset gains new required fixtures (e.g. Phase 2+ 72m benchmarks + AGG,
 # v3 explicit `source_category` on demo holdings,
 # v4 real-estate portals/ledger fixtures,
 # v5 split brokers_usd / retirement_usd on historical snapshots,
 # v6 anchored net-worth history + account_balance_history + property_valuations, correlated multi-factor
 # benchmarks through current month, full taxable tax-lot coverage + YTD realized/dividend/interest/tax fixtures,
-# richer spending/category-rules, consistent real-estate cashflows/ledger entries, and sync_runs) so
+# richer spending/category-rules, consistent real-estate cashflows/ledger entries, and sync_runs,
+# v7 multi-currency FX history & spot rates for GBP, CHF, and JPY alongside EUR) so
 # `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 6
+DEMO_SEED_VERSION = 7
 
 
 def _demo_allocation_targets() -> list[AllocationTargetConfig]:
@@ -136,17 +140,40 @@ def _seed_demo_data_locked(
     today = reference_date or utc_today()
     as_of_str = today.isoformat()
 
-    # 1. FX Rates (23 quarterly historical dates + current date)
+    # 1. FX Rates (23 quarterly historical dates + current date for EUR, GBP, CHF, JPY)
     q_dates = _quarter_dates_ending_before(today, count=23)
     fx_pattern = [
         1.17, 1.19, 1.16, 1.13, 1.11, 1.05, 0.98, 1.07,
         1.09, 1.09, 1.06, 1.10, 1.08, 1.07, 1.11, 1.04,
         1.08, 1.16, 1.17, 1.17, 1.15, 1.14, 1.14,
     ]
+    gbp_pattern = [
+        1.30, 1.36, 1.38, 1.35, 1.31, 1.22, 1.12, 1.21,
+        1.23, 1.27, 1.22, 1.27, 1.26, 1.26, 1.34, 1.25,
+        1.29, 1.33, 1.32, 1.31, 1.29, 1.28, 1.28,
+    ]
+    chf_pattern = [
+        1.09, 1.10, 1.08, 1.08, 1.07, 1.04, 1.01, 1.08,
+        1.09, 1.12, 1.09, 1.18, 1.11, 1.11, 1.18, 1.10,
+        1.13, 1.15, 1.15, 1.14, 1.14, 1.13, 1.13,
+    ]
+    jpy_per_usd_pattern = [
+        106.0, 104.0, 110.0, 111.0, 115.0, 122.0, 136.0, 144.0,
+        133.0, 144.0, 149.0, 141.0, 151.0, 160.0, 144.0, 157.0,
+        150.0, 146.0, 148.0, 151.0, 152.0, 150.0, 150.0,
+    ]
     fx_series = list(zip(q_dates, fx_pattern, strict=True))
-    for dt_str, rate in fx_series:
+    for dt_str, rate, gbp_r, chf_r, jpy_inv in zip(
+        q_dates, fx_pattern, gbp_pattern, chf_pattern, jpy_per_usd_pattern, strict=True
+    ):
         repo.upsert_fx_rate(dt_str, "EUR", "USD", rate, "demo")
+        repo.upsert_fx_rate(dt_str, "GBP", "USD", gbp_r, "demo")
+        repo.upsert_fx_rate(dt_str, "CHF", "USD", chf_r, "demo")
+        repo.upsert_fx_rate(dt_str, "JPY", "USD", round(1.0 / jpy_inv, 8), "demo")
     repo.upsert_fx_rate(as_of_str, "EUR", "USD", DEMO_FX_USD_PER_EUR, "demo")
+    repo.upsert_fx_rate(as_of_str, "GBP", "USD", DEMO_FX_USD_PER_GBP, "demo")
+    repo.upsert_fx_rate(as_of_str, "CHF", "USD", DEMO_FX_USD_PER_CHF, "demo")
+    repo.upsert_fx_rate(as_of_str, "JPY", "USD", DEMO_FX_USD_PER_JPY, "demo")
 
     # 2. Fictional Institutions across US, ES, GLOBAL
     consent_exp = (today + timedelta(days=145)).isoformat() + "T00:00:00Z"
@@ -688,10 +715,16 @@ def _seed_demo_data_locked(
             # Smoothly ramp from pre-2020 baseline up to Q0's starting factors (eq=0.54, cash=0.70, re=0.81, fx=1.17)
             frac = p_idx / float(n_pre)
             pre_fx = round(1.12 + (fx_pattern[0] - 1.12) * frac, 4)
+            pre_gbp = round(1.27 + (gbp_pattern[0] - 1.27) * frac, 4)
+            pre_chf = round(1.04 + (chf_pattern[0] - 1.04) * frac, 4)
+            pre_jpy_inv = 109.0 + (jpy_per_usd_pattern[0] - 109.0) * frac
             pre_eq_f = 0.46 + (eq_factors[0] - 0.46) * frac
             pre_cash_f = 0.64 + (0.70 - 0.64) * frac
             pre_re_f = 0.77 + (0.81 - 0.77) * frac
             repo.upsert_fx_rate(pre_dt, "EUR", "USD", pre_fx, "demo")
+            repo.upsert_fx_rate(pre_dt, "GBP", "USD", pre_gbp, "demo")
+            repo.upsert_fx_rate(pre_dt, "CHF", "USD", pre_chf, "demo")
+            repo.upsert_fx_rate(pre_dt, "JPY", "USD", round(1.0 / pre_jpy_inv, 8), "demo")
             for acc in primary_accounts:
                 acc_id = str(acc["id"])
                 acc_type = str(acc["account_type"])

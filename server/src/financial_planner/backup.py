@@ -2700,7 +2700,12 @@ def import_backup_source(
             manifest, extracted = _safe_extract_zip(source_file, staging_dir)
             export_scope = str(manifest["export_scope"])
             source_data_mode = str(manifest.get("source_data_mode") or "live")
-            imported_profile = parse_profile_bytes(extracted["profile.yaml"].read_bytes(), allow_empty=False)
+            live_fx_rates, _ = target_repo.get_display_fx_rates()
+            imported_profile = parse_profile_bytes(
+                extracted["profile.yaml"].read_bytes(),
+                allow_empty=False,
+                fx_rates_usd=live_fx_rates,
+            )
             raw_req_creds = manifest.get("required_credentials")
             if raw_req_creds is None:
                 source_required_creds = []
@@ -2762,6 +2767,13 @@ def import_backup_source(
             elif export_scope == "full":
                 staged_db_path = extracted["ledger.db"]
                 migration_res, staged_institutions, legacy_sessions_scrubbed = _stage_and_migrate_db(staged_db_path)
+                if is_zip and "profile.yaml" in extracted:
+                    staged_fx_rates, _ = LedgerRepository(staged_db_path).get_display_fx_rates()
+                    imported_profile = parse_profile_bytes(
+                        extracted["profile.yaml"].read_bytes(),
+                        allow_empty=False,
+                        fx_rates_usd=staged_fx_rates,
+                    )
             else:
                 # connections_config archive: validate schema_version & institutions from manifest.json
                 if manifest is None:

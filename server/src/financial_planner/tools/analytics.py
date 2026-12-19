@@ -29,7 +29,11 @@ from ..engines.tax_planner import (
 from ..profile import resolve_expected_ip_countries
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
-from ..util.currency import resolve_display_currency
+from ..util.currency import (
+    SUPPORTED_DISPLAY_CURRENCIES,
+    DisplayCurrency,
+    resolve_display_currency,
+)
 from ..util.dates import ISO_DATE_RE
 from . import ToolContext
 
@@ -196,7 +200,7 @@ def register(ctx: ToolContext) -> None:
         """Return per-broker, per-retirement (with holdings), and per-bank cash/debt accounts reconciling with Net Worth."""
         runtime.reload_live_profile_if_changed()
         if currency is not None and not isinstance(currency, str):
-            raise ValueError("currency must be 'USD' or 'EUR'.")
+            raise ValueError(f"currency must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}.")
         clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
         active_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
         if holdings_limit_per_account is not None:
@@ -331,6 +335,8 @@ def register(ctx: ToolContext) -> None:
     def simulate_retirement_drawdown(
         retirement_age: int | None = None,
         life_expectancy: int | None = None,
+        annual_spend: float | None = None,
+        annual_spend_currency: DisplayCurrency | None = None,
         annual_spend_usd: float | None = None,
         annual_spend_eur: float | None = None,
         strategy: Literal["fixed_real", "guardrails", "vpw"] = "guardrails",
@@ -346,8 +352,10 @@ def register(ctx: ToolContext) -> None:
             runtime.profile,
             retirement_age=retirement_age,
             life_expectancy=life_expectancy if life_expectancy is not None else int(pa.life_expectancy),
-            annual_spend_usd=annual_spend_usd if annual_spend_usd is not None else float(pa.annual_spend_usd),
-            annual_spend_eur=annual_spend_eur if annual_spend_eur is not None else float(pa.annual_spend_eur),
+            annual_spend=annual_spend,
+            annual_spend_currency=annual_spend_currency,
+            annual_spend_usd=annual_spend_usd,
+            annual_spend_eur=annual_spend_eur,
             strategy=strategy,
             runs=runs,
             seed=seed,

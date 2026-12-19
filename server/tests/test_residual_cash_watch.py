@@ -480,20 +480,20 @@ def test_reconcile_preserves_sibling_account_in_pending_config(tmp_path: Path) -
         ),
         pytest.param(
             "USD",
-            "JPY",
+            "AUD",
             [],
-            25.0,  # Missing JPY/USD falls back to 1:1 with warning
+            25.0,  # Missing AUD/USD falls back to 1:1 with warning
             750.0,
-            ["JPY/USD"],
+            ["AUD/USD"],
             id="missing-holding-fx-rate-emits-warning",
         ),
         pytest.param(
             "CAD",
-            "JPY",
+            "AUD",
             [],
             25.0,
             750.0,
-            ["CAD/USD", "JPY/USD"],
+            ["CAD/USD", "AUD/USD"],
             id="missing-both-fx-rates-emits-both-warnings",
         ),
     ],

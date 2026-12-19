@@ -13,15 +13,18 @@ import {
 import { MessageSquare, AlertTriangle, Database, ChevronRight, RefreshCw } from 'lucide-react';
 import {
   AccountsGroupFilter,
+  CURRENCY_META,
   CurrencyCode,
+  FxRatesUsd,
   HostBridge,
   InstitutionSummaryItem,
   NetWorthSnapshotCoverage,
   NetWorthSummary,
   formatMoney,
   formatSignedCurrency,
+  resolveCurrencyFxRate,
 } from '../types';
-import { errMsg, resolveFx } from '../lib/format';
+import { errMsg, formatCompactCurrency, formatFxPairLabel, resolveFx, resolveFxRates } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
 export type OverviewHistoryWindow = '6M' | '1Y' | '3Y' | '5Y' | 'ALL';
@@ -31,6 +34,7 @@ const HISTORY_WINDOWS: readonly OverviewHistoryWindow[] = ['6M', '1Y', '3Y', '5Y
 interface Props {
   netWorth: NetWorthSummary | null;
   currency: CurrencyCode;
+  secondaryCurrency?: CurrencyCode;
   bridge: HostBridge;
   dataModeResetSeq?: number;
   onLoadDemo: () => Promise<void>;
@@ -82,10 +86,28 @@ export interface OverviewChartPoint {
 export function buildOverviewChartHistory(
   history: NetWorthSummary['history'],
   currency: CurrencyCode,
-  fallbackFx: number,
+  fallbackFxOrRates: number | FxRatesUsd,
+  historyCurrency?: CurrencyCode,
 ): OverviewChartPoint[] {
+  const canUseSnapshotDisplayFx = !historyCurrency || historyCurrency === currency;
   return history.map((snap) => {
-    const scale = currency === 'EUR' ? 1 / resolveFx(snap.fx_usd_per_eur, fallbackFx) : 1;
+    let scale = 1;
+    if (currency !== 'USD') {
+      if (
+        canUseSnapshotDisplayFx &&
+        typeof snap.fx_usd_per_display === 'number' &&
+        Number.isFinite(snap.fx_usd_per_display) &&
+        snap.fx_usd_per_display > 0
+      ) {
+        scale = 1 / snap.fx_usd_per_display;
+      } else if (currency === 'EUR') {
+        const eurFallback =
+          typeof fallbackFxOrRates === 'number' ? fallbackFxOrRates : fallbackFxOrRates?.EUR;
+        scale = 1 / resolveFx(snap.fx_usd_per_eur, eurFallback);
+      } else {
+        scale = 1 / resolveCurrencyFxRate(currency, fallbackFxOrRates);
+      }
+    }
     return {
       date: snap.as_of_date,
       Brokers: Math.round(snap.brokers_usd * scale),
@@ -194,6 +216,7 @@ const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payloa
 export const OverviewTab: React.FC<Props> = ({
   netWorth,
   currency,
+  secondaryCurrency = 'EUR',
   bridge,
   dataModeResetSeq = 0,
   onLoadDemo,
@@ -230,7 +253,7 @@ export const OverviewTab: React.FC<Props> = ({
     return <LoadingCard message="Loading Net Worth overview..." />;
   }
 
-  const fx = resolveFx(netWorth.fx_usd_per_eur);
+  const fx = resolveFxRates(netWorth.fx_rates_usd, netWorth.fx_usd_per_eur);
   const t = netWorth.totals;
   const retirementUsd = t.retirement_usd ?? 0;
   const isEmpty =
@@ -244,7 +267,12 @@ export const OverviewTab: React.FC<Props> = ({
   const pieData = buildOverviewPieData(t);
   const pieTotal = pieData.reduce((sum, d) => sum + d.value, 0);
 
-  const allChartHistory = buildOverviewChartHistory(netWorth.history, currency, fx);
+  const allChartHistory = buildOverviewChartHistory(
+    netWorth.history,
+    currency,
+    fx,
+    netWorth.display_currency,
+  );
   const chartHistory = filterOverviewHistoryByWindow(allChartHistory, historyWindow);
   const combinedDates = findCombinedSnapshotDates(netWorth.history);
   const lastCombinedDate = chartHistory.filter((pt) => combinedDates.has(pt.date)).at(-1)?.date;
@@ -325,7 +353,7 @@ export const OverviewTab: React.FC<Props> = ({
   };
 
   const handleDiscuss = async () => {
-    const summary = `Net Worth (${currency}): ${formatMoney(t.total_usd, currency, fx)} (FX EUR/USD ${fx.toFixed(4)}). Brokers: ${formatMoney(t.brokers_usd, currency, fx)}, Retirement: ${formatMoney(retirementUsd, currency, fx)}, Cash: ${formatMoney(t.cash_usd, currency, fx)}, Primary Residence Equity: ${formatMoney(t.primary_residence_net_usd, currency, fx)}, Rental RE Equity: ${formatMoney(t.rental_real_estate_net_usd, currency, fx)}, Total Debt: ${formatMoney(t.total_debt_usd, currency, fx)}.`;
+    const summary = `Net Worth (${currency}): ${formatMoney(t.total_usd, currency, fx)} (FX ${formatFxPairLabel(currency, fx)}). Brokers: ${formatMoney(t.brokers_usd, currency, fx)}, Retirement: ${formatMoney(retirementUsd, currency, fx)}, Cash: ${formatMoney(t.cash_usd, currency, fx)}, Primary Residence Equity: ${formatMoney(t.primary_residence_net_usd, currency, fx)}, Rental RE Equity: ${formatMoney(t.rental_real_estate_net_usd, currency, fx)}, Total Debt: ${formatMoney(t.total_debt_usd, currency, fx)}.`;
     if (bridge.canUpdateContext) {
       await bridge.updateModelContext(summary);
     }
@@ -358,10 +386,20 @@ export const OverviewTab: React.FC<Props> = ({
           <div className="fp-card-title">Total Net Worth</div>
           <div className="fp-kpi-value">{formatMoney(t.total_usd, currency, fx)}</div>
           <div className="fp-kpi-sub">
-            {currency === 'USD'
-              ? formatSignedCurrency(t.total_eur, 'EUR')
-              : formatSignedCurrency(t.total_usd, 'USD')}{' '}
-            • EUR/USD {fx.toFixed(4)}
+            {(() => {
+              const altCcy: CurrencyCode =
+                currency === secondaryCurrency
+                  ? currency === 'USD'
+                    ? 'EUR'
+                    : 'USD'
+                  : secondaryCurrency;
+              const altVal =
+                altCcy === 'EUR' && netWorth.fx_rates_usd === undefined
+                  ? formatSignedCurrency(t.total_eur, 'EUR')
+                  : formatMoney(t.total_usd, altCcy, fx);
+              const pairTarget: CurrencyCode = currency !== 'USD' ? currency : altCcy;
+              return `${altVal} • ${formatFxPairLabel(pairTarget, fx)}`;
+            })()}
           </div>
         </div>
         <div className="fp-card">
@@ -466,7 +504,7 @@ export const OverviewTab: React.FC<Props> = ({
               <AreaChart data={chartHistory}>
                 <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
                 <XAxis dataKey="date" tick={{ fontSize: 10 }} />
-                <YAxis tick={{ fontSize: 10 }} tickFormatter={(v) => `${Math.round(v / 1000)}k`} />
+                <YAxis tick={{ fontSize: 10 }} tickFormatter={(v) => formatCompactCurrency(Number(v) || 0, currency)} />
                 <Tooltip content={<OverviewHistoryTooltip currency={currency} />} />
                 <Area type="monotone" dataKey="Brokers" stackId="1" stroke={SERIES_COLORS.brokers} fill={SERIES_COLORS.brokers} fillOpacity={0.6} />
                 <Area type="monotone" dataKey="Retirement" stackId="1" stroke={SERIES_COLORS.retirement} fill={SERIES_COLORS.retirement} fillOpacity={0.55} />
@@ -497,7 +535,7 @@ export const OverviewTab: React.FC<Props> = ({
                 {hc && (
                   <div className="fp-kpi-sub">
                     {hc.has_reconstructed
-                      ? `${hc.reconstructed_count} reconstructed monthly snapshots from ${hc.earliest_date ?? 'N/A'} to ${hc.latest_date ?? 'N/A'}. Accounts and properties without data before their earliest known date are recorded as ${currency === 'EUR' ? '€0' : '$0'} (zero fabrication).`
+                      ? `${hc.reconstructed_count} reconstructed monthly snapshots from ${hc.earliest_date ?? 'N/A'} to ${hc.latest_date ?? 'N/A'}. Accounts and properties without data before their earliest known date are recorded as ${CURRENCY_META[currency].symbol}0 (zero fabrication).`
                       : 'Click "Rebuild History" to reconstruct monthly snapshots back to 2020 from local statements, real estate history, and historical market prices.'}
                   </div>
                 )}
@@ -597,13 +635,31 @@ export const OverviewTab: React.FC<Props> = ({
               })}
             </div>
           )}
-          {netWorth.fx_attribution_latest_period && (
+          {netWorth.fx_attribution_display ? (
             <div className="fp-kpi-sub">
-              Latest Period ({netWorth.fx_attribution_latest_period.from_date} →{' '}
-              {netWorth.fx_attribution_latest_period.to_date}): Organic{' '}
-              {formatSignedCurrency(netWorth.fx_attribution_latest_period.delta_organic_eur, 'EUR', 2)} | FX Effect{' '}
-              {formatSignedCurrency(netWorth.fx_attribution_latest_period.delta_fx_eur, 'EUR', 2)}
+              Latest Period ({netWorth.fx_attribution_display.from_date} →{' '}
+              {netWorth.fx_attribution_display.to_date}): Organic{' '}
+              {formatSignedCurrency(
+                netWorth.fx_attribution_display.delta_organic,
+                netWorth.fx_attribution_display.currency,
+                2,
+              )}{' '}
+              | FX Effect{' '}
+              {formatSignedCurrency(
+                netWorth.fx_attribution_display.delta_fx,
+                netWorth.fx_attribution_display.currency,
+                2,
+              )}
             </div>
+          ) : (
+            netWorth.fx_attribution_latest_period && (
+              <div className="fp-kpi-sub">
+                Latest Period ({netWorth.fx_attribution_latest_period.from_date} →{' '}
+                {netWorth.fx_attribution_latest_period.to_date}): Organic{' '}
+                {formatSignedCurrency(netWorth.fx_attribution_latest_period.delta_organic_eur, 'EUR', 2)} | FX Effect{' '}
+                {formatSignedCurrency(netWorth.fx_attribution_latest_period.delta_fx_eur, 'EUR', 2)}
+              </div>
+            )
           )}
           {netWorth.dedup_excluded_accounts.length > 0 && (
             <div className="fp-kpi-sub">

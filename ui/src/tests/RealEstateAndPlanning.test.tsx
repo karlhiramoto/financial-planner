@@ -163,8 +163,8 @@ const DEFAULT_PLANNING_FILTERS: PlanningTabFilters = {
   extra_mortgage_usd: 500,
   retirement_age: 55,
   life_expectancy: 92,
-  annual_spend_usd: 48000,
-  annual_spend_eur: 24000,
+  annual_spend: 75000,
+  annual_spend_currency: 'USD',
   strategy: 'guardrails',
   runs: 2000,
   fx_stress_pct: 10,
@@ -1388,5 +1388,52 @@ describe('PlanningTab', () => {
       );
     });
     expect(onRecalculate).not.toHaveBeenCalled();
+  });
+
+  it('submits unified Annual Spend + Spend Currency (JPY/CHF/GBP) and formats JPY amounts without decimals', async () => {
+    const onRecalculate = vi.fn(async () => {});
+    const jpyDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      fx_rates_usd: { USD: 1, EUR: 1.1, GBP: 1.28, CHF: 1.13, JPY: 1 / 150 },
+      summary: {
+        ...SAMPLE_DRAWDOWN.summary,
+        spend_fx_currency: 'JPY',
+        spend_fx_usd_rate: 1 / 150,
+        spend_fx_usd_stressed: (1 / 150) * 1.1,
+      },
+    };
+    render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={jpyDrawdown}
+        currency="JPY"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          annual_spend: 9_000_000,
+          annual_spend_currency: 'JPY',
+        }}
+        bridge={makeBridge()}
+        onRecalculate={onRecalculate}
+      />,
+    );
+
+    expect(screen.getByText(/USD\/JPY 136\.36/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Annual Spend:/i)).toHaveValue(9_000_000);
+    expect(screen.getByLabelText(/Spend Currency:/i)).toHaveValue('JPY');
+
+    fireEvent.change(screen.getByLabelText(/Annual Spend:/i), { target: { value: '85000' } });
+    fireEvent.change(screen.getByLabelText(/Spend Currency:/i), { target: { value: 'CHF' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run Simulation/i }));
+
+    await waitFor(() => {
+      expect(onRecalculate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'drawdown',
+          annual_spend: 85000,
+          annual_spend_currency: 'CHF',
+        }),
+      );
+    });
   });
 });

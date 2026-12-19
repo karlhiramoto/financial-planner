@@ -30,16 +30,25 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
-import { errMsg, formatLocalAmount, resolveFx } from '../lib/format';
+import {
+  CurrencyCode,
+  FxRatesUsd,
+  HostBridge,
+  convertUsdToDisplay,
+  formatMoney,
+  formatSignedCurrency,
+} from '../types';
+import { errMsg, formatCompactCurrency, formatFxPairLabel, formatLocalAmount, resolveFxRates } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
 export interface SpendingCategorySlice {
   category: string;
   total_usd: number;
   total_eur: number;
+  total_display?: number;
   monthly_avg_usd: number;
   monthly_avg_eur?: number;
+  monthly_avg_display?: number;
   share_pct: number;
   tx_count: number;
 }
@@ -58,6 +67,8 @@ export interface SpendingMonthlyPoint {
   net_usd: number;
   spend_eur: number;
   income_eur: number;
+  spend_display?: number;
+  income_display?: number;
 }
 
 export interface RecurringChargeItem {
@@ -85,6 +96,7 @@ export interface SpendingTransactionItem {
   currency: string;
   amount_usd: number;
   amount_eur: number;
+  amount_display?: number;
   is_internal_transfer: boolean;
   transfer_pair_tx_id?: number | null;
   is_recurring: boolean;
@@ -104,6 +116,7 @@ export interface CategoryRuleItem {
 export interface UncategorizedSummary {
   total_usd: number;
   total_eur: number;
+  total_display?: number;
   share_pct: number;
   tx_count: number;
   group_count: number;
@@ -123,6 +136,7 @@ export interface UncategorizedMerchantGroup {
   tx_ids_truncated?: boolean;
   total_usd: number;
   total_eur: number;
+  total_display?: number;
   share_of_uncategorized_pct: number;
   latest_date: string;
   currencies: string[];
@@ -158,28 +172,36 @@ export interface SpendingAnalysisReport {
   months_covered: number;
   display_currency: CurrencyCode;
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   fx_as_of: string;
   include_pending: boolean;
   active_category_filter?: string | null;
   summary: {
     total_spend_usd: number;
     total_spend_eur: number;
+    total_spend_display?: number;
     total_income_usd: number;
     total_income_eur: number;
+    total_income_display?: number;
     net_savings_usd: number;
     net_savings_eur?: number;
+    net_savings_display?: number;
     monthly_burn_usd: number;
     monthly_burn_eur: number;
+    monthly_burn_display?: number;
     monthly_income_usd: number;
     monthly_income_eur?: number;
+    monthly_income_display?: number;
     savings_rate_pct: number | null;
     internal_transfers_excluded_count: number;
     internal_transfers_excluded_usd: number;
     rental_cashflow_excluded_count?: number;
     rental_expenses_excluded_usd?: number;
     rental_expenses_excluded_eur?: number;
+    rental_expenses_excluded_display?: number;
     rental_income_excluded_usd?: number;
     rental_income_excluded_eur?: number;
+    rental_income_excluded_display?: number;
     recurring_monthly_usd: number;
   };
   by_category: SpendingCategorySlice[];
@@ -208,6 +230,7 @@ export interface SpendingTabFilters {
 export interface SpendingTabProps {
   spending: SpendingAnalysisReport | null;
   currency: CurrencyCode;
+  secondaryCurrency?: CurrencyCode;
   filters: SpendingTabFilters;
   bridge: HostBridge;
   onChangeFilters: (next: SpendingTabFilters) => Promise<void>;
@@ -401,6 +424,7 @@ function parseNumericId(id: number | string): number | null {
 export const SpendingTab: React.FC<SpendingTabProps> = ({
   spending,
   currency,
+  secondaryCurrency = 'EUR',
   filters,
   bridge,
   onChangeFilters,
@@ -714,7 +738,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
     return <LoadingCard message="Loading Banking & Multi-Currency Spending analysis..." />;
   }
 
-  const fx = resolveFx(spending.fx_usd_per_eur);
+  const fx = resolveFxRates(spending.fx_rates_usd, spending.fx_usd_per_eur);
   // Format chart series strictly in spending.display_currency so currency symbols never desync during in-flight toggles
   const chartCcy: CurrencyCode = spending.display_currency || currency;
   const s = spending.summary;
@@ -723,55 +747,91 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
   const monthlyIncomeEur = s.monthly_income_eur ?? s.total_income_eur / monthsDivisor;
   const netSavingsEur = s.net_savings_eur ?? s.total_income_eur - s.total_spend_eur;
 
-  const formatPrimaryBurn =
-    currency === 'EUR'
-      ? formatSignedCurrency(s.monthly_burn_eur, 'EUR', 0)
-      : formatSignedCurrency(s.monthly_burn_usd, 'USD', 0);
-  const formatSecondaryBurn =
-    currency === 'EUR'
-      ? `${formatSignedCurrency(s.monthly_burn_usd, 'USD', 0)}/mo`
-      : `${formatSignedCurrency(s.monthly_burn_eur, 'EUR', 0)}/mo`;
-  const formatTotalSpend =
-    currency === 'EUR'
-      ? formatSignedCurrency(s.total_spend_eur, 'EUR', 0)
-      : formatSignedCurrency(s.total_spend_usd, 'USD', 0);
-  const formatTotalIncome =
-    currency === 'EUR'
-      ? formatSignedCurrency(s.total_income_eur, 'EUR', 0)
-      : formatSignedCurrency(s.total_income_usd, 'USD', 0);
-  const formatMonthlyIncome =
-    currency === 'EUR'
-      ? formatSignedCurrency(monthlyIncomeEur, 'EUR', 0)
-      : formatSignedCurrency(s.monthly_income_usd, 'USD', 0);
-  const formatNetSavings =
-    currency === 'EUR'
-      ? formatSignedCurrency(netSavingsEur, 'EUR', 0)
-      : formatSignedCurrency(s.net_savings_usd, 'USD', 0);
-  const formatUncatTotal =
-    currency === 'EUR'
-      ? formatSignedCurrency(uncategorizedSummary.total_eur, 'EUR', 0)
-      : formatSignedCurrency(uncategorizedSummary.total_usd, 'USD', 0);
-  const formatGroupTotal = (grp: UncategorizedMerchantGroup) =>
-    currency === 'EUR'
-      ? formatSignedCurrency(grp.total_eur, 'EUR', 0)
-      : formatSignedCurrency(grp.total_usd, 'USD', 0);
-  const formatCategoryMonthlyAvg = (cat: SpendingCategorySlice) => {
-    if (currency === 'EUR') {
-      const avgEur = cat.monthly_avg_eur ?? cat.total_eur / monthsDivisor;
-      return formatSignedCurrency(avgEur, 'EUR', 0);
+  const pickDisplayVal = (
+    usdVal: number,
+    eurVal: number | undefined,
+    dispVal: number | undefined,
+    targetCcy: CurrencyCode = currency,
+  ): number => {
+    if (targetCcy === 'USD') return usdVal;
+    if (targetCcy === 'EUR' && typeof eurVal === 'number' && Number.isFinite(eurVal)) return eurVal;
+    if (
+      targetCcy === spending.display_currency &&
+      typeof dispVal === 'number' &&
+      Number.isFinite(dispVal)
+    ) {
+      return dispVal;
     }
-    return formatSignedCurrency(cat.monthly_avg_usd, 'USD', 0);
+    return convertUsdToDisplay(usdVal, targetCcy, fx);
+  };
+
+  const formatPrimaryBurn = formatSignedCurrency(
+    pickDisplayVal(s.monthly_burn_usd, s.monthly_burn_eur, s.monthly_burn_display),
+    currency,
+    0,
+  );
+  const altBurnCcy: CurrencyCode =
+    currency === secondaryCurrency ? (currency === 'USD' ? 'EUR' : 'USD') : secondaryCurrency;
+  const formatSecondaryBurn = `${formatSignedCurrency(
+    pickDisplayVal(s.monthly_burn_usd, s.monthly_burn_eur, undefined, altBurnCcy),
+    altBurnCcy,
+    0,
+  )}/mo`;
+  const formatTotalSpend = formatSignedCurrency(
+    pickDisplayVal(s.total_spend_usd, s.total_spend_eur, s.total_spend_display),
+    currency,
+    0,
+  );
+  const formatTotalIncome = formatSignedCurrency(
+    pickDisplayVal(s.total_income_usd, s.total_income_eur, s.total_income_display),
+    currency,
+    0,
+  );
+  const formatMonthlyIncome = formatSignedCurrency(
+    pickDisplayVal(s.monthly_income_usd, monthlyIncomeEur, s.monthly_income_display),
+    currency,
+    0,
+  );
+  const formatNetSavings = formatSignedCurrency(
+    pickDisplayVal(s.net_savings_usd, netSavingsEur, s.net_savings_display),
+    currency,
+    0,
+  );
+  const formatUncatTotal = formatSignedCurrency(
+    pickDisplayVal(
+      uncategorizedSummary.total_usd,
+      uncategorizedSummary.total_eur,
+      uncategorizedSummary.total_display,
+    ),
+    currency,
+    0,
+  );
+  const formatGroupTotal = (grp: UncategorizedMerchantGroup) =>
+    formatSignedCurrency(
+      pickDisplayVal(grp.total_usd, grp.total_eur, grp.total_display),
+      currency,
+      0,
+    );
+  const formatCategoryMonthlyAvg = (cat: SpendingCategorySlice) => {
+    const avgEur = cat.monthly_avg_eur ?? cat.total_eur / monthsDivisor;
+    return formatSignedCurrency(
+      pickDisplayVal(cat.monthly_avg_usd, avgEur, cat.monthly_avg_display),
+      currency,
+      0,
+    );
   };
 
   const rentalExcludedCount = s.rental_cashflow_excluded_count ?? 0;
-  const rentalOut =
-    currency === 'EUR'
-      ? (s.rental_expenses_excluded_eur ?? (s.rental_expenses_excluded_usd ?? 0) / fx)
-      : (s.rental_expenses_excluded_usd ?? 0);
-  const rentalIn =
-    currency === 'EUR'
-      ? (s.rental_income_excluded_eur ?? (s.rental_income_excluded_usd ?? 0) / fx)
-      : (s.rental_income_excluded_usd ?? 0);
+  const rentalOut = pickDisplayVal(
+    s.rental_expenses_excluded_usd ?? 0,
+    s.rental_expenses_excluded_eur,
+    s.rental_expenses_excluded_display,
+  );
+  const rentalIn = pickDisplayVal(
+    s.rental_income_excluded_usd ?? 0,
+    s.rental_income_excluded_eur,
+    s.rental_income_excluded_display,
+  );
   const rentalParts: string[] = [];
   if (rentalOut > 0) rentalParts.push(`${formatSignedCurrency(rentalOut, currency, 0)} out`);
   if (rentalIn > 0) rentalParts.push(`${formatSignedCurrency(rentalIn, currency, 0)} in`);
@@ -788,13 +848,13 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
 
   const categoryChartData = spending.by_category.slice(0, 8).map((c) => ({
     category: c.category,
-    Spend: chartCcy === 'EUR' ? c.total_eur : c.total_usd,
+    Spend: pickDisplayVal(c.total_usd, c.total_eur, c.total_display, chartCcy),
   }));
 
   const trendChartData = spending.monthly_trend.map((pt) => ({
     month: pt.month,
-    Income: chartCcy === 'EUR' ? pt.income_eur : pt.income_usd,
-    Spend: chartCcy === 'EUR' ? pt.spend_eur : pt.spend_usd,
+    Income: pickDisplayVal(pt.income_usd, pt.income_eur, pt.income_display, chartCcy),
+    Spend: pickDisplayVal(pt.spend_usd, pt.spend_eur, pt.spend_display, chartCcy),
   }));
 
   const applyFilterChange = async (next: SpendingTabFilters) => {
@@ -831,16 +891,16 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
         .slice(0, 5)
         .map(
           (c) =>
-            `${c.category}: ${
-              currency === 'EUR'
-                ? formatSignedCurrency(c.total_eur, 'EUR', 0)
-                : formatMoney(c.total_usd, currency, fx)
-            } (${c.share_pct.toFixed(1)}%)`,
+            `${c.category}: ${formatSignedCurrency(
+              pickDisplayVal(c.total_usd, c.total_eur, c.total_display),
+              currency,
+              0,
+            )} (${c.share_pct.toFixed(1)}%)`,
         )
         .join(', ');
       const savingsStr = s.savings_rate_pct !== null ? `${s.savings_rate_pct.toFixed(1)}%` : 'N/A';
       const ctx =
-        `Spending Analysis (${filters.window}, ${spending.start_date || 'all'} to ${spending.end_date || 'now'}, ${currency}, FX ${fx.toFixed(4)}): ` +
+        `Spending Analysis (${filters.window}, ${spending.start_date || 'all'} to ${spending.end_date || 'now'}, ${currency}, ${formatFxPairLabel(currency, fx)}): ` +
         `Monthly Burn ${formatPrimaryBurn} (${formatSecondaryBurn}), Monthly Income ${formatMonthlyIncome}, ` +
         `Savings Rate ${savingsStr}, Recurring Monthly ${formatMoney(s.recurring_monthly_usd, currency, fx)} (${spending.recurring_charges.length} subscriptions), ` +
         `Internal/FX Transfers Excluded: ${s.internal_transfers_excluded_count} (${formatMoney(s.internal_transfers_excluded_usd, currency, fx)}), ` +
@@ -1580,8 +1640,8 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
 
         <div className="fp-kpi-sub">
           {spending.start_date && spending.end_date
-            ? `Period: ${spending.start_date} → ${spending.end_date} (${spending.months_covered.toFixed(1)} months • Display ${chartCcy} • FX ${fx.toFixed(4)} USD/EUR)`
-            : `Display ${chartCcy} • FX ${fx.toFixed(4)} USD/EUR • Sync banks/cards or load demo data to populate spending.`}
+            ? `Period: ${spending.start_date} → ${spending.end_date} (${spending.months_covered.toFixed(1)} months • Display ${chartCcy} • ${formatFxPairLabel(chartCcy, fx)})`
+            : `Display ${chartCcy} • ${formatFxPairLabel(chartCcy, fx)} • Sync banks/cards or load demo data to populate spending.`}
         </div>
       </div>
 
@@ -1991,7 +2051,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   <XAxis dataKey="category" tick={{ fontSize: 10 }} />
                   <YAxis
                     tick={{ fontSize: 10 }}
-                    tickFormatter={(v) => `${chartCcy === 'EUR' ? '€' : '$'}${Math.round(Number(v))}`}
+                    tickFormatter={(v) => formatCompactCurrency(v, chartCcy)}
                   />
                   <Tooltip
                     formatter={(val: unknown) =>
@@ -2021,7 +2081,7 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                   <XAxis dataKey="month" tick={{ fontSize: 10 }} />
                   <YAxis
                     tick={{ fontSize: 10 }}
-                    tickFormatter={(v) => `${chartCcy === 'EUR' ? '€' : '$'}${Math.round(Number(v))}`}
+                    tickFormatter={(v) => formatCompactCurrency(v, chartCcy)}
                   />
                   <Tooltip
                     itemSorter={keepSeriesOrder}
@@ -2753,10 +2813,11 @@ export const SpendingTab: React.FC<SpendingTabProps> = ({
                     (nid !== null && (Boolean(busyTxIds[String(nid)]) || busyTriageAssignTxIds.has(nid)));
                   const isCustomEditing = canCategorize && nid !== null && customRowTxId === nid;
                   const hasRuleText = Boolean((tx.merchant || tx.description || '').trim());
-                  const displayVal =
-                    currency === 'EUR'
-                      ? formatSignedCurrency(tx.amount_eur, 'EUR', 2)
-                      : formatSignedCurrency(tx.amount_usd, 'USD', 2);
+                  const displayVal = formatSignedCurrency(
+                    pickDisplayVal(tx.amount_usd, tx.amount_eur, tx.amount_display),
+                    currency,
+                    2,
+                  );
                   const rowCategoryOptions = Array.from(
                     new Set(
                       ['Uncategorized', ...availableCategories, tx.category].filter(

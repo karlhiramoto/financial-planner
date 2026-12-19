@@ -389,7 +389,7 @@ async def test_phase4_banking_connectors_spending_tool_and_dashboard_state(tmp_p
     with pytest.raises(Exception):
         await mcp.call_tool("app_get_dashboard_state", {"tab": "spending", "filters": {"window": "INVALID"}})
     with pytest.raises(Exception):
-        await mcp.call_tool("analyze_spending", {"currency": "GBP"})
+        await mcp.call_tool("analyze_spending", {"currency": "CAD"})
     with pytest.raises(Exception):
         await mcp.call_tool("app_update_category_rule", {"pattern": "[unclosed", "category": "Groceries"})
     with pytest.raises(Exception):
@@ -446,9 +446,10 @@ async def test_phase5_real_estate_planning_tools_dashboard_and_owner_pdf_ingesti
     assert len(dd1["historical_stress"]) == 4
     assert len(dd1["summary"]["mortgage_payoff_events"]) >= 1
 
-    # Omitting annual_spend_eur / life_expectancy defaults to profile.planning_assumptions (matches dashboard)
+    # Omitting annual_spend / life_expectancy defaults to profile.planning_assumptions (matches dashboard)
     dd_default = (await mcp.call_tool("simulate_retirement_drawdown", {"runs": 200, "seed": 42})).structured_content
-    assert dd_default["inputs"]["annual_spend_eur"] == pytest.approx(runtime.profile.planning_assumptions.annual_spend_eur)
+    assert dd_default["inputs"]["annual_spend"] == pytest.approx(runtime.profile.planning_assumptions.annual_spend)
+    assert dd_default["inputs"]["annual_spend_currency"] == runtime.profile.planning_assumptions.annual_spend_currency
     assert dd_default["inputs"]["life_expectancy"] == runtime.profile.planning_assumptions.life_expectancy
 
     # 4. app_get_dashboard_state for real_estate and planning + open_financial_dashboard
@@ -1958,7 +1959,7 @@ async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_ca
         {"holdings_limit_per_account": 501},
         {"holdings_limit_per_account": "10"},
         {"holdings_limit_per_account": 2.5},
-        {"currency": "GBP"},
+        {"currency": "CAD"},
     ):
         with pytest.raises(Exception):
             await mcp.call_tool("get_accounts_overview", bad_args)
@@ -1966,7 +1967,7 @@ async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_ca
 
 async def test_investment_category_app_tools_and_allocation_targets_hardening(tmp_path: Path) -> None:
     mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
-    assert main_mod.SERVER_API_VERSION == 14
+    assert main_mod.SERVER_API_VERSION == 15
 
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
@@ -2032,7 +2033,7 @@ async def test_investment_category_app_tools_and_allocation_targets_hardening(tm
     # 1. app_get_dashboard_state on accounts & allocation includes ticker_categories and available_categories
     for tab_name in ("accounts", "allocation"):
         st = (await mcp.call_tool("app_get_dashboard_state", {"tab": tab_name})).structured_content
-        assert st["server_api_version"] == 14
+        assert st["server_api_version"] == 15
         assert st["ticker_categories"] == []
         assert "Tech" in st["available_categories"]
         dash = (await mcp.call_tool("open_financial_dashboard", {"tab": tab_name})).structured_content
@@ -2133,7 +2134,7 @@ async def test_investment_category_app_tools_and_allocation_targets_hardening(tm
         {"ticker": "QQQ", "category": "__custom__"},
         {"ticker": "QQQ", "category": "X" * 81},
         {"ticker": "QQQ", "category": "Tech", "reset_to_auto": "true"},
-        {"ticker": "QQQ", "category": "Tech", "currency": "GBP"},
+        {"ticker": "QQQ", "category": "Tech", "currency": "CAD"},
         {"ticker": "QQQ", "category": "Tech", "allocation_filters": {"mode": "invalid_mode"}},
     ):
         with pytest.raises(Exception):
@@ -2147,7 +2148,7 @@ async def test_investment_category_app_tools_and_allocation_targets_hardening(tm
         {"mappings": [{"ticker": f"T{i}", "category": "Tech"} for i in range(1001)]},  # > 1000
         {"mappings": [{"ticker": "QQQ", "category": "Uncategorized"}]},
         {"mappings": [{"ticker": "QQQ", "category": "Tech"}], "apply_auto_reclassify": "true"},
-        {"mappings": [{"ticker": "QQQ", "category": "Tech"}], "currency": "JPY"},
+        {"mappings": [{"ticker": "QQQ", "category": "Tech"}], "currency": "CAD"},
     ):
         with pytest.raises(Exception):
             await mcp.call_tool("app_import_ticker_categories", bad_imp)

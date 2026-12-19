@@ -4,7 +4,7 @@ All financial calculations MUST run deterministically in Python (`server/src/fin
 
 ## Display-Currency Contract
 
-- Display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`) delegate to `util.currency.resolve_display_currency` (with `VALID_CURRENCIES` aliasing `util.currency.SUPPORTED_DISPLAY_CURRENCIES`), normalizing `currency` with `strip().upper()` (`None`, empty, or whitespace-only → `USD`) and raising `ValueError("Unsupported currency '<CCY>'. Expected one of ['EUR', 'USD'].")` for anything other than `USD` / `EUR`.
+- Display-currency engines (`net_worth`, `analyst`, `accounts`, `spending`, `real_estate`) delegate to `util.currency.resolve_display_currency` (with `VALID_CURRENCIES` aliasing `util.currency.SUPPORTED_DISPLAY_CURRENCIES`), normalizing `currency` with `strip().upper()` (`None`, empty, or whitespace-only → `USD`) and raising `ValueError("Unsupported currency '<CCY>'. Expected one of ['CHF', 'EUR', 'GBP', 'JPY', 'USD'].")` for anything outside the 5 supported display currencies (`USD`, `EUR`, `GBP`, `CHF`, `JPY`).
 - Dashboard and real-estate refresh clamping surfaces (`open_financial_dashboard` and `app_get_dashboard_state` in `tools/dashboard.py`, and `_real_estate_refresh_bundle` in `tools/real_estate.py` backing real-estate `app_*` mutations) strip `currency` before falling back to `profile.base_currency` (default `USD`), then intentionally clamp unsupported values to `USD` before calling engines.
 
 ## 1. Net Worth & Multi-Currency FX Attribution (`engines/net_worth.py`)
@@ -148,7 +148,7 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
 - **Seeded Monte Carlo Simulator (`simulate_retirement_drawdown`, `runs`: 100–10,000, deterministic `numpy.random.default_rng(seed)`):**
   - Correlated annual real returns drawn from portfolio equity/bond mix (`corr = 0.20`), plus 4 canonical historical sequence-of-returns stress tests (1966 Stagflation, 2000 Dot-Com Crash, 2008 GFC, 2022 Bond & Equity Drawdown).
 - **Year-by-Year Cash-Flow Bridge:**
-  - Dual-currency living expense: $\text{Spend}_y = \text{AnnualSpend}_{\text{USD}} + \text{AnnualSpend}_{\text{EUR}} \cdot r_{\text{FX,stressed}}$ (with configurable `fx_stress_pct` in `[-50, +50]`).
+  - Single-currency living expense in any supported display currency (`USD`, `EUR`, `GBP`, `CHF`, `JPY`): $\text{Spend}_y = \text{AnnualSpend} \cdot r_{\text{FX,stressed}}$ (with `fx_stress_pct` in `[-50, +50]` stressing non-USD spending, non-USD rentals/mortgages, and EU pension vs. USD; legacy `annual_spend_usd` + `annual_spend_eur` arguments remain supported as deprecated mutually-exclusive fallbacks).
   - **Dynamic Income Offsets:** Adds net rental cash flow each year — automatically stepping UP in the exact year each rental mortgage hits its projected payoff year (`mortgage_payoff_events`), plus Social Security and EU Pension starting at configured claim ages.
   - **Portfolio Withdrawal Needed:** $W_y = \max(0, \text{Spend}_y - \text{RentalNet}_y - \text{Pensions}_y)$.
 - **Withdrawal Strategies:**

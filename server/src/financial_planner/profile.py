@@ -6,6 +6,7 @@ persisted exclusively inside `${PLUGIN_DATA}`, never inside the git repository.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -17,7 +18,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+
+from .util.currency import (
+    DEFAULT_FX_USD_PER_CCY,
+    SUPPORTED_DISPLAY_CURRENCIES,
+    DisplayCurrency,
+)
 
 GDRIVE_FOLDER_URL_RE = re.compile(r"/folders/([a-zA-Z0-9_-]{10,})")
 GDRIVE_RAW_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
@@ -88,6 +95,70 @@ class GDriveFolderConfig(BaseModel):
         return parse_gdrive_folder_id(value)
 
 
+def _valid_pos_rate(raw: Any, fallback: float) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and val > 1e-9:
+            return val
+    return fallback
+
+
+def _parse_legacy_spend_number(raw: Any, field_name: str) -> float:
+    if raw is None:
+        return 0.0
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} cannot be a boolean.")
+    if not isinstance(raw, (int, float, str)):
+        raise ValueError(f"{field_name} must be a finite non-negative number.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a finite non-negative number.") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{field_name} must be a finite non-negative number.")
+    return val
+
+
+def _migrate_legacy_planning_spend(
+    pa_dict: dict[str, Any],
+    *,
+    target_currency: str | None = None,
+    fx_rates_usd: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Migrate legacy `annual_spend_usd` / `annual_spend_eur` keys into unified `annual_spend` + `annual_spend_currency`."""
+    has_legacy = "annual_spend_usd" in pa_dict or "annual_spend_eur" in pa_dict
+    if not has_legacy:
+        return pa_dict
+    out = dict(pa_dict)
+    raw_usd = out.pop("annual_spend_usd", None)
+    raw_eur = out.pop("annual_spend_eur", None)
+    if "annual_spend" in out and out["annual_spend"] is not None:
+        return out
+    usd_val = _parse_legacy_spend_number(raw_usd, "annual_spend_usd")
+    eur_val = _parse_legacy_spend_number(raw_eur, "annual_spend_eur")
+    rates = fx_rates_usd or {}
+    raw_existing_ccy = out.get("annual_spend_currency")
+    existing_ccy = str(raw_existing_ccy).strip().upper() if isinstance(raw_existing_ccy, str) else ""
+    if existing_ccy in SUPPORTED_DISPLAY_CURRENCIES:
+        clean_target = existing_ccy
+    else:
+        clean_target = (str(target_currency or "").strip().upper()) if target_currency else ""
+        if clean_target not in SUPPORTED_DISPLAY_CURRENCIES:
+            clean_target = "EUR" if (usd_val == 0.0 and eur_val > 0.0) else "USD"
+    fx_eur_usd = _valid_pos_rate(rates.get("EUR"), DEFAULT_FX_USD_PER_CCY["EUR"])
+    fx_target_usd = _valid_pos_rate(rates.get(clean_target), DEFAULT_FX_USD_PER_CCY.get(clean_target, 1.0))
+    if usd_val == 0.0 and eur_val > 0.0 and clean_target == "EUR":
+        migrated = eur_val
+    elif eur_val == 0.0 and usd_val > 0.0 and clean_target == "USD":
+        migrated = usd_val
+    else:
+        combined_usd = usd_val + eur_val * fx_eur_usd
+        migrated = combined_usd / fx_target_usd
+    out["annual_spend"] = round(migrated, 0 if clean_target == "JPY" else 2)
+    out["annual_spend_currency"] = clean_target
+    return out
+
+
 class PlanningAssumptions(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
@@ -95,8 +166,8 @@ class PlanningAssumptions(BaseModel):
     current_age: int = Field(default=42, ge=18, le=100)
     retirement_age: int = Field(default=55, ge=25, le=100)
     life_expectancy: int = Field(default=92, ge=50, le=120)
-    annual_spend_usd: float = Field(default=45000.0, ge=0.0, le=1e9)
-    annual_spend_eur: float = Field(default=42000.0, ge=0.0, le=1e9)
+    annual_spend: float = Field(default=90000.0, ge=0.0, le=1e11)
+    annual_spend_currency: DisplayCurrency = "USD"
     expected_equity_return_real: float = Field(default=0.055, ge=-0.05, le=0.20)
     expected_bond_return_real: float = Field(default=0.018, ge=-0.05, le=0.15)
     equity_volatility: float = Field(default=0.16, ge=0.01, le=0.60)
@@ -107,6 +178,30 @@ class PlanningAssumptions(BaseModel):
     social_security_annual_usd: float = Field(default=28000.0, ge=0.0, le=1e9)
     eu_pension_age: int = Field(default=65, ge=55, le=75)
     eu_pension_annual_eur: float = Field(default=14000.0, ge=0.0, le=1e9)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        if not isinstance(value, dict):
+            return value
+        ctx = info.context if isinstance(info.context, Mapping) else {}
+        fx_rates = ctx.get("fx_rates_usd") if isinstance(ctx.get("fx_rates_usd"), Mapping) else None
+        target_ccy = ctx.get("base_currency") if isinstance(ctx.get("base_currency"), str) else None
+        return _migrate_legacy_planning_spend(value, target_currency=target_ccy, fx_rates_usd=fx_rates)
+
+    @field_validator("annual_spend", mode="before")
+    @classmethod
+    def _reject_bool_annual_spend(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("annual_spend cannot be a boolean.")
+        return value
+
+    @field_validator("annual_spend_currency", mode="before")
+    @classmethod
+    def _normalize_spend_currency(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
 
     @field_validator("birth_date", mode="before")
     @classmethod
@@ -212,8 +307,8 @@ def _default_swap_pairs() -> dict[str, list[str]]:
 class UserProfile(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
-    base_currency: Literal["USD", "EUR"] = "USD"
-    secondary_currency: Literal["USD", "EUR"] = "EUR"
+    base_currency: DisplayCurrency = "USD"
+    secondary_currency: DisplayCurrency = "EUR"
     tax_residency_pack: Literal["US", "ES", "US_ES", "EU_GENERIC"] = "US_ES"
     ip_preflight_enabled: bool = True
     auto_check_updates: bool = True
@@ -223,6 +318,28 @@ class UserProfile(BaseModel):
     swap_pairs: dict[str, list[str]] = Field(default_factory=_default_swap_pairs)
     gdrive_folders: list[GDriveFolderConfig] = Field(default_factory=list)
     planning_assumptions: PlanningAssumptions = Field(default_factory=PlanningAssumptions)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_profile_planning_spend(cls, value: Any, info: ValidationInfo) -> Any:
+        if not isinstance(value, dict):
+            return value
+        pa = value.get("planning_assumptions")
+        if not isinstance(pa, dict):
+            return value
+        if "annual_spend_usd" not in pa and "annual_spend_eur" not in pa:
+            return value
+        ctx = info.context if isinstance(info.context, Mapping) else {}
+        fx_rates = ctx.get("fx_rates_usd") if isinstance(ctx.get("fx_rates_usd"), Mapping) else None
+        raw_base = value.get("base_currency")
+        target_ccy = raw_base.strip().upper() if isinstance(raw_base, str) and raw_base.strip() else "USD"
+        out = dict(value)
+        out["planning_assumptions"] = _migrate_legacy_planning_spend(
+            pa,
+            target_currency=target_ccy,
+            fx_rates_usd=fx_rates,
+        )
+        return out
 
 
 def decode_profile_bytes(raw_bytes: bytes) -> str:
@@ -236,7 +353,12 @@ def decode_profile_bytes(raw_bytes: bytes) -> str:
     return raw_bytes.decode("utf-8")
 
 
-def parse_profile_bytes(raw_bytes: bytes, *, allow_empty: bool = False) -> UserProfile:
+def parse_profile_bytes(
+    raw_bytes: bytes,
+    *,
+    allow_empty: bool = False,
+    fx_rates_usd: Mapping[str, float] | None = None,
+) -> UserProfile:
     """Parse and validate `profile.yaml` bytes strictly without mutating disk."""
     text = decode_profile_bytes(raw_bytes)
     if not text.strip():
@@ -251,10 +373,15 @@ def parse_profile_bytes(raw_bytes: bytes, *, allow_empty: bool = False) -> UserP
             raise ValueError("profile.yaml contains no YAML document")
     if not isinstance(raw, dict):
         raise ValueError("profile.yaml root must be a YAML mapping")
-    return UserProfile.model_validate(raw)
+    ctx = {"fx_rates_usd": fx_rates_usd} if fx_rates_usd is not None else None
+    return UserProfile.model_validate(raw, context=ctx)
 
 
-def load_profile(data_dir: Path) -> UserProfile:
+def load_profile(
+    data_dir: Path,
+    *,
+    fx_rates_usd: Mapping[str, float] | None = None,
+) -> UserProfile:
     """Load private profile.yaml from `${PLUGIN_DATA}` or create default profile."""
     data_dir = ensure_private_dir(data_dir)
     path = data_dir / "profile.yaml"
@@ -262,7 +389,7 @@ def load_profile(data_dir: Path) -> UserProfile:
         profile = UserProfile()
         save_profile(data_dir, profile)
         return profile
-    return parse_profile_bytes(path.read_bytes(), allow_empty=True)
+    return parse_profile_bytes(path.read_bytes(), allow_empty=True, fx_rates_usd=fx_rates_usd)
 
 
 def save_profile_with_bytes(data_dir: Path, profile: UserProfile) -> tuple[Path, bytes]:

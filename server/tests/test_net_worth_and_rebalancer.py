@@ -53,21 +53,21 @@ def test_net_worth_dedup_primary_vs_rental_date_filter_and_standalone_loan(tmp_p
     )
     repo.upsert_account(
         {
-            "id": "demo_gbp_cash",
+            "id": "demo_cad_cash",
             "institution_id": "demo_eu_bank",
-            "name": "Demo GBP Account",
+            "name": "Demo CAD Account",
             "account_type": "checking",
             "tax_bucket": "cash",
-            "currency": "GBP",
+            "currency": "CAD",
             "balance_local": 1000.0,
         }
     )
 
     nw = compute_net_worth_summary(repo, currency="USD")
     assert "Demo Fixed Yield Note (Sheet Copy)" in nw["dedup_excluded_accounts"]
-    assert any("GBP/USD" in w for w in nw["fx_warnings"])
+    assert any("CAD/USD" in w for w in nw["fx_warnings"])
     # Standalone loan must NOT reduce liquid cash_usd (only credit cards net against cash)
-    # Cash = US checking 28500 - US card 2400 + EU checking 24000*1.14 (27360) + primary note 30000 + GBP 1000 = 84,460
+    # Cash = US checking 28500 - US card 2400 + EU checking 24000*1.14 (27360) + primary note 30000 + CAD 1000 = 84,460
     assert nw["totals"]["cash_usd"] == pytest.approx(84_460.0, abs=1.0)
     # Primary residence EUR 420k - 165k = 255k EUR * 1.14 = $290,700
     assert nw["totals"]["primary_residence_net_usd"] == pytest.approx(255_000.0 * 1.14, abs=1.0)

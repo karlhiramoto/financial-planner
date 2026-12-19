@@ -452,6 +452,16 @@ def _load_benchmark_series_on_dates(
     b_prices = [float(r["adj_close"]) for r in rows]
     b_ccy = str(rows[-1].get("currency") or "USD").upper()
 
+    b_fx_dates: list[str] = []
+    b_fx_vals: list[float] = []
+    b_fx_fallback = 1.0
+    if b_ccy != display_currency and b_ccy != "USD":
+        b_fx_rows = repo.list_fx_rates_to_usd(b_ccy)
+        b_fx_dates = [str(r["as_of_date"]) for r in b_fx_rows]
+        b_fx_vals = [float(r["rate"]) for r in b_fx_rows]
+        b_fx_latest, _ = repo.get_latest_fx_rate(b_ccy, "USD")
+        b_fx_fallback = b_fx_latest if (math.isfinite(b_fx_latest) and b_fx_latest > 0.0) else 1.0
+
     aligned: list[float | None] = []
     valid_count = 0
     first_valid_idx: int | None = None
@@ -460,12 +470,17 @@ def _load_benchmark_series_on_dates(
         if px is None or px <= 0:
             aligned.append(None)
             continue
-        if display_currency == "EUR" and b_ccy == "USD":
-            fx = _lookup_nearest_fx(fx_dates, fx_vals, dt, fallback_fx)
-            px = px / fx
-        elif display_currency == "USD" and b_ccy == "EUR":
-            fx = _lookup_nearest_fx(fx_dates, fx_vals, dt, fallback_fx)
-            px = px * fx
+        if b_ccy != display_currency:
+            if b_ccy == "USD":
+                fx = _lookup_nearest_fx(fx_dates, fx_vals, dt, fallback_fx)
+                px = px / fx
+            elif display_currency == "USD":
+                b_fx = _lookup_nearest_fx(b_fx_dates, b_fx_vals, dt, b_fx_fallback)
+                px = px * b_fx
+            else:
+                b_fx = _lookup_nearest_fx(b_fx_dates, b_fx_vals, dt, b_fx_fallback)
+                disp_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt, fallback_fx)
+                px = (px * b_fx) / disp_fx
         aligned.append(px)
         valid_count += 1
         if first_valid_idx is None:
@@ -666,10 +681,16 @@ def analyze_portfolio_performance(
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Expected one of {sorted(VALID_TIMEFRAMES)}.")
 
     display_ccy = resolve_display_currency(currency)
+    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
-    fx_rows = repo.list_fx_rates("EUR", "USD")
-    fx_dates = [str(r["as_of_date"]) for r in fx_rows]
-    fx_vals = [float(r["rate"]) for r in fx_rows]
+    display_fx_as_of = fx_as_of if display_ccy == "USD" else fx_as_of_by_ccy.get(display_ccy, fx_as_of)
+    disp_fx_latest = fx_rates_usd.get(display_ccy, 1.0)
+    disp_fx_rows = repo.list_fx_rates_to_usd(display_ccy) if display_ccy != "USD" else []
+    fx_dates = [str(r["as_of_date"]) for r in disp_fx_rows]
+    fx_vals = [float(r["rate"]) for r in disp_fx_rows]
+    eur_fx_rows = disp_fx_rows if display_ccy == "EUR" else repo.list_fx_rates_to_usd("EUR")
+    eur_fx_dates = [str(r["as_of_date"]) for r in eur_fx_rows]
+    eur_fx_vals = [float(r["rate"]) for r in eur_fx_rows]
 
     req_benchmarks = list(dict.fromkeys(benchmarks if benchmarks is not None else ["^GSPC", "^NDX"]))
     if custom_benchmark and "CUSTOM" not in req_benchmarks:
@@ -700,7 +721,8 @@ def analyze_portfolio_performance(
             "timeframe": tf,
             "currency": display_ccy,
             "fx_usd_per_eur": round(fx_rate, 6),
-            "fx_as_of": fx_as_of,
+            "fx_rates_usd": fx_rates_usd,
+            "fx_as_of": display_fx_as_of,
             "start_date": raw_snaps[0]["as_of_date"] if raw_snaps else None,
             "end_date": raw_snaps[-1]["as_of_date"] if raw_snaps else None,
             "data_points": len(raw_snaps),
@@ -776,11 +798,18 @@ def analyze_portfolio_performance(
     for s in window_snaps:
         dt_s = str(s["as_of_date"])
         v_usd = float(s.get("brokers_usd") or 0.0) + float(s.get("retirement_usd") or 0.0)
-        s_fx = float(s.get("fx_usd_per_eur") or 0.0)
-        if s_fx <= 0.0:
-            s_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, fx_rate)
+        if display_ccy == "USD":
+            s_fx = 1.0
+        elif display_ccy == "EUR":
+            s_fx = float(s.get("fx_usd_per_eur") or 0.0)
+            if s_fx <= 0.0:
+                s_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, disp_fx_latest)
+        else:
+            s_fx = float(s.get("fx_usd_per_display") or 0.0)
+            if s_fx <= 0.0:
+                s_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, disp_fx_latest)
         snap_fx_by_idx.append(s_fx)
-        port_values.append((v_usd / s_fx) if display_ccy == "EUR" else v_usd)
+        port_values.append(v_usd / s_fx)
 
         acct_map: dict[str, float] | None = None
         db_row = raw_db_snaps_by_date.get(dt_s)
@@ -833,17 +862,20 @@ def analyze_portfolio_performance(
         if tx_ccy == display_ccy:
             amt_val = amt_local
         elif tx_ccy == "EUR" and display_ccy == "USD":
-            tx_fx = _lookup_nearest_fx(fx_dates, fx_vals, tx["booking_date"], fx_rate)
+            tx_fx = _lookup_nearest_fx(eur_fx_dates, eur_fx_vals, tx["booking_date"], fx_rate)
             amt_val = float(tx["amount_usd"]) if tx.get("amount_usd") is not None else (amt_local * tx_fx)
         elif tx_ccy == "USD" and display_ccy == "EUR":
-            tx_fx = _lookup_nearest_fx(fx_dates, fx_vals, tx["booking_date"], fx_rate)
+            tx_fx = _lookup_nearest_fx(eur_fx_dates, eur_fx_vals, tx["booking_date"], fx_rate)
             amt_val = float(tx["amount_eur"]) if tx.get("amount_eur") is not None else (amt_local / tx_fx)
         else:
             amt_usd = tx.get("amount_usd")
             if amt_usd is None:
                 amt_usd, _ = repo.convert_to_usd(amt_local, tx_ccy)
-            tx_fx = _lookup_nearest_fx(fx_dates, fx_vals, tx["booking_date"], fx_rate)
-            amt_val = float(amt_usd) / tx_fx if display_ccy == "EUR" else float(amt_usd)
+            if display_ccy == "USD":
+                amt_val = float(amt_usd)
+            else:
+                tx_disp_fx = _lookup_nearest_fx(fx_dates, fx_vals, tx["booking_date"], disp_fx_latest)
+                amt_val = float(amt_usd) / tx_disp_fx
 
         if tx["tx_type"] == "withdrawal" and amt_val > 0:
             amt_val = -amt_val
@@ -873,8 +905,8 @@ def analyze_portfolio_performance(
             used_same_store = True
             entered_usd = sum(v for a, v in curr_map.items() if a not in shared)
             left_usd = sum(v for a, v in prev_map.items() if a not in shared)
-            investor_cfs.append((d_curr, (entered_usd / snap_fx_by_idx[i]) if display_ccy == "EUR" else entered_usd))
-            investor_cfs.append((d_prev, -((left_usd / snap_fx_by_idx[i - 1]) if display_ccy == "EUR" else left_usd)))
+            investor_cfs.append((d_curr, entered_usd / snap_fx_by_idx[i]))
+            investor_cfs.append((d_prev, -(left_usd / snap_fx_by_idx[i - 1])))
             if not shared:
                 # Zero overlapping broker accounts across this coverage transition -> skip sub-period cleanly
                 aligned_port_returns.append(None)
@@ -885,8 +917,8 @@ def analyze_portfolio_performance(
         if common_accts is not None and prev_map is not None and curr_map is not None:
             v_start_usd = sum(prev_map[a] for a in common_accts)
             v_end_usd = sum(curr_map[a] for a in common_accts)
-            v_start = (v_start_usd / snap_fx_by_idx[i - 1]) if display_ccy == "EUR" else v_start_usd
-            v_end = (v_end_usd / snap_fx_by_idx[i]) if display_ccy == "EUR" else v_end_usd
+            v_start = v_start_usd / snap_fx_by_idx[i - 1]
+            v_end = v_end_usd / snap_fx_by_idx[i]
             period_cfs = [(d, cf) for d, cf, aid in dated_cfs if d_prev < d <= d_curr and aid in common_accts]
         else:
             v_start = port_values[i - 1]
@@ -952,7 +984,7 @@ def analyze_portfolio_performance(
             display_currency=display_ccy,
             fx_dates=fx_dates,
             fx_vals=fx_vals,
-            fallback_fx=fx_rate,
+            fallback_fx=disp_fx_latest,
             custom_weights=custom_benchmark if sym == "CUSTOM" else None,
         )
         if aligned_vals is None:
@@ -1052,7 +1084,8 @@ def analyze_portfolio_performance(
         "timeframe": tf,
         "currency": display_ccy,
         "fx_usd_per_eur": round(fx_rate, 6),
-        "fx_as_of": fx_as_of,
+        "fx_rates_usd": fx_rates_usd,
+        "fx_as_of": display_fx_as_of,
         "start_date": dates[0],
         "end_date": dates[-1],
         "data_points": len(dates),

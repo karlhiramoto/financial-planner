@@ -626,7 +626,8 @@ async def test_market_data_sync_historical_prices_and_auto_refresh(ledger_repo: 
         },
     )
     res = await md.sync_historical_prices(ledger_repo, start_date="2020-01-01")
-    assert res["fx_points_added"] == 2
+    # 2 historical points across each of the 4 non-USD display currencies (EUR, GBP, CHF, JPY)
+    assert res["fx_points_added"] == 8
     assert res["security_price_points_added"] == 1
     assert res["splits_added"] == 1
     assert len(ledger_repo.list_security_prices("VOO")) == 1

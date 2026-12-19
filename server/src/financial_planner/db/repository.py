@@ -14,7 +14,11 @@ from datetime import date, datetime, timedelta, UTC
 from pathlib import Path
 from typing import Any
 
-from ..util.currency import DEFAULT_FX_USD_PER_EUR
+from ..util.currency import (
+    DEFAULT_FX_USD_PER_CCY,
+    DEFAULT_FX_USD_PER_EUR,
+    DISPLAY_CURRENCY_ORDER,
+)
 from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 from .enums import (
@@ -3389,38 +3393,99 @@ class LedgerRepository:
     def get_latest_fx_rate(self, base_currency: str = "EUR", quote_currency: str = "USD") -> tuple[float, str]:
         """Return (rate, as_of_date) where rate = quote_currency per 1 base_currency.
 
-        Returns `(1.0, "missing")` if a non-USD/EUR pair has no cached FX rate so
-        callers can surface a clear missing-FX warning instead of failing silently.
+        Resolves in order: direct ``(b, q)`` row, inverse ``(q, b)`` row, USD cross-rate when
+        both legs are cached, deterministic fallback for supported display currencies
+        (``USD``, ``EUR``, ``GBP``, ``CHF``, ``JPY``), and ``(1.0, "missing")`` for other
+        uncached currencies so callers can surface a clear missing-FX warning.
         """
         b, q = base_currency.upper(), quote_currency.upper()
         if b == q:
             return 1.0, utc_now_iso()[:10]
         with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT rate, as_of_date FROM fx_rates
-                WHERE base_currency = ? AND quote_currency = ?
-                ORDER BY as_of_date DESC LIMIT 1
-                """,
-                (b, q),
-            ).fetchone()
-            if row:
-                return float(row["rate"]), str(row["as_of_date"])
-            inv = conn.execute(
-                """
-                SELECT rate, as_of_date FROM fx_rates
-                WHERE base_currency = ? AND quote_currency = ?
-                ORDER BY as_of_date DESC LIMIT 1
-                """,
-                (q, b),
-            ).fetchone()
-            if inv and float(inv["rate"]) > 0:
-                return 1.0 / float(inv["rate"]), str(inv["as_of_date"])
+            def _lookup_direct_or_inv(src: str, dst: str) -> tuple[float, str] | None:
+                row = conn.execute(
+                    """
+                    SELECT rate, as_of_date FROM fx_rates
+                    WHERE base_currency = ? AND quote_currency = ?
+                    ORDER BY as_of_date DESC LIMIT 1
+                    """,
+                    (src, dst),
+                ).fetchone()
+                if row and float(row["rate"]) > 0:
+                    return float(row["rate"]), str(row["as_of_date"])
+                inv = conn.execute(
+                    """
+                    SELECT rate, as_of_date FROM fx_rates
+                    WHERE base_currency = ? AND quote_currency = ?
+                    ORDER BY as_of_date DESC LIMIT 1
+                    """,
+                    (dst, src),
+                ).fetchone()
+                if inv and float(inv["rate"]) > 0:
+                    return 1.0 / float(inv["rate"]), str(inv["as_of_date"])
+                return None
+
+            direct = _lookup_direct_or_inv(b, q)
+            if direct is not None:
+                return direct
+
+            if b != "USD" and q != "USD":
+                b_usd = _lookup_direct_or_inv(b, "USD")
+                q_usd = _lookup_direct_or_inv(q, "USD")
+                if b_usd is not None and q_usd is not None and q_usd[0] > 0:
+                    return b_usd[0] / q_usd[0], min(b_usd[1], q_usd[1])
+
         if b == "EUR" and q == "USD":
             return DEFAULT_FX_USD_PER_EUR, "fallback"
         if b == "USD" and q == "EUR":
             return 1.0 / DEFAULT_FX_USD_PER_EUR, "fallback"
+        b_fb = DEFAULT_FX_USD_PER_CCY.get(b)
+        q_fb = DEFAULT_FX_USD_PER_CCY.get(q)
+        if b_fb is not None and q_fb is not None and q_fb > 0:
+            return b_fb / q_fb, "fallback"
         return 1.0, "missing"
+
+    def get_display_fx_rates(self) -> tuple[dict[str, float], dict[str, str]]:
+        """Return ``(rates_usd_per_ccy, as_of_by_ccy)`` for every supported display currency."""
+        rates: dict[str, float] = {}
+        as_of_map: dict[str, str] = {}
+        for ccy in DISPLAY_CURRENCY_ORDER:
+            rate, as_of = self.get_latest_fx_rate(ccy, "USD")
+            if not math.isfinite(rate) or rate <= 0.0:
+                rate = DEFAULT_FX_USD_PER_CCY.get(ccy, 1.0)
+                as_of = "fallback"
+            rates[ccy] = round(rate, 8)
+            as_of_map[ccy] = as_of
+        return rates, as_of_map
+
+    def list_fx_rates_to_usd(self, currency: str) -> list[dict[str, Any]]:
+        """Return chronological FX history normalized to USD per 1 unit of ``currency``."""
+        ccy = currency.upper()
+        if ccy == "USD":
+            return []
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT as_of_date, base_currency, quote_currency, rate, source
+                FROM fx_rates
+                WHERE (base_currency = ? AND quote_currency = 'USD')
+                   OR (base_currency = 'USD' AND quote_currency = ?)
+                ORDER BY as_of_date ASC
+                """,
+                (ccy, ccy),
+            ).fetchall()
+        by_date: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            raw_rate = float(r["rate"])
+            if not math.isfinite(raw_rate) or raw_rate <= 1e-9:
+                continue
+            dt_s = str(r["as_of_date"])[:10]
+            if str(r["base_currency"]).upper() == ccy:
+                # Direct row takes precedence over an inverse row on the same date.
+                by_date[dt_s] = {"as_of_date": dt_s, "rate": raw_rate, "source": str(r["source"])}
+            elif dt_s not in by_date:
+                by_date[dt_s] = {"as_of_date": dt_s, "rate": 1.0 / raw_rate, "source": str(r["source"])}
+        return [by_date[d] for d in sorted(by_date)]
 
     def convert_to_usd(self, amount_local: float, currency: str) -> tuple[float, str | None]:
         """Convert any currency to USD using cached `fx_rates`, returning `(usd_value, warning)`."""

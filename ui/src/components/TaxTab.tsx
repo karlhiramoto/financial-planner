@@ -12,8 +12,8 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { CurrencyCode, HostBridge, formatMoney, formatSignedCurrency } from '../types';
-import { errMsg, resolveFx } from '../lib/format';
+import { CurrencyCode, FxRatesUsd, HostBridge, formatMoney, formatSignedCurrency } from '../types';
+import { errMsg, formatFxPairLabel, resolveFxRates } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
 export interface TlhConflict {
@@ -55,6 +55,7 @@ export interface TaxLossHarvestingReport {
   as_of_date: string;
   tax_residency_pack: string;
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   min_loss_usd: number;
   min_loss_pct: number;
   read_only_notice: string;
@@ -130,6 +131,7 @@ export interface TaxPlanSimulation {
   tax_year: number;
   tax_residency_pack: string;
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   ytd_summary: {
     realized_st_gain_usd: number;
     realized_lt_gain_usd: number;
@@ -245,7 +247,7 @@ function formatTotalLabel(key: string): string {
 function formatTaxFormTotals(
   totals: Record<string, unknown>,
   currency: CurrencyCode,
-  fx: number,
+  fx: FxRatesUsd,
 ): string[] {
   const entries: string[] = [];
   for (const [k, v] of Object.entries(totals)) {
@@ -318,7 +320,7 @@ export const TaxTab: React.FC<TaxTabProps> = ({
     return <LoadingCard message="Loading Tax Planning & Tax-Loss Harvesting analysis..." />;
   }
 
-  const fx = resolveFx(tlh?.fx_usd_per_eur, taxPlan?.fx_usd_per_eur);
+  const fx = resolveFxRates(tlh?.fx_rates_usd ?? taxPlan?.fx_rates_usd, tlh?.fx_usd_per_eur, taxPlan?.fx_usd_per_eur);
   const activePack = tlh?.tax_residency_pack || taxPlan?.tax_residency_pack || residencyPack;
 
   const ytd = taxPlan?.ytd_summary;
@@ -364,7 +366,9 @@ export const TaxTab: React.FC<TaxTabProps> = ({
     setBusyChat(true);
     setActionError(null);
     try {
-      const summaryParts: string[] = [`Tax & TLH Snapshot (${activePack}, ${currency}, FX ${fx.toFixed(4)}):`];
+      const summaryParts: string[] = [
+        `Tax & TLH Snapshot (${activePack}, ${currency}, ${formatFxPairLabel(currency, fx)}):`,
+      ];
       if (tlh) {
         summaryParts.push(
           `Clean Harvestable Loss ${formatMoney(tlh.summary.clean_harvestable_loss_usd, currency, fx)} (${tlh.summary.clean_harvestable_count} ready, ${tlh.summary.wash_sale_blocked_count} blocked), Est. Tax Savings ${formatMoney(tlh.summary.estimated_tax_savings_usd, currency, fx)}.`,

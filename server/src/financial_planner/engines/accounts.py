@@ -22,7 +22,11 @@ from ..db.enums import (
     parse_tax_bucket,
 )
 from ..db.repository import LedgerRepository
-from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.currency import (
+    SUPPORTED_DISPLAY_CURRENCIES,
+    format_fx_pair,
+    resolve_display_currency,
+)
 from ..util.numbers import round2 as _round2
 from .net_worth import _holding_value_usd, infer_empty_institution_kind
 
@@ -241,6 +245,7 @@ def compute_accounts_overview(
         ):
             raise ValueError("holdings_limit_per_account must be a non-negative integer.")
 
+    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     to_eur = (lambda usd: usd / fx_rate) if fx_rate > 0 else (lambda usd: usd)
     today_str = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -499,6 +504,11 @@ def compute_accounts_overview(
     scope_zero_balance_count = 0
     scope_dedup_excluded_count = 0
     fx_warnings: set[str] = set()
+    if display_ccy != "USD" and fx_as_of_by_ccy.get(display_ccy) == "fallback":
+        fx_warnings.add(
+            f"No cached {display_ccy}/USD FX rates found; using fallback rate "
+            f"({format_fx_pair(display_ccy, fx_rates_usd.get(display_ccy, 1.0))}) until GLOBAL market sync runs."
+        )
 
     broker_accts_by_inst: dict[str, list[dict[str, Any]]] = {}
     retirement_accts_by_inst: dict[str, list[dict[str, Any]]] = {}
@@ -780,7 +790,8 @@ def compute_accounts_overview(
         "as_of_date": today_str,
         "display_currency": display_ccy,
         "fx_usd_per_eur": round(fx_rate, 6),
-        "fx_as_of": fx_as_of,
+        "fx_rates_usd": fx_rates_usd,
+        "fx_as_of": fx_as_of if display_ccy == "USD" else fx_as_of_by_ccy.get(display_ccy, fx_as_of),
         "fx_warnings": sorted(fx_warnings),
         "totals": {
             "brokers_usd": _round2(scope_brokers_usd),

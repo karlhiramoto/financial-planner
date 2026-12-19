@@ -21,8 +21,24 @@ import {
   ShieldCheck,
   TrendingUp,
 } from 'lucide-react';
-import { CurrencyCode, HostBridge, SettingsSectionId, formatMoney, formatSignedCurrency } from '../types';
-import { errMsg, resolveFx as resolveFxRate } from '../lib/format';
+import {
+  CURRENCY_META,
+  CurrencyCode,
+  FxRatesUsd,
+  HostBridge,
+  SUPPORTED_CURRENCIES,
+  SettingsSectionId,
+  convertUsdToDisplay,
+  formatMoney,
+  formatSignedCurrency,
+  isCurrencyCode,
+} from '../types';
+import {
+  errMsg,
+  formatCompactCurrency,
+  formatFxPairLabel,
+  resolveFxRates,
+} from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
 export interface AccumulationPlanReport {
@@ -81,6 +97,7 @@ export interface AccumulationPlanReport {
   warnings: string[];
   advisory_disclaimer: string;
   fx_usd_per_eur?: number;
+  fx_rates_usd?: FxRatesUsd;
 }
 
 export interface DrawdownSimulationReport {
@@ -93,6 +110,9 @@ export interface DrawdownSimulationReport {
     starting_portfolio_at_retirement_usd: number;
     initial_withdrawal_rate_pct: number | null;
     fx_usd_per_eur_stressed: number;
+    spend_fx_currency?: CurrencyCode;
+    spend_fx_usd_rate?: number;
+    spend_fx_usd_stressed?: number;
     mortgage_payoff_events: Array<{
       property_name: string;
       property_role: string;
@@ -130,6 +150,7 @@ export interface DrawdownSimulationReport {
   warnings: string[];
   advisory_disclaimer: string;
   fx_usd_per_eur?: number;
+  fx_rates_usd?: FxRatesUsd;
 }
 
 export interface PlanningTabFilters {
@@ -139,8 +160,8 @@ export interface PlanningTabFilters {
   extra_mortgage_usd: number;
   retirement_age: number;
   life_expectancy: number;
-  annual_spend_usd: number;
-  annual_spend_eur: number;
+  annual_spend: number;
+  annual_spend_currency: CurrencyCode;
   strategy: 'fixed_real' | 'guardrails' | 'vpw';
   runs: number;
   fx_stress_pct: number;
@@ -182,16 +203,12 @@ function parseStrictNumber(
   return { ok: true, value: parsed };
 }
 
-function toDisplayAmount(usdAmount: number, currency: CurrencyCode, fx: number): number {
-  const rate = resolveFxRate(fx);
-  return currency === 'EUR' ? usdAmount / rate : usdAmount;
-}
-
-function resolveFx(
+function resolvePlanningFxRates(
   accumulation: AccumulationPlanReport | null,
   drawdown: DrawdownSimulationReport | null,
-): number {
-  const candidates = [
+): Record<CurrencyCode, number> {
+  return resolveFxRates(
+    drawdown?.fx_rates_usd ?? accumulation?.fx_rates_usd,
     drawdown?.fx_usd_per_eur,
     accumulation?.fx_usd_per_eur,
     typeof drawdown?.inputs?.fx_usd_per_eur === 'number' ? drawdown.inputs.fx_usd_per_eur : undefined,
@@ -199,9 +216,7 @@ function resolveFx(
       ? accumulation.inputs.fx_usd_per_eur
       : undefined,
     drawdown?.summary.fx_usd_per_eur_stressed,
-  ];
-  const [first, ...rest] = candidates;
-  return resolveFxRate(first, ...rest);
+  );
 }
 
 function successBadgeClass(prob: number): string {
@@ -235,8 +250,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   // Drawdown inputs
   const [retirementAge, setRetirementAge] = useState(String(filters.retirement_age));
   const [lifeExpectancy, setLifeExpectancy] = useState(String(filters.life_expectancy));
-  const [annualSpendUsd, setAnnualSpendUsd] = useState(String(filters.annual_spend_usd));
-  const [annualSpendEur, setAnnualSpendEur] = useState(String(filters.annual_spend_eur));
+  const [annualSpend, setAnnualSpend] = useState(String(filters.annual_spend));
+  const [annualSpendCurrency, setAnnualSpendCurrency] = useState<CurrencyCode>(filters.annual_spend_currency);
   const [strategy, setStrategy] = useState<PlanningTabFilters['strategy']>(filters.strategy);
   const [runs, setRuns] = useState(String(filters.runs));
   const [fxStressPct, setFxStressPct] = useState(String(filters.fx_stress_pct));
@@ -252,8 +267,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     setExtraMortgage(String(filters.extra_mortgage_usd));
     setRetirementAge(String(filters.retirement_age));
     setLifeExpectancy(String(filters.life_expectancy));
-    setAnnualSpendUsd(String(filters.annual_spend_usd));
-    setAnnualSpendEur(String(filters.annual_spend_eur));
+    setAnnualSpend(String(filters.annual_spend));
+    setAnnualSpendCurrency(filters.annual_spend_currency);
     setStrategy(filters.strategy);
     setRuns(String(filters.runs));
     setFxStressPct(String(filters.fx_stress_pct));
@@ -264,8 +279,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     filters.extra_mortgage_usd,
     filters.retirement_age,
     filters.life_expectancy,
-    filters.annual_spend_usd,
-    filters.annual_spend_eur,
+    filters.annual_spend,
+    filters.annual_spend_currency,
     filters.strategy,
     filters.runs,
     filters.fx_stress_pct,
@@ -275,7 +290,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     return <LoadingCard message="Loading Accumulation & Retirement Drawdown Planning models..." />;
   }
 
-  const fx = resolveFx(accumulation, drawdown);
+  const fx = resolvePlanningFxRates(accumulation, drawdown);
 
   const areInputsModified = (): boolean =>
     monthlySurplus.trim() !== String(filters.monthly_surplus_usd) ||
@@ -283,8 +298,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     extraMortgage.trim() !== String(filters.extra_mortgage_usd) ||
     retirementAge.trim() !== String(filters.retirement_age) ||
     lifeExpectancy.trim() !== String(filters.life_expectancy) ||
-    annualSpendUsd.trim() !== String(filters.annual_spend_usd) ||
-    annualSpendEur.trim() !== String(filters.annual_spend_eur) ||
+    annualSpend.trim() !== String(filters.annual_spend) ||
+    annualSpendCurrency !== filters.annual_spend_currency ||
     strategy !== filters.strategy ||
     runs.trim() !== String(filters.runs) ||
     fxStressPct.trim() !== String(filters.fx_stress_pct);
@@ -331,14 +346,9 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       setActionError('Life expectancy must be greater than retirement age.');
       return null;
     }
-    const spendUsdRes = parseStrictNumber(annualSpendUsd, 'Annual Spend (USD)', 0);
-    if (!spendUsdRes.ok) {
-      setActionError(spendUsdRes.error);
-      return null;
-    }
-    const spendEurRes = parseStrictNumber(annualSpendEur, 'Annual Spend (EUR)', 0);
-    if (!spendEurRes.ok) {
-      setActionError(spendEurRes.error);
+    const spendRes = parseStrictNumber(annualSpend, 'Annual Spend', 0, 1e11);
+    if (!spendRes.ok) {
+      setActionError(spendRes.error);
       return null;
     }
     const runsRes = parseStrictNumber(runs, 'Monte Carlo Runs', 100, 10000);
@@ -357,8 +367,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       mode: 'drawdown',
       retirement_age: nextRetirementAge,
       life_expectancy: nextLifeExpectancy,
-      annual_spend_usd: spendUsdRes.value,
-      annual_spend_eur: spendEurRes.value,
+      annual_spend: spendRes.value,
+      annual_spend_currency: annualSpendCurrency,
       strategy,
       runs: Math.round(runsRes.value),
       fx_stress_pct: fxStressRes.value,
@@ -398,7 +408,9 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     setBusyChat(true);
     setActionError(null);
     try {
-      const ctxParts: string[] = [`Planning Snapshot (mode=${activeMode}, ${currency}, FX ${fx.toFixed(4)}):`];
+      const ctxParts: string[] = [
+        `Planning Snapshot (mode=${activeMode}, ${currency}, ${formatFxPairLabel(currency, fx)}):`,
+      ];
       if (accumulation) {
         const as = accumulation.summary;
         const yearsToFiText =
@@ -431,7 +443,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
         const prompt =
           activeMode === 'accumulation'
             ? 'Review my working-years accumulation plan: evaluate my monthly savings waterfall, mortgage paydown vs. invest trade-off, RSU/single-stock diversification schedule, and FI / Coast-FI timeline.'
-            : 'Review my retirement drawdown Monte Carlo simulation: evaluate my success probability, dual-currency USD/EUR FX stress exposure, mortgage payoff cash-flow step-ups, RMD tax sequencing, and historical stress-test resilience.';
+            : `Review my retirement drawdown Monte Carlo simulation: evaluate my success probability, ${filters.annual_spend_currency} spending and FX stress exposure, mortgage payoff cash-flow step-ups, RMD tax sequencing, and historical stress-test resilience.`;
         await bridge.sendMessage(prompt);
       }
     } catch (err) {
@@ -446,24 +458,24 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
 
   const accTrajectoryData = (accumulation?.trajectory || []).map((pt) => ({
     label: `${pt.year} (${pt.age})`,
-    Portfolio: Math.round(toDisplayAmount(pt.projected_portfolio_usd, currency, fx)),
-    FiTarget: Math.round(toDisplayAmount(pt.fi_target_usd, currency, fx)),
+    Portfolio: Math.round(convertUsdToDisplay(pt.projected_portfolio_usd, currency, fx)),
+    FiTarget: Math.round(convertUsdToDisplay(pt.fi_target_usd, currency, fx)),
   }));
 
   const ddFanData = (drawdown?.trajectories || []).map((pt) => ({
     label: `${pt.year} (${pt.age})`,
-    p90: Math.round(toDisplayAmount(pt.p90_usd, currency, fx)),
-    p75: Math.round(toDisplayAmount(pt.p75_usd, currency, fx)),
-    p50: Math.round(toDisplayAmount(pt.p50_usd, currency, fx)),
-    p25: Math.round(toDisplayAmount(pt.p25_usd, currency, fx)),
-    p10: Math.round(toDisplayAmount(pt.p10_usd, currency, fx)),
+    p90: Math.round(convertUsdToDisplay(pt.p90_usd, currency, fx)),
+    p75: Math.round(convertUsdToDisplay(pt.p75_usd, currency, fx)),
+    p50: Math.round(convertUsdToDisplay(pt.p50_usd, currency, fx)),
+    p25: Math.round(convertUsdToDisplay(pt.p25_usd, currency, fx)),
+    p10: Math.round(convertUsdToDisplay(pt.p10_usd, currency, fx)),
   }));
 
   const ddBridgeData = (drawdown?.cashflow_bridge || []).map((pt) => ({
     label: `${pt.year} (${pt.age})`,
-    RentalNet: Math.round(toDisplayAmount(pt.rental_net_usd, currency, fx)),
-    Pensions: Math.round(toDisplayAmount(pt.pensions_usd, currency, fx)),
-    PortfolioWithdrawal: Math.round(toDisplayAmount(pt.portfolio_withdrawal_usd, currency, fx)),
+    RentalNet: Math.round(convertUsdToDisplay(pt.rental_net_usd, currency, fx)),
+    Pensions: Math.round(convertUsdToDisplay(pt.pensions_usd, currency, fx)),
+    PortfolioWithdrawal: Math.round(convertUsdToDisplay(pt.portfolio_withdrawal_usd, currency, fx)),
   }));
 
   const activeWarnings =
@@ -476,14 +488,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     drawdown?.advisory_disclaimer ||
     DEFAULT_DISCLAIMER;
 
-  const currencyAxisTick = (v: unknown) => {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return '';
-    const sym = currency === 'EUR' ? '€' : '$';
-    if (Math.abs(n) >= 1_000_000) return `${sym}${(n / 1_000_000).toFixed(1)}M`;
-    if (Math.abs(n) >= 1_000) return `${sym}${Math.round(n / 1_000)}k`;
-    return `${sym}${Math.round(n)}`;
-  };
+  const currencyAxisTick = (v: unknown) => formatCompactCurrency(v, currency);
 
   const currencyTooltipFmt = (val: unknown) =>
     typeof val === 'number' && Number.isFinite(val)
@@ -648,31 +653,33 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                 onChange={(e) => setLifeExpectancy(e.target.value)}
               />
             </label>
-            <label htmlFor="fp-plan-spend-usd" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Annual Spend (USD):</span>
+            <label htmlFor="fp-plan-spend" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Annual Spend:</span>
               <input
-                id="fp-plan-spend-usd"
+                id="fp-plan-spend"
                 type="number"
                 min={0}
-                step={1000}
+                step={annualSpendCurrency === 'JPY' ? 10000 : 1000}
                 className="fp-input"
-                style={{ width: 98 }}
-                value={annualSpendUsd}
-                onChange={(e) => setAnnualSpendUsd(e.target.value)}
+                style={{ width: 108 }}
+                value={annualSpend}
+                onChange={(e) => setAnnualSpend(e.target.value)}
               />
             </label>
-            <label htmlFor="fp-plan-spend-eur" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Annual Spend (EUR):</span>
-              <input
-                id="fp-plan-spend-eur"
-                type="number"
-                min={0}
-                step={1000}
-                className="fp-input"
-                style={{ width: 98 }}
-                value={annualSpendEur}
-                onChange={(e) => setAnnualSpendEur(e.target.value)}
-              />
+            <label htmlFor="fp-plan-spend-ccy" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="fp-kpi-sub">Spend Currency:</span>
+              <select
+                id="fp-plan-spend-ccy"
+                className="fp-select"
+                value={annualSpendCurrency}
+                onChange={(e) => setAnnualSpendCurrency(e.target.value as CurrencyCode)}
+              >
+                {SUPPORTED_CURRENCIES.map((ccy) => (
+                  <option key={ccy} value={ccy}>
+                    {CURRENCY_META[ccy].label}
+                  </option>
+                ))}
+              </select>
             </label>
             <label htmlFor="fp-plan-strategy" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <span className="fp-kpi-sub">Strategy:</span>
@@ -1073,7 +1080,22 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
 
                 <div className="fp-card">
                   <div className="fp-card-title">Stressed FX & Payoffs</div>
-                  <div className="fp-kpi-value">{ddSummary.fx_usd_per_eur_stressed.toFixed(4)}</div>
+                  <div className="fp-kpi-value">
+                    {(() => {
+                      const spendCcy = isCurrencyCode(ddSummary.spend_fx_currency)
+                        ? ddSummary.spend_fx_currency
+                        : 'EUR';
+                      if (
+                        spendCcy !== 'USD' &&
+                        typeof ddSummary.spend_fx_usd_stressed === 'number' &&
+                        Number.isFinite(ddSummary.spend_fx_usd_stressed) &&
+                        ddSummary.spend_fx_usd_stressed > 0
+                      ) {
+                        return formatFxPairLabel(spendCcy, { [spendCcy]: ddSummary.spend_fx_usd_stressed });
+                      }
+                      return formatFxPairLabel('EUR', ddSummary.fx_usd_per_eur_stressed);
+                    })()}
+                  </div>
                   <div className="fp-kpi-sub">
                     {ddSummary.mortgage_payoff_events.length} mortgage payoff step-up
                     {ddSummary.mortgage_payoff_events.length === 1 ? '' : 's'}
