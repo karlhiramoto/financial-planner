@@ -57,6 +57,8 @@ def test_claude_manifest_mirrors_antigravity_identity_and_pyproject_version() ->
     ver_match = re.search(r'^__version__\s*=\s*"([^"]+)"', init_py, re.MULTILINE)
     assert ver_match is not None
     assert ver_match.group(1) == antigravity["version"]
+    ui_pkg = _load(REPO_ROOT / "ui" / "package.json")
+    assert ui_pkg["version"] == antigravity["version"]
 
 
 def test_license_metadata_is_consistent_across_repo() -> None:

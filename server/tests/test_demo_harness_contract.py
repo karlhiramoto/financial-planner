@@ -27,6 +27,7 @@ import httpx
 import pytest
 from httpx import ASGITransport
 
+from financial_planner import __version__ as PACKAGE_VERSION
 from financial_planner.harness import (
     DASHBOARD_CSP,
     HOST_SHELL_HTML,
@@ -832,6 +833,10 @@ async def test_open_financial_dashboard_contract_all_tabs_and_currencies(
     encoded = json.dumps(structured, allow_nan=False).encode("utf-8")
     assert len(encoded) < ENTRYPOINT_BUDGET_BYTES, f"open_financial_dashboard({tab}, {currency}) exceeded 200 KB"
     assert structured["active_tab"] == tab
+    assert structured["plugin_version"] == PACKAGE_VERSION
+    assert isinstance(structured["plugin_update"], dict)
+    assert structured["plugin_update"]["running_version"] == PACKAGE_VERSION
+    assert structured["plugin_update"]["should_auto_check"] is False
     _assert_tab_payload_contract(tab, currency, structured)
 
 
@@ -851,6 +856,10 @@ async def test_app_get_dashboard_state_contract_all_tabs_and_currencies(
     encoded = json.dumps(structured, allow_nan=False).encode("utf-8")
     assert len(encoded) < APP_STATE_BUDGET_BYTES, f"app_get_dashboard_state({tab}, {currency}) exceeded 1 MiB"
     assert structured["tab"] == tab
+    assert structured["plugin_version"] == PACKAGE_VERSION
+    assert isinstance(structured["plugin_update"], dict)
+    assert structured["plugin_update"]["running_version"] == PACKAGE_VERSION
+    assert structured["plugin_update"]["should_auto_check"] is False
     _assert_tab_payload_contract(tab, currency, structured, is_app_state=True)
 
 

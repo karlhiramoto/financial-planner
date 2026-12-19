@@ -201,26 +201,144 @@ describe('PluginUpdatesCard', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('App renders Connections tab update dot when update_available is true', () => {
+  it('App renders Connections tab update dot and clickable header update pill when update_available is true', async () => {
+    const callServerTool = vi.fn(async () =>
+      dashboardStateResult({ connections: makeConnections() }, { tab: 'connections' }),
+    );
     render(
       <App
-        testBridge={makeBridge()}
+        testBridge={makeBridge({ callServerTool })}
         initialState={{
-          active_tab: 'connections',
+          active_tab: 'overview',
           data_mode: 'live',
-          connections: makeConnections({
-            plugin_update: makeUpdateStatus({
-              latest_version: '0.2.0',
-              update_available: true,
-            }),
+          plugin_update: makeUpdateStatus({
+            current_version: '1.0.0',
+            running_version: '1.0.0',
+            latest_version: '1.2.0',
+            update_available: true,
           }),
         }}
       />,
     );
 
+    expect(screen.getByTestId('header-version-badge')).toHaveTextContent('v1.0.0');
+    expect(screen.getByTestId('header-version-badge')).toHaveAttribute(
+      'title',
+      'Financial Planner v1.0.0 (v1.2.0 available on GitHub)',
+    );
+    const updatePill = screen.getByTestId('header-update-badge');
+    expect(updatePill).toHaveTextContent('v1.2.0 available');
     expect(screen.getByTestId('connections-update-dot')).toBeInTheDocument();
     // Tab accessible name stays unchanged
     expect(screen.getByRole('tab', { name: 'Connections' })).toBeInTheDocument();
+
+    // Clicking the header update pill jumps to Connections
+    fireEvent.click(updatePill);
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: 'Connections' })).toHaveAttribute('aria-selected', 'true');
+    });
+  });
+
+  it('App runs background GitHub update check on Overview (Pull mode) and surfaces header pill', async () => {
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'app_check_plugin_updates') {
+        return {
+          status: 'ok',
+          plugin_update: makeUpdateStatus({
+            current_version: '1.0.0',
+            running_version: '1.0.0',
+            latest_version: '1.3.0',
+            update_available: true,
+            auto_check_updates: true,
+            should_auto_check: false,
+            last_checked_at: '2026-12-19T12:00:00Z',
+          }),
+        };
+      }
+      return dashboardStateResult({ connections: makeConnections() }, { tab: 'connections' });
+    });
+
+    render(
+      <App
+        testBridge={makeBridge({ callServerTool })}
+        initialState={{
+          active_tab: 'overview',
+          data_mode: 'live',
+          plugin_update: makeUpdateStatus({
+            current_version: '1.0.0',
+            running_version: '1.0.0',
+            auto_check_updates: true,
+            should_auto_check: true,
+          }),
+        }}
+      />,
+    );
+
+    expect(screen.queryByTestId('header-update-badge')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('app_check_plugin_updates', { force: false });
+      expect(screen.getByTestId('header-update-badge')).toHaveTextContent('v1.3.0 available');
+    });
+  });
+
+  it('App renders Restart header pill when pending_restart_version is set and normalizes leading v / whitespace', () => {
+    const { rerender } = render(
+      <App
+        testBridge={makeBridge()}
+        initialState={{
+          active_tab: 'overview',
+          data_mode: 'live',
+          plugin_update: makeUpdateStatus({
+            current_version: '1.2.0',
+            running_version: '1.0.0',
+            pending_restart_version: 'v1.2.0 (abc1234)',
+          }),
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId('header-version-badge')).toHaveTextContent('v1.0.0');
+    expect(screen.getByTestId('header-update-badge')).toHaveTextContent('Restart for v1.2.0 (abc1234)');
+
+    rerender(
+      <App
+        key="blank-pending"
+        testBridge={makeBridge()}
+        initialState={{
+          active_tab: 'overview',
+          data_mode: 'live',
+          plugin_update: makeUpdateStatus({
+            current_version: '1.0.0',
+            running_version: '1.0.0',
+            pending_restart_version: '   ',
+            update_available: false,
+          }),
+        }}
+      />,
+    );
+    expect(screen.queryByTestId('header-update-badge')).not.toBeInTheDocument();
+  });
+
+  it('App does not run background GitHub update check in Demo Mode even if should_auto_check is true', async () => {
+    const callServerTool = vi.fn(async () => ({ status: 'ok' }));
+    render(
+      <App
+        testBridge={makeBridge({ callServerTool })}
+        initialState={{
+          active_tab: 'overview',
+          data_mode: 'demo',
+          plugin_update: makeUpdateStatus({
+            current_version: '1.0.0',
+            running_version: '1.0.0',
+            auto_check_updates: true,
+            should_auto_check: true,
+          }),
+        }}
+      />,
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(callServerTool).not.toHaveBeenCalledWith('app_check_plugin_updates', expect.anything());
   });
 
   it('surfaces assertive error alerts, locks controls in demo/syncPending/disconnected states, and drops late mode-switch responses', async () => {

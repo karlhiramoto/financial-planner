@@ -10,6 +10,7 @@ with `tools/sync.py` and `tools/backup.py` lives in `connections_payload.py` and
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from datetime import date
@@ -19,6 +20,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 from pydantic import StrictBool
 
+from .. import __version__ as PACKAGE_VERSION
 from ..connectors.asset_classification import (
     validate_investment_category_label,
 )
@@ -68,6 +70,7 @@ from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from ..tool_args import parse_strict_bool as _parse_strict_bool
 from ..tool_args import resolve_spending_window as _resolve_spending_window
+from ..updater import get_cached_update_status
 from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES
 from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE
@@ -84,6 +87,20 @@ def register(ctx: ToolContext) -> None:
     register_app_tools = ctx.register_app_tools
     _build_connections_payload = ctx.build_connections_payload
     registered_app_tools = ctx.registered_app_tools
+
+    def _read_local_plugin_update() -> dict[str, Any] | None:
+        """Read strictly local, zero-network plugin version & cached update status."""
+        try:
+            status: dict[str, Any] | None = get_cached_update_status(
+                runtime.data_dir,
+                auto_check_updates=runtime.live_profile.auto_check_updates,
+            )
+            if runtime.demo and status is not None:
+                status["should_auto_check"] = False
+            return status
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).warning("Could not read cached plugin update status: %s", exc)
+            return None
 
     # ── Model + App Tools (Phase 1) ───────────────────────────────────────
 
@@ -121,6 +138,8 @@ def register(ctx: ToolContext) -> None:
             "currency": active_ccy,
             "data_mode": "demo" if runtime.demo else "live",
             "server_api_version": SERVER_API_VERSION,
+            "plugin_version": PACKAGE_VERSION,
+            "plugin_update": conns.get("plugin_update"),
             "net_worth": nw,
             "rebalancing": rebal,
             "connections": conns,
@@ -313,6 +332,7 @@ def register(ctx: ToolContext) -> None:
             "currency": active_ccy,
             "data_mode": "demo" if runtime.demo else "live",
             "server_api_version": SERVER_API_VERSION,
+            "plugin_version": PACKAGE_VERSION,
             "server_app_tools": sorted(registered_app_tools),
             "profile": runtime.profile.model_dump(mode="json"),
         }
@@ -545,12 +565,16 @@ def register(ctx: ToolContext) -> None:
                 fx_stress_pct=fx_stress_pct,
             )
         elif tab == "connections":
-            base_info["connections"] = _build_connections_payload(include_ui_config=True)
+            conns = _build_connections_payload(include_ui_config=True)
+            base_info["connections"] = conns
+            base_info["plugin_update"] = conns.get("plugin_update")
         else:
             base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
             base_info["properties"] = runtime.repo.list_properties_with_mortgages()
             base_info["benchmarks_available"] = ["^GSPC", "^NDX", "VT", "VGK", "AGG"]
             base_info["tax_lots_count"] = len(runtime.repo.list_open_tax_lots())
+        if "plugin_update" not in base_info:
+            base_info["plugin_update"] = _read_local_plugin_update()
         return base_info
 
     @_app_tool("app_save_profile_settings")

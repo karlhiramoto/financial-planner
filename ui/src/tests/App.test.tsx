@@ -3771,4 +3771,53 @@ describe('Financial Planner MCP App', () => {
       });
     });
   });
+
+  it('renders header version chip from bundled version and respects server plugin_version override', () => {
+    const { rerender } = render(
+      <App
+        testBridge={{
+          canMessage: true,
+          canUpdateContext: true,
+          canOpenLinks: true,
+          callServerTool: vi.fn(async () => ({})),
+          sendMessage: vi.fn(async () => {}),
+          updateModelContext: vi.fn(async () => {}),
+          openLink: vi.fn(async () => {}),
+        }}
+        initialState={{
+          active_tab: 'overview',
+          net_worth: SAMPLE_NW,
+        }}
+      />,
+    );
+
+    const badge = screen.getByTestId('header-version-badge');
+    expect(badge).toHaveTextContent(/^v\d+\.\d+\.\d+$/);
+    expect(badge).toHaveAttribute('title', `Financial Planner ${badge.textContent}`);
+    expect(screen.queryByTestId('header-update-badge')).not.toBeInTheDocument();
+
+    rerender(
+      <App
+        key="server-ver"
+        testBridge={{
+          canMessage: true,
+          canUpdateContext: true,
+          canOpenLinks: true,
+          callServerTool: vi.fn(async () => ({})),
+          sendMessage: vi.fn(async () => {}),
+          updateModelContext: vi.fn(async () => {}),
+          openLink: vi.fn(async () => {}),
+        }}
+        initialState={{
+          active_tab: 'overview',
+          plugin_version: 'v2.3.4',
+          net_worth: SAMPLE_NW,
+        }}
+      />,
+    );
+
+    const serverBadge = screen.getByTestId('header-version-badge');
+    expect(serverBadge).toHaveTextContent('v2.3.4');
+    expect(serverBadge).toHaveAttribute('title', 'Financial Planner v2.3.4');
+  });
 });

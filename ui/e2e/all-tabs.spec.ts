@@ -39,6 +39,8 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const pushMount = await mountDashboard(page, { launch: 'push', surface: 'aux_pane', theme: 'light' });
     await assertTabHealthy(pushMount.frame, 'overview');
     await expect(pushMount.frame.getByText('Read-Only', { exact: true })).toBeVisible();
+    await expect(pushMount.frame.getByTestId('header-version-badge')).toHaveText(/^v\d+\.\d+\.\d+$/);
+    await expect(pushMount.frame.getByTestId('header-update-badge')).toHaveCount(0);
     await expect(pushMount.frame.getByText('Demo Mode (Isolated)', { exact: true })).toBeVisible();
     await expect(pushMount.frame.locator('#fp-panel-overview')).toContainText('$1,833,488');
 
@@ -50,6 +52,8 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     const pullMount = await mountDashboard(page, { launch: 'pull', surface: 'aux_pane', theme: 'light' });
     await assertTabHealthy(pullMount.frame, 'overview');
     await expect(pullMount.frame.getByText('Read-Only', { exact: true })).toBeVisible();
+    await expect(pullMount.frame.getByTestId('header-version-badge')).toHaveText(/^v\d+\.\d+\.\d+$/);
+    await expect(pullMount.frame.getByTestId('header-update-badge')).toHaveCount(0);
     await expect(pullMount.frame.getByText('Demo Mode (Isolated)', { exact: true })).toBeVisible();
     await expect(pullMount.frame.locator('#fp-panel-overview')).toContainText('$1,833,488');
 

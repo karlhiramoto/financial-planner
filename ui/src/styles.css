@@ -96,6 +96,7 @@ textarea:focus-visible {
 
 .fp-brand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-weight: 700;
@@ -118,6 +119,22 @@ textarea:focus-visible {
 .fp-badge--readonly {
   color: var(--fp-accent-strong);
   border-color: var(--fp-accent);
+}
+
+.fp-badge--version {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fp-badge--action {
+  cursor: pointer;
+  font-family: inherit;
+  line-height: inherit;
+  white-space: nowrap;
+}
+
+.fp-badge--action:hover {
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .fp-badge--warn {
