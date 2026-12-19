@@ -214,7 +214,7 @@ Remove-Item install_plugin.py
 
 *(Every published GitHub Release also lists `install_plugin.py` in `SHA256SUMS.txt`. On macOS/Linux, ensure `python` — not just `python3` — is on `PATH` for Antigravity's `PreToolUse` safety hook, e.g., `python-is-python3` on Debian/Ubuntu or a `python -> python3` symlink on macOS.)*
 
-**After installing:** reload/restart Google Antigravity (or toggle the plugin on under **Customizations → Plugins**), then open **Financial Planner** from the side-pane `+` menu or left sidebar and click **Load Isolated Demo Data** to explore. Future updates are **one click** in **Connections → Plugin Version & Updates** (with an optional 24h auto-check toggle; server startup stays zero-network by default).
+**After installing:** reload/restart Google Antigravity (or toggle the plugin on under **Customizations → Plugins**), then open **Financial Planner** from the side-pane `+` menu or left sidebar and click **Load Isolated Demo Data** to explore. Future updates are **one click** in **Connections → Plugin Version & Updates** (with automatic 24h GitHub Releases checks in Live Mode that can be toggled off anytime; server startup and Demo Mode stay zero-network).
 
 ### Option B: Clone &amp; Build Locally (Contributors / Custom Builds)
 

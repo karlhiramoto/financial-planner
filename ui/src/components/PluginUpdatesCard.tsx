@@ -540,7 +540,7 @@ export const PluginUpdatesCard: React.FC<Props> = ({
             onChange={(e) => void handleToggleAutoCheck(e.target.checked)}
           />
           <span>
-            Automatically check for updates every 24h (opt-in; server startup stays zero-network)
+            Automatically check for updates every 24h (server startup stays zero-network)
           </span>
         </label>
       </div>

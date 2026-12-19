@@ -100,6 +100,8 @@ interface AppProps {
     active_tab?: TabId;
     currency?: CurrencyCode;
     data_mode?: 'demo' | 'live';
+    plugin_version?: string;
+    plugin_update?: PluginUpdateStatus | null;
     net_worth?: NetWorthSummary;
     accounts_overview?: AccountsOverviewReport;
     rebalancing?: RebalancingPlan;
@@ -128,6 +130,10 @@ const TABS: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
   { id: 'real_estate', label: TAB_LABELS.real_estate, icon: <Building2 size={13} aria-hidden="true" /> },
   { id: 'planning', label: TAB_LABELS.planning, icon: <Compass size={13} aria-hidden="true" /> },
 ];
+
+function normalizeVersionLabel(v: string | null | undefined): string {
+  return typeof v === 'string' ? v.trim().replace(/^v/i, '') : '';
+}
 
 function formatClockTime(d: Date): string {
   const hh = String(d.getHours()).padStart(2, '0');
@@ -167,6 +173,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [activeTab, setActiveTab] = useState<TabId>(initialState?.active_tab || 'overview');
   const [currency, setCurrency] = useState<CurrencyCode>(initialState?.currency || 'USD');
   const [dataMode, setDataMode] = useState<'demo' | 'live'>(initialState?.data_mode || 'live');
+  const [serverPluginVersion, setServerPluginVersion] = useState<string | null>(
+    initialState?.plugin_version?.trim() || null,
+  );
+  const [pluginUpdate, setPluginUpdate] = useState<PluginUpdateStatus | null>(
+    initialState?.plugin_update ?? initialState?.connections?.plugin_update ?? null,
+  );
   const [netWorth, setNetWorth] = useState<NetWorthSummary | null>(initialState?.net_worth || null);
   const [accountsOverview, setAccountsOverview] = useState<AccountsOverviewReport | null>(
     initialState?.accounts_overview || null,
@@ -624,6 +636,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }
         setDataMode(data.data_mode);
       }
+      if (typeof data.plugin_version === 'string' && data.plugin_version.trim()) {
+        setServerPluginVersion(data.plugin_version.trim());
+      }
+      if (isPlainObject(data.plugin_update)) {
+        setPluginUpdate(data.plugin_update as unknown as PluginUpdateStatus);
+      }
       if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
       if (isPlainObject(data.accounts_overview)) {
         const acctOv = data.accounts_overview as unknown as AccountsOverviewReport;
@@ -654,6 +672,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         const conn = data.connections as unknown as ConnectionsPayload;
         connectionsRef.current = conn;
         setConnections(conn);
+        if (!isPlainObject(data.plugin_update) && isPlainObject(conn.plugin_update)) {
+          setPluginUpdate(conn.plugin_update);
+        }
       }
       if (isPlainObject(data.analyst)) {
         const perf = data.analyst as unknown as PortfolioPerformance;
@@ -857,7 +878,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     if (testBridge) return;
     let disposed = false;
     let emptyToolResultBeforeConnect = false;
-    const mcpApp = new McpApp({ name: 'Financial Planner', version: '0.1.0' }, {});
+    const mcpApp = new McpApp({ name: 'Financial Planner', version: __APP_VERSION__ }, {});
     appRef.current = mcpApp;
 
     // Register handlers BEFORE connecting so no host notifications are missed.
@@ -1509,6 +1530,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const autoUpdateCheckedRef = useRef(false);
 
+  const effectivePluginUpdate = pluginUpdate ?? connections?.plugin_update ?? null;
+
   useEffect(() => {
     if (
       autoUpdateCheckedRef.current ||
@@ -1516,7 +1539,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       !canCallServerTools ||
       modeSwitching ||
       dataMode !== 'live' ||
-      !connections?.plugin_update?.should_auto_check
+      !effectivePluginUpdate?.should_auto_check
     ) {
       return;
     }
@@ -1537,11 +1560,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           return;
         }
         const nextStatus = res.plugin_update as unknown as PluginUpdateStatus;
+        setPluginUpdate(nextStatus);
         setConnections((prev) => (prev ? { ...prev, plugin_update: nextStatus } : prev));
       })
       .catch(() => {
         settled = true;
-        // Silent offline fallback for opt-in background update checks.
+        // Silent offline fallback for background update checks.
       });
     return () => {
       cancelled = true;
@@ -1549,23 +1573,34 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         autoUpdateCheckedRef.current = false;
       }
     };
-  }, [bridge, canCallServerTools, connected, connections?.plugin_update?.should_auto_check, dataMode, modeSwitching]);
+  }, [bridge, canCallServerTools, connected, effectivePluginUpdate?.should_auto_check, dataMode, modeSwitching]);
 
   const handlePluginUpdateChange = useCallback((next: PluginUpdateStatus) => {
+    setPluginUpdate(next);
     setConnections((prev) => (prev ? { ...prev, plugin_update: next } : prev));
     if (dataModeRef.current === 'live') {
       setProfile((prev) => (prev ? { ...prev, auto_check_updates: next.auto_check_updates } : prev));
     }
   }, []);
 
-  const hasPluginUpdateBadge = Boolean(
-    connections?.plugin_update?.update_available || connections?.plugin_update?.pending_restart_version,
-  );
-  const pluginUpdateBadgeLabel = connections?.plugin_update?.pending_restart_version
-    ? `Plugin v${connections.plugin_update.pending_restart_version} installed; restart required`
-    : connections?.plugin_update?.latest_version
-      ? `Plugin update v${connections.plugin_update.latest_version} available`
+  const pendingRestartVersion = normalizeVersionLabel(effectivePluginUpdate?.pending_restart_version);
+  const latestVersion = normalizeVersionLabel(effectivePluginUpdate?.latest_version);
+  const hasPluginUpdateBadge = Boolean(effectivePluginUpdate?.update_available || pendingRestartVersion);
+  const pluginUpdateBadgeLabel = pendingRestartVersion
+    ? `Plugin v${pendingRestartVersion} installed; restart required`
+    : latestVersion
+      ? `Plugin update v${latestVersion} available`
       : 'Plugin update available';
+  const displayVersion = normalizeVersionLabel(
+    effectivePluginUpdate?.running_version?.trim() ||
+      serverPluginVersion?.trim() ||
+      (typeof __APP_VERSION__ === 'string' ? __APP_VERSION__.trim() : ''),
+  );
+  const versionTooltip = pendingRestartVersion
+    ? `Financial Planner v${displayVersion} (v${pendingRestartVersion} installed — restart required)`
+    : effectivePluginUpdate?.update_available && latestVersion
+      ? `Financial Planner v${displayVersion} (v${latestVersion} available on GitHub)`
+      : `Financial Planner v${displayVersion}`;
 
   const activeTabHasData =
     (activeTab === 'overview' && Boolean(netWorth)) ||
@@ -1605,6 +1640,31 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           <span className="fp-badge fp-badge--readonly">
             <ShieldCheck size={12} aria-hidden="true" /> Read-Only
           </span>
+          {displayVersion && (
+            <span
+              className="fp-badge fp-badge--version"
+              data-testid="header-version-badge"
+              title={versionTooltip}
+            >
+              v{displayVersion}
+            </span>
+          )}
+          {dataMode === 'live' && hasPluginUpdateBadge && (
+            <button
+              type="button"
+              className="fp-badge fp-badge--warn fp-badge--action"
+              data-testid="header-update-badge"
+              title={`${pluginUpdateBadgeLabel} — click to open Connections`}
+              aria-label={`${pluginUpdateBadgeLabel}. Open Connections tab`}
+              onClick={() => void handleSelectTab('connections')}
+            >
+              {pendingRestartVersion
+                ? `Restart for v${pendingRestartVersion}`
+                : latestVersion
+                  ? `v${latestVersion} available`
+                  : 'Update available'}
+            </button>
+          )}
           {dataMode === 'demo' && <span className="fp-badge fp-badge--warn">Demo Mode (Isolated)</span>}
         </div>
         <div className="fp-header-actions">

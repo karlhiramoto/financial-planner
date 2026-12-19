@@ -19,6 +19,8 @@ from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 from pydantic import StrictBool
 
+from .. import __version__ as PACKAGE_VERSION
+from ..connections_payload import read_local_plugin_update
 from ..connectors.asset_classification import (
     validate_investment_category_label,
 )
@@ -121,6 +123,8 @@ def register(ctx: ToolContext) -> None:
             "currency": active_ccy,
             "data_mode": "demo" if runtime.demo else "live",
             "server_api_version": SERVER_API_VERSION,
+            "plugin_version": PACKAGE_VERSION,
+            "plugin_update": conns.get("plugin_update"),
             "net_worth": nw,
             "rebalancing": rebal,
             "connections": conns,
@@ -313,6 +317,7 @@ def register(ctx: ToolContext) -> None:
             "currency": active_ccy,
             "data_mode": "demo" if runtime.demo else "live",
             "server_api_version": SERVER_API_VERSION,
+            "plugin_version": PACKAGE_VERSION,
             "server_app_tools": sorted(registered_app_tools),
             "profile": runtime.profile.model_dump(mode="json"),
         }
@@ -545,12 +550,16 @@ def register(ctx: ToolContext) -> None:
                 fx_stress_pct=fx_stress_pct,
             )
         elif tab == "connections":
-            base_info["connections"] = _build_connections_payload(include_ui_config=True)
+            conns = _build_connections_payload(include_ui_config=True)
+            base_info["connections"] = conns
+            base_info["plugin_update"] = conns.get("plugin_update")
         else:
             base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
             base_info["properties"] = runtime.repo.list_properties_with_mortgages()
             base_info["benchmarks_available"] = ["^GSPC", "^NDX", "VT", "VGK", "AGG"]
             base_info["tax_lots_count"] = len(runtime.repo.list_open_tax_lots())
+        if "plugin_update" not in base_info:
+            base_info["plugin_update"] = read_local_plugin_update(runtime)
         return base_info
 
     @_app_tool("app_save_profile_settings")
