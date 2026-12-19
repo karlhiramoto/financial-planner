@@ -100,6 +100,7 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() ->
     assert "--locked" in antigravity_args
     assert antigravity_env["PYTHONUTF8"] == "1"
     assert antigravity_env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert antigravity_env["UV_COMPILE_BYTECODE"] == "1"
     assert antigravity_env["UV_PROJECT_ENVIRONMENT"] == "${PLUGIN_DATA}/venv"
 
     claude = _load(CLAUDE_DIR / "plugin.json")

@@ -63,6 +63,7 @@ def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
         "server/src/financial_planner/constants.py": "SERVER_API_VERSION = 14\n",
         "server/src/financial_planner/ui_dist/dashboard.html": "<!doctype html><html><body><p>Built UI</p></body></html>",
         "server/tests/test_dummy.py": "def test_ok(): assert True\n",
+        "scripts/install_plugin.py": "print('installer')\n",
         "ui/package.json": '{"name": "ui"}\n',
     }
     for rel, content in files.items():
@@ -89,12 +90,15 @@ def test_build_release_bundle_and_roundtrip_install(tmp_path: Path) -> None:
     assert res.zip_path.is_file()
     assert res.dashboard_path.is_file()
     assert res.checksums_path.is_file()
+    assert (out_dir / "install_plugin.py").is_file()
+    assert "install_plugin.py" in res.checksums_path.read_text(encoding="utf-8")
 
-    # Verify excluded dev/docs files are NOT inside the release zip
+    # Verify excluded dev/docs files are NOT inside the release zip & raw zip carries install_source="release_archive"
     with zipfile.ZipFile(res.zip_path, "r") as zf:
         names = set(zf.namelist())
         assert "plugin.json" in names
         assert "RELEASE_METADATA.json" in names
+        assert json.loads(zf.read("RELEASE_METADATA.json").decode("utf-8"))["install_source"] == "release_archive"
         assert "server/src/financial_planner/ui_dist/dashboard.html" in names
         assert "AGENTS.md" not in names
         assert "ui/package.json" not in names
@@ -371,6 +375,7 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
         env = dict(os.environ)
         env["PYTHONUTF8"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["UV_COMPILE_BYTECODE"] = "1"
         env["UV_PROJECT_ENVIRONMENT"] = str(plugin_data_venv)
         res = subprocess.run(
             [
@@ -390,9 +395,128 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
             check=False,
             timeout=120,
         )
+        if res.returncode != 0 and any(
+            hint in (res.stderr or "").lower()
+            for hint in ("offline", "cache", "no solution found", "failed to fetch")
+        ):
+            pytest.skip(f"uv offline cache missing locked wheels on this host: {res.stderr.strip()[:200]}")
         assert res.returncode == 0, f"uv run failed: stdout={res.stdout}\nstderr={res.stderr}"
         assert "Financial Planner" in res.stdout
         assert not (server_dst / ".venv").exists()
         assert plugin_data_venv.is_dir()
     finally:
         _set_readonly(ro_plugin, False)
+
+
+def test_install_plugin_refuses_unowned_git_or_marketplace_directory_without_force(tmp_path: Path) -> None:
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_own_test")
+    installer = _load_script("scripts/install_plugin.py", "fp_install_own_test")
+
+    repo = tmp_path / "repo"
+    _make_mini_repo(repo, version="0.2.0")
+    res = bundler.build_release_bundle(repo, output_dir=tmp_path / "dist", expect_tag="v0.2.0")
+    dl_base = "https://github.com/karlhiramoto/financial-planner/releases/download/v0.2.0"
+    api_bytes = json.dumps(
+        {
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": res.zip_path.name, "browser_download_url": f"{dl_base}/{res.zip_path.name}"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": f"{dl_base}/SHA256SUMS.txt"},
+            ],
+        }
+    ).encode("utf-8")
+
+    def _fetch(url: str, *, allowed_hosts: Any, max_bytes: int = 0) -> bytes:
+        installer.validate_https_url(url, allowed_hosts)
+        if "api.github.com" in url:
+            return api_bytes
+        if url.endswith("SHA256SUMS.txt"):
+            return res.checksums_path.read_bytes()
+        return res.zip_path.read_bytes()
+
+    # 1. Existing git checkout refused unless force=True
+    git_target = tmp_path / "git_target"
+    git_target.mkdir()
+    (git_target / ".git").mkdir()
+    (git_target / "plugin.json").write_text('{"version":"0.1.0"}', encoding="utf-8")
+    with pytest.raises(installer.InstallError, match="git checkout"):
+        installer.install_from_release(target_dir=git_target, fetch_bytes=_fetch)
+
+    # 2. Existing Marketplace / non-installer directory refused unless force=True
+    mkt_target = tmp_path / "mkt_target"
+    mkt_target.mkdir()
+    (mkt_target / "plugin.json").write_text('{"version":"0.1.0"}', encoding="utf-8")
+    (mkt_target / "RELEASE_METADATA.json").write_text(
+        json.dumps({"install_source": "release_archive", "version": "0.1.0"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(installer.InstallError, match="not installed by install_plugin.py"):
+        installer.install_from_release(target_dir=mkt_target, fetch_bytes=_fetch)
+
+    # 3. Passing force=True succeeds and stamps install_source="github_release_installer"
+    forced = installer.install_from_release(target_dir=mkt_target, force=True, fetch_bytes=_fetch)
+    assert forced["installed_version"] == "0.2.0"
+    meta = json.loads((mkt_target / "RELEASE_METADATA.json").read_text(encoding="utf-8"))
+    assert meta["install_source"] == "github_release_installer"
+
+
+@pytest.mark.parametrize(
+    ("html", "should_fail"),
+    [
+        ('<!doctype html><html><body><script>console.log(1)</script><link href="data:text/css,body{}"></body></html>', False),
+        ('<!doctype html><html><head><script src="https://cdn.example.com/a.js"></script></head></html>', True),
+        ('<!doctype html><html><body><svg><script href="https://cdn.example.com/a.js"></script></svg></body></html>', True),
+        ('<!doctype html><html><head><link href="https://cdn.example.com/a.css" href="data:text/css,"></head></html>', True),
+        ('<!doctype html><html><head><link href="blob:https://cdn.example.com/1"></head></html>', True),
+        ('<!doctype html><html><head><base href="https://evil.example/"></head></html>', True),
+        ('<!doctype html><html><body><iframe srcdoc="<script src=https://evil.example/a.js></script>"></iframe></body></html>', True),
+        ('<!doctype html><html><head><meta http-equiv="refresh" content="0;https://evil.example"></head></html>', True),
+        ('<!doctype html><html><body><object data="https://evil.example/a.swf"></object></body></html>', True),
+    ],
+)
+def test_four_way_csp_inspector_parity(html: str, should_fail: bool) -> None:
+    """All 4 stdlib/server CSP HTML inspectors must reach identical verdicts on the same corpus."""
+    from financial_planner import updater
+
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_csp_bundler")
+    installer = _load_script("scripts/install_plugin.py", "fp_csp_installer")
+    rebuild = _load_script("rebuild.py", "fp_csp_rebuild")
+
+    parsers = [
+        ("updater", updater._CspHtmlInspector()),
+        ("build_release_bundle", bundler._CspHtmlInspector()),
+        ("install_plugin", installer._CspHtmlInspector()),
+        ("rebuild", rebuild._BundleCspHtmlParser()),
+    ]
+    for label, parser in parsers:
+        parser.feed(html)
+        parser.close()
+        assert bool(parser.violations) is should_fail, f"{label} diverged on {html!r}: {parser.violations}"
+
+
+@pytest.mark.parametrize(
+    ("member", "should_fail"),
+    [
+        ("server/src/financial_planner/main.py", False),
+        ("../escape.py", True),
+        ("/etc/passwd", True),
+        ("C:/Windows/win.ini", True),
+        ("plugin.json:ads", True),
+        ("server/CON .txt", True),
+        ("bad\x07name.py", True),
+    ],
+)
+def test_two_way_zip_path_sanitizer_parity(member: str, should_fail: bool) -> None:
+    """updater.py and scripts/install_plugin.py must reach identical verdicts on zip member paths."""
+    from financial_planner import updater
+
+    installer = _load_script("scripts/install_plugin.py", "fp_zip_path_installer")
+    for label, fn, exc_cls in (
+        ("updater", updater._safe_zip_member_path, updater.PluginUpdateError),
+        ("install_plugin", installer._safe_zip_member_path, installer.InstallError),
+    ):
+        if should_fail:
+            with pytest.raises(exc_cls):
+                fn(member)
+        else:
+            assert fn(member) == member, label

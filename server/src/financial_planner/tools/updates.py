@@ -112,6 +112,8 @@ def register(ctx: ToolContext) -> None:
                 )
             except PluginUpdateError as exc:
                 raise ValueError(str(exc)) from exc
+            if result.get("restart_required"):
+                runtime.mark_restart_required(str(result.get("new_version") or "updated"))
 
         updated_status = get_cached_update_status(
             runtime.data_dir,
@@ -163,6 +165,8 @@ def register(ctx: ToolContext) -> None:
                 )
             except PluginUpdateError as exc:
                 raise ValueError(str(exc)) from exc
+            if result.get("restart_required"):
+                runtime.mark_restart_required(str(result.get("new_version") or "updated"))
 
         updated_status = get_cached_update_status(
             runtime.data_dir,

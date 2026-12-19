@@ -43,6 +43,7 @@ import urllib.request
 import zipfile
 import zlib
 from collections.abc import Callable
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ GITHUB_REPO_OWNER = "karlhiramoto"
 GITHUB_REPO_NAME = "financial-planner"
 GITHUB_API_BASE = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
 PLUGIN_DIR_NAME = "financial-planner"
+INSTALL_SOURCE_RELEASE_INSTALLER = "github_release_installer"
 
 ALLOWED_API_HOSTS: frozenset[str] = frozenset({"api.github.com"})
 ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
@@ -341,8 +343,10 @@ def _extract_plugin_zip_stream(zf: zipfile.ZipFile, staging_root: Path, *, expec
 
     try:
         manifest = json.loads((staging_root / "plugin.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise InstallError("Staged plugin.json is invalid JSON.") from exc
+    if not isinstance(manifest, dict):
+        raise InstallError("Staged plugin.json must be a JSON object.")
     staged_ver = str(manifest.get("version") or "").strip()
     expected_clean = expected_version.removeprefix("v")
     if staged_ver != expected_clean:
@@ -428,17 +432,63 @@ def _confined_target_path(base_root: Path, rel_posix: str) -> Path:
     return resolved
 
 
+def _stamp_installer_metadata(staging_dir: Path) -> None:
+    """Stamp `install_source = 'github_release_installer'` into staged RELEASE_METADATA.json."""
+    meta_path = staging_dir / "RELEASE_METADATA.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise InstallError("Staged RELEASE_METADATA.json is invalid JSON.") from exc
+    if not isinstance(meta, dict):
+        raise InstallError("Staged RELEASE_METADATA.json must be a JSON object.")
+    meta["install_source"] = INSTALL_SOURCE_RELEASE_INSTALLER
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+
+def _assert_target_dir_ownership(target_dir: Path, *, force: bool) -> None:
+    """Refuse overwriting an existing git checkout or non-installer/Marketplace directory unless --force."""
+    if force or not target_dir.exists():
+        return
+    try:
+        entries = list(target_dir.iterdir())
+    except OSError as exc:
+        raise InstallError(f"Could not inspect target directory '{target_dir}': {exc.__class__.__name__}") from exc
+    if not entries:
+        return
+    if (target_dir / ".git").exists():
+        raise InstallError(
+            f"Target directory '{target_dir}' is a git checkout. "
+            "Use `python rebuild.py --pull` to update git clones, or pass `--force` to overwrite."
+        )
+    meta_path = target_dir / "RELEASE_METADATA.json"
+    if meta_path.is_file() and not meta_path.is_symlink():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("install_source") == INSTALL_SOURCE_RELEASE_INSTALLER:
+                return
+        except (OSError, ValueError):
+            pass
+    raise InstallError(
+        f"Target directory '{target_dir}' already exists and was not installed by install_plugin.py "
+        "(it may be an Antigravity Marketplace or manual install). Pass `--force` to overwrite."
+    )
+
+
 def sync_staged_tree_into_target(
     staging_dir: Path,
     target_dir: Path,
     *,
     rollback_dir: Path,
+    failed_rollback_parent: Path | None = None,
 ) -> tuple[str | None, list[str]]:
     """Apply staged release into target_dir using Windows-safe in-place atomic file replacement."""
     target_dir.mkdir(parents=True, exist_ok=True)
     resolved_target = target_dir.resolve()
     resolved_rollback = rollback_dir.resolve()
     resolved_rollback.mkdir(parents=True, exist_ok=True)
+    _stamp_installer_metadata(staging_dir)
 
     prev_version: str | None = None
     old_managed: set[str] = set()
@@ -457,13 +507,13 @@ def sync_staged_tree_into_target(
                             old_managed.add(_safe_zip_member_path(raw_entry))
                         except InstallError:
                             continue
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             pass
     elif (resolved_target / "plugin.json").is_file():
         try:
             old_manifest = json.loads((resolved_target / "plugin.json").read_text(encoding="utf-8"))
-            prev_version = str(old_manifest.get("version") or "").strip() or None
-        except (OSError, json.JSONDecodeError):
+            prev_version = str(old_manifest.get("version") or "").strip() or None if isinstance(old_manifest, dict) else None
+        except (OSError, ValueError):
             pass
 
     staged_files = sorted(
@@ -543,8 +593,23 @@ def sync_staged_tree_into_target(
             except Exception as rb_exc:  # noqa: BLE001
                 rollback_errors.append(f"restore {rel}: {rb_exc.__class__.__name__}")
         if rollback_errors:
+            preserved_note = ""
+            if failed_rollback_parent is not None and resolved_rollback.is_dir():
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                try:
+                    preserved_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix=f"financial-planner-failed-rollback-{ts}-",
+                            dir=str(failed_rollback_parent),
+                        )
+                    )
+                    shutil.copytree(resolved_rollback, preserved_dir, dirs_exist_ok=True)
+                    preserved_note = f" Original file backups preserved at: {preserved_dir}"
+                except (OSError, shutil.Error):
+                    preserved_note = " Could not preserve rollback backup directory."
             raise InstallError(
-                f"Installation failed ({exc}) and rollback encountered errors: {'; '.join(rollback_errors)}"
+                f"Installation failed ({exc}) and rollback encountered errors: "
+                f"{'; '.join(rollback_errors)}.{preserved_note}"
             ) from exc
         raise
 
@@ -594,7 +659,7 @@ def _check_plugins_json_collision(target_dir: Path, plugins_json_path: Path | No
         return None
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, list):
@@ -625,6 +690,7 @@ def install_from_release(
     version: str | None = None,
     check_only: bool = False,
     dry_run: bool = False,
+    force: bool = False,
     fetch_bytes: Callable[..., bytes] = default_fetch_bytes,
     plugins_json_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -640,8 +706,9 @@ def install_from_release(
     manifest_path = target_dir / "plugin.json"
     if manifest_path.is_file():
         try:
-            installed_ver = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("version") or "").strip() or None
-        except (OSError, json.JSONDecodeError):
+            loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            installed_ver = str(loaded_manifest.get("version") or "").strip() or None if isinstance(loaded_manifest, dict) else None
+        except (OSError, ValueError):
             installed_ver = None
 
     zip_name = f"financial-planner-{tag}-plugin.zip"
@@ -659,6 +726,8 @@ def install_from_release(
             "zip_url": zip_url,
             "collision_warning": collision_warning,
         }
+
+    _assert_target_dir_ownership(target_dir, force=force)
 
     sums_bytes = fetch_bytes(sums_url, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS, max_bytes=256 * 1024)
     try:
@@ -683,7 +752,12 @@ def install_from_release(
         rollback_dir = tmp_root / "rollback"
         extract_and_verify_plugin_zip(zip_bytes, staging_dir, expected_version=target_ver)
         try:
-            prev_ver, files = sync_staged_tree_into_target(staging_dir, target_dir, rollback_dir=rollback_dir)
+            prev_ver, files = sync_staged_tree_into_target(
+                staging_dir,
+                target_dir,
+                rollback_dir=rollback_dir,
+                failed_rollback_parent=Path(tempfile.gettempdir()),
+            )
         except InstallError:
             raise
         except OSError as exc:
@@ -727,6 +801,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Resolve release assets and print what would be installed without writing.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overwriting an existing non-installer or git directory at --target-dir.",
+    )
     args = parser.parse_args(argv)
 
     if not shutil.which("uv"):
@@ -745,6 +824,7 @@ def main(argv: list[str] | None = None) -> int:
             version=args.version,
             check_only=args.check_only,
             dry_run=args.dry_run,
+            force=args.force,
         )
     except InstallError as exc:
         sys.stderr.write(f"[ERROR] {exc}\n")

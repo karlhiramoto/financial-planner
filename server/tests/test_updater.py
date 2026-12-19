@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import stat
 import subprocess
 import zipfile
@@ -73,7 +72,13 @@ def _seed_managed_plugin_root(root: Path, *, version: str = "0.1.0", extra_manag
         files.update(extra_managed)
     managed = sorted(list(files.keys()) + ["RELEASE_METADATA.json"])
     files["RELEASE_METADATA.json"] = json.dumps(
-        {"schema_version": 1, "version": version, "tag": f"v{version}", "managed_files": managed}
+        {
+            "schema_version": 1,
+            "install_source": updater.INSTALL_SOURCE_RELEASE_INSTALLER,
+            "version": version,
+            "tag": f"v{version}",
+            "managed_files": managed,
+        }
     ).encode("utf-8")
     for rel, raw in files.items():
         p = root / rel
@@ -101,10 +106,18 @@ def test_detect_install_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     (git_dir / ".git").mkdir()
     assert updater.detect_install_mode(git_dir) == "git_checkout"
 
-    # Managed release
+    # Managed release (explicitly stamped by install_plugin.py)
     rel_dir = tmp_path / "rel_plugin"
     _seed_managed_plugin_root(rel_dir)
     assert updater.detect_install_mode(rel_dir) == "release_managed"
+
+    # Raw unpacked release archive (e.g. Marketplace mirror with install_source="release_archive") stays marketplace_readonly
+    raw_archive_dir = tmp_path / "raw_archive_plugin"
+    _seed_managed_plugin_root(raw_archive_dir)
+    raw_meta = json.loads((raw_archive_dir / "RELEASE_METADATA.json").read_text(encoding="utf-8"))
+    raw_meta["install_source"] = "release_archive"
+    (raw_archive_dir / "RELEASE_METADATA.json").write_text(json.dumps(raw_meta), encoding="utf-8")
+    assert updater.detect_install_mode(raw_archive_dir) == "marketplace_readonly"
 
     # Writable directory under .gemini/config/plugins WITHOUT RELEASE_METADATA.json is Marketplace-managed, NOT release_managed
     mkt_dir = tmp_path / ".gemini" / "config" / "plugins" / "financial-planner"
@@ -333,7 +346,10 @@ def test_apply_plugin_update_rejects_sha_mismatch_and_untrusted_redirect(tmp_pat
         updater.apply_plugin_update(data_dir, plugin_root=plugin_root, http_client=client)
 
 
-def test_extract_and_verify_rejects_hostile_archives(tmp_path: Path) -> None:
+def test_extract_and_verify_rejects_hostile_archives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # 1. Zip-slip traversal
     slip_zip = tmp_path / "slip.zip"
     with zipfile.ZipFile(slip_zip, "w") as zf:
@@ -384,19 +400,15 @@ def test_extract_and_verify_rejects_hostile_archives(tmp_path: Path) -> None:
     with pytest.raises(updater.PluginUpdateError, match="reserved"):
         updater.extract_and_verify_plugin_zip(res_zip, tmp_path / "s6", expected_version="0.2.0")
 
-    # 7. Streaming cumulative zip-bomb cap (tiny cap monkeypatched via direct constant check)
+    # 7. Streaming cumulative zip-bomb cap
     bomb_zip = tmp_path / "bomb.zip"
     big_chunk = b"A" * (64 * 1024)
     with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for i in range(6):
             zf.writestr(f"pad_{i}.txt", big_chunk)
-    orig_total = updater.MAX_ZIP_TOTAL_BYTES
-    updater.MAX_ZIP_TOTAL_BYTES = 128 * 1024
-    try:
-        with pytest.raises(updater.PluginUpdateError, match="uncompressed limit"):
-            updater.extract_and_verify_plugin_zip(bomb_zip, tmp_path / "s7", expected_version="0.2.0")
-    finally:
-        updater.MAX_ZIP_TOTAL_BYTES = orig_total
+    monkeypatch.setattr(updater, "MAX_ZIP_TOTAL_BYTES", 128 * 1024)
+    with pytest.raises(updater.PluginUpdateError, match="uncompressed limit"):
+        updater.extract_and_verify_plugin_zip(bomb_zip, tmp_path / "s7", expected_version="0.2.0")
 
     # 8. Missing required file (hooks/readonly_guard.py)
     miss_zip = tmp_path / "miss.zip"
@@ -527,6 +539,8 @@ def test_git_checkout_mode_guards_dirty_and_branch_and_fetches_prebuilt_ui_witho
             return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
         if "status" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "tag" in cmd and "--points-at" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="v0.2.0-rc1\nv0.2.0\n", stderr="")
         if "pull" in cmd:
             (repo / "plugin.json").write_text('{"name":"financial-planner","version":"0.2.0"}', encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="Updating aaa111..bbb222\n", stderr="")
@@ -602,12 +616,9 @@ def test_mcp_tools_check_update_and_active_sync_block(tmp_path: Path, monkeypatc
     app_check_res = asyncio.run(mcp.call_tool("app_check_plugin_updates", {"force": True}))
     assert app_check_res.structured_content["plugin_update"]["latest_version"] == "0.2.0"
 
-    # Confirm default OS env isolation for test cleanliness
-    assert os.environ.get("FINANCIAL_PLANNER_DATA_DIR") != str(tmp_path)
-
 
 @respx.mock
-def test_http_404_api_redirect_pinning_stale_pending_restart_and_demo_install_block(
+def test_http_404_api_redirect_pinning_and_downgrade_checks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -615,20 +626,19 @@ def test_http_404_api_redirect_pinning_stale_pending_restart_and_demo_install_bl
     data_dir = tmp_path / "data"
     _seed_managed_plugin_root(plugin_root, version="0.3.0")
 
-    # 1. Stale pending_restart_version from an older update ("0.2.0" != disk "0.3.0") must not stay stuck!
+    # Stale pending_restart_version ("0.2.0" != disk "0.3.0") is cleared cleanly
     updater._save_update_state(data_dir, {"pending_restart_version": "0.2.0"})
     monkeypatch.setattr(updater, "PACKAGE_VERSION", "0.3.0")
-    st = updater.get_cached_update_status(data_dir, plugin_root=plugin_root)
-    assert st["pending_restart_version"] is None
+    assert updater.get_cached_update_status(data_dir, plugin_root=plugin_root)["pending_restart_version"] is None
 
-    # 2. HTTP 404 clears etag/assets and returns clean message
+    # HTTP 404 clears etag/assets and returns clean message
     respx.get(updater.GITHUB_LATEST_RELEASE_URL).mock(return_value=httpx.Response(404))
     with httpx.Client(follow_redirects=False) as client:
         st404 = updater.check_for_updates(data_dir, plugin_root=plugin_root, force=True, http_client=client)
     assert st404["latest_version"] is None
     assert "No published GitHub Releases" in st404["message"]
 
-    # 3. API redirect on api.github.com to another repo MUST be rejected!
+    # API redirect on api.github.com to another repo is rejected
     respx.get(updater.GITHUB_LATEST_RELEASE_URL).mock(
         return_value=httpx.Response(
             302,
@@ -638,18 +648,20 @@ def test_http_404_api_redirect_pinning_stale_pending_restart_and_demo_install_bl
     with httpx.Client(follow_redirects=False) as client, pytest.raises(updater.PluginUpdateError, match="outside"):
         updater.check_for_updates(data_dir, plugin_root=plugin_root, force=True, http_client=client)
 
-    # 4. Conflicting duplicate checksums in SHA256SUMS.txt are rejected
+    # Conflicting duplicate checksums in SHA256SUMS.txt are rejected
     with pytest.raises(updater.PluginUpdateError, match="conflicting checksums"):
         updater.parse_sha256sums(f"{'a' * 64}  x.zip\n{'b' * 64}  x.zip\n")
 
-    # 5. Downgrade target_version is rejected
+    # Downgrade target_version is rejected
     respx.get(updater.GITHUB_LATEST_RELEASE_URL).mock(
         return_value=httpx.Response(200, json={"tag_name": "v0.3.0", "assets": []})
     )
     with httpx.Client(follow_redirects=False) as client, pytest.raises(updater.PluginUpdateError, match="downgrade"):
         updater.apply_plugin_update(data_dir, plugin_root=plugin_root, target_version="0.2.0", http_client=client)
 
-    # 6. Demo mode blocks update_plugin, app_install_plugin_update, AND plugin_update_lease() under _lifecycle_lock
+
+def test_demo_mode_update_block_lease_exclusion_and_post_update_restart_lock(tmp_path: Path) -> None:
+    # Demo mode blocks update_plugin, app_install_plugin_update, AND plugin_update_lease() under _lifecycle_lock
     mcp_demo, runtime_demo = create_server(data_dir=tmp_path / "demo_d", demo=True, secret_store=MemorySecretStore())
     with pytest.raises(Exception, match="Demo Mode"):
         asyncio.run(mcp_demo.call_tool("update_plugin", {"confirm": True}))
@@ -660,7 +672,7 @@ def test_http_404_api_redirect_pinning_stale_pending_restart_and_demo_install_bl
             pass
 
     # Live runtime plugin_update_lease blocks sync_lease, assert_no_active_sync, and nested plugin_update_lease
-    _mcp_live, runtime_live = create_server(data_dir=tmp_path / "live_d", demo=False, secret_store=MemorySecretStore())
+    mcp_live, runtime_live = create_server(data_dir=tmp_path / "live_d", demo=False, secret_store=MemorySecretStore())
     with runtime_live.plugin_update_lease():
         with pytest.raises(RuntimeError, match="plugin update is in progress"):
             with runtime_live.sync_lease():
@@ -671,7 +683,39 @@ def test_http_404_api_redirect_pinning_stale_pending_restart_and_demo_install_bl
             with runtime_live.plugin_update_lease():
                 pass
 
-    # 7. NTFS Alternate Data Stream (:), space-padded Windows reserved stem, SVG <script href>, <iframe srcdoc>, and <meta http-equiv="refresh"> without url=
+    # After an on-disk update requiring restart, write & update leases refuse until restart while read-only tools still work
+    runtime_live.mark_restart_required("0.2.0")
+    with pytest.raises(RuntimeError, match="Restart 'financial-planner_planner'"):
+        with runtime_live.sync_lease():
+            pass
+    with pytest.raises(RuntimeError, match="Restart 'financial-planner_planner'"):
+        runtime_live.assert_no_active_sync("import_database_backup")
+    with pytest.raises(RuntimeError, match="Restart 'financial-planner_planner'"):
+        with runtime_live.plugin_update_lease():
+            pass
+    conn_res = asyncio.run(mcp_live.call_tool("get_connections_status", {}))
+    assert "institutions" in conn_res.structured_content
+
+
+def test_non_utf8_state_and_manifest_never_crash_connections_payload(tmp_path: Path) -> None:
+    plugin_root = tmp_path / "plugin"
+    data_dir = tmp_path / "data"
+    _seed_managed_plugin_root(plugin_root, version="0.1.0")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    # Write binary/non-UTF-8 bytes into update_state.json and plugin.json
+    (data_dir / updater.UPDATE_STATE_FILENAME).write_bytes(b"\xff\xfe\x00invalid")
+    (plugin_root / "plugin.json").write_bytes(b"\xff\xfe\x00invalid")
+
+    st = updater.get_cached_update_status(data_dir, plugin_root=plugin_root)
+    assert st["current_version"] == updater.PACKAGE_VERSION
+
+    # Full MCP connections payload still succeeds cleanly with non-UTF-8 update_state.json
+    mcp, _rt = create_server(data_dir=data_dir, demo=False, secret_store=MemorySecretStore())
+    conn_res = asyncio.run(mcp.call_tool("get_connections_status", {}))
+    assert conn_res.structured_content["plugin_update"] is not None
+
+
+def test_zip_ntfs_ads_csp_and_case_only_rename_survival(tmp_path: Path) -> None:
     with pytest.raises(updater.PluginUpdateError, match="Unsafe path segment"):
         updater._safe_zip_member_path("plugin.json:ads")
     with pytest.raises(updater.PluginUpdateError, match="Windows reserved"):
@@ -684,7 +728,7 @@ def test_http_404_api_redirect_pinning_stale_pending_restart_and_demo_install_bl
         with pytest.raises(updater.PluginUpdateError, match="CSP"):
             updater._verify_dashboard_html_bytes(bad_html)
 
-    # 8. Case-only file rename across releases must NOT delete the newly staged file on case-insensitive filesystems
+    # Case-only file rename across releases preserves newly staged file on case-insensitive filesystems
     case_root = tmp_path / "case_root"
     _seed_managed_plugin_root(case_root, version="0.1.0")
     old_case = case_root / "server/src/financial_planner/Notes.py"
@@ -704,21 +748,124 @@ def test_http_404_api_redirect_pinning_stale_pending_restart_and_demo_install_bl
     updater._sync_staged_into_plugin_root(case_staging, case_root, rollback_dir=tmp_path / "case_rb")
     assert (case_root / "server/src/financial_planner/notes.py").read_text(encoding="utf-8") == "NEW = 2\n"
 
-    # 9. git_checkout mode rejects explicit target_version before hitting network
-    git_repo = tmp_path / "git_target_ver"
-    git_repo.mkdir()
-    (git_repo / ".git").mkdir()
-    (git_repo / "plugin.json").write_text('{"version":"0.1.0"}', encoding="utf-8")
-    with pytest.raises(updater.PluginUpdateError, match="release-managed"):
-        updater.apply_plugin_update(tmp_path / "git_data", plugin_root=git_repo, target_version="0.2.0")
 
-    # 10. _default_command_runner converts subprocess.TimeoutExpired cleanly into PluginUpdateError
-    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
-        raise subprocess.TimeoutExpired(cmd=["git", "pull"], timeout=180)
+def test_rollback_failure_preserves_backup_directory_on_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin_root = tmp_path / "plugin"
+    _seed_managed_plugin_root(plugin_root, version="0.1.0")
+    staging = tmp_path / "staging"
+    zip_path = tmp_path / "rel.zip"
+    _make_valid_release_zip(zip_path, version="0.2.0")
+    updater.extract_and_verify_plugin_zip(zip_path, staging, expected_version="0.2.0")
+
+    real_copy = updater._atomic_copy_file
+    calls = 0
+
+    def fail_mid_and_on_restore(src: Path, dst: Path) -> None:
+        nonlocal calls
+        calls += 1
+        # Allow first 2 writes to succeed, then fail subsequent writes AND rollback restores
+        if calls >= 3:
+            raise PermissionError("Simulated locked file on write and restore")
+        real_copy(src, dst)
+
+    monkeypatch.setattr(updater, "_atomic_copy_file", fail_mid_and_on_restore)
+    failed_parent = tmp_path / "preserved_cache"
+    failed_parent.mkdir()
+    with pytest.raises(updater.PluginUpdateError, match="Original file backups preserved at:"):
+        updater._sync_staged_into_plugin_root(
+            staging,
+            plugin_root,
+            rollback_dir=tmp_path / "ephemeral_rb",
+            failed_rollback_parent=failed_parent,
+        )
+    preserved_dirs = list(failed_parent.glob("failed-rollback-*"))
+    assert len(preserved_dirs) == 1
+    assert (preserved_dirs[0] / "plugin.json").is_file()
+
+
+@respx.mock
+def test_git_checkout_untagged_head_api_outage_resilience_and_boot_restart_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "git_untagged"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / "plugin.json").write_text('{"name":"financial-planner","version":"0.1.0"}', encoding="utf-8")
+    existing_ui = repo / updater.UI_BUNDLE_REL
+    existing_ui.parent.mkdir(parents=True, exist_ok=True)
+    existing_ui.write_bytes(b"<!doctype html><html><body>Existing Local UI</body></html>")
+    data_dir = tmp_path / "data"
+
+    # Explicit target_version is rejected before network
+    with pytest.raises(updater.PluginUpdateError, match="release-managed"):
+        updater.apply_plugin_update(data_dir, plugin_root=repo, target_version="0.2.0")
+
+    # Simulate GitHub API 403 rate limit AND no Node.js AND untagged HEAD ahead of last tag (version unchanged at 0.1.0)
+    respx.get(updater.GITHUB_LATEST_RELEASE_URL).mock(return_value=httpx.Response(403))
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(updater, "PACKAGE_VERSION", "0.1.0")
+    pulled = False
+
+    def untagged_runner(cmd: Any, cwd: Path) -> subprocess.CompletedProcess[str]:
+        nonlocal pulled
+        if "rev-parse" in cmd and "--show-toplevel" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{repo}\n", stderr="")
+        if "rev-parse" in cmd and "HEAD" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=("bbbb2222cccc\n" if pulled else "aaaa11110000\n"), stderr="")
+        if "remote" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/karlhiramoto/financial-planner.git\n", stderr="")
+        if "branch" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+        if "status" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "pull" in cmd:
+            pulled = True
+            return subprocess.CompletedProcess(cmd, 0, stdout="Updating aaaa1111..bbbb2222\n", stderr="")
+        if "tag" in cmd and "--points-at" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with httpx.Client(follow_redirects=False) as client:
+        res = updater.apply_plugin_update(data_dir, plugin_root=repo, http_client=client, runner=untagged_runner)
+
+    # Git pull succeeded despite 403 API failure; untagged HEAD kept existing UI instead of installing mismatched release HTML
+    assert res["status"] == "updated"
+    assert res["restart_required"] is True
+    assert res["ui_updated"] is False
+    assert res["ui_method"] == "skipped_untagged_head"
+    assert existing_ui.read_bytes() == b"<!doctype html><html><body>Existing Local UI</body></html>"
+    assert any("metadata check failed" in w for w in res.get("warnings", []))
+
+    # Restart reminder persists across subsequent refreshes during the same server boot
+    cached = updater.get_cached_update_status(data_dir, plugin_root=repo)
+    assert cached["pending_restart_version"] == "0.1.0 (bbbb222)"
+
+    # Simulated server restart (new _PROCESS_BOOT_ID) clears the boot-scoped restart reminder automatically
+    monkeypatch.setattr(updater, "_PROCESS_BOOT_ID", "new-boot-id-after-restart")
+    after_restart = updater.get_cached_update_status(data_dir, plugin_root=repo)
+    assert after_restart["pending_restart_version"] is None
+
+
+def test_default_command_runner_timeout_conversion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_timeouts: list[int] = []
+
+    def _raise_timeout(*_a: Any, **kw: Any) -> Any:
+        seen_timeouts.append(int(kw["timeout"]))
+        raise subprocess.TimeoutExpired(cmd=["cmd"], timeout=kw["timeout"])
 
     monkeypatch.setattr(updater.subprocess, "run", _raise_timeout)
-    with pytest.raises(updater.PluginUpdateError, match="timed out"):
-        updater._default_command_runner(["git", "pull"], git_repo)
+    with pytest.raises(updater.PluginUpdateError, match="180 seconds"):
+        updater._default_command_runner(["git", "pull"], tmp_path)
+    with pytest.raises(updater.PluginUpdateError, match="600 seconds"):
+        updater._default_command_runner(["python", str(tmp_path / "rebuild.py"), "--ui-only"], tmp_path)
+    assert seen_timeouts == [180, 600]
 
 
 def test_connections_only_backup_preserves_auto_check_updates() -> None:

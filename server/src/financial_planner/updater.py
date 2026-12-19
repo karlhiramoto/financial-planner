@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 import zipfile
 import zlib
 from collections.abc import Callable, Sequence
@@ -100,6 +101,10 @@ MAX_REDIRECTS = 5
 ZIP_CHUNK_BYTES = 65536
 
 _UPDATE_APPLY_LOCK = threading.Lock()
+_PROCESS_BOOT_ID = uuid.uuid4().hex
+INSTALL_SOURCE_RELEASE_INSTALLER = "github_release_installer"
+GIT_COMMAND_TIMEOUT_SECONDS = 180
+UI_REBUILD_TIMEOUT_SECONDS = 600
 
 
 class PluginUpdateError(RuntimeError):
@@ -154,6 +159,7 @@ def _default_command_runner(cmd: Sequence[str], cwd: Path) -> subprocess.Complet
     env["PYTHONUTF8"] = "1"
     env["LC_ALL"] = "C"
     cmd_args = [str(p) for p in cmd]
+    timeout_sec = UI_REBUILD_TIMEOUT_SECONDS if any("rebuild.py" in a for a in cmd_args) else GIT_COMMAND_TIMEOUT_SECONDS
     try:
         return subprocess.run(  # noqa: S603
             cmd_args,
@@ -164,11 +170,11 @@ def _default_command_runner(cmd: Sequence[str], cwd: Path) -> subprocess.Complet
             encoding="utf-8",
             errors="replace",
             check=False,
-            timeout=180,
+            timeout=timeout_sec,
         )
     except subprocess.TimeoutExpired as exc:
         exe = Path(cmd_args[0]).name if cmd_args else "command"
-        raise PluginUpdateError(f"Update command '{exe}' timed out after 180 seconds.") from exc
+        raise PluginUpdateError(f"Update command '{exe}' timed out after {timeout_sec} seconds.") from exc
 
 
 def _redact_git_output(text: str) -> str:
@@ -237,10 +243,10 @@ def read_installed_version(plugin_root: Path) -> str:
     if manifest_path.is_file():
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            ver = str(data.get("version") or "").strip()
+            ver = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
             if ver:
                 return ver
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             pass
     return PACKAGE_VERSION
 
@@ -259,8 +265,14 @@ def detect_install_mode(plugin_root: Path) -> InstallMode:
         return "git_checkout"
     if not _is_dir_writable(root):
         return "marketplace_readonly"
-    if (root / "RELEASE_METADATA.json").is_file():
-        return "release_managed"
+    meta_path = root / "RELEASE_METADATA.json"
+    if meta_path.is_file() and not meta_path.is_symlink():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("install_source") == INSTALL_SOURCE_RELEASE_INSTALLER:
+                return "release_managed"
+        except (OSError, ValueError):
+            pass
     return "marketplace_readonly"
 
 
@@ -351,7 +363,7 @@ def _load_update_state(data_dir: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
 
 
@@ -414,6 +426,11 @@ def get_cached_update_status(
         pending_restart_version = None
     if not pending_restart_version and is_newer_version(disk_version, running_version):
         pending_restart_version = disk_version
+    if not pending_restart_version:
+        boot_id = str(state.get("pending_restart_boot_id") or "").strip()
+        pending_head = str(state.get("pending_restart_head") or "").strip()
+        if boot_id == _PROCESS_BOOT_ID and pending_head:
+            pending_restart_version = f"{disk_version} ({pending_head[:7]})"
 
     effective_current = disk_version if parse_semver(disk_version) is not None else running_version
     update_available = is_newer_version(latest_version, effective_current)
@@ -503,6 +520,10 @@ def _prune_stale_pending_restart(state: dict[str, Any], plugin_root: Path) -> No
     disk_ver = read_installed_version(plugin_root)
     if pending and (pending == PACKAGE_VERSION or pending != disk_ver):
         state["pending_restart_version"] = None
+    boot_id = str(state.get("pending_restart_boot_id") or "").strip()
+    if boot_id and boot_id != _PROCESS_BOOT_ID:
+        state["pending_restart_head"] = None
+        state["pending_restart_boot_id"] = None
 
 
 def check_for_updates(
@@ -755,8 +776,10 @@ def _extract_plugin_zip_stream(zf: zipfile.ZipFile, staging_root: Path, *, expec
 
     try:
         manifest = json.loads((staging_root / "plugin.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise PluginUpdateError("Staged plugin.json is invalid JSON.") from exc
+    if not isinstance(manifest, dict):
+        raise PluginUpdateError("Staged plugin.json must be a JSON object.")
     staged_ver = str(manifest.get("version") or "").strip()
     expected_clean = _canonical_version(expected_version) or expected_version.removeprefix("v")
     if staged_ver != expected_clean:
@@ -854,11 +877,33 @@ def _confined_target_path(base_root: Path, rel_posix: str) -> Path:
     return resolved
 
 
-def _sync_staged_into_plugin_root(staging_dir: Path, plugin_root: Path, *, rollback_dir: Path) -> int:
+def _stamp_installer_metadata(staging_dir: Path) -> None:
+    """Stamp `install_source = 'github_release_installer'` into staged RELEASE_METADATA.json."""
+    meta_path = staging_dir / "RELEASE_METADATA.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PluginUpdateError("Staged RELEASE_METADATA.json is invalid JSON.") from exc
+    if not isinstance(meta, dict):
+        raise PluginUpdateError("Staged RELEASE_METADATA.json must be a JSON object.")
+    meta["install_source"] = INSTALL_SOURCE_RELEASE_INSTALLER
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+
+def _sync_staged_into_plugin_root(
+    staging_dir: Path,
+    plugin_root: Path,
+    *,
+    rollback_dir: Path,
+    failed_rollback_parent: Path | None = None,
+) -> int:
     """Apply staged files into plugin_root with strict path confinement, rollback, and Windows cwd-lock safety."""
     resolved_root = plugin_root.resolve()
     resolved_rollback = rollback_dir.resolve()
     resolved_rollback.mkdir(parents=True, exist_ok=True)
+    _stamp_installer_metadata(staging_dir)
 
     old_managed: set[str] = set()
     old_meta_path = resolved_root / "RELEASE_METADATA.json"
@@ -874,7 +919,7 @@ def _sync_staged_into_plugin_root(staging_dir: Path, plugin_root: Path, *, rollb
                     except PluginUpdateError:
                         # Ignore invalid/traversal entries from a corrupted/tampered metadata file.
                         continue
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             pass
 
     staged_files = sorted(
@@ -954,8 +999,20 @@ def _sync_staged_into_plugin_root(staging_dir: Path, plugin_root: Path, *, rollb
             except Exception as rb_exc:  # noqa: BLE001
                 rollback_errors.append(f"restore {rel}: {rb_exc.__class__.__name__}")
         if rollback_errors:
+            preserved_note = ""
+            if failed_rollback_parent is not None and resolved_rollback.is_dir():
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                try:
+                    preserved_dir = Path(
+                        tempfile.mkdtemp(prefix=f"failed-rollback-{ts}-", dir=str(failed_rollback_parent))
+                    )
+                    shutil.copytree(resolved_rollback, preserved_dir, dirs_exist_ok=True)
+                    preserved_note = f" Original file backups preserved at: {preserved_dir}"
+                except (OSError, shutil.Error):
+                    preserved_note = " Could not preserve rollback backup directory."
             raise PluginUpdateError(
-                f"Plugin update failed ({exc}) and rollback encountered errors: {'; '.join(rollback_errors)}"
+                f"Plugin update failed ({exc}) and rollback encountered errors: "
+                f"{'; '.join(rollback_errors)}.{preserved_note}"
             ) from exc
         raise
 
@@ -1091,55 +1148,121 @@ def _update_git_checkout(
     head_after = head_after_res.stdout.strip() if head_after_res.returncode == 0 else ""
     head_changed = bool(head_before and head_after and head_before != head_after)
 
+    tag_res = runner([git_bin, "tag", "--points-at", "HEAD"], plugin_root)
+    exact_tags = {line.strip() for line in tag_res.stdout.splitlines() if line.strip()} if tag_res.returncode == 0 else set()
+
     new_version = read_installed_version(plugin_root)
+    clean_new_ver = _canonical_version(new_version)
     ui_dst = plugin_root / UI_BUNDLE_REL
     ui_updated = False
     ui_method = "unchanged"
+    warnings: list[str] = []
+
+    def _try_fetch_exact_tag_ui() -> bool:
+        if clean_new_ver is None or f"v{clean_new_ver}" not in exact_tags:
+            return False
+        tag = f"v{clean_new_ver}"
+        asset_name = f"dashboard-{tag}.html"
+        matching_assets = latest_assets if clean_new_ver == latest_version else {}
+        html_bytes, _ = _fetch_verified_release_asset(
+            tag=tag,
+            asset_name=asset_name,
+            assets_map=matching_assets,
+            max_bytes=MAX_ZIP_SINGLE_FILE_BYTES,
+            http_client=http_client,
+        )
+        _verify_dashboard_html_bytes(html_bytes)
+        _atomic_write_bytes(ui_dst, html_bytes)
+        return True
 
     # Skip UI rebuild/download when HEAD did not move and dashboard.html is already built.
     if head_changed or not ui_dst.is_file():
         rebuild_script = plugin_root / "rebuild.py"
         if rebuild_script.is_file() and _has_supported_node_toolchain(plugin_root, runner):
-            ui_res = runner([sys.executable, str(rebuild_script), "--ui-only"], plugin_root)
-            if ui_res.returncode == 0:
-                ui_updated = True
-                ui_method = "local_vite_build"
-            else:
-                raise PluginUpdateError(
-                    f"Git checkout updated to v{new_version}, but UI rebuild failed: "
-                    f"{_redact_git_output(ui_res.stderr or ui_res.stdout)[:400]}"
-                )
+            build_err: str | None = None
+            try:
+                ui_res = runner([sys.executable, str(rebuild_script), "--ui-only"], plugin_root)
+                if ui_res.returncode == 0:
+                    ui_updated = True
+                    ui_method = "local_vite_build"
+                else:
+                    build_err = _redact_git_output(ui_res.stderr or ui_res.stdout)[:400] or f"exit {ui_res.returncode}"
+            except PluginUpdateError as exc:
+                build_err = str(exc)
+
+            if not ui_updated:
+                try:
+                    if _try_fetch_exact_tag_ui():
+                        ui_updated = True
+                        ui_method = "prebuilt_release_html_fallback"
+                        warnings.append(
+                            f"Local UI rebuild failed ({build_err}); fell back to verified release dashboard.html."
+                        )
+                    else:
+                        ui_method = "build_failed"
+                        warnings.append(
+                            f"Git checkout updated, but local UI rebuild failed ({build_err}). "
+                            "Run `python rebuild.py --ui-only` manually."
+                        )
+                except PluginUpdateError as fb_exc:
+                    ui_method = "build_failed"
+                    warnings.append(
+                        f"Git checkout updated, local UI rebuild failed ({build_err}), "
+                        f"and prebuilt UI fallback failed ({fb_exc}). Run `python rebuild.py --ui-only` manually."
+                    )
         else:
-            clean_new_ver = _canonical_version(new_version)
-            if clean_new_ver is None:
-                raise PluginUpdateError(
-                    f"Git checkout plugin.json version '{new_version}' is not valid semver; "
-                    "cannot fetch prebuilt release dashboard.html."
+            if clean_new_ver is not None and f"v{clean_new_ver}" in exact_tags:
+                try:
+                    _try_fetch_exact_tag_ui()
+                    ui_updated = True
+                    ui_method = "prebuilt_release_html"
+                except PluginUpdateError as fb_exc:
+                    ui_method = "prebuilt_fetch_failed"
+                    warnings.append(
+                        f"Git checkout updated to v{clean_new_ver}, but fetching prebuilt dashboard.html failed ({fb_exc}). "
+                        "Run `python rebuild.py --ui-only` with Node.js 22.12+."
+                    )
+            else:
+                ui_method = "skipped_untagged_head"
+                warnings.append(
+                    "Node.js 22.12+ is not installed and HEAD is not at a published release tag; "
+                    "kept existing dashboard.html to avoid UI/server version skew. "
+                    "Run `python rebuild.py --ui-only` with Node.js 22.12+ or wait for the next GitHub Release."
                 )
-            tag = f"v{clean_new_ver}"
-            asset_name = f"dashboard-{tag}.html"
-            matching_assets = latest_assets if clean_new_ver == latest_version else {}
-            html_bytes, _ = _fetch_verified_release_asset(
-                tag=tag,
-                asset_name=asset_name,
-                assets_map=matching_assets,
-                max_bytes=MAX_ZIP_SINGLE_FILE_BYTES,
-                http_client=http_client,
-            )
-            _verify_dashboard_html_bytes(html_bytes)
-            _atomic_write_bytes(ui_dst, html_bytes)
-            ui_updated = True
-            ui_method = "prebuilt_release_html"
 
     state = _load_update_state(data_dir)
     if new_version != PACKAGE_VERSION:
         state["pending_restart_version"] = new_version
+        state["pending_restart_head"] = None
+        state["pending_restart_boot_id"] = None
+    elif head_changed and head_after:
+        state["pending_restart_version"] = None
+        state["pending_restart_head"] = head_after[:12]
+        state["pending_restart_boot_id"] = _PROCESS_BOOT_ID
     else:
         _prune_stale_pending_restart(state, plugin_root)
     _save_update_state(data_dir, state)
 
     restart_required = head_changed or new_version != PACKAGE_VERSION
-    return {
+    if restart_required:
+        if ui_updated:
+            msg = (
+                f"Updated git checkout to v{new_version} (UI refreshed via {ui_method}). "
+                "Restart 'financial-planner_planner' in Antigravity MCP Servers settings (or reload Antigravity) "
+                "to activate updated server code."
+            )
+        else:
+            msg = (
+                f"Updated git checkout to v{new_version}, but the UI bundle was not rebuilt ({ui_method}). "
+                + (" ".join(warnings) + " " if warnings else "")
+                + "Restart 'financial-planner_planner' in Antigravity MCP Servers settings to activate updated server code."
+            )
+    elif warnings:
+        msg = f"Git checkout is already up to date (v{new_version}), but: {' '.join(warnings)}"
+    else:
+        msg = f"Git checkout is already up to date (v{new_version})."
+
+    result: dict[str, Any] = {
         "status": "updated" if restart_required else "up_to_date",
         "install_mode": "git_checkout",
         "previous_version": previous_version,
@@ -1148,14 +1271,11 @@ def _update_git_checkout(
         "ui_method": ui_method,
         "restart_required": restart_required,
         "release_url": _sanitize_release_page_url(state.get("release_url")),
-        "message": (
-            f"Updated git checkout to v{new_version} (UI refreshed via {ui_method}). "
-            "Restart 'financial-planner_planner' in Antigravity MCP Servers settings (or reload Antigravity) "
-            "to activate updated server code."
-            if restart_required
-            else f"Git checkout is already up to date (v{new_version})."
-        ),
+        "message": msg,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def apply_plugin_update(
@@ -1208,23 +1328,38 @@ def apply_plugin_update(
                 )
 
         # Refresh release metadata first so we have authoritative latest tag & asset URLs.
-        latest_status = check_for_updates(
-            data_dir,
-            plugin_root=root,
-            auto_check_updates=auto_check_updates,
-            force=True,
-            http_client=http_client,
-        )
+        # In git_checkout mode, a GitHub API failure (e.g. 403 rate limit) must NOT block `git pull`.
+        metadata_warning: str | None = None
+        if install_mode == "git_checkout":
+            try:
+                latest_status = check_for_updates(
+                    data_dir,
+                    plugin_root=root,
+                    auto_check_updates=auto_check_updates,
+                    force=True,
+                    http_client=http_client,
+                )
+            except PluginUpdateError as exc:
+                latest_status = {}
+                metadata_warning = f"GitHub Releases metadata check failed ({exc}); continued with git pull."
+        else:
+            latest_status = check_for_updates(
+                data_dir,
+                plugin_root=root,
+                auto_check_updates=auto_check_updates,
+                force=True,
+                http_client=http_client,
+            )
         state = _load_update_state(data_dir)
         raw_assets = state.get("assets")
         latest_assets: dict[str, str] = (
             {str(k): str(v) for k, v in raw_assets.items() if isinstance(k, str) and isinstance(v, str)}
-            if isinstance(raw_assets, dict)
+            if isinstance(raw_assets, dict) and not metadata_warning
             else {}
         )
 
         if install_mode == "git_checkout":
-            return _update_git_checkout(
+            git_res = _update_git_checkout(
                 root,
                 data_dir,
                 previous_version=previous_version,
@@ -1233,6 +1368,10 @@ def apply_plugin_update(
                 runner=runner,
                 http_client=http_client,
             )
+            if metadata_warning:
+                git_res.setdefault("warnings", []).append(metadata_warning)
+                git_res["message"] = f"{git_res['message']} ({metadata_warning})"
+            return git_res
 
         # release_managed mode
         resolved_target = requested_version or _canonical_version(latest_status.get("latest_version"))
@@ -1271,7 +1410,12 @@ def apply_plugin_update(
             rollback_dir = tmp_dir / "rollback"
             extract_and_verify_plugin_zip(zip_bytes, staging_dir, expected_version=resolved_target)
             try:
-                file_count = _sync_staged_into_plugin_root(staging_dir, root, rollback_dir=rollback_dir)
+                file_count = _sync_staged_into_plugin_root(
+                    staging_dir,
+                    root,
+                    rollback_dir=rollback_dir,
+                    failed_rollback_parent=cache_root,
+                )
             except PluginUpdateError:
                 raise
             except OSError as exc:

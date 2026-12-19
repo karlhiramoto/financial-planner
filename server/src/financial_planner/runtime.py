@@ -152,6 +152,7 @@ class AppRuntime:
         self._restore_epoch: dict[bool, int] = {False: 0, True: 0}
         self._active_sync_count = 0
         self._active_update_count = 0
+        self._restart_required_version: str | None = None
         # (demo_mode, institution_id) -> (state, valid_until) of a pending Enable Banking PSD2 redirect
         self._pending_eb_auth: PendingAuthStore[tuple[str, str | None]] = PendingAuthStore(
             ttl_seconds=PENDING_EB_AUTH_TTL_SECONDS, max_entries=MAX_PENDING_EB_AUTH_ENTRIES
@@ -430,9 +431,19 @@ class AppRuntime:
             self._migrate_legacy_eb_sessions(self.live_repo, self.live_secrets)
             self._live_sessions_migrated = True
 
-    def assert_no_active_sync(self, operation: str) -> None:
-        """Reject mode switches, restores, or updates while an institution sync or plugin update is running."""
+    def mark_restart_required(self, version: str) -> None:
+        """Record that updated plugin code was written to disk so write-heavy tools wait for an MCP restart."""
         with self._lifecycle_lock:
+            self._restart_required_version = version.strip() or "updated"
+
+    def assert_no_active_sync(self, operation: str) -> None:
+        """Reject mode switches, restores, or updates while a sync, update, or pending MCP restart is active."""
+        with self._lifecycle_lock:
+            if self._restart_required_version is not None:
+                raise RuntimeError(
+                    f"Cannot run {operation}: Financial Planner v{self._restart_required_version} was installed on disk. "
+                    "Restart 'financial-planner_planner' in Antigravity MCP Servers settings to activate it first."
+                )
             if self._active_sync_count > 0:
                 raise RuntimeError(
                     f"Cannot run {operation} while an institution sync is in progress. "
@@ -451,6 +462,11 @@ class AppRuntime:
             if self.demo:
                 raise ValueError(
                     "Cannot install plugin updates while in isolated Demo Mode. Switch to Live Mode first."
+                )
+            if self._restart_required_version is not None:
+                raise RuntimeError(
+                    f"Financial Planner v{self._restart_required_version} was already installed on disk. "
+                    "Restart 'financial-planner_planner' in Antigravity MCP Servers settings before updating again."
                 )
             if self._active_sync_count > 0:
                 raise RuntimeError(
@@ -477,6 +493,11 @@ class AppRuntime:
         dropped if a restore or mode reset bumped the epoch meanwhile.
         """
         with self._lifecycle_lock:
+            if self._restart_required_version is not None:
+                raise RuntimeError(
+                    f"Cannot run a sync or write operation: Financial Planner v{self._restart_required_version} "
+                    "was installed on disk. Restart 'financial-planner_planner' in Antigravity MCP Servers settings first."
+                )
             if self._active_update_count > 0:
                 raise RuntimeError(
                     "Cannot run a sync while a plugin update is in progress. "

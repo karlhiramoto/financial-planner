@@ -690,7 +690,7 @@ export interface ConnectionsPayload {
   backups_dir?: string;
   current_schema_version?: number;
   ip_preflight_enabled: boolean;
-  plugin_update?: PluginUpdateStatus;
+  plugin_update?: PluginUpdateStatus | null;
   country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
   institutions: InstitutionItem[];
   institutions_by_country: Record<string, InstitutionItem[]>;
@@ -922,6 +922,7 @@ export interface UserProfileConfig {
   secondary_currency: CurrencyCode;
   tax_residency_pack: 'US' | 'ES' | 'US_ES' | 'EU_GENERIC';
   ip_preflight_enabled: boolean;
+  /** Edited exclusively via ConnectionsTab -> PluginUpdatesCard (not duplicated in SettingsDialog). */
   auto_check_updates?: boolean;
   default_sync_cadence_hours: number;
   country_groups: Record<string, CountryGroupConfigItem>;

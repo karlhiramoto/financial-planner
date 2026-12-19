@@ -89,7 +89,7 @@ jobs:
           python3 -m zipfile -e release-dist/financial-planner-v*-plugin.zip "$PLUGIN_RO"
           chmod -R a-w "$PLUGIN_RO"
           trap 'chmod -R u+w "$PLUGIN_RO" 2>/dev/null || true; rm -rf "$TMP_ROOT"' EXIT
-          PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_PROJECT_ENVIRONMENT="$PLUGIN_DATA/venv" \
+          PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_COMPILE_BYTECODE=1 UV_PROJECT_ENVIRONMENT="$PLUGIN_DATA/venv" \
             uv --directory "$PLUGIN_RO/server" run --locked financial-planner-mcp --help >/dev/null
           test ! -e "$PLUGIN_RO/server/.venv"
           test -f "$PLUGIN_RO/server/src/financial_planner/ui_dist/dashboard.html"
@@ -129,10 +129,12 @@ jobs:
           set -euo pipefail
           ZIP_FILE="financial-planner-${TAG}-plugin.zip"
           HTML_FILE="dashboard-${TAG}.html"
+          INSTALLER_FILE="install_plugin.py"
           SUMS_FILE="SHA256SUMS.txt"
           (cd release-dist && sha256sum -c "$SUMS_FILE")
           test -f "release-dist/$ZIP_FILE"
           test -f "release-dist/$HTML_FILE"
+          test -f "release-dist/$INSTALLER_FILE"
           test -f "release-dist/$SUMS_FILE"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::Release $TAG already exists; refusing to overwrite immutable release assets."
@@ -141,6 +143,7 @@ jobs:
           gh release create "$TAG" \
             "release-dist/$ZIP_FILE" \
             "release-dist/$HTML_FILE" \
+            "release-dist/$INSTALLER_FILE" \
             "release-dist/$SUMS_FILE" \
             --verify-tag \
             --title "Financial Planner $TAG" \

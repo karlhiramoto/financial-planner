@@ -196,18 +196,29 @@ Works on **macOS, Windows, and Linux**.
 
 ### Option A: Zero-Build Install for Google Antigravity (Recommended — No Node.js or Git Required)
 
-Requires only **Python 3.10+** and [`uv`](https://docs.astral.sh/uv/). Downloads a SHA-256-verified pre-built plugin bundle (with the single-file dashboard UI already compiled) straight from GitHub Releases into `~/.gemini/config/plugins/financial-planner/`:
+Requires only **Python 3.10+** and [`uv`](https://docs.astral.sh/uv/). Downloads a SHA-256-verified pre-built plugin bundle (with the single-file dashboard UI already compiled) straight from GitHub Releases into `~/.gemini/config/plugins/financial-planner/` (auto-discovered by Antigravity — no manual `plugins.json` edit required):
 
+**macOS / Linux:**
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/karlhiramoto/financial-planner/main/scripts/install_plugin.py
-python3 install_plugin.py   # or `python install_plugin.py` on Windows
+curl -fsSLO https://github.com/karlhiramoto/financial-planner/releases/latest/download/install_plugin.py
+python3 install_plugin.py
 ```
 
-Open **Financial Planner** from Antigravity's side-pane `+` menu or left sidebar, click **Load Isolated Demo Data** to explore, and update future releases with **one click** in **Connections → Plugin Version & Updates** (with an optional 24h auto-check toggle; server startup stays zero-network by default).
+**Windows (PowerShell):**
+```powershell
+Invoke-WebRequest -Uri https://github.com/karlhiramoto/financial-planner/releases/latest/download/install_plugin.py -OutFile install_plugin.py
+python install_plugin.py
+```
+
+*(Note: before the first tagged release is published, you can fetch `scripts/install_plugin.py` directly from `main`. Every published GitHub Release also includes `install_plugin.py` in `SHA256SUMS.txt`.)*
+
+**After installing:** reload/restart Google Antigravity (or toggle the plugin on under **Customizations → Plugins**), then open **Financial Planner** from the side-pane `+` menu or left sidebar and click **Load Isolated Demo Data** to explore. Future updates are **one click** in **Connections → Plugin Version & Updates** (with an optional 24h auto-check toggle; server startup stays zero-network by default).
 
 ### Option B: Clone &amp; Build Locally (Contributors / Custom Builds)
 
 Requires **Python 3.10+**, [`uv`](https://docs.astral.sh/uv/), and **Node.js 22.12+** (or pass `--fetch-ui` to download the verified pre-built dashboard HTML without Node.js).
+
+> **Runtime virtualenv note:** Antigravity runs the MCP server in an isolated virtualenv at `${PLUGIN_DATA}/venv` (`UV_PROJECT_ENVIRONMENT`), keeping `${PLUGIN_ROOT}` read-only, while `rebuild.py` manages `server/.venv` for local tests and Claude Code. On first Antigravity launch after upgrading from an older checkout, `uv` will populate `${PLUGIN_DATA}/venv` once from its cache (or PyPI if uncached). Deleting `${PLUGIN_DATA}/venv` safely resets only the runtime virtualenv without touching `ledger.db` or `profile.yaml`.
 
 #### 1. Clone &amp; Build
 

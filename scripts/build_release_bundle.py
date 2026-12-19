@@ -397,6 +397,7 @@ def build_release_bundle(
     metadata: dict[str, Any] = {
         "schema_version": 1,
         "plugin_name": "financial-planner",
+        "install_source": "release_archive",
         "version": version,
         "tag": tag,
         "commit_sha": resolved_sha,
@@ -454,11 +455,17 @@ def build_release_bundle(
             tmp_zip.unlink()
 
     zip_sha = sha256_file(zip_path)
-    checksums_content = (
-        f"{zip_sha}  {zip_name}\n"
-        f"{dashboard_sha}  {dashboard_name}\n"
-    )
-    checksums_path.write_text(checksums_content, encoding="utf-8", newline="\n")
+    checksum_lines = [
+        f"{zip_sha}  {zip_name}\n",
+        f"{dashboard_sha}  {dashboard_name}\n",
+    ]
+    installer_src = root / "scripts" / "install_plugin.py"
+    if installer_src.is_file() and not installer_src.is_symlink():
+        installer_dst = out_dir / "install_plugin.py"
+        shutil.copyfile(installer_src, installer_dst)
+        installer_sha = sha256_file(installer_dst)
+        checksum_lines.append(f"{installer_sha}  install_plugin.py\n")
+    checksums_path.write_text("".join(checksum_lines), encoding="utf-8", newline="\n")
 
     return ReleaseBuildResult(
         version=version,

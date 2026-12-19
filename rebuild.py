@@ -2138,7 +2138,10 @@ def run_rebuild(
                     check_defects.append(err)
         if include_server:
             venv_dir = root / "server" / ".venv"
-            print(f"  Server venv: {'present' if venv_dir.is_dir() else 'not created yet'} (server/.venv)")
+            print(
+                f"  Server dev/test venv: {'present' if venv_dir.is_dir() else 'not created yet'} "
+                "(server/.venv; Antigravity runtime uses UV_PROJECT_ENVIRONMENT=${PLUGIN_DATA}/venv)"
+            )
         report.registration = check_plugin_registration(
             root,
             platform_name=toolchain.platform_name,

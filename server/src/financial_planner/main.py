@@ -13,6 +13,7 @@ Demo Mode Isolation:
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 from collections.abc import Sequence
 from pathlib import Path
@@ -183,6 +184,14 @@ def cli(argv: list[str] | None = None) -> None:
         help="Agent host: 'antigravity' (MCP App dashboard + app_* tools) or 'claude-code' (no app_* tools)",
     )
     args = parser.parse_args(argv)
+
+    uv_env = os.environ.get("UV_PROJECT_ENVIRONMENT", "")
+    if "${" in uv_env:
+        logging.getLogger(__name__).warning(
+            "UV_PROJECT_ENVIRONMENT contains an unexpanded placeholder (%r); "
+            "verify your MCP host expands ${PLUGIN_DATA} in mcp_config.json env values.",
+            uv_env,
+        )
 
     mcp, _ = create_server(
         data_dir=resolve_data_dir_arg(args.data_dir),
