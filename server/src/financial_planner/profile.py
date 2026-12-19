@@ -216,6 +216,7 @@ class UserProfile(BaseModel):
     secondary_currency: Literal["USD", "EUR"] = "EUR"
     tax_residency_pack: Literal["US", "ES", "US_ES", "EU_GENERIC"] = "US_ES"
     ip_preflight_enabled: bool = True
+    auto_check_updates: bool = False
     default_sync_cadence_hours: int = Field(default=24, ge=1, le=720)
     country_groups: dict[str, CountryGroupConfig] = Field(default_factory=_default_country_groups)
     allocation_targets: list[AllocationTargetConfig] = Field(default_factory=_default_allocation_targets)

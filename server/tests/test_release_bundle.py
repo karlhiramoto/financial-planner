@@ -1,0 +1,522 @@
+"""Tests for scripts/build_release_bundle.py, scripts/install_plugin.py, rebuild.py --fetch-ui, and read-only PLUGIN_ROOT."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_script(rel_path: str, module_name: str) -> Any:
+    script_path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
+    files: dict[str, str] = {
+        "plugin.json": json.dumps({"name": "financial-planner", "version": version}),
+        ".claude-plugin/plugin.json": json.dumps({"name": "financial-planner", "version": version}),
+        "mcp_config.json": json.dumps(
+            {
+                "mcpServers": {
+                    "planner": {
+                        "command": "uv",
+                        "args": ["--directory", "${PLUGIN_ROOT}/server", "run", "--locked", "financial-planner-mcp"],
+                        "env": {
+                            "PYTHONUTF8": "1",
+                            "PYTHONDONTWRITEBYTECODE": "1",
+                            "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv",
+                        },
+                    }
+                }
+            }
+        ),
+        "hooks.json": json.dumps({"financial-readonly-guard": {"PreToolUse": []}}),
+        "README.md": "# Financial Planner\n",
+        "LICENSE": "Apache License Version 2.0\n",
+        "AGENTS.md": "# Contributor docs (must be excluded from release zip)\n",
+        "assets/logo.svg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'></svg>\n",
+        "rules/AGENTS.md": "# Runtime guardrails\n",
+        "skills/demo-skill/SKILL.md": "---\nname: demo-skill\ndescription: demo\n---\n# Demo\n",
+        "hooks/readonly_guard.py": "print('{}')\n",
+        "hooks/session_rules.py": "print('{}')\n",
+        "server/pyproject.toml": f'[project]\nname = "financial-planner-mcp"\nversion = "{version}"\n',
+        "server/uv.lock": "version = 1\n",
+        "server/src/financial_planner/__init__.py": f'__version__ = "{version}"\n',
+        "server/src/financial_planner/constants.py": "SERVER_API_VERSION = 14\n",
+        "server/src/financial_planner/ui_dist/dashboard.html": "<!doctype html><html><body><p>Built UI</p></body></html>",
+        "server/tests/test_dummy.py": "def test_ok(): assert True\n",
+        "scripts/install_plugin.py": "print('installer')\n",
+        "ui/package.json": '{"name": "ui"}\n',
+    }
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+
+def test_build_release_bundle_and_roundtrip_install(tmp_path: Path) -> None:
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_test")
+    installer = _load_script("scripts/install_plugin.py", "fp_install_plugin_test")
+
+    mini_repo = tmp_path / "repo"
+    _make_mini_repo(mini_repo, version="0.2.0")
+    out_dir = tmp_path / "dist"
+
+    res = bundler.build_release_bundle(
+        mini_repo,
+        output_dir=out_dir,
+        expect_tag="v0.2.0",
+        commit_sha="deadbeef",
+        built_at="2026-12-19T12:00:00Z",
+    )
+    assert res.zip_path.is_file()
+    assert res.dashboard_path.is_file()
+    assert res.checksums_path.is_file()
+    assert (out_dir / "install_plugin.py").is_file()
+    assert "install_plugin.py" in res.checksums_path.read_text(encoding="utf-8")
+
+    # Verify excluded dev/docs files are NOT inside the release zip & raw zip carries install_source="release_archive"
+    with zipfile.ZipFile(res.zip_path, "r") as zf:
+        names = set(zf.namelist())
+        assert "plugin.json" in names
+        assert "RELEASE_METADATA.json" in names
+        assert json.loads(zf.read("RELEASE_METADATA.json").decode("utf-8"))["install_source"] == "release_archive"
+        assert "server/src/financial_planner/ui_dist/dashboard.html" in names
+        assert "AGENTS.md" not in names
+        assert "ui/package.json" not in names
+        assert "server/tests/test_dummy.py" not in names
+
+    # Verify install_plugin.py round-trip with mocked HTTPS fetches & plugins.json collision detection
+    zip_bytes = res.zip_path.read_bytes()
+    sums_bytes = res.checksums_path.read_bytes()
+    dl_base = "https://github.com/karlhiramoto/financial-planner/releases/download/v0.2.0"
+    api_payload = json.dumps(
+        {
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": res.zip_path.name, "browser_download_url": f"{dl_base}/{res.zip_path.name}"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": f"{dl_base}/SHA256SUMS.txt"},
+            ],
+        }
+    ).encode("utf-8")
+
+    def fake_fetch(url: str, *, allowed_hosts: Any, max_bytes: int = 0) -> bytes:
+        installer.validate_https_url(url, allowed_hosts)
+        if url.endswith("/releases/latest"):
+            return api_payload
+        if url.endswith("SHA256SUMS.txt"):
+            return sums_bytes
+        if url.endswith(res.zip_path.name):
+            return zip_bytes
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    plugins_json = tmp_path / "plugins.json"
+    other_parent = (tmp_path / "dev_parent").resolve()
+    plugins_json.write_text(
+        json.dumps({"entries": [{"path": other_parent.as_posix(), "include_only": ["financial-planner"]}]}),
+        encoding="utf-8",
+    )
+
+    install_target = tmp_path / "installed" / "financial-planner"
+    install_res = installer.install_from_release(
+        target_dir=install_target,
+        fetch_bytes=fake_fetch,
+        plugins_json_path=plugins_json,
+    )
+    assert install_res["status"] == "installed"
+    assert install_res["installed_version"] == "0.2.0"
+    assert install_res["collision_warning"] is not None
+    assert (install_target / "RELEASE_METADATA.json").is_file()
+    assert (install_target / "server/src/financial_planner/ui_dist/dashboard.html").is_file()
+
+
+def test_build_release_bundle_rejects_version_drift_csp_forbidden_ext_and_leaks(tmp_path: Path) -> None:
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_neg")
+    mini_repo = tmp_path / "repo"
+    _make_mini_repo(mini_repo, version="0.2.0")
+
+    # 1. Tag mismatch
+    with pytest.raises(bundler.ReleaseBundleError, match="does not match"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", expect_tag="v0.2.1")
+
+    # 2. Cross-manifest drift (__init__.py != plugin.json)
+    init_path = mini_repo / "server/src/financial_planner/__init__.py"
+    orig_init = init_path.read_text(encoding="utf-8")
+    init_path.write_text('__version__ = "0.1.9"\n', encoding="utf-8")
+    with pytest.raises(bundler.ReleaseBundleError, match="Version mismatch"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", expect_tag="v0.2.0")
+    init_path.write_text(orig_init, encoding="utf-8")
+
+    # 3. Forbidden file extension inside release tree (.csv)
+    stray_csv = mini_repo / "server/src/financial_planner/leaked.csv"
+    stray_csv.write_text("col1,col2\n1,2\n", encoding="utf-8")
+    with pytest.raises(bundler.ReleaseBundleError, match="Unexpected file extension"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", expect_tag="v0.2.0")
+    stray_csv.unlink()
+
+    # 4. Zero-leak pattern inside packaged source (constructed dynamically so this test file stays zero-leak clean)
+    leak_py = mini_repo / "server/src/financial_planner/leak.py"
+    synthetic_email = "personal.user" + "@" + "gmail.com"
+    leak_py.write_text(f'EMAIL = "{synthetic_email}"\n', encoding="utf-8")
+    with pytest.raises(bundler.ReleaseBundleError, match="Zero-leak"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", expect_tag="v0.2.0")
+    leak_py.unlink()
+
+    # 5. Oversized SKILL.md (>= 24,000 bytes)
+    big_skill = mini_repo / "skills/demo-skill/SKILL.md"
+    orig_skill = big_skill.read_text(encoding="utf-8")
+    big_skill.write_text(orig_skill + ("x" * 24_050), encoding="utf-8")
+    with pytest.raises(bundler.ReleaseBundleError, match="24,000-byte"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", expect_tag="v0.2.0")
+    big_skill.write_text(orig_skill, encoding="utf-8")
+
+    # 6. CSP violation (including duplicate-attribute bypass attempt)
+    (mini_repo / "server/src/financial_planner/ui_dist/dashboard.html").write_text(
+        '<!doctype html><html><head><link href="https://cdn.example.com/a.css" href="data:text/css,"></head></html>',
+        encoding="utf-8",
+    )
+    with pytest.raises(bundler.ReleaseBundleError, match="CSP"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", expect_tag="v0.2.0")
+
+
+def test_install_plugin_upgrade_check_only_sha_mismatch_and_rebuild_fetch_ui_cli_conflicts(tmp_path: Path) -> None:
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_up")
+    installer = _load_script("scripts/install_plugin.py", "fp_install_plugin_up")
+    rebuild = _load_script("rebuild.py", "fp_rebuild_conflicts_test")
+
+    # Build v0.2.0 and v0.3.0 releases; v0.2.0 has an extra file removed in v0.3.0 and a case-renamed file
+    repo2 = tmp_path / "repo2"
+    _make_mini_repo(repo2, version="0.2.0")
+    (repo2 / "server/src/financial_planner/old_only.py").write_text("OLD = 1\n", encoding="utf-8")
+    (repo2 / "server/src/financial_planner/CaseFile.py").write_text("V2 = 1\n", encoding="utf-8")
+    res2 = bundler.build_release_bundle(repo2, output_dir=tmp_path / "d2", expect_tag="v0.2.0")
+
+    repo3 = tmp_path / "repo3"
+    _make_mini_repo(repo3, version="0.3.0")
+    (repo3 / "server/src/financial_planner/casefile.py").write_text("V3 = 1\n", encoding="utf-8")
+    res3 = bundler.build_release_bundle(repo3, output_dir=tmp_path / "d3", expect_tag="v0.3.0")
+
+    def _make_fetcher(res_obj: Any, tag: str, *, bad_sha: bool = False) -> Any:
+        dl_base = f"https://github.com/karlhiramoto/financial-planner/releases/download/{tag}"
+        api_bytes = json.dumps(
+            {
+                "tag_name": tag,
+                "assets": [
+                    {"name": res_obj.zip_path.name, "browser_download_url": f"{dl_base}/{res_obj.zip_path.name}"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": f"{dl_base}/SHA256SUMS.txt"},
+                ],
+            }
+        ).encode("utf-8")
+        sums_bytes = (
+            f"{'0' * 64}  {res_obj.zip_path.name}\n".encode("utf-8")
+            if bad_sha
+            else res_obj.checksums_path.read_bytes()
+        )
+        zip_bytes = res_obj.zip_path.read_bytes()
+
+        def _fetch(url: str, *, allowed_hosts: Any, max_bytes: int = 0) -> bytes:
+            installer.validate_https_url(url, allowed_hosts)
+            if "/releases/" in url and "api.github.com" in url:
+                return api_bytes
+            if url.endswith("SHA256SUMS.txt"):
+                return sums_bytes
+            return zip_bytes
+
+        return _fetch
+
+    target = tmp_path / "plugins" / "financial-planner"
+    # Dry-run & check-only do not write target
+    chk = installer.install_from_release(target_dir=target, check_only=True, fetch_bytes=_make_fetcher(res2, "v0.2.0"))
+    assert chk["status"] == "check_only"
+    assert not target.exists()
+    dry = installer.install_from_release(target_dir=target, dry_run=True, fetch_bytes=_make_fetcher(res2, "v0.2.0"))
+    assert dry["status"] == "dry_run"
+    assert not target.exists()
+
+    # Hostile zip paths (NTFS ADS ':' and traversal) & empty-userinfo URLs are rejected
+    with pytest.raises(installer.InstallError, match="Unsafe path segment"):
+        installer._safe_zip_member_path("plugin.json:stream")
+    with pytest.raises(installer.InstallError, match="credentials"):
+        installer.validate_https_url(
+            "https://@github.com/karlhiramoto/financial-planner/releases/download/v0.2.0/x.zip",
+            installer.ALLOWED_DOWNLOAD_HOSTS,
+        )
+
+    # Install v0.2.0, then upgrade to v0.3.0 and verify old_only.py is pruned while case-renamed file survives
+    r1 = installer.install_from_release(target_dir=target, fetch_bytes=_make_fetcher(res2, "v0.2.0"))
+    assert r1["status"] == "installed"
+    assert (target / "server/src/financial_planner/old_only.py").is_file()
+
+    # SHA-256 mismatch aborts without modifying v0.2.0
+    with pytest.raises(installer.InstallError, match="SHA-256"):
+        installer.install_from_release(target_dir=target, fetch_bytes=_make_fetcher(res3, "v0.3.0", bad_sha=True))
+    assert (target / "server/src/financial_planner/old_only.py").is_file()
+
+    r2 = installer.install_from_release(target_dir=target, fetch_bytes=_make_fetcher(res3, "v0.3.0"))
+    assert r2["status"] == "updated"
+    assert r2["previous_version"] == "0.2.0"
+    assert r2["installed_version"] == "0.3.0"
+    assert not (target / "server/src/financial_planner/old_only.py").exists()
+    assert (target / "server/src/financial_planner/casefile.py").read_text(encoding="utf-8") == "V3 = 1\n"
+
+    # Verify rebuild.py --fetch-ui CLI conflict validation & reexec argv preservation
+    parser = rebuild.build_arg_parser()
+    for bad_argv in (
+        ["--fetch-ui", "--server-only"],
+        ["--fetch-ui", "--force-npm"],
+        ["--fetch-ui", "--test"],
+        ["--fetch-ui", "--e2e"],
+        ["--fetch-ui", "--install-browsers"],
+        ["--fetch-ui", "--check-only"],
+    ):
+        with pytest.raises(rebuild.RebuildError):
+            rebuild.validate_args(parser.parse_args(bad_argv))
+
+    reexec = rebuild._reconstruct_reexec_argv(parser.parse_args(["--pull", "--fetch-ui"]))
+    assert "--fetch-ui" in reexec and "--pull" not in reexec
+
+
+def test_rebuild_fetch_ui_verifies_sha256_and_writes_bundle(tmp_path: Path) -> None:
+    rebuild = _load_script("rebuild.py", "fp_rebuild_fetch_ui_test")
+    mini_repo = tmp_path / "repo"
+    _make_mini_repo(mini_repo, version="0.2.0")
+    (mini_repo / "server/src/financial_planner/ui_dist/dashboard.html").unlink()
+
+    html_bytes = b"<!doctype html><html><body>Fetched UI</body></html>"
+    html_sha = hashlib.sha256(html_bytes).hexdigest()
+
+    def fake_fetch(url: str, _cap: int) -> bytes:
+        rebuild._validate_release_url(url)
+        if url.endswith("SHA256SUMS.txt"):
+            return f"{html_sha}  dashboard-v0.2.0.html\n".encode("utf-8")
+        if url.endswith("dashboard-v0.2.0.html"):
+            return html_bytes
+        raise AssertionError(url)
+
+    out_path = rebuild.fetch_prebuilt_ui_bundle(mini_repo, dry_run=False, fetch_bytes=fake_fetch)
+    assert out_path.read_bytes() == html_bytes
+
+    def bad_sha_fetch(url: str, _cap: int) -> bytes:
+        if url.endswith("SHA256SUMS.txt"):
+            return f"{'f' * 64}  dashboard-v0.2.0.html\n".encode("utf-8")
+        return html_bytes
+
+    with pytest.raises(rebuild.RebuildError, match="SHA-256 mismatch"):
+        rebuild.fetch_prebuilt_ui_bundle(mini_repo, dry_run=False, fetch_bytes=bad_sha_fetch)
+
+    # CSP-violating HTML must be rejected BEFORE replacing existing dashboard.html on disk
+    bad_html = b'<!doctype html><html><head><script src="https://evil.cdn/x.js" src=""></script></head></html>'
+    bad_html_sha = hashlib.sha256(bad_html).hexdigest()
+
+    def csp_bad_fetch(url: str, _cap: int) -> bytes:
+        if url.endswith("SHA256SUMS.txt"):
+            return f"{bad_html_sha}  dashboard-v0.2.0.html\n".encode("utf-8")
+        return bad_html
+
+    with pytest.raises(rebuild.RebuildError, match="CSP"):
+        rebuild.fetch_prebuilt_ui_bundle(mini_repo, dry_run=False, fetch_bytes=csp_bad_fetch)
+    assert out_path.read_bytes() == html_bytes
+
+
+def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp_path: Path) -> None:
+    """Verify mcp_config.json's UV_PROJECT_ENVIRONMENT keeps PLUGIN_ROOT strictly read-only."""
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        pytest.skip("uv executable not available on PATH")
+
+    ro_plugin = tmp_path / "plugin_ro"
+    server_dst = ro_plugin / "server"
+    shutil.copytree(
+        REPO_ROOT / "server" / "src",
+        server_dst / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copyfile(REPO_ROOT / "server" / "pyproject.toml", server_dst / "pyproject.toml")
+    shutil.copyfile(REPO_ROOT / "server" / "uv.lock", server_dst / "uv.lock")
+
+    # Make plugin root read-only on POSIX (and files read-only on Windows)
+    def _set_readonly(path: Path, readonly: bool) -> None:
+        for root_dir, _dirnames, filenames in os.walk(path, topdown=False):
+            for fname in filenames:
+                fpath = Path(root_dir) / fname
+                mode = (stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH) if readonly else (stat.S_IRUSR | stat.S_IWUSR)
+                try:
+                    os.chmod(fpath, mode)
+                except OSError:
+                    pass
+            if sys.platform != "win32":
+                dmode = 0o555 if readonly else 0o755
+                try:
+                    os.chmod(root_dir, dmode)
+                except OSError:
+                    pass
+
+    plugin_data_venv = tmp_path / "plugin_data" / "venv"
+    _set_readonly(ro_plugin, True)
+    try:
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["UV_COMPILE_BYTECODE"] = "1"
+        env["UV_PROJECT_ENVIRONMENT"] = str(plugin_data_venv)
+        res = subprocess.run(
+            [
+                uv_bin,
+                "--directory",
+                str(server_dst),
+                "run",
+                "--locked",
+                "--offline",
+                "financial-planner-mcp",
+                "--help",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=120,
+        )
+        if res.returncode != 0 and any(
+            hint in (res.stderr or "").lower()
+            for hint in ("offline", "cache", "no solution found", "failed to fetch")
+        ):
+            pytest.skip(f"uv offline cache missing locked wheels on this host: {res.stderr.strip()[:200]}")
+        assert res.returncode == 0, f"uv run failed: stdout={res.stdout}\nstderr={res.stderr}"
+        assert "Financial Planner" in res.stdout
+        assert not (server_dst / ".venv").exists()
+        assert plugin_data_venv.is_dir()
+    finally:
+        _set_readonly(ro_plugin, False)
+
+
+def test_install_plugin_refuses_unowned_git_or_marketplace_directory_without_force(tmp_path: Path) -> None:
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_own_test")
+    installer = _load_script("scripts/install_plugin.py", "fp_install_own_test")
+
+    repo = tmp_path / "repo"
+    _make_mini_repo(repo, version="0.2.0")
+    res = bundler.build_release_bundle(repo, output_dir=tmp_path / "dist", expect_tag="v0.2.0")
+    dl_base = "https://github.com/karlhiramoto/financial-planner/releases/download/v0.2.0"
+    api_bytes = json.dumps(
+        {
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": res.zip_path.name, "browser_download_url": f"{dl_base}/{res.zip_path.name}"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": f"{dl_base}/SHA256SUMS.txt"},
+            ],
+        }
+    ).encode("utf-8")
+
+    def _fetch(url: str, *, allowed_hosts: Any, max_bytes: int = 0) -> bytes:
+        installer.validate_https_url(url, allowed_hosts)
+        if "api.github.com" in url:
+            return api_bytes
+        if url.endswith("SHA256SUMS.txt"):
+            return res.checksums_path.read_bytes()
+        return res.zip_path.read_bytes()
+
+    # 1. Existing git checkout refused unless force=True
+    git_target = tmp_path / "git_target"
+    git_target.mkdir()
+    (git_target / ".git").mkdir()
+    (git_target / "plugin.json").write_text('{"version":"0.1.0"}', encoding="utf-8")
+    with pytest.raises(installer.InstallError, match="git checkout"):
+        installer.install_from_release(target_dir=git_target, fetch_bytes=_fetch)
+
+    # 2. Existing Marketplace / non-installer directory refused unless force=True
+    mkt_target = tmp_path / "mkt_target"
+    mkt_target.mkdir()
+    (mkt_target / "plugin.json").write_text('{"version":"0.1.0"}', encoding="utf-8")
+    (mkt_target / "RELEASE_METADATA.json").write_text(
+        json.dumps({"install_source": "release_archive", "version": "0.1.0"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(installer.InstallError, match="not installed by install_plugin.py"):
+        installer.install_from_release(target_dir=mkt_target, fetch_bytes=_fetch)
+
+    # 3. Passing force=True succeeds and stamps install_source="github_release_installer"
+    forced = installer.install_from_release(target_dir=mkt_target, force=True, fetch_bytes=_fetch)
+    assert forced["installed_version"] == "0.2.0"
+    meta = json.loads((mkt_target / "RELEASE_METADATA.json").read_text(encoding="utf-8"))
+    assert meta["install_source"] == "github_release_installer"
+
+
+@pytest.mark.parametrize(
+    ("html", "should_fail"),
+    [
+        ('<!doctype html><html><body><script>console.log(1)</script><link href="data:text/css,body{}"></body></html>', False),
+        ('<!doctype html><html><head><script src="https://cdn.example.com/a.js"></script></head></html>', True),
+        ('<!doctype html><html><body><svg><script href="https://cdn.example.com/a.js"></script></svg></body></html>', True),
+        ('<!doctype html><html><head><link href="https://cdn.example.com/a.css" href="data:text/css,"></head></html>', True),
+        ('<!doctype html><html><head><link href="blob:https://cdn.example.com/1"></head></html>', True),
+        ('<!doctype html><html><head><base href="https://evil.example/"></head></html>', True),
+        ('<!doctype html><html><body><iframe srcdoc="<script src=https://evil.example/a.js></script>"></iframe></body></html>', True),
+        ('<!doctype html><html><head><meta http-equiv="refresh" content="0;https://evil.example"></head></html>', True),
+        ('<!doctype html><html><body><object data="https://evil.example/a.swf"></object></body></html>', True),
+    ],
+)
+def test_four_way_csp_inspector_parity(html: str, should_fail: bool) -> None:
+    """All 4 stdlib/server CSP HTML inspectors must reach identical verdicts on the same corpus."""
+    from financial_planner import updater
+
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_csp_bundler")
+    installer = _load_script("scripts/install_plugin.py", "fp_csp_installer")
+    rebuild = _load_script("rebuild.py", "fp_csp_rebuild")
+
+    parsers = [
+        ("updater", updater._CspHtmlInspector()),
+        ("build_release_bundle", bundler._CspHtmlInspector()),
+        ("install_plugin", installer._CspHtmlInspector()),
+        ("rebuild", rebuild._BundleCspHtmlParser()),
+    ]
+    for label, parser in parsers:
+        parser.feed(html)
+        parser.close()
+        assert bool(parser.violations) is should_fail, f"{label} diverged on {html!r}: {parser.violations}"
+
+
+@pytest.mark.parametrize(
+    ("member", "should_fail"),
+    [
+        ("server/src/financial_planner/main.py", False),
+        ("../escape.py", True),
+        ("/etc/passwd", True),
+        ("C:/Windows/win.ini", True),
+        ("plugin.json:ads", True),
+        ("server/CON .txt", True),
+        ("bad\x07name.py", True),
+    ],
+)
+def test_two_way_zip_path_sanitizer_parity(member: str, should_fail: bool) -> None:
+    """updater.py and scripts/install_plugin.py must reach identical verdicts on zip member paths."""
+    from financial_planner import updater
+
+    installer = _load_script("scripts/install_plugin.py", "fp_zip_path_installer")
+    for label, fn, exc_cls in (
+        ("updater", updater._safe_zip_member_path, updater.PluginUpdateError),
+        ("install_plugin", installer._safe_zip_member_path, installer.InstallError),
+    ):
+        if should_fail:
+            with pytest.raises(exc_cls):
+                fn(member)
+        else:
+            assert fn(member) == member, label

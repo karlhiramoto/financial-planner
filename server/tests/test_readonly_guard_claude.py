@@ -253,6 +253,20 @@ def test_claude_asks_on_local_backup_restore_tool(tool_name: str) -> None:
     assert "approval" in reason.lower()
 
 
+def test_claude_plugin_update_tools_allow_check_and_ask_on_install() -> None:
+    assert run_claude_guard(claude_payload(f"{LOCAL}check_plugin_updates", {"force": True})) == ""
+    assert run_claude_guard(claude_payload(f"{LOCAL}app_check_plugin_updates", {"force": False})) == ""
+    for tool_name in (
+        f"{LOCAL}update_plugin",
+        f"{LOCAL}update_plugin:v1",
+        f"{LOCAL}app_install_plugin_update",
+        f"{LOCAL}app_install_plugin_update__v1",
+    ):
+        decision, reason = decision_of(run_claude_guard(claude_payload(tool_name, {"confirm": True})))
+        assert decision == "ask", tool_name
+        assert "plugin installation" in reason.lower()
+
+
 @pytest.mark.parametrize(
     ("tool_name", "tool_input"),
     [

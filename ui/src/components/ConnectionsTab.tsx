@@ -18,11 +18,13 @@ import {
   CredentialChecklistItem,
   HostBridge,
   InstitutionItem,
+  PluginUpdateStatus,
   isSafeHttpUrl,
 } from '../types';
 import { errMsg } from '../lib/format';
 import { getIsoCountryName } from '../lib/isoCountries';
 import { BackupRestoreCard } from './BackupRestoreCard';
+import { PluginUpdatesCard } from './PluginUpdatesCard';
 import { CredentialForm } from './connections/CredentialForm';
 import { DriveFoldersCard } from './connections/DriveFoldersCard';
 import { EnableBankingAuthPanel } from './connections/EnableBankingAuthPanel';
@@ -91,6 +93,7 @@ interface Props {
   ) => Promise<void>;
   onRefresh: () => Promise<void>;
   onBackupImported?: (mode: 'full' | 'connections_only' | 'credentials_only') => Promise<void>;
+  onPluginUpdateChange?: (next: PluginUpdateStatus) => void;
   onLoadDemo: () => Promise<void>;
   onSwitchToLive: () => Promise<void>;
 }
@@ -111,6 +114,7 @@ export const ConnectionsTab: React.FC<Props> = ({
   onSyncInstitution,
   onRefresh,
   onBackupImported,
+  onPluginUpdateChange,
   onLoadDemo,
   onSwitchToLive,
 }) => {
@@ -1285,6 +1289,18 @@ export const ConnectionsTab: React.FC<Props> = ({
         canOpenLinks={bridge.canOpenLinks}
         onOpenExternal={handleOpenExternal}
         onRefresh={onRefresh}
+      />
+
+      <PluginUpdatesCard
+        pluginUpdate={connections.plugin_update}
+        bridge={bridge}
+        dataMode={dataMode ?? connections.data_mode}
+        dataModeResetSeq={dataModeResetSeq}
+        modeSwitching={isModeSwitching}
+        canCallServerTools={canSync}
+        syncPending={syncPending || syncingCountry !== null || syncingInstitutionId !== null}
+        onOpenExternal={handleOpenExternal}
+        onUpdateStatusChange={onPluginUpdateChange}
       />
     </>
   );

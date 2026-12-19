@@ -113,6 +113,7 @@ LOCAL_SAFE_TOOLS = {
     "switch_data_mode",
     "export_database_backup",
     "inspect_database_backup",
+    "check_plugin_updates",
     "analyze_portfolio_performance",
     "analyze_tax_loss_harvesting",
     "simulate_tax_plan",
@@ -160,13 +161,17 @@ LOCAL_SAFE_TOOLS = {
     "app_list_ingested_documents",
     "app_get_ingested_document_preview",
     "app_update_ingested_documents_status",
+    "app_check_plugin_updates",
 }
 
 # Verified local financial-planner tools that overwrite/merge local ledger.db / profile.yaml
-# and therefore require explicit host-level user confirmation when invoked via LLM PreToolUse.
+# or plugin installation files and therefore require explicit host-level user confirmation
+# when invoked via LLM PreToolUse.
 LOCAL_FORCE_ASK_TOOLS = {
     "import_database_backup",
     "app_import_backup",
+    "update_plugin",
+    "app_install_plugin_update",
 }
 
 WORKSPACE_MUTATE_CMD_RE = re.compile(
@@ -416,11 +421,17 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
                 }
 
         if gate_names & LOCAL_FORCE_ASK_TOOLS:
+            is_plugin_update_tool = bool(gate_names & {"update_plugin", "app_install_plugin_update"})
             return {
                 "decision": "force_ask",
                 "reason": (
-                    f"Financial Planner safety guard: '{effective_tool}' modifies local ledger.db "
-                    "and profile.yaml and requires explicit per-call user approval."
+                    f"Financial Planner safety guard: '{effective_tool}' modifies local plugin installation "
+                    "files and requires explicit per-call user approval."
+                    if is_plugin_update_tool
+                    else (
+                        f"Financial Planner safety guard: '{effective_tool}' modifies local ledger.db "
+                        "and profile.yaml and requires explicit per-call user approval."
+                    )
                 ),
             }
 

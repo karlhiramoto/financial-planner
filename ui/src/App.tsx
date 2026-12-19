@@ -60,6 +60,7 @@ import {
   ImportTickerCategoriesResult,
   NetWorthSummary,
   PlanningTabFilters,
+  PluginUpdateStatus,
   PortfolioPerformance,
   RealEstateSummaryReport,
   RebalancingPlan,
@@ -1506,6 +1507,66 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     await fetchTabStateRef.current('connections', currencyRef.current);
   };
 
+  const autoUpdateCheckedRef = useRef(false);
+
+  useEffect(() => {
+    if (
+      autoUpdateCheckedRef.current ||
+      !connected ||
+      !canCallServerTools ||
+      modeSwitching ||
+      dataMode !== 'live' ||
+      !connections?.plugin_update?.should_auto_check
+    ) {
+      return;
+    }
+    autoUpdateCheckedRef.current = true;
+    let cancelled = false;
+    let settled = false;
+    void bridge
+      .callServerTool('app_check_plugin_updates', { force: false })
+      .then((res) => {
+        settled = true;
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          dataModeRef.current !== 'live' ||
+          !isPlainObject(res) ||
+          !isPlainObject(res.plugin_update)
+        ) {
+          return;
+        }
+        const nextStatus = res.plugin_update as unknown as PluginUpdateStatus;
+        setConnections((prev) => (prev ? { ...prev, plugin_update: nextStatus } : prev));
+      })
+      .catch(() => {
+        settled = true;
+        // Silent offline fallback for opt-in background update checks.
+      });
+    return () => {
+      cancelled = true;
+      if (!settled) {
+        autoUpdateCheckedRef.current = false;
+      }
+    };
+  }, [bridge, canCallServerTools, connected, connections?.plugin_update?.should_auto_check, dataMode, modeSwitching]);
+
+  const handlePluginUpdateChange = useCallback((next: PluginUpdateStatus) => {
+    setConnections((prev) => (prev ? { ...prev, plugin_update: next } : prev));
+    if (dataModeRef.current === 'live') {
+      setProfile((prev) => (prev ? { ...prev, auto_check_updates: next.auto_check_updates } : prev));
+    }
+  }, []);
+
+  const hasPluginUpdateBadge = Boolean(
+    connections?.plugin_update?.update_available || connections?.plugin_update?.pending_restart_version,
+  );
+  const pluginUpdateBadgeLabel = connections?.plugin_update?.pending_restart_version
+    ? `Plugin v${connections.plugin_update.pending_restart_version} installed; restart required`
+    : connections?.plugin_update?.latest_version
+      ? `Plugin update v${connections.plugin_update.latest_version} available`
+      : 'Plugin update available';
+
   const activeTabHasData =
     (activeTab === 'overview' && Boolean(netWorth)) ||
     (activeTab === 'accounts' && Boolean(accountsOverview)) ||
@@ -1613,15 +1674,37 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             role="tab"
             aria-selected={activeTab === t.id}
             aria-controls={`fp-panel-${t.id}`}
+            aria-describedby={t.id === 'connections' && hasPluginUpdateBadge ? 'fp-connections-update-desc' : undefined}
+            title={t.id === 'connections' && hasPluginUpdateBadge ? pluginUpdateBadgeLabel : undefined}
             className={`fp-tab ${activeTab === t.id ? 'fp-tab--active' : ''}`}
             onClick={() => handleSelectTab(t.id)}
             onKeyDown={(e) => handleTabKeyDown(e, idx)}
           >
             {t.icon}
             {t.label}
+            {t.id === 'connections' && hasPluginUpdateBadge && (
+              <span
+                aria-hidden="true"
+                data-testid="connections-update-dot"
+                style={{
+                  display: 'inline-block',
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: 'var(--fp-warning, #d97706)',
+                  marginLeft: 4,
+                  verticalAlign: 'middle',
+                }}
+              />
+            )}
           </button>
         ))}
       </nav>
+      {hasPluginUpdateBadge && (
+        <span id="fp-connections-update-desc" className="fp-sr-only">
+          {pluginUpdateBadgeLabel}
+        </span>
+      )}
 
       <main
         id={`fp-panel-${activeTab}`}
@@ -1819,6 +1902,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             onSyncInstitution={handleRunInstitutionSync}
             onRefresh={() => fetchTabState('connections', currency)}
             onBackupImported={handleBackupImported}
+            onPluginUpdateChange={handlePluginUpdateChange}
             onLoadDemo={handleLoadDemo}
             onSwitchToLive={handleSwitchToLive}
           />

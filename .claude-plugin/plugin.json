@@ -18,6 +18,7 @@
         "--directory",
         "${CLAUDE_PLUGIN_ROOT}/server",
         "run",
+        "--locked",
         "financial-planner-mcp",
         "--host-mode",
         "claude-code"

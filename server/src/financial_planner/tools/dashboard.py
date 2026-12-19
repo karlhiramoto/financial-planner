@@ -576,6 +576,7 @@ def register(ctx: ToolContext) -> None:
                 "secondary_currency",
                 "tax_residency_pack",
                 "ip_preflight_enabled",
+                "auto_check_updates",
                 "default_sync_cadence_hours",
             }
             unknown_general = sorted(set(payload.keys()) - allowed_general_keys)
@@ -611,6 +612,11 @@ def register(ctx: ToolContext) -> None:
                 validated_general["ip_preflight_enabled"] = _parse_strict_bool(
                     payload["ip_preflight_enabled"],
                     field="ip_preflight_enabled",
+                )
+            if "auto_check_updates" in payload:
+                validated_general["auto_check_updates"] = _parse_strict_bool(
+                    payload["auto_check_updates"],
+                    field="auto_check_updates",
                 )
             if "default_sync_cadence_hours" in payload:
                 raw_cadence = payload["default_sync_cadence_hours"]

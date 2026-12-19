@@ -495,6 +495,12 @@ textarea:focus-visible {
   background: color-mix(in srgb, var(--fp-warning) 10%, var(--fp-bg));
 }
 
+.fp-alert--ok {
+  border-color: var(--fp-success);
+  background: var(--fp-bg-soft);
+  background: color-mix(in srgb, var(--fp-success) 10%, var(--fp-bg));
+}
+
 .fp-alert--danger {
   border-color: var(--fp-danger);
   color: var(--fp-danger);

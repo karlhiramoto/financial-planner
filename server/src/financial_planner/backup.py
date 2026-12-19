@@ -2492,6 +2492,7 @@ def _merge_profiles_for_connections_only(
         existing_folders_by_id[folder.folder_id] = incoming
     data["gdrive_folders"] = list(existing_folders_by_id.values())
     data["ip_preflight_enabled"] = imported.ip_preflight_enabled
+    data["auto_check_updates"] = imported.auto_check_updates
     data["default_sync_cadence_hours"] = imported.default_sync_cadence_hours
 
     if apply_preferences:
