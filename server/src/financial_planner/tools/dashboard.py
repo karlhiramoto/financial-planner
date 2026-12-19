@@ -818,6 +818,29 @@ def register(ctx: ToolContext) -> None:
             if section == "country_groups":
                 if validated_country_groups is None:
                     raise RuntimeError("country_groups were not validated before profile mutation.")
+                removed_codes = {
+                    code.strip().upper() for code in profile.country_groups
+                } - set(validated_country_groups.keys())
+                if removed_codes:
+                    orphans: dict[str, list[str]] = {}
+                    for inst in runtime.repo.list_institutions(enabled_only=False):
+                        cg = str(inst.get("country_group") or "").strip().upper()
+                        if cg in removed_codes:
+                            label = str(inst.get("name") or inst.get("id") or "institution")
+                            orphans.setdefault(cg, []).append(f"institution '{label}'")
+                    for portal in runtime.repo.list_property_portals():
+                        cg = str(portal.get("country_group") or "").strip().upper()
+                        if cg in removed_codes:
+                            label = str(portal.get("name") or portal.get("id") or "portal")
+                            orphans.setdefault(cg, []).append(f"property portal '{label}'")
+                    if orphans:
+                        details = "; ".join(
+                            f"{code} (used by {', '.join(refs)})" for code, refs in sorted(orphans.items())
+                        )
+                        raise ValueError(
+                            f"Cannot remove or rename country group(s) still referenced by configured sources: {details}. "
+                            "Reassign those sources first."
+                        )
                 current_data["country_groups"] = {
                     code: cfg.model_dump(mode="json") for code, cfg in validated_country_groups.items()
                 }

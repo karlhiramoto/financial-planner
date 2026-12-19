@@ -24,6 +24,7 @@ export interface SettingsDialogProps {
   canEdit: boolean;
   onClose: () => void;
   onSaveSection: (section: ProfileSaveSection, payload: Record<string, unknown>) => Promise<boolean>;
+  onSaveError?: (message: string) => void;
   onNavigateTab: (tab: TabId) => void;
 }
 
@@ -143,6 +144,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   canEdit,
   onClose,
   onSaveSection,
+  onSaveError,
   onNavigateTab,
 }) => {
   const titleId = useId();
@@ -152,9 +154,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const wasOpenRef = useRef<boolean>(false);
   const hydratedProfileRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
-  const saveSeqRef = useRef<number>(0);
+  const savingRef = useRef<boolean>(false);
+  const openRef = useRef<boolean>(open);
+  openRef.current = open;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onSaveErrorRef = useRef(onSaveError);
+  onSaveErrorRef.current = onSaveError;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -164,6 +170,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, []);
 
   const [section, setSection] = useState<SettingsSectionId>(initialSection);
+  const sectionRef = useRef<SettingsSectionId>(section);
+  sectionRef.current = section;
   const [saving, setSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -251,8 +259,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     if (!open) {
       wasOpenRef.current = false;
       hydratedProfileRef.current = false;
-      saveSeqRef.current += 1;
-      setSaving(false);
       return;
     }
     if (!wasOpenRef.current) {
@@ -353,10 +359,41 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   };
 
   const derivedBirthAge = birthDate.trim() ? computeAgeFromBirthDate(birthDate) : null;
+  const canSave = canEdit && profile !== null && !saving;
+
+  const runSave = async (
+    submitSection: SettingsSectionId,
+    apiSection: ProfileSaveSection,
+    payload: Record<string, unknown>,
+    successMessage: string,
+  ) => {
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const applied = await onSaveSection(apiSection, payload);
+      if (mountedRef.current && applied && openRef.current && sectionRef.current === submitSection) {
+        setSavedMsg(successMessage);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = errMsg(err);
+        if (openRef.current && sectionRef.current === submitSection) {
+          setErrorMsg(msg);
+        } else {
+          onSaveErrorRef.current?.(`Could not save settings: ${msg}`);
+        }
+      }
+    } finally {
+      if (mountedRef.current) {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    }
+  };
 
   const handleSaveGeneral = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (!canEdit || !profile || savingRef.current) return;
     setErrorMsg(null);
     setSavedMsg(null);
     const cadence = parseStrictInt(syncCadenceHours);
@@ -364,33 +401,23 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       setErrorMsg('Default sync cadence must be a whole number between 1 and 720 hours.');
       return;
     }
-    const seq = ++saveSeqRef.current;
-    setSaving(true);
-    try {
-      const applied = await onSaveSection('general', {
+    await runSave(
+      'general',
+      'general',
+      {
         base_currency: baseCurrency,
         secondary_currency: secondaryCurrency,
         tax_residency_pack: taxResidencyPack,
         ip_preflight_enabled: ipPreflightEnabled,
         default_sync_cadence_hours: cadence,
-      });
-      if (mountedRef.current && saveSeqRef.current === seq && applied) {
-        setSavedMsg('General & sync settings saved.');
-      }
-    } catch (err) {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setErrorMsg(errMsg(err));
-      }
-    } finally {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setSaving(false);
-      }
-    }
+      },
+      'General & sync settings saved.',
+    );
   };
 
   const handleSavePlanning = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (!canEdit || !profile || savingRef.current) return;
     setErrorMsg(null);
     setSavedMsg(null);
 
@@ -490,10 +517,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return;
     }
 
-    const seq = ++saveSeqRef.current;
-    setSaving(true);
-    try {
-      const applied = await onSaveSection('planning_assumptions', {
+    await runSave(
+      'planning',
+      'planning_assumptions',
+      {
         birth_date: trimmedDob || null,
         current_age: effectiveAge,
         retirement_age: retAge,
@@ -510,24 +537,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         social_security_annual_usd: parsedSsUsd,
         eu_pension_age: parsedEuAge,
         eu_pension_annual_eur: parsedEuEur,
-      });
-      if (mountedRef.current && saveSeqRef.current === seq && applied) {
-        setSavedMsg('Planning & retirement assumptions saved.');
-      }
-    } catch (err) {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setErrorMsg(errMsg(err));
-      }
-    } finally {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setSaving(false);
-      }
-    }
+      },
+      'Planning & retirement assumptions saved.',
+    );
   };
 
   const handleSaveSwapPairs = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (!canEdit || !profile || savingRef.current) return;
     setErrorMsg(null);
     setSavedMsg(null);
 
@@ -558,27 +575,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       pairs[cleanTicker] = uniqueRepls;
     }
 
-    const seq = ++saveSeqRef.current;
-    setSaving(true);
-    try {
-      const applied = await onSaveSection('swap_pairs', { pairs });
-      if (mountedRef.current && saveSeqRef.current === seq && applied) {
-        setSavedMsg('Tax-loss harvesting swap pairs saved.');
-      }
-    } catch (err) {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setErrorMsg(errMsg(err));
-      }
-    } finally {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setSaving(false);
-      }
-    }
+    await runSave('swap_pairs', 'swap_pairs', { pairs }, 'Tax-loss harvesting swap pairs saved.');
   };
 
   const handleSaveCountryGroups = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (!canEdit || !profile || savingRef.current) return;
     setErrorMsg(null);
     setSavedMsg(null);
 
@@ -622,27 +624,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return;
     }
 
-    const seq = ++saveSeqRef.current;
-    setSaving(true);
-    try {
-      const applied = await onSaveSection('country_groups', { groups });
-      if (mountedRef.current && saveSeqRef.current === seq && applied) {
-        setSavedMsg('VPN country groups saved.');
-      }
-    } catch (err) {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setErrorMsg(errMsg(err));
-      }
-    } finally {
-      if (mountedRef.current && saveSeqRef.current === seq) {
-        setSaving(false);
-      }
-    }
+    await runSave('country_groups', 'country_groups', { groups }, 'VPN country groups saved.');
   };
 
   const switchSection = (nextSection: SettingsSectionId) => {
-    saveSeqRef.current += 1;
-    setSaving(false);
     setSection(nextSection);
     setErrorMsg(null);
     setSavedMsg(null);
@@ -693,6 +678,16 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             <Info size={14} aria-hidden="true" />
             <span>
               Demo Mode is active. Saved changes apply only to the isolated demo profile and will not modify your live{' '}
+              <code>profile.yaml</code>.
+            </span>
+          </div>
+        )}
+
+        {profile === null && (
+          <div className="fp-alert fp-alert--warn" role="status" data-testid="settings-profile-unloaded">
+            <Info size={14} aria-hidden="true" />
+            <span>
+              Profile settings have not loaded yet. Refresh the dashboard before editing or saving to avoid overwriting{' '}
               <code>profile.yaml</code>.
             </span>
           </div>
@@ -792,7 +787,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     value={syncCadenceHours}
                     onChange={(e) => setSyncCadenceHours(e.target.value)}
                   />
-                  <span className="fp-field-hint">Freshness window before re-syncing (1–720h, default 24h).</span>
+                  <span className="fp-field-hint">
+                    Default freshness window for new institutions and existing ones using the previous default (1–720h).
+                  </span>
                 </label>
               </div>
 
@@ -811,7 +808,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <button
                   type="submit"
                   className="fp-btn fp-btn--primary"
-                  disabled={!canEdit || saving}
+                  disabled={!canSave}
                 >
                   {saving ? 'Saving…' : 'Save General Settings'}
                 </button>
@@ -1082,7 +1079,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <button
                   type="submit"
                   className="fp-btn fp-btn--primary"
-                  disabled={!canEdit || saving}
+                  disabled={!canSave}
                 >
                   {saving ? 'Saving…' : 'Save Planning Assumptions'}
                 </button>
@@ -1184,7 +1181,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <button
                   type="submit"
                   className="fp-btn fp-btn--primary"
-                  disabled={!canEdit || saving}
+                  disabled={!canSave}
                 >
                   {saving ? 'Saving…' : 'Save Swap Pairs'}
                 </button>
@@ -1296,7 +1293,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <button
                   type="submit"
                   className="fp-btn fp-btn--primary"
-                  disabled={!canEdit || saving}
+                  disabled={!canSave}
                 >
                   {saving ? 'Saving…' : 'Save Country Groups'}
                 </button>

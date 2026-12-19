@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { SettingsDialog, computeAgeFromBirthDate } from '../SettingsDialog';
-import { UserProfileConfig } from '../../types';
+import { SettingsDialog, computeAgeFromBirthDate } from '../components/SettingsDialog';
+import { UserProfileConfig } from '../types';
 
 const SAMPLE_PROFILE: UserProfileConfig = {
   base_currency: 'USD',
@@ -105,7 +105,7 @@ describe('SettingsDialog', () => {
 
     expect(screen.getByTestId('settings-demo-notice')).toBeInTheDocument();
 
-    const dobInput = screen.getByLabelText(/Birthday/i) as HTMLInputElement;
+    const dobInput = screen.getByLabelText(/^Birthday/i) as HTMLInputElement;
     const ageInput = screen.getByLabelText(/Current Age/i) as HTMLInputElement;
     expect(ageInput.disabled).toBe(false);
 
@@ -295,5 +295,64 @@ describe('SettingsDialog', () => {
       />,
     );
     expect(screen.getByRole('button', { name: /Save General Settings/i })).toBeDisabled();
+  });
+
+  it('disables Save and warns when profile is null, and bubbles mid-flight save errors after switching sections', async () => {
+    const onSave = vi.fn().mockResolvedValue(true);
+    const onSaveError = vi.fn();
+    const { rerender } = render(
+      <SettingsDialog
+        open={true}
+        initialSection="planning"
+        profile={null}
+        dataMode="live"
+        canEdit={true}
+        onClose={vi.fn()}
+        onSaveSection={onSave}
+        onSaveError={onSaveError}
+        onNavigateTab={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('settings-profile-unloaded')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Save Planning Assumptions/i })).toBeDisabled();
+
+    // Hydrate profile and trigger an in-flight save that rejects after user switches tabs
+    let rejectSave!: (err: Error) => void;
+    const pendingSave = vi.fn(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    rerender(
+      <SettingsDialog
+        open={true}
+        initialSection="planning"
+        profile={SAMPLE_PROFILE}
+        dataMode="live"
+        canEdit={true}
+        onClose={vi.fn()}
+        onSaveSection={pendingSave}
+        onSaveError={onSaveError}
+        onNavigateTab={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Save Planning Assumptions/i }));
+    expect(pendingSave).toHaveBeenCalledTimes(1);
+
+    // Switch to VPN tab while Planning save is still in flight — Save button stays disabled
+    fireEvent.click(screen.getByRole('tab', { name: /VPN Country Groups/i }));
+    expect(screen.getByRole('button', { name: /Saving/i })).toBeDisabled();
+
+    // Reject the in-flight save — error must bubble via onSaveError instead of being silently lost
+    rejectSave(new Error('retirement_age must be >= current_age'));
+    await waitFor(() => {
+      expect(onSaveError).toHaveBeenCalledWith(
+        expect.stringContaining('retirement_age must be >= current_age'),
+      );
+    });
+    expect(screen.getByRole('button', { name: /Save Country Groups/i })).not.toBeDisabled();
   });
 });

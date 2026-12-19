@@ -325,3 +325,72 @@ async def test_app_save_profile_settings_all_sections_and_validation(tmp_path: P
     assert dd_mcp.structured_content["inputs"]["current_age"] == 61
     assert dd_mcp.structured_content["inputs"]["retirement_age"] == 61
     assert any("below effective current_age" in w for w in dd_mcp.structured_content["warnings"])
+
+    # 7. default_sync_cadence_hours propagates to default institutions & new institutions without clobbering custom ones
+    _runtime.repo.upsert_institution(
+        {
+            "id": "custom_cadence_bank",
+            "name": "Custom Cadence Bank",
+            "connector_type": "manual",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+            "sync_cadence_hours": 6,
+        }
+    )
+    # market_data_global is currently on 12 (updated from 24 in step 1)
+    assert _runtime.repo.get_institution("market_data_global")["sync_cadence_hours"] == 12
+    await mcp.call_tool(
+        "app_save_profile_settings",
+        {"section": "general", "payload": {"default_sync_cadence_hours": 168}},
+    )
+    assert _runtime.repo.get_institution("market_data_global")["sync_cadence_hours"] == 168
+    assert _runtime.repo.get_institution("custom_cadence_bank")["sync_cadence_hours"] == 6
+
+    await mcp.call_tool(
+        "app_add_institution",
+        {
+            "payload": {
+                "id": "new_default_cadence_inst",
+                "name": "New Default Inst",
+                "connector_type": "manual",
+                "country_group": "GLOBAL",
+            }
+        },
+    )
+    assert _runtime.repo.get_institution("new_default_cadence_inst")["sync_cadence_hours"] == 168
+
+    # 8. country_groups rejects removing or renaming a group still referenced by an institution
+    await mcp.call_tool(
+        "app_save_profile_settings",
+        {
+            "section": "country_groups",
+            "payload": {
+                "groups": {
+                    "EU_VPN": {"label": "EU VPN", "expected_ip_countries": ["DE", "NL"]},
+                    "GLOBAL": {"label": "Global", "expected_ip_countries": []},
+                }
+            },
+        },
+    )
+    _runtime.repo.upsert_institution(
+        {
+            "id": "eu_vpn_bank",
+            "name": "EU VPN Bank",
+            "connector_type": "manual",
+            "country_group": "EU_VPN",
+            "require_vpn_match": True,
+            "sync_cadence_hours": 168,
+        }
+    )
+    with pytest.raises(Exception, match="still referenced by configured sources.*EU_VPN.*EU VPN Bank"):
+        await mcp.call_tool(
+            "app_save_profile_settings",
+            {
+                "section": "country_groups",
+                "payload": {
+                    "groups": {
+                        "GLOBAL": {"label": "Global", "expected_ip_countries": []},
+                    }
+                },
+            },
+        )

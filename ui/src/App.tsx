@@ -1302,20 +1302,21 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
 
       const structured = extractStructured(res);
+      let nextPlanningForFetch: PlanningTabFilters | null = null;
       if (isPlainObject(structured.profile)) {
         const nextProfile = structured.profile as unknown as UserProfileConfig;
         setProfile(nextProfile);
         if (section === 'planning_assumptions' && nextProfile.planning_assumptions) {
           const pa = nextProfile.planning_assumptions;
-          planningUserEditedRef.current = false;
-          setPlanningFilters((prev) => ({
-            ...prev,
+          nextPlanningForFetch = {
+            ...planningFilters,
             retirement_age: pa.retirement_age,
             life_expectancy: pa.life_expectancy,
             annual_spend_usd: pa.annual_spend_usd,
             annual_spend_eur: pa.annual_spend_eur,
             strategy: pa.withdrawal_strategy,
-          }));
+          };
+          setPlanningFilters(nextPlanningForFetch);
         }
         if (section === 'general') {
           setTaxFilters((prev) => ({ ...prev, tax_residency_pack: '' }));
@@ -1325,14 +1326,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       const currentTab = activeTabRef.current;
       let nextFilters: Record<string, unknown> | undefined;
       if (section === 'planning_assumptions' && currentTab === 'planning') {
-        nextFilters = {
-          mode: planningFilters.mode,
-          monthly_surplus_usd: planningFilters.monthly_surplus_usd,
-          horizon_years: planningFilters.horizon_years,
-          extra_mortgage_usd: planningFilters.extra_mortgage_usd,
-          runs: planningFilters.runs,
-          fx_stress_pct: planningFilters.fx_stress_pct,
-        };
+        nextFilters = nextPlanningForFetch
+          ? { ...nextPlanningForFetch }
+          : {
+              mode: planningFilters.mode,
+              monthly_surplus_usd: planningFilters.monthly_surplus_usd,
+              horizon_years: planningFilters.horizon_years,
+              extra_mortgage_usd: planningFilters.extra_mortgage_usd,
+              runs: planningFilters.runs,
+              fx_stress_pct: planningFilters.fx_stress_pct,
+            };
       } else if (section === 'general' && currentTab === 'tax') {
         nextFilters = buildTaxFiltersArg({ ...taxFilters, tax_residency_pack: '' });
       }
@@ -1995,6 +1998,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         canEdit={connected && canCallServerTools}
         onClose={() => setSettingsOpen(false)}
         onSaveSection={handleSaveProfileSection}
+        onSaveError={(message) => setErrorBanner({ message, source: 'action' })}
         onNavigateTab={(tab) => {
           void handleSelectTab(tab);
         }}
