@@ -14,8 +14,13 @@ LONG_DIGITS_RE = re.compile(r"\b\d{6,}\b")
 
 SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 SSN_LABELED_SPACED_RE = re.compile(
-    r"(?i)\b((?:ssn|social[ \t]+security(?:[ \t]+(?:number|no\.?|#))?|tax[ \t]+id(?:[ \t]+(?:number|no\.?|#))?)"
-    r"(?:[ \t]{0,4}[:\-][ \t]{0,4}|[ \t]{1,4}))(\d{3} \d{2} \d{4})(?!\.\d)\b"
+    r"(?i)\b((?:ssn|social[ \t]+security|tax[ \t]+id)"
+    r"(?:[ \t]*#[ \t]{0,4}(?:[:\-][ \t]{0,4})?"
+    r"|[ \t]+no\.[ \t]{0,4}(?:[:\-][ \t]{0,4})?"
+    r"|[ \t]+(?:number|no)(?:[ \t]{0,4}[:\-][ \t]{0,4}|[ \t]{1,4})"
+    r"|[ \t]{0,4}[:\-][ \t]{0,4}"
+    r"|[ \t]{1,4}))"
+    r"(\d{3}[ \t]{1,2}\d{2}[ \t]{1,2}\d{4})(?!\.\d)\b"
 )
 EIN_RE = re.compile(r"\b\d{2}-\d{7}\b")
 ES_DNI_NIE_RE = re.compile(r"\b(?:[XYZ]-?\d{7}|\d{8})-?[A-HJ-NP-TV-Z]\b", re.IGNORECASE)

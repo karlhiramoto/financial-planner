@@ -58,7 +58,7 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Personal Gmail address", re.compile(r"[a-zA-Z0-9._%+-]+@gmail\.com")),
     ("Live Google Sheet URL with real ID", re.compile(r"docs\.google\.com/spreadsheets/d/[A-Za-z0-9_-]{25,}")),
     ("Live Google Drive folder/file URL with real ID", re.compile(r"drive\.google\.com/(?:drive/folders|file/d)/(?!DEMO_)[A-Za-z0-9_-]{25,}")),
-    ("Personal OS user home path", re.compile(r"(?:[A-Za-z]:[/\\]Users[/\\]|/Users/|/home/)(?!your-user|example|runner|user\b)[a-zA-Z0-9._-]+")),
+    ("Personal OS user home path", re.compile(r"(?:[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}|/Users/|/home/)(?!your-user|example|runner|user\b)[a-zA-Z0-9._-]+")),
 ]
 
 FORBIDDEN_EXTENSIONS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx", ".cer", ".der", ".pdf", ".ofx", ".qfx", ".fpbackup", ".enc"}
@@ -171,8 +171,9 @@ def test_forbidden_patterns_catch_synthetic_leaks_and_allow_placeholders() -> No
     for label, sample in synthetic_bad.items():
         assert by_label[label].search(sample), f"Pattern '{label}' failed to match synthetic leak sample"
 
-    # Secondary Cloud/LLM API key form (`sk-...`)
+    # Secondary Cloud/LLM API key form (`sk-...`) and double-escaped Windows user path
     assert by_label["Cloud/LLM API key"].search("sk-proj-" + "aB3dE5fG7hI9jK1lM3nO5pQ7")
+    assert by_label["Personal OS user home path"].search(r'C:\\Users\\' + r'alice_real\\Documents')
 
     # Clean placeholders must NOT trigger false positives
     clean_samples = [

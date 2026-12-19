@@ -512,6 +512,20 @@ export interface IngestedDocItem {
   ingested_at: string;
 }
 
+export interface DocumentStatusCounts {
+  parsed: number;
+  needs_review: number;
+  ignored: number;
+  total: number;
+}
+
+export interface IngestedDocPreview extends IngestedDocItem {
+  mime_type?: string | null;
+  extracted_summary?: Record<string, unknown> | null;
+  raw_preview_text?: string | null;
+  preview_truncated?: boolean;
+}
+
 export type CredentialChecklistStatus =
   | 'ready'
   | 'missing'
@@ -663,6 +677,7 @@ export interface ConnectionsPayload {
   gdrive_folders: GDriveFolderItem[];
   gdrive_standalone_oauth_configured: boolean;
   recent_documents: IngestedDocItem[];
+  document_status_counts?: DocumentStatusCounts;
   backups?: BackupFileSummary[];
   credential_setup_checklist?: CredentialChecklistItem[];
   credential_setup_summary?: CredentialChecklistSummary;

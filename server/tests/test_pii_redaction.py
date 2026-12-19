@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
 import time
+import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -13,19 +17,31 @@ from hypothesis import strategies as st
 from financial_planner.connectors.base import redact_secrets
 from financial_planner.connectors.broker_snapshot import (
     mask_broker_account_label,
+    mask_broker_account_name,
     persist_broker_snapshot,
     resolve_broker_account_id,
 )
 from financial_planner.connectors.gdrive_statements import (
+    _read_bounded_text_preview,
     _redact_sensitive_preview,
     _sanitize_ingestion_error,
+    extract_pdf_preview,
     ingest_document_manifest,
 )
 from financial_planner.connectors.ibkr import normalize_generic_broker_mcp_payload
-from financial_planner.connectors.statement_parsers.ibkr_statement import _should_use_historical_only
+from financial_planner.connectors.statement_parsers.ibkr_statement import (
+    _resolve_ibkr_institution_id,
+    _should_use_historical_only,
+)
 from financial_planner.db.repository import LedgerRepository
-from financial_planner.engines.accounts import compute_accounts_overview
+from financial_planner.engines.accounts import (
+    _extract_account_suffix,
+    _is_hash_like_external_id,
+    compute_accounts_overview,
+)
 from financial_planner.engines.net_worth import compute_net_worth_summary
+from financial_planner.main import create_server
+from financial_planner.secrets import MemorySecretStore
 
 
 def _make_repo(tmp_path: Path) -> LedgerRepository:
@@ -352,7 +368,13 @@ def test_ibkr_statement_should_use_historical_only_recognizes_hashed_account(tmp
     [
         ("Taxpayer SSN: 123-45-6789", "123-45-6789", "[REDACTED-SSN]"),
         ("Taxpayer SSN: 123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
+        ("SSN #123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
+        ("SSN # 123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
+        ("SSN No. 123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
+        ("SSN: 123  45  6789", "6789", "[REDACTED-SSN]"),
         ("Social Security Number 123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
+        ("Social Security #123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
+        ("Tax ID #123 45 6789", "123 45 6789", "[REDACTED-SSN]"),
         ("DNI titular: 12345678Z", "12345678Z", "[REDACTED-ID]"),
         ("DNI lowercase: 12345678z", "12345678z", "[REDACTED-ID]"),
         ("NIE titular: X1234567L", "X1234567L", "[REDACTED-ID]"),
@@ -376,7 +398,10 @@ def test_redact_sensitive_preview_preserves_dates_amounts_tickers_cards_and_tabl
         "Statement Date: 2026-12-18 | Ticker: VOO | ISIN: US9229083632 | Amount: $12,345.67 | EUR 9,876.54\n"
         "Card: Visa | Credit Card: Chase Sapphire\n"
         "Tax Year 2023 2024 2025 2026\n"
+        "2026 4500 3200 1805\n"
         "Ref 1000 2000 3000 4001\n"
+        "Totals 1000 2000 3000 4000\n"
+        "Zeros 0000 0000 0000 0000\n"
         "VOO 100 55 5500.00\n"
         "2023\n2024\n2025\n2026"
     )
@@ -389,7 +414,10 @@ def test_redact_sensitive_preview_preserves_dates_amounts_tickers_cards_and_tabl
     assert "Card: Visa" in redacted
     assert "Credit Card: Chase Sapphire" in redacted
     assert "Tax Year 2023 2024 2025 2026" in redacted
+    assert "2026 4500 3200 1805" in redacted
     assert "Ref 1000 2000 3000 4001" in redacted
+    assert "Totals 1000 2000 3000 4000" in redacted
+    assert "Zeros 0000 0000 0000 0000" in redacted
     assert "VOO 100 55 5500.00" in redacted
     assert "2023\n2024\n2025\n2026" in redacted
 
@@ -521,3 +549,262 @@ def test_ingest_local_documents_redacts_parser_errors(tmp_path: Path, monkeypatc
     assert "secretToken999" not in err_msg
     assert "[REDACTED-SSN]" in err_msg
     assert "[REDACTED]" in err_msg
+
+
+def test_mask_broker_account_name_handles_all_formats_and_preserves_dates_and_suffixes(tmp_path: Path) -> None:
+    """Broker IDs (digit-prefixed, 4-letter prefix, underscore, trailing letter, UUID) are masked while dates/ranges stay intact."""
+    assert mask_broker_account_name("Robinhood 5RH11111", "5RH11111", "Robinhood") == "Robinhood ...1111"
+    assert mask_broker_account_name("Robinhood 5RH1234", "5RH1234", "Robinhood") == "Robinhood ...1234"
+    assert mask_broker_account_name("5RH11111", "5RH11111", "Robinhood") == "Robinhood ...1111"
+    assert mask_broker_account_name("Broker ACCT12345678", "ACCT12345678", "Broker") == "Broker ...5678"
+    assert mask_broker_account_name("IBKR U1234567A", "U1234567A", "IBKR") == "IBKR ...4567"
+    assert mask_broker_account_name("Account 1234-5678A", "1234-5678A", "IBKR") == "Account ...5678"
+    assert mask_broker_account_name("IBKR U_9876543", "U_9876543", "IBKR") == "IBKR ...6543"
+    assert mask_broker_account_name("Broker 12AB34567", "12AB34567", "Broker") == "Broker ...4567"
+    assert mask_broker_account_label("12345678-1234-1234-1234-1234567890ab") == "Account"
+    assert (
+        mask_broker_account_name(
+            "12345678-1234-1234-1234-1234567890ab",
+            "12345678-1234-1234-1234-1234567890ab",
+            "Robinhood",
+        )
+        == "Robinhood Account"
+    )
+    assert mask_broker_account_name("Schwab 2026-12-18", "12345678", "Schwab") == "Schwab 2026-12-18"
+    assert mask_broker_account_name("Roth IRA 2020-2025", "U9876543", "IBKR") == "Roth IRA 2020-2025"
+    assert mask_broker_account_name("IBKR 2026-12", "U9876543", "IBKR") == "IBKR 2026-12"
+    assert mask_broker_account_name("Trust 12-31-2026", "U9876543", "IBKR") == "Trust 12-31-2026"
+
+    # Defense-in-depth inside persist_broker_snapshot + downstream suffix extraction check
+    repo = _make_repo(tmp_path)
+    repo.upsert_institution(
+        {"id": "rh_live", "name": "Robinhood", "connector_type": "robinhood_mcp", "country_group": "US", "enabled": True}
+    )
+    persist_broker_snapshot(
+        repo,
+        inst_id="rh_live",
+        source_tag="robinhood_mcp",
+        parsed={
+            "accounts": [
+                {
+                    "external_id": "5RH987654",
+                    "name": "Robinhood Brokerage 5RH987654",
+                    "account_type": "taxable",
+                    "tax_bucket": "taxable",
+                    "currency": "USD",
+                    "balance_local": 100.0,
+                    "balance_as_of": "2026-12-18",
+                },
+                {
+                    "external_id": "U9876543",
+                    "name": "Roth IRA 2020-2025",
+                    "account_type": "roth_ira",
+                    "tax_bucket": "tax_free",
+                    "currency": "USD",
+                    "balance_local": 200.0,
+                    "balance_as_of": "2026-12-18",
+                },
+            ],
+            "holdings": [],
+            "tax_lots": [],
+            "transactions": [],
+        },
+    )
+    accts = {a["external_id"]: a for a in repo.list_accounts(active_only=False)}
+    assert "5RH987654" not in accts["5RH987654"]["name"]
+    assert "...7654" in accts["5RH987654"]["name"]
+    assert accts["U9876543"]["name"] == "Roth IRA 2020-2025"
+
+    # Verify year-range nickname did NOT hijack `account_suffix` in `compute_accounts_overview`
+    overview = compute_accounts_overview(repo)
+    flat_accts = [
+        acct
+        for inst in (overview["broker_institutions"] + overview["retirement_institutions"])
+        for acct in inst["accounts"]
+    ]
+    roth = next(a for a in flat_accts if a["name"] == "Roth IRA 2020-2025")
+    assert roth["account_suffix"] == "...6543"
+
+
+def test_accounts_engine_recognizes_bh_hash_tail_and_suppresses_fake_suffix() -> None:
+    """Anti-tautology test for `bh_[0-9a-f]{12}` in `engines/accounts.py::_ID_HASH_TAIL_RE`."""
+    all_digit_bh_id = "ibkr_live_bh_012345678901"
+    assert _is_hash_like_external_id(all_digit_bh_id) is True
+    assert _extract_account_suffix(all_digit_bh_id, None, "IBKR Brokerage") is None
+
+
+def test_sanitize_ingestion_error_redacts_double_escaped_windows_user_path() -> None:
+    raw = r"Bad file: C:\\Users\\" + r"alice_real\\Documents\\stmt.pdf"
+    sanitized = _sanitize_ingestion_error(ValueError(raw))
+    assert "alice_real" not in sanitized
+    assert "[REDACTED-PATH]" in sanitized
+
+
+def test_ibkr_statement_resolve_institution_id_is_case_insensitive(tmp_path: Path) -> None:
+    """Case-variant external_id in IBKR CSV resolves to the existing IBKR institution rather than splitting."""
+    repo = _make_repo(tmp_path)
+    repo.upsert_institution(
+        {"id": "ibkr_custom", "name": "IBKR Custom", "connector_type": "ibkr_flex", "country_group": "US", "enabled": True}
+    )
+    persist_broker_snapshot(
+        repo,
+        inst_id="ibkr_custom",
+        source_tag="ibkr_flex",
+        parsed={
+            "accounts": [
+                {
+                    "external_id": "u9876543",
+                    "name": "IBKR (...6543)",
+                    "account_type": "taxable",
+                    "tax_bucket": "taxable",
+                    "currency": "USD",
+                    "balance_local": 50.0,
+                    "balance_as_of": "2026-12-18",
+                }
+            ],
+            "holdings": [],
+            "tax_lots": [],
+            "transactions": [],
+        },
+    )
+    with repo.connect() as conn:
+        assert _resolve_ibkr_institution_id(repo, conn, account_external_ids=["U9876543"]) == "ibkr_custom"
+
+
+def test_read_bounded_text_preview_redacts_pii_crossing_boundary_and_shrinkage(tmp_path: Path) -> None:
+    """Tokens spanning `max_chars` or pulled in by >512-char redaction shrinkage must never leak half-sliced."""
+    doc_path = tmp_path / "boundary.txt"
+    prefix = "A" * 92
+    # `123-45-6789` spans offsets 96..107, crossing max_chars=105
+    doc_path.write_text(f"{prefix}SSN 123-45-6789 trailing", encoding="utf-8")
+    preview = _read_bounded_text_preview(doc_path, max_chars=105)
+    assert len(preview) <= 105
+    assert "123-45" not in preview
+    assert "[REDACTED" in preview
+    assert _read_bounded_text_preview(doc_path, max_chars=0) == ""
+
+    # Shrinkage > 512 chars (48 long email lines) + trailing unlabeled SSN & DNI must never leak half-sliced
+    shrink_path = tmp_path / "shrinkage.txt"
+    email_lines = "Email: very.long.customer.email.address@financialinstitution.example.org\n" * 48
+    shrink_path.write_text(f"{email_lines}Trailing 123-45-6789 and 12345678Z\n", encoding="utf-8")
+    shrunk_preview = _read_bounded_text_preview(shrink_path, max_chars=3000)
+    assert "123-45" not in shrunk_preview
+    assert "123456" not in shrunk_preview
+    assert "[REDACTED-SSN]" in shrunk_preview
+    assert "[REDACTED-ID]" in shrunk_preview
+
+    # Huge single-line files (> 64 KiB) with high redaction shrinkage so the 64 KiB read cut lands
+    # inside `[:3000]` — multi-space PII tokens straddling byte 65,536 must never leak half-sliced.
+    cases = [
+        ("huge_ssn.txt", ("9" * 65_525) + " 123-45-6789 end", "123-45"),
+        ("huge_csv_card.txt", ("9" * 65_518) + ", 4111 1111 1111 1111 end", "4111 1111"),
+        ("huge_space_card.txt", ("9" * 65_519) + " 4111 1111 1111 1111 end", "4111 1111"),
+        ("huge_space_iban.txt", ("9" * 65_519) + " ES91 2100 0418 4502 0005 1332 end", "ES91 2100"),
+        ("huge_cr_line.txt", ("9" * 65_519) + "\r4111 1111 1111 1111 end", "4111 1111"),
+    ]
+    for fname, body, forbidden in cases:
+        p = tmp_path / fname
+        p.write_text(body, encoding="utf-8")
+        out = _read_bounded_text_preview(p, max_chars=3000)
+        assert forbidden not in out, f"{fname} leaked '{forbidden}': {out!r}"
+
+
+def test_extract_pdf_preview_redacts_before_truncating_and_sanitizes_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`extract_pdf_preview` must redact tokens crossing `max_chars`, honor `max_chars=0`, and sanitize errors."""
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 synthetic")
+
+    opened = False
+
+    class _FakePage:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def extract_text(self) -> str:
+            return self._text
+
+    class _FakePdf:
+        def __init__(self, text: str) -> None:
+            self.pages = [_FakePage(text)]
+
+        def __enter__(self) -> _FakePdf:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("pdfplumber")
+
+    def _fake_open(_path: str) -> _FakePdf:
+        nonlocal opened
+        opened = True
+        return _FakePdf(("A" * 92) + "SSN 123-45-6789 trailing")
+
+    fake_mod.open = _fake_open  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pdfplumber", fake_mod)
+
+    # max_chars=0 returns early without invoking pdfplumber
+    assert extract_pdf_preview(pdf_path, max_chars=0) == ""
+    assert opened is False
+
+    # SSN crossing max_chars=105 is redacted BEFORE slicing
+    out = extract_pdf_preview(pdf_path, max_chars=105)
+    assert opened is True
+    assert len(out) <= 105
+    assert "123-45" not in out
+    assert "[REDACTED" in out
+
+    # Runtime extraction error redacts secrets and OS paths
+    def _boom_open(_path: str) -> Any:
+        raise RuntimeError('Broken /Users/' + 'alice_real/stmt.pdf with {"access_token": "tok_pdf_secret_99"}')
+
+    fake_mod.open = _boom_open  # type: ignore[attr-defined]
+    err_out = extract_pdf_preview(pdf_path, max_chars=200)
+    assert "alice_real" not in err_out
+    assert "tok_pdf_secret_99" not in err_out
+    assert "[REDACTED-PATH]" in err_out
+    assert "[REDACTED]" in err_out
+
+    # Missing file OSError omits user home path
+    missing = tmp_path / "missing.pdf"
+    miss_out = extract_pdf_preview(missing, max_chars=200)
+    assert "FileNotFoundError" in miss_out
+    assert str(missing) not in miss_out
+
+
+def test_import_sheets_bootstrap_precheck_sanitizes_os_and_json_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`tools/sync.py` JSON precheck must omit OS paths on OSError and redact secrets on decode/JSON errors."""
+    mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
+    imports_dir = runtime.data_dir / "imports"
+    imports_dir.mkdir(parents=True, exist_ok=True)
+    bad_json = imports_dir / "bad_nw.json"
+    bad_json.write_text('{"access_token": "tok_precheck_secret_123"', encoding="utf-8")
+
+    # 1. JSONDecodeError runs redact_secrets on the exception text
+    orig_loads = json.loads
+
+    def _boom_loads(_raw: str, *_a: object, **_kw: object) -> Any:
+        raise json.JSONDecodeError('Invalid {"access_token": "tok_precheck_secret_123"}', "{}", 0)
+
+    monkeypatch.setattr("financial_planner.tools.sync.json.loads", _boom_loads)
+    with pytest.raises(Exception) as exc_json:
+        asyncio.run(mcp.call_tool("import_sheets_bootstrap", {"net_worth_json_path": str(bad_json)}))
+    msg_json = str(exc_json.value)
+    assert "tok_precheck_secret_123" not in msg_json
+    assert "[REDACTED]" in msg_json
+    monkeypatch.setattr("financial_planner.tools.sync.json.loads", orig_loads)
+
+    # 2. OSError omits raw filesystem path containing user directory
+    def _boom_read_text(self: Path, *_a: object, **_kw: object) -> str:
+        raise PermissionError(13, "Permission denied", "/Users/" + "alice_real/private/bad_nw.json")
+
+    monkeypatch.setattr(Path, "read_text", _boom_read_text)
+    with pytest.raises(Exception) as exc_os:
+        asyncio.run(mcp.call_tool("import_sheets_bootstrap", {"net_worth_json_path": str(bad_json)}))
+    msg_os = str(exc_os.value)
+    assert "alice_real" not in msg_os
+    assert "Permission denied" in msg_os

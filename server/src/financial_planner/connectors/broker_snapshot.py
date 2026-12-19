@@ -29,12 +29,24 @@ def is_stale_statement_date(as_of_date: str) -> bool:
     return bool(as_of_date) and as_of_date[:10] < cutoff.isoformat()
 
 
-_BROKER_NAME_ACCT_NUM_RE = re.compile(r"(?i)\b(?:[a-z]{1,3}-?)?\d(?:[\d-]{3,})\d\b")
+_BROKER_NAME_ACCT_NUM_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:\d{1,2}[a-z]{1,4}[-_]?\d(?:[\d-]{1,})\d|[a-z]{1,4}[-_]?\d(?:[\d-]{3,})\d|\d(?:[\d-]{3,})\d)[a-z]?(?![a-z0-9])"
+)
+_DATE_OR_YEAR_RANGE_RE = re.compile(
+    r"^(?:"
+    r"(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?"
+    r"|(?:19|20)\d{2}-(?:19|20)\d{2}"
+    r"|(?:0[1-9]|[12]\d|3[01])-(?:0[1-9]|[12]\d|3[01])-(?:19|20)\d{2}"
+    r")$"
+)
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
 def mask_broker_account_label(external_id: str) -> str:
-    """Return a masked display label (`...last4`) when `external_id` contains 5+ digits."""
+    """Return a masked display label (`...last4`) when `external_id` contains 5+ digits (or `Account` for UUIDs)."""
     ext = str(external_id or "").strip()
+    if _UUID_RE.match(ext):
+        return "Account"
     digits = re.findall(r"\d", ext)
     if len(digits) >= 5:
         return f"...{''.join(digits[-4:])}"
@@ -42,21 +54,32 @@ def mask_broker_account_label(external_id: str) -> str:
 
 
 def mask_broker_account_name(raw_name: str, external_id: str, broker_prefix: str) -> str:
-    """Mask any 5+ digit account number (including letter-prefixed or dashed forms) in a broker display name."""
+    """Mask any 5+ digit account number (including letter/digit-prefixed or dashed forms) in a broker display name."""
     cleaned_name = str(raw_name or "").strip()
-    masked_ext = mask_broker_account_label(external_id)
+    ext = str(external_id or "").strip()
+    masked_ext = mask_broker_account_label(ext)
     if not cleaned_name:
-        return f"{broker_prefix} {masked_ext}"
+        return f"{broker_prefix} {masked_ext}".strip()
+
+    scrubbed = cleaned_name
+    if ext and (masked_ext.startswith("...") or _UUID_RE.match(ext)):
+        scrubbed = re.sub(
+            rf"(?i)(?<![A-Za-z0-9]){re.escape(ext)}(?![A-Za-z0-9])",
+            masked_ext,
+            scrubbed,
+        )
 
     def _mask_token(match: re.Match[str]) -> str:
         token = match.group(0)
+        if _DATE_OR_YEAR_RANGE_RE.match(token):
+            return token
         digits = re.sub(r"\D", "", token)
         if len(digits) >= 5:
             return f"...{digits[-4:]}"
         return token
 
-    scrubbed = _BROKER_NAME_ACCT_NUM_RE.sub(_mask_token, cleaned_name)
-    if scrubbed == masked_ext and masked_ext.startswith("..."):
+    scrubbed = _BROKER_NAME_ACCT_NUM_RE.sub(_mask_token, scrubbed)
+    if scrubbed == masked_ext and (masked_ext.startswith("...") or _UUID_RE.match(ext)):
         return f"{broker_prefix} {masked_ext}"
     return scrubbed
 
@@ -83,13 +106,14 @@ def resolve_broker_account_id(
             return hashed_id
         if repo.get_account(legacy_id, conn=c) is not None:
             return legacy_id
-        row = c.execute(
-            "SELECT id FROM accounts WHERE institution_id = ? AND LOWER(TRIM(external_id)) = ? "
-            "ORDER BY active DESC, id ASC LIMIT 1",
-            (inst_id, norm_ext),
-        ).fetchone()
-        if row is not None and row["id"]:
-            return str(row["id"])
+        if norm_ext:
+            row = c.execute(
+                "SELECT id FROM accounts WHERE institution_id = ? AND LOWER(TRIM(external_id)) = ? "
+                "ORDER BY active DESC, id ASC LIMIT 1",
+                (inst_id, norm_ext),
+            ).fetchone()
+            if row is not None and row["id"]:
+                return str(row["id"])
         return None
 
     existing_id = _find_existing(conn) if conn is not None else None
@@ -164,7 +188,7 @@ def persist_broker_snapshot(
                     "id": local_id,
                     "institution_id": inst_id,
                     "external_id": ext,
-                    "name": acc["name"],
+                    "name": mask_broker_account_name(str(acc.get("name") or ""), ext, inst_id),
                     "account_type": acc["account_type"],
                     "tax_bucket": acc["tax_bucket"],
                     "currency": acc["currency"],

@@ -1277,8 +1277,14 @@ export const ConnectionsTab: React.FC<Props> = ({
 
       <IngestedDocumentsCard
         documents={connections.recent_documents}
+        statusCounts={connections.document_status_counts}
+        bridge={bridge}
+        canCallServerTools={canSync}
+        dataModeResetSeq={dataModeResetSeq}
+        modeSwitching={isModeSwitching}
         canOpenLinks={bridge.canOpenLinks}
         onOpenExternal={handleOpenExternal}
+        onRefresh={onRefresh}
       />
     </>
   );

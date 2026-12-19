@@ -1714,3 +1714,25 @@ textarea:focus-visible {
 .fp-backup-checklist {
   margin-top: 6px;
 }
+
+/* Statement review queue inline preview */
+.fp-doc-preview {
+  margin: 0.75rem 0;
+  padding: 0.75rem;
+  border: 1px solid var(--fp-border);
+  border-radius: 8px;
+  background: var(--fp-bg-soft);
+}
+
+.fp-doc-preview-pre {
+  margin: 0.5rem 0 0;
+  padding: 0.6rem;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.78rem;
+  border-radius: 6px;
+  border: 1px solid var(--fp-border);
+  background: var(--fp-bg-elevated);
+}
