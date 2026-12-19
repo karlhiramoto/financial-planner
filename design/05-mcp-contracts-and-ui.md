@@ -3,7 +3,7 @@
 ## 1. MCP Server Registration (`server/src/financial_planner/main.py` + `tools/*.py`)
 
 - Server name: `"financial-planner"` (`FastMCP("financial-planner")`).
-- `create_server` in `main.py` registers the UI resource and calls each tool group in `tools/<group>.py` (`tools/dashboard.py`: `open_financial_dashboard`, `app_get_dashboard_state`, `app_save_profile_settings`, `app_set_ticker_category`, `app_import_ticker_categories` and `app_reclassify_holdings`; `tools/real_estate.py`: `get_real_estate_summary`, `manage_real_estate_asset` and the eight real-estate `app_*` tools; `tools/backup.py`: `export_database_backup`, `inspect_database_backup`, `import_database_backup` and the four `app_*` backup tools; `tools/categories.py`: `app_update_category_rule`, `app_delete_category_rule`, `app_categorize_transactions` and `app_preview_category_rule`; `tools/analytics.py`: `get_net_worth_summary`, `get_accounts_overview`, `analyze_rebalancing`, `analyze_portfolio_performance`, `analyze_tax_loss_harvesting`, `simulate_tax_plan`, `analyze_spending`, `simulate_working_years_plan` and `simulate_retirement_drawdown`; `tools/institutions.py`: `app_add_gdrive_folder`, `app_remove_gdrive_folder`, `app_add_institution`, `app_toggle_institution`, `app_delete_institution`, `app_update_account` and `app_store_credential`; `tools/auth_flows.py`: `app_enable_banking_list_aspsps`, `app_enable_banking_start_auth`, `app_enable_banking_complete_auth`, `app_robinhood_start_auth`, `app_robinhood_complete_auth`, `app_plaid_start_link` and `app_plaid_complete_link`; `tools/sync.py`: `get_connections_status`, `sync_sources`, `import_sheets_bootstrap`, `ingest_documents`, `list_ingested_documents`, `update_ingested_documents_status`, `record_parsed_statement`, `record_account_balance_checkpoints`, `load_demo_data`, `switch_data_mode`, `app_list_ingested_documents`, `app_get_ingested_document_preview` and `app_update_ingested_documents_status`) through `register(ctx: ToolContext)`; the connections status payload shared by `open_financial_dashboard`, `get_connections_status`, `app_get_dashboard_state` and `app_import_backup` is built by `connections_payload.make_connections_payload_builder(runtime)`. Shared constants (`APP_URI`, `SERVER_API_VERSION`, `DASHBOARD_META`, `APP_ONLY_META`, `HOST_MODES`) live in `constants.py`; strict argument parsers live in `tool_args.py`; the per-process state every tool uses (`AppRuntime`) lives in `runtime.py`.
+- `create_server` in `main.py` registers the UI resource and calls each tool group in `tools/<group>.py` (`tools/dashboard.py`: `open_financial_dashboard`, `app_get_dashboard_state`, `app_save_profile_settings`, `app_set_ticker_category`, `app_import_ticker_categories` and `app_reclassify_holdings`; `tools/real_estate.py`: `get_real_estate_summary`, `manage_real_estate_asset` and the eight real-estate `app_*` tools; `tools/backup.py`: `export_database_backup`, `inspect_database_backup`, `import_database_backup` and the four `app_*` backup tools; `tools/categories.py`: `app_update_category_rule`, `app_delete_category_rule`, `app_categorize_transactions` and `app_preview_category_rule`; `tools/analytics.py`: `get_net_worth_summary`, `get_accounts_overview`, `analyze_rebalancing`, `analyze_portfolio_performance`, `analyze_tax_loss_harvesting`, `simulate_tax_plan`, `analyze_spending`, `simulate_working_years_plan` and `simulate_retirement_drawdown`; `tools/institutions.py`: `app_add_gdrive_folder`, `app_remove_gdrive_folder`, `app_add_institution`, `app_toggle_institution`, `app_delete_institution`, `app_update_account` and `app_store_credential`; `tools/auth_flows.py`: `app_enable_banking_list_aspsps`, `app_enable_banking_start_auth`, `app_enable_banking_complete_auth`, `app_robinhood_start_auth`, `app_robinhood_complete_auth`, `app_plaid_start_link` and `app_plaid_complete_link`; `tools/sync.py`: `get_connections_status`, `sync_sources`, `import_sheets_bootstrap`, `ingest_documents`, `list_ingested_documents`, `update_ingested_documents_status`, `record_parsed_statement`, `record_account_balance_checkpoints`, `load_demo_data`, `switch_data_mode`, `app_list_ingested_documents`, `app_get_ingested_document_preview` and `app_update_ingested_documents_status`; `tools/updates.py`: `check_plugin_updates`, `update_plugin`, `app_check_plugin_updates` and `app_install_plugin_update`) through `register(ctx: ToolContext)`; the connections status payload shared by `open_financial_dashboard`, `get_connections_status`, `app_get_dashboard_state` and `app_import_backup` is built by `connections_payload.make_connections_payload_builder(runtime)`. Shared constants (`APP_URI`, `SERVER_API_VERSION`, `DASHBOARD_META`, `APP_ONLY_META`, `HOST_MODES`) live in `constants.py`; strict argument parsers live in `tool_args.py`; the per-process state every tool uses (`AppRuntime`) lives in `runtime.py`.
 - UI Resource URI: `APP_URI = "ui://financial-planner/dashboard.html"`, `mime_type="text/html;profile=mcp-app"`, `meta={"ui": {"prefersBorder": False}}`.
 - Entrypoint Metadata on `open_financial_dashboard`:
   ```python
@@ -72,7 +72,7 @@
 - **Phase:** 1
 - **Arguments:** `country: str | None = None`
 - **Output (`structuredContent`):**
-  - Configured institutions grouped by `country_group`, linked Google Drive folders, `last_synced_at`, 24h freshness state, consent expiry countdowns, and `has_credentials` booleans (never secrets).
+  - Configured institutions grouped by `country_group`, linked Google Drive folders, `last_synced_at`, 24h freshness state, consent expiry countdowns, `has_credentials` booleans (never secrets), and strictly local (zero-network) `plugin_update` version/cache status.
 
 #### `sync_sources`
 - **Phase:** 1–4
@@ -160,6 +160,20 @@
   - Gated by `force_ask` in `hooks/readonly_guard.py`; strictly secret-free (never accepts passphrases or decrypts `credentials.enc` via chat).
   - Returns a dry-run preview when `import_mode="full"` and `confirm_replace=False`; otherwise stages, validates SSRF/portal URLs & `property_portals` rows, auto-upgrades older schemas (`v0`..`v6` → `v7`), saves an automatic `pre-import-*.zip` safety backup, restores `ledger.db` + `profile.yaml` (or non-destructively merges connections & config), and returns the live `credential_setup_checklist`.
 
+#### `check_plugin_updates`
+- **Phase:** 5+
+- **Arguments:** `force: StrictBool = False`
+- **Output (`structuredContent`):**
+  - Strictly read-only GitHub Releases update check (`24h` cached via `${PLUGIN_DATA}/update_state.json` + `If-None-Match` ETag unless `force=True`).
+  - Returns `current_version`, `running_version`, `install_mode` (`release_managed` | `git_checkout` | `marketplace_readonly` | `unknown`), `can_self_update`, `auto_check_updates`, `latest_version`, `update_available`, `release_url`, `release_notes`, `pending_restart_version`, and `should_auto_check`.
+
+#### `update_plugin`
+- **Phase:** 5+
+- **Arguments:** `confirm: StrictBool = False`, `target_version: str | None = None`
+- **Output (`structuredContent`):**
+  - Gated by `force_ask` in `hooks/readonly_guard.py`; requires `confirm=True` (returns a zero-network dry-check payload when `confirm=False`) and refuses while an active financial sync is running.
+  - In `release_managed` mode, downloads & SHA-256-verifies `financial-planner-vX.Y.Z-plugin.zip` against `SHA256SUMS.txt`, validates zip-slip/symlink/CSP integrity, and atomically updates `${PLUGIN_ROOT}` with rollback on failure; in `git_checkout` mode, requires clean `main`, runs `git pull --ff-only`, and refreshes `dashboard.html` via local Vite or SHA-256-verified release HTML; in `marketplace_readonly` mode, returns advisory status without writing. Never touches `${PLUGIN_DATA}/ledger.db`, `profile.yaml`, `imports/`, `backups/`, or OS Keyring.
+
 #### `analyze_portfolio_performance`
 - **Phase:** 2
 - **Arguments:** `timeframe: Literal["1M","3M","YTD","1Y","3Y","5Y","ALL"] = "1Y"`, `benchmarks: list[str] | None = None`, `currency: str = "USD"`, `risk_free_rate: float = 0.04`, `custom_benchmark: dict[str, float] | None = None`
@@ -221,11 +235,11 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
 - **Behavior:**
   - Returns full chart/table payload for the active tab without consuming LLM context tokens.
   - Reloads live `${PLUGIN_DATA}/profile.yaml` if modified externally (atomically under `_profile_lock`, rejecting empty/truncated writes, syncing changed `allocation_targets` to SQLite, and surfacing optional `profile_reload_warning` on syntax/schema errors).
-  - Includes `server_api_version` (`12`) + sorted `server_app_tools` so the UI can detect stale running server binaries.
+  - Includes `server_api_version` (`13`) + sorted `server_app_tools` so the UI can detect stale running server binaries.
   - Per-tab payloads:
     - `accounts`: accepts optional `group` in `all`/`brokers`/`retirement`/`banks`/`debt` (default `all`), `institution_id`, strict-boolean `include_holdings` (default `True`), and strict-boolean `include_zero_balance` (default `True`); returns `accounts_overview` with `holdings_limit_per_account=None` (unlimited holdings for the UI) plus `ticker_categories` and `available_categories`.
     - `allocation`: returns `rebalancing` plus `ticker_categories` and `available_categories`.
-    - `connections`: includes `backups_dir`, `current_schema_version`, `backups`, `credential_setup_checklist`, and `credential_setup_summary`.
+    - `connections`: includes `backups_dir`, `current_schema_version`, `plugin_update`, `backups`, `credential_setup_checklist`, and `credential_setup_summary`.
     - `tax`: accepts `min_loss_usd`, `min_loss_pct`, `tax_residency_pack`, `roth_conversion_usd`, `gain_harvest_target_usd`, `tax_year`; returns `tlh` + `tax_plan`.
     - `spending`: accepts `window` in `30D`/`90D`/`6M`/`12M`/`ALL` or explicit `start_date`/`end_date`, `include_pending`, and optional server-side `category` filter; returns `spending` with `transaction_limit=250`, full-window `uncategorized_summary`, `uncategorized_groups`, `available_categories`, `available_properties`, and `sold_properties`.
     - `real_estate`: accepts `period` in `TTM`/`YTD`/`YYYY`/`ALL`; returns `real_estate`.
@@ -262,7 +276,7 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
 #### `app_save_profile_settings`
 - **Signature:** `app_save_profile_settings(section: str, payload: dict)`
 - **Behavior:**
-  - Persists edits from the **Connections**, **Allocation**, or **Planning** tabs eagerly to `${PLUGIN_DATA}/profile.yaml` and SQLite.
+  - Persists edits from the **Connections**, **Allocation**, or **Planning** tabs eagerly to `${PLUGIN_DATA}/profile.yaml` and SQLite (for `section="general"`, supports `base_currency`, `secondary_currency`, `tax_residency_pack`, strict-boolean `ip_preflight_enabled`, and strict-boolean `auto_check_updates`).
   - For `section="allocation_targets"`, validates every target's `category` via `validate_investment_category_label(..., allow_uncategorized=False)` (rejecting blank, `> 80` chars, control characters, reserved sentinels, and case-insensitive duplicate categories), validates `preferred_ticker` for control characters before trimming (blank → `None`), and checks finite bounds (`target_pct` `0..100`, `drift_band_abs_pct` `0..50`, `drift_band_rel_pct` `0..200`).
   - Unconditionally syncs the validated list into SQLite via `replace_allocation_targets()` strictly inside `mutate_active_profile(..., force_sync_targets=True)` under `_profile_lock` (preventing concurrent-save SQLite races and `profile.yaml` ↔ SQLite divergence).
   - Returns `{status: "saved", section, rebalancing, available_categories, ticker_categories}` (honoring optional `payload.allocation_filters`).
@@ -401,6 +415,14 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
 - **Signature:** `app_update_ingested_documents_status(document_ids: list[StrictInt], action: Literal["ignore","restore"])`
 - **Behavior:** Dismisses `needs_review` documents (`ignore`) or restores `ignored` documents (`restore`) from the Connections tab UI without altering `parsed` records.
 
+#### `app_check_plugin_updates`
+- **Signature:** `app_check_plugin_updates(force: StrictBool = False)`
+- **Behavior:** App-only counterpart to `check_plugin_updates`; powers both the **Check for Updates** button (`force=True`) and the opt-in non-blocking 24h background check (`force=False`) in `App.tsx`, returning `{status: "ok", plugin_update}`.
+
+#### `app_install_plugin_update`
+- **Signature:** `app_install_plugin_update(target_version: str | None = None)`
+- **Behavior:** App-only counterpart to `update_plugin` (also listed in `LOCAL_FORCE_ASK_TOOLS` to protect against LLM invocation); invoked after two-step inline confirmation in `PluginUpdatesCard.tsx`, returning `{status, install_mode, previous_version, new_version, ui_updated, restart_required, message, plugin_update}`.
+
 ## 3. MCP App Frontend Specification (`ui/`)
 
 ### 3.1 Host Integration (`ui/src/App.tsx`)
@@ -454,6 +476,7 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
    - **Recent Ingested Documents & Provenance (`connections/IngestedDocumentsCard.tsx`):** Interactive statement review queue backed by `document_status_counts`, `app_list_ingested_documents`, `app_get_ingested_document_preview`, and `app_update_ingested_documents_status`. Provides status filter pills (`Needs Review`, `All`, `Parsed`, `Ignored`, defaulting to `Needs Review` when pending items exist), client-side filename/source/parser search, pagination, inline redacted preview inspection with a capability-gated **Review in Chat** handoff, single and bulk **Dismiss** (`needs_review` → `ignored`) / **Restore** (`ignored` → `needs_review`) actions, and an **Open** source link when the host can open links; omitted when nothing has been ingested.
    - **Database Backup, Export & Import Panel (`BackupRestoreCard.tsx`):** Two-column export & import workflow inside **Connections** displaying active mode (`Live Ledger` vs. `Demo Mode`), current schema version (`Schema v8`), selectable `backups_dir` path with **Copy Path** helper, expandable live **Current Machine Credential Readiness** table, **Export & Create Backup** form (`Full Database + Connections & Profile` vs. `Connections & Config Only`, optional label, and opt-in passphrase-encrypted `credentials.enc` checkbox with masked passphrase + confirmation inputs auto-cleared after export/mode switch), **Import / Restore Backup** panel (local file picker up to `5 MiB` for `.zip` and legacy `.db` + Saved Local Backups list from `${PLUGIN_DATA}/backups/`), **Inspection Preview** (schema auto-upgrade steps, unsupported-newer-schema block, Demo-into-Live opt-in guard, Live/raw-DB-into-Demo synthetic-data block, Import Mode selector including `Full Restore`, `Connections & Config Only`, and `Unlock Encrypted Keys Only`, inline 2-step confirmation — closing open OAuth/SCA/Plaid auth dialogs across all import modes including `credentials_only`), and actionable **Required Keys Setup Checklist** with 1-click `Pre-fill Keyring`, `Authorize SCA`, `Authorize OAuth`, `Connect Plaid`, and `Edit Connection` shortcuts.
    - **Demo Mode & One-Time Sheets Bootstrap Panel:** Toggle Demo Dataset or launch one-time read-only spreadsheet migration.
+   - **Plugin Version & Updates Panel (`PluginUpdatesCard.tsx`):** Displays installed plugin version, install mode (`Managed Release`, `Git Checkout`, `Marketplace Managed`), last-checked timestamp, update/restart status badges, collapsible release notes + `canOpenLinks`-gated GitHub Release link, manual **Check for Updates** (`app_check_plugin_updates`), inline 2-step confirmed **Install Update** (`app_install_plugin_update`) with post-update restart guidance banner, and an opt-in **Automatically check for updates every 24h** checkbox (`app_save_profile_settings(section="general", payload={auto_check_updates})`, disabled in Demo Mode; when enabled in Live Mode, `App.tsx` triggers one non-blocking silent `app_check_plugin_updates(force=False)` after render if the 24h cache is stale and shows an `aria-hidden` indicator dot on the **Connections** tab when an update or restart is pending).
 
 ### 3.3 Shared UI Helpers & Components (`ui/src/lib/`, `ui/src/components/LoadingCard.tsx`)
 - `ui/src/lib/format.ts` holds display and input-guard helpers that tabs used to copy privately:

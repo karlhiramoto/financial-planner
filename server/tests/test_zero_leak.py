@@ -22,6 +22,7 @@ EXCLUDED_DIRS = {
     ".hypothesis",
     "ui_dist",
     "dist",
+    "release-dist",
     "playwright-report",
     "test-results",
 }

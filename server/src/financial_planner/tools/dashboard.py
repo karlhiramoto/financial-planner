@@ -629,9 +629,19 @@ def register(ctx: ToolContext) -> None:
         def _apply(profile: UserProfile) -> UserProfile:
             current_data = profile.model_dump(mode="json")
             if section == "general":
-                for key in ("base_currency", "secondary_currency", "ip_preflight_enabled", "tax_residency_pack"):
+                for key in (
+                    "base_currency",
+                    "secondary_currency",
+                    "ip_preflight_enabled",
+                    "auto_check_updates",
+                    "tax_residency_pack",
+                ):
                     if key in payload:
-                        val = str(payload[key]).upper() if key.endswith("currency") else payload[key]
+                        val: Any
+                        if key in {"ip_preflight_enabled", "auto_check_updates"}:
+                            val = _parse_strict_bool(payload[key], field=key)
+                        else:
+                            val = str(payload[key]).upper() if key.endswith("currency") else payload[key]
                         current_data[key] = val
                 return UserProfile.model_validate(current_data)
             if section == "allocation_targets":

@@ -88,7 +88,14 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.10"
-files = ["src/financial_planner", "../hooks/readonly_guard.py", "../hooks/session_rules.py", "../rebuild.py"]
+files = [
+    "src/financial_planner",
+    "../hooks/readonly_guard.py",
+    "../hooks/session_rules.py",
+    "../rebuild.py",
+    "../scripts/build_release_bundle.py",
+    "../scripts/install_plugin.py",
+]
 warn_unused_ignores = true
 warn_redundant_casts = true
 warn_return_any = false

@@ -32,6 +32,7 @@ from .constants import MODEL_PUBLIC_CONFIG_KEYS, UI_EDITABLE_CONFIG_KEYS
 from .db.migrations import CURRENT_SCHEMA_VERSION
 from .runtime import AppRuntime
 from .secrets import SecretStore
+from .updater import get_cached_update_status
 
 
 class ConnectionsPayloadBuilder(Protocol):
@@ -234,6 +235,13 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             "document_status_counts": runtime.repo.count_ingested_documents_by_status(),
             "recent_sync_runs": runtime.repo.list_recent_sync_runs(limit=10),
         }
+        plugin_update = get_cached_update_status(
+            runtime.data_dir,
+            auto_check_updates=runtime.live_profile.auto_check_updates,
+        )
+        if runtime.demo:
+            plugin_update["should_auto_check"] = False
+        payload["plugin_update"] = plugin_update
         if include_ui_config:
             gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
             checklist = build_credential_setup_checklist(institutions, gdrive_dump, runtime.secrets)

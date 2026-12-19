@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
+import http.client
 import json
 import os
 import platform
@@ -40,7 +42,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -876,7 +882,7 @@ def build_ui_bundle(
 
 
 class _BundleCspHtmlParser(HTMLParser):
-    """HTMLParser inspector that ignores JS/CSS text inside <script>/<style> bodies."""
+    """HTMLParser inspector that checks every attribute occurrence (first-attribute-wins safe)."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -884,20 +890,45 @@ class _BundleCspHtmlParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_lower = tag.lower()
-        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
-
         if tag_lower == "script":
-            src = attr_map.get("src", "")
-            if src:
-                self.violations.append(
-                    f"Found non-inlined <script src={src!r}> tag (violates Antigravity single-file CSP)."
-                )
+            for k, v in attrs:
+                if k.lower() in {"src", "href", "xlink:href"} and (v or "").strip():
+                    self.violations.append(
+                        f"Found non-inlined <script {k.lower()}={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
+                    )
         elif tag_lower == "link":
-            href = attr_map.get("href", "")
-            if href and not href.lower().startswith(("data:", "blob:")):
-                self.violations.append(
-                    f"Found non-inlined <link href={href!r}> tag (violates Antigravity single-file CSP)."
-                )
+            for k, v in attrs:
+                if k.lower() == "href":
+                    href = (v or "").strip()
+                    if href and not href.lower().startswith("data:"):
+                        self.violations.append(
+                            f"Found non-inlined <link href={href!r}> tag (violates Antigravity single-file CSP)."
+                        )
+        elif tag_lower == "base":
+            for k, v in attrs:
+                if k.lower() == "href" and (v or "").strip():
+                    self.violations.append(
+                        f"Found <base href={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
+                    )
+        elif tag_lower in {"iframe", "frame", "embed"}:
+            for k, v in attrs:
+                kl = k.lower()
+                if kl == "src" and (v or "").strip():
+                    self.violations.append(
+                        f"Found <{tag_lower} src={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
+                    )
+                elif tag_lower == "iframe" and kl == "srcdoc":
+                    self.violations.append("Found <iframe srcdoc=...> tag (violates Antigravity single-file CSP).")
+        elif tag_lower == "object":
+            for k, v in attrs:
+                if k.lower() == "data" and (v or "").strip():
+                    self.violations.append(
+                        f"Found <object data={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
+                    )
+        elif tag_lower == "meta":
+            is_refresh = any(k.lower() == "http-equiv" and (v or "").strip().lower() == "refresh" for k, v in attrs)
+            if is_refresh:
+                self.violations.append("Found <meta http-equiv='refresh'> redirect tag.")
 
 
 def verify_ui_bundle(repo_root: Path) -> BundleCheckResult:
@@ -1646,6 +1677,181 @@ def run_e2e_tests(
         )
 
 
+GITHUB_REPO_OWNER = "karlhiramoto"
+GITHUB_REPO_NAME = "financial-planner"
+RELEASE_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
+    {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+)
+SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+RELEASE_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+RELEASE_URL_CONTROL_RE = re.compile(r"[\x00-\x20\x7f\\]")
+
+
+class _PinnedReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_release_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _validate_release_url(url: str) -> str:
+    cleaned = url.strip()
+    if not cleaned or RELEASE_URL_CONTROL_RE.search(cleaned):
+        raise RebuildError("Refusing malformed release URL containing whitespace, control characters, or backslashes.")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise RebuildError(f"Refusing non-HTTPS release URL: {cleaned!r}")
+    if "@" in parsed.netloc or parsed.username or parsed.password:
+        raise RebuildError("Refusing release URL containing embedded credentials.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise RebuildError("Refusing release URL with invalid port.") from exc
+    if port not in (None, 443):
+        raise RebuildError(f"Refusing non-standard HTTPS port {port}.")
+    host = (parsed.hostname or "").lower()
+    if host not in RELEASE_DOWNLOAD_HOSTS:
+        raise RebuildError(f"Refusing untrusted release download host: {host!r}")
+    for candidate in (parsed.path, urllib.parse.unquote(parsed.path)):
+        if "\\" in candidate or "\x00" in candidate or any(seg in {".", ".."} for seg in candidate.split("/")):
+            raise RebuildError("Refusing release URL containing path traversal segments.")
+    if host == "github.com":
+        prefix = f"/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/download/"
+        if not parsed.path.startswith(prefix):
+            raise RebuildError(f"Refusing GitHub URL outside {prefix!r}: {parsed.path!r}")
+    return cleaned
+
+
+def _download_release_bytes(url: str, *, max_bytes: int) -> bytes:
+    safe_url = _validate_release_url(url)
+    req = urllib.request.Request(  # noqa: S310  # scheme & host strictly pinned by _validate_release_url
+        safe_url,
+        headers={"User-Agent": "financial-planner-rebuild/1.0"},
+        method="GET",
+    )
+    opener = urllib.request.build_opener(_PinnedReleaseRedirectHandler())
+    try:
+        with opener.open(req, timeout=20) as resp:  # noqa: S310
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RebuildError(f"Release download exceeded {max_bytes} byte limit: {safe_url}")
+                chunks.append(chunk)
+            return b"".join(chunks)
+    except urllib.error.HTTPError as exc:
+        raise RebuildError(
+            f"Could not download '{safe_url}' (HTTP {exc.code}). "
+            "If this version has not been published to GitHub Releases yet, build locally with Node.js 22+."
+        ) from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise RebuildError(f"Network error downloading '{safe_url}': {exc}") from exc
+
+
+def fetch_prebuilt_ui_bundle(
+    repo_root: Path,
+    *,
+    dry_run: bool,
+    fetch_bytes: Callable[[str, int], bytes] | None = None,
+) -> Path:
+    """Download SHA-256-verified, CSP-checked prebuilt dashboard-vX.Y.Z.html from GitHub Releases."""
+    manifest = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+    version_raw = str(manifest.get("version") or "").strip()
+    ver_match = RELEASE_SEMVER_RE.match(version_raw)
+    if not ver_match:
+        raise RebuildError(
+            f"plugin.json version {version_raw!r} is not valid semver (MAJOR.MINOR.PATCH) for --fetch-ui."
+        )
+    tag = f"v{ver_match.group(1)}"
+    asset_name = f"dashboard-{tag}.html"
+    base_url = f"https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/download/{tag}"
+    sums_url = f"{base_url}/SHA256SUMS.txt"
+    asset_url = f"{base_url}/{asset_name}"
+    target = repo_root / UI_BUNDLE_REL
+
+    if dry_run:
+        print(f"  [dry-run] download {sums_url}")
+        print(f"  [dry-run] download & verify {asset_url} -> {UI_BUNDLE_REL.as_posix()}")
+        return target
+
+    downloader = fetch_bytes or (lambda u, cap: _download_release_bytes(u, max_bytes=cap))
+    try:
+        sums_text = downloader(sums_url, 256 * 1024).decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise RebuildError(f"SHA256SUMS.txt for {tag} is not valid UTF-8.") from exc
+
+    expected_sha: str | None = None
+    for raw_line in sums_text.splitlines():
+        m = SHA256_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        raw_name = m.group(2).strip()
+        if raw_name.startswith("./"):
+            raw_name = raw_name[2:]
+        if raw_name != asset_name:
+            continue
+        digest = m.group(1).lower()
+        if expected_sha is not None and expected_sha != digest:
+            raise RebuildError(f"SHA256SUMS.txt for {tag} contains conflicting checksums for '{asset_name}'.")
+        expected_sha = digest
+    if not expected_sha:
+        raise RebuildError(f"SHA256SUMS.txt for {tag} does not list '{asset_name}'.")
+
+    html_bytes = downloader(asset_url, UI_BUNDLE_HARD_LIMIT_BYTES)
+    if not html_bytes or len(html_bytes) >= UI_BUNDLE_HARD_LIMIT_BYTES:
+        raise RebuildError(f"Downloaded '{asset_name}' is empty or exceeds Antigravity's 10 MiB hard limit.")
+    actual_sha = hashlib.sha256(html_bytes).hexdigest()
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        raise RebuildError(
+            f"SHA-256 mismatch for '{asset_name}': expected {expected_sha}, got {actual_sha}."
+        )
+
+    # Verify UTF-8 + single-file CSP BEFORE writing/replacing target on disk.
+    try:
+        html_text = html_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise RebuildError(f"Downloaded '{asset_name}' is not valid UTF-8.") from exc
+    csp_parser = _BundleCspHtmlParser()
+    csp_parser.feed(html_text)
+    csp_parser.close()
+    if csp_parser.violations:
+        raise RebuildError(
+            f"Downloaded '{asset_name}' failed CSP single-file check: {'; '.join(csp_parser.violations)}"
+        )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.write_bytes(html_bytes)
+    try:
+        for attempt in range(4):
+            try:
+                tmp.replace(target)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return target
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rebuild.py",
@@ -1669,6 +1875,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--force-npm",
         action="store_true",
         help="Always run `npm ci --include=dev` even when ui/package-lock.json has not changed.",
+    )
+    parser.add_argument(
+        "--fetch-ui",
+        action="store_true",
+        help="Download SHA-256-verified prebuilt dashboard.html from GitHub Releases instead of building with Node.js.",
     )
     parser.add_argument(
         "--no-dev",
@@ -1737,6 +1948,7 @@ def validate_args(args: argparse.Namespace) -> None:
                 ("--pull", args.pull),
                 ("--clean", args.clean),
                 ("--force-npm", args.force_npm),
+                ("--fetch-ui", getattr(args, "fetch_ui", False)),
                 ("--test", args.test),
                 ("--install-browsers", args.install_browsers),
                 ("--e2e", args.e2e),
@@ -1766,6 +1978,16 @@ def validate_args(args: argparse.Namespace) -> None:
         raise RebuildError("--ui-only cannot be combined with --e2e (E2E requires both server and UI).", exit_code=2)
     if args.server_only and args.install_browsers:
         raise RebuildError("--server-only cannot be combined with --install-browsers.", exit_code=2)
+    if getattr(args, "fetch_ui", False) and args.server_only:
+        raise RebuildError("--fetch-ui cannot be combined with --server-only.", exit_code=2)
+    if getattr(args, "fetch_ui", False) and args.force_npm:
+        raise RebuildError("--fetch-ui cannot be combined with --force-npm.", exit_code=2)
+    if getattr(args, "fetch_ui", False) and (args.test or args.e2e or args.install_browsers):
+        raise RebuildError(
+            "--fetch-ui skips Node.js/npm dependency installation and cannot be combined with "
+            "--test, --e2e, or --install-browsers (omit --fetch-ui to build and run UI/E2E tests).",
+            exit_code=2,
+        )
 
 
 def _reconstruct_reexec_argv(args: argparse.Namespace) -> list[str]:
@@ -1773,6 +1995,7 @@ def _reconstruct_reexec_argv(args: argparse.Namespace) -> list[str]:
     flag_map = (
         ("clean", "--clean"),
         ("force_npm", "--force-npm"),
+        ("fetch_ui", "--fetch-ui"),
         ("no_dev", "--no-dev"),
         ("server_only", "--server-only"),
         ("ui_only", "--ui-only"),
@@ -1849,6 +2072,8 @@ def run_rebuild(
 
     include_server = not args.ui_only
     include_ui = not args.server_only
+    fetch_ui = bool(getattr(args, "fetch_ui", False))
+    need_node_ui = include_ui and (not fetch_ui or args.test or args.e2e)
     include_dev = not args.no_dev
     report = RebuildReport()
 
@@ -1861,7 +2086,7 @@ def run_rebuild(
     toolchain, tc_errors, tc_warnings = check_toolchains(
         root,
         need_server=include_server,
-        need_ui=include_ui,
+        need_ui=need_node_ui,
         need_git=args.pull,
         need_npx=args.install_browsers,
         platform_name=platform_name,
@@ -1874,9 +2099,11 @@ def run_rebuild(
     print(f"  Python : {py_str} ({toolchain.python_executable})")
     if include_server:
         print(f"  uv     : {toolchain.uv_version or 'MISSING'}")
-    if include_ui:
+    if need_node_ui:
         print(f"  Node.js: {toolchain.node_version or 'MISSING'}")
         print(f"  npm    : {toolchain.npm_version or 'MISSING'}")
+    elif include_ui and fetch_ui:
+        print("  UI mode: --fetch-ui (prebuilt GitHub Release bundle; Node.js not required)")
     if args.install_browsers:
         print(f"  npx    : {toolchain.npx_version or 'MISSING'}")
     if args.pull:
@@ -1992,8 +2219,23 @@ def run_rebuild(
     else:
         report.steps_skipped.append("Python server sync (--ui-only)")
 
-    # Step 5: UI npm install + single-file Vite build
-    if include_ui:
+    # Step 5: UI npm install + single-file Vite build (or SHA-256-verified release fetch)
+    if include_ui and fetch_ui:
+        print("\n[STEP] Fetching SHA-256-verified prebuilt UI bundle from GitHub Releases...")
+        fetch_prebuilt_ui_bundle(root, dry_run=args.dry_run)
+        report.steps_completed.append("UI prebuilt release fetch")
+        if not args.dry_run:
+            bundle = verify_ui_bundle(root)
+            report.bundle_check = bundle
+            report.warnings.extend(bundle.warnings)
+            if not bundle.ok:
+                joined = "\n".join(f"  - {err}" for err in bundle.errors)
+                raise RebuildError(f"Fetched UI bundle verification failed:\n{joined}")
+            print(
+                f"  [OK] Verified {UI_BUNDLE_REL.as_posix()} "
+                f"({bundle.size_bytes / 1024:.1f} KiB, zero non-inlined CSP tags)"
+            )
+    elif include_ui:
         print("\n[STEP] Checking UI dependencies (`ui/`)...")
         installed, reason = install_ui_dependencies(
             root,

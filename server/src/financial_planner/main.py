@@ -85,6 +85,7 @@ from .tools import dashboard as dashboard_tools
 from .tools import institutions as institutions_tools
 from .tools import real_estate as real_estate_tools
 from .tools import sync as sync_tools
+from .tools import updates as updates_tools
 
 UI_DIST_HTML = Path(__file__).with_name("ui_dist") / "dashboard.html"
 
@@ -166,6 +167,7 @@ def create_server(
     categories_tools.register(tool_ctx)
     backup_tools.register(tool_ctx)
     real_estate_tools.register(tool_ctx)
+    updates_tools.register(tool_ctx)
 
     return mcp, runtime
 

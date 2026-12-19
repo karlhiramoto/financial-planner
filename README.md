@@ -192,9 +192,24 @@ Drop files into `${PLUGIN_DATA}/imports/` or link a Google Drive folder — Fina
 
 ## Try It in 60 Seconds
 
-Requires **Python 3.10+**, [`uv`](https://docs.astral.sh/uv/), and **Node.js 22.12+**. Works on **macOS, Windows, and Linux**.
+Works on **macOS, Windows, and Linux**.
 
-### 1. Clone &amp; Build
+### Option A: Zero-Build Install for Google Antigravity (Recommended — No Node.js or Git Required)
+
+Requires only **Python 3.10+** and [`uv`](https://docs.astral.sh/uv/). Downloads a SHA-256-verified pre-built plugin bundle (with the single-file dashboard UI already compiled) straight from GitHub Releases into `~/.gemini/config/plugins/financial-planner/`:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/karlhiramoto/financial-planner/main/scripts/install_plugin.py
+python3 install_plugin.py   # or `python install_plugin.py` on Windows
+```
+
+Open **Financial Planner** from Antigravity's side-pane `+` menu or left sidebar, click **Load Isolated Demo Data** to explore, and update future releases with **one click** in **Connections → Plugin Version & Updates** (with an optional 24h auto-check toggle; server startup stays zero-network by default).
+
+### Option B: Clone &amp; Build Locally (Contributors / Custom Builds)
+
+Requires **Python 3.10+**, [`uv`](https://docs.astral.sh/uv/), and **Node.js 22.12+** (or pass `--fetch-ui` to download the verified pre-built dashboard HTML without Node.js).
+
+#### 1. Clone &amp; Build
 
 ```bash
 git clone https://github.com/karlhiramoto/financial-planner.git
@@ -240,6 +255,7 @@ In Claude Code you get all MCP tools, all 10 namespaced skills (`/financial-plan
 
 ```bash
 python3 rebuild.py --pull                   # Run `git pull --ff-only`, then rebuild
+python3 rebuild.py --fetch-ui               # Download SHA-256-verified prebuilt UI (no Node.js needed)
 python3 rebuild.py --register               # Register checkout in ~/.gemini/config/plugins.json
 python3 rebuild.py --test                   # Rebuild + run offline pytest & vitest suites
 python3 rebuild.py --install-browsers --e2e # Rebuild + install Chromium + run Playwright E2E suite

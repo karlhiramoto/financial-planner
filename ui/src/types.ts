@@ -649,12 +649,48 @@ export interface BackupImportResult {
   warnings: string[];
 }
 
+export interface PluginUpdateStatus {
+  current_version: string;
+  running_version: string;
+  install_mode: 'release_managed' | 'git_checkout' | 'marketplace_readonly' | 'unknown';
+  can_self_update: boolean;
+  auto_check_updates: boolean;
+  ui_bundle_present: boolean;
+  last_checked_at: string | null;
+  latest_version: string | null;
+  latest_tag: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  release_notes: string;
+  published_at: string | null;
+  pending_restart_version: string | null;
+  should_auto_check: boolean;
+  cached?: boolean;
+  message?: string;
+}
+
+export interface PluginUpdateInstallResult {
+  status: 'updated' | 'up_to_date' | 'managed_by_marketplace';
+  install_mode: PluginUpdateStatus['install_mode'];
+  previous_version: string;
+  new_version: string;
+  file_count?: number;
+  sha256?: string;
+  ui_updated: boolean;
+  ui_method?: string;
+  restart_required: boolean;
+  release_url?: string | null;
+  message: string;
+  plugin_update?: PluginUpdateStatus;
+}
+
 export interface ConnectionsPayload {
   data_mode: 'demo' | 'live';
   imports_dir: string;
   backups_dir?: string;
   current_schema_version?: number;
   ip_preflight_enabled: boolean;
+  plugin_update?: PluginUpdateStatus;
   country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
   institutions: InstitutionItem[];
   institutions_by_country: Record<string, InstitutionItem[]>;

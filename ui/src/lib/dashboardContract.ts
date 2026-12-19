@@ -111,7 +111,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 12;
+export const EXPECTED_SERVER_API_VERSION = 13;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -154,6 +154,8 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_list_ingested_documents',
   'app_get_ingested_document_preview',
   'app_update_ingested_documents_status',
+  'app_check_plugin_updates',
+  'app_install_plugin_update',
 ];
 
 export const RESTART_SERVER_GUIDANCE =
@@ -163,7 +165,7 @@ const MISSING_TOOL_NAMED_RE =
   /(?:tool\s+["'`]?([a-z0-9_.-]+)["'`]?\s+not\s+found|unknown\s+tool(?:\s*:\s*|\s+)["'`]?([a-z0-9_.-]+)["'`]?|no\s+tool\s+named\s+["'`]?([a-z0-9_.-]+)["'`]?)/i;
 const METHOD_NOT_FOUND_RE = /\bmethod\s+not\s+found\b/i;
 const KNOWN_LOCAL_TOOL_RE =
-  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|rebuild_net_worth_history|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|manage_real_estate_asset|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|list_ingested_documents|update_ingested_documents_status|record_parsed_statement|record_account_balance_checkpoints|load_demo_data|switch_data_mode|export_database_backup|inspect_database_backup|import_database_backup)$/;
+  /^(?:app_[a-z0-9_]+|open_financial_dashboard|get_net_worth_summary|rebuild_net_worth_history|get_accounts_overview|analyze_rebalancing|analyze_portfolio_performance|analyze_tax_loss_harvesting|simulate_tax_plan|analyze_spending|get_real_estate_summary|manage_real_estate_asset|simulate_working_years_plan|simulate_retirement_drawdown|get_connections_status|sync_sources|import_sheets_bootstrap|ingest_documents|list_ingested_documents|update_ingested_documents_status|record_parsed_statement|record_account_balance_checkpoints|load_demo_data|switch_data_mode|export_database_backup|inspect_database_backup|import_database_backup|check_plugin_updates|update_plugin)$/;
 
 function isLocalServerTool(name: string, attemptedTool?: string): boolean {
   return Boolean(name) && (KNOWN_LOCAL_TOOL_RE.test(name) || (Boolean(attemptedTool) && name === attemptedTool));

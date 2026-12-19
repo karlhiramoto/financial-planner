@@ -53,6 +53,10 @@ def test_claude_manifest_mirrors_antigravity_identity_and_pyproject_version() ->
         assert claude[key] == antigravity[key], key
     pyproject = tomllib.loads((REPO_ROOT / "server" / "pyproject.toml").read_text(encoding="utf-8"))
     assert claude["version"] == pyproject["project"]["version"]
+    init_py = (REPO_ROOT / "server" / "src" / "financial_planner" / "__init__.py").read_text(encoding="utf-8")
+    ver_match = re.search(r'^__version__\s*=\s*"([^"]+)"', init_py, re.MULTILINE)
+    assert ver_match is not None
+    assert ver_match.group(1) == antigravity["version"]
 
 
 def test_license_metadata_is_consistent_across_repo() -> None:
@@ -90,14 +94,21 @@ def test_claude_marketplace_lists_this_plugin_at_repo_root() -> None:
 
 
 def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() -> None:
-    antigravity_args = _load(REPO_ROOT / "mcp_config.json")["mcpServers"]["planner"]["args"]
+    antigravity_server = _load(REPO_ROOT / "mcp_config.json")["mcpServers"]["planner"]
+    antigravity_args = antigravity_server["args"]
+    antigravity_env = antigravity_server["env"]
+    assert "--locked" in antigravity_args
+    assert antigravity_env["PYTHONUTF8"] == "1"
+    assert antigravity_env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert antigravity_env["UV_PROJECT_ENVIRONMENT"] == "${PLUGIN_DATA}/venv"
+
     claude = _load(CLAUDE_DIR / "plugin.json")
     claude_server = claude["mcpServers"]["planner"]
     claude_args = claude_server["args"]
 
     assert claude_server["command"] == "uv"
-    assert claude_args[:4] == [a.replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}") for a in antigravity_args[:4]]
-    assert claude_args[4:] == ["--host-mode", "claude-code"]
+    assert claude_args[:5] == [a.replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}") for a in antigravity_args[:5]]
+    assert claude_args[5:] == ["--host-mode", "claude-code"]
     # ${CLAUDE_PLUGIN_DATA} is deleted on uninstall and --data-dir is omitted so default_data_dir() is used.
     assert "--data-dir" not in claude_args
     assert not any("CLAUDE_PLUGIN_DATA" in a for a in claude_args)
@@ -105,6 +116,19 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() ->
 
     guard_mod = _load_readonly_guard_module()
     assert f"plugin_{claude['name']}_planner" == guard_mod.CLAUDE_LOCAL_PLANNER_SERVER
+
+
+def test_every_skill_md_fits_within_antigravity_24kb_body_limit() -> None:
+    """Antigravity truncates SKILL.md bodies above 24,000 bytes and warns in `agy plugin validate`."""
+    skills_dir = REPO_ROOT / "skills"
+    skill_files = sorted(skills_dir.glob("*/SKILL.md"))
+    assert skill_files
+    oversized = [
+        f"{p.relative_to(REPO_ROOT)} ({p.stat().st_size} bytes)"
+        for p in skill_files
+        if p.stat().st_size >= 24_000
+    ]
+    assert not oversized, f"SKILL.md files exceed Antigravity's 24 KB limit: {oversized}"
 
 
 def test_claude_pretooluse_and_sessionstart_hooks_are_cross_os_and_anchored() -> None:

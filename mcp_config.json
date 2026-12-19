@@ -6,12 +6,15 @@
         "--directory",
         "${PLUGIN_ROOT}/server",
         "run",
+        "--locked",
         "financial-planner-mcp",
         "--data-dir",
         "${PLUGIN_DATA}"
       ],
       "env": {
-        "PYTHONUTF8": "1"
+        "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv"
       }
     }
   }

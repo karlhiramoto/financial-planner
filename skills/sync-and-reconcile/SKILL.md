@@ -51,3 +51,9 @@ Use this **only** when the user wants to migrate existing Net Worth or TMOAP-sty
    - Call `inspect_database_backup()` (no args) to list available `.zip` / raw `.db` backups in the data directory's `backups/` and `imports/` folders, or `inspect_database_backup(backup_path=...)` to preview schema upgrades (`v0`..`v5` → `v6`), warnings, and the live **Required Keys Setup Checklist** compared against the target computer's OS Keyring.
    - Call `import_database_backup(backup_path=..., import_mode="full" | "connections_only", confirm_replace=True)` only after reviewing the preview with the user (`hooks/readonly_guard.py` enforces `force_ask` host confirmation). Full imports automatically save a `pre-import-*.zip` safety snapshot before replacing `ledger.db` and `profile.yaml`.
    - After import, report every missing key (`secret_id:field`) and interactive OAuth/SCA/Plaid Link step from `credential_setup_checklist`, and direct the user to the **Connections** tab to enter keys or unlock any `credentials.enc` bundle securely.
+
+## 5. Checking & Installing Plugin Updates
+
+1. Call `check_plugin_updates(force=True)` when the user asks whether a newer Financial Planner release is available (respects the 24h ETag cache when `force=False`).
+2. Only call `update_plugin(confirm=True)` after explicit user confirmation (`hooks/readonly_guard.py` enforces `force_ask`). The updater verifies SHA-256 checksums and CSP integrity on GitHub Release bundles (or fast-forwards a clean `main` git checkout and refreshes the dashboard UI) without ever touching `ledger.db`, `profile.yaml`, or OS Keyring.
+3. If `restart_required` is `true`, remind the user to restart `financial-planner_planner` in Antigravity MCP Servers settings (or reload Antigravity) to activate the new server code.

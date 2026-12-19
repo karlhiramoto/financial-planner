@@ -60,6 +60,7 @@ node_modules/
 ui/dist/
 ui/.vite/
 server/src/financial_planner/ui_dist/
+release-dist/
 *.log
 
 # Playwright E2E artifacts

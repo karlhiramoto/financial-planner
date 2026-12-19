@@ -1,0 +1,147 @@
+name: Release Plugin Bundle
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, test & package zero-Node plugin bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv & Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            server/pyproject.toml
+            server/uv.lock
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install Python dependencies (locked)
+        working-directory: server
+        run: uv sync --locked --extra dev
+
+      - name: Lint, typecheck & run Python pytest suite
+        working-directory: server
+        run: |
+          uv run --no-sync ruff check src tests ../hooks ../rebuild.py ../scripts
+          uv run --no-sync mypy
+          uv run --no-sync pytest -v
+
+      - name: Install UI dependencies & run Vitest
+        working-directory: ui
+        run: |
+          npm ci
+          npm run test -- --run
+
+      - name: Build single-file MCP App UI bundle
+        working-directory: ui
+        run: npm run build
+
+      - name: Verify CSP compliance on built UI bundle
+        working-directory: server
+        run: uv run --no-sync pytest tests/test_mcp_protocol.py -k test_singlefile_ui_bundle_is_csp_compliant_when_built -v
+
+      - name: Package self-contained plugin zip & SHA256SUMS.txt
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            python3 scripts/build_release_bundle.py --expect-tag "$REF_NAME" --output-dir release-dist
+          else
+            python3 scripts/build_release_bundle.py --output-dir release-dist
+          fi
+          (cd release-dist && sha256sum -c SHA256SUMS.txt)
+          ls -la release-dist
+
+      - name: Smoke-test unpacked release inside a strictly read-only PLUGIN_ROOT
+        run: |
+          set -euo pipefail
+          TMP_ROOT="$(mktemp -d)"
+          PLUGIN_RO="$TMP_ROOT/plugin_ro"
+          PLUGIN_DATA="$TMP_ROOT/plugin_data"
+          mkdir -p "$PLUGIN_RO" "$PLUGIN_DATA"
+          python3 -m zipfile -e release-dist/financial-planner-v*-plugin.zip "$PLUGIN_RO"
+          chmod -R a-w "$PLUGIN_RO"
+          trap 'chmod -R u+w "$PLUGIN_RO" 2>/dev/null || true; rm -rf "$TMP_ROOT"' EXIT
+          PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_PROJECT_ENVIRONMENT="$PLUGIN_DATA/venv" \
+            uv --directory "$PLUGIN_RO/server" run --locked financial-planner-mcp --help >/dev/null
+          test ! -e "$PLUGIN_RO/server/.venv"
+          test -f "$PLUGIN_RO/server/src/financial_planner/ui_dist/dashboard.html"
+          echo "Read-only PLUGIN_ROOT smoke test passed."
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: release-dist/
+          retention-days: 14
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-dist
+          path: release-dist
+
+      - name: Verify checksums & publish immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ZIP_FILE="financial-planner-${TAG}-plugin.zip"
+          HTML_FILE="dashboard-${TAG}.html"
+          SUMS_FILE="SHA256SUMS.txt"
+          (cd release-dist && sha256sum -c "$SUMS_FILE")
+          test -f "release-dist/$ZIP_FILE"
+          test -f "release-dist/$HTML_FILE"
+          test -f "release-dist/$SUMS_FILE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to overwrite immutable release assets."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            "release-dist/$ZIP_FILE" \
+            "release-dist/$HTML_FILE" \
+            "release-dist/$SUMS_FILE" \
+            --verify-tag \
+            --title "Financial Planner $TAG" \
+            --generate-notes

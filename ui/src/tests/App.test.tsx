@@ -2761,8 +2761,10 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v12 expectations, flags API v11 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(12);
+  it('validates API v13 expectations, flags API v12 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(13);
+    expect(REQUIRED_APP_TOOLS).toContain('app_check_plugin_updates');
+    expect(REQUIRED_APP_TOOLS).toContain('app_install_plugin_update');
     expect(REQUIRED_APP_TOOLS).toContain('app_list_ingested_documents');
     expect(REQUIRED_APP_TOOLS).toContain('app_get_ingested_document_preview');
     expect(REQUIRED_APP_TOOLS).toContain('app_update_ingested_documents_status');
@@ -2778,6 +2780,8 @@ describe('Financial Planner MCP App', () => {
     expect(REQUIRED_APP_TOOLS).toContain('app_import_backup');
     expect(REQUIRED_APP_TOOLS).toContain('app_rebuild_net_worth_history');
     expect(REQUIRED_APP_TOOLS).toContain('app_upsert_balance_checkpoint');
+    expect(extractMissingServerTool(new Error('Unknown tool: check_plugin_updates'))).toBe('check_plugin_updates');
+    expect(extractMissingServerTool(new Error('Unknown tool: update_plugin'))).toBe('update_plugin');
     expect(extractMissingServerTool(new Error('Unknown tool: get_accounts_overview'))).toBe('get_accounts_overview');
     expect(extractMissingServerTool(new Error('Unknown tool: rebuild_net_worth_history'))).toBe(
       'rebuild_net_worth_history',
@@ -2791,10 +2795,10 @@ describe('Financial Planner MCP App', () => {
     );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 11, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 12, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v12/i);
+    ).toMatch(/older than this dashboard UI.*requires v13/i);
     expect(
       detectStaleServerPayload(
         {

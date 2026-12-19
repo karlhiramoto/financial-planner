@@ -377,10 +377,33 @@ def _assert_tab_payload_contract(
                 "gdrive_folders",
                 "gdrive_standalone_oauth_configured",
                 "recent_documents",
+                "plugin_update",
             },
             "connections",
         )
         assert conns["data_mode"] == "demo"
+        _assert_keys(
+            conns["plugin_update"],
+            {
+                "current_version",
+                "running_version",
+                "install_mode",
+                "can_self_update",
+                "auto_check_updates",
+                "ui_bundle_present",
+                "last_checked_at",
+                "latest_version",
+                "latest_tag",
+                "update_available",
+                "release_url",
+                "release_notes",
+                "published_at",
+                "pending_restart_version",
+                "should_auto_check",
+            },
+            "connections.plugin_update",
+        )
+        assert conns["plugin_update"]["should_auto_check"] is False
         assert isinstance(conns["backups_dir"], str) and len(conns["backups_dir"]) > 0
         assert isinstance(conns["current_schema_version"], int) and conns["current_schema_version"] >= 6
         if is_app_state:
