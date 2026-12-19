@@ -8,7 +8,7 @@ import json
 import stat
 import subprocess
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from typing import Any
 
@@ -187,7 +187,7 @@ def test_cached_status_zero_network_and_should_auto_check(tmp_path: Path) -> Non
     assert s_on["should_auto_check"] is True
 
     # Fresh cache (< 24h): should_auto_check becomes False
-    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    now_iso = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     updater._save_update_state(data_dir, {"last_checked_at": now_iso, "latest_version": "0.2.0"})
     s_fresh = updater.get_cached_update_status(data_dir, plugin_root=plugin_root, auto_check_updates=True)
     assert s_fresh["should_auto_check"] is False
@@ -195,7 +195,7 @@ def test_cached_status_zero_network_and_should_auto_check(tmp_path: Path) -> Non
     assert s_fresh["latest_version"] == "0.2.0"
 
     # Stale cache (> 24h): should_auto_check flips back to True
-    stale_iso = (datetime.now(timezone.utc) - timedelta(hours=25)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    stale_iso = (datetime.now(UTC) - timedelta(hours=25)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     updater._save_update_state(data_dir, {"last_checked_at": stale_iso, "latest_version": "0.2.0"})
     s_stale = updater.get_cached_update_status(data_dir, plugin_root=plugin_root, auto_check_updates=True)
     assert s_stale["should_auto_check"] is True
@@ -243,7 +243,7 @@ def test_check_for_updates_ttl_and_etag_304(tmp_path: Path) -> None:
         assert route.call_count == 1
 
         # Expire timestamp and return 304 Not Modified on ETag match.
-        stale_iso = (datetime.now(timezone.utc) - timedelta(hours=26)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        stale_iso = (datetime.now(UTC) - timedelta(hours=26)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         state = updater._load_update_state(data_dir)
         state["last_checked_at"] = stale_iso
         updater._save_update_state(data_dir, state)

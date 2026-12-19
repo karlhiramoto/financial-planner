@@ -38,7 +38,7 @@ import uuid
 import zipfile
 import zlib
 from collections.abc import Callable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Literal
@@ -182,7 +182,7 @@ def _redact_git_output(text: str) -> str:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -196,8 +196,8 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def parse_semver(raw: str | None) -> tuple[int, int, int] | None:
@@ -399,7 +399,7 @@ def _is_cache_fresh(last_checked_at: str | None, *, ttl_hours: int = UPDATE_CHEC
     dt = _parse_iso_utc(last_checked_at)
     if dt is None:
         return False
-    age_seconds = (datetime.now(timezone.utc) - dt).total_seconds()
+    age_seconds = (datetime.now(UTC) - dt).total_seconds()
     return 0.0 <= age_seconds < ttl_hours * 3600.0
 
 
@@ -1001,7 +1001,7 @@ def _sync_staged_into_plugin_root(
         if rollback_errors:
             preserved_note = ""
             if failed_rollback_parent is not None and resolved_rollback.is_dir():
-                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
                 try:
                     preserved_dir = Path(
                         tempfile.mkdtemp(prefix=f"failed-rollback-{ts}-", dir=str(failed_rollback_parent))

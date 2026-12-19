@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Any
 
 from ..db.enums import (
@@ -289,7 +289,7 @@ def compute_net_worth_summary(
     rental_value_usd = 0.0
     rental_debt_usd = 0.0
 
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
     for prop in properties:
         val_usd, warn = repo.convert_to_usd(float(prop["estimated_value"]), prop["currency"])
         if warn:

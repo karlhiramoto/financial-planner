@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 from pathlib import Path
 
 import pytest
@@ -38,7 +38,7 @@ def test_birth_date_validation_and_effective_current_age() -> None:
     from_date_obj = PlanningAssumptions(birth_date=date(1985, 7, 4))  # type: ignore[arg-type]
     assert from_date_obj.birth_date == "1985-07-04"
     with pytest.raises(ValidationError):
-        PlanningAssumptions(birth_date=datetime(1985, 7, 4, tzinfo=timezone.utc))  # type: ignore[arg-type]
+        PlanningAssumptions(birth_date=datetime(1985, 7, 4, tzinfo=UTC))  # type: ignore[arg-type]
 
     # Invalid format, future date, and under-18 rejected
     with pytest.raises(ValidationError):

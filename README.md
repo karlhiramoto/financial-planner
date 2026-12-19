@@ -196,7 +196,7 @@ Works on **macOS, Windows, and Linux**.
 
 ### Option A: Zero-Build Install for Google Antigravity (Recommended — No Node.js or Git Required)
 
-Requires only **Python 3.10+** and [`uv`](https://docs.astral.sh/uv/). Downloads a SHA-256-verified pre-built plugin bundle (with the single-file dashboard UI already compiled) straight from GitHub Releases into `~/.gemini/config/plugins/financial-planner/` (auto-discovered by Antigravity — no manual `plugins.json` edit required):
+Requires only **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/). Downloads a SHA-256-verified pre-built plugin bundle (with the single-file dashboard UI already compiled) straight from GitHub Releases into `~/.gemini/config/plugins/financial-planner/` (auto-discovered by Antigravity — no manual `plugins.json` edit required):
 
 **macOS / Linux:**
 ```bash
@@ -210,13 +210,13 @@ Invoke-WebRequest -Uri https://github.com/karlhiramoto/financial-planner/release
 python install_plugin.py
 ```
 
-*(Note: before the first tagged release is published, you can fetch `scripts/install_plugin.py` directly from `main`. Every published GitHub Release also includes `install_plugin.py` in `SHA256SUMS.txt`.)*
+*(Every published GitHub Release also lists `install_plugin.py` in `SHA256SUMS.txt`. On macOS/Linux, ensure `python` — not just `python3` — is on `PATH` for Antigravity's `PreToolUse` safety hook, e.g., `python-is-python3` on Debian/Ubuntu or a `python -> python3` symlink on macOS.)*
 
 **After installing:** reload/restart Google Antigravity (or toggle the plugin on under **Customizations → Plugins**), then open **Financial Planner** from the side-pane `+` menu or left sidebar and click **Load Isolated Demo Data** to explore. Future updates are **one click** in **Connections → Plugin Version & Updates** (with an optional 24h auto-check toggle; server startup stays zero-network by default).
 
 ### Option B: Clone &amp; Build Locally (Contributors / Custom Builds)
 
-Requires **Python 3.10+**, [`uv`](https://docs.astral.sh/uv/), and **Node.js 22.12+** (or pass `--fetch-ui` to download the verified pre-built dashboard HTML without Node.js).
+Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and **Node.js 22.12+** (or pass `--fetch-ui` to download the verified pre-built dashboard HTML without Node.js).
 
 > **Runtime virtualenv note:** Antigravity runs the MCP server in an isolated virtualenv at `${PLUGIN_DATA}/venv` (`UV_PROJECT_ENVIRONMENT`), keeping `${PLUGIN_ROOT}` read-only, while `rebuild.py` manages `server/.venv` for local tests and Claude Code. On first Antigravity launch after upgrading from an older checkout, `uv` will populate `${PLUGIN_DATA}/venv` once from its cache (or PyPI if uncached). Deleting `${PLUGIN_DATA}/venv` safely resets only the runtime virtualenv without touching `ledger.db` or `profile.yaml`.
 
@@ -228,7 +228,7 @@ cd financial-planner
 python3 rebuild.py   # or `python rebuild.py` on Windows
 ```
 
-### 2. Preview Demo Mode Instantly in Your Browser (No Accounts Needed)
+#### 2. Preview Demo Mode Instantly in Your Browser (No Accounts Needed)
 
 Launch the isolated local demo harness to click through all 9 tabs with realistic anonymized multi-currency data — zero API keys, zero setup:
 
@@ -237,26 +237,27 @@ cd ui && npm run harness
 # Opens http://127.0.0.1:8765/ with isolated synthetic Demo Mode data
 ```
 
-### 3. Register Globally in Google Antigravity
+#### 3. Register Globally in Google Antigravity
 
 Safely merge this checkout into `~/.gemini/config/plugins.json` without overwriting existing plugins:
 
 ```bash
-python3 rebuild.py --register
+python3 rebuild.py --register   # or `python rebuild.py --register` on Windows
 ```
 
 Then open **Financial Planner** from Antigravity's side-pane `+` menu, the left sidebar, or one of the plugin's starter prompts — and click **Load Isolated Demo Data** (or ask *"load demo data"*) to start exploring with your AI advisor.
 
-### 4. Install in Claude Code (Optional)
+### Option C: Install in Claude Code
 
-The same checkout is also a native Claude Code plugin (`.claude-plugin/`):
+Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and `git` (no Node.js required; Claude Code uses chat tools without the Antigravity UI pane). Clone the repository and register its native Claude Code plugin (`.claude-plugin/`):
 
 ```bash
-claude plugin marketplace add /path/to/financial-planner
+git clone https://github.com/karlhiramoto/financial-planner.git
+claude plugin marketplace add ./financial-planner
 claude plugin install financial-planner@financial-planner
 
 # Or test directly for a single session without installing:
-claude --plugin-dir /path/to/financial-planner
+claude --plugin-dir ./financial-planner
 ```
 
 In Claude Code you get all MCP tools, all 10 namespaced skills (`/financial-planner:<skill>`), runtime guardrails (injected via `SessionStart`), and the exact same deterministic `PreToolUse` read-only safety gate. Interactive dashboard UI views are Antigravity-only for now; in Claude Code, start with `load_demo_data`, ingest statements (`ingest_documents`, `import_sheets_bootstrap`, `manage_real_estate_asset`), or point `FINANCIAL_PLANNER_DATA_DIR` at an existing private data directory.
@@ -277,7 +278,7 @@ python3 rebuild.py --check-only             # Read-only check of toolchains, bui
 Manual equivalent commands:
 
 ```bash
-cd server && uv sync --extra dev
+cd server && uv sync --locked --extra dev
 cd ../ui && npm ci && npm run build
 ```
 

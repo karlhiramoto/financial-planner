@@ -386,7 +386,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
 Account classification follows a **Hybrid Enum Architecture** combining additive SQLite storage with strict typed application boundaries:
 
 - **SQLite Layer:** `accounts.account_type` and `accounts.tax_bucket` remain plain `TEXT` columns (no rigid SQLite `CHECK` constraints), staying consistent with all other categorical columns in `schema.sql` and avoiding risky foreign-key table rebuilds on live `ledger.db` upgrades or future enum additions.
-- **Python Layer (`db/enums.py`):** Single source of truth using Python 3.10+ `(str, Enum)` classes that serialize seamlessly as strings to SQLite/JSON and generate JSON Schema `"enum"` constraints in FastMCP/Pydantic:
+- **Python Layer (`db/enums.py`):** Single source of truth using Python 3.12+ `StrEnum` classes that serialize seamlessly as strings to SQLite/JSON and generate JSON Schema `"enum"` constraints in FastMCP/Pydantic:
   - `AccountType`: `checking`, `savings`, `credit_card`, `taxable`, `traditional_ira`, `roth_ira`, `401k`, `eu_pension`, `bond`, `private_note`, `mortgage`, `loan`, `other`.
   - `TaxBucket`: `taxable`, `tax_deferred`, `tax_free`, `eu_pension`, `cash`, `debt`.
   - `AccountGroup`: `broker`, `bank`, `debt`.

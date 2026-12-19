@@ -7,6 +7,7 @@ Uses exclusively anonymized synthetic test credentials and fixture data.
 from __future__ import annotations
 
 import json
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -1690,7 +1691,7 @@ async def test_plaid_foreign_stock_currency_and_raw_asset_class_reset_to_auto(tm
 
 async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale_cleanup(tmp_path: Path) -> None:
     """Unpriced Plaid holdings preserve inferred residual cash and reconcile by the exact priced delta (same-sync, cross-sync, & cross-currency) without double-counting, while same-day sales clean up 'market_data'-tagged rows."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from financial_planner.connectors.base import SyncOrchestrator
     from financial_planner.connectors.market_data import MarketDataConnector
@@ -1699,7 +1700,7 @@ async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale
 
     repo = LedgerRepository(tmp_path / "plaid_unpriced.db")
     profile = load_profile(tmp_path)
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
     repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
     secrets = MemorySecretStore()
     secrets.set_secret(SHARED_PLAID_SECRET_ID, "client_id", SYNTH_CLIENT_ID)
@@ -2032,7 +2033,7 @@ async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale
     cad_repo.update_institution_sync_state(
         "market_data_global",
         status="ok",
-        synced_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        synced_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     cad_repo.upsert_institution(
         {
@@ -2146,7 +2147,7 @@ async def test_plaid_unpriced_no_residual_cash_double_count_and_market_data_sale
     # Day 2b: market_data now prices VXUS ($2k) -> MUST still reconcile residual $4k -> $2k (zero double-count)!
     from datetime import timedelta
 
-    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
     xday_repo = LedgerRepository(tmp_path / "plaid_xday.db")
     xday_repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
     xday_repo.upsert_institution({"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL"})

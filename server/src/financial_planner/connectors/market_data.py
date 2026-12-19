@@ -6,7 +6,7 @@ import asyncio
 import math
 import re
 from collections.abc import Callable
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
@@ -724,7 +724,7 @@ class MarketDataConnector:
         del force
         warnings: list[str] = []
         updated_holdings = 0
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today_str = datetime.now(UTC).strftime("%Y-%m-%d")
 
         # 1. Refresh FX rates for EUR/USD plus any non-USD account/holding currencies
         fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
@@ -1075,7 +1075,7 @@ class MarketDataConnector:
         """
         warnings: list[str] = []
         updated_holdings = 0
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today_str = datetime.now(UTC).strftime("%Y-%m-%d")
 
         targets = [h for h in unpriced_holdings if is_unpriced_holding(h)]
         if not targets:

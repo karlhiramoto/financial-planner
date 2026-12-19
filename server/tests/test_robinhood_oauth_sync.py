@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,9 +22,6 @@ from financial_planner.connectors.mcp_readonly_client import (
     ReadOnlyViolationError,
     is_strictly_readonly_tool_name,
 )
-
-if sys.version_info < (3, 11):
-    from exceptiongroup import ExceptionGroup
 from financial_planner.connectors.robinhood import (
     ROBINHOOD_DEFAULT_AUTHORIZATION_ENDPOINT,
     ROBINHOOD_DEFAULT_ISSUER,

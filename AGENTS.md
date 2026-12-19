@@ -60,14 +60,14 @@ financial-planner/
 ├── hooks/readonly_guard.py     # Deterministic PreToolUse safety gate (Antigravity default; `--format claude`)
 ├── hooks/session_rules.py      # Claude Code SessionStart hook injecting rules/AGENTS.md
 ├── skills/<skill>/SKILL.md     # Progressive-disclosure advisor & sync workflows
-├── server/                     # Python 3.10+ FastMCP server, SQLite ledger, connectors, engines, pytest suite
+├── server/                     # Python 3.12+ FastMCP server, SQLite ledger, connectors, engines, pytest suite
 └── ui/                         # React + Vite + @modelcontextprotocol/ext-apps single-file MCP App + vitest suite
 ```
 
 ## 4. Exact Build, Test & Verification Commands (Windows, macOS, Linux)
 
 ### Prerequisites
-- Python 3.10+ and `uv` (`uv --version`)
+- Python 3.12+ and `uv` (`uv --version`)
 - Node.js 22.12+ and `npm` (`node --version`)
 
 ### One-Command Cross-Platform Setup & Post-Pull Rebuild
@@ -138,3 +138,22 @@ Run `GetAllPlugins` against the local Antigravity Language Server (see `design/0
   - Verify sign conventions, cent-level cross-engine reconciliation, primary-residence exclusion from rental NOI, and `NaN`/payload-budget guards.
   - Confirm tests genuinely fail if a new guard or condition is inverted.
 - Every non-draft, non-Dependabot PR is also reviewed automatically by Claude Code via [`.github/workflows/claude-code-review.yml`](./.github/workflows/claude-code-review.yml) (`anthropics/claude-code-action@v1` + `code-review` plugin, anchored by [`CLAUDE.md`](./CLAUDE.md) & [`REVIEW_CHECKLIST.md`](./REVIEW_CHECKLIST.md)). It needs the Claude GitHub App installed and a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` repository secret; it is advisory and does not replace the local verification suite.
+
+## 6. Cutting a Release
+
+[`.github/workflows/release.yml`](./.github/workflows/release.yml) builds, tests, and publishes an immutable GitHub Release on every 3-part semver tag `vX.Y.Z` (never 2-part tags like `v1.0` — both the workflow trigger `v*.*.*` and `parse_semver` require `MAJOR.MINOR.PATCH`):
+
+1. **Bump version in lockstep (`X.Y.Z`) across all 7 files** on a clean branch from `origin/main`:
+   - `plugin.json` (`"version"`)
+   - `.claude-plugin/plugin.json` (`"version"`)
+   - `server/pyproject.toml` (`[project].version`)
+   - `server/src/financial_planner/__init__.py` (`__version__`)
+   - `server/uv.lock` — run `cd server && uv lock` (do **not** pass `--offline` so locked dependency pins don't regress, and verify `git diff server/uv.lock` only bumps `financial-planner-mcp`)
+   - `ui/package.json` (`"version"`) and `ui/package-lock.json` (root `"version"` and `packages[""].version`)
+2. **Verify locally before tagging:**
+   - Build UI and verify bundle parity: `cd ui && npm run build`, then `python scripts/build_release_bundle.py --expect-tag vX.Y.Z --output-dir release-dist`.
+   - Validate the generated zip: `agy plugin validate --strict release-dist/financial-planner-vX.Y.Z-plugin.zip` (must pass with 0 errors, 0 warnings), then delete temporary `release-dist/`.
+   - Run `ruff`, `mypy`, and `pytest` (`test_plugin_manifests.py`, `test_updater.py`, `test_release_bundle.py`, `test_docs_integrity.py`, `test_zero_leak.py`).
+3. **Commit, push `main`, and push the annotated tag:**
+   - Commit (`chore(release): bump version to X.Y.Z`), merge/push to `main`, then create and push an annotated tag: `git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`.
+4. **Verify GitHub Release:** Confirm the `Release Plugin Bundle` workflow succeeds and publishes all 4 assets (`financial-planner-vX.Y.Z-plugin.zip`, `dashboard-vX.Y.Z.html`, `install_plugin.py`, and `SHA256SUMS.txt`).

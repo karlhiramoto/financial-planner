@@ -13,7 +13,7 @@ import json
 import math
 import re
 from bisect import bisect_left, bisect_right
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 from typing import Any
 
 from ..connectors.market_data import is_market_quoteable_holding, normalize_ticker_for_yahoo
@@ -619,7 +619,7 @@ def rebuild_net_worth_history(
     today_str = (
         str(today).strip()[:10]
         if today
-        else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        else datetime.now(UTC).strftime("%Y-%m-%d")
     )
     try:
         start_dt = date.fromisoformat(str(start_date).strip()[:10])

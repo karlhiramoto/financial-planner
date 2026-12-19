@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 
 import pytest
@@ -325,7 +325,7 @@ async def test_vpn_preflight_freshness_cache_and_secret_redaction(tmp_path: Path
     assert stub.calls == 1
 
     # >24h -> refreshes again
-    future_now = datetime.now(timezone.utc) + timedelta(hours=25)
+    future_now = datetime.now(UTC) + timedelta(hours=25)
     orch_us = SyncOrchestrator(repo, profile, connectors={"ibkr_flex": stub}, ip_checker=StubIpChecker("US"))
     next_day = await orch_us.run_sync(country="US", force=False, now=future_now)
     assert next_day["results"][0]["status"] == "ok"
@@ -368,14 +368,14 @@ class _UnpricedBrokerStub:
                 "tax_bucket": "taxable",
                 "currency": "USD",
                 "balance_local": 10.0,
-                "balance_as_of": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "balance_as_of": datetime.now(UTC).strftime("%Y-%m-%d"),
             }
         )
         for h in self.holdings_to_write:
             repo.upsert_holding(
                 {
                     "account_id": f"{inst_id}_acc1",
-                    "as_of_date": h.get("as_of_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "as_of_date": h.get("as_of_date") or datetime.now(UTC).strftime("%Y-%m-%d"),
                     "ticker": h["ticker"],
                     "normalized_ticker": h.get("normalized_ticker", h["ticker"]),
                     "name": h.get("name", h["ticker"]),
@@ -398,7 +398,7 @@ async def test_auto_market_data_unblock_targeted_when_fresh_and_full_when_stale(
     """SyncOrchestrator auto-unblocks unpriced holdings via targeted fetch (when fresh) or full sync (when stale)."""
     repo = LedgerRepository(tmp_path / "auto_md.db")
     profile = load_profile(tmp_path)
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
     repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
     repo.upsert_institution(
         {
@@ -422,7 +422,7 @@ async def test_auto_market_data_unblock_targeted_when_fresh_and_full_when_stale(
     )
 
     # Mark market_data_global FRESH (< 24h) -> must use targeted resolve_unpriced_holdings (NO benchmark fetch!)
-    fresh_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     repo.update_institution_sync_state("market_data_global", status="ok", synced_at=fresh_ts)
 
     price_calls: list[str] = []
@@ -466,7 +466,7 @@ async def test_auto_market_data_unblock_targeted_when_fresh_and_full_when_stale(
     assert latest["OPT:AAPL:2027-01-15:C:250"]["market_price_local"] == 0.0
 
     # Now mark market_data_global STALE (> 24h) -> must run full sync (including benchmarks) and update last_synced_at
-    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_ts = (datetime.now(UTC) - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     repo.update_institution_sync_state("market_data_global", status="ok", synced_at=stale_ts)
     price_calls.clear()
     bench_calls.clear()
@@ -483,8 +483,8 @@ async def test_last_known_price_fallback_same_day_prior_day_cross_account_and_di
     """Offline/Yahoo-failure/disabled market_data_global falls back to last known price in matching currency."""
     repo = LedgerRepository(tmp_path / "fallback.db")
     profile = load_profile(tmp_path)
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
     repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
     repo.upsert_institution(
         {
@@ -644,9 +644,9 @@ async def test_last_known_price_fallback_same_day_prior_day_cross_account_and_di
 async def test_resolve_unpriced_holdings_preserves_siblings_and_future_utc_dates(tmp_path: Path) -> None:
     """Targeted price unblock updates rows in-place on their existing as_of_date (preserving siblings & UTC+ dates)."""
     repo = LedgerRepository(tmp_path / "siblings.db")
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    older_str = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d")
-    future_str = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
+    older_str = (datetime.now(UTC) - timedelta(days=3)).strftime("%Y-%m-%d")
+    future_str = (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%d")
     repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
     repo.upsert_institution({"id": "market_data_global", "name": "Market", "connector_type": "market_data", "country_group": "GLOBAL"})
     repo.upsert_account({"id": "acc_old", "institution_id": "market_data_global", "name": "Old CSV", "account_type": "taxable", "currency": "USD"})
@@ -698,8 +698,8 @@ async def test_loop1_review_regressions_ordering_liquidation_options_bonds_and_c
 
     repo = LedgerRepository(tmp_path / "loop1.db")
     profile = load_profile(tmp_path)
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
     repo.upsert_fx_rate(today_str, "EUR", "USD", 1.10, "test")
     repo.upsert_institution({"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL", "require_vpn_match": False})
     repo.upsert_institution({"id": "robinhood", "name": "Robinhood", "connector_type": "robinhood_mcp", "country_group": "US", "require_vpn_match": False})
@@ -857,7 +857,7 @@ async def test_loop1_review_regressions_ordering_liquidation_options_bonds_and_c
     assert "secret_md_tok" not in (md_cerr["error"] or "")
 
     # 8. Loop 2 regression: explicit market_data_global in targets when skipped_fresh or failed must NOT duplicate results or double-call
-    fresh_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     repo.update_institution_sync_state("market_data_global", status="ok", synced_at=fresh_ts)
     repo.update_institution_sync_state("robinhood", status="ok", synced_at=f"{yesterday_str}T00:00:00Z")
     targeted_calls: list[str] = []
@@ -913,8 +913,8 @@ async def test_pr33_review_regressions_valuation_currency_dates_lifecycle_and_ca
 
     repo = LedgerRepository(tmp_path / "pr33_rev.db")
     profile = load_profile(tmp_path)
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
+    yesterday_str = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
     old_2025 = "2025-12-31"
     repo.upsert_institution({"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL", "require_vpn_match": False})
     repo.upsert_institution({"id": "robinhood", "name": "Robinhood", "connector_type": "robinhood_mcp", "country_group": "US", "require_vpn_match": False})

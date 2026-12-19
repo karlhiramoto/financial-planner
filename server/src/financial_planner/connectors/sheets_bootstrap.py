@@ -602,7 +602,7 @@ def parse_ticker_category_text(
     try:
         rows = [list(row) for row in csv.reader(io.StringIO(cleaned_text), delimiter=delim)]
     except csv.Error:
-        # Python 3.10 raises csv.Error on NUL bytes; split line-by-line so control-char
+        # csv.reader raises csv.Error on NUL bytes; split line-by-line so control-char
         # rows are rejected with row warnings instead of crashing the whole import.
         rows = [ln.split(delim) for ln in cleaned_text.splitlines()]
     return parse_ticker_category_rows(rows, known_categories=known_categories)

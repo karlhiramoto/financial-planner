@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.12"
 # dependencies = []
 # ///
 """Build a self-contained, zero-Node.js Antigravity plugin release bundle.
 
-Produces three verified release artifacts inside `--output-dir` (default: `release-dist/`):
+Produces verified release artifacts inside `--output-dir` (default: `release-dist/`):
   1. `financial-planner-vX.Y.Z-plugin.zip` — Self-contained Antigravity plugin zip
      including the pre-built single-file MCP App (`server/src/financial_planner/ui_dist/dashboard.html`)
      and `RELEASE_METADATA.json` (with `managed_files` manifest for clean future updates).
   2. `dashboard-vX.Y.Z.html` — Standalone pre-built single-file MCP App HTML bundle.
-  3. `SHA256SUMS.txt` — Standard SHA-256 manifest covering both release artifacts.
+  3. `install_plugin.py` — Standalone zero-Node installer copied from `scripts/install_plugin.py`.
+  4. `SHA256SUMS.txt` — Standard SHA-256 manifest covering all published release artifacts.
 
-Uses Python 3.10+ standard library only so it runs anywhere without extra dependencies.
+Uses Python 3.12+ standard library only so it runs anywhere without extra dependencies.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import subprocess
 import sys
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -185,24 +186,15 @@ def sha256_file(path: Path) -> str:
 
 
 def _parse_pyproject_version(pyproject_path: Path) -> str:
-    text = pyproject_path.read_text(encoding="utf-8")
-    if sys.version_info >= (3, 11):
-        import tomllib
+    import tomllib
 
-        data = tomllib.loads(text)
-        ver = data.get("project", {}).get("version")
-        if isinstance(ver, str) and ver.strip():
-            return ver.strip()
-    in_project = False
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if line.startswith("[") and line.endswith("]"):
-            in_project = line == "[project]"
-            continue
-        if in_project:
-            m = re.match(r'^version\s*=\s*"([^"]+)"$', line)
-            if m:
-                return m.group(1).strip()
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ReleaseBundleError(f"Could not parse {pyproject_path}: {exc}") from exc
+    ver = data.get("project", {}).get("version")
+    if isinstance(ver, str) and ver.strip():
+        return ver.strip()
     raise ReleaseBundleError(f"Could not read [project].version from {pyproject_path}")
 
 
@@ -392,7 +384,7 @@ def build_release_bundle(
     resolved_built_at = (
         built_at.strip()
         if built_at
-        else datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        else datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     )
     metadata: dict[str, Any] = {
         "schema_version": 1,

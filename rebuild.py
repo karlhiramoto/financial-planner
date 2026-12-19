@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.12"
 # dependencies = []
 # ///
 """Cross-platform setup and rebuild script for Financial Planner (Windows, macOS, Linux).
 
 Supports both fresh installations after cloning and repeatable rebuilds after `git pull`.
-Uses Python 3.10+ standard library only so it runs before any virtual environment exists.
+Uses Python 3.12+ standard library only so it runs before any virtual environment exists.
 
 Typical usage:
     python rebuild.py                 # Fresh install or post-git-pull rebuild
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     ]
     WhichFunc = Callable[[str], str | None]
 
-MIN_PYTHON = (3, 10)
+MIN_PYTHON = (3, 12)
 MIN_NODE = (22, 12)  # Vite 8 engines: ^20.19.0 || >=22.12.0
 
 UI_BUNDLE_REL = Path("server") / "src" / "financial_planner" / "ui_dist" / "dashboard.html"
@@ -411,7 +411,7 @@ def check_toolchains(
             if plat == "windows":
                 warnings.append(
                     "`python` on PATH is missing or not runnable (for example, Windows Store alias stub). "
-                    "`hooks.json` invokes `python hooks/readonly_guard.py`; ensure Python 3.10+ is on PATH "
+                    f"`hooks.json` invokes `python hooks/readonly_guard.py`; ensure Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ is on PATH "
                     "as `python` for Antigravity's PreToolUse safety hook."
                 )
             else:
@@ -425,7 +425,7 @@ def check_toolchains(
             warnings.append(
                 f"`python` on PATH resolved to {python_on_path_version}, which is older than "
                 f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+. Antigravity's `hooks.json` runs "
-                "`python hooks/readonly_guard.py` and requires Python 3.10+ (Claude Code hooks use `uv`)."
+                f"`python hooks/readonly_guard.py` and requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ (Claude Code hooks use `uv`)."
             )
 
     info = ToolchainInfo(
@@ -488,10 +488,7 @@ def _rmtree_with_readonly_retry(target: Path) -> None:
             pass
         func(path_str)
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(target, onexc=_clear_readonly)
-    else:
-        shutil.rmtree(target, onerror=_clear_readonly)
+    shutil.rmtree(target, onexc=_clear_readonly)
 
 
 def _remove_path_safely(target: Path, repo_root: Path, *, dry_run: bool) -> bool:
@@ -566,24 +563,6 @@ def clean_build_artifacts(
     return removed
 
 
-def _parse_pyproject_scripts_fallback(text: str) -> list[str]:
-    """Lightweight stdlib TOML `[project.scripts]` parser for Python 3.10 (before `tomllib`)."""
-    names: list[str] = []
-    in_scripts = False
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            in_scripts = line == "[project.scripts]"
-            continue
-        if in_scripts and "=" in line:
-            key = line.split("=", 1)[0].strip().strip('"').strip("'")
-            if key:
-                names.append(key)
-    return sorted(names)
-
-
 def _require_tool_path(path: str | None, tool_name: str) -> str:
     if not path:
         raise RebuildError(f"Required tool '{tool_name}' was not resolved in toolchain.")
@@ -591,19 +570,14 @@ def _require_tool_path(path: str | None, tool_name: str) -> str:
 
 
 def parse_pyproject_scripts(pyproject_path: Path) -> list[str]:
-    """Extract console script names from `[project.scripts]` using stdlib only (Python 3.10+ compatible)."""
-    text = pyproject_path.read_text(encoding="utf-8")
-    if sys.version_info >= (3, 11):
-        try:
-            import tomllib  # Python 3.11+
+    """Extract console script names from `[project.scripts]` using stdlib `tomllib` (Python 3.12+)."""
+    import tomllib
 
-            data = tomllib.loads(text)
-            scripts = data.get("project", {}).get("scripts", {})
-            if isinstance(scripts, dict):
-                return sorted(str(k) for k in scripts)
-        except ModuleNotFoundError:
-            pass
-    return _parse_pyproject_scripts_fallback(text)
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    scripts = data.get("project", {}).get("scripts", {})
+    if isinstance(scripts, dict):
+        return sorted(str(k) for k in scripts)
+    return []
 
 
 def _match_locked_windows_launcher(output: str, expected_scripts: Sequence[str]) -> str | None:
