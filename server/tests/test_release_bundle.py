@@ -60,7 +60,7 @@ def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
         "server/pyproject.toml": f'[project]\nname = "financial-planner-mcp"\nversion = "{version}"\n',
         "server/uv.lock": "version = 1\n",
         "server/src/financial_planner/__init__.py": f'__version__ = "{version}"\n',
-        "server/src/financial_planner/constants.py": "SERVER_API_VERSION = 13\n",
+        "server/src/financial_planner/constants.py": "SERVER_API_VERSION = 14\n",
         "server/src/financial_planner/ui_dist/dashboard.html": "<!doctype html><html><body><p>Built UI</p></body></html>",
         "server/tests/test_dummy.py": "def test_ok(): assert True\n",
         "ui/package.json": '{"name": "ui"}\n',

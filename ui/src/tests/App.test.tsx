@@ -2761,8 +2761,8 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v13 expectations, flags API v12 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(13);
+  it('validates API v14 expectations, flags API v13 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(14);
     expect(REQUIRED_APP_TOOLS).toContain('app_check_plugin_updates');
     expect(REQUIRED_APP_TOOLS).toContain('app_install_plugin_update');
     expect(REQUIRED_APP_TOOLS).toContain('app_list_ingested_documents');
@@ -2795,10 +2795,10 @@ describe('Financial Planner MCP App', () => {
     );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 12, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 13, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v13/i);
+    ).toMatch(/older than this dashboard UI.*requires v14/i);
     expect(
       detectStaleServerPayload(
         {

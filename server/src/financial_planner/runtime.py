@@ -397,12 +397,12 @@ class AppRuntime:
             demo_profile = UserProfile() if (created_profile or needs_seed or self._demo_profile is None) else self._demo_profile
             if needs_seed:
                 counts = seed_demo_data(demo_repo, None)
-                self.ensure_default_global_sources(demo_repo)
+                self.ensure_default_global_sources(demo_repo, target_profile=demo_profile)
                 # Persist current-date snapshot immediately so --demo boot, switch_data_mode("demo"),
                 # and load_demo_data(reset=True) all leave demo_ledger.db in an identical state.
                 compute_net_worth_summary(demo_repo, persist_snapshot=True)
             else:
-                self.ensure_default_global_sources(demo_repo)
+                self.ensure_default_global_sources(demo_repo, target_profile=demo_profile)
                 if created_profile:
                     existing_targets = demo_repo.list_allocation_targets()
                 counts = {"institutions": len(demo_repo.list_institutions())}
@@ -608,22 +608,30 @@ class AppRuntime:
             if self.demo:
                 current = self._demo_profile or UserProfile()
                 prev_targets = [t.model_dump() for t in current.allocation_targets]
+                prev_cadence = int(current.default_sync_cadence_hours)
                 updated = mutator(current)
                 new_targets = [t.model_dump() for t in updated.allocation_targets]
+                new_cadence = int(updated.default_sync_cadence_hours)
                 self._demo_profile = updated
                 if force_sync_targets or new_targets != prev_targets:
                     self.repo.replace_allocation_targets(new_targets)
+                if new_cadence != prev_cadence:
+                    self.repo.update_default_institution_sync_cadence(prev_cadence, new_cadence)
                 return updated
             self._reload_live_profile_locked(strict=True)
             prev_targets = [t.model_dump() for t in self.live_profile.allocation_targets]
+            prev_cadence = int(self.live_profile.default_sync_cadence_hours)
             updated = mutator(self.live_profile)
             new_targets = [t.model_dump() for t in updated.allocation_targets]
+            new_cadence = int(updated.default_sync_cadence_hours)
             _, written_bytes = save_profile_with_bytes(self.data_dir, updated)
             self.live_profile = updated
             self._live_profile_bytes = written_bytes
             self._last_profile_reload_warning = None
             if force_sync_targets or (new_targets != prev_targets and new_targets):
                 self.live_repo.replace_allocation_targets(new_targets)
+            if new_cadence != prev_cadence:
+                self.live_repo.update_default_institution_sync_cadence(prev_cadence, new_cadence)
             return updated
 
     def _migrate_legacy_eb_sessions(self, target_repo: LedgerRepository, target_secrets: SecretStore) -> None:
@@ -865,8 +873,14 @@ class AppRuntime:
         mode_demo = self.demo if demo is None else demo
         self._pending_plaid_auth.discard((mode_demo, institution_id))
 
-    def ensure_default_global_sources(self, target_repo: LedgerRepository | None = None) -> None:
+    def ensure_default_global_sources(
+        self,
+        target_repo: LedgerRepository | None = None,
+        *,
+        target_profile: UserProfile | None = None,
+    ) -> None:
         r = target_repo or self.repo
+        prof = target_profile if target_profile is not None else self.profile
         existing_ids = {i["id"] for i in r.list_institutions(enabled_only=False)}
         if "market_data_global" not in existing_ids:
             r.upsert_institution(
@@ -876,6 +890,6 @@ class AppRuntime:
                     "connector_type": "market_data",
                     "country_group": "GLOBAL",
                     "require_vpn_match": False,
-                    "sync_cadence_hours": 24,
+                    "sync_cadence_hours": int(prof.default_sync_cadence_hours),
                 }
             )

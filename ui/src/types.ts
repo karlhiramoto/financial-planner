@@ -893,6 +893,45 @@ export type {
   PlanningTabFilters,
 } from './components/PlanningTab';
 
+export interface CountryGroupConfigItem {
+  label: string;
+  expected_ip_countries: string[];
+}
+
+export interface PlanningAssumptionsConfig {
+  birth_date: string | null;
+  current_age: number;
+  retirement_age: number;
+  life_expectancy: number;
+  annual_spend_usd: number;
+  annual_spend_eur: number;
+  expected_equity_return_real: number;
+  expected_bond_return_real: number;
+  equity_volatility: number;
+  bond_volatility: number;
+  inflation_rate: number;
+  withdrawal_strategy: 'fixed_real' | 'guardrails' | 'vpw';
+  social_security_age: number;
+  social_security_annual_usd: number;
+  eu_pension_age: number;
+  eu_pension_annual_eur: number;
+}
+
+export interface UserProfileConfig {
+  base_currency: CurrencyCode;
+  secondary_currency: CurrencyCode;
+  tax_residency_pack: 'US' | 'ES' | 'US_ES' | 'EU_GENERIC';
+  ip_preflight_enabled: boolean;
+  auto_check_updates?: boolean;
+  default_sync_cadence_hours: number;
+  country_groups: Record<string, CountryGroupConfigItem>;
+  allocation_targets?: AllocationTargetInput[];
+  swap_pairs: Record<string, string[]>;
+  planning_assumptions: PlanningAssumptionsConfig;
+}
+
+export type SettingsSectionId = 'general' | 'planning' | 'swap_pairs' | 'country_groups';
+
 export interface HostBridge {
   canMessage: boolean;
   canUpdateContext: boolean;

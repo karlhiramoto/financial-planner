@@ -344,7 +344,7 @@ def register(ctx: ToolContext) -> None:
         return compute_retirement_drawdown(
             runtime.repo,
             runtime.profile,
-            retirement_age=retirement_age if retirement_age is not None else int(pa.retirement_age),
+            retirement_age=retirement_age,
             life_expectancy=life_expectancy if life_expectancy is not None else int(pa.life_expectancy),
             annual_spend_usd=annual_spend_usd if annual_spend_usd is not None else float(pa.annual_spend_usd),
             annual_spend_eur=annual_spend_eur if annual_spend_eur is not None else float(pa.annual_spend_eur),

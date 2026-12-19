@@ -20,7 +20,12 @@ from typing import Any
 from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ...util.dates import ISO_DATE_RE
-from ..broker_snapshot import is_stale_statement_date, persist_broker_snapshot
+from ..broker_snapshot import (
+    is_stale_statement_date,
+    mask_broker_account_name,
+    persist_broker_snapshot,
+    resolve_broker_account_id,
+)
 from ..ibkr import (
     MAX_FLEX_XML_BYTES,
     _map_ibkr_account_type,
@@ -68,8 +73,8 @@ def _resolve_ibkr_institution_id(
         if not clean_ext:
             continue
         acct_row = conn.execute(
-            "SELECT institution_id FROM accounts WHERE external_id = ? AND active = 1 ORDER BY id LIMIT 1",
-            (clean_ext,),
+            "SELECT institution_id FROM accounts WHERE LOWER(TRIM(external_id)) = ? AND active = 1 ORDER BY id LIMIT 1",
+            (clean_ext.lower(),),
         ).fetchone()
         if acct_row is not None:
             return str(acct_row["institution_id"])
@@ -105,7 +110,7 @@ def _should_use_historical_only(
         if is_stale_statement_date(str(acc.get("balance_as_of") or "")):
             return True
         ext = str(acc.get("external_id") or "")
-        local_id = f"{inst_id}_{ext}".lower().replace(" ", "_")
+        local_id = resolve_broker_account_id(repo, inst_id=inst_id, external_id=ext, conn=conn)
         existing = repo.get_account(local_id, conn=conn)
         if existing is not None:
             prev_as_of = str(existing.get("balance_as_of") or "")
@@ -456,7 +461,7 @@ def parse_ibkr_activity_csv(
         accounts.append(
             {
                 "external_id": code,
-                "name": alias or f"IBKR ({masked_code})",
+                "name": mask_broker_account_name(alias, code, "IBKR") if alias else f"IBKR ({masked_code})",
                 "account_type": acct_type,
                 "tax_bucket": tax_bucket,
                 "currency": ccy_a,
