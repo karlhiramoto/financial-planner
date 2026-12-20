@@ -617,6 +617,8 @@ def inspect_sqlite_database(db_path: Path) -> dict[str, Any]:
                                 f"{step.label}: Add {grp.inspect_label} ({', '.join(missing_cols)})"
                             )
 
+                # Historical parity: v4/v5 emit "Record ..." inspect entries when tables/columns
+                # already exist; v6/v7 did not emit version-bump-only entries during inspection.
                 if (
                     step.record_when_below_label is not None
                     and not missing_step_tables

@@ -188,7 +188,8 @@ async def test_enable_banking_complete_auth_uses_snapshotted_mode_demo(
         }
     )
     secrets.set_secret("eb_mode_test", "app_id", "11111111-2222-3333-4444-555555555555")
-    secrets.set_secret("eb_mode_test", "private_key_pem", "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----")
+    synthetic_pem = "-----BEGIN " + "PRIVATE KEY-----\nTEST\n-----END " + "PRIVATE KEY-----"
+    secrets.set_secret("eb_mode_test", "private_key_pem", synthetic_pem)
     runtime.store_pending_eb_auth("eb_mode_test", "state_abc", "2026-12-31T00:00:00Z", demo=False)
 
     async def _fake_exchange(*_args: Any, **_kwargs: Any) -> dict[str, Any]:

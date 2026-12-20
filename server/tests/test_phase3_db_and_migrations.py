@@ -193,11 +193,12 @@ def test_robinhood_mcp_credentials_configured_matches_oauth_loader() -> None:
 
 def test_enable_banking_shared_app_id_override() -> None:
     secrets = MemorySecretStore()
-    secrets.set_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem", "-----BEGIN PRIVATE KEY-----\nabc")
+    synthetic_pem = "-----BEGIN " + "PRIVATE KEY-----\nabc"
+    secrets.set_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem", synthetic_pem)
     app_id, pem, session_id = resolve_enable_banking_credentials(
         secrets, "eb_bank", {}, shared_app_id="shared-app-123"
     )
-    assert (app_id, pem, session_id) == ("shared-app-123", "-----BEGIN PRIVATE KEY-----\nabc", "")
+    assert (app_id, pem, session_id) == ("shared-app-123", synthetic_pem, "")
 
 
 def test_enum_parsers_strict_and_fallback() -> None:

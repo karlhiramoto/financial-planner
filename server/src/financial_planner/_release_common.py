@@ -24,7 +24,7 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime, timezone  # noqa: UP017 - keep Python 3.9 import-safe for rebuild.py
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
@@ -216,7 +216,8 @@ def verify_dashboard_html_bytes(
     if not raw:
         raise error_cls(f"{label} is empty.")
     if len(raw) >= max_bytes:
-        raise error_cls(f"{label} exceeds Antigravity's {max_bytes // (1024 * 1024)} MiB limit.")
+        limit_str = f"{max_bytes // (1024 * 1024)} MiB" if max_bytes >= 1024 * 1024 else f"{max_bytes} bytes"
+        raise error_cls(f"{label} exceeds Antigravity's {limit_str} limit.")
     try:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
@@ -250,15 +251,16 @@ def confined_target_path(
     error_cls: type[Exception] = ReleaseError,
 ) -> Path:
     """Resolve ``base_root / rel_posix``, ensuring no parent/leaf symlink escapes ``base_root``."""
+    resolved_base = base_root.resolve()
     safe_rel = safe_zip_member_path(rel_posix, error_cls=error_cls)
-    cur = base_root
+    cur = resolved_base
     for part in safe_rel.split("/"):
         cur = cur / part
         if cur.is_symlink():
             raise error_cls(f"Refusing to traverse symlink inside target directory: {safe_rel!r}")
     resolved = cur.resolve()
     try:
-        resolved.relative_to(base_root)
+        resolved.relative_to(resolved_base)
     except ValueError as exc:
         raise error_cls(f"Path escapes target root: {safe_rel!r}") from exc
     return resolved
@@ -276,7 +278,7 @@ def stamp_installer_metadata(staging_dir: Path, *, error_cls: type[Exception] = 
     if not isinstance(meta, dict):
         raise error_cls("Staged RELEASE_METADATA.json must be a JSON object.")
     meta["install_source"] = INSTALL_SOURCE_RELEASE_INSTALLER
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def _atomic_copy_internal(src: Path, dst: Path, *, error_cls: type[Exception] = ReleaseError) -> None:
@@ -284,13 +286,13 @@ def _atomic_copy_internal(src: Path, dst: Path, *, error_cls: type[Exception] = 
         raise error_cls(f"Refusing to overwrite symlink inside plugin directory: '{dst.name}'.")
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    shutil.copyfile(src, tmp)
-    if sys.platform != "win32":
-        try:
-            shutil.copymode(src, tmp)
-        except OSError:
-            pass
     try:
+        shutil.copyfile(src, tmp)
+        if sys.platform != "win32":
+            try:
+                shutil.copymode(src, tmp)
+            except OSError:
+                pass
         for attempt in range(4):
             try:
                 tmp.replace(dst)
@@ -317,6 +319,7 @@ def extract_plugin_zip_stream(
     max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
     error_cls: type[Exception] = ReleaseError,
 ) -> list[str]:
+    staging_root = staging_root.resolve()
     infos = zf.infolist()
     if len(infos) > max_files:
         raise error_cls(f"Release zip has {len(infos)} entries (max {max_files}).")
@@ -544,7 +547,7 @@ def sync_staged_tree_into_target(
         if rollback_errors:
             preserved_note = ""
             if failed_rollback_parent is not None and resolved_rollback.is_dir():
-                ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")  # noqa: UP017
                 try:
                     preserved_dir = Path(
                         tempfile.mkdtemp(prefix=f"failed-rollback-{ts}-", dir=str(failed_rollback_parent))

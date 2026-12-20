@@ -692,7 +692,7 @@ def _check_plugins_json_collision(target_dir: Path, plugins_json_path: Path | No
                         candidate = base.resolve()
                 except (OSError, ValueError):
                     pass
-            elif (base / PLUGIN_DIR_NAME / "plugin.json").is_file():
+            if candidate is None and (base / PLUGIN_DIR_NAME / "plugin.json").is_file():
                 try:
                     m = json.loads((base / PLUGIN_DIR_NAME / "plugin.json").read_text(encoding="utf-8"))
                     if isinstance(m, dict) and m.get("name") == PLUGIN_DIR_NAME:

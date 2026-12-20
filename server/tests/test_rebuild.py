@@ -106,25 +106,33 @@ def test_rebuild_script_packaging_lf_shebang_gitattributes_and_py39_import_safet
     assert "rebuild.py text eol=lf" in gitattributes
 
     # Verify Python 3.9 syntax & zero top-level 3.11+ imports or runtime PEP 604 `X | Y` expressions
-    # outside `if TYPE_CHECKING:` so older Python reaches main()'s friendly Python 3.12+ message.
-    tree = ast.parse(raw.decode("utf-8"), feature_version=(3, 9))
+    # outside `if TYPE_CHECKING:` across rebuild.py and every leaf module it imports at top level so
+    # older Python reaches main()'s friendly Python 3.12+ message.
+    checked_files = (
+        REBUILD_SCRIPT,
+        REPO_ROOT / "server" / "src" / "financial_planner" / "_release_common.py",
+        REPO_ROOT / "server" / "src" / "financial_planner" / "util" / "atomic.py",
+    )
     forbidden_top_level = {"tomllib", "UTC", "StrEnum"}
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name.split(".")[0] not in forbidden_top_level
-        elif isinstance(node, ast.ImportFrom):
-            assert (node.module or "").split(".")[0] not in forbidden_top_level
-            for alias in node.names:
-                assert alias.name not in forbidden_top_level
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
-            continue
-        if isinstance(node, ast.Assign):
-            for sub in ast.walk(node.value):
-                assert not isinstance(sub, ast.BitOr), (
-                    f"Module-level runtime `|` found at rebuild.py:{getattr(sub, 'lineno', '?')} "
-                    "(breaks Python 3.9 import before MIN_PYTHON check)"
-                )
+    for py_file in checked_files:
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, feature_version=(3, 9))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_top_level, f"{py_file.name}: {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                assert (node.module or "").split(".")[0] not in forbidden_top_level, f"{py_file.name}: {node.module}"
+                for alias in node.names:
+                    assert alias.name not in forbidden_top_level, f"{py_file.name}: {alias.name}"
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                continue
+            if isinstance(node, ast.Assign):
+                for sub in ast.walk(node.value):
+                    assert not isinstance(sub, ast.BitOr), (
+                        f"Module-level runtime `|` found at {py_file.name}:{getattr(sub, 'lineno', '?')} "
+                        "(breaks Python 3.9 import before MIN_PYTHON check)"
+                    )
 
 
 def test_detect_platform_normalizes_windows_macos_linux() -> None:
