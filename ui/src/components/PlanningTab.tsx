@@ -204,6 +204,10 @@ export interface PlanningTabProps {
   currency: CurrencyCode;
   filters: PlanningTabFilters;
   bridge: HostBridge;
+  dataMode?: 'demo' | 'live';
+  modeSwitching?: boolean;
+  onLoadDemo?: () => Promise<void> | void;
+  onGoConnections?: () => void;
   onRecalculate: (next: PlanningTabFilters) => Promise<boolean | void>;
   onOpenSettings?: (section: SettingsSectionId) => void;
 }
@@ -276,6 +280,10 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   currency,
   filters,
   bridge,
+  dataMode,
+  modeSwitching = false,
+  onLoadDemo,
+  onGoConnections,
   onRecalculate,
   onOpenSettings,
 }) => {
@@ -768,6 +776,12 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
         ? accumulation.inputs.birth_date
         : null;
 
+  const isEmptyLivePortfolio =
+    dataMode === 'live' &&
+    (activeMode === 'drawdown'
+      ? Boolean(ddSummary && ddSummary.starting_portfolio_at_retirement_usd <= 0)
+      : Boolean(accSummary && accSummary.current_investable_usd <= 0));
+
   return (
     <>
       <div className="fp-card">
@@ -1061,7 +1075,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
         )}
       </div>
 
-      {activeWarnings.length > 0 && (
+      {(activeWarnings.length > 0 || (isEmptyLivePortfolio && (onLoadDemo || onGoConnections))) && (
         <div className="fp-alert fp-alert--warn">
           <strong>
             <AlertTriangle size={13} aria-hidden="true" style={{ verticalAlign: 'middle' }} /> Planning
@@ -1072,6 +1086,39 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
               • {w}
             </span>
           ))}
+          {isEmptyLivePortfolio && activeWarnings.length === 0 && (
+            <span className="fp-muted">
+              • Current investable portfolio is $0 in your Live Ledger; sync broker accounts in Connections
+              or load the isolated Demo Dataset to explore a sample plan.
+            </span>
+          )}
+          {isEmptyLivePortfolio && (onLoadDemo || onGoConnections) && (
+            <div className="fp-form-row" style={{ marginTop: 8 }}>
+              {onLoadDemo && (
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--primary"
+                  data-testid="planning-load-demo-btn"
+                  disabled={modeSwitching || busy}
+                  aria-busy={modeSwitching}
+                  onClick={() => void onLoadDemo()}
+                >
+                  {modeSwitching ? 'Loading Demo Dataset…' : 'Load Demo Dataset'}
+                </button>
+              )}
+              {onGoConnections && (
+                <button
+                  type="button"
+                  className="fp-btn"
+                  data-testid="planning-open-connections-btn"
+                  disabled={modeSwitching}
+                  onClick={onGoConnections}
+                >
+                  Open Connections
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 

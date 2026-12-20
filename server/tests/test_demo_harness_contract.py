@@ -1242,12 +1242,14 @@ async def test_harness_asgi_reset_isolation_extras_and_offline_vpn_stubs() -> No
                 )
             ).json()["structuredContent"]
             forms = tax_state["tax_plan"]["ytd_summary"]["ingested_tax_forms"]
-            assert len(forms) == 1
-            assert forms[0]["form_type"] == "1099-DIV"
-            assert forms[0]["tax_year"] == 2026
-            assert forms[0]["source_url"] == "https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view"
-            assert forms[0]["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
-            assert forms[0]["totals"]["qualified_dividends_usd"] == pytest.approx(1050.0)
+            assert len(forms) == 3  # 2 demo seed forms (1099-DIV, 1098) + 1 test-ingested 2026 1099-DIV
+            test_form = next(
+                f for f in forms if f["source_url"] == "https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view"
+            )
+            assert test_form["form_type"] == "1099-DIV"
+            assert test_form["tax_year"] == 2026
+            assert test_form["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
+            assert test_form["totals"]["qualified_dividends_usd"] == pytest.approx(1050.0)
 
             spending_state = (
                 await client.post(
@@ -1276,7 +1278,9 @@ async def test_harness_asgi_reset_isolation_extras_and_offline_vpn_stubs() -> No
                     json={"name": "app_get_dashboard_state", "arguments": {"tab": "tax"}},
                 )
             ).json()["structuredContent"]
-            assert tax_clean["tax_plan"]["ytd_summary"]["ingested_tax_forms"] == []
+            clean_forms = tax_clean["tax_plan"]["ytd_summary"]["ingested_tax_forms"]
+            assert len(clean_forms) == 2
+            assert all(f["source_url"] != "https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view" for f in clean_forms)
 
             # 5. Offline VPN pre-flight mismatch ("DE") vs match ("US") + null config
             cfg_de = await client.post("/api/harness/config", json={"ip_country": "DE"})

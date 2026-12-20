@@ -2454,4 +2454,127 @@ describe('PlanningTab', () => {
       await Promise.resolve();
     });
   });
+
+  it('shows Load Demo Dataset and Open Connections actions in Planning Notes on an empty Live portfolio only', () => {
+    const bridge = makeBridge();
+    const onLoadDemo = vi.fn();
+    const onGoConnections = vi.fn();
+    const emptyDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      summary: {
+        ...SAMPLE_DRAWDOWN.summary,
+        starting_portfolio_at_retirement_usd: 0,
+        success_probability_pct: 0,
+        median_ending_balance_usd: 0,
+        p10_ending_balance_usd: 0,
+        p90_ending_balance_usd: 0,
+        initial_withdrawal_rate_pct: 0,
+      },
+      warnings: ['Starting investable portfolio is $0; sync broker accounts or load demo data to model drawdown.'],
+    };
+
+    const { rerender } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={emptyDrawdown}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        dataMode="live"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+
+    const loadDemoBtn = screen.getByTestId('planning-load-demo-btn');
+    const openConnBtn = screen.getByTestId('planning-open-connections-btn');
+    expect(loadDemoBtn).toBeEnabled();
+    expect(openConnBtn).toBeEnabled();
+
+    fireEvent.click(loadDemoBtn);
+    fireEvent.click(openConnBtn);
+    expect(onLoadDemo).toHaveBeenCalledTimes(1);
+    expect(onGoConnections).toHaveBeenCalledTimes(1);
+
+    // Hidden when already in Demo Mode
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={emptyDrawdown}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        dataMode="demo"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('planning-open-connections-btn')).not.toBeInTheDocument();
+
+    // Hidden in Live Mode when portfolio balance is positive (drawdown)
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        dataMode="live"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('planning-open-connections-btn')).not.toBeInTheDocument();
+
+    // Accumulation mode: empty Live portfolio shows explanatory fallback note + buttons, and modeSwitching disables them
+    const emptyAccumulation: AccumulationPlanReport = {
+      ...SAMPLE_ACCUMULATION,
+      summary: { ...SAMPLE_ACCUMULATION.summary, current_investable_usd: 0 },
+      warnings: [],
+    };
+    const { rerender: rerenderAcc } = render(
+      <PlanningTab
+        accumulation={emptyAccumulation}
+        drawdown={emptyDrawdown}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'accumulation' }}
+        bridge={bridge}
+        dataMode="live"
+        modeSwitching={true}
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(/Current investable portfolio is \$0 in your Live Ledger/i),
+    ).toBeInTheDocument();
+    const switchingLoadBtn = screen.getByTestId('planning-load-demo-btn');
+    expect(switchingLoadBtn).toBeDisabled();
+    expect(switchingLoadBtn).toHaveAttribute('aria-busy', 'true');
+    expect(switchingLoadBtn).toHaveTextContent('Loading Demo Dataset…');
+    expect(screen.getByTestId('planning-open-connections-btn')).toBeDisabled();
+
+    // Accumulation mode: hidden when Live portfolio has positive investable balance
+    rerenderAcc(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'accumulation' }}
+        bridge={bridge}
+        dataMode="live"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('planning-open-connections-btn')).not.toBeInTheDocument();
+  });
 });

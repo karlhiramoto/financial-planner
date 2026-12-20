@@ -27,9 +27,11 @@ DEMO_FX_USD_PER_JPY = round(1.0 / 150.0, 8)
 # v6 anchored net-worth history + account_balance_history + property_valuations, correlated multi-factor
 # benchmarks through current month, full taxable tax-lot coverage + YTD realized/dividend/interest/tax fixtures,
 # richer spending/category-rules, consistent real-estate cashflows/ledger entries, and sync_runs,
-# v7 multi-currency FX history & spot rates for GBP, CHF, and JPY alongside EUR) so
+# v7 multi-currency FX history & spot rates for GBP, CHF, and JPY alongside EUR,
+# v8 parsed 1099-DIV/1098 tax forms in ingested_documents, rental-linked bank reconciliation transactions for
+# demo_us_rental_1, a pending credit-card transaction, and 6-month Spending history) so
 # `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 7
+DEMO_SEED_VERSION = 8
 
 
 def _demo_allocation_targets() -> list[AllocationTargetConfig]:
@@ -539,6 +541,60 @@ def _seed_demo_data_locked(
             },
         }
     )
+    # 2 parsed synthetic tax forms (1099-DIV & 1098) so Tax & TLH `ingested_tax_forms` and Connections are populated
+    prior_tax_year = today.year - 1
+    tax_1099_hash = hashlib.sha256(f"demo-tax-1099-div-{prior_tax_year}".encode("utf-8")).hexdigest()
+    repo.record_ingested_document(
+        {
+            "source_type": "gdrive",
+            "external_id": "DEMO_DRIVE_TAX_1099",
+            "source_url": "https://drive.google.com/file/d/DEMO_DRIVE_TAX_1099/view",
+            "folder_id": "DEMO_FOLDER_RENTALS",
+            "filename": f"{prior_tax_year}_Demo_Global_Broker_1099-DIV.pdf",
+            "mime_type": "application/pdf",
+            "file_hash_sha256": tax_1099_hash,
+            "modified_time": now_iso,
+            "parser_used": "tax_doc_pdf",
+            "status": "parsed",
+            "extracted_summary_json": {
+                "record_type": "tax_document_summary",
+                "form_type": "1099-DIV",
+                "tax_year": prior_tax_year,
+                "institution": "Demo Global Broker",
+                "totals": {
+                    "ordinary_dividends_usd": 4280.0,
+                    "qualified_dividends_usd": 3650.0,
+                    "foreign_tax_paid_usd": 215.0,
+                },
+            },
+        }
+    )
+    tax_1098_hash = hashlib.sha256(f"demo-tax-1098-{prior_tax_year}".encode("utf-8")).hexdigest()
+    repo.record_ingested_document(
+        {
+            "source_type": "gdrive",
+            "external_id": "DEMO_DRIVE_TAX_1098",
+            "source_url": "https://drive.google.com/file/d/DEMO_DRIVE_TAX_1098/view",
+            "folder_id": "DEMO_FOLDER_RENTALS",
+            "filename": f"{prior_tax_year}_Demo_Loan_Servicer_1098.pdf",
+            "mime_type": "application/pdf",
+            "file_hash_sha256": tax_1098_hash,
+            "modified_time": now_iso,
+            "parser_used": "tax_doc_pdf",
+            "status": "parsed",
+            "extracted_summary_json": {
+                "record_type": "tax_document_summary",
+                "form_type": "1098",
+                "tax_year": prior_tax_year,
+                "institution": "Demo Loan Servicer",
+                "totals": {
+                    "mortgage_interest_paid_usd": 7420.0,
+                    "property_taxes_paid_usd": 3200.0,
+                },
+            },
+        }
+    )
+
     # 3 months of AppFolio owner statements averaging exactly $1,383/mo NOI ($16,596/yr)
     monthly_repairs = [120.0, 85.0, 155.0]
     for idx_m, ym in enumerate(prev_months):
@@ -560,6 +616,40 @@ def _seed_demo_data_locked(
                 "checksum_verified": True,
                 "source": "appfolio_pdf",
                 "source_document_id": doc_id if idx_m == 0 else None,
+            }
+        )
+        # Matching bank owner-draw inflow and mortgage outflow tagged to demo_us_rental_1 so
+        # Spending's rental-cashflow exclusion and Real Estate's bank_reconciliation both reconcile cleanly.
+        repo.upsert_transaction(
+            {
+                "account_id": "demo_us_checking",
+                "external_tx_id": f"demo_rent_draw_{ym}",
+                "booking_date": f"{ym}-15",
+                "amount_local": draw,
+                "currency": "USD",
+                "amount_usd": draw,
+                "amount_eur": round(draw / DEMO_FX_USD_PER_EUR, 2),
+                "merchant": "Demo Sunbelt Property Manager Draw",
+                "category": "Rental Income",
+                "tx_type": "rent",
+                "property_id": "demo_us_rental_1",
+                "source": "demo",
+            }
+        )
+        repo.upsert_transaction(
+            {
+                "account_id": "demo_us_checking",
+                "external_tx_id": f"demo_rent_mtg_{ym}",
+                "booking_date": f"{ym}-01",
+                "amount_local": -1080.0,
+                "currency": "USD",
+                "amount_usd": -1080.0,
+                "amount_eur": round(-1080.0 / DEMO_FX_USD_PER_EUR, 2),
+                "merchant": "Demo Loan Servicer Mortgage",
+                "category": "Rental Expense",
+                "tx_type": "property_expense",
+                "property_id": "demo_us_rental_1",
+                "source": "demo",
             }
         )
 
@@ -589,9 +679,9 @@ def _seed_demo_data_locked(
         )
         running_bal = round(running_bal + principal_amt, 2)
 
-    # 7. Sample Transactions (90 days USD + EUR spending, recurring bills, uncategorized triage item,
-    #    paired internal FX transfer, YTD dividend/interest/tax, and recent IRA BND DRIP)
-    for m_offset in range(3):
+    # 7. Sample Transactions (6 months USD + EUR spending, recurring bills, uncategorized triage item,
+    #    1 pending card authorization, paired internal FX transfer, YTD dividend/interest/tax, and recent IRA BND DRIP)
+    for m_offset in range(6):
         tx_date = (today - timedelta(days=30 * m_offset + 5)).isoformat()
         util_date = (today - timedelta(days=30 * m_offset + 8)).isoformat()
         dining_date = (today - timedelta(days=30 * m_offset + 12)).isoformat()
@@ -605,9 +695,10 @@ def _seed_demo_data_locked(
         repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": f"demo_health_{m_offset}", "booking_date": health_date, "amount_local": -380.0, "currency": "USD", "amount_usd": -380.0, "amount_eur": round(-380.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Health Plan", "category": "Healthcare", "tx_type": "spend", "is_recurring": True, "source": "demo"})
         repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": f"demo_shop_{m_offset}", "booking_date": util_date, "amount_local": -310.0, "currency": "USD", "amount_usd": -310.0, "amount_eur": round(-310.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Home & Gear", "category": "Shopping", "tx_type": "spend", "source": "demo"})
 
-    # One-off recent travel & uncategorized triage item
+    # One-off recent travel, uncategorized triage item, and pending card authorization
     repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": "demo_travel_0", "booking_date": (today - timedelta(days=18)).isoformat(), "amount_local": -480.0, "currency": "USD", "amount_usd": -480.0, "amount_eur": round(-480.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Regional Airways", "category": "Travel", "tx_type": "spend", "source": "demo"})
     repo.upsert_transaction({"account_id": "demo_eu_checking", "external_tx_id": "demo_uncat_0", "booking_date": (today - timedelta(days=7)).isoformat(), "amount_local": -45.0, "currency": "EUR", "amount_usd": round(-45.0 * DEMO_FX_USD_PER_EUR, 2), "amount_eur": -45.0, "merchant": "Demo Neighborhood Co-op", "description": "COMPRA TARJ. DEMO NEIGHBORHOOD CO-OP", "category": "Uncategorized", "tx_type": "spend", "source": "demo"})
+    repo.upsert_transaction({"account_id": "demo_us_card", "external_tx_id": "demo_pending_0", "booking_date": (today - timedelta(days=1)).isoformat(), "amount_local": -62.5, "currency": "USD", "amount_usd": -62.5, "amount_eur": round(-62.5 / DEMO_FX_USD_PER_EUR, 2), "merchant": "Demo Coffee Roasters", "category": "Dining", "tx_type": "pending", "source": "demo"})
 
     # YTD investment dividend, bank interest, and foreign withholding tax
     repo.upsert_transaction({"account_id": "demo_ibkr_taxable", "external_tx_id": "demo_ytd_div_0", "booking_date": ytd_event_date, "amount_local": 620.0, "currency": "USD", "amount_usd": 620.0, "amount_eur": round(620.0 / DEMO_FX_USD_PER_EUR, 2), "merchant": "VOO Quarterly Dividend", "category": "Dividends", "tx_type": "dividend", "normalized_ticker": "VOO", "source": "demo"})

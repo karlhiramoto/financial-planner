@@ -1523,18 +1523,26 @@ def test_spending_demo_seed_end_to_end_and_zero_income_savings_rate(tmp_path: Pa
     assert res["display_currency"] == "USD"
     assert res["fx_usd_per_eur"] == pytest.approx(DEMO_FX_USD_PER_EUR)
     expected_monthly_usd = (640.0 + 340.0 + 185.0 + 150.0) * DEMO_FX_USD_PER_EUR + (49.0 + 380.0 + 310.0)
-    expected_total_spend_usd = round(3.0 * expected_monthly_usd + 480.0 + 45.0 * DEMO_FX_USD_PER_EUR, 2)
+    expected_total_spend_usd = round(6.0 * expected_monthly_usd + 480.0 + 45.0 * DEMO_FX_USD_PER_EUR, 2)
     assert res["summary"]["total_spend_usd"] == pytest.approx(expected_total_spend_usd)
-    assert res["summary"]["total_income_usd"] == pytest.approx(28500.0)
+    assert res["summary"]["total_income_usd"] == pytest.approx(57000.0)
     assert res["summary"]["internal_transfers_excluded_count"] == 2
     assert res["summary"]["internal_transfers_excluded_usd"] == pytest.approx(2280.0)
+    assert res["summary"]["rental_cashflow_excluded_count"] == 6
+    assert res["summary"]["rental_income_excluded_usd"] == pytest.approx(303.0 + 338.0 + 268.0)
+    assert res["summary"]["rental_expenses_excluded_usd"] == pytest.approx(3.0 * 1080.0)
     assert res["summary"]["recurring_monthly_usd"] == pytest.approx(expected_monthly_usd)
     assert res["summary"]["savings_rate_pct"] == pytest.approx(
-        (28500.0 - expected_total_spend_usd) / 28500.0 * 100.0, abs=0.02
+        (57000.0 - expected_total_spend_usd) / 57000.0 * 100.0, abs=0.02
     )
+    assert 6 <= len(res["monthly_trend"]) <= 7
     assert any(r["merchant"] == "Demo Cloud Hosting" and r["cadence"] == "monthly" for r in res["recurring_charges"])
     assert any(c["currency"] == "EUR" for c in res["by_currency"])
     assert any(c["currency"] == "USD" for c in res["by_currency"])
+
+    # Including pending transactions adds the demo pending card authorization ($62.50)
+    res_pending = analyze_spending(repo, currency="USD", include_pending=True)
+    assert res_pending["summary"]["total_spend_usd"] == pytest.approx(expected_total_spend_usd + 62.5)
 
     empty_res = analyze_spending(repo, start_date="2020-01-01", end_date="2020-01-31")
     assert empty_res["summary"]["total_income_usd"] == 0.0
