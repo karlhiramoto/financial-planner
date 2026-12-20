@@ -12,6 +12,7 @@ import {
   isCurrencyCode,
 } from '../types';
 import { errMsg } from '../lib/format';
+import { getWithdrawalStrategyGuide } from './planning/strategyGuides';
 
 export type ProfileSaveSection =
   | 'general'
@@ -151,6 +152,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onNavigateTab,
 }) => {
   const titleId = useId();
+  const strategySelectId = useId();
+  const strategyHintId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const nextRowIdRef = useRef<number>(1);
@@ -948,10 +951,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </select>
                   </label>
 
-                  <label className="fp-field">
-                    <span className="fp-field-label">Default Withdrawal Strategy</span>
+                  <div className="fp-field">
+                    <label htmlFor={strategySelectId} className="fp-field-label">
+                      Default Withdrawal Strategy
+                    </label>
                     <select
+                      id={strategySelectId}
                       className="fp-input"
+                      aria-describedby={strategyHintId}
                       value={withdrawalStrategy}
                       onChange={(e) =>
                         setWithdrawalStrategy(e.target.value as 'fixed_real' | 'guardrails' | 'vpw')
@@ -961,7 +968,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       <option value="fixed_real">Fixed Real (4% style)</option>
                       <option value="vpw">Variable Percentage (VPW)</option>
                     </select>
-                  </label>
+                    <span id={strategyHintId} className="fp-field-hint">
+                      {getWithdrawalStrategyGuide(withdrawalStrategy).shortSummary}
+                    </span>
+                  </div>
                 </div>
               </fieldset>
 

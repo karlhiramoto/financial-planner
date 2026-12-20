@@ -1,12 +1,20 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AccumulationPlanReport,
   DrawdownSimulationReport,
   PlanningTab,
   PlanningTabFilters,
+  parseOptionalFiniteNumber,
 } from '../components/PlanningTab';
+import {
+  WITHDRAWAL_STRATEGY_GUIDES,
+  WithdrawalStrategyId,
+  getSafeStrategyLinks,
+  getWithdrawalStrategyGuide,
+} from '../components/planning/strategyGuides';
 import { RealEstateSummaryReport, RealEstateTab } from '../components/RealEstateTab';
+import { isSafeHttpUrl } from '../types';
 import { legendLabels, makeBridge } from './fixtures';
 
 const SAMPLE_REAL_ESTATE: RealEstateSummaryReport = {
@@ -249,7 +257,7 @@ const SAMPLE_ACCUMULATION: AccumulationPlanReport = {
 };
 
 const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
-  inputs: { fx_usd_per_eur: 1.14, life_expectancy: 95 },
+  inputs: { fx_usd_per_eur: 1.14, life_expectancy: 95, strategy: 'guardrails' },
   summary: {
     success_probability_pct: 91.5,
     median_ending_balance_usd: 2150000,
@@ -270,6 +278,42 @@ const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
         property_role: 'primary_residence',
         payoff_year: 2041,
         annual_cashflow_stepup_usd: 15600,
+      },
+    ],
+  },
+  safe_withdrawal_guide: {
+    mode: 'target_success',
+    spend_currency: 'USD',
+    tiers: [
+      {
+        label: 'Conservative',
+        target_success_pct: 95,
+        achievable: true,
+        safe_annual_spend_usd: 72000,
+        safe_annual_spend_in_spend_ccy: 72000,
+        safe_initial_withdrawal_usd: 62400,
+        safe_initial_withdrawal_rate_pct: 3.32,
+        achieved_success_pct: 95.2,
+      },
+      {
+        label: 'Balanced',
+        target_success_pct: 90,
+        achievable: true,
+        safe_annual_spend_usd: 84000,
+        safe_annual_spend_in_spend_ccy: 84000,
+        safe_initial_withdrawal_usd: 74400,
+        safe_initial_withdrawal_rate_pct: 3.96,
+        achieved_success_pct: 90.4,
+      },
+      {
+        label: 'Flexible',
+        target_success_pct: 85,
+        achievable: true,
+        safe_annual_spend_usd: 94000,
+        safe_annual_spend_in_spend_ccy: 94000,
+        safe_initial_withdrawal_usd: 84400,
+        safe_initial_withdrawal_rate_pct: 4.49,
+        achieved_success_pct: 85.1,
       },
     ],
   },
@@ -1453,5 +1497,961 @@ describe('PlanningTab', () => {
     );
     expect(screen.getByText(/EUR\/USD non-USD flow stress/i)).toBeInTheDocument();
     unmount();
+  });
+
+  it('updates live strategy description & explainer links via bridge.openLink, drops stale openLink errors on strategy change, and hides links when canOpenLinks is false', async () => {
+    const onRecalculate = vi.fn(async () => {});
+    const bridge = makeBridge({ canOpenLinks: true });
+
+    const { rerender } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', strategy: 'guardrails', life_expectancy: 95 }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+
+    const strategySelect = screen.getByLabelText(/^Strategy:/i) as HTMLSelectElement;
+    const descId = strategySelect.getAttribute('aria-describedby');
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)).toHaveTextContent(/withdrawal rate drifts ±20%/i);
+
+    const spendInput = screen.getByLabelText(/^Annual Spend:/i) as HTMLInputElement;
+    expect(spendInput).not.toHaveAttribute('aria-describedby');
+
+    const explainer = screen.getByTestId('strategy-explainer');
+    expect(explainer).toHaveTextContent(/Guardrails \(Guyton-Klinger\)/i);
+    expect(explainer).toHaveTextContent(/Cuts spending by 10%/i);
+
+    const kitcesBtn = screen.getByRole('button', { name: /Guyton-Klinger Guardrails Explained/i });
+    fireEvent.click(kitcesBtn);
+    await waitFor(() => {
+      expect(bridge.openLink).toHaveBeenCalledWith(
+        'https://www.kitces.com/blog/guyton-klinger-guardrails-retirement-income-rules-risk-based/',
+      );
+    });
+
+    // Switch to Fixed Real -> updates immediately with zero RPC and updates aria-describedby target
+    fireEvent.change(strategySelect, { target: { value: 'fixed_real' } });
+    expect(onRecalculate).not.toHaveBeenCalled();
+    expect(document.getElementById(descId!)).toHaveTextContent(/4% Rule/i);
+    expect(explainer).toHaveTextContent(/Fixed Real/i);
+    expect(screen.getByRole('button', { name: /Trinity Study Overview/i })).toBeInTheDocument();
+
+    // Switch to VPW -> warns that Annual Spend is unused by VPW, attaches aria-describedby + warning note class
+    fireEvent.change(strategySelect, { target: { value: 'vpw' } });
+    const vpwSpendInput = screen.getByLabelText(/Annual Spend \(unused by VPW\):/i) as HTMLInputElement;
+    expect(vpwSpendInput).toHaveClass('fp-input--muted');
+    const vpwNoteId = vpwSpendInput.getAttribute('aria-describedby');
+    expect(vpwNoteId).toBeTruthy();
+    const vpwNoteEl = document.getElementById(vpwNoteId!);
+    expect(vpwNoteEl).toHaveTextContent(/Annual Spend is not used by VPW/i);
+    expect(vpwNoteEl).toHaveClass('fp-strategy-explainer__note--warn');
+
+    const vpwLinkBtn = screen.getByRole('button', { name: /Variable Percentage Withdrawal \(VPW\)/i });
+    fireEvent.click(vpwLinkBtn);
+    await waitFor(() => {
+      expect(bridge.openLink).toHaveBeenCalledWith(
+        'https://www.bogleheads.org/wiki/Variable_percentage_withdrawal',
+      );
+    });
+
+    // Switch back to Guardrails and verify openLink rejection surfaces inline alert AND clears on strategy switch
+    fireEvent.change(strategySelect, { target: { value: 'guardrails' } });
+    let rejectSlowLink!: (err: Error) => void;
+    const slowLinkPromise = new Promise<void>((_, reject) => {
+      rejectSlowLink = reject;
+    });
+    const failingBridge = makeBridge({
+      canOpenLinks: true,
+      openLink: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('Link blocked by host'))
+        .mockImplementationOnce(() => slowLinkPromise),
+    });
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', strategy: 'guardrails' }}
+        bridge={failingBridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Guyton-Klinger Guardrails Explained/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Link blocked by host/i);
+    });
+
+    // Trigger a slow openLink, switch strategy before it rejects -> old error clears AND late rejection is dropped
+    fireEvent.click(screen.getByRole('button', { name: /Dynamic Withdrawal Methods/i }));
+    fireEvent.change(strategySelect, { target: { value: 'fixed_real' } });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await act(async () => {
+      rejectSlowLink(new Error('Stale guardrails failure'));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // canOpenLinks=false hides external link buttons while preserving the inline description
+    fireEvent.change(strategySelect, { target: { value: 'guardrails' } });
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', strategy: 'guardrails' }}
+        bridge={makeBridge({ canOpenLinks: false })}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    expect(screen.getByTestId('strategy-explainer')).toHaveTextContent(/Guardrails \(Guyton-Klinger\)/i);
+    expect(screen.queryByRole('button', { name: /Guyton-Klinger Guardrails Explained/i })).not.toBeInTheDocument();
+
+    // Strategy guide helper guards: all links are safe HTTPS, unsafe schemes filtered, unknown strategy falls back
+    for (const strat of ['guardrails', 'fixed_real', 'vpw'] as const) {
+      expect(WITHDRAWAL_STRATEGY_GUIDES[strat].links.every((l) => isSafeHttpUrl(l.url))).toBe(true);
+      expect(getSafeStrategyLinks(strat).length).toBe(WITHDRAWAL_STRATEGY_GUIDES[strat].links.length);
+    }
+    expect(getWithdrawalStrategyGuide('unknown_strategy' as WithdrawalStrategyId).id).toBe('guardrails');
+    const origLinks = WITHDRAWAL_STRATEGY_GUIDES.vpw.links;
+    try {
+      (WITHDRAWAL_STRATEGY_GUIDES.vpw as { links: typeof origLinks }).links = [
+        ...origLinks,
+        { label: 'Bad', source: 'Evil', url: 'javascript:alert(1)' },
+      ];
+      expect(getSafeStrategyLinks('vpw').every((l) => l.url !== 'javascript:alert(1)')).toBe(true);
+    } finally {
+      (WITHDRAWAL_STRATEGY_GUIDES.vpw as { links: typeof origLinks }).links = origLinks;
+    }
+  });
+
+  it('renders Safe Withdrawal Rate Guide tiers, guards double-click & rejection rollback, keeps Apply enabled on spend-only edits, supports Applied/unachievable/secondary-currency/VPW & chat context', async () => {
+    let resolvePending!: () => void;
+    const onRecalculate = vi
+      .fn<(...args: [PlanningTabFilters]) => Promise<void>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolvePending = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new Error('Monte Carlo failed'));
+    const bridge = makeBridge();
+
+    const { rerender } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', strategy: 'guardrails', life_expectancy: 95 }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+
+    const swrCard = screen.getByTestId('drawdown-swr-guide');
+    expect(swrCard).toHaveTextContent(/\$72,000\/yr/);
+    expect(swrCard).toHaveTextContent(/\$84,000\/yr/);
+    expect(swrCard).toHaveTextContent(/\$94,000\/yr/);
+    expect(swrCard).toHaveTextContent(/3\.96%/);
+
+    // Editing ONLY Annual Spend must NOT mark SWR guide stale or disable Apply (SWR is spend-invariant)
+    fireEvent.change(screen.getByLabelText(/^Annual Spend:/i), { target: { value: '79000' } });
+    expect(swrCard).not.toHaveTextContent(/Inputs edited — click Run Simulation to refresh/i);
+    const apply90Btn = screen.getByRole('button', {
+      name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i,
+    });
+    expect(apply90Btn).toBeEnabled();
+
+    // Synchronous double-click inside single act -> busyRef ensures only 1 onRecalculate call
+    act(() => {
+      fireEvent.click(apply90Btn);
+      fireEvent.click(apply90Btn);
+    });
+    expect(onRecalculate).toHaveBeenCalledTimes(1);
+    expect(onRecalculate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'drawdown',
+        annual_spend: 84000,
+        annual_spend_currency: 'USD',
+        strategy: 'guardrails',
+      }),
+    );
+    await act(async () => {
+      resolvePending();
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(84000);
+
+    // Rejection on Apply -> surfaces alert, reverts annualSpend to prior value ('84000'), unlocks retry
+    const apply95Btn = screen.getByRole('button', {
+      name: /^Apply to Annual Spend — Conservative 95% safe annual spend$/i,
+    });
+    fireEvent.click(apply95Btn);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not apply safe withdrawal spend: Monte Carlo failed/i);
+    });
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(84000);
+    expect(apply95Btn).toBeEnabled();
+
+    // Rerender with matching applied spend (84000) -> button shows "Applied" + fp-btn--primary + WCAG 2.5.3 label
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...SAMPLE_DRAWDOWN,
+          inputs: { ...SAMPLE_DRAWDOWN.inputs, annual_spend: 84000, annual_spend_currency: 'USD' },
+        }}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          annual_spend: 84000,
+        }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    const applied90Btn = screen.getByRole('button', {
+      name: /^Applied — Balanced 90% safe annual spend$/i,
+    });
+    expect(applied90Btn).toHaveClass('fp-btn--primary');
+    expect(applied90Btn).toHaveTextContent('Applied');
+
+    // Chat context includes 90% Safe Spend note
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Plan in Chat/i }));
+    await waitFor(() => {
+      expect(bridge.updateModelContext).toHaveBeenCalledWith(
+        expect.stringContaining('90% Safe Spend $84,000/yr (3.96% WR)'),
+      );
+    });
+
+    // Editing a non-spend parameter (Strategy) keeps SWR card heading anchored to simulated strategy & disables Apply
+    fireEvent.change(screen.getByLabelText(/^Strategy:/i), { target: { value: 'fixed_real' } });
+    expect(swrCard).toHaveTextContent(/Safe Withdrawal Rate Guide \(Guardrails \(Guyton-Klinger\)\)/i);
+    expect(swrCard).toHaveTextContent(/Inputs edited — click Run Simulation to refresh/i);
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeDisabled();
+
+    // Unachievable tiers + secondary display currency (EUR display vs USD spend_currency)
+    fireEvent.change(screen.getByLabelText(/^Strategy:/i), { target: { value: 'guardrails' } });
+    const mixedDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      safe_withdrawal_guide: {
+        mode: 'target_success',
+        spend_currency: 'USD',
+        tiers: [
+          {
+            label: 'Conservative',
+            target_success_pct: 95,
+            achievable: false,
+            safe_annual_spend_usd: null,
+            safe_annual_spend_in_spend_ccy: null,
+            safe_initial_withdrawal_usd: null,
+            safe_initial_withdrawal_rate_pct: null,
+            achieved_success_pct: null,
+          },
+          SAMPLE_DRAWDOWN.safe_withdrawal_guide!.tiers[1],
+          SAMPLE_DRAWDOWN.safe_withdrawal_guide!.tiers[2],
+        ],
+      },
+    };
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={mixedDrawdown}
+        currency="EUR"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          annual_spend: 75000,
+        }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    const tier95 = screen.getByTestId('swr-tier-95');
+    expect(tier95).toHaveTextContent(/Not achievable with current portfolio & cash flows/i);
+    expect(within(tier95).getByRole('button')).toBeDisabled();
+    // Secondary EUR equivalent shown alongside USD spend_currency
+    expect(screen.getByTestId('swr-tier-90')).toHaveTextContent(/≈ €/);
+
+    // Dynamic VPW guide mode renders Year-1 rate, stressed-FX Portfolio Draw & Total Spend (with EUR secondary) + chat context
+    const vpwBridge = makeBridge();
+    const vpwDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      inputs: { ...SAMPLE_DRAWDOWN.inputs, strategy: 'vpw' },
+      summary: { ...SAMPLE_DRAWDOWN.summary, initial_withdrawal_rate_pct: 5.42 },
+      safe_withdrawal_guide: {
+        mode: 'dynamic_vpw',
+        spend_currency: 'USD',
+        vpw_initial_rate_pct: 5.42,
+        vpw_year1_withdrawal_usd: 101896,
+        vpw_year1_withdrawal_in_spend_ccy: 101896,
+        vpw_year1_total_spend_usd: 111496,
+        vpw_year1_total_spend_in_spend_ccy: 111496,
+        tiers: [],
+      },
+    };
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={vpwDrawdown}
+        currency="EUR"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', strategy: 'vpw' }}
+        bridge={vpwBridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    const vpwCard = screen.getByTestId('drawdown-swr-guide');
+    expect(vpwCard).toHaveTextContent(/Year-1 VPW Rate/i);
+    expect(vpwCard).toHaveTextContent(/5\.42%/);
+    expect(vpwCard).toHaveTextContent(/\$101,896\/yr/);
+    expect(vpwCard).toHaveTextContent(/\$111,496\/yr/);
+    expect(vpwCard).toHaveTextContent(/≈ €/);
+
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Plan in Chat/i }));
+    await waitFor(() => {
+      expect(vpwBridge.updateModelContext).toHaveBeenCalledWith(expect.stringContaining('VPW Yr-1 5.42%'));
+    });
+
+    // Synchronous double-click on Discuss Plan in Chat exercises busyChatRef lock
+    let resolveChat!: () => void;
+    const slowChatBridge = makeBridge({
+      sendMessage: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveChat = resolve;
+          }),
+      ),
+    });
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={vpwDrawdown}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', strategy: 'vpw' }}
+        bridge={slowChatBridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    const discussBtn = screen.getByRole('button', { name: /Discuss Plan in Chat/i });
+    act(() => {
+      fireEvent.click(discussBtn);
+      fireEvent.click(discussBtn);
+    });
+    await waitFor(() => {
+      expect(slowChatBridge.updateModelContext).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      resolveChat();
+      await Promise.resolve();
+    });
+    expect(slowChatBridge.sendMessage).toHaveBeenCalledTimes(1);
+
+    // Stale drawdown strategy/currency mismatch disables Apply even when local inputs match filters
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...SAMPLE_DRAWDOWN,
+          inputs: { ...SAMPLE_DRAWDOWN.inputs, strategy: 'fixed_real' },
+        }}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', strategy: 'guardrails' }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    expect(screen.getByTestId('drawdown-swr-guide')).toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeDisabled();
+
+    // Stale drawdown.inputs numeric mismatch (e.g. retirement_age 55 in drawdown vs 62 in filters) disables Apply
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...SAMPLE_DRAWDOWN,
+          inputs: { ...SAMPLE_DRAWDOWN.inputs, retirement_age: 55, life_expectancy: 95 },
+        }}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          retirement_age: 62,
+          life_expectancy: 95,
+        }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    expect(screen.getByTestId('drawdown-swr-guide')).toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeDisabled();
+
+    // Superseded Apply settling after external filters update (e.g. Settings save) must NOT clobber newer spend
+    let resolveSuperseded!: (val: boolean) => void;
+    const supersededRecalc = vi
+      .fn<() => Promise<boolean>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSuperseded = resolve;
+          }),
+      );
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          annual_spend: 75000,
+        }}
+        bridge={bridge}
+        onRecalculate={supersededRecalc}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    );
+    // Simulate SettingsDialog updating filters to 110000 EUR while Apply is still in flight
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          annual_spend: 110000,
+          annual_spend_currency: 'EUR',
+        }}
+        bridge={bridge}
+        onRecalculate={supersededRecalc}
+      />,
+    );
+    await act(async () => {
+      resolveSuperseded(false);
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(110000);
+    expect(screen.getByLabelText(/^Spend Currency:/i)).toHaveValue('EUR');
+
+    // Manual user edits to #fp-plan-spend and #fp-plan-spend-ccy while Apply is in-flight bump spendSyncSeqRef
+    // so a rejected/superseded Apply does NOT clobber the user's manual edits
+    let rejectInFlight!: (err: Error) => void;
+    const inFlightRecalc = vi.fn(
+      () =>
+        new Promise<boolean>((_, reject) => {
+          rejectInFlight = reject;
+        }),
+    );
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          annual_spend: 75000,
+          annual_spend_currency: 'USD',
+        }}
+        bridge={bridge}
+        onRecalculate={inFlightRecalc}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    );
+    fireEvent.change(screen.getByLabelText(/^Annual Spend:/i), { target: { value: '98765' } });
+    fireEvent.change(screen.getByLabelText(/^Spend Currency:/i), { target: { value: 'GBP' } });
+    await act(async () => {
+      rejectInFlight(new Error('Stale apply failure'));
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(98765);
+    expect(screen.getByLabelText(/^Spend Currency:/i)).toHaveValue('GBP');
+
+    // Half-cent rounding tolerance (covering IEEE-754 drift in both directions: |2.345 - 2.34| > 0.005
+    // and |0.075 - 0.08| > 0.005) must NOT falsely stick SWR Guide in stale state, while a real 0.01
+    // mismatch (2.35 vs 2.34) MUST mark stale and disable Apply.
+    for (const [filterFx, roundedDdFx] of [
+      [2.345, 2.34],
+      [0.075, 0.08],
+    ] as const) {
+      rerender(
+        <PlanningTab
+          accumulation={SAMPLE_ACCUMULATION}
+          drawdown={{
+            ...SAMPLE_DRAWDOWN,
+            inputs: { ...SAMPLE_DRAWDOWN.inputs, life_expectancy: 95, fx_stress_pct: roundedDdFx },
+          }}
+          currency="USD"
+          filters={{
+            ...DEFAULT_PLANNING_FILTERS,
+            mode: 'drawdown',
+            strategy: 'guardrails',
+            life_expectancy: 95,
+            fx_stress_pct: filterFx,
+          }}
+          bridge={bridge}
+          onRecalculate={onRecalculate}
+        />,
+      );
+      expect(screen.getByTestId('drawdown-swr-guide')).not.toHaveTextContent(
+        /Inputs edited — click Run Simulation to refresh/i,
+      );
+      expect(
+        screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+      ).toBeEnabled();
+    }
+
+    // Real FX stress drift strictly above 0.005 + 1e-9 (2.35 vs 2.34) MUST mark SWR Guide stale & disable Apply
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...SAMPLE_DRAWDOWN,
+          inputs: { ...SAMPLE_DRAWDOWN.inputs, life_expectancy: 95, fx_stress_pct: 2.34 },
+        }}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          fx_stress_pct: 2.35,
+        }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    expect(screen.getByTestId('drawdown-swr-guide')).toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeDisabled();
+
+    // parseOptionalFiniteNumber must reject blank/non-finite strings (guarding Number("") === 0) and clamp -0 -> +0
+    expect(parseOptionalFiniteNumber('')).toBeNull();
+    expect(parseOptionalFiniteNumber('   ')).toBeNull();
+    expect(parseOptionalFiniteNumber('NaN')).toBeNull();
+    expect(parseOptionalFiniteNumber('Infinity')).toBeNull();
+    expect(parseOptionalFiniteNumber('-Infinity')).toBeNull();
+    expect(parseOptionalFiniteNumber('10.0')).toBe(10);
+    expect(Object.is(parseOptionalFiniteNumber('-0'), 0)).toBe(true);
+
+    // Blank FX stress must NOT match ddFxStress=0 via Number("") === 0
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...SAMPLE_DRAWDOWN,
+          inputs: { ...SAMPLE_DRAWDOWN.inputs, life_expectancy: 95, fx_stress_pct: 0 },
+        }}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          fx_stress_pct: 0,
+        }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '' } });
+    expect(screen.getByTestId('drawdown-swr-guide')).toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeDisabled();
+
+    // Submitting 2.345 normalizes fx_stress_pct to 2.35; -0.001 normalizes to +0 (not -0)
+    const submitFxMock = vi.fn(async () => {});
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...SAMPLE_DRAWDOWN,
+          inputs: { ...SAMPLE_DRAWDOWN.inputs, life_expectancy: 95, fx_stress_pct: 0 },
+        }}
+        currency="USD"
+        filters={{
+          ...DEFAULT_PLANNING_FILTERS,
+          mode: 'drawdown',
+          strategy: 'guardrails',
+          life_expectancy: 95,
+          fx_stress_pct: 0,
+        }}
+        bridge={bridge}
+        onRecalculate={submitFxMock}
+      />,
+    );
+    const runSimBtn = screen.getByRole('button', { name: /^Run Simulation$/i });
+    fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '2.345' } });
+    fireEvent.click(runSimBtn);
+    await waitFor(() => {
+      expect(submitFxMock).toHaveBeenLastCalledWith(expect.objectContaining({ fx_stress_pct: 2.35 }));
+      expect(runSimBtn).toBeEnabled();
+    });
+    expect(screen.getByLabelText(/FX Stress \(%\):/i)).toHaveValue(2.35);
+
+    fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '-0.001' } });
+    fireEvent.click(runSimBtn);
+    await waitFor(() => {
+      expect(submitFxMock).toHaveBeenCalledTimes(2);
+      expect(runSimBtn).toBeEnabled();
+    });
+    const lastFx = (submitFxMock.mock.calls[1] as unknown as [PlanningTabFilters])[0].fx_stress_pct;
+    expect(Object.is(lastFx, 0)).toBe(true);
+    // Submitting -0.001 onto filters.fx_stress_pct === 0 normalizes local input back to "0" and clears staleness
+    expect(screen.getByLabelText(/FX Stress \(%\):/i)).toHaveValue(0);
+    expect(screen.getByTestId('drawdown-swr-guide')).not.toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeEnabled();
+  });
+
+  it('treats equivalent numeric formats in drawdown inputs as fresh rather than stale', () => {
+    const bridge = makeBridge();
+    const onRecalculate = vi.fn(async () => {});
+    const baseFilters: PlanningTabFilters = {
+      ...DEFAULT_PLANNING_FILTERS,
+      mode: 'drawdown',
+      strategy: 'guardrails',
+      retirement_age: 55,
+      life_expectancy: 95,
+      runs: 2000,
+      fx_stress_pct: 10,
+    };
+    const baseDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      inputs: {
+        ...SAMPLE_DRAWDOWN.inputs,
+        retirement_age: 55,
+        life_expectancy: 95,
+        runs: 2000,
+        fx_stress_pct: 10,
+      },
+    };
+
+    const { rerender } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={baseDrawdown}
+        currency="USD"
+        filters={baseFilters}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+
+    const retAgeInput = screen.getByLabelText(/^Retirement Age:/i) as HTMLInputElement;
+    const lifeExpInput = screen.getByLabelText(/^Life Expectancy:/i) as HTMLInputElement;
+    const runsInput = screen.getByLabelText(/^Monte Carlo Runs:/i) as HTMLInputElement;
+    const fxInput = screen.getByLabelText(/FX Stress \(%\):/i) as HTMLInputElement;
+
+    fireEvent.change(retAgeInput, { target: { value: '55.0' } });
+    fireEvent.change(lifeExpInput, { target: { value: '95.0' } });
+    fireEvent.change(runsInput, { target: { value: '2000.0' } });
+    fireEvent.change(fxInput, { target: { value: '10.0' } });
+
+    // Confirm jsdom preserved the decimal strings so numeric-equality comparison is genuinely exercised
+    expect(retAgeInput.value).toBe('55.0');
+    expect(lifeExpInput.value).toBe('95.0');
+    expect(runsInput.value).toBe('2000.0');
+    expect(fxInput.value).toBe('10.0');
+
+    expect(screen.getByTestId('drawdown-swr-guide')).not.toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeEnabled();
+
+    // Equivalent signed zero ("-0") against fx_stress_pct === 0 must also remain fresh
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...baseDrawdown,
+          inputs: { ...baseDrawdown.inputs, fx_stress_pct: 0 },
+        }}
+        currency="USD"
+        filters={{ ...baseFilters, fx_stress_pct: 0 }}
+        bridge={bridge}
+        onRecalculate={onRecalculate}
+      />,
+    );
+    fireEvent.change(fxInput, { target: { value: '-0' } });
+    expect(fxInput.value).toBe('-0');
+    expect(screen.getByTestId('drawdown-swr-guide')).not.toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeEnabled();
+
+    // Genuine numeric change (0.01) immediately marks stale and disables Apply
+    fireEvent.change(fxInput, { target: { value: '0.01' } });
+    expect(screen.getByTestId('drawdown-swr-guide')).toHaveTextContent(
+      /Inputs edited — click Run Simulation to refresh/i,
+    );
+    expect(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    ).toBeDisabled();
+  });
+
+  it('normalizes drawdown inputs post-submit while protecting in-flight edits, external filter updates, superseded runs, and accumulation submits', async () => {
+    const bridge = makeBridge();
+    const baseFilters: PlanningTabFilters = {
+      ...DEFAULT_PLANNING_FILTERS,
+      mode: 'drawdown',
+      strategy: 'guardrails',
+      retirement_age: 55,
+      life_expectancy: 95,
+      runs: 2000,
+      fx_stress_pct: 0,
+    };
+    const baseDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      inputs: {
+        ...SAMPLE_DRAWDOWN.inputs,
+        retirement_age: 55,
+        life_expectancy: 95,
+        runs: 2000,
+        fx_stress_pct: 0,
+      },
+    };
+
+    // 1. Applied drawdown submit normalizes all 4 numeric drawdown inputs in place
+    const appliedMock = vi.fn(async () => true);
+    const { rerender } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={baseDrawdown}
+        currency="USD"
+        filters={baseFilters}
+        bridge={bridge}
+        onRecalculate={appliedMock}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/^Retirement Age:/i), { target: { value: '62.4' } });
+    fireEvent.change(screen.getByLabelText(/^Life Expectancy:/i), { target: { value: '95.2' } });
+    fireEvent.change(screen.getByLabelText(/^Monte Carlo Runs:/i), { target: { value: '2000.4' } });
+    fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '2.345' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Run Simulation$/i }));
+    await waitFor(() => {
+      expect(appliedMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          retirement_age: 62,
+          life_expectancy: 95,
+          runs: 2000,
+          fx_stress_pct: 2.35,
+        }),
+      );
+      expect(screen.getByRole('button', { name: /^Run Simulation$/i })).toBeEnabled();
+    });
+    expect(screen.getByLabelText(/^Retirement Age:/i)).toHaveValue(62);
+    expect(screen.getByLabelText(/^Life Expectancy:/i)).toHaveValue(95);
+    expect(screen.getByLabelText(/^Monte Carlo Runs:/i)).toHaveValue(2000);
+    expect(screen.getByLabelText(/FX Stress \(%\):/i)).toHaveValue(2.35);
+
+    // 2. Manual in-flight edit to ANY of the 4 drawdown inputs bumps drawdownFormSeqRef and prevents post-submit overwrite
+    const inFlightCases: Array<{ label: RegExp; editedValue: string; expectedNum: number }> = [
+      { label: /^Retirement Age:/i, editedValue: '63', expectedNum: 63 },
+      { label: /^Life Expectancy:/i, editedValue: '98', expectedNum: 98 },
+      { label: /^Monte Carlo Runs:/i, editedValue: '3500', expectedNum: 3500 },
+      { label: /FX Stress \(%\):/i, editedValue: '7.5', expectedNum: 7.5 },
+    ];
+    for (const testCase of inFlightCases) {
+      let resolveInFlight!: (val: boolean) => void;
+      const deferredRecalc = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveInFlight = resolve;
+          }),
+      );
+      rerender(
+        <PlanningTab
+          accumulation={SAMPLE_ACCUMULATION}
+          drawdown={baseDrawdown}
+          currency="USD"
+          filters={baseFilters}
+          bridge={bridge}
+          onRecalculate={deferredRecalc}
+        />,
+      );
+      // Enter an unrounded FX stress value so post-submit normalization would visibly rewrite it if unguarded
+      fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '2.345' } });
+      fireEvent.click(screen.getByRole('button', { name: /^Run Simulation$/i }));
+      await waitFor(() => {
+        expect(deferredRecalc).toHaveBeenCalledTimes(1);
+      });
+      // Edit the target drawdown input while Run Simulation is still in flight
+      fireEvent.change(screen.getByLabelText(testCase.label), { target: { value: testCase.editedValue } });
+      await act(async () => {
+        resolveInFlight(true);
+        await Promise.resolve();
+      });
+      expect(screen.getByLabelText(testCase.label)).toHaveValue(testCase.expectedNum);
+      if (testCase.label.source !== /FX Stress \(%\):/i.source) {
+        expect(screen.getByLabelText(/FX Stress \(%\):/i)).toHaveValue(2.345);
+      }
+    }
+
+    // 3. External filters prop update arriving while Run Simulation is in flight must NOT be clobbered on resolve
+    let resolveExternalRace!: (val: boolean) => void;
+    const externalRaceRecalc = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveExternalRace = resolve;
+        }),
+    );
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={baseDrawdown}
+        currency="USD"
+        filters={baseFilters}
+        bridge={bridge}
+        onRecalculate={externalRaceRecalc}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/^Retirement Age:/i), { target: { value: '62.4' } });
+    fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '2.345' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Run Simulation$/i }));
+    await waitFor(() => {
+      expect(externalRaceRecalc).toHaveBeenCalledTimes(1);
+    });
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={baseDrawdown}
+        currency="USD"
+        filters={{
+          ...baseFilters,
+          retirement_age: 60,
+          life_expectancy: 92,
+          runs: 1500,
+          fx_stress_pct: -10,
+        }}
+        bridge={bridge}
+        onRecalculate={externalRaceRecalc}
+      />,
+    );
+    await act(async () => {
+      resolveExternalRace(true);
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText(/^Retirement Age:/i)).toHaveValue(60);
+    expect(screen.getByLabelText(/^Life Expectancy:/i)).toHaveValue(92);
+    expect(screen.getByLabelText(/^Monte Carlo Runs:/i)).toHaveValue(1500);
+    expect(screen.getByLabelText(/FX Stress \(%\):/i)).toHaveValue(-10);
+
+    // 4. Superseded run (onRecalculate resolves false) must NOT normalize local drawdown inputs
+    const supersededMock = vi.fn(async () => false);
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={baseDrawdown}
+        currency="USD"
+        filters={baseFilters}
+        bridge={bridge}
+        onRecalculate={supersededMock}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/^Retirement Age:/i), { target: { value: '62.4' } });
+    fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '2.345' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Run Simulation$/i }));
+    await waitFor(() => {
+      expect(supersededMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('button', { name: /^Run Simulation$/i })).toBeEnabled();
+    });
+    expect(screen.getByLabelText(/^Retirement Age:/i)).toHaveValue(62.4);
+    expect(screen.getByLabelText(/FX Stress \(%\):/i)).toHaveValue(2.345);
+
+    // 5. Submitting in accumulation mode must NOT normalize/overwrite unsubmitted drawdown input drafts
+    let resolveDrawdownReturn!: (val: boolean) => void;
+    const modeSwitchRecalc = vi
+      .fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(true)
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveDrawdownReturn = resolve;
+          }),
+      );
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={baseDrawdown}
+        currency="USD"
+        filters={baseFilters}
+        bridge={bridge}
+        onRecalculate={modeSwitchRecalc}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/^Retirement Age:/i), { target: { value: '62.4' } });
+    fireEvent.change(screen.getByLabelText(/FX Stress \(%\):/i), { target: { value: '2.345' } });
+    // Switching to Accumulation triggers submitPlan('accumulation') because inputs were modified
+    fireEvent.click(screen.getByRole('button', { name: /Working Years Accumulation/i }));
+    await waitFor(() => {
+      expect(modeSwitchRecalc).toHaveBeenCalledTimes(1);
+      expect(modeSwitchRecalc).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'accumulation' }));
+      expect(screen.getByRole('button', { name: /Retirement Drawdown/i })).toBeEnabled();
+    });
+    // Switching back to Retirement Drawdown preserves the unsubmitted draft (62.4 / 2.345) while drawdown run is pending
+    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    await waitFor(() => {
+      expect(modeSwitchRecalc).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getByLabelText(/^Retirement Age:/i)).toHaveValue(62.4);
+    expect(screen.getByLabelText(/FX Stress \(%\):/i)).toHaveValue(2.345);
+    expect(modeSwitchRecalc).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        mode: 'drawdown',
+        retirement_age: 62,
+        fx_stress_pct: 2.35,
+      }),
+    );
+    await act(async () => {
+      resolveDrawdownReturn(false);
+      await Promise.resolve();
+    });
   });
 });

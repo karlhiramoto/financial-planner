@@ -1956,3 +1956,107 @@ dialog.fp-settings-dialog::backdrop {
   background: var(--fp-bg-soft);
   font-size: 12px;
 }
+
+.fp-input--muted {
+  opacity: 0.7;
+  border-style: dashed;
+}
+
+.fp-strategy-explainer {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border: 1px solid var(--fp-border);
+  border-radius: 7px;
+  background: var(--fp-bg-soft);
+  font-size: 12px;
+}
+
+.fp-strategy-explainer__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.fp-strategy-explainer__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fp-text);
+}
+
+.fp-strategy-explainer__links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.fp-strategy-explainer__links .fp-btn {
+  min-block-size: 24px;
+}
+
+.fp-strategy-explainer__body,
+.fp-strategy-explainer__note {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.fp-strategy-explainer__note {
+  font-size: 11px;
+  color: var(--fp-text-muted);
+}
+
+.fp-strategy-explainer__note--warn {
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--fp-warning);
+  background: color-mix(in srgb, var(--fp-warning) 10%, var(--fp-bg));
+  color: var(--fp-text);
+}
+
+.fp-swr-vpw-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fp-swr-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: 10px;
+}
+
+.fp-swr-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border: 1px solid var(--fp-border);
+  border-radius: 7px;
+  background: var(--fp-bg-soft);
+}
+
+.fp-swr-tier__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.fp-swr-tier__value {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--fp-text);
+}
+
+.fp-swr-tier .fp-btn {
+  align-self: flex-start;
+  min-block-size: 26px;
+}

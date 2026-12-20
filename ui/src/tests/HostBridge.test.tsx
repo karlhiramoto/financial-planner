@@ -1217,4 +1217,166 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
     });
     expect(screen.queryByText('Live Secret Account')).not.toBeInTheDocument();
   });
+
+  it('remounts PlanningTab via key={dataMode} and clears prior-mode drawdown/SWR state on host ontoolresult mode flip without leaving Planning', async () => {
+    const liveDrawdown = {
+      inputs: {
+        fx_usd_per_eur: 1.14,
+        retirement_age: 55,
+        life_expectancy: 92,
+        annual_spend: 75000,
+        annual_spend_currency: 'USD',
+        strategy: 'guardrails',
+        runs: 2000,
+        fx_stress_pct: 0,
+      },
+      summary: {
+        success_probability_pct: 91.5,
+        median_ending_balance_usd: 2100000,
+        p10_ending_balance_usd: 450000,
+        p90_ending_balance_usd: 4800000,
+        starting_portfolio_at_retirement_usd: 1850000,
+        initial_withdrawal_rate_pct: 3.6,
+        fx_usd_per_eur_stressed: 1.14,
+        mortgage_payoff_events: [],
+      },
+      safe_withdrawal_guide: {
+        mode: 'target_success',
+        spend_currency: 'USD',
+        tiers: [
+          {
+            label: 'Balanced',
+            target_success_pct: 90,
+            achievable: true,
+            safe_annual_spend_usd: 88888,
+            safe_annual_spend_in_spend_ccy: 88888,
+            safe_initial_withdrawal_usd: 78888,
+            safe_initial_withdrawal_rate_pct: 4.26,
+            achieved_success_pct: 90.2,
+          },
+        ],
+      },
+      trajectories: [
+        { year: 2037, age: 55, p10_usd: 1500000, p25_usd: 1700000, p50_usd: 1850000, p75_usd: 2000000, p90_usd: 2200000 },
+        { year: 2074, age: 92, p10_usd: 450000, p25_usd: 1200000, p50_usd: 2100000, p75_usd: 3500000, p90_usd: 4800000 },
+      ],
+      cashflow_bridge: [],
+      historical_stress: [],
+      warnings: [],
+      advisory_disclaimer: 'Estimate only.',
+    };
+    const liveAcc = {
+      inputs: { monthly_surplus_usd: 3500, horizon_years: 10, extra_mortgage_usd: 0 },
+      summary: {
+        current_investable_usd: 750000,
+        monthly_surplus_usd: 3500,
+        annual_spend_usd: 75000,
+        rental_offset_annual_usd: 10000,
+        fi_target_usd: 1625000,
+        coast_fi_target_usd: 700000,
+        years_to_fi: 9.0,
+        fi_age: 53,
+        emergency_fund_target_usd: 37500,
+        emergency_fund_current_usd: 50000,
+        emergency_fund_gap_usd: 0,
+      },
+      waterfall: [],
+      mortgage_vs_invest: {
+        target_mortgage_id: null,
+        property_name: null,
+        mortgage_apr_pct: null,
+        extra_monthly_usd: 0,
+        interest_saved_usd: 0,
+        months_shaved: 0,
+        projected_invest_value_usd: 0,
+        net_invest_advantage_usd: 0,
+        recommendation: '',
+      },
+      diversification_schedule: [],
+      trajectory: [],
+      warnings: [],
+      advisory_disclaimer: 'Estimate only.',
+    };
+
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    await waitFor(() => expect(inst.connect).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'planning',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          net_worth: SAMPLE_NW,
+          accumulation: liveAcc,
+          drawdown: liveDrawdown,
+        },
+      });
+    });
+
+    // Switch to Retirement Drawdown & leave an unsaved local edit while staying mounted on Planning
+    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    expect(screen.getByTestId('drawdown-swr-guide')).toHaveTextContent(/\$88,888\/yr/);
+    fireEvent.change(screen.getByLabelText(/^Annual Spend:/i), { target: { value: '99999' } });
+
+    // Host ontoolresult flips live -> demo WITH new demo planning payload while staying mounted on Planning:
+    // key={dataMode} remounts PlanningTab (resetting activeMode to Accumulation & dropping unsaved '99999')
+    // and clearModeScopedState drops prior-mode drawdown/SWR tiers cleanly.
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'planning',
+          currency: 'USD',
+          data_mode: 'demo',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          net_worth: SAMPLE_NW,
+          accumulation: liveAcc,
+          drawdown: {
+            ...liveDrawdown,
+            inputs: { ...liveDrawdown.inputs, annual_spend: 60000 },
+            safe_withdrawal_guide: {
+              ...liveDrawdown.safe_withdrawal_guide,
+              tiers: [
+                {
+                  ...liveDrawdown.safe_withdrawal_guide.tiers[0],
+                  safe_annual_spend_usd: 64000,
+                  safe_annual_spend_in_spend_ccy: 64000,
+                },
+              ],
+            },
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Working Years Accumulation/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(60000);
+    expect(screen.queryByText(/\$88,888\/yr/)).not.toBeInTheDocument();
+    expect(screen.getByTestId('drawdown-swr-guide')).toHaveTextContent(/\$64,000\/yr/);
+
+    // Flipping demo -> live WITHOUT planning payload clears previous demo drawdown so $64,000 never leaks
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          active_tab: 'planning',
+          currency: 'USD',
+          data_mode: 'live',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          net_worth: SAMPLE_NW,
+        },
+      });
+    });
+    expect(screen.queryByText(/\$64,000\/yr/)).not.toBeInTheDocument();
+  });
 });

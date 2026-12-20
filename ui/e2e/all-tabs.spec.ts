@@ -1004,6 +1004,32 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(panel).toContainText('Mortgage Payoff Cash-Flow Inflection Points:');
     await assertRechartsRendered(frame, 2);
 
+    // Strategy Explainer & Safe Withdrawal Rate Guide render and 1-click Apply recalculates Annual Spend
+    const strategyExplainer = panel.getByTestId('strategy-explainer');
+    await expect(strategyExplainer).toContainText('Guardrails (Guyton-Klinger)');
+    const swrGuide = panel.getByTestId('drawdown-swr-guide');
+    await expect(swrGuide).toContainText('Balanced');
+    await clearEvents();
+    await swrGuide
+      .getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i })
+      .click();
+    await expect
+      .poll(async () =>
+        (await getState()).toolCalls.some((c) => {
+          const flt = c.arguments?.filters as Record<string, unknown> | undefined;
+          return (
+            c.name === 'app_get_dashboard_state' &&
+            typeof flt?.annual_spend === 'number' &&
+            flt.annual_spend > 0
+          );
+        }),
+      )
+      .toBe(true);
+    await expect(
+      swrGuide.getByRole('button', { name: /^Applied — Balanced 90% safe annual spend$/i }),
+    ).toBeVisible();
+    await assertTabHealthy(frame, 'planning');
+
     const stressCard = panel.locator('.fp-card', { hasText: 'Historical Sequence Stress Tests' });
     await expect(stressCard.locator('tbody tr')).toHaveCount(4);
     for (const yr of ['1966', '2000', '2008', '2022']) {
@@ -1012,6 +1038,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
 
     // Recalculate Drawdown with vpw, -10 FX stress, 500 runs
     await frame.locator('#fp-plan-strategy').selectOption('vpw');
+    await expect(strategyExplainer).toContainText('Annual Spend is not used by VPW');
     await frame.locator('#fp-plan-fx-stress').fill('-10');
     await frame.locator('#fp-plan-runs').fill('500');
     await clearEvents();
@@ -1032,6 +1059,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       .toBe(true);
     // 1.14 * 0.90 = 1.0260
     await expect(panel).toContainText('1.0260');
+    await expect(panel.getByTestId('drawdown-swr-guide')).toContainText('Year-1 VPW Rate');
     await assertTabHealthy(frame, 'planning');
 
     // Client-side validation error: life_expectancy <= retirement_age (no server call)

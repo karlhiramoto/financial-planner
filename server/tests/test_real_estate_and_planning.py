@@ -723,6 +723,377 @@ def test_retirement_drawdown_reproducibility_mortgage_payoff_stepup_rmd_strategi
     assert sim_defaults["inputs"]["life_expectancy"] == profile.planning_assumptions.life_expectancy
 
 
+def test_retirement_drawdown_safe_withdrawal_guide_roundtrip_and_vpw_rate(tmp_path: Path) -> None:
+    """SWR guide tiers are monotonic, invariant to annual_spend, satisfy Apply round-trips across currencies/FX, and VPW reports Year-1 rate."""
+    from financial_planner.engines.drawdown import _vpw_rate
+
+    ref_date = date(2026, 6, 15)
+    repo = LedgerRepository(tmp_path / "drawdown_swr.db")
+    profile = UserProfile()
+    seed_demo_data(repo, profile, reference_date=ref_date)
+
+    # 1. Fixed Real & Guardrails target-success tiers: monotonic, annual_spend-invariant, and Apply round-trip verified
+    for strat in ("fixed_real", "guardrails"):
+        sim_a = simulate_retirement_drawdown(
+            repo,
+            profile,
+            retirement_age=55,
+            life_expectancy=92,
+            annual_spend=60_000.0,
+            annual_spend_currency="USD",
+            strategy=strat,
+            runs=400,
+            seed=42,
+        )
+        sim_b = simulate_retirement_drawdown(
+            repo,
+            profile,
+            retirement_age=55,
+            life_expectancy=92,
+            annual_spend=220_000.0,
+            annual_spend_currency="USD",
+            strategy=strat,
+            runs=400,
+            seed=42,
+        )
+        guide_a = sim_a["safe_withdrawal_guide"]
+        guide_b = sim_b["safe_withdrawal_guide"]
+        assert guide_a["mode"] == "target_success"
+        assert guide_a["spend_currency"] == "USD"
+        assert guide_a == guide_b  # Strictly invariant to current annual_spend
+
+        tiers = guide_a["tiers"]
+        assert [t["target_success_pct"] for t in tiers] == [95, 90, 85]
+        assert all(t["achievable"] is True for t in tiers)
+        spends = [float(t["safe_annual_spend_in_spend_ccy"]) for t in tiers]
+        assert 0.0 < spends[0] <= spends[1] <= spends[2]
+
+        # Apply round-trip invariant: re-running with each tier's exact whole-unit spend achieves >= target_success_pct
+        for tier in tiers:
+            applied = simulate_retirement_drawdown(
+                repo,
+                profile,
+                retirement_age=55,
+                life_expectancy=92,
+                annual_spend=tier["safe_annual_spend_in_spend_ccy"],
+                annual_spend_currency="USD",
+                strategy=strat,
+                runs=400,
+                seed=42,
+            )
+            assert applied["summary"]["success_probability_pct"] >= tier["target_success_pct"]
+            assert applied["summary"]["initial_withdrawal_rate_pct"] == pytest.approx(
+                tier["safe_initial_withdrawal_rate_pct"], abs=0.02
+            )
+            assert applied["safe_withdrawal_guide"] == guide_a
+
+    # Guardrails allows higher or equal 90% safe spend than rigid Fixed Real on the same scenarios
+    fixed_90 = simulate_retirement_drawdown(
+        repo, profile, retirement_age=55, life_expectancy=92, annual_spend=80_000.0,
+        annual_spend_currency="USD", strategy="fixed_real", runs=400, seed=42,
+    )["safe_withdrawal_guide"]["tiers"][1]["safe_annual_spend_usd"]
+    guard_90 = simulate_retirement_drawdown(
+        repo, profile, retirement_age=55, life_expectancy=92, annual_spend=80_000.0,
+        annual_spend_currency="USD", strategy="guardrails", runs=400, seed=42,
+    )["safe_withdrawal_guide"]["tiers"][1]["safe_annual_spend_usd"]
+    assert guard_90 >= fixed_90
+
+    # 2. Non-USD currency + FX stress (EUR +15% FX, JPY -10% FX) across both fixed_real & guardrails
+    for strat in ("fixed_real", "guardrails"):
+        for ccy, fx_stress in (("EUR", 15.0), ("JPY", -10.0)):
+            sim_fx = simulate_retirement_drawdown(
+                repo,
+                profile,
+                retirement_age=55,
+                life_expectancy=92,
+                annual_spend=70_000.0 if ccy == "EUR" else 10_000_000.0,
+                annual_spend_currency=ccy,
+                strategy=strat,
+                runs=300,
+                seed=42,
+                fx_stress_pct=fx_stress,
+            )
+            fx_tiers = sim_fx["safe_withdrawal_guide"]["tiers"]
+            assert sim_fx["safe_withdrawal_guide"]["spend_currency"] == ccy
+            assert all(t["achievable"] is True for t in fx_tiers)
+            fx_spends = [float(t["safe_annual_spend_in_spend_ccy"]) for t in fx_tiers]
+            assert 0.0 < fx_spends[0] <= fx_spends[1] <= fx_spends[2]
+
+            t90 = fx_tiers[1]
+            assert t90["safe_annual_spend_in_spend_ccy"] == int(t90["safe_annual_spend_in_spend_ccy"])
+            applied_fx = simulate_retirement_drawdown(
+                repo,
+                profile,
+                retirement_age=55,
+                life_expectancy=92,
+                annual_spend=t90["safe_annual_spend_in_spend_ccy"],
+                annual_spend_currency=ccy,
+                strategy=strat,
+                runs=300,
+                seed=42,
+                fx_stress_pct=fx_stress,
+            )
+            assert t90["safe_annual_spend_usd"] == pytest.approx(
+                applied_fx["inputs"]["total_annual_spend_usd"], abs=0.02
+            )
+            assert applied_fx["summary"]["success_probability_pct"] >= 90.0
+            assert applied_fx["summary"]["initial_withdrawal_rate_pct"] == pytest.approx(
+                t90["safe_initial_withdrawal_rate_pct"], abs=0.02
+            )
+
+    # 3. Legacy dual-currency & EUR-only legacy paths preserve valid safe_withdrawal_guide
+    sim_legacy_dual = simulate_retirement_drawdown(
+        repo, profile, retirement_age=55, life_expectancy=92,
+        annual_spend_usd=40_000.0, annual_spend_eur=25_000.0, strategy="fixed_real",
+        runs=200, seed=42, fx_stress_pct=10.0,
+    )
+    assert sim_legacy_dual["safe_withdrawal_guide"]["spend_currency"] == "USD"
+    assert all(t["achievable"] is True for t in sim_legacy_dual["safe_withdrawal_guide"]["tiers"])
+
+    sim_legacy_eur = simulate_retirement_drawdown(
+        repo, profile, retirement_age=55, life_expectancy=92,
+        annual_spend_usd=0.0, annual_spend_eur=50_000.0, strategy="fixed_real",
+        runs=200, seed=42, fx_stress_pct=10.0,
+    )
+    assert sim_legacy_eur["safe_withdrawal_guide"]["spend_currency"] == "EUR"
+    t90_leg = sim_legacy_eur["safe_withdrawal_guide"]["tiers"][1]
+    assert t90_leg["achievable"] is True
+    assert t90_leg["safe_annual_spend_usd"] == pytest.approx(
+        t90_leg["safe_annual_spend_in_spend_ccy"] * sim_legacy_eur["summary"]["spend_fx_usd_stressed"], abs=0.05
+    )
+
+    # 4. VPW reports actual Year-1 annuity-due rate in initial_withdrawal_rate_pct (independent of annual_spend),
+    # supports non-USD FX stress & JPY 0-decimal rounding, and handles $0 portfolio cleanly
+    sim_vpw_low = simulate_retirement_drawdown(
+        repo, profile, retirement_age=55, life_expectancy=92,
+        annual_spend=20_000.0, annual_spend_currency="USD", strategy="vpw", runs=200, seed=42,
+    )
+    sim_vpw_high = simulate_retirement_drawdown(
+        repo, profile, retirement_age=55, life_expectancy=92,
+        annual_spend=250_000.0, annual_spend_currency="USD", strategy="vpw", runs=200, seed=42,
+    )
+    mu_port = sim_vpw_low["inputs"]["expected_real_return_pct"] / 100.0
+    expected_vpw_pct = round(_vpw_rate(92 - 55 + 2, mu_port) * 100.0, 2)
+    assert sim_vpw_low["summary"]["initial_withdrawal_rate_pct"] == pytest.approx(expected_vpw_pct, abs=0.02)
+    assert sim_vpw_high["summary"]["initial_withdrawal_rate_pct"] == sim_vpw_low["summary"]["initial_withdrawal_rate_pct"]
+
+    vpw_guide = sim_vpw_low["safe_withdrawal_guide"]
+    assert vpw_guide["mode"] == "dynamic_vpw"
+    assert vpw_guide["tiers"] == []
+    assert vpw_guide["vpw_initial_rate_pct"] == sim_vpw_low["summary"]["initial_withdrawal_rate_pct"]
+    assert vpw_guide["vpw_year1_withdrawal_usd"] == pytest.approx(
+        sim_vpw_low["cashflow_bridge"][0]["portfolio_withdrawal_usd"], abs=1.0
+    )
+    assert vpw_guide["vpw_year1_withdrawal_in_spend_ccy"] == pytest.approx(
+        vpw_guide["vpw_year1_withdrawal_usd"], abs=0.02
+    )
+    assert vpw_guide["vpw_year1_total_spend_usd"] == pytest.approx(
+        sim_vpw_low["cashflow_bridge"][0]["total_spend_usd"], abs=1.0
+    )
+
+    sim_vpw_jpy = simulate_retirement_drawdown(
+        repo, profile, retirement_age=55, life_expectancy=92,
+        annual_spend=10_000_000.0, annual_spend_currency="JPY", strategy="vpw",
+        runs=150, seed=42, fx_stress_pct=-10.0,
+    )
+    vpw_jpy = sim_vpw_jpy["safe_withdrawal_guide"]
+    jpy_stressed = sim_vpw_jpy["summary"]["spend_fx_usd_stressed"]
+    assert vpw_jpy["spend_currency"] == "JPY"
+    assert vpw_jpy["vpw_year1_withdrawal_in_spend_ccy"] == int(vpw_jpy["vpw_year1_withdrawal_in_spend_ccy"])
+    assert vpw_jpy["vpw_year1_total_spend_in_spend_ccy"] == int(vpw_jpy["vpw_year1_total_spend_in_spend_ccy"])
+    assert vpw_jpy["vpw_year1_withdrawal_in_spend_ccy"] == pytest.approx(
+        vpw_jpy["vpw_year1_withdrawal_usd"] / jpy_stressed, rel=1e-4
+    )
+    assert vpw_jpy["vpw_year1_total_spend_in_spend_ccy"] == pytest.approx(
+        vpw_jpy["vpw_year1_total_spend_usd"] / jpy_stressed, rel=1e-4
+    )
+
+    # 5. $0 starting portfolio marks all target-success tiers unachievable & VPW rate/draw 0.0 without NaN/errors
+    empty_repo = LedgerRepository(tmp_path / "empty_swr.db")
+    empty_sim = simulate_retirement_drawdown(
+        empty_repo, profile, retirement_age=55, life_expectancy=92,
+        annual_spend=60_000.0, annual_spend_currency="USD", strategy="guardrails", runs=100, seed=42,
+    )
+    empty_guide = empty_sim["safe_withdrawal_guide"]
+    assert empty_guide["mode"] == "target_success"
+    assert len(empty_guide["tiers"]) == 3
+    assert all(t["achievable"] is False and t["safe_annual_spend_usd"] is None for t in empty_guide["tiers"])
+
+    empty_vpw = simulate_retirement_drawdown(
+        empty_repo, profile, retirement_age=55, life_expectancy=92,
+        annual_spend=60_000.0, annual_spend_currency="USD", strategy="vpw", runs=100, seed=42,
+    )
+    assert empty_vpw["summary"]["initial_withdrawal_rate_pct"] == 0.0
+    assert empty_vpw["safe_withdrawal_guide"]["vpw_initial_rate_pct"] == 0.0
+    assert empty_vpw["safe_withdrawal_guide"]["vpw_year1_withdrawal_usd"] == 0.0
+
+
+def test_safe_withdrawal_guide_ieee754_monotonicity_stepdown_and_negative_offsets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct invariant tests for IEEE-754 float floor drift, Guyton-Klinger step-down clamping, prob_at_zero < target, and VPW negative offsets."""
+    import numpy as np
+
+    from financial_planner.engines import drawdown as dd_mod
+
+    init_buckets = np.array([100_000.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    port_returns = np.zeros((100, 10), dtype=np.float64)
+    ages = list(range(60, 70))
+    zeros = [0.0] * 10
+
+    # 1. IEEE-754 float-division trap (`math.floor((57 * 1.14) / 1.14) == 56 < 57`) + non-monotonic notch at `floored_ccy`
+    # Tier 1 (95%) lands on exact integer 57 EUR; Tier 2 (90%) stays at the 57 EUR cliff (so without `min_ccy = prev_lo_ccy`,
+    # re-dividing `57 * 1.14 / 1.14` would drop Tier 2 to 56 EUR); Tier 3 (85%) hits a notch at 62 EUR and steps down cleanly >= 57 EUR.
+    fx_trap = 1.14
+
+    def _mock_mc_trap(
+        *,
+        base_spend_usd: float,
+        **_: object,
+    ) -> tuple[None, np.ndarray]:
+        if base_spend_usd <= 57.8 * fx_trap:
+            ok = 96
+        elif abs(base_spend_usd - 62.0 * fx_trap) < 1e-6:
+            ok = 84  # Triggers step-down at floored 62 EUR for 85% tier
+        elif base_spend_usd <= 62.8 * fx_trap:
+            ok = 86
+        else:
+            ok = 50
+        mask = np.zeros(100, dtype=bool)
+        mask[:ok] = True
+        return None, mask
+
+    monkeypatch.setattr(dd_mod, "_run_mc_vectorized", _mock_mc_trap)
+    guide_trap = dd_mod._compute_safe_withdrawal_guide(
+        init_buckets=init_buckets,
+        port_returns=port_returns,
+        ages=ages,
+        ret_age=60,
+        life_exp=69,
+        mu_port=0.05,
+        strategy="guardrails",
+        spend_ccy="EUR",
+        spend_fx_stressed=fx_trap,
+        rental_net_by_year=zeros,
+        pensions_by_year=zeros,
+    )
+    spends = [t["safe_annual_spend_in_spend_ccy"] for t in guide_trap["tiers"]]
+    assert spends[0] == 57.0
+    assert spends[1] == 57.0  # Must NOT drop to 56.0 from IEEE-754 floor drift
+    assert spends[1] <= spends[2] <= 61.0  # Stepped down from notched 62.0 without dropping below 57.0
+    assert all(t["achievable"] and t["achieved_success_pct"] >= t["target_success_pct"] for t in guide_trap["tiers"])
+
+    # 2. Partial achievability when `prob_at_zero` is between 85% and 95% (e.g., negative rental cash flow)
+    def _mock_mc_partial(*, base_spend_usd: float, **_: object) -> tuple[None, np.ndarray]:
+        ok = 88 if base_spend_usd <= 10_000.0 else 40
+        mask = np.zeros(100, dtype=bool)
+        mask[:ok] = True
+        return None, mask
+
+    monkeypatch.setattr(dd_mod, "_run_mc_vectorized", _mock_mc_partial)
+    guide_partial = dd_mod._compute_safe_withdrawal_guide(
+        init_buckets=init_buckets,
+        port_returns=port_returns,
+        ages=ages,
+        ret_age=60,
+        life_exp=69,
+        mu_port=0.05,
+        strategy="fixed_real",
+        spend_ccy="USD",
+        spend_fx_stressed=1.0,
+        rental_net_by_year=zeros,
+        pensions_by_year=zeros,
+    )
+    assert guide_partial["tiers"][0]["achievable"] is False  # 95%
+    assert guide_partial["tiers"][1]["achievable"] is False  # 90%
+    assert guide_partial["tiers"][2]["achievable"] is True   # 85%
+    assert 9_999.0 <= guide_partial["tiers"][2]["safe_annual_spend_in_spend_ccy"] <= 10_000.0
+
+    # 3. VPW with severe negative Year-1 rental offset aligns `vpw_year1_withdrawal_usd` with `cashflow_bridge[0]`
+    neg_rentals = [-20_000.0] + [0.0] * 9
+    vpw_neg = dd_mod._compute_safe_withdrawal_guide(
+        init_buckets=init_buckets,
+        port_returns=port_returns,
+        ages=ages,
+        ret_age=60,
+        life_exp=69,
+        mu_port=0.05,
+        strategy="vpw",
+        spend_ccy="EUR",
+        spend_fx_stressed=1.20,
+        rental_net_by_year=neg_rentals,
+        pensions_by_year=zeros,
+    )
+    _, bridge_neg, _, _ = dd_mod._simulate_single_path(
+        init_buckets=init_buckets,
+        returns=np.full(10, 0.05, dtype=np.float64),
+        ages=ages,
+        years=list(range(2030, 2040)),
+        base_spend_usd=0.0,
+        rental_net_by_year=neg_rentals,
+        pensions_by_year=zeros,
+        payoff_notes_by_year={},
+        strategy="vpw",
+        mu_port=0.05,
+        life_expectancy=69,
+    )
+    assert vpw_neg["vpw_year1_total_spend_usd"] == 0.0
+    assert vpw_neg["vpw_year1_withdrawal_usd"] == pytest.approx(bridge_neg[0]["portfolio_withdrawal_usd"], abs=0.01)
+    assert vpw_neg["vpw_year1_withdrawal_in_spend_ccy"] == pytest.approx(
+        vpw_neg["vpw_year1_withdrawal_usd"] / 1.20, abs=0.02
+    )
+
+    # 4. Extreme negative rental offset exceeding portfolio caps VPW Year-1 draw at `starting_portfolio_at_ret`
+    extreme_neg_rentals = [-250_000.0] + [0.0] * 9
+    vpw_capped = dd_mod._compute_safe_withdrawal_guide(
+        init_buckets=init_buckets,
+        port_returns=port_returns,
+        ages=ages,
+        ret_age=60,
+        life_exp=69,
+        mu_port=0.05,
+        strategy="vpw",
+        spend_ccy="USD",
+        spend_fx_stressed=1.0,
+        rental_net_by_year=extreme_neg_rentals,
+        pensions_by_year=zeros,
+    )
+    assert vpw_capped["vpw_year1_withdrawal_usd"] == pytest.approx(100_000.0, abs=0.01)
+
+    # 5. All step-down candidates fail -> else-fallback cleanly reuses `prev_lo_ccy` (never drops below prior tier)
+    def _mock_mc_all_steps_fail(*, base_spend_usd: float, **_: object) -> tuple[None, np.ndarray]:
+        if base_spend_usd <= 100.8:
+            ok = 96
+        elif abs(base_spend_usd - round(base_spend_usd)) < 1e-6 and base_spend_usd > 100.5:
+            # Every integer spend > 100 fails 90% target while fractional midpoints pass up to 200
+            ok = 80
+        elif base_spend_usd <= 200.0:
+            ok = 92
+        else:
+            ok = 50
+        mask = np.zeros(100, dtype=bool)
+        mask[:ok] = True
+        return None, mask
+
+    monkeypatch.setattr(dd_mod, "_run_mc_vectorized", _mock_mc_all_steps_fail)
+    guide_fallback = dd_mod._compute_safe_withdrawal_guide(
+        init_buckets=init_buckets,
+        port_returns=port_returns,
+        ages=ages,
+        ret_age=60,
+        life_exp=69,
+        mu_port=0.05,
+        strategy="guardrails",
+        spend_ccy="USD",
+        spend_fx_stressed=1.0,
+        rental_net_by_year=zeros,
+        pensions_by_year=zeros,
+    )
+    assert guide_fallback["tiers"][0]["safe_annual_spend_in_spend_ccy"] == 100.0
+    assert guide_fallback["tiers"][1]["safe_annual_spend_in_spend_ccy"] == 100.0
+    assert guide_fallback["tiers"][1]["achieved_success_pct"] >= 90.0
+
+
 def test_b4_b5_paid_off_non_amortizing_mortgages_and_matched_horizon_mortgage_vs_invest(tmp_path: Path) -> None:
     """Regressions for B4 (paid-off & non-amortizing mortgages), Nit 7 (role norm), and B5 (matched-horizon MvI)."""
     repo = LedgerRepository(tmp_path / "b4b5.db")
