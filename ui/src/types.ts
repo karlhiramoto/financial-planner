@@ -1,4 +1,35 @@
-export type CurrencyCode = 'USD' | 'EUR';
+export type CurrencyCode = 'USD' | 'EUR' | 'GBP' | 'CHF' | 'JPY';
+
+export type FxRatesUsd = Partial<Record<CurrencyCode, number>>;
+
+export interface CurrencyMeta {
+  code: CurrencyCode;
+  symbol: string;
+  label: string;
+  decimals: number;
+}
+
+export const SUPPORTED_CURRENCIES: readonly CurrencyCode[] = ['USD', 'EUR', 'GBP', 'CHF', 'JPY'];
+
+export const CURRENCY_META: Record<CurrencyCode, CurrencyMeta> = {
+  USD: { code: 'USD', symbol: '$', label: 'USD ($)', decimals: 0 },
+  EUR: { code: 'EUR', symbol: '€', label: 'EUR (€)', decimals: 0 },
+  GBP: { code: 'GBP', symbol: '£', label: 'GBP (£)', decimals: 0 },
+  CHF: { code: 'CHF', symbol: 'CHF ', label: 'CHF', decimals: 0 },
+  JPY: { code: 'JPY', symbol: '¥', label: 'JPY (¥)', decimals: 0 },
+};
+
+export const DEFAULT_FX_USD_PER_CCY: Record<CurrencyCode, number> = {
+  USD: 1.0,
+  EUR: 1.1,
+  GBP: 1.27,
+  CHF: 1.13,
+  JPY: 1.0 / 150.0,
+};
+
+export function isCurrencyCode(value: unknown): value is CurrencyCode {
+  return typeof value === 'string' && (SUPPORTED_CURRENCIES as readonly string[]).includes(value);
+}
 
 export type TimeframeId = '1M' | '3M' | 'YTD' | '1Y' | '3Y' | '5Y' | 'ALL';
 
@@ -307,6 +338,7 @@ export interface AccountsOverviewReport {
   as_of_date: string;
   display_currency: CurrencyCode;
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   fx_as_of: string;
   fx_warnings?: string[];
   totals: {
@@ -379,6 +411,7 @@ export interface NetWorthHistoryCoverage {
 export interface NetWorthSnapshot {
   as_of_date: string;
   fx_usd_per_eur: number;
+  fx_usd_per_display?: number;
   brokers_usd: number;
   retirement_usd?: number;
   cash_usd: number;
@@ -395,6 +428,7 @@ export interface NetWorthSummary {
   as_of_date: string;
   display_currency: CurrencyCode;
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   fx_as_of: string;
   totals: {
     total_usd: number;
@@ -419,6 +453,17 @@ export interface NetWorthSummary {
     delta_total_eur: number;
     delta_organic_eur: number;
     delta_fx_eur: number;
+  } | null;
+  fx_attribution_display?: {
+    currency: CurrencyCode;
+    from_date: string;
+    to_date: string;
+    start_value: number;
+    end_value: number;
+    delta_total_usd: number;
+    delta_total: number;
+    delta_organic: number;
+    delta_fx: number;
   } | null;
   institution_summary?: InstitutionSummaryItem[];
   history: NetWorthSnapshot[];
@@ -451,6 +496,7 @@ export interface RebalancingPlan {
   read_only_notice: string;
   mode: 'cash_only' | 'tax_advantaged_first' | 'full_tax_aware';
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   fx_as_of: string;
   total_value_usd: number;
   contribution_usd: number;
@@ -810,6 +856,7 @@ export interface PortfolioPerformance {
   timeframe: TimeframeId;
   currency: CurrencyCode;
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   fx_as_of: string;
   start_date: string | null;
   end_date: string | null;
@@ -903,8 +950,8 @@ export interface PlanningAssumptionsConfig {
   current_age: number;
   retirement_age: number;
   life_expectancy: number;
-  annual_spend_usd: number;
-  annual_spend_eur: number;
+  annual_spend: number;
+  annual_spend_currency: CurrencyCode;
   expected_equity_return_real: number;
   expected_bond_return_real: number;
   equity_volatility: number;
@@ -944,18 +991,52 @@ export interface HostBridge {
 }
 
 export function formatSignedCurrency(amount: number, currency: CurrencyCode, decimals = 0): string {
-  const symbol = currency === 'EUR' ? '€' : '$';
+  const meta = CURRENCY_META[currency] ?? CURRENCY_META.USD;
+  const effDecimals = currency === 'JPY' ? 0 : decimals;
   const abs = Math.abs(amount);
   const formatted = abs.toLocaleString('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
+    minimumFractionDigits: effDecimals,
+    maximumFractionDigits: effDecimals,
   });
-  return `${amount < 0 ? '-' : ''}${symbol}${formatted}`;
+  const isZero = !/[1-9]/.test(formatted);
+  return `${amount < 0 && !isZero ? '-' : ''}${meta.symbol}${formatted}`;
 }
 
-export function formatMoney(usdAmount: number, currency: CurrencyCode, fxUsdPerEur: number): string {
-  const rate = Number.isFinite(fxUsdPerEur) && fxUsdPerEur > 0 ? fxUsdPerEur : 1.1;
-  const val = currency === 'EUR' ? usdAmount / rate : usdAmount;
+export function resolveCurrencyFxRate(
+  currency: CurrencyCode,
+  fxUsdPerEurOrRates?: number | FxRatesUsd | null,
+): number {
+  if (currency === 'USD') return 1.0;
+  if (typeof fxUsdPerEurOrRates === 'number') {
+    if (currency === 'EUR' && Number.isFinite(fxUsdPerEurOrRates) && fxUsdPerEurOrRates > 0) {
+      return fxUsdPerEurOrRates;
+    }
+    return DEFAULT_FX_USD_PER_CCY[currency];
+  }
+  if (fxUsdPerEurOrRates && typeof fxUsdPerEurOrRates === 'object') {
+    const candidate = fxUsdPerEurOrRates[currency];
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
+  }
+  return DEFAULT_FX_USD_PER_CCY[currency];
+}
+
+export function convertUsdToDisplay(
+  usdAmount: number,
+  currency: CurrencyCode,
+  fxUsdPerEurOrRates?: number | FxRatesUsd | null,
+): number {
+  const rate = resolveCurrencyFxRate(currency, fxUsdPerEurOrRates);
+  return currency === 'USD' ? usdAmount : usdAmount / rate;
+}
+
+export function formatMoney(
+  usdAmount: number,
+  currency: CurrencyCode,
+  fxUsdPerEurOrRates: number | FxRatesUsd,
+): string {
+  const val = convertUsdToDisplay(usdAmount, currency, fxUsdPerEurOrRates);
   return formatSignedCurrency(val, currency, 0);
 }
 

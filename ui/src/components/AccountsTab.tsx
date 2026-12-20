@@ -28,6 +28,7 @@ import {
   BankInstitutionGroup,
   BrokerInstitutionGroup,
   CurrencyCode,
+  FxRatesUsd,
   HostBridge,
   ImportTickerCategoriesRequest,
   ImportTickerCategoriesResult,
@@ -38,10 +39,11 @@ import {
   TAX_BUCKET_OPTIONS,
   TaxBucket,
   TickerCategoryMapping,
+  convertUsdToDisplay,
   formatMoney,
   formatSignedCurrency,
 } from '../types';
-import { CONTROL_CHAR_RE, errMsg, formatPct, resolveFx } from '../lib/format';
+import { CONTROL_CHAR_RE, errMsg, formatFxPairLabel, formatPct, resolveFxRates } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -83,7 +85,7 @@ const TAX_BUCKET_LABELS: Record<string, string> = Object.fromEntries(
   TAX_BUCKET_OPTIONS.map((opt) => [opt.value, opt.label]),
 );
 
-const SYMBOL_CURRENCIES = new Set(['USD', 'EUR', 'GBP']);
+const SYMBOL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'JPY']);
 
 function formatAccountTypeLabel(accountType: string): string {
   return ACCOUNT_TYPE_LABELS[accountType] ?? accountType.replace(/_/g, ' ');
@@ -96,14 +98,17 @@ function formatTaxBucketLabel(taxBucket: string): string {
 function formatNativeAmount(amount: number, ccy: string, decimals = 2): string {
   const safe = Number.isFinite(amount) ? amount : 0;
   const code = (ccy || 'USD').toUpperCase();
+  const effDecimals = code === 'JPY' ? 0 : decimals;
   const abs = Math.abs(safe).toLocaleString('en-US', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
+    minimumFractionDigits: effDecimals,
+    maximumFractionDigits: effDecimals,
   });
-  const sign = safe < 0 ? '-' : '';
+  const isZero = !/[1-9]/.test(abs);
+  const sign = safe < 0 && !isZero ? '-' : '';
   if (code === 'USD') return `${sign}$${abs}`;
   if (code === 'EUR') return `${sign}€${abs}`;
   if (code === 'GBP') return `${sign}£${abs}`;
+  if (code === 'JPY') return `${sign}¥${abs}`;
   return `${sign}${code} ${abs}`;
 }
 
@@ -111,15 +116,14 @@ function formatDisplayMoney(
   usd: number,
   eur: number | null | undefined,
   currency: CurrencyCode,
-  fx: number,
+  fx: number | FxRatesUsd,
   decimals = 0,
 ): string {
   if (currency === 'EUR' && typeof eur === 'number' && Number.isFinite(eur)) {
     return formatSignedCurrency(eur, 'EUR', decimals);
   }
   const safeUsd = Number.isFinite(usd) ? usd : 0;
-  const rate = resolveFx(fx);
-  const val = currency === 'EUR' ? safeUsd / rate : safeUsd;
+  const val = convertUsdToDisplay(safeUsd, currency, fx);
   return formatSignedCurrency(val, currency, decimals);
 }
 
@@ -830,7 +834,7 @@ export const AccountsTab: React.FC<Props> = ({
     return <LoadingCard message="Loading Accounts & Holdings overview..." />;
   }
 
-  const fx = resolveFx(overview.fx_usd_per_eur);
+  const fx = resolveFxRates(overview.fx_rates_usd, overview.fx_usd_per_eur);
   const totals = overview.totals;
   const totalDebtUsd = (totals.credit_card_debt_usd || 0) + (totals.standalone_loan_debt_usd || 0);
   const isSearching = trimmedQuery.length > 0;
@@ -1073,7 +1077,7 @@ export const AccountsTab: React.FC<Props> = ({
     const retEur = totals.retirement_eur;
     const retAccts = totals.retirement_accounts_count ?? 0;
     const contextText =
-      `Accounts & Holdings Overview (${currency}, EUR/USD ${fx.toFixed(4)}, as of ${overview.as_of_date}): ` +
+      `Accounts & Holdings Overview (${currency}, ${formatFxPairLabel(currency, fx)}, as of ${overview.as_of_date}): ` +
       `Brokers ${formatDisplayMoney(totals.brokers_usd, totals.brokers_eur, currency, fx)} (${totals.broker_accounts_count} accts), ` +
       `Retirement ${formatDisplayMoney(retUsd, retEur, currency, fx)} (${retAccts} accts), ` +
       `${totals.unique_tickers_count} unique tickers total, ` +

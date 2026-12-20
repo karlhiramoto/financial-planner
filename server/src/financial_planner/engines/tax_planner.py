@@ -218,6 +218,7 @@ def analyze_tax_loss_harvesting(
     es_window_start = _add_months(as_of, -2)
     es_window_end = _add_months(as_of, 2)
 
+    fx_rates_usd, _ = repo.get_display_fx_rates()
     fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
     holdings = repo.list_latest_holdings(primary_only=True)
     ticker_prices_usd, warnings = _build_latest_ticker_prices_usd(repo, holdings)
@@ -466,6 +467,7 @@ def analyze_tax_loss_harvesting(
         "as_of_date": as_of_str,
         "tax_residency_pack": pack,
         "fx_usd_per_eur": round(fx_rate, 6),
+        "fx_rates_usd": fx_rates_usd,
         "min_loss_usd": round(min_loss_usd_val, 2),
         "min_loss_pct": round(min_loss_pct_val, 2),
         "read_only_notice": READ_ONLY_NOTICE,
@@ -887,6 +889,7 @@ def simulate_tax_plan(
     year_start = f"{year:04d}-01-01"
     year_end = f"{year:04d}-12-31"
 
+    fx_rates_usd, _ = repo.get_display_fx_rates()
     fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
     active_accounts = repo.list_accounts(active_only=True)
     primary_accounts = [a for a in active_accounts if a["is_dedup_primary"] and a["include_in_net_worth"]]
@@ -1099,6 +1102,7 @@ def simulate_tax_plan(
         "tax_year": year,
         "tax_residency_pack": pack,
         "fx_usd_per_eur": round(fx_rate, 6),
+        "fx_rates_usd": fx_rates_usd,
         "ytd_summary": {
             "realized_st_gain_usd": round(realized_st_gain_usd, 2),
             "realized_lt_gain_usd": round(realized_lt_gain_usd, 2),

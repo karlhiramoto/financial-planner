@@ -16,6 +16,7 @@ from typing import Any
 
 from ..db.repository import LedgerRepository
 from ..profile import UserProfile
+from ..util.currency import format_fx_pair, resolve_display_currency
 from ..util.numbers import validate_finite as _validate_finite
 from ..util.numbers import validate_int_range as _validate_int
 from .net_worth import compute_net_worth_summary
@@ -90,6 +91,7 @@ def simulate_working_years_plan(
 
     nw = compute_net_worth_summary(repo, currency="USD", persist_snapshot=False)
     re_data = get_real_estate_summary(repo, currency="USD")
+    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
     fx_rate = float(nw["fx_usd_per_eur"])
     warnings: list[str] = list(re_data.get("warnings") or [])
 
@@ -98,7 +100,14 @@ def simulate_working_years_plan(
         float(nw["totals"]["brokers_usd"]) + float(nw["totals"].get("retirement_usd", 0.0)),
     )
     ef_current_usd = max(0.0, float(nw["totals"]["cash_usd"]))
-    annual_spend_usd = float(pa.annual_spend_usd) + float(pa.annual_spend_eur) * fx_rate
+    spend_ccy = resolve_display_currency(pa.annual_spend_currency)
+    spend_rate_usd = fx_rates_usd.get(spend_ccy, 1.0)
+    if spend_ccy != "USD" and fx_as_of_by_ccy.get(spend_ccy) == "fallback":
+        warnings.append(
+            f"No cached {spend_ccy}/USD FX rates found; using fallback rate "
+            f"({format_fx_pair(spend_ccy, spend_rate_usd)}) for annual spend until GLOBAL market sync runs."
+        )
+    annual_spend_usd = float(pa.annual_spend) * spend_rate_usd
     ef_target_usd = (annual_spend_usd / 12.0) * ef_months
     ef_gap_usd = max(0.0, ef_target_usd - ef_current_usd)
 
@@ -391,6 +400,7 @@ def simulate_working_years_plan(
 
     return {
         "fx_usd_per_eur": round(fx_rate, 6),
+        "fx_rates_usd": fx_rates_usd,
         "inputs": {
             "current_age": current_age,
             "birth_date": pa.birth_date,
@@ -401,6 +411,8 @@ def simulate_working_years_plan(
             "swr_pct": round(swr, 2),
             "target_single_stock_pct": round(target_stock_pct, 2),
             "expected_real_return_pct": round(expected_real_return * 100.0, 2),
+            "annual_spend": round(float(pa.annual_spend), 2),
+            "annual_spend_currency": spend_ccy,
         },
         "summary": {
             "current_investable_usd": round(current_investable_usd, 2),

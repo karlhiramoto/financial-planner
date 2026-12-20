@@ -23,7 +23,7 @@ description: >-
    - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="planning")` so the user can adjust sliders and inspect the waterfall, mortgage-vs-invest card, RSU diversification table, and FI trajectory chart side-by-side.
 
 ## Presenting Structured Findings
-- **FI & Coast-FI Summary:** Current investable portfolio, annual spending (USD + EUR converted at current FX), net rental cash-flow offset, FI target, Coast-FI target, projected years to FI, and FI age.
+- **FI & Coast-FI Summary:** Current investable portfolio, annual spending (in USD, EUR, GBP, CHF, or JPY converted at current FX), net rental cash-flow offset, FI target, Coast-FI target, projected years to FI, and FI age.
 - **Monthly Surplus Waterfall:** Emergency fund top-up (closing any gap vs. target months), tax-advantaged retirement accounts (401k/IRA/Roth), taxable index ETFs, and optional extra mortgage principal.
 - **Mortgage Paydown vs. Invest Comparison:** Highlight highest-APR target mortgage, guaranteed interest saved, months shaved off payoff, projected after-tax investment value over the horizon, and net advantage.
 - **Single-Stock / RSU Diversification Plan (Read-Only):** For any concentrated single stock exceeding the target weight threshold, show multi-year tranche amounts, estimated LTCG tax impact, and post-tranche weight.

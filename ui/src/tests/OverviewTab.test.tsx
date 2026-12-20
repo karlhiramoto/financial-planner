@@ -133,6 +133,13 @@ describe('buildOverviewChartHistory FX fallback', () => {
     ]);
   });
 
+  it('ignores stale snap.fx_usd_per_display when historyCurrency differs from active currency (no 150x flash)', () => {
+    const staleUsdSnap = { ...makeSnap('2026-01-01', 1.1), fx_usd_per_display: 1.0 };
+    const rates = { USD: 1, EUR: 1.1, GBP: 1.28, CHF: 1.13, JPY: 1 / 150 };
+    const rows = buildOverviewChartHistory([staleUsdSnap], 'JPY', rates, 'USD');
+    expect(rows[0].Total).toBe(16_500_000);
+  });
+
   it('keeps USD snapshot values unscaled in USD mode regardless of snapshot FX', () => {
     const rows = buildOverviewChartHistory(
       [makeSnap('2026-01-01', 1.25), makeSnap('2026-02-01', Number.POSITIVE_INFINITY)],

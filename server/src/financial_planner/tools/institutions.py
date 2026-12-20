@@ -498,12 +498,13 @@ def register(ctx: ToolContext) -> None:
             raise ValueError("include_in_net_worth must be a boolean.")
         if not isinstance(reset_overrides, bool):
             raise ValueError("reset_overrides must be a boolean.")
+        allowed_ccys = sorted(SUPPORTED_DISPLAY_CURRENCIES)
         if currency is not None and not isinstance(currency, str):
-            raise ValueError("currency must be 'USD' or 'EUR'.")
+            raise ValueError(f"currency must be one of {allowed_ccys}.")
         clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
         req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
         if req_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
-            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected 'USD' or 'EUR'.")
+            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected one of {allowed_ccys}.")
 
         updated_account = runtime.repo.update_account_metadata(
             account_id,

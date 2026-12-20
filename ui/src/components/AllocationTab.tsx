@@ -28,7 +28,7 @@ import {
   TickerCategoryMapping,
   formatMoney,
 } from '../types';
-import { CONTROL_CHAR_RE, errMsg, resolveFx } from '../lib/format';
+import { CONTROL_CHAR_RE, errMsg, resolveFxRates } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -282,7 +282,7 @@ export const AllocationTab: React.FC<Props> = ({
     return <LoadingCard message="Loading Allocation & Rebalancing analysis..." />;
   }
 
-  const fx = resolveFx(rebalancing.fx_usd_per_eur);
+  const fx = resolveFxRates(rebalancing.fx_rates_usd, rebalancing.fx_usd_per_eur);
   const chartData = buildAllocationChartData(rebalancing.categories);
   const isDenseChart = chartData.length > 6;
 

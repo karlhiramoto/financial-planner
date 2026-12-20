@@ -238,12 +238,12 @@ async def test_app_save_profile_settings_all_sections_and_validation(tmp_path: P
 
     # 5. Adversarial & boundary rejections
     with pytest.raises(ValidationError):
-        PlanningAssumptions(annual_spend_usd="inf")  # type: ignore[arg-type]
+        PlanningAssumptions(annual_spend="inf")  # type: ignore[arg-type]
 
     with pytest.raises(Exception, match="finite|Input"):
         await mcp.call_tool(
             "app_save_profile_settings",
-            {"section": "planning_assumptions", "payload": {"annual_spend_usd": "Infinity"}},
+            {"section": "planning_assumptions", "payload": {"annual_spend": "Infinity"}},
         )
 
     with pytest.raises(Exception, match="cannot be a boolean"):
@@ -276,7 +276,7 @@ async def test_app_save_profile_settings_all_sections_and_validation(tmp_path: P
     with pytest.raises(Exception, match="base_currency"):
         await mcp.call_tool(
             "app_save_profile_settings",
-            {"section": "general", "payload": {"base_currency": "GBP"}},
+            {"section": "general", "payload": {"base_currency": "CAD"}},
         )
 
     with pytest.raises(Exception, match="ip_preflight_enabled"):

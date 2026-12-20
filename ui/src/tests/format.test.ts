@@ -4,11 +4,14 @@ import {
   DEFAULT_FX_USD_PER_EUR,
   errMsg,
   formatBytes,
+  formatCompactCurrency,
+  formatFxPairLabel,
   formatLocalAmount,
   formatPct,
   resolveFx,
+  resolveFxRates,
 } from '../lib/format';
-import { formatMoney } from '../types';
+import { DEFAULT_FX_USD_PER_CCY, formatMoney, formatSignedCurrency } from '../types';
 
 describe('resolveFx', () => {
   it('keeps finite positive rates', () => {
@@ -78,18 +81,22 @@ describe('formatLocalAmount', () => {
     expect(formatLocalAmount(10, undefined, 2)).toBe('$10.00');
   });
 
-  it('uses £ for GBP and a trailing code for other currencies', () => {
+  it('uses £, CHF, ¥ for display currencies and a trailing code for other currencies', () => {
     expect(formatLocalAmount(-99.5, 'GBP', 2)).toBe('-£99.50');
     expect(formatLocalAmount(99.5, ' gbp ', 2)).toBe('£99.50');
-    expect(formatLocalAmount(1500, 'chf')).toBe('1,500 CHF');
-    expect(formatLocalAmount(-1500, ' jpy ', 0)).toBe('-1,500 JPY');
+    expect(formatLocalAmount(1500, 'chf')).toBe('CHF 1,500');
+    expect(formatLocalAmount(-1500, ' jpy ', 0)).toBe('-¥1,500');
+    expect(formatLocalAmount(1500.75, 'JPY', 2)).toBe('¥1,501');
+    expect(formatLocalAmount(1500, 'cad')).toBe('1,500 CAD');
   });
 
   it('suppresses negative signs when small negative amounts round to zero', () => {
     expect(formatLocalAmount(-0.4, 'USD', 0)).toBe('$0');
     expect(formatLocalAmount(-0.001, 'EUR', 2)).toBe('€0.00');
     expect(formatLocalAmount(-0.001, 'GBP', 2)).toBe('£0.00');
-    expect(formatLocalAmount(-0.4, 'CHF', 0)).toBe('0 CHF');
+    expect(formatLocalAmount(-0.4, 'CHF', 0)).toBe('CHF 0');
+    expect(formatLocalAmount(-0.4, 'JPY', 0)).toBe('¥0');
+    expect(formatLocalAmount(-0.4, 'CAD', 0)).toBe('0 CAD');
     expect(formatLocalAmount(-0, 'GBP', 2)).toBe('£0.00');
   });
 
@@ -162,4 +169,42 @@ describe('formatMoney', () => {
       expect(formatMoney(110_000, 'EUR', badFx)).toBe('€100,000');
     },
   );
+
+  it('formats GBP, CHF, and JPY with whole yen and FX rate maps', () => {
+    const rates = { USD: 1, EUR: 1.1, GBP: 1.25, CHF: 1.1, JPY: 1 / 150 };
+    expect(formatMoney(125_000, 'GBP', rates)).toBe('£100,000');
+    expect(formatMoney(110_000, 'CHF', rates)).toBe('CHF 100,000');
+    expect(formatMoney(10_000, 'JPY', rates)).toBe('¥1,500,000');
+    expect(formatMoney(-10_000, 'JPY', rates)).toBe('-¥1,500,000');
+    expect(formatSignedCurrency(1234.56, 'JPY', 2)).toBe('¥1,235');
+    expect(formatSignedCurrency(-1234.56, 'CHF', 2)).toBe('-CHF 1,234.56');
+  });
+});
+
+describe('multi-currency FX helpers', () => {
+  it('resolves complete FX maps with defaults for missing or invalid entries', () => {
+    const resolved = resolveFxRates({ GBP: 1.28, CHF: -1, JPY: Number.NaN }, 1.09);
+    expect(resolved.USD).toBe(1);
+    expect(resolved.EUR).toBe(1.09);
+    expect(resolved.GBP).toBe(1.28);
+    expect(resolved.CHF).toBe(DEFAULT_FX_USD_PER_CCY.CHF);
+    expect(resolved.JPY).toBe(DEFAULT_FX_USD_PER_CCY.JPY);
+  });
+
+  it('formats FX pair labels with inverted JPY quote', () => {
+    const rates = { USD: 1, EUR: 1.1, GBP: 1.28, CHF: 1.13, JPY: 1 / 150 };
+    expect(formatFxPairLabel('USD', rates)).toBe('EUR/USD 1.1000');
+    expect(formatFxPairLabel('EUR', rates)).toBe('EUR/USD 1.1000');
+    expect(formatFxPairLabel('GBP', rates)).toBe('GBP/USD 1.2800');
+    expect(formatFxPairLabel('CHF', rates)).toBe('CHF/USD 1.1300');
+    expect(formatFxPairLabel('JPY', rates)).toBe('USD/JPY 150.00');
+  });
+
+  it('formats compact axis labels for all 5 currencies including JPY', () => {
+    expect(formatCompactCurrency(1_500_000, 'USD')).toBe('$1.5M');
+    expect(formatCompactCurrency(250_000, 'GBP')).toBe('£250k');
+    expect(formatCompactCurrency(-50_000, 'CHF')).toBe('-CHF 50k');
+    expect(formatCompactCurrency(150_000_000, 'JPY')).toBe('¥150.0M');
+    expect(formatCompactCurrency(1_500_000, 'JPY')).toBe('¥1.5M');
+  });
 });

@@ -564,7 +564,7 @@ def test_real_estate_summary_excludes_primary_residence_from_rental_noi(tmp_path
     )
 
     with pytest.raises(ValueError, match="Unsupported currency"):
-        get_real_estate_summary(repo, currency="GBP")
+        get_real_estate_summary(repo, currency="CAD")
 
 
 # ── Working-Years Accumulation Tests ───────────────────────────────────────
@@ -716,9 +716,10 @@ def test_retirement_drawdown_reproducibility_mortgage_payoff_stepup_rmd_strategi
     with pytest.raises(ValueError, match="Unsupported strategy"):
         simulate_retirement_drawdown(repo, profile, retirement_age=55, life_expectancy=90, strategy="invalid")  # type: ignore[arg-type]
 
-    # S5 regression: omitting annual_spend_eur / life_expectancy uses profile.planning_assumptions defaults
+    # S5 regression: omitting annual_spend / life_expectancy uses profile.planning_assumptions defaults
     sim_defaults = simulate_retirement_drawdown(repo, profile, runs=100, seed=42)
-    assert sim_defaults["inputs"]["annual_spend_eur"] == pytest.approx(profile.planning_assumptions.annual_spend_eur)
+    assert sim_defaults["inputs"]["annual_spend"] == pytest.approx(profile.planning_assumptions.annual_spend)
+    assert sim_defaults["inputs"]["annual_spend_currency"] == profile.planning_assumptions.annual_spend_currency
     assert sim_defaults["inputs"]["life_expectancy"] == profile.planning_assumptions.life_expectancy
 
 

@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, UTC
 from typing import Any
 
 from ..db.repository import LedgerRepository, utc_now_iso
+from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES
 from ..util.currency import norm_currency as _norm_currency
 from .base import HealthStatus, SyncResult, redact_secrets
 
@@ -713,6 +714,23 @@ class MarketDataConnector:
             return None
         return px
 
+    async def _fetch_spot_fx_to_usd(self, ccy: str) -> float | None:
+        """Fetch USD-per-1-unit spot FX rate for ``ccy``, preferring inverted ``USDJPY=X`` for JPY."""
+        rate: float | None = None
+        if ccy == "JPY":
+            # Prefer USDJPY=X inverted for 5-digit precision (JPYUSD=X often rounds to 4 decimals).
+            try:
+                inv_rate = await asyncio.to_thread(self._price_fetcher, "USDJPY=X")
+                if inv_rate and math.isfinite(inv_rate) and inv_rate > 1e-9:
+                    rate = 1.0 / inv_rate
+            except Exception:  # noqa: BLE001
+                rate = None
+        if rate is None:
+            rate = await asyncio.to_thread(self._price_fetcher, f"{ccy}USD=X")
+        if rate and math.isfinite(rate) and rate > 1e-9:
+            return rate
+        return None
+
     async def sync(
         self,
         institution: dict[str, Any],
@@ -726,9 +744,9 @@ class MarketDataConnector:
         updated_holdings = 0
         today_str = datetime.now(UTC).strftime("%Y-%m-%d")
 
-        # 1. Refresh FX rates for EUR/USD plus any non-USD account/holding currencies
+        # 1. Refresh FX rates for all supported display currencies plus any non-USD account/holding currencies
         fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
-        currencies_needed = {"EUR"}
+        currencies_needed = set(SUPPORTED_DISPLAY_CURRENCIES) - {"USD"}
         for acc in repo.list_accounts(active_only=True):
             ccy = _norm_currency(acc.get("currency"))
             if ccy != "USD" and _ISO_CCY_RE.match(ccy):
@@ -741,8 +759,8 @@ class MarketDataConnector:
 
         for ccy in sorted(currencies_needed):
             try:
-                rate = await asyncio.to_thread(self._price_fetcher, f"{ccy}USD=X")
-                if rate and math.isfinite(rate) and rate > 1e-9:
+                rate = await self._fetch_spot_fx_to_usd(ccy)
+                if rate is not None:
                     repo.upsert_fx_rate(today_str, ccy, "USD", rate, "yfinance")
                     if ccy == "EUR":
                         fx_rate = rate
@@ -934,8 +952,8 @@ class MarketDataConnector:
         tickers_fetched = 0
         benchmarks_updated = 0
 
-        # 1. Historical FX for EUR + all non-USD currencies across accounts, holdings, properties, mortgages
-        currencies_needed: set[str] = {"EUR"}
+        # 1. Historical FX for all supported display currencies + non-USD accounts/holdings/properties/mortgages
+        currencies_needed: set[str] = set(SUPPORTED_DISPLAY_CURRENCIES) - {"USD"}
         for acc in repo.list_accounts(active_only=True):
             ccy = _norm_currency(acc.get("currency"))
             if ccy != "USD" and _ISO_CCY_RE.match(ccy):
@@ -961,7 +979,15 @@ class MarketDataConnector:
         if self._fx_history_fetcher is not None:
             for ccy in sorted(currencies_needed):
                 try:
-                    series = await asyncio.to_thread(self._fx_history_fetcher, f"{ccy}USD=X", anchor_start)
+                    series: list[tuple[str, float]] = []
+                    if ccy == "JPY":
+                        try:
+                            inv_series = await asyncio.to_thread(self._fx_history_fetcher, "USDJPY=X", anchor_start)
+                            series = [(dt_s, 1.0 / px) for dt_s, px in inv_series if math.isfinite(px) and px > 1e-9]
+                        except Exception:  # noqa: BLE001
+                            series = []
+                    if not series:
+                        series = await asyncio.to_thread(self._fx_history_fetcher, f"{ccy}USD=X", anchor_start)
                     rows = [(dt_s, ccy, "USD", px, "yfinance_hist") for dt_s, px in series]
                     fx_points_added += repo.upsert_fx_rates_bulk(rows)
                 except Exception as exc:  # noqa: BLE001
@@ -1127,8 +1153,8 @@ class MarketDataConnector:
                             missing_ccys.add(ccy)
             for ccy in sorted(missing_ccys):
                 try:
-                    rate = await asyncio.to_thread(self._price_fetcher, f"{ccy}USD=X")
-                    if rate and math.isfinite(rate) and rate > 1e-9:
+                    rate = await self._fetch_spot_fx_to_usd(ccy)
+                    if rate is not None:
                         repo.upsert_fx_rate(today_str, ccy, "USD", rate, "yfinance")
                         if ccy == "EUR":
                             fx_rate = rate

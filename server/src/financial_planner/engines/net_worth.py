@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, UTC
+from bisect import bisect_right
+from datetime import UTC, datetime
 from typing import Any
 
 from ..db.enums import (
@@ -30,7 +31,12 @@ from ..db.enums import (
     RETIREMENT_ACCOUNT_TYPES as RETIREMENT_ACCOUNT_TYPES,
 )
 from ..db.repository import LedgerRepository
-from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.currency import (
+    DEFAULT_FX_USD_PER_CCY,
+    SUPPORTED_DISPLAY_CURRENCIES,
+    format_fx_pair,
+    resolve_display_currency,
+)
 from ..util.numbers import round2 as _round2
 
 BROKER_CONNECTOR_TYPES: frozenset[str] = frozenset(
@@ -165,12 +171,20 @@ def compute_net_worth_summary(
 ) -> dict[str, Any]:
     """Compute current deduplicated Net Worth + historical snapshots + FX attribution."""
     display_ccy = resolve_display_currency(currency)
+    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
+    display_fx_rate = fx_rates_usd.get(display_ccy, 1.0)
+    display_fx_as_of = fx_as_of_by_ccy.get(display_ccy, fx_as_of)
     accounts = repo.list_accounts(active_only=True)
     holdings = repo.list_latest_holdings(primary_only=True)
     properties = repo.list_properties_with_mortgages()
 
     fx_warnings: set[str] = set()
+    if display_ccy != "USD" and display_fx_as_of == "fallback":
+        fx_warnings.add(
+            f"No cached {display_ccy}/USD FX rates found; using fallback rate "
+            f"({format_fx_pair(display_ccy, display_fx_rate)}) until GLOBAL market sync runs."
+        )
 
     debt_account_types = CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES
     holdings_by_account: dict[str, float] = {}
@@ -357,6 +371,24 @@ def compute_net_worth_summary(
         raw_history = [*raw_history, current_snapshot]
 
     # Project compact coverage metadata onto history rows (omitting per-account maps from UI/LLM payload)
+    disp_fx_rows = repo.list_fx_rates_to_usd(display_ccy) if display_ccy not in {"USD", "EUR"} else []
+    disp_fx_dates = [str(r["as_of_date"]) for r in disp_fx_rows]
+    disp_fx_vals = [float(r["rate"]) for r in disp_fx_rows]
+
+    def _hist_display_fx(snap_row: dict[str, Any]) -> float:
+        if display_ccy == "USD":
+            return 1.0
+        if display_ccy == "EUR":
+            s_fx = float(snap_row.get("fx_usd_per_eur") or 0.0)
+            return s_fx if s_fx > 0.0 else (fx_rate if fx_rate > 0.0 else DEFAULT_FX_USD_PER_CCY["EUR"])
+        if disp_fx_dates:
+            idx = bisect_right(disp_fx_dates, str(snap_row.get("as_of_date") or "")[:10]) - 1
+            if idx >= 0 and disp_fx_vals[idx] > 0.0:
+                return disp_fx_vals[idx]
+            if disp_fx_vals[0] > 0.0:
+                return disp_fx_vals[0]
+        return display_fx_rate if display_fx_rate > 0.0 else DEFAULT_FX_USD_PER_CCY.get(display_ccy, 1.0)
+
     history: list[dict[str, Any]] = []
     group_by_account = {
         str(acc["id"]): classify_account_group(acc.get("account_type"), tax_bucket=acc.get("tax_bucket"))
@@ -381,6 +413,7 @@ def compute_net_worth_summary(
                     item["retirement_usd"] = retirement_split
             except json.JSONDecodeError:
                 pass
+        item["fx_usd_per_display"] = round(_hist_display_fx(row), 8)
         if str(item.get("source") or "") == "reconstructed":
             reconstructed_count += 1
         history.append(item)
@@ -493,13 +526,39 @@ def compute_net_worth_summary(
         key=lambda row: (0 if row["accounts_count"] > 0 else 1, -float(row["total_usd"]), str(row["name"]).lower())
     )
 
-    scale = 1.0 if display_ccy == "USD" else (1.0 / fx_rate if fx_rate > 0 else 1.0)
+    scale = 1.0 if display_ccy == "USD" else (1.0 / display_fx_rate if display_fx_rate > 0 else 1.0)
+
+    fx_attribution_display = None
+    if len(history) >= 2 and display_ccy != "USD":
+        prev_h = history[-2]
+        curr_h = history[-1]
+        prev_d_fx = float(prev_h.get("fx_usd_per_display") or 0.0)
+        curr_d_fx = float(curr_h.get("fx_usd_per_display") or 0.0)
+        if prev_d_fx > 0 and curr_d_fx > 0:
+            raw_attr = compute_fx_attribution(
+                start_usd=float(prev_h["total_usd"]),
+                start_fx=prev_d_fx,
+                end_usd=float(curr_h["total_usd"]),
+                end_fx=curr_d_fx,
+            )
+            fx_attribution_display = {
+                "currency": display_ccy,
+                "from_date": prev_h["as_of_date"],
+                "to_date": curr_h["as_of_date"],
+                "start_value": raw_attr["start_eur"],
+                "end_value": raw_attr["end_eur"],
+                "delta_total_usd": raw_attr["delta_total_usd"],
+                "delta_total": raw_attr["delta_total_eur"],
+                "delta_organic": raw_attr["delta_organic_eur"],
+                "delta_fx": raw_attr["delta_fx_eur"],
+            }
 
     return {
         "as_of_date": today_str,
         "display_currency": display_ccy,
         "fx_usd_per_eur": round(fx_rate, 6),
-        "fx_as_of": fx_as_of,
+        "fx_rates_usd": fx_rates_usd,
+        "fx_as_of": fx_as_of if display_ccy == "USD" else fx_as_of_by_ccy.get(display_ccy, fx_as_of),
         "totals": {
             "total_usd": _round2(total_usd),
             "total_eur": _round2(total_eur),
@@ -517,6 +576,7 @@ def compute_net_worth_summary(
         "stale_sources": stale_sources,
         "fx_warnings": sorted(fx_warnings),
         "fx_attribution_latest_period": fx_attribution,
+        "fx_attribution_display": fx_attribution_display,
         "institution_summary": institution_summary,
         "history_coverage": history_coverage,
         "history": history,

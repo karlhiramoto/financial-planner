@@ -23,8 +23,8 @@ const SAMPLE_PROFILE: UserProfileConfig = {
     current_age: 42,
     retirement_age: 55,
     life_expectancy: 92,
-    annual_spend_usd: 45000,
-    annual_spend_eur: 42000,
+    annual_spend: 90000,
+    annual_spend_currency: 'USD',
     expected_equity_return_real: 0.055,
     expected_bond_return_real: 0.018,
     equity_volatility: 0.16,
@@ -354,5 +354,59 @@ describe('SettingsDialog', () => {
       );
     });
     expect(screen.getByRole('button', { name: /Save Country Groups/i })).not.toBeDisabled();
+  });
+
+  it('offers all 5 currencies in General settings and saves unified annual_spend + annual_spend_currency in Planning', async () => {
+    const onSave = vi.fn().mockResolvedValue(true);
+    render(
+      <SettingsDialog
+        open={true}
+        initialSection="general"
+        profile={SAMPLE_PROFILE}
+        dataMode="live"
+        canEdit={true}
+        onClose={vi.fn()}
+        onSaveSection={onSave}
+        onNavigateTab={vi.fn()}
+      />,
+    );
+
+    const baseSelect = screen.getByLabelText(/Default Base Currency/i) as HTMLSelectElement;
+    const secondarySelect = screen.getByLabelText(/Secondary Currency/i) as HTMLSelectElement;
+    expect(Array.from(baseSelect.options).map((o) => o.value)).toEqual(['USD', 'EUR', 'GBP', 'CHF', 'JPY']);
+    expect(Array.from(secondarySelect.options).map((o) => o.value)).toEqual(['USD', 'EUR', 'GBP', 'CHF', 'JPY']);
+
+    fireEvent.change(baseSelect, { target: { value: 'JPY' } });
+    fireEvent.change(secondarySelect, { target: { value: 'CHF' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save General Settings/i }));
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith(
+        'general',
+        expect.objectContaining({
+          base_currency: 'JPY',
+          secondary_currency: 'CHF',
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /Planning & Retirement/i }));
+    const spendInput = screen.getByLabelText(/^Annual Spend$/i);
+    const spendCcySelect = screen.getByLabelText(/Spend Currency/i) as HTMLSelectElement;
+    expect(Array.from(spendCcySelect.options).map((o) => o.value)).toEqual(['USD', 'EUR', 'GBP', 'CHF', 'JPY']);
+
+    fireEvent.change(spendInput, { target: { value: '12000000' } });
+    fireEvent.change(spendCcySelect, { target: { value: 'JPY' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save Planning Assumptions/i }));
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith(
+        'planning_assumptions',
+        expect.objectContaining({
+          annual_spend: 12000000,
+          annual_spend_currency: 'JPY',
+        }),
+      );
+    });
   });
 });

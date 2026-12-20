@@ -19,7 +19,12 @@ from datetime import date
 from typing import Any
 
 from ..db.repository import LedgerRepository
-from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.currency import (
+    DEFAULT_FX_USD_PER_EUR,
+    SUPPORTED_DISPLAY_CURRENCIES,
+    format_fx_pair,
+    resolve_display_currency,
+)
 from ..util.dates import add_months as _add_months
 from ..util.dates import month_shift as _month_shift
 from ..util.numbers import validate_finite as _validate_finite
@@ -1146,6 +1151,7 @@ def get_real_estate_summary(
     active_period = _normalize_period(period)
     today = date.today()
 
+    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     warnings: list[str] = []
     seen_warnings: set[str] = set()
@@ -1154,6 +1160,18 @@ def get_real_estate_summary(
         msg = f"No cached EUR/USD FX rates found; using fallback rate ({fallback_display:.2f}) until GLOBAL market sync runs."
         warnings.append(msg)
         seen_warnings.add(msg)
+        seen_warnings.add(
+            f"No cached EUR/USD FX rates found; using fallback rate ({format_fx_pair('EUR', fallback_display)}) "
+            "until GLOBAL market sync runs."
+        )
+    if display_currency not in {"USD", "EUR"} and fx_as_of_by_ccy.get(display_currency) == "fallback":
+        disp_msg = (
+            f"No cached {display_currency}/USD FX rates found; using fallback rate "
+            f"({format_fx_pair(display_currency, fx_rates_usd.get(display_currency, 1.0))}) until GLOBAL market sync runs."
+        )
+        if disp_msg not in seen_warnings:
+            warnings.append(disp_msg)
+            seen_warnings.add(disp_msg)
 
     all_properties = repo.list_properties_with_mortgages()
     all_portals = repo.list_property_portals(active_only=True)
@@ -1858,7 +1876,8 @@ def get_real_estate_summary(
         "period": active_period,
         "available_years": sorted(all_years_set, reverse=True),
         "fx_usd_per_eur": round(fx_rate, 6),
-        "fx_as_of": fx_as_of,
+        "fx_rates_usd": fx_rates_usd,
+        "fx_as_of": fx_as_of if display_currency == "USD" else fx_as_of_by_ccy.get(display_currency, fx_as_of),
         "summary": {
             "total_real_estate_value_usd": round(total_re_value_usd, 2),
             "total_mortgage_debt_usd": round(total_mortgage_debt_usd, 2),

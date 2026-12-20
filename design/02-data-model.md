@@ -432,8 +432,8 @@ Account classification follows a **Hybrid Enum Architecture** combining additive
 Validated via Pydantic (`server/src/financial_planner/profile.py`). Never committed to git:
 
 ```yaml
-base_currency: USD
-secondary_currency: EUR
+base_currency: USD                    # USD | EUR | GBP | CHF | JPY
+secondary_currency: EUR               # USD | EUR | GBP | CHF | JPY
 tax_residency_pack: US_ES           # US | ES | US_ES | EU_GENERIC
 ip_preflight_enabled: true          # Warn/block if outbound IP country != institution country_group
 auto_check_updates: true            # Default for new profiles: 24h GitHub Releases check after opening dashboard in Live Mode (existing profile.yaml false values preserved; server startup & Demo Mode stay zero-network)
@@ -494,8 +494,8 @@ planning_assumptions:
   current_age: 42
   retirement_age: 55
   life_expectancy: 92
-  annual_spend_usd: 45000
-  annual_spend_eur: 42000
+  annual_spend: 90000                 # single annual retirement spend amount (single-sided legacy annual_spend_usd/eur preserves exact currency; dual-sided auto-combines into base_currency)
+  annual_spend_currency: USD          # USD | EUR | GBP | CHF | JPY
   expected_equity_return_real: 0.055
   expected_bond_return_real: 0.018
   equity_volatility: 0.16
@@ -523,7 +523,7 @@ Provides an immediately runnable, deterministic fictional household for open-sou
 - **6 fictional institutions** across `US`, `ES`, and `GLOBAL` (`demo_ibkr`, `demo_schwab`, `demo_robinhood`, `demo_us_bank`, `demo_eu_bank`, `demo_gdrive_docs`).
 - **11 accounts** covering `taxable`, `traditional_ira`, `roth_ira`, `eu_pension`, `checking` (USD & EUR), `credit_card`, plus a `dedup_group` primary/shadow fixed-yield note pair.
 - **14 holdings** (each seeded with `source_category` matching its explicit demo category so demo classifications remain stable across Auto-Categorize) + **6 explicit demo allocation targets** (`S&P 500` 30%, `US Fixed Income` 15%, `International Equity` 20%, `European Equity` 15%, `Growth` 10%, `REIT` 10%, assigned in `seed_demo_data()` and hydrated from `demo_ledger.db` in `ensure_demo_profile_defaults()` when reopening an existing demo DB so user customizations survive restarts) + **9 open tax lots** covering 100% of taxable holdings (including 2 deliberate unrealized loss lots on `VNQ` & `BND`, 1 short-term concentrated `ACME` lot, and 1 recent IRA `BND` DRIP transaction with `normalized_ticker`/`quantity` to prove cross-account wash-sale detection) + **1 closed YTD long-term lot** and YTD dividend/interest/withholding transactions.
-- **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, 3 months of AppFolio-style `property_cashflows` averaging `$1,383/mo` NOI + 3 monthly `mortgage_payment` `property_ledger_entries`, with `demo_mtg_us1` escrow disabled to match PM-paid taxes/insurance/HOA), 1 `self_managed_rental` (EUR) + 3 mortgages with origination/maturity dates + 3 fictional real estate portals (`demo_pm_appfolio`, `demo_mtg_servicer`, `demo_hoa_portal`) linked to `demo_us_rental_1` (`DEMO_SEED_VERSION = 6`).
+- **3 properties**: 1 `primary_residence` (EUR), 1 `managed_rental` (USD, 3 months of AppFolio-style `property_cashflows` averaging `$1,383/mo` NOI + 3 monthly `mortgage_payment` `property_ledger_entries`, with `demo_mtg_us1` escrow disabled to match PM-paid taxes/insurance/HOA), 1 `self_managed_rental` (EUR) + 3 mortgages with origination/maturity dates + 3 fictional real estate portals (`demo_pm_appfolio`, `demo_mtg_servicer`, `demo_hoa_portal`) linked to `demo_us_rental_1` (`DEMO_SEED_VERSION = 7`, which also seeds quarterly historical + current `GBP/USD`, `CHF/USD`, and `JPY/USD` FX series alongside `EUR/USD`).
 - **23 quarterly historical Net Worth snapshots** anchored backwards from current seeded balances (with reverse-amortized mortgage balances via `reconstruct_mortgage_balance_history`, a realistic ~14% mid-period drawdown, and smooth transition to the live computed today snapshot persisted on `activate_demo_mode`) + matching **`account_balance_history`** checkpoints and **`property_valuations`** rows (including quarterly pre-Q0 checkpoints from `2019-12-31` so `rebuild_net_worth_history(start_date="2020-01-01")` reconstructs smoothly with zero pre-Q0 coverage cliff and zero mortgage sawtooth) + **73 monthly benchmark points** (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`) using differentiated macro + idiosyncratic factors through the current date + **90 days of multi-category USD/EUR transactions** (with recurring bills, an uncategorized triage item, `category_rules`, and `transfer_pair_tx_id`-linked internal FX transfers) + a fresh `sync_runs` record.
 - **Seed Versioning & Auto-Refresh (`DEMO_SEED_VERSION`):** `seed_demo_data()` runs atomically inside a cross-process SQLite `BEGIN IMMEDIATE` transaction (`LedgerRepository.immediate_transaction()`) and stamps `PRAGMA user_version` on `demo_ledger.db` with `DEMO_SEED_VERSION` after populating all demo tables (while `clear_all_data()` resets `user_version = 0`). When `activate_demo_mode(reset=False)` / `switch_data_mode("demo")` opens an older (`user_version < DEMO_SEED_VERSION`) or incomplete (empty `accounts`) `demo_ledger.db`, it automatically re-seeds the isolated demo DB under `BEGIN IMMEDIATE`, persists today's computed net worth snapshot, and attaches in-memory demo profile defaults strictly after SQLite commits (never touching live `ledger.db` or `profile.yaml`); current or newer demo DBs (`user_version >= DEMO_SEED_VERSION`) preserve customizations (including customized `allocation_targets`) across restarts and builds sharing `${PLUGIN_DATA}`.
 

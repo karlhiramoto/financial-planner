@@ -1,12 +1,15 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Compass, Globe, Info, Plus, Repeat, RotateCcw, Settings, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import {
+  CURRENCY_META,
   CountryGroupConfigItem,
   CurrencyCode,
   PlanningAssumptionsConfig,
+  SUPPORTED_CURRENCIES,
   SettingsSectionId,
   TabId,
   UserProfileConfig,
+  isCurrencyCode,
 } from '../types';
 import { errMsg } from '../lib/format';
 
@@ -33,8 +36,8 @@ const DEFAULT_PLANNING_ASSUMPTIONS: PlanningAssumptionsConfig = {
   current_age: 42,
   retirement_age: 55,
   life_expectancy: 92,
-  annual_spend_usd: 45000,
-  annual_spend_eur: 42000,
+  annual_spend: 90000,
+  annual_spend_currency: 'USD',
   expected_equity_return_real: 0.055,
   expected_bond_return_real: 0.018,
   equity_volatility: 0.16,
@@ -188,8 +191,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [currentAge, setCurrentAge] = useState<string>('42');
   const [retirementAge, setRetirementAge] = useState<string>('55');
   const [lifeExpectancy, setLifeExpectancy] = useState<string>('92');
-  const [annualSpendUsd, setAnnualSpendUsd] = useState<string>('45000');
-  const [annualSpendEur, setAnnualSpendEur] = useState<string>('42000');
+  const [annualSpend, setAnnualSpend] = useState<string>('90000');
+  const [annualSpendCurrency, setAnnualSpendCurrency] = useState<CurrencyCode>('USD');
   const [withdrawalStrategy, setWithdrawalStrategy] = useState<'fixed_real' | 'guardrails' | 'vpw'>('guardrails');
   const [equityReturnPct, setEquityReturnPct] = useState<string>('5.5');
   const [bondReturnPct, setBondReturnPct] = useState<string>('1.8');
@@ -219,8 +222,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setCurrentAge(String(pa.current_age));
     setRetirementAge(String(pa.retirement_age));
     setLifeExpectancy(String(pa.life_expectancy));
-    setAnnualSpendUsd(String(pa.annual_spend_usd));
-    setAnnualSpendEur(String(pa.annual_spend_eur));
+    setAnnualSpend(String(pa.annual_spend ?? DEFAULT_PLANNING_ASSUMPTIONS.annual_spend));
+    setAnnualSpendCurrency(
+      isCurrencyCode(pa.annual_spend_currency)
+        ? pa.annual_spend_currency
+        : DEFAULT_PLANNING_ASSUMPTIONS.annual_spend_currency,
+    );
     setWithdrawalStrategy(pa.withdrawal_strategy);
     setEquityReturnPct(formatPctInput(pa.expected_equity_return_real));
     setBondReturnPct(formatPctInput(pa.expected_bond_return_real));
@@ -463,10 +470,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return;
     }
 
-    const spendUsd = parseStrictFinite(annualSpendUsd);
-    const spendEur = parseStrictFinite(annualSpendEur);
-    if (spendUsd === null || spendUsd < 0 || spendEur === null || spendEur < 0) {
-      setErrorMsg('Annual spending values must be non-negative numbers.');
+    const parsedAnnualSpend = parseStrictFinite(annualSpend);
+    if (parsedAnnualSpend === null || parsedAnnualSpend < 0 || parsedAnnualSpend > 1e11) {
+      setErrorMsg('Annual spend must be between 0 and 100,000,000,000.');
       return;
     }
 
@@ -525,8 +531,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         current_age: effectiveAge,
         retirement_age: retAge,
         life_expectancy: lifeExp,
-        annual_spend_usd: spendUsd,
-        annual_spend_eur: spendEur,
+        annual_spend: parsedAnnualSpend,
+        annual_spend_currency: annualSpendCurrency,
         withdrawal_strategy: withdrawalStrategy,
         expected_equity_return_real: Number((eqRet / 100).toFixed(6)),
         expected_bond_return_real: Number((bondRet / 100).toFixed(6)),
@@ -743,8 +749,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     value={baseCurrency}
                     onChange={(e) => setBaseCurrency(e.target.value as CurrencyCode)}
                   >
-                    <option value="USD">USD ($)</option>
-                    <option value="EUR">EUR (€)</option>
+                    {SUPPORTED_CURRENCIES.map((ccy) => (
+                      <option key={ccy} value={ccy}>
+                        {CURRENCY_META[ccy].label}
+                      </option>
+                    ))}
                   </select>
                 </label>
 
@@ -755,8 +764,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     value={secondaryCurrency}
                     onChange={(e) => setSecondaryCurrency(e.target.value as CurrencyCode)}
                   >
-                    <option value="EUR">EUR (€)</option>
-                    <option value="USD">USD ($)</option>
+                    {SUPPORTED_CURRENCIES.map((ccy) => (
+                      <option key={ccy} value={ccy}>
+                        {CURRENCY_META[ccy].label}
+                      </option>
+                    ))}
                   </select>
                 </label>
 
@@ -910,27 +922,30 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <legend>Retirement Spending &amp; Strategy</legend>
                 <div className="fp-settings-grid">
                   <label className="fp-field">
-                    <span className="fp-field-label">Annual Spend (USD)</span>
+                    <span className="fp-field-label">Annual Spend</span>
                     <input
                       type="number"
                       className="fp-input"
                       min={0}
-                      step={100}
-                      value={annualSpendUsd}
-                      onChange={(e) => setAnnualSpendUsd(e.target.value)}
+                      step={annualSpendCurrency === 'JPY' ? 10000 : 100}
+                      value={annualSpend}
+                      onChange={(e) => setAnnualSpend(e.target.value)}
                     />
                   </label>
 
                   <label className="fp-field">
-                    <span className="fp-field-label">Annual Spend (EUR)</span>
-                    <input
-                      type="number"
+                    <span className="fp-field-label">Spend Currency</span>
+                    <select
                       className="fp-input"
-                      min={0}
-                      step={100}
-                      value={annualSpendEur}
-                      onChange={(e) => setAnnualSpendEur(e.target.value)}
-                    />
+                      value={annualSpendCurrency}
+                      onChange={(e) => setAnnualSpendCurrency(e.target.value as CurrencyCode)}
+                    >
+                      {SUPPORTED_CURRENCIES.map((ccy) => (
+                        <option key={ccy} value={ccy}>
+                          {CURRENCY_META[ccy].label}
+                        </option>
+                      ))}
+                    </select>
                   </label>
 
                   <label className="fp-field">

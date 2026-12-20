@@ -1506,7 +1506,7 @@ def test_spending_categorization_transfer_dedup_fx_pairing_and_recurring(tmp_pat
 
     # Strict validation checks
     with pytest.raises(ValueError, match="Unsupported currency"):
-        analyze_spending(repo, currency="GBP")
+        analyze_spending(repo, currency="CAD")
     with pytest.raises(ValueError, match="start_date"):
         analyze_spending(repo, start_date="2026-05-01", end_date="2026-04-01")
     with pytest.raises(ValueError, match="transaction_limit"):

@@ -130,12 +130,12 @@ def test_accounts_overview_reconciles_to_exact_cent_with_net_worth(tmp_path: Pat
     )
     repo.upsert_account(
         {
-            "id": "demo_gbp_checking",
+            "id": "demo_cad_checking",
             "institution_id": "demo_eu_bank",
-            "name": "Demo GBP Checking",
+            "name": "Demo CAD Checking",
             "account_type": "checking",
             "tax_bucket": "cash",
-            "currency": "GBP",
+            "currency": "CAD",
             "balance_local": 1000.0,
         }
     )
@@ -198,7 +198,7 @@ def test_accounts_overview_reconciles_to_exact_cent_with_net_worth(tmp_path: Pat
     assert ov["totals"]["standalone_loan_debt_usd"] == pytest.approx(15000.0, abs=0.01)
     assert ov["totals"]["dedup_excluded_count"] == 1
     assert ov["totals"]["zero_balance_accounts_count"] == 1
-    assert any("GBP/USD" in w for w in ov["fx_warnings"])
+    assert any("CAD/USD" in w for w in ov["fx_warnings"])
 
     # 2. Mixed institutions split cleanly across broker_institutions, retirement_institutions, and bank_institutions
     broker_by_id = {g["institution_id"]: g for g in ov["broker_institutions"]}
@@ -210,10 +210,10 @@ def test_accounts_overview_reconciles_to_exact_cent_with_net_worth(tmp_path: Pat
     assert "demo_ibkr" in broker_by_id and "demo_ibkr" in retirement_by_id
     assert "demo_schwab" in broker_by_id and "demo_schwab" in retirement_by_id
     assert [a["id"] for a in retirement_by_id["demo_eu_bank"]["accounts"]] == ["demo_eu_pension"]
-    assert {a["id"] for a in bank_by_id["demo_eu_bank"]["accounts"]} == {"demo_eu_checking", "demo_gbp_checking"}
+    assert {a["id"] for a in bank_by_id["demo_eu_bank"]["accounts"]} == {"demo_eu_checking", "demo_cad_checking"}
     assert retirement_by_id["demo_eu_bank"]["currencies"]["EUR"] > 0.0
     assert bank_by_id["demo_eu_bank"]["currencies"]["EUR"] == pytest.approx(24000.0, abs=0.01)
-    assert bank_by_id["demo_eu_bank"]["currencies"]["GBP"] == pytest.approx(1000.0, abs=0.01)
+    assert bank_by_id["demo_eu_bank"]["currencies"]["CAD"] == pytest.approx(1000.0, abs=0.01)
     assert ov["totals"]["retirement_usd"] == pytest.approx(nw["totals"]["retirement_usd"], abs=0.01)
     assert ov["totals"]["investable_usd"] == pytest.approx(
         ov["totals"]["brokers_usd"] + ov["totals"]["retirement_usd"], abs=0.01
@@ -389,7 +389,7 @@ def test_accounts_overview_filters_limits_and_needs_review_count(tmp_path: Path)
 
     # Validation errors
     with pytest.raises(ValueError):
-        compute_accounts_overview(repo, currency="GBP")
+        compute_accounts_overview(repo, currency="CAD")
     with pytest.raises(ValueError):
         compute_accounts_overview(repo, group="bogus")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
@@ -1097,7 +1097,7 @@ def test_schema_v2_to_v3_migration_is_idempotent(tmp_path: Path) -> None:
 
 
 async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Path) -> None:
-    assert SERVER_API_VERSION == 14
+    assert SERVER_API_VERSION == 15
     mcp, runtime = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
 
     tools = await mcp.list_tools()
@@ -1122,7 +1122,7 @@ async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Pat
     # 3. Dashboard state + open_financial_dashboard for tab="accounts"
     state_res = await mcp.call_tool("app_get_dashboard_state", {"tab": "accounts", "currency": "EUR"})
     state = state_res.structured_content
-    assert state["server_api_version"] == 14
+    assert state["server_api_version"] == 15
     assert "app_update_account" in state["server_app_tools"]
     assert {"app_set_ticker_category", "app_import_ticker_categories", "app_reclassify_holdings"} <= set(
         state["server_app_tools"]
@@ -1138,7 +1138,7 @@ async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Pat
     assert "institution_summary" in dash_res.structured_content["net_worth"]
 
     # Unsupported currency in open_financial_dashboard(tab="accounts") clamps to USD (consistent with overview/app state)
-    dash_clamped = await mcp.call_tool("open_financial_dashboard", {"tab": "accounts", "currency": "GBP"})
+    dash_clamped = await mcp.call_tool("open_financial_dashboard", {"tab": "accounts", "currency": "CAD"})
     assert dash_clamped.structured_content["currency"] == "USD"
     assert dash_clamped.structured_content["accounts_overview"]["display_currency"] == "USD"
 
@@ -1208,7 +1208,7 @@ async def test_mcp_accounts_tools_dashboard_and_app_update_account(tmp_path: Pat
         {"account_id": "demo_ibkr_roth", "reset_overrides": "true"},
         {"account_id": "demo_ibkr_roth", "display_name": "x" * 81},
         {"account_id": "demo_ibkr_roth", "display_name": "bad\x00char"},
-        {"account_id": "demo_ibkr_roth", "currency": "GBP"},
+        {"account_id": "demo_ibkr_roth", "currency": "CAD"},
         {"account_id": "does_not_exist", "display_name": "Ghost"},
     ):
         with pytest.raises(Exception):

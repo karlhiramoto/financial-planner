@@ -15,6 +15,7 @@ import { keepSeriesOrder } from '../lib/charts';
 import { AlertTriangle, MessageSquare, TrendingUp } from 'lucide-react';
 import {
   CurrencyCode,
+  FxRatesUsd,
   HostBridge,
   PortfolioPerformance,
   TimeframeId,
@@ -22,7 +23,7 @@ import {
   formatMoney,
   formatSignedCurrency,
 } from '../types';
-import { errMsg, formatPct, resolveFx } from '../lib/format';
+import { errMsg, formatCompactCurrency, formatFxPairLabel, formatPct, resolveFxRates } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
 interface Props {
@@ -62,7 +63,7 @@ const BreakdownBars: React.FC<{
   title: string;
   slices: XRaySlice[];
   currency: CurrencyCode;
-  fx: number;
+  fx: FxRatesUsd;
 }> = ({ title, slices, currency, fx }) => (
   <div className="fp-card">
     <h3 className="fp-card-title">{title}</h3>
@@ -108,7 +109,7 @@ export const AnalystTab: React.FC<Props> = ({
     return <LoadingCard message="Loading Portfolio Analyst & benchmark comparisons..." />;
   }
 
-  const fx = resolveFx(performance.fx_usd_per_eur);
+  const fx = resolveFxRates(performance.fx_rates_usd, performance.fx_usd_per_eur);
   // Format pre-converted chart series in performance.currency so symbols never desync during an in-flight toggle!
   const seriesCcy: CurrencyCode = performance.currency || currency;
   const m = performance.metrics;
@@ -147,7 +148,7 @@ export const AnalystTab: React.FC<Props> = ({
             `${b.label}: ${fmtPct(b.total_return_pct)} (Port. Beta ${fmtNum(b.beta)}, Port. Alpha ${fmtPct(b.alpha_ann_pct)}, Port. Excess ${fmtPct(b.excess_return_pct)})`,
         )
         .join('; ');
-      const ctx = `Portfolio Analyst (${performance.timeframe}, ${seriesCcy}, FX ${fx.toFixed(4)}): TWR ${fmtPct(m.twr_pct)}, XIRR ${fmtPct(m.xirr_pct)}, CAGR ${fmtPct(m.cagr_pct)}, Vol ${fmtPct(m.volatility_pct, false)}, Sharpe ${fmtNum(m.sharpe_ratio)}, Sortino ${fmtNum(m.sortino_ratio)}, MaxDD ${fmtPct(m.max_drawdown_pct, false)}. Weighted MER: ${xray.weighted_expense_ratio_bps.toFixed(1)} bps (${formatMoney(xray.estimated_annual_fee_usd, currency, fx)}/yr), Yield: ${xray.weighted_dividend_yield_pct.toFixed(2)}%. Benchmarks: ${benchSummary || 'none'}.`;
+      const ctx = `Portfolio Analyst (${performance.timeframe}, ${seriesCcy}, ${formatFxPairLabel(seriesCcy, fx)}): TWR ${fmtPct(m.twr_pct)}, XIRR ${fmtPct(m.xirr_pct)}, CAGR ${fmtPct(m.cagr_pct)}, Vol ${fmtPct(m.volatility_pct, false)}, Sharpe ${fmtNum(m.sharpe_ratio)}, Sortino ${fmtNum(m.sortino_ratio)}, MaxDD ${fmtPct(m.max_drawdown_pct, false)}. Weighted MER: ${xray.weighted_expense_ratio_bps.toFixed(1)} bps (${formatMoney(xray.estimated_annual_fee_usd, currency, fx)}/yr), Yield: ${xray.weighted_dividend_yield_pct.toFixed(2)}%. Benchmarks: ${benchSummary || 'none'}.`;
       if (bridge.canUpdateContext) {
         await bridge.updateModelContext(ctx);
       }
@@ -302,7 +303,7 @@ export const AnalystTab: React.FC<Props> = ({
                 <LineChart data={performance.growth_series}>
                   <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
                   <XAxis dataKey="date" tick={{ fontSize: 10 }} />
-                  <YAxis tick={{ fontSize: 10 }} tickFormatter={(v) => `${Math.round(Number(v) / 1000)}k`} />
+                  <YAxis tick={{ fontSize: 10 }} tickFormatter={(v) => formatCompactCurrency(v, seriesCcy)} />
                   <Tooltip
                     itemSorter={keepSeriesOrder}
                     formatter={(val: unknown) =>

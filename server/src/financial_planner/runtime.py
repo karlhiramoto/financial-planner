@@ -168,7 +168,8 @@ class AppRuntime:
 
         # Live storage (never wiped by demo mode!)
         self.live_repo = LedgerRepository(self.data_dir / "ledger.db")
-        self.live_profile: UserProfile = load_profile(self.data_dir)
+        live_fx_rates, _ = self.live_repo.get_display_fx_rates()
+        self.live_profile: UserProfile = load_profile(self.data_dir, fx_rates_usd=live_fx_rates)
         self._live_profile_bytes: bytes | None = _read_profile_bytes(self.data_dir)
         self._last_profile_reload_warning: str | None = None
         if not self.live_repo.list_allocation_targets() and self.live_profile.allocation_targets:
@@ -537,7 +538,8 @@ class AppRuntime:
             self._last_profile_reload_warning = None
             return False
         try:
-            reloaded = parse_profile_bytes(raw_bytes, allow_empty=False)
+            live_fx_rates, _ = self.live_repo.get_display_fx_rates()
+            reloaded = parse_profile_bytes(raw_bytes, allow_empty=False, fx_rates_usd=live_fx_rates)
         except Exception as exc:  # noqa: BLE001
             self._last_profile_reload_warning = (
                 f"Could not reload profile.yaml ({type(exc).__name__}: {exc}); keeping last valid profile."
@@ -604,7 +606,8 @@ class AppRuntime:
             if raw_bytes == self._live_profile_bytes:
                 return
             try:
-                parse_profile_bytes(raw_bytes, allow_empty=False)
+                live_fx_rates, _ = self.live_repo.get_display_fx_rates()
+                parse_profile_bytes(raw_bytes, allow_empty=False, fx_rates_usd=live_fx_rates)
             except Exception as exc:  # noqa: BLE001
                 raise ValueError(
                     f"profile.yaml on disk was modified but is currently invalid or empty ({exc}). "

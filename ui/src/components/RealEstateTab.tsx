@@ -30,13 +30,22 @@ import {
 } from 'lucide-react';
 import {
   CurrencyCode,
+  FxRatesUsd,
   HostBridge,
   NetWorthSummary,
+  convertUsdToDisplay,
   formatMoney,
   formatSignedCurrency,
   isSafeHttpUrl,
 } from '../types';
-import { errMsg, formatLocalAmount, formatPct as fmtPct, resolveFx } from '../lib/format';
+import {
+  errMsg,
+  formatCompactCurrency,
+  formatFxPairLabel,
+  formatLocalAmount,
+  formatPct as fmtPct,
+  resolveFxRates,
+} from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
 export interface MortgageSummary {
@@ -271,6 +280,7 @@ export interface RealEstateSummaryReport {
   period?: string;
   available_years?: number[];
   fx_usd_per_eur: number;
+  fx_rates_usd?: FxRatesUsd;
   fx_as_of: string;
   summary: {
     total_real_estate_value_usd: number;
@@ -786,7 +796,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
     return <LoadingCard message="Loading Real Estate & Mortgage analytics..." />;
   }
 
-  const fx = resolveFx(realEstate.fx_usd_per_eur);
+  const fx = resolveFxRates(realEstate.fx_rates_usd, realEstate.fx_usd_per_eur);
   const s = realEstate.summary;
   const activePeriod = (period || realEstate.period || 'TTM').toUpperCase();
   const availableYears = realEstate.available_years ?? [];
@@ -912,7 +922,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
         )
         .join('; ');
       const ctx =
-        `Real Estate Summary (${currency}, Period ${activePeriod}, FX ${fx.toFixed(4)}): Total RE Value ${formatMoney(s.total_real_estate_value_usd, currency, fx)}, ` +
+        `Real Estate Summary (${currency}, Period ${activePeriod}, ${formatFxPairLabel(currency, fx)}): Total RE Value ${formatMoney(s.total_real_estate_value_usd, currency, fx)}, ` +
         `Total Mortgage Debt ${formatMoney(s.total_mortgage_debt_usd, currency, fx)}, Primary Residence Equity ${formatMoney(s.primary_residence_equity_usd, currency, fx)} (excluded from rental NOI), ` +
         `Rental Equity ${formatMoney(s.rental_equity_usd, currency, fx)}, Rental Annual NOI ${formatMoney(s.rental_annual_noi_usd, currency, fx)} (Cap Rate ${fmtPct(s.portfolio_cap_rate_pct)}), ` +
         `Rental Annual Net Cash Flow ${formatMoney(s.rental_annual_net_cashflow_usd, currency, fx)} (ROE ${fmtPct(s.portfolio_roe_pct)}). ` +
@@ -1397,9 +1407,9 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
 
   const annualChartData = portfolioAnnualHistory.map((row) => ({
     year: String(row.year),
-    Rent: currency === 'EUR' ? Math.round(row.gross_rent_usd / fx) : Math.round(row.gross_rent_usd),
-    NOI: currency === 'EUR' ? Math.round(row.noi_usd / fx) : Math.round(row.noi_usd),
-    'Net CF': currency === 'EUR' ? Math.round(row.net_cashflow_usd / fx) : Math.round(row.net_cashflow_usd),
+    Rent: Math.round(convertUsdToDisplay(row.gross_rent_usd, currency, fx)),
+    NOI: Math.round(convertUsdToDisplay(row.noi_usd, currency, fx)),
+    'Net CF': Math.round(convertUsdToDisplay(row.net_cashflow_usd, currency, fx)),
   }));
 
   const renderMortgageTable = (propertyId: string, mortgages: MortgageSummary[], showEscrowCol: boolean) => (
@@ -1830,7 +1840,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
         </div>
 
         <div className="fp-kpi-sub">
-          Display {currency} • Period {activePeriod} • FX {fx.toFixed(4)} USD/EUR (as of{' '}
+          Display {currency} • Period {activePeriod} • {formatFxPairLabel(currency, fx)} (as of{' '}
           {realEstate.fx_as_of || 'latest'}) • {s.primary_residence_count} primary residence
           {s.primary_residence_count === 1 ? '' : 's'} & {s.rental_count} rental propert
           {s.rental_count === 1 ? 'y' : 'ies'}
@@ -2461,7 +2471,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
               <BarChart data={annualChartData}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--fp-border)" />
                 <XAxis dataKey="year" tick={{ fontSize: 11 }} />
-                <YAxis tick={{ fontSize: 11 }} />
+                <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => formatCompactCurrency(Number(v) || 0, currency)} />
                 <Tooltip
                   itemSorter={keepSeriesOrder}
                   formatter={(value: unknown) =>

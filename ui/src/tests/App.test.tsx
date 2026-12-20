@@ -574,8 +574,8 @@ const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
   inputs: {
     retirement_age: 55,
     life_expectancy: 92,
-    annual_spend_usd: 45000,
-    annual_spend_eur: 42000,
+    annual_spend: 90000,
+    annual_spend_currency: 'USD',
     strategy: 'guardrails',
     runs: 2000,
     fx_stress_pct: 0,
@@ -2761,8 +2761,8 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v14 expectations, flags API v13 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(14);
+  it('validates API v15 expectations, flags API v14 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(15);
     expect(REQUIRED_APP_TOOLS).toContain('app_check_plugin_updates');
     expect(REQUIRED_APP_TOOLS).toContain('app_install_plugin_update');
     expect(REQUIRED_APP_TOOLS).toContain('app_list_ingested_documents');
@@ -2795,10 +2795,10 @@ describe('Financial Planner MCP App', () => {
     );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 13, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 14, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v14/i);
+    ).toMatch(/older than this dashboard UI.*requires v15/i);
     expect(
       detectStaleServerPayload(
         {
@@ -3819,5 +3819,112 @@ describe('Financial Planner MCP App', () => {
     const serverBadge = screen.getByTestId('header-version-badge');
     expect(serverBadge).toHaveTextContent('v2.3.4');
     expect(serverBadge).toHaveAttribute('title', 'Financial Planner v2.3.4');
+  });
+
+  it('renders dynamic header currency toggle pills from profile base_currency and secondary_currency (GBP/JPY)', async () => {
+    const callServerTool = vi.fn().mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_get_dashboard_state') {
+        const ccy = (args.currency as string) || 'GBP';
+        return {
+          structuredContent: {
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            active_tab: 'overview',
+            display_currency: ccy,
+            data_mode: 'demo',
+            profile: {
+              base_currency: 'GBP',
+              secondary_currency: 'JPY',
+              tax_residency_pack: 'US_ES',
+              ip_preflight_enabled: true,
+              default_sync_cadence_hours: 24,
+              country_groups: { GLOBAL: { label: 'Global', expected_ip_countries: [] } },
+              swap_pairs: {},
+              planning_assumptions: {
+                birth_date: null,
+                current_age: 40,
+                retirement_age: 55,
+                life_expectancy: 92,
+                annual_spend: 90000,
+                annual_spend_currency: 'GBP',
+                expected_equity_return_real: 0.055,
+                expected_bond_return_real: 0.018,
+                equity_volatility: 0.16,
+                bond_volatility: 0.06,
+                inflation_rate: 0.025,
+                withdrawal_strategy: 'guardrails',
+                social_security_age: 67,
+                social_security_annual_usd: 28000,
+                eu_pension_age: 65,
+                eu_pension_annual_eur: 14000,
+              },
+            },
+            net_worth: {
+              ...SAMPLE_NW,
+              display_currency: ccy,
+              fx_rates_usd: { USD: 1, EUR: 1.1, GBP: 1.28, CHF: 1.13, JPY: 1 / 150 },
+            },
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const bridge = makeBridge({ callServerTool });
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'overview',
+          currency: 'GBP',
+          profile: {
+            base_currency: 'GBP',
+            secondary_currency: 'JPY',
+            tax_residency_pack: 'US_ES',
+            ip_preflight_enabled: true,
+            default_sync_cadence_hours: 24,
+            country_groups: { GLOBAL: { label: 'Global', expected_ip_countries: [] } },
+            swap_pairs: {},
+            planning_assumptions: {
+              birth_date: null,
+              current_age: 40,
+              retirement_age: 55,
+              life_expectancy: 92,
+              annual_spend: 90000,
+              annual_spend_currency: 'GBP',
+              expected_equity_return_real: 0.055,
+              expected_bond_return_real: 0.018,
+              equity_volatility: 0.16,
+              bond_volatility: 0.06,
+              inflation_rate: 0.025,
+              withdrawal_strategy: 'guardrails',
+              social_security_age: 67,
+              social_security_annual_usd: 28000,
+              eu_pension_age: 65,
+              eu_pension_annual_eur: 14000,
+            },
+          },
+          net_worth: {
+            ...SAMPLE_NW,
+            display_currency: 'GBP',
+            fx_rates_usd: { USD: 1, EUR: 1.1, GBP: 1.28, CHF: 1.13, JPY: 1 / 150 },
+          },
+        }}
+      />,
+    );
+
+    const gbpBtn = screen.getByRole('button', { name: 'GBP (£)' });
+    const jpyBtn = screen.getByRole('button', { name: 'JPY (¥)' });
+    expect(gbpBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(jpyBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByRole('button', { name: 'USD ($)' })).not.toBeInTheDocument();
+
+    fireEvent.click(jpyBtn);
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({ currency: 'JPY' }),
+      );
+    });
   });
 });

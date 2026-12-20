@@ -23,7 +23,12 @@ from datetime import date, timedelta
 from typing import Any
 
 from ..db.repository import LedgerRepository
-from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.currency import (
+    DEFAULT_FX_USD_PER_EUR,
+    SUPPORTED_DISPLAY_CURRENCIES,
+    format_fx_pair,
+    resolve_display_currency,
+)
 from ..util.dates import parse_iso_date_lenient as _parse_row_date
 from ..util.dates import parse_iso_date_strict as _parse_strict_iso_date
 from ..util.numbers import validate_int_range
@@ -1243,7 +1248,7 @@ def _fx_rate_between(
     if s == "EUR" and d == "USD":
         return (1.0 / eur_usd) if eur_usd > 0 else None
     rate, as_of = repo.get_latest_fx_rate(d, s)
-    if as_of == "missing" or rate <= 0.0:
+    if as_of in {"missing", "fallback"} or rate <= 0.0:
         return None
     return rate
 
@@ -1662,10 +1667,15 @@ def analyze_spending(
     if run_pipeline:
         apply_categorization_and_dedup(repo, start_date=norm_start, end_date=norm_end)
 
+    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
     fx_rows = repo.list_fx_rates("EUR", "USD")
     fx_dates = [str(r["as_of_date"]) for r in fx_rows]
     fx_vals = [float(r["rate"]) for r in fx_rows]
     latest_fx, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
+    disp_fx_latest = fx_rates_usd.get(display_currency, 1.0)
+    disp_fx_rows = repo.list_fx_rates_to_usd(display_currency) if display_currency not in {"USD", "EUR"} else []
+    disp_fx_dates = [str(r["as_of_date"]) for r in disp_fx_rows]
+    disp_fx_vals = [float(r["rate"]) for r in disp_fx_rows]
 
     primary_accounts = _primary_accounts_map(repo)
     account_labels = _account_labels(repo, primary_accounts)
@@ -1690,24 +1700,37 @@ def analyze_spending(
         msg = f"No cached EUR/USD FX rates found; using fallback rate ({fallback_display:.2f}) until GLOBAL market sync runs."
         warnings.append(msg)
         seen_warnings.add(msg)
+    if display_currency not in {"USD", "EUR"} and fx_as_of_by_ccy.get(display_currency) == "fallback":
+        disp_msg = (
+            f"No cached {display_currency}/USD FX rates found; using fallback rate "
+            f"({format_fx_pair(display_currency, disp_fx_latest)}) until GLOBAL market sync runs."
+        )
+        if disp_msg not in seen_warnings:
+            warnings.append(disp_msg)
+            seen_warnings.add(disp_msg)
 
     total_spend_usd = 0.0
     total_spend_eur = 0.0
+    total_spend_display = 0.0
     total_spend_tx_count = 0
     uncat_spend_usd = 0.0
     uncat_spend_eur = 0.0
+    uncat_spend_display = 0.0
     uncat_tx_count = 0
     uncat_living_spend_ids: set[int] = set()
     total_income_usd = 0.0
     total_income_eur = 0.0
+    total_income_display = 0.0
     internal_transfers_excluded_count = 0
     internal_transfers_excluded_usd = 0.0
     counted_transfer_ids: set[int] = set()
     rental_cashflow_excluded_count = 0
     rental_expenses_excluded_usd = 0.0
     rental_expenses_excluded_eur = 0.0
+    rental_expenses_excluded_display = 0.0
     rental_income_excluded_usd = 0.0
     rental_income_excluded_eur = 0.0
+    rental_income_excluded_display = 0.0
 
     by_category_agg: dict[str, dict[str, Any]] = {}
     by_currency_agg: dict[str, dict[str, float]] = {}
@@ -1743,6 +1766,15 @@ def analyze_spending(
             seen_warnings=seen_warnings,
         )
         booking_date = str(tx.get("booking_date") or "")[:10]
+        if display_currency == "USD":
+            amt_disp = amt_usd
+        elif display_currency == "EUR":
+            amt_disp = amt_eur
+        elif ccy == display_currency:
+            amt_disp = amt_local
+        else:
+            hist_disp_fx = _lookup_nearest_fx(disp_fx_dates, disp_fx_vals, booking_date, disp_fx_latest)
+            amt_disp = amt_usd / hist_disp_fx if hist_disp_fx > 0.0 else amt_usd
         b_dt = _parse_row_date(booking_date)
 
         is_banking_acct = acc_type in BANKING_ACCOUNT_TYPES
@@ -1777,6 +1809,7 @@ def analyze_spending(
                 "currency": ccy,
                 "amount_usd": round(amt_usd, 2),
                 "amount_eur": round(amt_eur, 2),
+                "amount_display": round(amt_disp, 2),
                 "is_internal_transfer": is_internal,
                 "transfer_pair_tx_id": int(tx["transfer_pair_tx_id"]) if tx.get("transfer_pair_tx_id") is not None else None,
                 "is_recurring": is_recurring,
@@ -1807,9 +1840,11 @@ def analyze_spending(
             if tx_type == "property_expense" and amt_local < 0.0:
                 rental_expenses_excluded_usd += abs(amt_usd)
                 rental_expenses_excluded_eur += abs(amt_eur)
+                rental_expenses_excluded_display += abs(amt_disp)
             elif tx_type == "rent" and amt_local > 0.0:
                 rental_income_excluded_usd += amt_usd
                 rental_income_excluded_eur += amt_eur
+                rental_income_excluded_display += amt_disp
             continue
 
         if b_dt is not None:
@@ -1818,7 +1853,14 @@ def analyze_spending(
         month_key = booking_date[:7]
         m_entry = monthly_agg.setdefault(
             month_key,
-            {"spend_usd": 0.0, "income_usd": 0.0, "spend_eur": 0.0, "income_eur": 0.0},
+            {
+                "spend_usd": 0.0,
+                "income_usd": 0.0,
+                "spend_eur": 0.0,
+                "income_eur": 0.0,
+                "spend_display": 0.0,
+                "income_display": 0.0,
+            },
         )
 
         is_spend = (tx_type in {"spend", "fee", "tax", "property_expense"} and amt_local < 0.0) or (
@@ -1831,16 +1873,20 @@ def analyze_spending(
         if is_spend:
             spend_usd = abs(amt_usd)
             spend_eur = abs(amt_eur)
+            spend_disp = abs(amt_disp)
             total_spend_usd += spend_usd
             total_spend_eur += spend_eur
+            total_spend_display += spend_disp
             total_spend_tx_count += 1
             m_entry["spend_usd"] += spend_usd
             m_entry["spend_eur"] += spend_eur
+            m_entry["spend_display"] += spend_disp
 
             cat = effective_cat
-            c_entry = by_category_agg.setdefault(cat, {"usd": 0.0, "eur": 0.0, "count": 0})
+            c_entry = by_category_agg.setdefault(cat, {"usd": 0.0, "eur": 0.0, "display": 0.0, "count": 0})
             c_entry["usd"] += spend_usd
             c_entry["eur"] += spend_eur
+            c_entry["display"] += spend_disp
             c_entry["count"] += 1
 
             ccy_entry = by_currency_agg.setdefault(ccy, {"local": 0.0, "usd": 0.0})
@@ -1850,6 +1896,7 @@ def analyze_spending(
             if cat.lower() == "uncategorized":
                 uncat_spend_usd += spend_usd
                 uncat_spend_eur += spend_eur
+                uncat_spend_display += spend_disp
                 uncat_tx_count += 1
                 uncat_living_spend_ids.add(int(tx["id"]))
                 g_key, g_display, g_clean = _normalize_triage_merchant(merchant_str, desc_str)
@@ -1861,6 +1908,7 @@ def analyze_spending(
                         "clean_phrase": g_clean,
                         "total_usd": 0.0,
                         "total_eur": 0.0,
+                        "total_display": 0.0,
                         "items": [],
                         "currencies": set(),
                         "accounts": set(),
@@ -1872,6 +1920,7 @@ def analyze_spending(
                 connection = connection_names.get(inst_id, inst_id)
                 g_entry["total_usd"] += spend_usd
                 g_entry["total_eur"] += spend_eur
+                g_entry["total_display"] += spend_disp
                 g_entry["currencies"].add(ccy)
                 g_entry["accounts"].add(acc_label)
                 g_entry["connections"].add(connection)
@@ -1899,8 +1948,10 @@ def analyze_spending(
         elif is_income:
             total_income_usd += amt_usd
             total_income_eur += amt_eur
+            total_income_display += amt_disp
             m_entry["income_usd"] += amt_usd
             m_entry["income_eur"] += amt_eur
+            m_entry["income_display"] += amt_disp
 
     # Resolve effective window guaranteeing start_date <= end_date even on empty one-sided ranges
     eff_start_dt = start_dt or (min(effective_dates) if effective_dates else (end_dt or date.today()))
@@ -1914,10 +1965,13 @@ def analyze_spending(
 
     monthly_burn_usd = total_spend_usd / months_covered
     monthly_burn_eur = total_spend_eur / months_covered
+    monthly_burn_display = total_spend_display / months_covered
     monthly_income_usd = total_income_usd / months_covered
     monthly_income_eur = total_income_eur / months_covered
+    monthly_income_display = total_income_display / months_covered
     net_savings_usd = total_income_usd - total_spend_usd
     net_savings_eur = total_income_eur - total_spend_eur
+    net_savings_display = total_income_display - total_spend_display
     savings_rate_pct = (
         ((total_income_usd - total_spend_usd) / total_income_usd * 100.0)
         if total_income_usd > 0.0
@@ -1929,8 +1983,10 @@ def analyze_spending(
             "category": cat,
             "total_usd": round(vals["usd"], 2),
             "total_eur": round(vals["eur"], 2),
+            "total_display": round(vals["display"], 2),
             "monthly_avg_usd": round(vals["usd"] / months_covered, 2),
             "monthly_avg_eur": round(vals["eur"] / months_covered, 2),
+            "monthly_avg_display": round(vals["display"] / months_covered, 2),
             "share_pct": round((vals["usd"] / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0, 2),
             "tx_count": int(vals["count"]),
         }
@@ -1955,6 +2011,8 @@ def analyze_spending(
             "net_usd": round(vals["income_usd"] - vals["spend_usd"], 2),
             "spend_eur": round(vals["spend_eur"], 2),
             "income_eur": round(vals["income_eur"], 2),
+            "spend_display": round(vals["spend_display"], 2),
+            "income_display": round(vals["income_display"], 2),
         }
         for month_str, vals in sorted(monthly_agg.items())
     ]
@@ -2006,6 +2064,7 @@ def analyze_spending(
                 "tx_ids_truncated": len(all_tx_ids) > MAX_GROUP_TX_IDS,
                 "total_usd": round(g["total_usd"], 2),
                 "total_eur": round(g["total_eur"], 2),
+                "total_display": round(g["total_display"], 2),
                 "share_of_uncategorized_pct": round(
                     (g["total_usd"] / uncat_spend_usd * 100.0) if uncat_spend_usd > 0.0 else 0.0,
                     2,
@@ -2022,6 +2081,7 @@ def analyze_spending(
     uncategorized_summary = {
         "total_usd": round(uncat_spend_usd, 2),
         "total_eur": round(uncat_spend_eur, 2),
+        "total_display": round(uncat_spend_display, 2),
         "share_pct": round((uncat_spend_usd / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0, 2),
         "tx_count": uncat_tx_count,
         "group_count": len(uncat_groups_all),
@@ -2117,28 +2177,36 @@ def analyze_spending(
         "months_covered": months_covered,
         "display_currency": display_currency,
         "fx_usd_per_eur": round(latest_fx, 6),
-        "fx_as_of": fx_as_of,
+        "fx_rates_usd": fx_rates_usd,
+        "fx_as_of": fx_as_of if display_currency == "USD" else fx_as_of_by_ccy.get(display_currency, fx_as_of),
         "include_pending": bool(include_pending),
         "active_category_filter": clean_category_filter,
         "summary": {
             "total_spend_usd": round(total_spend_usd, 2),
             "total_spend_eur": round(total_spend_eur, 2),
+            "total_spend_display": round(total_spend_display, 2),
             "total_income_usd": round(total_income_usd, 2),
             "total_income_eur": round(total_income_eur, 2),
+            "total_income_display": round(total_income_display, 2),
             "net_savings_usd": round(net_savings_usd, 2),
             "net_savings_eur": round(net_savings_eur, 2),
+            "net_savings_display": round(net_savings_display, 2),
             "monthly_burn_usd": round(monthly_burn_usd, 2),
             "monthly_burn_eur": round(monthly_burn_eur, 2),
+            "monthly_burn_display": round(monthly_burn_display, 2),
             "monthly_income_usd": round(monthly_income_usd, 2),
             "monthly_income_eur": round(monthly_income_eur, 2),
+            "monthly_income_display": round(monthly_income_display, 2),
             "savings_rate_pct": round(savings_rate_pct, 2) if savings_rate_pct is not None else None,
             "internal_transfers_excluded_count": internal_transfers_excluded_count,
             "internal_transfers_excluded_usd": round(internal_transfers_excluded_usd, 2),
             "rental_cashflow_excluded_count": rental_cashflow_excluded_count,
             "rental_expenses_excluded_usd": round(rental_expenses_excluded_usd, 2),
             "rental_expenses_excluded_eur": round(rental_expenses_excluded_eur, 2),
+            "rental_expenses_excluded_display": round(rental_expenses_excluded_display, 2),
             "rental_income_excluded_usd": round(rental_income_excluded_usd, 2),
             "rental_income_excluded_eur": round(rental_income_excluded_eur, 2),
+            "rental_income_excluded_display": round(rental_income_excluded_display, 2),
             "recurring_monthly_usd": round(recurring_monthly_usd, 2),
         },
         "by_category": by_category,
