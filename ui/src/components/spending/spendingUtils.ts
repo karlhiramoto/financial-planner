@@ -50,7 +50,7 @@ export function inferTransferTxType(category: string): '' | 'transfer' | 'fx_con
   return '';
 }
 
-export function escapeRegexLiteral(raw: string): string {
+function escapeRegexLiteral(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 

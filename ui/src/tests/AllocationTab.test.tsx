@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AllocationTab,
@@ -1013,5 +1013,90 @@ describe('AllocationTab', () => {
     expect(formatAllocationTooltipValue(15.25)).toBe('15.3%');
     expect(formatAllocationTooltipValue(null)).toBe('Unset');
     expect(formatAllocationTooltipValue(undefined)).toBe('Unset');
+  });
+
+  it('capability-gates Discuss Plan in Chat, locks synchronous double-clicks, and renders dismissible chat errors', async () => {
+    const plan = SAMPLE_PLAN;
+
+    // 1. canMessage=false hides the Discuss button
+    const hiddenView = render(
+      <AllocationTab
+        rebalancing={plan}
+        currency="USD"
+        bridge={makeBridge({ canMessage: false })}
+        canEdit={true}
+        onRecalculate={vi.fn(async () => {})}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /Discuss Plan in Chat/i })).toBeNull();
+    hiddenView.unmount();
+
+    // 2. Clicking Discuss locks button (disabled + aria-busy) and drops synchronous duplicate clicks
+    let resolveCtx!: () => void;
+    let resolveSend!: () => void;
+    const updateModelContext = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((res) => {
+          resolveCtx = res;
+        }),
+    );
+    const sendMessage = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((res) => {
+          resolveSend = res;
+        }),
+    );
+    const activeView = render(
+      <AllocationTab
+        rebalancing={plan}
+        currency="USD"
+        bridge={makeBridge({ canMessage: true, canUpdateContext: true, updateModelContext, sendMessage })}
+        canEdit={true}
+        onRecalculate={vi.fn(async () => {})}
+      />,
+    );
+
+    const discussBtn = screen.getByRole('button', { name: /Discuss Plan in Chat/i });
+    act(() => {
+      fireEvent.click(discussBtn);
+      fireEvent.click(discussBtn);
+    });
+    await waitFor(() => {
+      const busyBtn = screen.getByRole('button', { name: /Opening Chat/i });
+      expect(busyBtn).toBeDisabled();
+      expect(busyBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(updateModelContext).toHaveBeenCalledTimes(1);
+
+    resolveCtx();
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    resolveSend();
+    await waitFor(() => {
+      const readyBtn = screen.getByRole('button', { name: /Discuss Plan in Chat/i });
+      expect(readyBtn).not.toBeDisabled();
+      expect(readyBtn).toHaveAttribute('aria-busy', 'false');
+    });
+    activeView.unmount();
+
+    // 3. Rejection renders FeedbackBanner role="alert" and Dismiss chat error clears it
+    render(
+      <AllocationTab
+        rebalancing={plan}
+        currency="USD"
+        bridge={makeBridge({
+          canMessage: true,
+          canUpdateContext: false,
+          sendMessage: vi.fn().mockRejectedValue(new Error('Chat bridge disconnected')),
+        })}
+        canEdit={true}
+        onRecalculate={vi.fn(async () => {})}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Plan in Chat/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Chat bridge disconnected');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss chat error' }));
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

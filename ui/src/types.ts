@@ -899,7 +899,7 @@ export type {
 export type {
   SpendingAnalysisReport,
   SpendingTabFilters,
-} from './components/SpendingTab';
+} from './components/spending/types';
 
 export type {
   BankReconciliationSummary,
@@ -910,7 +910,7 @@ export type {
   PropertyLedgerEntryItem,
   PropertyPortalItem,
   RealEstateSummaryReport,
-} from './components/RealEstateTab';
+} from './components/realEstate/types';
 
 export type {
   AccumulationPlanReport,

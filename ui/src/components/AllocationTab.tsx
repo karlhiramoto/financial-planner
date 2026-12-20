@@ -29,6 +29,7 @@ import {
   formatMoney,
 } from '../types';
 import { CONTROL_CHAR_RE, errMsg, resolveFxRates } from '../lib/format';
+import { useMountedRef } from '../hooks/useAsyncLifecycle';
 import { useChatHandoff } from '../hooks/useChatHandoff';
 import { FeedbackBanner } from './common/FeedbackBanner';
 import {
@@ -159,7 +160,7 @@ export const AllocationTab: React.FC<Props> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const { busyChat, chatError, clearChatError, handoffToChat } = useChatHandoff(bridge);
 
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const rowIdSeqRef = useRef(1);
   const busyReclassifyRef = useRef(false);
   const busySaveTargetsRef = useRef(false);
@@ -171,13 +172,6 @@ export const AllocationTab: React.FC<Props> = ({
   const busyManager = busyManagerCount > 0;
 
   const nextRowId = () => `target-row-${rowIdSeqRef.current++}`;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     const target = pendingFocusPanelRef.current;

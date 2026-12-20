@@ -12,7 +12,7 @@ import {
   formatSignedCurrency,
 } from '../../types';
 
-export const ACCOUNT_TYPE_LABELS: Record<string, string> = Object.fromEntries(
+const ACCOUNT_TYPE_LABELS: Record<string, string> = Object.fromEntries(
   ACCOUNT_TYPE_OPTIONS.map((opt) => [opt.value, opt.label]),
 );
 
@@ -20,7 +20,7 @@ export const DEFAULT_BUCKET_BY_TYPE: Record<string, TaxBucket> = Object.fromEntr
   ACCOUNT_TYPE_OPTIONS.map((opt) => [opt.value, opt.defaultBucket]),
 );
 
-export const TAX_BUCKET_LABELS: Record<string, string> = Object.fromEntries(
+const TAX_BUCKET_LABELS: Record<string, string> = Object.fromEntries(
   TAX_BUCKET_OPTIONS.map((opt) => [opt.value, opt.label]),
 );
 
