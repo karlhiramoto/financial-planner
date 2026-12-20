@@ -1036,6 +1036,56 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       await expect(stressCard.locator('tbody')).toContainText(yr);
     }
 
+    // Yearly Drawdown & Tax Schedule table at bottom renders all 10 ordered columns, yearly rows, and totals footer
+    const yearlyCard = panel.getByTestId('drawdown-yearly-card');
+    await expect(yearlyCard).toBeVisible();
+    const yearlyTable = yearlyCard.getByTestId('drawdown-yearly-table');
+    await expect(yearlyTable.locator('thead th')).toHaveText([
+      'Year',
+      'Total Withdraw',
+      'Taxable Brokerage',
+      'Cash',
+      'Private Pensions',
+      'Govt Pension',
+      'Rental Properties',
+      'Other Investments',
+      'Est. Cap Gains Tax',
+      'Est. Income Tax',
+    ]);
+    expect(await yearlyTable.locator('tbody tr').count()).toBeGreaterThanOrEqual(30);
+    await expect(yearlyTable.locator('tfoot tr')).toContainText('Total (');
+    const footerBefore = await yearlyTable.locator('tfoot tr').innerText();
+
+    // Edit Rental & Tax Assumptions from table opens Settings -> Planning, stays on Drawdown, & visibly recalculates totals
+    await yearlyCard.getByTestId('drawdown-table-edit-assumptions-btn').click();
+    const settingsDialog = frame.getByRole('dialog', { name: /Settings & Assumptions/i });
+    await expect(settingsDialog).toBeVisible();
+    await settingsDialog.getByLabel(/Rental Vacancy Rate/i).fill('15');
+    await settingsDialog.getByLabel(/Maintenance & Repairs/i).fill('15');
+    await settingsDialog.getByLabel(/Estimated Income Tax Rate/i).fill('30');
+    await clearEvents();
+    await settingsDialog.getByRole('button', { name: /Save Planning Assumptions/i }).click();
+    await expect(settingsDialog.getByTestId('settings-saved')).toBeVisible();
+    await expect
+      .poll(async () =>
+        (await getState()).toolCalls.some(
+          (c) =>
+            c.name === 'app_save_profile_settings' &&
+            c.arguments?.section === 'planning_assumptions',
+        ),
+      )
+      .toBe(true);
+    await settingsDialog.getByRole('button', { name: /Close settings/i }).click();
+    await expect(settingsDialog).toBeHidden();
+    await expect(panel.getByRole('button', { name: /Retirement Drawdown/i })).toHaveAttribute('aria-pressed', 'true');
+    await expect(yearlyCard.getByTestId('drawdown-assumptions-summary')).toContainText('Rental Vac 15%');
+    await expect(yearlyCard.getByTestId('drawdown-assumptions-summary')).toContainText('Maint 15%');
+    await expect(yearlyCard.getByTestId('drawdown-assumptions-summary')).toContainText('Income Tax 30%');
+    await expect
+      .poll(async () => yearlyTable.locator('tfoot tr').innerText())
+      .not.toBe(footerBefore);
+    await assertTabHealthy(frame, 'planning');
+
     // Recalculate Drawdown with vpw, -10 FX stress, 500 runs
     await frame.locator('#fp-plan-strategy').selectOption('vpw');
     await expect(strategyExplainer).toContainText('Annual Spend is not used by VPW');

@@ -19,6 +19,7 @@ from datetime import date
 from typing import Any
 
 from ..db.repository import LedgerRepository
+from ..profile import PlanningAssumptions
 from ..util.currency import (
     DEFAULT_FX_USD_PER_EUR,
     SUPPORTED_DISPLAY_CURRENCIES,
@@ -1873,3 +1874,165 @@ def get_real_estate_summary(
         "warnings": warnings,
         "advisory_disclaimer": ADVISORY_DISCLAIMER,
     }
+
+
+def _clean_zero_re(val: float) -> float:
+    r = round(float(val), 2)
+    return 0.0 if abs(r) < 1e-12 else r
+
+
+def project_stabilized_rental_cashflows(
+    re_data: dict[str, Any],
+    pa: PlanningAssumptions,
+    *,
+    years: list[int],
+    base_year: int,
+    fx_scale: float = 1.0,
+) -> tuple[list[float], list[dict[str, Any]], dict[int, str]]:
+    """Project stabilized annual net rental cash flow across `years` using planning assumptions.
+
+    Replaces TTM observed vacancy, repairs, and CapEx with the configured long-run percentages of gross
+    rent (zero double-counting), preserves structural OpEx (taxes/insurance, HOA, utilities) and observed
+    PM management fee rate (using `rental_management_fee_pct` fallback only when no PM fee is observed),
+    applies `rental_real_growth_rate`, and drops active mortgage P&I in each mortgage's exact payoff year.
+    Primary residences are strictly excluded from rental cash flow while still emitting payoff events/notes.
+    """
+    vacancy_rate = float(pa.rental_vacancy_rate)
+    maint_pct = float(pa.rental_maintenance_pct)
+    capex_pct = float(pa.rental_capex_pct)
+    mgmt_fallback_pct = float(pa.rental_management_fee_pct)
+    real_growth = float(pa.rental_real_growth_rate)
+
+    rental_net_by_year = [0.0 for _ in years]
+    mortgage_payoff_events: list[dict[str, Any]] = []
+    payoff_notes_by_year: dict[int, str] = {}
+
+    for prop in re_data.get("rentals") or []:
+        p_ccy = str(prop.get("currency") or "USD").upper()
+        ccy_factor = fx_scale if p_ccy != "USD" else 1.0
+        raw_gross_rent = max(0.0, float(prop.get("annual_gross_rent_usd") or 0.0))
+        gross_rent_base = raw_gross_rent * ccy_factor
+        eb = prop.get("expense_breakdown")
+        has_breakdown = isinstance(eb, dict) and bool(eb)
+
+        if has_breakdown:
+            raw_obs_vac = max(0.0, float(eb.get("vacancy_loss_usd") or 0.0))
+            raw_obs_mgmt = max(0.0, float(eb.get("management_fee_usd") or 0.0))
+            obs_tax_ins = max(0.0, float(eb.get("taxes_insurance_usd") or 0.0)) * ccy_factor
+            obs_hoa = max(0.0, float(eb.get("hoa_usd") or 0.0)) * ccy_factor
+            obs_util = max(0.0, float(eb.get("utilities_other_usd") or 0.0)) * ccy_factor
+            raw_debt_pi = eb.get("debt_service_pi_usd")
+            if raw_debt_pi is None:
+                raw_debt_pi = prop.get("annual_debt_service_usd") or 0.0
+            obs_debt_pi = max(0.0, float(raw_debt_pi)) * ccy_factor
+            structural_opex = obs_tax_ins + obs_hoa + obs_util
+            # Compute observed PM fee rate from unscaled USD values so it is invariant to FX stress
+            if raw_obs_mgmt > 0.01 and raw_gross_rent > 0.01:
+                raw_obs_egi = max(1.0, raw_gross_rent - raw_obs_vac)
+                eff_mgmt_rate = min(0.50, raw_obs_mgmt / raw_obs_egi)
+            else:
+                eff_mgmt_rate = mgmt_fallback_pct
+        else:
+            obs_debt_pi = 0.0
+            base_net_fallback = float(prop.get("annual_net_cashflow_usd") or 0.0) * ccy_factor
+            structural_opex = 0.0
+            eff_mgmt_rate = mgmt_fallback_pct
+
+        mortgages_list = prop.get("mortgages") or []
+        has_active_mortgage = False
+        active_scheduled_debt_pi = 0.0
+        prop_stepups: list[tuple[int, float]] = []
+        for m in mortgages_list:
+            if float(m.get("principal_balance_usd") or 0.0) <= 0.01 or m.get("months_remaining") == 0:
+                continue
+            has_active_mortgage = True
+            m_ccy = str(m.get("currency") or p_ccy).upper()
+            m_factor = fx_scale if m_ccy != "USD" else 1.0
+            stepup_usd = 12.0 * max(0.0, float(m.get("monthly_pi_usd") or 0.0)) * m_factor
+            active_scheduled_debt_pi += stepup_usd
+            if m.get("amortizing") is False:
+                continue
+            payoff_str = m.get("projected_payoff_date") or m.get("maturity_date")
+            if not payoff_str:
+                continue
+            try:
+                payoff_yr = int(str(payoff_str)[:4])
+            except ValueError:
+                continue
+            if stepup_usd <= 0.0:
+                continue
+            mortgage_payoff_events.append(
+                {
+                    "property_name": str(prop["name"]),
+                    "property_role": str(prop["property_role"]),
+                    "payoff_year": payoff_yr,
+                    "annual_cashflow_stepup_usd": _clean_zero_re(stepup_usd),
+                }
+            )
+            prop_stepups.append((payoff_yr, stepup_usd))
+            note = f"{prop['name']} mortgage paid off (+${stepup_usd:,.0f}/yr rental cash flow)"
+            payoff_notes_by_year[payoff_yr] = (
+                f"{payoff_notes_by_year[payoff_yr]}; {note}" if payoff_yr in payoff_notes_by_year else note
+            )
+
+        if mortgages_list:
+            if not has_active_mortgage:
+                base_debt_pi = 0.0
+            elif active_scheduled_debt_pi > 0.01:
+                base_debt_pi = active_scheduled_debt_pi
+            else:
+                base_debt_pi = obs_debt_pi
+        else:
+            base_debt_pi = obs_debt_pi
+
+        for idx, yr in enumerate(years):
+            paid_off = sum(amt for p_yr, amt in prop_stepups if p_yr <= yr)
+            if has_breakdown:
+                delta_yr = max(0, yr - base_year)
+                rent_growth = (1.0 + real_growth) ** delta_yr
+                proj_gross = gross_rent_base * rent_growth
+                proj_vac = proj_gross * vacancy_rate
+                proj_egi = proj_gross - proj_vac
+                proj_mgmt = proj_egi * eff_mgmt_rate
+                proj_maint = proj_gross * maint_pct
+                proj_capex = proj_gross * capex_pct
+                proj_debt = max(0.0, base_debt_pi - paid_off)
+                prop_net_y = proj_egi - proj_mgmt - proj_maint - proj_capex - structural_opex - proj_debt
+            else:
+                prop_net_y = base_net_fallback + paid_off
+            rental_net_by_year[idx] += prop_net_y
+
+    for prop in re_data.get("primary_residences") or []:
+        p_ccy = str(prop.get("currency") or "USD").upper()
+        for m in prop.get("mortgages") or []:
+            if float(m.get("principal_balance_usd") or 0.0) <= 0.01:
+                continue
+            if m.get("months_remaining") == 0 or m.get("amortizing") is False:
+                continue
+            payoff_str = m.get("projected_payoff_date") or m.get("maturity_date")
+            if not payoff_str:
+                continue
+            try:
+                payoff_yr = int(str(payoff_str)[:4])
+            except ValueError:
+                continue
+            m_ccy = str(m.get("currency") or p_ccy).upper()
+            m_factor = fx_scale if m_ccy != "USD" else 1.0
+            stepup_usd = 12.0 * float(m.get("monthly_pi_usd") or 0.0) * m_factor
+            if stepup_usd <= 0.0:
+                continue
+            mortgage_payoff_events.append(
+                {
+                    "property_name": str(prop["name"]),
+                    "property_role": "primary_residence",
+                    "payoff_year": payoff_yr,
+                    "annual_cashflow_stepup_usd": _clean_zero_re(stepup_usd),
+                }
+            )
+            note = f"{prop['name']} primary mortgage paid off (-${stepup_usd:,.0f}/yr housing debt service)"
+            payoff_notes_by_year[payoff_yr] = (
+                f"{payoff_notes_by_year[payoff_yr]}; {note}" if payoff_yr in payoff_notes_by_year else note
+            )
+
+    mortgage_payoff_events.sort(key=lambda e: (e["payoff_year"], e["property_name"]))
+    return rental_net_by_year, mortgage_payoff_events, payoff_notes_by_year

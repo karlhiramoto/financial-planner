@@ -20,11 +20,14 @@ from ..util.currency import format_fx_fallback_warning, resolve_display_currency
 from ..util.numbers import validate_finite as _validate_finite
 from ..util.numbers import validate_int_range as _validate_int
 from .net_worth import compute_net_worth_summary
-from .real_estate import compute_amortization_schedule, get_real_estate_summary
+from .real_estate import (
+    compute_amortization_schedule,
+    get_real_estate_summary,
+    project_stabilized_rental_cashflows,
+)
 from ._valuation import holding_value_usd, is_single_stock_holding
 
 TAX_ADVANTAGED_MONTHLY_CAP_USD = 2500.0  # ~$30k/yr combined 401(k) + IRA guideline
-LTCG_TAX_RATE = 0.15
 
 ADVISORY_DISCLAIMER = (
     "Working-years accumulation, mortgage-vs-invest comparisons, RSU diversification tranches, and FI "
@@ -108,7 +111,15 @@ def simulate_working_years_plan(
     ef_target_usd = (annual_spend_usd / 12.0) * ef_months
     ef_gap_usd = max(0.0, ef_target_usd - ef_current_usd)
 
-    rental_offset_annual_usd = float(re_data["summary"]["rental_annual_net_cashflow_usd"])
+    stabilized_rentals, _, _ = project_stabilized_rental_cashflows(
+        re_data,
+        pa,
+        years=[base_year],
+        base_year=base_year,
+        fx_scale=1.0,
+    )
+    rental_offset_annual_usd = float(stabilized_rentals[0]) if stabilized_rentals else 0.0
+    ltcg_rate = float(pa.capital_gains_tax_rate)
     net_portfolio_spend_usd = max(0.0, annual_spend_usd - rental_offset_annual_usd)
     fi_target_usd = net_portfolio_spend_usd / (swr / 100.0)
 
@@ -252,15 +263,15 @@ def simulate_working_years_plan(
             basis_b += contrib_b
 
         interest_saved_usd = max(0.0, (tot_int_a_local - tot_int_b_local) * ccy_usd_rate)
-        port_a_after_tax = port_a - max(0.0, port_a - basis_a) * LTCG_TAX_RATE
-        port_b_after_tax = port_b - max(0.0, port_b - basis_b) * LTCG_TAX_RATE
+        port_a_after_tax = port_a - max(0.0, port_a - basis_a) * ltcg_rate
+        port_b_after_tax = port_b - max(0.0, port_b - basis_b) * ltcg_rate
         nw_a = port_a_after_tax - bal_a * ccy_usd_rate
         nw_b = port_b_after_tax - bal_b * ccy_usd_rate
         net_invest_adv = nw_a - nw_b
         proj_invest_val = _compound_monthly_contributions(extra_mtg, expected_nominal_return, horizon_months)
 
         if extra_mtg <= 0.0:
-            after_tax_exp_pct = expected_nominal_return * (1.0 - LTCG_TAX_RATE) * 100.0
+            after_tax_exp_pct = expected_nominal_return * (1.0 - ltcg_rate) * 100.0
             rec_msg = (
                 f"Expected after-tax return (~{after_tax_exp_pct:.1f}% nominal) vs. highest mortgage APR ({top_apr:.2f}%): "
                 + ("investing favors long-term wealth." if after_tax_exp_pct >= top_apr else "paying down mortgage offers strong guaranteed yield.")
@@ -340,7 +351,7 @@ def simulate_working_years_plan(
             for idx in range(n_tranches):
                 rem_stock = max(0.0, rem_stock - annual_sell)
                 est_gain = annual_sell * taxable_share * gain_ratio
-                est_tax = est_gain * LTCG_TAX_RATE
+                est_tax = est_gain * ltcg_rate
                 post_weight = (rem_stock / current_investable_usd * 100.0) if current_investable_usd > 0.0 else 0.0
                 tranches.append(
                     {
