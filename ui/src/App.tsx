@@ -1635,7 +1635,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const pluginUpdateBadgeLabel = pendingRestartVersion
     ? `Plugin v${pendingRestartVersion} installed; restart required`
     : latestVersion
-      ? `Plugin update v${latestVersion} available`
+      ? `Plugin update available (v${latestVersion})`
       : 'Plugin update available';
   const displayVersion = normalizeVersionLabel(
     effectivePluginUpdate?.running_version?.trim() ||
@@ -1718,7 +1718,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               {pendingRestartVersion
                 ? `Restart for v${pendingRestartVersion}`
                 : latestVersion
-                  ? `v${latestVersion} available`
+                  ? `Update available (v${latestVersion})`
                   : 'Update available'}
             </button>
           )}
