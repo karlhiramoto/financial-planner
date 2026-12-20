@@ -211,6 +211,14 @@ export interface PlanningTabProps {
 const DEFAULT_DISCLAIMER =
   'Planning simulations and Monte Carlo projections are deterministic educational models based on historical/parametric assumptions — not guaranteed future outcomes or licensed financial advice.';
 
+export function parseOptionalFiniteNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return parsed === 0 ? 0 : parsed;
+}
+
 function parseStrictNumber(
   raw: string,
   label: string,
@@ -278,6 +286,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   const busyChatRef = useRef(false);
   const openLinkSeqRef = useRef(0);
   const spendSyncSeqRef = useRef(0);
+  const drawdownFormSeqRef = useRef(0);
   const [activeMode, setActiveMode] = useState<'accumulation' | 'drawdown'>(filters.mode);
   const [explainerLinkError, setExplainerLinkError] = useState<string | null>(null);
 
@@ -317,6 +326,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     setAnnualSpendCurrency(filters.annual_spend_currency);
     setStrategy(filters.strategy);
     spendSyncSeqRef.current += 1;
+    drawdownFormSeqRef.current += 1;
     openLinkSeqRef.current += 1;
     setActionError(null);
     setExplainerLinkError(null);
@@ -359,13 +369,25 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       ? drawdown.safe_withdrawal_guide.spend_currency
       : filters.annual_spend_currency;
 
-  const areNonSpendDrawdownInputsModified = (): boolean =>
-    retirementAge.trim() !== String(filters.retirement_age) ||
-    lifeExpectancy.trim() !== String(filters.life_expectancy) ||
-    annualSpendCurrency !== filters.annual_spend_currency ||
-    strategy !== filters.strategy ||
-    runs.trim() !== String(filters.runs) ||
-    fxStressPct.trim() !== String(filters.fx_stress_pct);
+  const areNonSpendDrawdownInputsModified = (): boolean => {
+    const parsedRetAge = parseOptionalFiniteNumber(retirementAge);
+    const parsedLifeExp = parseOptionalFiniteNumber(lifeExpectancy);
+    const parsedRuns = parseOptionalFiniteNumber(runs);
+    const parsedFxStress = parseOptionalFiniteNumber(fxStressPct);
+
+    return (
+      parsedRetAge === null ||
+      parsedRetAge !== filters.retirement_age ||
+      parsedLifeExp === null ||
+      parsedLifeExp !== filters.life_expectancy ||
+      annualSpendCurrency !== filters.annual_spend_currency ||
+      strategy !== filters.strategy ||
+      parsedRuns === null ||
+      parsedRuns !== filters.runs ||
+      parsedFxStress === null ||
+      parsedFxStress !== filters.fx_stress_pct
+    );
+  };
 
   const isRenderedDrawdownMismatched = (): boolean => {
     const ddInputs = drawdown?.inputs;
@@ -384,13 +406,19 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
         ? ddInputs.fx_stress_pct
         : null;
 
+    const parsedRetAge = parseOptionalFiniteNumber(retirementAge);
+    const parsedLifeExp = parseOptionalFiniteNumber(lifeExpectancy);
+    const parsedRuns = parseOptionalFiniteNumber(runs);
+    const parsedFxStress = parseOptionalFiniteNumber(fxStressPct);
+
     return (
-      (ddRetAge !== null && retirementAge.trim() !== String(ddRetAge)) ||
-      (ddLifeExp !== null && lifeExpectancy.trim() !== String(ddLifeExp)) ||
+      (ddRetAge !== null && (parsedRetAge === null || parsedRetAge !== ddRetAge)) ||
+      (ddLifeExp !== null && (parsedLifeExp === null || parsedLifeExp !== ddLifeExp)) ||
       annualSpendCurrency !== renderedSwrGuideCurrency ||
       strategy !== renderedDrawdownStrategy ||
-      (ddRuns !== null && runs.trim() !== String(ddRuns)) ||
-      (ddFxStress !== null && fxStressPct.trim() !== String(ddFxStress))
+      (ddRuns !== null && (parsedRuns === null || parsedRuns !== ddRuns)) ||
+      (ddFxStress !== null &&
+        (parsedFxStress === null || Math.abs(parsedFxStress - ddFxStress) > 0.005 + 1e-9))
     );
   };
 
@@ -462,6 +490,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       return null;
     }
 
+    const roundedFxStress = Math.round(fxStressRes.value * 100) / 100;
+
     return {
       ...filters,
       mode: 'drawdown',
@@ -471,7 +501,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       annual_spend_currency: annualSpendCurrency,
       strategy,
       runs: Math.round(runsRes.value),
-      fx_stress_pct: fxStressRes.value,
+      fx_stress_pct: roundedFxStress === 0 ? 0 : roundedFxStress,
     };
   };
 
@@ -482,10 +512,22 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     setExplainerLinkError(null);
     const next = buildNextFilters(modeOverride);
     if (!next) return;
+    const startDrawdownFormSeq = ++drawdownFormSeqRef.current;
     busyRef.current = true;
     setBusy(true);
     try {
-      await onRecalculate(next);
+      const applied = await onRecalculate(next);
+      if (
+        modeOverride === 'drawdown' &&
+        applied !== false &&
+        mountedRef.current &&
+        drawdownFormSeqRef.current === startDrawdownFormSeq
+      ) {
+        setRetirementAge(String(next.retirement_age));
+        setLifeExpectancy(String(next.life_expectancy));
+        setRuns(String(next.runs));
+        setFxStressPct(String(next.fx_stress_pct));
+      }
     } catch (err) {
       if (mountedRef.current) {
         setActionError(`Could not run planning simulation: ${errMsg(err)}`);
@@ -857,7 +899,10 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                   className="fp-input"
                   style={{ width: 64 }}
                   value={retirementAge}
-                  onChange={(e) => setRetirementAge(e.target.value)}
+                  onChange={(e) => {
+                    drawdownFormSeqRef.current += 1;
+                    setRetirementAge(e.target.value);
+                  }}
                 />
               </label>
               <label htmlFor="fp-plan-life-exp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -870,7 +915,10 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                   className="fp-input"
                   style={{ width: 64 }}
                   value={lifeExpectancy}
-                  onChange={(e) => setLifeExpectancy(e.target.value)}
+                  onChange={(e) => {
+                    drawdownFormSeqRef.current += 1;
+                    setLifeExpectancy(e.target.value);
+                  }}
                 />
               </label>
               <label htmlFor="fp-plan-spend" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -939,7 +987,10 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                   className="fp-input"
                   style={{ width: 82 }}
                   value={runs}
-                  onChange={(e) => setRuns(e.target.value)}
+                  onChange={(e) => {
+                    drawdownFormSeqRef.current += 1;
+                    setRuns(e.target.value);
+                  }}
                 />
               </label>
               <label htmlFor="fp-plan-fx-stress" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -953,7 +1004,10 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                   className="fp-input"
                   style={{ width: 68 }}
                   value={fxStressPct}
-                  onChange={(e) => setFxStressPct(e.target.value)}
+                  onChange={(e) => {
+                    drawdownFormSeqRef.current += 1;
+                    setFxStressPct(e.target.value);
+                  }}
                 />
               </label>
               <button type="submit" className="fp-btn fp-btn--primary" disabled={busy}>
