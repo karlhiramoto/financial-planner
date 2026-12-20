@@ -826,6 +826,20 @@ def _assert_tab_payload_contract(
             )
             assert swr["tiers"] == []
         _assert_keys(
+            dd["inputs"],
+            {
+                "rental_vacancy_rate_pct",
+                "rental_maintenance_pct",
+                "rental_capex_pct",
+                "rental_management_fee_pct",
+                "rental_real_growth_rate_pct",
+                "effective_income_tax_rate_pct",
+                "capital_gains_tax_rate_pct",
+                "initial_taxable_gain_ratio_pct",
+            },
+            "drawdown.inputs",
+        )
+        _assert_keys(
             dd["summary"],
             {
                 "success_probability_pct",
@@ -836,6 +850,10 @@ def _assert_tab_payload_contract(
                 "initial_withdrawal_rate_pct",
                 "fx_usd_per_eur_stressed",
                 "mortgage_payoff_events",
+                "starting_buckets_usd",
+                "lifetime_total_withdraw_usd",
+                "lifetime_estimated_cap_gains_tax_usd",
+                "lifetime_estimated_income_tax_usd",
             },
             "drawdown.summary",
         )
@@ -843,6 +861,42 @@ def _assert_tab_payload_contract(
         assert len(dd["summary"]["mortgage_payoff_events"]) >= 1
         assert len(dd["trajectories"]) >= 2
         assert len(dd["cashflow_bridge"]) >= 2
+        for row in dd["cashflow_bridge"]:
+            _assert_keys(
+                row,
+                {
+                    "year",
+                    "age",
+                    "total_spend_usd",
+                    "rental_net_usd",
+                    "pensions_usd",
+                    "rmd_usd",
+                    "portfolio_withdrawal_usd",
+                    "mortgage_payoff_note",
+                    "total_withdraw_usd",
+                    "taxable_brokerage_usd",
+                    "cash_usd",
+                    "private_pensions_usd",
+                    "govt_pension_usd",
+                    "rental_properties_usd",
+                    "other_investments_usd",
+                    "estimated_cap_gains_tax_usd",
+                    "estimated_income_tax_usd",
+                    "excess_reinvested_usd",
+                    "ending_balance_usd",
+                },
+                f"drawdown.cashflow_bridge[{row.get('year')}]",
+            )
+            cat_sum = round(
+                row["taxable_brokerage_usd"]
+                + row["cash_usd"]
+                + row["private_pensions_usd"]
+                + row["govt_pension_usd"]
+                + row["rental_properties_usd"]
+                + row["other_investments_usd"],
+                2,
+            )
+            assert row["total_withdraw_usd"] == pytest.approx(cat_sum, abs=0.005)
         assert len(dd["historical_stress"]) == 4
 
 

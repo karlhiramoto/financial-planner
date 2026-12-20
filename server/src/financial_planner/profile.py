@@ -183,6 +183,13 @@ class PlanningAssumptions(BaseModel):
     social_security_annual_usd: float = Field(default=28000.0, ge=0.0, le=1e9)
     eu_pension_age: int = Field(default=65, ge=55, le=75)
     eu_pension_annual_eur: float = Field(default=14000.0, ge=0.0, le=1e9)
+    rental_vacancy_rate: float = Field(default=0.05, ge=0.0, le=0.50)
+    rental_maintenance_pct: float = Field(default=0.08, ge=0.0, le=0.50)
+    rental_capex_pct: float = Field(default=0.05, ge=0.0, le=0.50)
+    rental_management_fee_pct: float = Field(default=0.0, ge=0.0, le=0.30)
+    rental_real_growth_rate: float = Field(default=0.0, ge=-0.05, le=0.10)
+    effective_income_tax_rate: float = Field(default=0.22, ge=0.0, le=0.60)
+    capital_gains_tax_rate: float = Field(default=0.15, ge=0.0, le=0.50)
 
     @model_validator(mode="before")
     @classmethod
@@ -194,11 +201,28 @@ class PlanningAssumptions(BaseModel):
         target_ccy = ctx.get("base_currency") if isinstance(ctx.get("base_currency"), str) else None
         return _migrate_legacy_planning_spend(value, target_currency=target_ccy, fx_rates_usd=fx_rates)
 
-    @field_validator("annual_spend", mode="before")
+    @field_validator(
+        "annual_spend",
+        "expected_equity_return_real",
+        "expected_bond_return_real",
+        "equity_volatility",
+        "bond_volatility",
+        "inflation_rate",
+        "social_security_annual_usd",
+        "eu_pension_annual_eur",
+        "rental_vacancy_rate",
+        "rental_maintenance_pct",
+        "rental_capex_pct",
+        "rental_management_fee_pct",
+        "rental_real_growth_rate",
+        "effective_income_tax_rate",
+        "capital_gains_tax_rate",
+        mode="before",
+    )
     @classmethod
-    def _reject_bool_annual_spend(cls, value: Any) -> Any:
+    def _reject_bool_numeric_fields(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):
-            raise ValueError("annual_spend cannot be a boolean.")
+            raise ValueError(f"{info.field_name} cannot be a boolean.")
         return value
 
     @field_validator("annual_spend_currency", mode="before")

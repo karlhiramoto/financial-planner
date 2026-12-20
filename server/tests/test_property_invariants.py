@@ -1047,3 +1047,273 @@ def test_unpriced_and_quoteable_guards_reject_hostile_symbols_and_never_crash(
         assert _SAFE_YAHOO_SYMBOL_RE.match(yahoo_sym)
         assert not any(ch in yahoo_sym for ch in "/?#% \t\r\n")
 
+
+# ── 6. Retirement Drawdown & Stabilized Rental Projection Invariants ─────────
+
+
+@BASE_SETTINGS
+@given(
+    cash=st.floats(min_value=0.0, max_value=300_000.0, allow_nan=False, allow_infinity=False),
+    taxable=st.floats(min_value=0.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
+    tax_basis_ratio=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+    other_inv=st.floats(min_value=0.0, max_value=300_000.0, allow_nan=False, allow_infinity=False),
+    tax_def=st.floats(min_value=0.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
+    eu_pen=st.floats(min_value=0.0, max_value=300_000.0, allow_nan=False, allow_infinity=False),
+    tax_free=st.floats(min_value=0.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+    spend=st.floats(min_value=0.0, max_value=180_000.0, allow_nan=False, allow_infinity=False),
+    rental=st.floats(min_value=-20_000.0, max_value=60_000.0, allow_nan=False, allow_infinity=False),
+    govt_pen=st.floats(min_value=0.0, max_value=60_000.0, allow_nan=False, allow_infinity=False),
+    inc_rate=st.floats(min_value=0.0, max_value=0.55, allow_nan=False, allow_infinity=False),
+    cg_rate=st.floats(min_value=0.0, max_value=0.50, allow_nan=False, allow_infinity=False),
+    ret_seq=st.lists(st.floats(min_value=-0.55, max_value=0.40, allow_nan=False, allow_infinity=False), min_size=8, max_size=8),
+    strategy=st.sampled_from(["fixed_real", "guardrails", "vpw"]),
+)
+def test_drawdown_single_path_accounting_and_tax_monotonicity_invariants(
+    cash: float,
+    taxable: float,
+    tax_basis_ratio: float,
+    other_inv: float,
+    tax_def: float,
+    eu_pen: float,
+    tax_free: float,
+    spend: float,
+    rental: float,
+    govt_pen: float,
+    inc_rate: float,
+    cg_rate: float,
+    ret_seq: list[float],
+    strategy: str,
+) -> None:
+    """Per-row category sum identity, non-negative taxes, after-tax cash-flow conservation, scalar-vs-vectorized parity, and tax monotonicity hold across crashes, buckets, rates, and strategies."""
+    import numpy as np
+
+    from financial_planner.engines.drawdown import _run_mc_vectorized, _simulate_single_path
+
+    n_years = len(ret_seq)
+    ages = list(range(70, 70 + n_years))  # spans pre-RMD and age-73+ RMD years
+    years = list(range(2030, 2030 + n_years))
+    buckets = np.array([cash, taxable, other_inv, tax_def, eu_pen, tax_free], dtype=np.float64)
+    bases = (taxable * tax_basis_ratio, other_inv * 0.70)
+    returns = np.array(ret_seq, dtype=np.float64)
+    rentals = [rental] * n_years
+    pensions = [govt_pen] * n_years
+
+    bals_tax, bridge_tax, _, dep_age = _simulate_single_path(
+        init_buckets=buckets,
+        returns=returns,
+        ages=ages,
+        years=years,
+        base_spend_usd=spend,
+        rental_net_by_year=rentals,
+        pensions_by_year=pensions,
+        payoff_notes_by_year={},
+        strategy=strategy,
+        mu_port=0.04,
+        life_expectancy=ages[-1],
+        init_bases=bases,
+        income_tax_rate=inc_rate,
+        cap_gains_tax_rate=cg_rate,
+    )
+    mat_vec, surv_vec = _run_mc_vectorized(
+        init_buckets=buckets,
+        port_returns=returns.reshape(1, -1),
+        ages=ages,
+        base_spend_usd=spend,
+        rental_net_by_year=rentals,
+        pensions_by_year=pensions,
+        strategy=strategy,
+        mu_port=0.04,
+        life_exp=ages[-1],
+        record_matrix=True,
+        init_bases=bases,
+        income_tax_rate=inc_rate,
+        cap_gains_tax_rate=cg_rate,
+    )
+    assert mat_vec is not None
+    assert np.allclose(mat_vec[0], bals_tax, atol=1e-4)
+    assert bool(surv_vec[0]) == (dep_age is None)
+    bals_zero, _, _, _ = _simulate_single_path(
+        init_buckets=buckets,
+        returns=returns,
+        ages=ages,
+        years=years,
+        base_spend_usd=spend,
+        rental_net_by_year=rentals,
+        pensions_by_year=pensions,
+        payoff_notes_by_year={},
+        strategy=strategy,
+        mu_port=0.04,
+        life_expectancy=ages[-1],
+        init_bases=bases,
+        income_tax_rate=0.0,
+        cap_gains_tax_rate=0.0,
+    )
+
+    for row in bridge_tax:
+        cat_sum = round(
+            row["taxable_brokerage_usd"]
+            + row["cash_usd"]
+            + row["private_pensions_usd"]
+            + row["govt_pension_usd"]
+            + row["rental_properties_usd"]
+            + row["other_investments_usd"],
+            2,
+        )
+        assert math.isclose(row["total_withdraw_usd"], cat_sum, abs_tol=0.005)
+        assert row["taxable_brokerage_usd"] >= 0.0
+        assert row["cash_usd"] >= 0.0
+        assert row["private_pensions_usd"] >= 0.0
+        assert row["other_investments_usd"] >= 0.0
+        assert row["estimated_cap_gains_tax_usd"] >= 0.0
+        assert row["estimated_income_tax_usd"] >= 0.0
+        assert row["excess_reinvested_usd"] >= 0.0
+        assert row["ending_balance_usd"] >= 0.0
+        if row["ending_balance_usd"] > 0.01:
+            net_after_tax = row["total_withdraw_usd"] - row["estimated_cap_gains_tax_usd"] - row["estimated_income_tax_usd"]
+            assert math.isclose(net_after_tax, row["total_spend_usd"] + row["excess_reinvested_usd"], abs_tol=0.05)
+
+    # Under fixed_real (where spending does not adapt downward), paying positive taxes can never leave a strictly higher ending balance than 0% taxes
+    if strategy == "fixed_real":
+        assert bals_tax[-1] <= bals_zero[-1] + 1e-3
+
+
+@BASE_SETTINGS
+@given(
+    gross_rent=st.floats(min_value=1_000.0, max_value=100_000.0, allow_nan=False, allow_infinity=False),
+    obs_pm=st.floats(min_value=0.0, max_value=10_000.0, allow_nan=False, allow_infinity=False),
+    fixed_opex=st.floats(min_value=0.0, max_value=20_000.0, allow_nan=False, allow_infinity=False),
+    debt_svc=st.floats(min_value=0.0, max_value=40_000.0, allow_nan=False, allow_infinity=False),
+    vac1=st.floats(min_value=0.0, max_value=0.25, allow_nan=False, allow_infinity=False),
+    vac_delta=st.floats(min_value=0.0, max_value=0.25, allow_nan=False, allow_infinity=False),
+    maint1=st.floats(min_value=0.0, max_value=0.25, allow_nan=False, allow_infinity=False),
+    maint_delta=st.floats(min_value=0.0, max_value=0.25, allow_nan=False, allow_infinity=False),
+    capex1=st.floats(min_value=0.0, max_value=0.25, allow_nan=False, allow_infinity=False),
+    capex_delta=st.floats(min_value=0.0, max_value=0.25, allow_nan=False, allow_infinity=False),
+    pm_fallback=st.floats(min_value=0.0, max_value=0.30, allow_nan=False, allow_infinity=False),
+    growth=st.floats(min_value=-0.05, max_value=0.10, allow_nan=False, allow_infinity=False),
+)
+def test_project_stabilized_rental_cashflows_parameter_monotonicity(
+    gross_rent: float,
+    obs_pm: float,
+    fixed_opex: float,
+    debt_svc: float,
+    vac1: float,
+    vac_delta: float,
+    maint1: float,
+    maint_delta: float,
+    capex1: float,
+    capex_delta: float,
+    pm_fallback: float,
+    growth: float,
+) -> None:
+    """Increasing vacancy, maintenance, or CapEx strictly decreases (or preserves) projected rental cash flow, and observed PM fees are never double-charged."""
+    from financial_planner.engines.real_estate import project_stabilized_rental_cashflows
+    from financial_planner.profile import PlanningAssumptions
+
+    re_data = {
+        "primary_residences": [],
+        "rentals": [
+            {
+                "id": "r1",
+                "name": "Prop",
+                "property_role": "managed_rental",
+                "currency": "USD",
+                "annual_gross_rent_usd": gross_rent,
+                "annual_debt_service_usd": debt_svc,
+                "expense_breakdown": {
+                    "management_fee_usd": obs_pm,
+                    "taxes_insurance_usd": fixed_opex,
+                    "hoa_usd": 0.0,
+                    "utilities_other_usd": 0.0,
+                },
+                "mortgages": [],
+            }
+        ],
+    }
+    pa_lo = PlanningAssumptions(
+        rental_vacancy_rate=vac1,
+        rental_maintenance_pct=maint1,
+        rental_capex_pct=capex1,
+        rental_management_fee_pct=0.0,
+        rental_real_growth_rate=growth,
+    )
+    pa_hi = PlanningAssumptions(
+        rental_vacancy_rate=vac1 + vac_delta,
+        rental_maintenance_pct=maint1 + maint_delta,
+        rental_capex_pct=capex1 + capex_delta,
+        rental_management_fee_pct=pm_fallback,
+        rental_real_growth_rate=growth,
+    )
+    years = [2026, 2030, 2036]
+    cf_lo, _, _ = project_stabilized_rental_cashflows(re_data, pa_lo, years=years, base_year=2026)
+    cf_hi, _, _ = project_stabilized_rental_cashflows(re_data, pa_hi, years=years, base_year=2026)
+    for lo_v, hi_v in zip(cf_lo, cf_hi, strict=True):
+        assert math.isfinite(lo_v) and math.isfinite(hi_v)
+        assert hi_v <= lo_v + 1e-6
+
+    # When observed PM > $0.01, changing rental_management_fee_pct alone MUST NOT change projected cash flow
+    if obs_pm > 0.01:
+        pa_pm_only = pa_lo.model_copy(update={"rental_management_fee_pct": pm_fallback})
+        cf_pm, _, _ = project_stabilized_rental_cashflows(re_data, pa_pm_only, years=years, base_year=2026)
+        for a_v, b_v in zip(cf_pm, cf_lo, strict=True):
+            assert math.isclose(a_v, b_v, abs_tol=1e-6)
+
+
+@BASE_SETTINGS
+@given(
+    cash=st.floats(min_value=-500_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+    taxable=st.floats(min_value=-200_000.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
+    taxable_basis_ratio=st.floats(min_value=-0.5, max_value=2.0, allow_nan=False, allow_infinity=False),
+    other_inv=st.floats(min_value=-100_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+    other_basis_ratio=st.floats(min_value=-0.5, max_value=2.0, allow_nan=False, allow_infinity=False),
+    tax_def=st.floats(min_value=-100_000.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
+    eu_pen=st.floats(min_value=-100_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+    tax_free=st.floats(min_value=-100_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+)
+def test_absorb_bucket_deficits_conserves_net_worth_and_basis_ratios(
+    cash: float,
+    taxable: float,
+    taxable_basis_ratio: float,
+    other_inv: float,
+    other_basis_ratio: float,
+    tax_def: float,
+    eu_pen: float,
+    tax_free: float,
+) -> None:
+    """Negative bucket deficits cascade in liquidity order, conserve net liquid/investable worth, and preserve underwater basis."""
+    import numpy as np
+
+    from financial_planner.engines.drawdown import _absorb_bucket_deficits
+
+    raw = np.array([cash, taxable, other_inv, tax_def, eu_pen, tax_free], dtype=np.float64)
+    pos_raw = np.maximum(0.0, raw)
+    tb0 = float(pos_raw[1]) * taxable_basis_ratio
+    ob0 = float(pos_raw[2]) * other_basis_ratio
+
+    out, tb1, ob1 = _absorb_bucket_deficits(raw, tb0, ob0)
+    assert out.shape == (6,)
+    assert np.all(out >= 0.0)
+    assert tb1 >= 0.0
+    assert ob1 >= 0.0
+    if float(out[1]) <= 1e-9:
+        assert tb1 == 0.0
+    if float(out[2]) <= 1e-9:
+        assert ob1 == 0.0
+
+    expected_total = max(0.0, float(raw.sum()))
+    assert math.isclose(float(out.sum()), expected_total, rel_tol=1e-9, abs_tol=1e-6)
+
+    # Strict liquidity cascade order: no later bucket is reduced while an earlier bucket remains positive
+    for earlier_idx in range(0, 5):
+        if float(out[earlier_idx]) > 1e-6:
+            for later_idx in range(earlier_idx + 1, 6):
+                assert math.isclose(float(out[later_idx]), float(pos_raw[later_idx]), rel_tol=1e-9, abs_tol=1e-6)
+
+    # Pro-rata basis preservation (including underwater basis > market value and floored negative basis)
+    expected_tb_ratio = max(0.0, taxable_basis_ratio)
+    expected_ob_ratio = max(0.0, other_basis_ratio)
+    if float(out[1]) > 1e-3 and float(pos_raw[1]) > 1e-3:
+        assert math.isclose(tb1 / float(out[1]), expected_tb_ratio, rel_tol=1e-6, abs_tol=1e-6)
+    if float(out[2]) > 1e-3 and float(pos_raw[2]) > 1e-3:
+        assert math.isclose(ob1 / float(out[2]), expected_ob_ratio, rel_tol=1e-6, abs_tol=1e-6)
+

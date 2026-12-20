@@ -2761,8 +2761,8 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v15 expectations, flags API v14 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(15);
+  it('validates API v16 expectations, flags API v15 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(16);
     expect(REQUIRED_APP_TOOLS).toContain('app_check_plugin_updates');
     expect(REQUIRED_APP_TOOLS).toContain('app_install_plugin_update');
     expect(REQUIRED_APP_TOOLS).toContain('app_list_ingested_documents');
@@ -2795,10 +2795,10 @@ describe('Financial Planner MCP App', () => {
     );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 14, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 15, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v15/i);
+    ).toMatch(/older than this dashboard UI.*requires v16/i);
     expect(
       detectStaleServerPayload(
         {
@@ -4456,7 +4456,8 @@ describe('Financial Planner MCP App', () => {
       await Promise.resolve();
     });
     fireEvent.click(screen.getByRole('button', { name: /Close settings/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    // Saving Planning Assumptions from Drawdown must keep Retirement Drawdown active without snapping back to Accumulation
+    expect(screen.getByRole('button', { name: /Retirement Drawdown/i })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(105000);
     expect(screen.getByLabelText(/Retirement Age:/i)).toHaveValue(58);
   });

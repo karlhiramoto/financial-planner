@@ -2060,3 +2060,178 @@ dialog.fp-settings-dialog::backdrop {
   align-self: flex-start;
   min-block-size: 26px;
 }
+
+/* Yearly Retirement Drawdown & Tax Schedule Table (responsive-table pattern) */
+.fp-drawdown-table-wrap {
+  position: relative;
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(520px, 70vh);
+  border: 1px solid var(--fp-border);
+  border-radius: 7px;
+  background: var(--fp-bg);
+  container-type: inline-size;
+}
+
+.fp-drawdown-table-wrap:focus-visible {
+  outline: 2px solid var(--fp-ring);
+  outline-offset: 2px;
+}
+
+.fp-drawdown-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-drawdown-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: var(--fp-bg-elevated);
+  border-bottom: 1px solid var(--fp-border);
+}
+
+.fp-drawdown-table thead th:first-child {
+  inset-inline-start: 0;
+  z-index: 3;
+  border-right: 1px solid var(--fp-border);
+}
+
+.fp-drawdown-table tbody th,
+.fp-drawdown-table tfoot th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--fp-bg);
+  color: var(--fp-text);
+  font-weight: 600;
+  border-right: 1px solid var(--fp-border);
+}
+
+@container (inline-size >= 600px) {
+  .fp-drawdown-table tbody tr:hover td,
+  .fp-drawdown-table tbody tr:hover th {
+    background: var(--fp-bg-soft);
+  }
+}
+
+.fp-drawdown-table tfoot th,
+.fp-drawdown-table tfoot td {
+  position: sticky;
+  inset-block-end: 0;
+  z-index: 2;
+  background: var(--fp-bg-elevated);
+  border-top: 2px solid var(--fp-border);
+  border-bottom: none;
+}
+
+.fp-drawdown-table tfoot th {
+  z-index: 3;
+}
+
+.fp-drawdown-year-cell {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fp-drawdown-tag {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  border: 1px solid var(--fp-border);
+  background: var(--fp-bg-soft);
+  color: var(--fp-text-muted);
+}
+
+.fp-drawdown-tag--ok {
+  border-color: var(--fp-success);
+  color: var(--fp-success);
+}
+
+.fp-drawdown-tag--info {
+  border-color: var(--fp-accent);
+  color: var(--fp-accent-text);
+}
+
+@container (inline-size < 600px) {
+  .fp-drawdown-table,
+  .fp-drawdown-table tbody,
+  .fp-drawdown-table tfoot,
+  .fp-drawdown-table tr,
+  .fp-drawdown-table th,
+  .fp-drawdown-table td {
+    display: block;
+  }
+
+  .fp-drawdown-table thead {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .fp-drawdown-table tbody tr,
+  .fp-drawdown-table tfoot tr {
+    margin-block-end: 10px;
+    border-bottom: 1px solid var(--fp-border);
+    background: var(--fp-bg);
+  }
+
+  .fp-drawdown-table tfoot tr:last-child {
+    margin-block-end: 0;
+  }
+
+  .fp-drawdown-table tbody th,
+  .fp-drawdown-table tfoot th {
+    position: sticky;
+    inset-block-start: 0;
+    inset-inline-start: auto;
+    inset-block-end: auto;
+    z-index: 2;
+    border-right: none;
+    border-bottom: 1px solid var(--fp-border);
+    background: var(--fp-bg-elevated);
+  }
+
+  .fp-drawdown-table tbody tr:hover th {
+    background: var(--fp-bg-elevated);
+  }
+
+  .fp-drawdown-table tfoot td {
+    position: static;
+    background: var(--fp-bg-soft);
+    border-top: none;
+    border-bottom: 1px solid var(--fp-border);
+  }
+
+  .fp-drawdown-table td {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 4px 8px;
+    text-align: right;
+  }
+
+  .fp-drawdown-table td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--fp-text-muted);
+    text-align: left;
+    white-space: normal;
+  }
+}

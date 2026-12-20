@@ -394,3 +394,137 @@ async def test_app_save_profile_settings_all_sections_and_validation(tmp_path: P
                 },
             },
         )
+
+
+@pytest.mark.asyncio
+async def test_rental_and_tax_planning_assumptions_validation_persistence_and_legacy_fallback(tmp_path: Path) -> None:
+    """New rental projection & retirement tax assumptions validate bounds, reject bool/NaN, fallback cleanly, and persist."""
+    from financial_planner.profile import load_profile
+
+    # 1. Defaults match documented long-run assumptions
+    defaults = PlanningAssumptions()
+    assert defaults.rental_vacancy_rate == pytest.approx(0.05)
+    assert defaults.rental_maintenance_pct == pytest.approx(0.08)
+    assert defaults.rental_capex_pct == pytest.approx(0.05)
+    assert defaults.rental_management_fee_pct == pytest.approx(0.0)
+    assert defaults.rental_real_growth_rate == pytest.approx(0.0)
+    assert defaults.effective_income_tax_rate == pytest.approx(0.22)
+    assert defaults.capital_gains_tax_rate == pytest.approx(0.15)
+
+    # 2. Legacy profile.yaml omitting all 7 fields loads cleanly with defaults
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "profile.yaml").write_text(
+        "base_currency: USD\nplanning_assumptions:\n  current_age: 45\n  retirement_age: 58\n  life_expectancy: 90\n",
+        encoding="utf-8",
+    )
+    loaded_legacy = load_profile(legacy_dir)
+    assert loaded_legacy.planning_assumptions.rental_vacancy_rate == pytest.approx(0.05)
+    assert loaded_legacy.planning_assumptions.rental_maintenance_pct == pytest.approx(0.08)
+    assert loaded_legacy.planning_assumptions.rental_capex_pct == pytest.approx(0.05)
+    assert loaded_legacy.planning_assumptions.rental_management_fee_pct == pytest.approx(0.0)
+    assert loaded_legacy.planning_assumptions.rental_real_growth_rate == pytest.approx(0.0)
+    assert loaded_legacy.planning_assumptions.effective_income_tax_rate == pytest.approx(0.22)
+    assert loaded_legacy.planning_assumptions.capital_gains_tax_rate == pytest.approx(0.15)
+
+    # 3. Valid boundary values accepted in Pydantic
+    bounds_min = PlanningAssumptions(
+        rental_vacancy_rate=0.0,
+        rental_maintenance_pct=0.0,
+        rental_capex_pct=0.0,
+        rental_management_fee_pct=0.0,
+        rental_real_growth_rate=-0.05,
+        effective_income_tax_rate=0.0,
+        capital_gains_tax_rate=0.0,
+    )
+    assert bounds_min.rental_real_growth_rate == pytest.approx(-0.05)
+    bounds_max = PlanningAssumptions(
+        rental_vacancy_rate=0.50,
+        rental_maintenance_pct=0.50,
+        rental_capex_pct=0.50,
+        rental_management_fee_pct=0.30,
+        rental_real_growth_rate=0.10,
+        effective_income_tax_rate=0.60,
+        capital_gains_tax_rate=0.50,
+    )
+    assert bounds_max.effective_income_tax_rate == pytest.approx(0.60)
+
+    # 4. Out-of-bounds, boolean, and non-finite inputs rejected
+    bad_cases: list[dict[str, object]] = [
+        {"rental_vacancy_rate": -0.01},
+        {"rental_vacancy_rate": 0.51},
+        {"rental_maintenance_pct": -0.01},
+        {"rental_maintenance_pct": 0.51},
+        {"rental_capex_pct": -0.01},
+        {"rental_capex_pct": 0.51},
+        {"rental_management_fee_pct": -0.01},
+        {"rental_management_fee_pct": 0.31},
+        {"rental_real_growth_rate": -0.06},
+        {"rental_real_growth_rate": 0.11},
+        {"effective_income_tax_rate": -0.01},
+        {"effective_income_tax_rate": 0.61},
+        {"capital_gains_tax_rate": -0.01},
+        {"capital_gains_tax_rate": 0.51},
+        {"rental_vacancy_rate": True},
+        {"rental_maintenance_pct": False},
+        {"effective_income_tax_rate": True},
+        {"capital_gains_tax_rate": float("nan")},
+        {"rental_capex_pct": float("inf")},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValidationError):
+            PlanningAssumptions(**bad)  # type: ignore[arg-type]
+
+    # 5. End-to-end save via app_save_profile_settings persists to profile.yaml and flows into drawdown
+    live_dir = tmp_path / "live_rt"
+    mcp, runtime = create_server(data_dir=live_dir, demo=False)
+    seed_demo_data(runtime.live_repo)
+
+    save_res = await mcp.call_tool(
+        "app_save_profile_settings",
+        {
+            "section": "planning_assumptions",
+            "payload": {
+                "rental_vacancy_rate": 0.08,
+                "rental_maintenance_pct": 0.12,
+                "rental_capex_pct": 0.06,
+                "rental_management_fee_pct": 0.09,
+                "rental_real_growth_rate": 0.015,
+                "effective_income_tax_rate": 0.25,
+                "capital_gains_tax_rate": 0.18,
+            },
+        },
+    )
+    saved_pa = save_res.structured_content["profile"]["planning_assumptions"]
+    assert saved_pa["rental_vacancy_rate"] == pytest.approx(0.08)
+    assert saved_pa["rental_maintenance_pct"] == pytest.approx(0.12)
+    assert saved_pa["rental_capex_pct"] == pytest.approx(0.06)
+    assert saved_pa["rental_management_fee_pct"] == pytest.approx(0.09)
+    assert saved_pa["rental_real_growth_rate"] == pytest.approx(0.015)
+    assert saved_pa["effective_income_tax_rate"] == pytest.approx(0.25)
+    assert saved_pa["capital_gains_tax_rate"] == pytest.approx(0.18)
+
+    # Reject bad value through MCP tool
+    with pytest.raises(Exception, match="rental_vacancy_rate|less than or equal|finite|boolean"):
+        await mcp.call_tool(
+            "app_save_profile_settings",
+            {"section": "planning_assumptions", "payload": {"rental_vacancy_rate": 0.75}},
+        )
+    with pytest.raises(Exception, match="cannot be a boolean"):
+        await mcp.call_tool(
+            "app_save_profile_settings",
+            {"section": "planning_assumptions", "payload": {"capital_gains_tax_rate": True}},
+        )
+
+    # Reload from disk and verify drawdown inputs echo exact active percentages
+    reloaded = load_profile(live_dir)
+    assert reloaded.planning_assumptions.rental_maintenance_pct == pytest.approx(0.12)
+    dd_res = await mcp.call_tool("simulate_retirement_drawdown", {"runs": 100, "seed": 42})
+    dd_inputs = dd_res.structured_content["inputs"]
+    assert dd_inputs["rental_vacancy_rate_pct"] == pytest.approx(8.0)
+    assert dd_inputs["rental_maintenance_pct"] == pytest.approx(12.0)
+    assert dd_inputs["rental_capex_pct"] == pytest.approx(6.0)
+    assert dd_inputs["rental_management_fee_pct"] == pytest.approx(9.0)
+    assert dd_inputs["rental_real_growth_rate_pct"] == pytest.approx(1.5)
+    assert dd_inputs["effective_income_tax_rate_pct"] == pytest.approx(25.0)
+    assert dd_inputs["capital_gains_tax_rate_pct"] == pytest.approx(18.0)

@@ -506,6 +506,13 @@ planning_assumptions:
   social_security_annual_usd: 28000
   eu_pension_age: 65
   eu_pension_annual_eur: 14000
+  rental_vacancy_rate: 0.05           # 0..0.50 long-run stabilized rental vacancy rate (forward planning models only)
+  rental_maintenance_pct: 0.08        # 0..0.50 long-run stabilized maintenance & repairs reserve % of gross rent
+  rental_capex_pct: 0.05              # 0..0.50 long-run stabilized CapEx reserve % of gross rent
+  rental_management_fee_pct: 0.0      # 0..0.30 fallback PM management fee % of projected EGI (collected rent after vacancy) when no observed PM fee exists
+  rental_real_growth_rate: 0.0        # -0.05..0.10 annual real rent growth above inflation
+  effective_income_tax_rate: 0.22     # 0..0.60 effective ordinary income tax rate (private pensions, govt pensions, positive net rental income)
+  capital_gains_tax_rate: 0.15        # 0..0.50 long-term capital gains tax rate (embedded taxable/other gains & accumulation RSU/invest models)
 ```
 
 ## 3. Deduplication & Account Overlap Rules
