@@ -8,7 +8,7 @@ Supports:
    and profile preferences without overwriting existing local accounts/holdings/transactions.
 3. Legacy Raw SQLite `.db` / `.sqlite` / `.sqlite3` Import: Safely inspects, rejects hostile
    triggers/views/unknown tables, validates SSRF/portal URLs, and auto-upgrades schemas
-   (`v0`/`v1`/`v2`/`v3`/`v4`/`v5`/`v6` -> `v7`).
+   (`v0`..`v7` -> `v8`).
 4. Live Required Keys Setup Checklist: Evaluates every configured/imported connection against
    the target machine's OS Keyring with exact `secret_id:field`, portability notes, and UI
    action hints (`Pre-fill Keyring`, `Authorize SCA`, `Authorize OAuth`, `Connect Plaid`).
@@ -28,7 +28,6 @@ import posixpath
 import re
 import shutil
 import sqlite3
-import sys
 import tempfile
 import threading
 import zipfile
@@ -103,6 +102,7 @@ from .profile import (
     parse_profile_bytes,
 )
 from .secrets import MAX_SECRET_UTF8_BYTES, SecretStore, _secret_key
+from .util.atomic import set_private_file_mode as _set_private_file_mode
 from .util.text import CONTROL_CHAR_RE as BACKUP_CONTROL_CHAR_RE
 from .util.text import sha256_file as _sha256_file
 
@@ -214,14 +214,6 @@ def _app_version() -> str:
         return pkg_version("financial-planner-mcp")
     except PackageNotFoundError:
         return "0.1.0"
-
-
-def _set_private_file_mode(path: Path) -> None:
-    if sys.platform != "win32":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
 
 
 def _validate_property_portal_rows(portals: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2530,7 +2522,7 @@ def _sync_raw_db_allocation_targets_to_profile(
 
 
 def _stage_and_migrate_db(staged_db_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
-    """Validate, migrate (`v0`..`v6`->`v7`), scrub legacy `session_id`, and verify integrity on a staged DB."""
+    """Validate, migrate (`v0`..`v7`->`v8`), scrub legacy `session_id`, and verify integrity on a staged DB."""
     pre_info = inspect_sqlite_database(staged_db_path)
     if pre_info["needs_app_upgrade"]:
         raise UnsupportedSchemaVersionError(int(pre_info["detected_schema_version"]), CURRENT_SCHEMA_VERSION)

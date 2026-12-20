@@ -18,9 +18,20 @@ from ..util.currency import (
     DEFAULT_FX_USD_PER_CCY,
     DEFAULT_FX_USD_PER_EUR,
     DISPLAY_CURRENCY_ORDER,
-    format_fx_pair,
+    format_fx_fallback_warning,
 )
-from ..util.dates import ISO_DATE_RE
+from ..util.dates import (
+    ISO_DATE_RE,
+)
+from ..util.dates import (
+    normalize_iso_utc as normalize_iso_utc,
+)
+from ..util.dates import (
+    parse_iso_utc as parse_iso_utc,
+)
+from ..util.dates import (
+    utc_now_iso as utc_now_iso,
+)
 from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 from .enums import (
     BROKER_ACCOUNT_TYPES as BROKER_ACCOUNT_TYPES,
@@ -54,16 +65,16 @@ from .migrations import (
     CURRENT_SCHEMA_VERSION as CURRENT_SCHEMA_VERSION,
 )
 from .migrations import (
+    DELETE_ORDER_TABLES,
+    run_schema_migrations,
+)
+from .migrations import (
     SCHEMA_PATH as SCHEMA_PATH,
 )
 from .migrations import (
     UnsupportedSchemaVersionError as UnsupportedSchemaVersionError,
 )
-from .migrations import (
-    run_schema_migrations,
-)
 
-_LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
 MAX_BULK_TICKER_CATEGORIES = 1000
 MAX_TICKER_LEN = 64
 MAX_TICKER_SOURCE_LEN = 40
@@ -179,36 +190,6 @@ def normalize_loan_suffix(raw: Any) -> str | None:
     return f"...{tail}"
 
 
-def utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def parse_iso_utc(value: str | None) -> datetime | None:
-    """Parse an ISO-8601 UTC timestamp string safely (including >6-digit fractional seconds)."""
-    if not value:
-        return None
-    cleaned = str(value).strip()
-    if not cleaned:
-        return None
-    normalized = _LONG_FRACTIONAL_SEC_RE.sub(r"\1", cleaned.replace("Z", "+00:00").replace("z", "+00:00"))
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
-
-
-def normalize_iso_utc(value: str | None) -> str | None:
-    """Normalize any parseable ISO-8601 timestamp string to canonical UTC `YYYY-MM-DDTHH:MM:SSZ`."""
-    dt = parse_iso_utc(value)
-    if dt is None:
-        return None
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 # A property whose scheduled sale date has arrived counts as sold even before anything rewrites `active`
 _PROPERTY_SALE_REACHED_SQL = "(COALESCE(disposed_date, '') != '' AND disposed_date <= date('now'))"
 
@@ -272,6 +253,35 @@ class LedgerRepository:
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def _use_conn(
+        self,
+        conn: sqlite3.Connection | None = None,
+        *,
+        immediate: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
+        """Yield ``conn`` if provided, otherwise open a fresh ``connect()`` or ``immediate_transaction()``."""
+        if conn is not None:
+            yield conn
+            return
+        ctx = self.immediate_transaction() if immediate else self.connect()
+        with ctx as c:
+            yield c
+
+    def _delete_by_id(
+        self,
+        table: str,
+        row_id: str | int,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """Delete a single row by ``id`` inside an immediate transaction (or caller ``conn``)."""
+        if table not in DELETE_ORDER_TABLES:
+            raise ValueError(f"Unsupported table for _delete_by_id: {table!r}")
+        with self._use_conn(conn, immediate=True) as c:
+            cur = c.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))  # noqa: S608
+            return cur.rowcount > 0
 
     def _init_schema(self) -> None:
         # Check for unsupported future schema versions BEFORE mutating journal_mode to WAL
@@ -350,32 +360,8 @@ class LedgerRepository:
 
     def clear_all_data(self) -> None:
         """Delete all rows across tables (used strictly for isolated demo DB resets or tests)."""
-        tables = [
-            "sync_runs",
-            "property_valuations",
-            "property_ledger_entries",
-            "property_cashflows",
-            "mortgages",
-            "transactions",
-            "category_rules",
-            "tax_lots",
-            "holdings",
-            "account_balance_history",
-            "accounts",
-            "properties",
-            "property_portals",
-            "ingested_documents",
-            "net_worth_snapshots",
-            "fx_rates",
-            "benchmark_prices",
-            "security_prices",
-            "security_splits",
-            "allocation_targets",
-            "ticker_categories",
-            "institutions",
-        ]
         with self.connect() as conn:
-            for table in tables:
+            for table in DELETE_ORDER_TABLES:
                 conn.execute(f"DELETE FROM {table}")  # noqa: S608
             conn.execute("PRAGMA user_version = 0;")
 
@@ -1902,6 +1888,7 @@ class LedgerRepository:
         account_ids: list[str] | None = None,
         tx_types: list[str] | None = None,
         exclude_internal: bool = False,
+        conn: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1922,8 +1909,8 @@ class LedgerRepository:
         if exclude_internal:
             clauses.append("is_internal_transfer = 0")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.connect() as conn:
-            rows = conn.execute(
+        with self._use_conn(conn) as c:
+            rows = c.execute(
                 f"SELECT * FROM transactions {where} ORDER BY booking_date ASC, id ASC",  # noqa: S608
                 params,
             ).fetchall()
@@ -1935,12 +1922,8 @@ class LedgerRepository:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any] | None:
-        sql = "SELECT * FROM category_rules WHERE id = ?"
-        if conn is not None:
-            row = conn.execute(sql, (rule_id,)).fetchone()
-        else:
-            with self.connect() as c:
-                row = c.execute(sql, (rule_id,)).fetchone()
+        with self._use_conn(conn) as c:
+            row = c.execute("SELECT * FROM category_rules WHERE id = ?", (rule_id,)).fetchone()
         return dict(row) if row else None
 
     def list_category_rules(
@@ -2448,14 +2431,7 @@ class LedgerRepository:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> bool:
-        def _exec(c: sqlite3.Connection) -> bool:
-            cur = c.execute("DELETE FROM property_portals WHERE id = ?", (portal_id,))
-            return cur.rowcount > 0
-
-        if conn is not None:
-            return _exec(conn)
-        with self.immediate_transaction() as c:
-            return _exec(c)
+        return self._delete_by_id("property_portals", portal_id, conn=conn)
 
     def upsert_property(
         self,
@@ -2649,14 +2625,7 @@ class LedgerRepository:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> bool:
-        def _exec(c: sqlite3.Connection) -> bool:
-            cur = c.execute("DELETE FROM properties WHERE id = ?", (property_id,))
-            return cur.rowcount > 0
-
-        if conn is not None:
-            return _exec(conn)
-        with self.immediate_transaction() as c:
-            return _exec(c)
+        return self._delete_by_id("properties", property_id, conn=conn)
 
     def upsert_mortgage(
         self,
@@ -2847,14 +2816,7 @@ class LedgerRepository:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> bool:
-        def _exec(c: sqlite3.Connection) -> bool:
-            cur = c.execute("DELETE FROM mortgages WHERE id = ?", (mortgage_id,))
-            return cur.rowcount > 0
-
-        if conn is not None:
-            return _exec(conn)
-        with self.immediate_transaction() as c:
-            return _exec(c)
+        return self._delete_by_id("mortgages", mortgage_id, conn=conn)
 
     def upsert_property_cashflow(
         self,
@@ -3098,14 +3060,7 @@ class LedgerRepository:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> bool:
-        def _exec(c: sqlite3.Connection) -> bool:
-            cur = c.execute("DELETE FROM property_ledger_entries WHERE id = ?", (entry_id,))
-            return cur.rowcount > 0
-
-        if conn is not None:
-            return _exec(conn)
-        with self.immediate_transaction() as c:
-            return _exec(c)
+        return self._delete_by_id("property_ledger_entries", entry_id, conn=conn)
 
     def list_sold_properties(self, *, include_disposed_date: bool = False) -> list[dict[str, Any]]:
         """Return `id`, `name`, and `property_role` (and optionally `disposed_date`) of sold properties.
@@ -3391,7 +3346,13 @@ class LedgerRepository:
                 (as_of_date, base_currency.upper(), quote_currency.upper(), float(rate), source),
             )
 
-    def get_latest_fx_rate(self, base_currency: str = "EUR", quote_currency: str = "USD") -> tuple[float, str]:
+    def get_latest_fx_rate(
+        self,
+        base_currency: str = "EUR",
+        quote_currency: str = "USD",
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[float, str]:
         """Return (rate, as_of_date) where rate = quote_currency per 1 base_currency.
 
         Resolves in order: direct ``(b, q)`` row, inverse ``(q, b)`` row, USD cross-rate when
@@ -3402,9 +3363,9 @@ class LedgerRepository:
         b, q = base_currency.upper(), quote_currency.upper()
         if b == q:
             return 1.0, utc_now_iso()[:10]
-        with self.connect() as conn:
+        with self._use_conn(conn) as c:
             def _lookup_direct_or_inv(src: str, dst: str) -> tuple[float, str] | None:
-                row = conn.execute(
+                row = c.execute(
                     """
                     SELECT rate, as_of_date FROM fx_rates
                     WHERE base_currency = ? AND quote_currency = ?
@@ -3414,7 +3375,7 @@ class LedgerRepository:
                 ).fetchone()
                 if row and float(row["rate"]) > 0:
                     return float(row["rate"]), str(row["as_of_date"])
-                inv = conn.execute(
+                inv = c.execute(
                     """
                     SELECT rate, as_of_date FROM fx_rates
                     WHERE base_currency = ? AND quote_currency = ?
@@ -3446,26 +3407,39 @@ class LedgerRepository:
             return b_fb / q_fb, "fallback"
         return 1.0, "missing"
 
-    def get_display_fx_rates(self) -> tuple[dict[str, float], dict[str, str]]:
+    def get_display_fx_rates(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[dict[str, float], dict[str, str]]:
         """Return ``(rates_usd_per_ccy, as_of_by_ccy)`` for every supported display currency."""
         rates: dict[str, float] = {}
         as_of_map: dict[str, str] = {}
-        for ccy in DISPLAY_CURRENCY_ORDER:
-            rate, as_of = self.get_latest_fx_rate(ccy, "USD")
-            if not math.isfinite(rate) or rate <= 0.0:
-                rate = DEFAULT_FX_USD_PER_CCY.get(ccy, 1.0)
-                as_of = "fallback"
-            rates[ccy] = round(rate, 8)
-            as_of_map[ccy] = as_of
+        with self._use_conn(conn) as c:
+            for ccy in DISPLAY_CURRENCY_ORDER:
+                try:
+                    rate, as_of = self.get_latest_fx_rate(ccy, "USD", conn=c)
+                except TypeError:
+                    rate, as_of = self.get_latest_fx_rate(ccy, "USD")
+                if not math.isfinite(rate) or rate <= 0.0:
+                    rate = DEFAULT_FX_USD_PER_CCY.get(ccy, 1.0)
+                    as_of = "fallback"
+                rates[ccy] = round(rate, 8)
+                as_of_map[ccy] = as_of
         return rates, as_of_map
 
-    def list_fx_rates_to_usd(self, currency: str) -> list[dict[str, Any]]:
+    def list_fx_rates_to_usd(
+        self,
+        currency: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
         """Return chronological FX history normalized to USD per 1 unit of ``currency``."""
         ccy = currency.upper()
         if ccy == "USD":
             return []
-        with self.connect() as conn:
-            rows = conn.execute(
+        with self._use_conn(conn) as c:
+            rows = c.execute(
                 """
                 SELECT as_of_date, base_currency, quote_currency, rate, source
                 FROM fx_rates
@@ -3488,31 +3462,47 @@ class LedgerRepository:
                 by_date[dt_s] = {"as_of_date": dt_s, "rate": 1.0 / raw_rate, "source": str(r["source"])}
         return [by_date[d] for d in sorted(by_date)]
 
-    def convert_to_usd(self, amount_local: float, currency: str) -> tuple[float, str | None]:
+    def convert_to_usd(
+        self,
+        amount_local: float,
+        currency: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[float, str | None]:
         """Convert any currency to USD using cached `fx_rates`, returning `(usd_value, warning)`."""
         ccy = currency.upper()
         if ccy == "USD":
             return amount_local, None
-        rate, as_of = self.get_latest_fx_rate(ccy, "USD")
+        rate, as_of = self.get_latest_fx_rate(ccy, "USD", conn=conn)
         if as_of == "missing":
             return amount_local, f"Missing FX rate for {ccy}/USD; temporarily valued at 1:1 until FX is synced."
         if as_of == "fallback":
-            return (
-                amount_local * rate,
-                f"No cached {ccy}/USD FX rates found; using fallback rate ({format_fx_pair(ccy, rate)}) "
-                "until GLOBAL market sync runs.",
-            )
+            return amount_local * rate, format_fx_fallback_warning(ccy, rate)
         return amount_local * rate, None
 
-    def list_fx_rates(self, base_currency: str = "EUR", quote_currency: str = "USD") -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            rows = conn.execute(
+    def list_fx_rates(
+        self,
+        base_currency: str = "EUR",
+        quote_currency: str = "USD",
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._use_conn(conn) as c:
+            rows = c.execute(
                 """
                 SELECT as_of_date, rate, source FROM fx_rates
                 WHERE base_currency = ? AND quote_currency = ?
                 ORDER BY as_of_date ASC
                 """,
                 (base_currency.upper(), quote_currency.upper()),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_all_fx_rates(self, *, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+        """Return all cached ``fx_rates`` rows ordered chronologically by ``as_of_date``."""
+        with self._use_conn(conn) as c:
+            rows = c.execute(
+                "SELECT base_currency, quote_currency, as_of_date, rate, source FROM fx_rates ORDER BY as_of_date ASC"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -4034,3 +4024,72 @@ class LedgerRepository:
             item["summary"] = json.loads(item.get("summary_json") or "{}")
             out.append(item)
         return out
+
+    # ── Engine-Oriented Typed Read Helpers ────────────────────────────────
+
+    def list_property_cashflows_with_documents(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return all ``property_cashflows`` joined with their source document filename/URL."""
+        with self._use_conn(conn) as c:
+            rows = c.execute(
+                """
+                SELECT pc.*, d.filename AS doc_filename, d.source_url AS doc_source_url
+                FROM property_cashflows pc
+                LEFT JOIN ingested_documents d ON d.id = pc.source_document_id
+                ORDER BY pc.month DESC, pc.id DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_property_bank_transactions(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return active, dedup-primary, non-internal ``rent``/``property_expense`` bank transactions."""
+        with self._use_conn(conn) as c:
+            rows = c.execute(
+                """
+                SELECT t.property_id, t.booking_date, t.amount_local, t.currency, t.tx_type
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE t.property_id IS NOT NULL
+                  AND t.is_internal_transfer = 0
+                  AND t.tx_type IN ('rent', 'property_expense')
+                  AND a.active = 1
+                  AND a.is_dedup_primary = 1
+                ORDER BY t.booking_date DESC, t.id DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_closed_tax_lots(
+        self,
+        *,
+        start_date: str,
+        end_date: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return closed tax lots in active, included, taxable dedup-primary accounts for a date range."""
+        with self._use_conn(conn) as c:
+            rows = c.execute(
+                """
+                SELECT tl.id, tl.normalized_ticker, tl.acquired_date, tl.disposed_date,
+                       tl.cost_basis_usd, tl.proceeds_usd
+                FROM tax_lots tl
+                JOIN accounts a ON a.id = tl.account_id
+                WHERE tl.is_open = 0
+                  AND a.active = 1
+                  AND a.is_dedup_primary = 1
+                  AND a.include_in_net_worth = 1
+                  AND a.tax_bucket = 'taxable'
+                  AND tl.disposed_date IS NOT NULL
+                  AND tl.disposed_date >= ?
+                  AND tl.disposed_date <= ?
+                """,
+                (start_date, end_date),
+            ).fetchall()
+        return [dict(r) for r in rows]
