@@ -10,6 +10,35 @@ ISO_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 """Strict ASCII ``YYYY-MM-DD`` shape (no time component, no trailing newline)."""
 
 _YEAR_MONTH_RE = re.compile(r"\A[0-9]{4}-(?:0[1-9]|1[0-2])\Z")
+_LONG_FRACTIONAL_SEC_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in canonical ISO-8601 ``YYYY-MM-DDTHH:MM:SSZ`` format."""
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string safely (including >6-digit fractional seconds)."""
+    if not value:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    normalized = _LONG_FRACTIONAL_SEC_RE.sub(r"\1", cleaned.replace("Z", "+00:00").replace("z", "+00:00"))
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def normalize_iso_utc(value: str | None) -> str | None:
+    """Normalize any parseable ISO-8601 timestamp string to canonical UTC ``YYYY-MM-DDTHH:MM:SSZ``."""
+    dt = parse_iso_utc(value)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt is not None else None
 
 
 def utc_today() -> date:

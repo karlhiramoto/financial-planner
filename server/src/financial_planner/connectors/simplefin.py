@@ -24,11 +24,11 @@ import httpx
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
 from ..util.numbers import safe_float as _safe_float
+from ..util.text import mask_account_identifier
 from ..util.text import mask_digits as _mask_digits
 from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
 from .market_data import normalize_ticker_for_yahoo
-from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_LOOKBACK_DAYS = 90
 
@@ -273,7 +273,10 @@ class SimpleFinConnector:
                 access_url,
                 allow_localhost=(self._transport is not None),
             )
-            lookback_days = max(1, min(int(cfg.get("tx_lookback_days") or DEFAULT_LOOKBACK_DAYS), 730))
+            raw_lb = cfg.get("tx_lookback_days")
+            if raw_lb is None:
+                raw_lb = cfg.get("lookback_days")
+            lookback_days = max(1, min(int(raw_lb or DEFAULT_LOOKBACK_DAYS), 730))
         except Exception as exc:  # noqa: BLE001
             return SyncResult(
                 institution_id=inst_id,

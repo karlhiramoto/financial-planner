@@ -666,6 +666,11 @@ def _check_plugins_json_collision(target_dir: Path, plugins_json_path: Path | No
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         return None
+    def _same_path(a: Path, b: Path) -> bool:
+        if sys.platform == "win32":
+            return str(a).casefold() == str(b).casefold()
+        return a == b
+
     resolved_target = target_dir.resolve()
     for entry in entries:
         if not isinstance(entry, dict):
@@ -675,14 +680,31 @@ def _check_plugins_json_collision(target_dir: Path, plugins_json_path: Path | No
         if not raw_path:
             continue
         base = Path(os.path.expanduser(raw_path))
+        candidate: Path | None = None
         if isinstance(include_only, list) and PLUGIN_DIR_NAME in include_only:
             candidate = (base / PLUGIN_DIR_NAME).resolve()
-            if candidate != resolved_target:
-                return (
-                    f"Existing checkout registration found in {cfg_path} pointing to '{candidate}'. "
-                    "Remove that entry if you want Antigravity to load the release install at "
-                    f"'{resolved_target}' instead (two plugins sharing the name 'financial-planner' collide)."
-                )
+        elif include_only is None:
+            # Wildcard directory registration: either `base` itself or `base/<PLUGIN_DIR_NAME>` has plugin.json
+            if (base / "plugin.json").is_file():
+                try:
+                    m = json.loads((base / "plugin.json").read_text(encoding="utf-8"))
+                    if isinstance(m, dict) and m.get("name") == PLUGIN_DIR_NAME:
+                        candidate = base.resolve()
+                except (OSError, ValueError):
+                    pass
+            if candidate is None and (base / PLUGIN_DIR_NAME / "plugin.json").is_file():
+                try:
+                    m = json.loads((base / PLUGIN_DIR_NAME / "plugin.json").read_text(encoding="utf-8"))
+                    if isinstance(m, dict) and m.get("name") == PLUGIN_DIR_NAME:
+                        candidate = (base / PLUGIN_DIR_NAME).resolve()
+                except (OSError, ValueError):
+                    pass
+        if candidate is not None and not _same_path(candidate, resolved_target):
+            return (
+                f"Existing checkout registration found in {cfg_path} pointing to '{candidate}'. "
+                "Remove that entry if you want Antigravity to load the release install at "
+                f"'{resolved_target}' instead (two plugins sharing the name 'financial-planner' collide)."
+            )
     return None
 
 

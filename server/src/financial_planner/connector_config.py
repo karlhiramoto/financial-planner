@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from .connectors.enable_banking import SHARED_ENABLE_BANKING_SECRET_ID
 from .connectors.plaid import SHARED_PLAID_SECRET_ID
+from .util.text import CONTROL_CHAR_RE
 
 ALLOWED_CONNECTOR_TYPES: frozenset[str] = frozenset(
     {
@@ -41,11 +42,11 @@ ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {
     "ibkr_flex": frozenset({"query_id", "base_url", "api_base_url"}),
     "ibkr_mcp": frozenset({"mcp_url", "oauth_token_url"}),
     "robinhood_mcp": frozenset({"mcp_url", "oauth_token_url", "redirect_url"}),
-    "schwab_api": frozenset({"base_url", "api_base_url", "oauth_token_url"}),
+    "schwab_api": frozenset({"base_url", "api_base_url", "oauth_token_url", "tx_lookback_days"}),
     "schwab_mcp": frozenset({"mcp_url", "oauth_token_url"}),
     "simplefin": frozenset({"lookback_days", "tx_lookback_days"}),
     "plaid": frozenset({"environment", "api_base_url", "country_codes"}),
-    "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days"}),
+    "teller": frozenset({"base_url", "api_base_url", "tx_lookback_days", "tx_count"}),
     "gdrive_folder": frozenset({"folder_id", "parser_hint"}),
     "browser_fallback": frozenset({"parser_hint", "include_account_types", "exclude_account_types"}),
     "sheets_bootstrap": frozenset({"spreadsheet_label"}),
@@ -75,7 +76,7 @@ def validate_portal_url(url: object) -> str | None:
         return None
     if len(cleaned) > 2048:
         raise ValueError("portal_url must be <= 2048 characters.")
-    if re.search(r"[\x00-\x20\x7f-\x9f]", cleaned):
+    if CONTROL_CHAR_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
         raise ValueError("portal_url cannot contain whitespace or control characters.")
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:

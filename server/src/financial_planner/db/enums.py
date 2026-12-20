@@ -111,21 +111,32 @@ DEFAULT_TAX_BUCKET_BY_TYPE: dict[AccountType, TaxBucket] = {
 }
 
 
-def parse_account_type(raw: AccountType | str | None, *, strict: bool = True) -> AccountType:
-    """Parse an `AccountType` strictly on writes or fall back to `AccountType.OTHER` on reads."""
-    if isinstance(raw, AccountType):
+def _parse_str_enum[E: StrEnum](
+    enum_cls: type[E],
+    raw: E | str | None,
+    *,
+    field: str,
+    strict: bool,
+    default: E,
+) -> E:
+    if isinstance(raw, enum_cls):
         return raw
     if isinstance(raw, str):
         cleaned = raw.strip().lower()
         if cleaned:
             try:
-                return AccountType(cleaned)
+                return enum_cls(cleaned)
             except ValueError:
                 pass
     if strict:
-        allowed = ", ".join(member.value for member in AccountType)
-        raise ValueError(f"Unsupported account_type {raw!r}. Allowed values: {allowed}.")
-    return AccountType.OTHER
+        allowed = ", ".join(member.value for member in enum_cls)
+        raise ValueError(f"Unsupported {field} {raw!r}. Allowed values: {allowed}.")
+    return default
+
+
+def parse_account_type(raw: AccountType | str | None, *, strict: bool = True) -> AccountType:
+    """Parse an `AccountType` strictly on writes or fall back to `AccountType.OTHER` on reads."""
+    return _parse_str_enum(AccountType, raw, field="account_type", strict=strict, default=AccountType.OTHER)
 
 
 def parse_tax_bucket(
@@ -135,19 +146,7 @@ def parse_tax_bucket(
     default: TaxBucket = TaxBucket.TAXABLE,
 ) -> TaxBucket:
     """Parse a `TaxBucket` strictly on writes or fall back to `default` on reads."""
-    if isinstance(raw, TaxBucket):
-        return raw
-    if isinstance(raw, str):
-        cleaned = raw.strip().lower()
-        if cleaned:
-            try:
-                return TaxBucket(cleaned)
-            except ValueError:
-                pass
-    if strict:
-        allowed = ", ".join(member.value for member in TaxBucket)
-        raise ValueError(f"Unsupported tax_bucket {raw!r}. Allowed values: {allowed}.")
-    return default
+    return _parse_str_enum(TaxBucket, raw, field="tax_bucket", strict=strict, default=default)
 
 
 def classify_account_group(

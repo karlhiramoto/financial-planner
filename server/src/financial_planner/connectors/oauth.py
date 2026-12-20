@@ -7,6 +7,7 @@ already-expired or never-expiring token. Leaf module (stdlib only).
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from datetime import datetime, UTC
@@ -96,3 +97,14 @@ def compute_expires_at(raw_expires_in: Any, *, now: float | None = None) -> floa
     if not math.isfinite(expires_at) or expires_at <= 0:
         return None
     return expires_at
+
+
+def parse_oauth_token_json(raw: str | None) -> dict[str, Any]:
+    """Safely parse a stored OAuth token JSON string into a dict, returning `{}` if missing/invalid."""
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}

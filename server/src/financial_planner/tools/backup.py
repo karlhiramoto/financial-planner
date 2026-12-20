@@ -35,6 +35,90 @@ def register(ctx: ToolContext) -> None:
     _app_tool = ctx.app_tool
     _build_connections_payload = ctx.build_connections_payload
 
+    def _do_export_backup(
+        *,
+        scope: Literal["full", "connections_config"],
+        label: str | None,
+        include_encrypted_credentials: bool,
+        passphrase: str | None,
+        include_backup_list: bool,
+    ) -> dict[str, Any]:
+        with runtime._lifecycle_lock:
+            runtime.reload_live_profile_if_changed()
+            res = create_backup_archive(
+                repo=runtime.repo,
+                profile=runtime.profile,
+                source_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                data_mode=runtime.data_mode,
+                scope=scope,
+                label=label,
+                include_encrypted_credentials=include_encrypted_credentials,
+                passphrase=passphrase if include_encrypted_credentials else None,
+            )
+            if include_backup_list:
+                res["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+            return res
+
+    def _do_inspect_backup(
+        *,
+        backup_path: str | None,
+        archive_bytes: bytes | None = None,
+        filename: str | None = None,
+    ) -> dict[str, Any]:
+        return inspect_backup_source(
+            target_secrets=runtime.secrets,
+            backups_dir=runtime.backups_dir,
+            imports_dir=runtime.imports_dir,
+            active_data_mode=runtime.data_mode,
+            backup_path=backup_path,
+            archive_bytes=archive_bytes,
+            filename=filename,
+        )
+
+    def _do_import_backup(
+        *,
+        tool_name: str,
+        backup_path: str | None,
+        archive_bytes: bytes | None,
+        filename: str | None,
+        import_mode: Literal["full", "connections_only"],
+        passphrase: str | None,
+        overwrite_existing_credentials: bool,
+        allow_demo_into_live: bool,
+        credentials_only: bool,
+    ) -> dict[str, Any]:
+        if not credentials_only:
+            runtime.assert_no_active_sync(tool_name)
+        runtime.reload_live_profile_if_changed()
+        if (not credentials_only) and import_mode == "connections_only" and not runtime.demo:
+            runtime.validate_live_profile_on_disk()
+        res = import_backup_source(
+            target_repo=runtime.repo,
+            current_profile=runtime.profile,
+            replace_profile_fn=runtime.replace_active_profile,
+            target_secrets=runtime.secrets,
+            backups_dir=runtime.backups_dir,
+            imports_dir=runtime.imports_dir,
+            active_data_mode=runtime.data_mode,
+            ensure_default_global_fn=runtime.ensure_default_global_sources,
+            backup_path=backup_path,
+            archive_bytes=archive_bytes,
+            filename=filename,
+            import_mode=import_mode,
+            passphrase=passphrase,
+            overwrite_existing_credentials=overwrite_existing_credentials,
+            allow_demo_into_live=allow_demo_into_live,
+            credentials_only=credentials_only,
+            demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
+        )
+        if not credentials_only:
+            runtime._restore_epoch[runtime.demo] += 1
+        runtime.clear_all_pending_auth(demo=runtime.demo)
+        if (not credentials_only) and import_mode == "full":
+            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+        return res
+
     @mcp.tool(name="export_database_backup", title="Export Database & Connections Backup (Secret-Free)")
     def export_database_backup(
         scope: Literal["full", "connections_config"] = "full",
@@ -47,20 +131,13 @@ def register(ctx: ToolContext) -> None:
         plus a Required Keys inventory for importing on another computer. For an optional passphrase-encrypted
         OS Keyring bundle (`credentials.enc`), use the Connections tab UI directly (bypasses chat).
         """
-        with runtime._lifecycle_lock:
-            runtime.reload_live_profile_if_changed()
-            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
-            res = create_backup_archive(
-                repo=runtime.repo,
-                profile=runtime.profile,
-                source_secrets=runtime.secrets,
-                backups_dir=runtime.backups_dir,
-                data_mode=mode,
-                scope=scope,
-                label=label,
-                include_encrypted_credentials=False,
-                passphrase=None,
-            )
+        res = _do_export_backup(
+            scope=scope,
+            label=label,
+            include_encrypted_credentials=False,
+            passphrase=None,
+            include_backup_list=False,
+        )
         res["encrypted_keyring_note"] = (
             "This chat export is strictly secret-free. To create a backup that also includes "
             "passphrase-encrypted OS Keyring credentials, use the Connections tab in Financial Planner."
@@ -71,28 +148,21 @@ def register(ctx: ToolContext) -> None:
     def inspect_database_backup(backup_path: str | None = None) -> dict[str, Any]:
         """List backups in the planner's `backups_dir` & `imports_dir`, or inspect a `.zip`/`.db` backup read-only.
 
-        Reports schema version, required migrations (`v0`/`v1`/`v2`/`v3`/`v4`/`v5` -> `v6`), row & connection counts,
+        Reports schema version, required migrations (`v0`..`v7` -> `v8`), row & connection counts,
         whether an encrypted `credentials.enc` bundle is present, and a live Required Keys Setup Checklist
         compared against this computer's OS Keyring.
         """
         with runtime._lifecycle_lock:
-            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
             if not backup_path or not backup_path.strip():
                 return {
                     "status": "listed",
-                    "data_mode": mode,
+                    "data_mode": runtime.data_mode,
                     "backups_dir": str(runtime.backups_dir),
                     "imports_dir": str(runtime.imports_dir),
                     "current_schema_version": CURRENT_SCHEMA_VERSION,
                     "backups": list_available_backups(runtime.backups_dir, runtime.imports_dir),
                 }
-            return inspect_backup_source(
-                target_secrets=runtime.secrets,
-                backups_dir=runtime.backups_dir,
-                imports_dir=runtime.imports_dir,
-                active_data_mode=mode,
-                backup_path=backup_path,
-            )
+            return _do_inspect_backup(backup_path=backup_path)
 
     @mcp.tool(name="import_database_backup", title="Import Database or Connections Backup (Secret-Free)")
     def import_database_backup(
@@ -103,7 +173,7 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Import a `.zip` backup or raw legacy SQLite `.db` from the planner's `backups_dir` or `imports_dir` (reported by `inspect_database_backup`).
 
-        Automatically upgrades older schema versions (`v0`..`v5` -> `v6`) and saves a `pre-import-*.zip`
+        Automatically upgrades older schema versions (`v0`..`v7` -> `v8`) and saves a `pre-import-*.zip`
         safety snapshot before modifying local data. Strictly secret-free (never accepts passphrases or
         decrypts `credentials.enc` via chat; unlock encrypted credentials in the Connections tab UI).
         For `import_mode='full'`, requires `confirm_replace=True` (otherwise returns a dry-run preview).
@@ -113,19 +183,10 @@ def register(ctx: ToolContext) -> None:
         if not isinstance(allow_demo_into_live, bool):
             raise ValueError("allow_demo_into_live must be a boolean.")
         with runtime._lifecycle_lock:
-            runtime.assert_no_active_sync("import_database_backup")
-            runtime.reload_live_profile_if_changed()
-            if import_mode == "connections_only" and not runtime.demo:
-                runtime.validate_live_profile_on_disk()
-            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
             if import_mode == "full" and not confirm_replace:
-                preview = inspect_backup_source(
-                    target_secrets=runtime.secrets,
-                    backups_dir=runtime.backups_dir,
-                    imports_dir=runtime.imports_dir,
-                    active_data_mode=mode,
-                    backup_path=backup_path,
-                )
+                runtime.assert_no_active_sync("import_database_backup")
+                runtime.reload_live_profile_if_changed()
+                preview = _do_inspect_backup(backup_path=backup_path)
                 return {
                     "status": "confirmation_required",
                     "message": (
@@ -135,28 +196,17 @@ def register(ctx: ToolContext) -> None:
                     ),
                     "preview": preview,
                 }
-            res = import_backup_source(
-                target_repo=runtime.repo,
-                current_profile=runtime.profile,
-                replace_profile_fn=runtime.replace_active_profile,
-                target_secrets=runtime.secrets,
-                backups_dir=runtime.backups_dir,
-                imports_dir=runtime.imports_dir,
-                active_data_mode=mode,
-                ensure_default_global_fn=runtime.ensure_default_global_sources,
+            return _do_import_backup(
+                tool_name="import_database_backup",
                 backup_path=backup_path,
+                archive_bytes=None,
+                filename=None,
                 import_mode=import_mode,
                 passphrase=None,
                 overwrite_existing_credentials=False,
                 allow_demo_into_live=allow_demo_into_live,
                 credentials_only=False,
-                demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
             )
-            runtime._restore_epoch[runtime.demo] += 1
-            runtime.clear_all_pending_auth(demo=runtime.demo)
-            if import_mode == "full":
-                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
-            return res
 
     # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
@@ -193,12 +243,11 @@ def register(ctx: ToolContext) -> None:
         """List saved `.zip`/`.db` backups and live credential readiness for the Connections tab UI."""
         with runtime._lifecycle_lock:
             runtime.reload_live_profile_if_changed()
-            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
             insts = runtime.repo.list_institutions(enabled_only=False)
             gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
             checklist = build_credential_setup_checklist(insts, gdrive_dump, runtime.secrets)
             return {
-                "data_mode": mode,
+                "data_mode": runtime.data_mode,
                 "backups_dir": str(runtime.backups_dir),
                 "imports_dir": str(runtime.imports_dir),
                 "current_schema_version": CURRENT_SCHEMA_VERSION,
@@ -218,22 +267,13 @@ def register(ctx: ToolContext) -> None:
         """Export a portable `.zip` backup (with optional passphrase-encrypted keyring bundle; bypasses LLM)."""
         if not isinstance(include_encrypted_credentials, bool):
             raise ValueError("include_encrypted_credentials must be a boolean.")
-        with runtime._lifecycle_lock:
-            runtime.reload_live_profile_if_changed()
-            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
-            res = create_backup_archive(
-                repo=runtime.repo,
-                profile=runtime.profile,
-                source_secrets=runtime.secrets,
-                backups_dir=runtime.backups_dir,
-                data_mode=mode,
-                scope=scope,
-                label=label,
-                include_encrypted_credentials=include_encrypted_credentials,
-                passphrase=passphrase if include_encrypted_credentials else None,
-            )
-            res["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
-            return res
+        return _do_export_backup(
+            scope=scope,
+            label=label,
+            include_encrypted_credentials=include_encrypted_credentials,
+            passphrase=passphrase,
+            include_backup_list=True,
+        )
 
     @_app_tool("app_inspect_backup")
     def app_inspect_backup(
@@ -244,16 +284,7 @@ def register(ctx: ToolContext) -> None:
         """Inspect a local backup file or UI-uploaded `.zip`/`.db` read-only with live Required Keys Checklist."""
         decoded = _decode_archive_base64(archive_base64)
         with runtime._lifecycle_lock:
-            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
-            return inspect_backup_source(
-                target_secrets=runtime.secrets,
-                backups_dir=runtime.backups_dir,
-                imports_dir=runtime.imports_dir,
-                active_data_mode=mode,
-                backup_path=backup_path,
-                archive_bytes=decoded,
-                filename=filename,
-            )
+            return _do_inspect_backup(backup_path=backup_path, archive_bytes=decoded, filename=filename)
 
     @_app_tool("app_import_backup")
     def app_import_backup(
@@ -276,21 +307,8 @@ def register(ctx: ToolContext) -> None:
         decoded = _decode_archive_base64(archive_base64)
         clean_pass = passphrase if (isinstance(passphrase, str) and passphrase != "") else None
         with runtime._lifecycle_lock:
-            if not credentials_only:
-                runtime.assert_no_active_sync("app_import_backup")
-            runtime.reload_live_profile_if_changed()
-            if (not credentials_only) and import_mode == "connections_only" and not runtime.demo:
-                runtime.validate_live_profile_on_disk()
-            mode: Literal["live", "demo"] = "demo" if runtime.demo else "live"
-            res = import_backup_source(
-                target_repo=runtime.repo,
-                current_profile=runtime.profile,
-                replace_profile_fn=runtime.replace_active_profile,
-                target_secrets=runtime.secrets,
-                backups_dir=runtime.backups_dir,
-                imports_dir=runtime.imports_dir,
-                active_data_mode=mode,
-                ensure_default_global_fn=runtime.ensure_default_global_sources,
+            res = _do_import_backup(
+                tool_name="app_import_backup",
                 backup_path=backup_path,
                 archive_bytes=decoded,
                 filename=filename,
@@ -299,13 +317,7 @@ def register(ctx: ToolContext) -> None:
                 overwrite_existing_credentials=overwrite_existing_credentials,
                 allow_demo_into_live=allow_demo_into_live,
                 credentials_only=credentials_only,
-                demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
             )
-            if not credentials_only:
-                runtime._restore_epoch[runtime.demo] += 1
-            runtime.clear_all_pending_auth(demo=runtime.demo)
-            if (not credentials_only) and import_mode == "full":
-                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
             res["connections"] = _build_connections_payload(include_ui_config=True)
             res["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
             return res

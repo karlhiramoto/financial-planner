@@ -228,6 +228,57 @@ def _simulate_single_path(
     return balances, bridge, min_balance, depletion_age
 
 
+def parse_drawdown_spend_inputs(
+    *,
+    annual_spend: Any = None,
+    annual_spend_currency: Any = None,
+    annual_spend_usd: Any = None,
+    annual_spend_eur: Any = None,
+    default_annual_spend: float,
+    default_annual_spend_currency: str,
+    allow_numeric_strings: bool = False,
+) -> tuple[bool, float, str, float | None, float | None]:
+    """Validate unified (`annual_spend`/`annual_spend_currency`) vs. legacy (`annual_spend_usd`/`annual_spend_eur`) inputs.
+
+    Returns ``(has_legacy_arg, spend_amount, spend_ccy, legacy_spend_usd, legacy_spend_eur)``.
+    Shared by ``simulate_retirement_drawdown`` and ``tools/dashboard.py`` to prevent validation drift.
+    """
+    has_unified_arg = annual_spend is not None or annual_spend_currency is not None
+    has_legacy_arg = annual_spend_usd is not None or annual_spend_eur is not None
+    if has_unified_arg and has_legacy_arg:
+        raise ValueError(
+            "Pass either annual_spend/annual_spend_currency OR legacy annual_spend_usd/annual_spend_eur, not both."
+        )
+
+    def _coerce(name: str, raw: Any, default: float) -> float:
+        if raw is None:
+            val: Any = default
+        elif allow_numeric_strings and isinstance(raw, str):
+            try:
+                val = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"{name} must be a valid number.") from exc
+        else:
+            val = raw
+        return _validate_finite(name, val, min_val=0.0, max_val=1e11)
+
+    if has_legacy_arg:
+        legacy_spend_usd = _coerce("annual_spend_usd", annual_spend_usd, 0.0)
+        legacy_spend_eur = _coerce("annual_spend_eur", annual_spend_eur, 0.0)
+        spend_ccy = "EUR" if (legacy_spend_usd == 0.0 and legacy_spend_eur > 0.0) else "USD"
+        return True, 0.0, spend_ccy, legacy_spend_usd, legacy_spend_eur
+
+    spend_amount = _coerce("annual_spend", annual_spend, default_annual_spend)
+    if annual_spend_currency is None:
+        spend_ccy = resolve_display_currency(default_annual_spend_currency)
+    elif isinstance(annual_spend_currency, str):
+        stripped_ccy = annual_spend_currency.strip()
+        spend_ccy = resolve_display_currency(stripped_ccy if stripped_ccy else default_annual_spend_currency)
+    else:
+        raise ValueError(f"annual_spend_currency must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}.")
+    return False, spend_amount, spend_ccy, None, None
+
+
 def simulate_retirement_drawdown(
     repo: LedgerRepository,
     profile: UserProfile,
@@ -269,46 +320,14 @@ def simulate_retirement_drawdown(
     if ret_age >= life_exp:
         raise ValueError(f"life_expectancy ({life_exp}) must be strictly greater than retirement_age ({ret_age}).")
 
-    has_unified_arg = annual_spend is not None or annual_spend_currency is not None
-    has_legacy_arg = annual_spend_usd is not None or annual_spend_eur is not None
-    if has_unified_arg and has_legacy_arg:
-        raise ValueError(
-            "Pass either annual_spend/annual_spend_currency OR legacy annual_spend_usd/annual_spend_eur, not both."
-        )
-
-    legacy_spend_usd: float | None = None
-    legacy_spend_eur: float | None = None
-    if has_legacy_arg:
-        legacy_spend_usd = _validate_finite(
-            "annual_spend_usd",
-            annual_spend_usd if annual_spend_usd is not None else 0.0,
-            min_val=0.0,
-            max_val=1e11,
-        )
-        legacy_spend_eur = _validate_finite(
-            "annual_spend_eur",
-            annual_spend_eur if annual_spend_eur is not None else 0.0,
-            min_val=0.0,
-            max_val=1e11,
-        )
-        spend_amount = 0.0
-        spend_ccy = "EUR" if (legacy_spend_usd == 0.0 and legacy_spend_eur > 0.0) else "USD"
-    else:
-        spend_amount = _validate_finite(
-            "annual_spend",
-            annual_spend if annual_spend is not None else float(pa.annual_spend),
-            min_val=0.0,
-            max_val=1e11,
-        )
-        if annual_spend_currency is None:
-            spend_ccy = resolve_display_currency(pa.annual_spend_currency)
-        elif isinstance(annual_spend_currency, str):
-            stripped_ccy = annual_spend_currency.strip()
-            spend_ccy = resolve_display_currency(stripped_ccy if stripped_ccy else pa.annual_spend_currency)
-        else:
-            raise ValueError(
-                f"annual_spend_currency must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}."
-            )
+    has_legacy_arg, spend_amount, spend_ccy, legacy_spend_usd, legacy_spend_eur = parse_drawdown_spend_inputs(
+        annual_spend=annual_spend,
+        annual_spend_currency=annual_spend_currency,
+        annual_spend_usd=annual_spend_usd,
+        annual_spend_eur=annual_spend_eur,
+        default_annual_spend=float(pa.annual_spend),
+        default_annual_spend_currency=pa.annual_spend_currency,
+    )
 
     if strategy not in VALID_STRATEGIES:
         raise ValueError(f"Unsupported strategy '{strategy}'. Expected one of {sorted(VALID_STRATEGIES)}.")

@@ -31,6 +31,7 @@ from ..util.currency import (
 )
 from ..util.dates import parse_iso_date_lenient as _parse_row_date
 from ..util.dates import parse_iso_date_strict as _parse_strict_iso_date
+from ..util.dates import utc_today
 from ..util.numbers import validate_int_range
 from .accounts import resolve_effective_account_names
 
@@ -2149,6 +2150,14 @@ def analyze_spending(
                 warnings.append(warn_msg)
                 seen_warnings.add(warn_msg)
     available_categories = build_available_categories(repo, primary_accounts=primary_accounts)
+    today_utc_str = utc_today().isoformat()
+
+    def _is_property_sold(prop: dict[str, Any]) -> bool:
+        if not prop.get("active"):
+            return True
+        disposed = str(prop.get("disposed_date") or "").strip()
+        return bool(disposed and disposed <= today_utc_str)
+
     available_properties = [
         {
             "id": str(p["id"]),
@@ -2156,7 +2165,7 @@ def analyze_spending(
             "property_role": str(p["property_role"]),
         }
         for p in properties_list
-        if p.get("active")
+        if not _is_property_sold(p)
     ]
     sold_properties = sorted(
         (
@@ -2166,7 +2175,7 @@ def analyze_spending(
                 "property_role": str(p["property_role"]),
             }
             for p in properties_list
-            if not p.get("active")
+            if _is_property_sold(p)
         ),
         key=lambda p: (p["name"], p["id"]),
     )

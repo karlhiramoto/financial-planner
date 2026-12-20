@@ -29,9 +29,9 @@ import httpx
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
 from ..util.numbers import safe_float as _safe_float
+from ..util.text import mask_account_identifier
 from ..util.text import mask_digits as _mask_digits
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
-from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_TELLER_API_BASE = "https://api.teller.io"
 DEFAULT_TX_COUNT = 250

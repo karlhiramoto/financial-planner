@@ -37,7 +37,7 @@ from ..engines.real_estate import get_real_estate_summary as compute_real_estate
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_signed_float as _parse_signed_float
 from ..tool_args import parse_strict_bool as _parse_strict_bool
-from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES
+from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES, validate_iso_currency_code
 from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE
 from . import ToolContext
@@ -304,9 +304,7 @@ def register(ctx: ToolContext) -> None:
 
             if existing is None or payload.get("currency") is not None:
                 raw_ccy = payload.get("currency")
-                ccy = "USD" if (existing is None and raw_ccy is None) else str(raw_ccy).strip().upper()
-                if len(ccy) != 3 or not ccy.isalpha():
-                    raise ValueError("currency must be a 3-letter ISO-4217 code (e.g. 'USD', 'EUR').")
+                ccy = "USD" if (existing is None and raw_ccy is None) else validate_iso_currency_code(raw_ccy)
                 data["currency"] = ccy
 
             if payload.get("estimated_value") is not None:
@@ -361,19 +359,34 @@ def register(ctx: ToolContext) -> None:
                     raise ValueError(f"Unsupported tax_insurance_paid_by '{tax_ins_paid_by}'.")
                 data["tax_insurance_paid_by"] = tax_ins_paid_by
 
+            def _validate_portal_fk(
+                raw_portal_id: Any,
+                *,
+                field: str,
+                expected_kind: str,
+                not_found_label: str,
+            ) -> str | None:
+                pid = _validate_opt_text(raw_portal_id, field, max_len=60)
+                if pid:
+                    pt = runtime.repo.get_property_portal(pid, conn=conn)
+                    if pt is None or not pt.get("active"):
+                        raise ValueError(f"{not_found_label} '{pid}' not found.")
+                    if pt["portal_kind"] != expected_kind:
+                        raise ValueError(
+                            f"Portal '{pid}' has kind '{pt['portal_kind']}', expected '{expected_kind}'."
+                        )
+                return pid
+
             if "pm_portal_id" in payload:
                 pm_portal_id = _validate_opt_text(payload.get("pm_portal_id"), "pm_portal_id", max_len=60)
-                if pm_portal_id:
-                    if role == "primary_residence":
-                        raise ValueError("Primary residences cannot be linked to a property manager portal.")
-                    pt = runtime.repo.get_property_portal(pm_portal_id, conn=conn)
-                    if pt is None or not pt.get("active"):
-                        raise ValueError(f"Property manager portal '{pm_portal_id}' not found.")
-                    if pt["portal_kind"] != "property_manager":
-                        raise ValueError(
-                            f"Portal '{pm_portal_id}' has kind '{pt['portal_kind']}', expected 'property_manager'."
-                        )
-                data["pm_portal_id"] = pm_portal_id
+                if pm_portal_id and role == "primary_residence":
+                    raise ValueError("Primary residences cannot be linked to a property manager portal.")
+                data["pm_portal_id"] = _validate_portal_fk(
+                    pm_portal_id,
+                    field="pm_portal_id",
+                    expected_kind="property_manager",
+                    not_found_label="Property manager portal",
+                )
 
             switched_to_primary = (
                 role == "primary_residence"
@@ -390,14 +403,12 @@ def register(ctx: ToolContext) -> None:
                     data["monthly_rent_target"] = 0.0
 
             if "hoa_portal_id" in payload:
-                hoa_portal_id = _validate_opt_text(payload.get("hoa_portal_id"), "hoa_portal_id", max_len=60)
-                if hoa_portal_id:
-                    pt = runtime.repo.get_property_portal(hoa_portal_id, conn=conn)
-                    if pt is None or not pt.get("active"):
-                        raise ValueError(f"HOA portal '{hoa_portal_id}' not found.")
-                    if pt["portal_kind"] != "hoa":
-                        raise ValueError(f"Portal '{hoa_portal_id}' has kind '{pt['portal_kind']}', expected 'hoa'.")
-                data["hoa_portal_id"] = hoa_portal_id
+                data["hoa_portal_id"] = _validate_portal_fk(
+                    payload.get("hoa_portal_id"),
+                    field="hoa_portal_id",
+                    expected_kind="hoa",
+                    not_found_label="HOA portal",
+                )
 
             if "statement_match_aliases" in payload:
                 data["statement_match_aliases"] = normalize_property_aliases(payload.get("statement_match_aliases"))
@@ -490,9 +501,7 @@ def register(ctx: ToolContext) -> None:
             if existing is None or payload.get("currency") is not None:
                 raw_ccy = payload.get("currency")
                 default_prop_ccy = str(prop_row.get("currency") or "USD").strip().upper()
-                ccy = default_prop_ccy if (existing is None and raw_ccy is None) else str(raw_ccy).strip().upper()
-                if len(ccy) != 3 or not ccy.isalpha():
-                    raise ValueError("currency must be a 3-letter ISO-4217 code.")
+                ccy = default_prop_ccy if (existing is None and raw_ccy is None) else validate_iso_currency_code(raw_ccy)
                 data["currency"] = ccy
             if payload.get("principal_balance") is not None:
                 data["principal_balance"] = _parse_non_negative_float(
@@ -603,9 +612,7 @@ def register(ctx: ToolContext) -> None:
                         f"Property '{prop_id}' is a primary_residence and cannot record rental 'rent_credit' entries."
                     )
                 default_prop_ccy = str(prop_row.get("currency") or "USD").strip().upper()
-                ccy = str(item.get("currency") or default_prop_ccy).strip().upper()
-                if len(ccy) != 3 or not ccy.isalpha():
-                    raise ValueError("currency must be a 3-letter ISO-4217 code.")
+                ccy = validate_iso_currency_code(item.get("currency") or default_prop_ccy)
                 amt_total = _parse_non_negative_float(
                     item.get("amount_total"), field="amount_total", default=0.0, max_value=1e12
                 )
@@ -714,6 +721,31 @@ def register(ctx: ToolContext) -> None:
             **_real_estate_refresh_bundle(currency, period, persist_snapshot=True, refresh_history=True),
         }
 
+    def _delete_re_entity(
+        entity_id: str,
+        *,
+        id_key: str,
+        delete_fn: Any,
+        currency: str | None,
+        period: str,
+        refresh_snapshot_and_history: bool,
+    ) -> dict[str, Any]:
+        norm_period = normalize_real_estate_period(period)
+        clean_id = str(entity_id or "").strip()
+        if not clean_id:
+            raise ValueError(f"{id_key} is required.")
+        deleted = bool(delete_fn(clean_id))
+        return {
+            "status": "deleted" if deleted else "not_found",
+            id_key: clean_id,
+            **_real_estate_refresh_bundle(
+                currency,
+                norm_period,
+                persist_snapshot=deleted and refresh_snapshot_and_history,
+                refresh_history=deleted and refresh_snapshot_and_history,
+            ),
+        }
+
     @_app_tool("app_delete_property")
     def app_delete_property(
         property_id: str,
@@ -721,16 +753,14 @@ def register(ctx: ToolContext) -> None:
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Delete a property and its cascaded mortgages/cashflows/ledger entries from the local ledger."""
-        period = normalize_real_estate_period(period)  # validate before mutating
-        clean_id = str(property_id or "").strip()
-        if not clean_id:
-            raise ValueError("property_id is required.")
-        deleted = runtime.repo.delete_property(clean_id)
-        return {
-            "status": "deleted" if deleted else "not_found",
-            "property_id": clean_id,
-            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted, refresh_history=deleted),
-        }
+        return _delete_re_entity(
+            property_id,
+            id_key="property_id",
+            delete_fn=runtime.repo.delete_property,
+            currency=currency,
+            period=period,
+            refresh_snapshot_and_history=True,
+        )
 
     @_app_tool("app_upsert_mortgage")
     def app_upsert_mortgage(
@@ -754,16 +784,14 @@ def register(ctx: ToolContext) -> None:
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Delete a mortgage from the local SQLite ledger."""
-        period = normalize_real_estate_period(period)  # validate before mutating
-        clean_id = str(mortgage_id or "").strip()
-        if not clean_id:
-            raise ValueError("mortgage_id is required.")
-        deleted = runtime.repo.delete_mortgage(clean_id)
-        return {
-            "status": "deleted" if deleted else "not_found",
-            "mortgage_id": clean_id,
-            **_real_estate_refresh_bundle(currency, period, persist_snapshot=deleted, refresh_history=deleted),
-        }
+        return _delete_re_entity(
+            mortgage_id,
+            id_key="mortgage_id",
+            delete_fn=runtime.repo.delete_mortgage,
+            currency=currency,
+            period=period,
+            refresh_snapshot_and_history=True,
+        )
 
     @_app_tool("app_upsert_property_portal")
     def app_upsert_property_portal(
@@ -783,16 +811,14 @@ def register(ctx: ToolContext) -> None:
         period: str = "TTM",
     ) -> dict[str, Any]:
         """Delete a real estate portal from the local SQLite ledger (unlinking properties/mortgages cleanly)."""
-        period = normalize_real_estate_period(period)  # validate before mutating
-        clean_id = str(portal_id or "").strip()
-        if not clean_id:
-            raise ValueError("portal_id is required.")
-        deleted = runtime.repo.delete_property_portal(clean_id)
-        return {
-            "status": "deleted" if deleted else "not_found",
-            "portal_id": clean_id,
-            **_real_estate_refresh_bundle(currency, period),
-        }
+        return _delete_re_entity(
+            portal_id,
+            id_key="portal_id",
+            delete_fn=runtime.repo.delete_property_portal,
+            currency=currency,
+            period=period,
+            refresh_snapshot_and_history=False,
+        )
 
     @_app_tool("app_upsert_property_ledger_entry")
     def app_upsert_property_ledger_entry(

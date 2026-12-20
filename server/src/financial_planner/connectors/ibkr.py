@@ -537,7 +537,7 @@ class IbkrFlexConnector:
             )
 
         base_url = validate_secure_endpoint_url(
-            str(cfg.get("base_url") or IBKR_FLEX_DEFAULT_BASE_URL),
+            str(cfg.get("base_url") or cfg.get("api_base_url") or IBKR_FLEX_DEFAULT_BASE_URL),
             allow_localhost=True,
         ).rstrip("/")
         base_host = (urlparse(base_url).hostname or "").lower()
@@ -694,7 +694,7 @@ class IbkrFlexConnector:
             cursor_end = cursor_start - timedelta(days=1)
 
         base_url = validate_secure_endpoint_url(
-            str(cfg.get("base_url") or IBKR_FLEX_DEFAULT_BASE_URL),
+            str(cfg.get("base_url") or cfg.get("api_base_url") or IBKR_FLEX_DEFAULT_BASE_URL),
             allow_localhost=True,
         ).rstrip("/")
         base_host = (urlparse(base_url).hostname or "").lower()

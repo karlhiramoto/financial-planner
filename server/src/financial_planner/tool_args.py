@@ -15,6 +15,15 @@ from typing import Any
 from .constants import SPENDING_WINDOW_DAYS
 
 
+def _coerce_float_strict(raw: Any, *, field: str) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"{field} must be a finite number, not a boolean.")
+    try:
+        return float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a valid number.") from exc
+
+
 def parse_non_negative_float(
     raw: Any,
     *,
@@ -22,15 +31,7 @@ def parse_non_negative_float(
     default: float,
     max_value: float | None = None,
 ) -> float:
-    if raw is None:
-        val = default
-    else:
-        if isinstance(raw, bool):
-            raise ValueError(f"{field} must be a finite number, not a boolean.")
-        try:
-            val = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field} must be a valid number.") from exc
+    val = default if raw is None else _coerce_float_strict(raw, field=field)
     if not math.isfinite(val) or val < 0.0:
         raise ValueError(f"{field} must be a finite number >= 0.")
     if max_value is not None and val > max_value:
@@ -45,33 +46,16 @@ def parse_signed_float(
     min_value: float = -1e12,
     max_value: float = 1e12,
 ) -> float:
-    if isinstance(raw, bool):
-        raise ValueError(f"{field} must be a finite number, not a boolean.")
-    try:
-        val = float(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field} must be a valid number.") from exc
+    val = _coerce_float_strict(raw, field=field)
     if not math.isfinite(val) or val < min_value or val > max_value:
         raise ValueError(f"{field} must be a finite number between {min_value} and {max_value}.")
     return val
 
 
 def parse_optional_tax_year(raw: Any) -> int | None:
-    if raw is None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
-    if isinstance(raw, bool):
-        raise ValueError("tax_year must be an integer between 1900 and 2100.")
-    if isinstance(raw, str) and not raw.strip():
-        return None
-    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
-        raise ValueError("tax_year must be an integer between 1900 and 2100.")
-    try:
-        year = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("tax_year must be an integer between 1900 and 2100.") from exc
-    if year < 1900 or year > 2100:
-        raise ValueError("tax_year must be between 1900 and 2100.")
-    return year
+    return parse_int_range(raw, field="tax_year", default=1900, min_val=1900, max_val=2100)
 
 
 def parse_finite_float(
@@ -82,15 +66,7 @@ def parse_finite_float(
     min_val: float | None = None,
     max_val: float | None = None,
 ) -> float:
-    if raw is None:
-        val = default
-    else:
-        if isinstance(raw, bool):
-            raise ValueError(f"{field} must be a finite number, not a boolean.")
-        try:
-            val = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field} must be a valid number.") from exc
+    val = default if raw is None else _coerce_float_strict(raw, field=field)
     if not math.isfinite(val):
         raise ValueError(f"{field} must be a finite number.")
     if min_val is not None and val < min_val:

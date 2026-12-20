@@ -20,6 +20,7 @@ from .connectors.enable_banking import (
     SHARED_ENABLE_BANKING_SECRET_ID,
     validate_enable_banking_app_id,
 )
+from .connectors.oauth import parse_oauth_token_json
 from .connectors.plaid import (
     SHARED_PLAID_SECRET_ID,
     get_shared_plaid_status,
@@ -150,6 +151,9 @@ def _credentials_present(
     pair = key_map.get(connector_type)
     if not pair or not secrets.has_secret(pair[0], pair[1]):
         return False
+    if connector_type == "robinhood_mcp":
+        tok = parse_oauth_token_json(secrets.get_secret(inst_id, "oauth_token_json"))
+        return bool(tok and (str(tok.get("access_token") or "").strip() or str(tok.get("refresh_token") or "").strip()))
     if connector_type == "ibkr_flex":
         return bool(str(cfg.get("query_id") or "").strip())
     if connector_type == "schwab_mcp":

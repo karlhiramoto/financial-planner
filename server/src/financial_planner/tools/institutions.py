@@ -58,7 +58,7 @@ from ..profile import (
 )
 from ..tool_args import parse_int_range as _parse_int_range
 from ..tool_args import parse_strict_bool as _parse_strict_bool
-from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES
+from ..util.currency import SUPPORTED_DISPLAY_CURRENCIES as SUPPORTED_DISPLAY_CURRENCIES
 from ..util.text import CONTROL_CHAR_RE
 from . import ToolContext
 
@@ -281,6 +281,15 @@ def register(ctx: ToolContext) -> None:
                             raw_days, field=days_key, default=90, min_val=1, max_val=730
                         )
 
+            if "tx_count" in cleaned_cfg:
+                raw_count = cleaned_cfg["tx_count"]
+                if isinstance(raw_count, str) and not raw_count.strip():
+                    cleaned_cfg.pop("tx_count", None)
+                else:
+                    cleaned_cfg["tx_count"] = _parse_int_range(
+                        raw_count, field="tx_count", default=100, min_val=1, max_val=1000
+                    )
+
             if "query_id" in cleaned_cfg:
                 qid = str(cleaned_cfg["query_id"]).strip()
                 if not qid or len(qid) > 64 or CONTROL_CHAR_RE.search(qid):
@@ -295,7 +304,7 @@ def register(ctx: ToolContext) -> None:
                         cleaned_cfg.pop(app_key, None)
                 if cleaned_cfg.get("aspsp_country"):
                     cc = str(cleaned_cfg["aspsp_country"]).strip().upper()
-                    if len(cc) != 2 or not cc.isalpha():
+                    if len(cc) != 2 or not cc.isascii() or not cc.isalpha():
                         raise ValueError("aspsp_country must be a 2-letter ISO-3166 country code (e.g. 'ES').")
                     cleaned_cfg["aspsp_country"] = cc
                 elif "aspsp_country" in cleaned_cfg:
@@ -498,13 +507,7 @@ def register(ctx: ToolContext) -> None:
             raise ValueError("include_in_net_worth must be a boolean.")
         if not isinstance(reset_overrides, bool):
             raise ValueError("reset_overrides must be a boolean.")
-        allowed_ccys = sorted(SUPPORTED_DISPLAY_CURRENCIES)
-        if currency is not None and not isinstance(currency, str):
-            raise ValueError(f"currency must be one of {allowed_ccys}.")
-        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
-        req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
-        if req_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
-            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected one of {allowed_ccys}.")
+        req_ccy = runtime.resolve_display_currency(currency, strict=True)
 
         updated_account = runtime.repo.update_account_metadata(
             account_id,

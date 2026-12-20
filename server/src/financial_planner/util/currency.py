@@ -49,6 +49,14 @@ def resolve_display_currency(currency: Any) -> str:
     return display_ccy
 
 
+def validate_iso_currency_code(raw: Any, *, field: str = "currency") -> str:
+    """Validate and normalize a 3-letter ASCII ISO-4217 currency code (e.g. ``USD``, ``EUR``)."""
+    ccy = str(raw or "").strip().upper()
+    if len(ccy) != 3 or not ccy.isascii() or not ccy.isalpha():
+        raise ValueError(f"{field} must be a 3-letter ISO-4217 code (e.g. 'USD', 'EUR').")
+    return ccy
+
+
 def format_fx_pair(currency: str, usd_per_ccy: float) -> str:
     """Format a USD FX pair in standard market convention (e.g. ``EUR/USD 1.1400``, ``USD/JPY 150.00``)."""
     ccy = norm_currency(currency, default="USD")
@@ -62,3 +70,11 @@ def format_fx_pair(currency: str, usd_per_ccy: float) -> str:
     if ccy == "JPY":
         return f"USD/JPY {1.0 / rate:.2f}"
     return f"{ccy}/USD {rate:.4f}"
+
+
+def format_fx_fallback_warning(currency: str, usd_per_ccy: float, *, subject: str | None = None) -> str:
+    """Build a consistent missing-cache FX fallback warning message for ``currency``/USD."""
+    ccy = norm_currency(currency, default="USD")
+    pair_str = format_fx_pair(ccy, usd_per_ccy)
+    suffix = f" for {subject}" if subject else ""
+    return f"No cached {ccy}/USD FX rates found; using fallback rate ({pair_str}){suffix} until GLOBAL market sync runs."

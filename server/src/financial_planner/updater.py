@@ -21,134 +21,157 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import io
 import json
 import os
-import posixpath
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import urllib.parse
 import uuid
 import zipfile
-import zlib
 from collections.abc import Callable, Sequence
-from datetime import datetime, UTC
-from html.parser import HTMLParser
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
 from . import __version__ as PACKAGE_VERSION
+from ._release_common import (
+    ALLOWED_API_HOSTS as ALLOWED_API_HOSTS,
+)
+from ._release_common import (
+    ALLOWED_DOWNLOAD_HOSTS as ALLOWED_DOWNLOAD_HOSTS,
+)
+from ._release_common import (
+    ALLOWED_RELEASE_PAGE_PREFIX as ALLOWED_RELEASE_PAGE_PREFIX,
+)
+from ._release_common import (
+    CONTROL_OR_WS_RE as CONTROL_OR_WS_RE,
+)
+from ._release_common import (
+    GITHUB_API_BASE as GITHUB_API_BASE,
+)
+from ._release_common import (
+    GITHUB_LATEST_RELEASE_URL as GITHUB_LATEST_RELEASE_URL,
+)
+from ._release_common import (
+    GITHUB_REPO_NAME as GITHUB_REPO_NAME,
+)
+from ._release_common import (
+    GITHUB_REPO_OWNER as GITHUB_REPO_OWNER,
+)
+from ._release_common import (
+    INSTALL_SOURCE_RELEASE_INSTALLER as INSTALL_SOURCE_RELEASE_INSTALLER,
+)
+from ._release_common import (
+    MAX_API_RESPONSE_BYTES as MAX_API_RESPONSE_BYTES,
+)
+from ._release_common import (
+    MAX_CHECKSUMS_BYTES as MAX_CHECKSUMS_BYTES,
+)
+from ._release_common import (
+    MAX_DOWNLOAD_BYTES as MAX_DOWNLOAD_BYTES,
+)
+from ._release_common import (
+    MAX_REDIRECTS as MAX_REDIRECTS,
+)
+from ._release_common import (
+    MAX_ZIP_FILES as MAX_ZIP_FILES,
+)
+from ._release_common import (
+    MAX_ZIP_SINGLE_FILE_BYTES as MAX_ZIP_SINGLE_FILE_BYTES,
+)
+from ._release_common import (
+    MAX_ZIP_TOTAL_BYTES as MAX_ZIP_TOTAL_BYTES,
+)
+from ._release_common import (
+    SEMVER_RE as SEMVER_RE,
+)
+from ._release_common import (
+    SHA256_LINE_RE as SHA256_LINE_RE,
+)
+from ._release_common import (
+    UI_BUNDLE_REL as UI_BUNDLE_REL,
+)
+from ._release_common import (
+    WINDOWS_FORBIDDEN_CHARS_RE as WINDOWS_FORBIDDEN_CHARS_RE,
+)
+from ._release_common import (
+    WINDOWS_RESERVED_NAMES as WINDOWS_RESERVED_NAMES,
+)
+from ._release_common import (
+    ZIP_CHUNK_BYTES as ZIP_CHUNK_BYTES,
+)
+from ._release_common import (
+    CspHtmlInspector as _CspHtmlInspector,  # noqa: F401
+)
+from ._release_common import (
+    canonical_version as _canonical_version,
+)
+from ._release_common import (
+    confined_target_path as _common_confined_target_path,
+)
+from ._release_common import (
+    extract_and_verify_plugin_zip as _common_extract_and_verify_plugin_zip,
+)
+from ._release_common import (
+    extract_plugin_zip_stream as _common_extract_plugin_zip_stream,
+)
+from ._release_common import (
+    has_dot_segment as _has_dot_segment,
+)
+from ._release_common import (
+    parse_semver as parse_semver,
+)
+from ._release_common import (
+    parse_sha256sums as _common_parse_sha256sums,
+)
+from ._release_common import (
+    read_plugin_manifest_version as _read_plugin_manifest_version,
+)
+from ._release_common import (
+    safe_zip_member_path as _common_safe_zip_member_path,
+)
+from ._release_common import (
+    stamp_installer_metadata as _common_stamp_installer_metadata,
+)
+from ._release_common import (
+    sync_staged_tree_into_target as _common_sync_staged_tree_into_target,
+)
+from ._release_common import (
+    verify_dashboard_html_bytes as _common_verify_dashboard_html_bytes,
+)
 from .profile import ensure_private_dir
+from .util.atomic import atomic_copy_file as _util_atomic_copy_file
+from .util.atomic import atomic_write_bytes as _util_atomic_write_bytes
+from .util.dates import parse_iso_utc as _parse_iso_utc
+from .util.dates import utc_now_iso as _utc_now_iso
 
 InstallMode = Literal["release_managed", "git_checkout", "marketplace_readonly", "unknown"]
 
-GITHUB_REPO_OWNER = "karlhiramoto"
-GITHUB_REPO_NAME = "financial-planner"
 UPDATE_CHECK_TTL_HOURS = 24
 MIN_NODE_VERSION = (22, 12)
-
-GITHUB_API_BASE = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
-GITHUB_LATEST_RELEASE_URL = f"{GITHUB_API_BASE}/releases/latest"
-ALLOWED_API_HOSTS: frozenset[str] = frozenset({"api.github.com"})
-ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
-    {
-        "github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-    }
-)
-ALLOWED_RELEASE_PAGE_PREFIX = f"https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/"
 ALLOWED_GIT_REMOTE_PREFIXES: tuple[str, ...] = ("https://", "ssh://", "git@")
-
-SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 NODE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)")
-SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
-CONTROL_OR_WS_RE = re.compile(r"[\x00-\x20\x7f\\]")
 URL_CREDENTIAL_RE = re.compile(r"(https?://)([^/\s@]+)@")
-WINDOWS_FORBIDDEN_CHARS_RE = re.compile(r'[:<>"|?*\x00-\x1f\x7f]')
-WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
-
-UI_BUNDLE_REL = Path("server") / "src" / "financial_planner" / "ui_dist" / "dashboard.html"
 UPDATE_STATE_FILENAME = "update_state.json"
 
 CHECK_TIMEOUT_SECONDS = 5.0
 DOWNLOAD_TIMEOUT_SECONDS = 30.0
-MAX_API_RESPONSE_BYTES = 1 * 1024 * 1024
-MAX_CHECKSUMS_BYTES = 256 * 1024
-MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
-MAX_ZIP_FILES = 500
-MAX_ZIP_SINGLE_FILE_BYTES = 10 * 1024 * 1024
-MAX_ZIP_TOTAL_BYTES = 25 * 1024 * 1024
 MAX_RELEASE_NOTES_CHARS = 1600
-MAX_REDIRECTS = 5
-ZIP_CHUNK_BYTES = 65536
 
 _UPDATE_APPLY_LOCK = threading.Lock()
 _PROCESS_BOOT_ID = uuid.uuid4().hex
-INSTALL_SOURCE_RELEASE_INSTALLER = "github_release_installer"
 GIT_COMMAND_TIMEOUT_SECONDS = 180
 UI_REBUILD_TIMEOUT_SECONDS = 600
 
 
 class PluginUpdateError(RuntimeError):
     """Structured error raised when update check or installation fails safely."""
-
-
-class _CspHtmlInspector(HTMLParser):
-    """Strict single-file CSP inspector evaluating every attribute occurrence (first-attribute-wins safe)."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.violations: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag_l = tag.lower()
-        if tag_l == "script":
-            for k, v in attrs:
-                if k.lower() in {"src", "href", "xlink:href"} and (v or "").strip():
-                    self.violations.append(f"<script {k.lower()}={(v or '').strip()!r}>")
-        elif tag_l == "link":
-            for k, v in attrs:
-                if k.lower() == "href":
-                    href = (v or "").strip()
-                    if href and not href.lower().startswith("data:"):
-                        self.violations.append(f"<link href={href!r}>")
-        elif tag_l == "base":
-            for k, v in attrs:
-                if k.lower() == "href" and (v or "").strip():
-                    self.violations.append(f"<base href={(v or '').strip()!r}>")
-        elif tag_l in {"iframe", "frame", "embed"}:
-            for k, v in attrs:
-                kl = k.lower()
-                if kl == "src" and (v or "").strip():
-                    self.violations.append(f"<{tag_l} src={(v or '').strip()!r}>")
-                elif tag_l == "iframe" and kl == "srcdoc":
-                    self.violations.append("<iframe srcdoc=...>")
-        elif tag_l == "object":
-            for k, v in attrs:
-                if k.lower() == "data" and (v or "").strip():
-                    self.violations.append(f"<object data={(v or '').strip()!r}>")
-        elif tag_l == "meta":
-            is_refresh = any(k.lower() == "http-equiv" and (v or "").strip().lower() == "refresh" for k, v in attrs)
-            if is_refresh:
-                self.violations.append("<meta http-equiv='refresh'>")
 
 
 CommandRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
@@ -181,42 +204,6 @@ def _redact_git_output(text: str) -> str:
     return URL_CREDENTIAL_RE.sub(r"\1***@", text).strip()
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
-
-
-def parse_semver(raw: str | None) -> tuple[int, int, int] | None:
-    """Parse strict MAJOR.MINOR.PATCH (optional single leading 'v'); returns None on pre-release or malformed text."""
-    if not isinstance(raw, str):
-        return None
-    m = SEMVER_RE.match(raw.strip())
-    if not m:
-        return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-
-
-def _canonical_version(raw: str | None) -> str | None:
-    parsed = parse_semver(raw)
-    if parsed is None:
-        return None
-    return f"{parsed[0]}.{parsed[1]}.{parsed[2]}"
-
-
 def is_newer_version(latest: str | None, current: str | None) -> bool:
     latest_t = parse_semver(latest)
     current_t = parse_semver(current)
@@ -239,16 +226,7 @@ def detect_plugin_root(plugin_root: Path | None = None) -> Path:
 
 def read_installed_version(plugin_root: Path) -> str:
     """Read plugin version from `plugin.json` (falling back to package `__version__`)."""
-    manifest_path = plugin_root / "plugin.json"
-    if manifest_path.is_file():
-        try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            ver = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
-            if ver:
-                return ver
-        except (OSError, ValueError):
-            pass
-    return PACKAGE_VERSION
+    return _read_plugin_manifest_version(plugin_root, default=PACKAGE_VERSION)
 
 
 def _is_dir_writable(path: Path) -> bool:
@@ -274,16 +252,6 @@ def detect_install_mode(plugin_root: Path) -> InstallMode:
         except (OSError, ValueError):
             pass
     return "marketplace_readonly"
-
-
-def _has_dot_segment(path: str) -> bool:
-    for candidate in (path, urllib.parse.unquote(path)):
-        if "\\" in candidate or "\x00" in candidate:
-            return True
-        for seg in candidate.split("/"):
-            if seg in {".", ".."}:
-                return True
-    return False
 
 
 def validate_github_url(url: str, *, allowed_hosts: frozenset[str], expect_api: bool = False) -> str:
@@ -370,29 +338,8 @@ def _load_update_state(data_dir: Path) -> dict[str, Any]:
 def _save_update_state(data_dir: Path, state: dict[str, Any]) -> None:
     ensure_private_dir(data_dir)
     path = data_dir / UPDATE_STATE_FILENAME
-    tmp = data_dir / f".{UPDATE_STATE_FILENAME}.{os.getpid()}.{threading.get_ident()}.tmp"
     payload = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    tmp.write_bytes(payload)
-    if sys.platform != "win32":
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-    try:
-        for attempt in range(4):
-            try:
-                tmp.replace(path)
-                break
-            except PermissionError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    _util_atomic_write_bytes(path, payload, private=True, base_delay_seconds=0.02)
 
 
 def _is_cache_fresh(last_checked_at: str | None, *, ttl_hours: int = UPDATE_CHECK_TTL_HOURS) -> bool:
@@ -650,145 +597,27 @@ def check_for_updates(
 
 def parse_sha256sums(text: str) -> dict[str, str]:
     """Parse `SHA256SUMS.txt` strictly: bare filenames (or `./<name>`) only, rejecting conflicting duplicates."""
-    sums: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        m = SHA256_LINE_RE.match(line)
-        if not m:
-            continue
-        digest = m.group(1).lower()
-        raw_name = m.group(2).strip()
-        if raw_name.startswith("./"):
-            raw_name = raw_name[2:]
-        if not raw_name or "/" in raw_name or "\\" in raw_name or raw_name in {".", ".."}:
-            continue
-        existing = sums.get(raw_name)
-        if existing is not None and existing != digest:
-            raise PluginUpdateError(f"SHA256SUMS.txt contains conflicting checksums for '{raw_name}'.")
-        sums[raw_name] = digest
-    return sums
+    return _common_parse_sha256sums(text, error_cls=PluginUpdateError)
 
 
 def _safe_zip_member_path(name: str) -> str:
-    if not name or "\x00" in name:
-        raise PluginUpdateError(f"Unsafe archive member name: {name!r}")
-    normalized = name.replace("\\", "/")
-    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
-        raise PluginUpdateError(f"Absolute path in archive is forbidden: {name!r}")
-    clean = posixpath.normpath(normalized)
-    if clean in {".", ".."} or clean.startswith("../") or "/../" in f"/{clean}/":
-        raise PluginUpdateError(f"Path traversal in archive is forbidden: {name!r}")
-    for seg in clean.split("/"):
-        if not seg or seg in {".", ".."} or seg.endswith((".", " ")) or WINDOWS_FORBIDDEN_CHARS_RE.search(seg):
-            raise PluginUpdateError(f"Unsafe path segment in archive: {name!r}")
-        stem = seg.split(".", 1)[0].rstrip(" ").upper()
-        if stem in WINDOWS_RESERVED_NAMES:
-            raise PluginUpdateError(f"Windows reserved filename in archive is forbidden: {name!r}")
-    return clean
+    return _common_safe_zip_member_path(name, error_cls=PluginUpdateError)
 
 
 def _verify_dashboard_html_bytes(raw: bytes) -> None:
-    if not raw:
-        raise PluginUpdateError("Downloaded dashboard.html is empty.")
-    if len(raw) >= MAX_ZIP_SINGLE_FILE_BYTES:
-        raise PluginUpdateError("Downloaded dashboard.html exceeds Antigravity's 10 MiB limit.")
-    try:
-        text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise PluginUpdateError("Downloaded dashboard.html is not valid UTF-8.") from exc
-    inspector = _CspHtmlInspector()
-    inspector.feed(text)
-    inspector.close()
-    if inspector.violations:
-        raise PluginUpdateError(f"Downloaded dashboard.html failed CSP check: {', '.join(inspector.violations)}")
+    _common_verify_dashboard_html_bytes(raw, error_cls=PluginUpdateError)
 
 
 def _extract_plugin_zip_stream(zf: zipfile.ZipFile, staging_root: Path, *, expected_version: str) -> list[str]:
-    infos = zf.infolist()
-    if len(infos) > MAX_ZIP_FILES:
-        raise PluginUpdateError(f"Release zip has {len(infos)} entries (max {MAX_ZIP_FILES}).")
-
-    extracted: list[str] = []
-    seen_ci: set[str] = set()
-    total_actual_bytes = 0
-
-    for info in infos:
-        file_type = (info.external_attr >> 16) & 0o170000
-        if stat.S_ISLNK(file_type):
-            raise PluginUpdateError(f"Symlink entry inside release zip is forbidden: {info.filename!r}")
-        if file_type != 0 and not (stat.S_ISREG(file_type) or stat.S_ISDIR(file_type)):
-            raise PluginUpdateError(f"Non-regular file entry inside release zip is forbidden: {info.filename!r}")
-        if info.is_dir():
-            continue
-
-        rel_posix = _safe_zip_member_path(info.filename)
-        ci_key = rel_posix.casefold()
-        if ci_key in seen_ci:
-            raise PluginUpdateError(f"Duplicate or case-colliding zip entry is forbidden: {rel_posix!r}")
-        seen_ci.add(ci_key)
-
-        if info.file_size > MAX_ZIP_SINGLE_FILE_BYTES:
-            raise PluginUpdateError(f"Zip entry '{rel_posix}' exceeds single-file size limit.")
-
-        dest = (staging_root / rel_posix).resolve()
-        try:
-            dest.relative_to(staging_root)
-        except ValueError as exc:
-            raise PluginUpdateError(f"Zip entry escapes staging directory: {rel_posix!r}") from exc
-
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        member_bytes = 0
-        with zf.open(info, "r") as src_stream, dest.open("wb") as out_stream:
-            while True:
-                chunk = src_stream.read(ZIP_CHUNK_BYTES)
-                if not chunk:
-                    break
-                member_bytes += len(chunk)
-                total_actual_bytes += len(chunk)
-                if member_bytes > MAX_ZIP_SINGLE_FILE_BYTES:
-                    raise PluginUpdateError(f"Zip entry '{rel_posix}' actual size exceeds single-file limit.")
-                if total_actual_bytes > MAX_ZIP_TOTAL_BYTES:
-                    raise PluginUpdateError(f"Release zip exceeds {MAX_ZIP_TOTAL_BYTES} byte uncompressed limit.")
-                out_stream.write(chunk)
-
-        if sys.platform != "win32":
-            unix_perm = (info.external_attr >> 16) & 0o777
-            safe_mode = 0o755 if (unix_perm & 0o111) else 0o644
-            try:
-                os.chmod(dest, safe_mode)
-            except OSError:
-                pass
-        extracted.append(rel_posix)
-
-    required = (
-        "plugin.json",
-        "mcp_config.json",
-        "hooks.json",
-        "hooks/readonly_guard.py",
-        "RELEASE_METADATA.json",
-        UI_BUNDLE_REL.as_posix(),
+    return _common_extract_plugin_zip_stream(
+        zf,
+        staging_root,
+        expected_version=expected_version,
+        max_files=MAX_ZIP_FILES,
+        max_single_file_bytes=MAX_ZIP_SINGLE_FILE_BYTES,
+        max_total_bytes=MAX_ZIP_TOTAL_BYTES,
+        error_cls=PluginUpdateError,
     )
-    missing = [rel for rel in required if not (staging_root / rel).is_file()]
-    if missing:
-        raise PluginUpdateError(f"Staged release is missing required files: {', '.join(missing)}")
-
-    try:
-        manifest = json.loads((staging_root / "plugin.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise PluginUpdateError("Staged plugin.json is invalid JSON.") from exc
-    if not isinstance(manifest, dict):
-        raise PluginUpdateError("Staged plugin.json must be a JSON object.")
-    staged_ver = str(manifest.get("version") or "").strip()
-    expected_clean = _canonical_version(expected_version) or expected_version.removeprefix("v")
-    if staged_ver != expected_clean:
-        raise PluginUpdateError(
-            f"Staged plugin.json version ({staged_ver!r}) does not match expected version ({expected_clean!r})."
-        )
-
-    _verify_dashboard_html_bytes((staging_root / UI_BUNDLE_REL).read_bytes())
-    return sorted(extracted)
 
 
 def extract_and_verify_plugin_zip(
@@ -798,98 +627,33 @@ def extract_and_verify_plugin_zip(
     expected_version: str,
 ) -> list[str]:
     """Safely stream-extract a release zip (from Path or in-memory bytes) and validate required artifacts."""
-    staging_root = staging_dir.resolve()
-    staging_root.mkdir(parents=True, exist_ok=True)
-    file_obj: Path | io.BytesIO = io.BytesIO(zip_source) if isinstance(zip_source, bytes) else zip_source
-    try:
-        with zipfile.ZipFile(file_obj, "r") as zf:
-            return _extract_plugin_zip_stream(zf, staging_root, expected_version=expected_version)
-    except PluginUpdateError:
-        raise
-    except (zipfile.BadZipFile, zlib.error, RuntimeError, OSError) as exc:
-        raise PluginUpdateError(f"Release archive could not be extracted safely: {exc.__class__.__name__}") from exc
+    return _common_extract_and_verify_plugin_zip(
+        zip_source,
+        staging_dir,
+        expected_version=expected_version,
+        max_files=MAX_ZIP_FILES,
+        max_single_file_bytes=MAX_ZIP_SINGLE_FILE_BYTES,
+        max_total_bytes=MAX_ZIP_TOTAL_BYTES,
+        error_cls=PluginUpdateError,
+    )
 
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
-    if dst.is_symlink():
-        raise PluginUpdateError(f"Refusing to overwrite symlink inside plugin directory: '{dst.name}'.")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    shutil.copyfile(src, tmp)
-    if sys.platform != "win32":
-        try:
-            shutil.copymode(src, tmp)
-        except OSError:
-            pass
-    try:
-        for attempt in range(4):
-            try:
-                tmp.replace(dst)
-                break
-            except PermissionError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    _util_atomic_copy_file(src, dst, reject_symlink=True, symlink_error_cls=PluginUpdateError)
 
 
 def _atomic_write_bytes(dst: Path, data: bytes) -> None:
-    if dst.is_symlink():
-        raise PluginUpdateError(f"Refusing to overwrite symlink inside plugin directory: '{dst.name}'.")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_bytes(data)
-    try:
-        for attempt in range(4):
-            try:
-                tmp.replace(dst)
-                break
-            except PermissionError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    _util_atomic_write_bytes(dst, data, reject_symlink=True, symlink_error_cls=PluginUpdateError)
 
 
 def _confined_target_path(base_root: Path, rel_posix: str) -> Path:
     """Resolve `base_root / rel_posix`, ensuring no parent/leaf symlink escapes `base_root`."""
-    safe_rel = _safe_zip_member_path(rel_posix)
-    cur = base_root
-    for part in safe_rel.split("/"):
-        cur = cur / part
-        if cur.is_symlink():
-            raise PluginUpdateError(f"Refusing to traverse symlink inside target directory: {safe_rel!r}")
-    resolved = cur.resolve()
-    try:
-        resolved.relative_to(base_root)
-    except ValueError as exc:
-        raise PluginUpdateError(f"Path escapes target root: {safe_rel!r}") from exc
-    return resolved
+    return _common_confined_target_path(base_root, rel_posix, error_cls=PluginUpdateError)
 
 
 def _stamp_installer_metadata(staging_dir: Path) -> None:
     """Stamp `install_source = 'github_release_installer'` into staged RELEASE_METADATA.json."""
-    meta_path = staging_dir / "RELEASE_METADATA.json"
-    if not meta_path.is_file() or meta_path.is_symlink():
-        return
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise PluginUpdateError("Staged RELEASE_METADATA.json is invalid JSON.") from exc
-    if not isinstance(meta, dict):
-        raise PluginUpdateError("Staged RELEASE_METADATA.json must be a JSON object.")
-    meta["install_source"] = INSTALL_SOURCE_RELEASE_INSTALLER
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    _common_stamp_installer_metadata(staging_dir, error_cls=PluginUpdateError)
 
 
 def _sync_staged_into_plugin_root(
@@ -900,123 +664,14 @@ def _sync_staged_into_plugin_root(
     failed_rollback_parent: Path | None = None,
 ) -> int:
     """Apply staged files into plugin_root with strict path confinement, rollback, and Windows cwd-lock safety."""
-    resolved_root = plugin_root.resolve()
-    resolved_rollback = rollback_dir.resolve()
-    resolved_rollback.mkdir(parents=True, exist_ok=True)
-    _stamp_installer_metadata(staging_dir)
-
-    old_managed: set[str] = set()
-    old_meta_path = resolved_root / "RELEASE_METADATA.json"
-    if old_meta_path.is_file() and not old_meta_path.is_symlink():
-        try:
-            old_meta = json.loads(old_meta_path.read_text(encoding="utf-8"))
-            if isinstance(old_meta, dict) and isinstance(old_meta.get("managed_files"), list):
-                for raw_entry in old_meta["managed_files"]:
-                    if not isinstance(raw_entry, str):
-                        continue
-                    try:
-                        old_managed.add(_safe_zip_member_path(raw_entry))
-                    except PluginUpdateError:
-                        # Ignore invalid/traversal entries from a corrupted/tampered metadata file.
-                        continue
-        except (OSError, ValueError):
-            pass
-
-    staged_files = sorted(
-        _safe_zip_member_path(p.relative_to(staging_dir).as_posix())
-        for p in staging_dir.rglob("*")
-        if p.is_file()
+    return _common_sync_staged_tree_into_target(
+        staging_dir,
+        plugin_root,
+        rollback_dir=rollback_dir,
+        failed_rollback_parent=failed_rollback_parent,
+        copy_file=_atomic_copy_file,
+        error_cls=PluginUpdateError,
     )
-    staged_set = set(staged_files)
-
-    backed_up_set: set[str] = set()
-    for rel in sorted(staged_set | old_managed):
-        existing = _confined_target_path(resolved_root, rel)
-        if existing.is_file():
-            backup_dst = _confined_target_path(resolved_rollback, rel)
-            backup_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(existing, backup_dst)
-            if sys.platform != "win32":
-                try:
-                    shutil.copymode(existing, backup_dst)
-                except OSError:
-                    pass
-            backed_up_set.add(rel)
-
-    staged_by_ci = {rel.casefold(): rel for rel in staged_set}
-    overwritten: list[str] = []
-    newly_created: list[str] = []
-    try:
-        ordered = [rel for rel in staged_files if rel != "RELEASE_METADATA.json"]
-        if "RELEASE_METADATA.json" in staged_set:
-            ordered.append("RELEASE_METADATA.json")
-
-        for rel in ordered:
-            dst = _confined_target_path(resolved_root, rel)
-            existed = dst.exists()
-            _atomic_copy_file(staging_dir / rel, dst)
-            if existed:
-                overwritten.append(rel)
-            else:
-                newly_created.append(rel)
-
-        for obsolete in sorted(old_managed - staged_set):
-            obs_path = _confined_target_path(resolved_root, obsolete)
-            if not obs_path.is_file():
-                continue
-            same_ci = staged_by_ci.get(obsolete.casefold())
-            if same_ci is not None:
-                try:
-                    if obs_path.samefile(_confined_target_path(resolved_root, same_ci)):
-                        continue
-                except OSError:
-                    continue
-            try:
-                obs_path.unlink()
-                if obsolete in backed_up_set:
-                    overwritten.append(obsolete)
-            except OSError:
-                pass
-    except Exception as exc:
-        rollback_errors: list[str] = []
-        for rel in newly_created:
-            if rel in backed_up_set:
-                continue
-            try:
-                p = _confined_target_path(resolved_root, rel)
-                if p.is_file():
-                    p.unlink()
-            except Exception as rb_exc:  # noqa: BLE001
-                rollback_errors.append(f"cleanup {rel}: {rb_exc.__class__.__name__}")
-        for rel in overwritten:
-            if rel not in backed_up_set:
-                continue
-            try:
-                _atomic_copy_file(
-                    _confined_target_path(resolved_rollback, rel),
-                    _confined_target_path(resolved_root, rel),
-                )
-            except Exception as rb_exc:  # noqa: BLE001
-                rollback_errors.append(f"restore {rel}: {rb_exc.__class__.__name__}")
-        if rollback_errors:
-            preserved_note = ""
-            if failed_rollback_parent is not None and resolved_rollback.is_dir():
-                ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-                try:
-                    preserved_dir = Path(
-                        tempfile.mkdtemp(prefix=f"failed-rollback-{ts}-", dir=str(failed_rollback_parent))
-                    )
-                    shutil.copytree(resolved_rollback, preserved_dir, dirs_exist_ok=True)
-                    preserved_note = f" Original file backups preserved at: {preserved_dir}"
-                except (OSError, shutil.Error):
-                    preserved_note = " Could not preserve rollback backup directory."
-            raise PluginUpdateError(
-                f"Plugin update failed ({exc}) and rollback encountered errors: "
-                f"{'; '.join(rollback_errors)}.{preserved_note}"
-            ) from exc
-        raise
-
-    return len(staged_files)
 
 
 def _fetch_verified_release_asset(
