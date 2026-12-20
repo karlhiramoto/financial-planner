@@ -21,7 +21,6 @@ import hashlib
 import io
 import re
 import sqlite3
-import stat
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -33,6 +32,7 @@ from ..asset_classification import infer_asset_category
 from ..broker_snapshot import is_stale_statement_date
 from ..market_data import normalize_ticker_for_yahoo
 from ._common import normalize_date_str, parse_number, parse_number_optional, read_bounded_text
+from ._pdf_common import extract_pdf_pages_bounded
 
 MAX_EAC_PDF_BYTES = 25 * 1024 * 1024  # 25 MiB defensive cap
 MAX_EAC_PDF_PAGES = 100
@@ -688,29 +688,15 @@ def parse_schwab_eac_pdf(
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse a Charles Schwab Equity Award Center quarterly/annual PDF statement."""
     del parser_hint
-    try:
-        st = path.stat()
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EAC_PDF_BYTES:
-            return None
-    except OSError:
-        return None
-
-    try:
-        import pdfplumber
-    except ImportError:
-        return None
-
-    page_texts: list[str] = []
-    total_chars = 0
-    try:
-        with pdfplumber.open(str(path)) as pdf:
-            for page in pdf.pages[:MAX_EAC_PDF_PAGES]:
-                p_txt = page.extract_text() or ""
-                total_chars += len(p_txt)
-                if total_chars > MAX_EAC_PDF_CHARS:
-                    return None
-                page_texts.append(p_txt)
-    except Exception:  # noqa: BLE001
+    page_texts = extract_pdf_pages_bounded(
+        path,
+        max_bytes=MAX_EAC_PDF_BYTES,
+        max_pages=MAX_EAC_PDF_PAGES,
+        max_chars=MAX_EAC_PDF_CHARS,
+        skip_blank_pages=False,
+        reject_over_max_chars=True,
+    )
+    if page_texts is None:
         return None
 
     full_text = "\n".join(page_texts)

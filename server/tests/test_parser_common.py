@@ -104,9 +104,10 @@ def _top_level_assigned_names(path: Path) -> set[str]:
 
 
 def test_common_is_a_leaf_module_with_no_parser_or_connector_imports() -> None:
-    common_path = PARSERS_DIR / "_common.py"
-    violations = _find_forbidden_common_imports(common_path.read_text(encoding="utf-8"))
-    assert violations == [], f"_common.py must stay a leaf module, found: {violations}"
+    for leaf_name in ("_common.py", "_pdf_common.py"):
+        leaf_path = PARSERS_DIR / leaf_name
+        violations = _find_forbidden_common_imports(leaf_path.read_text(encoding="utf-8"))
+        assert violations == [], f"{leaf_name} must stay a leaf module, found: {violations}"
 
 
 @pytest.mark.parametrize(

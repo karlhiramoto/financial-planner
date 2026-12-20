@@ -21,6 +21,7 @@ from typing import Any
 from ...db.repository import LedgerRepository
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ._common import parse_number
+from ._pdf_common import extract_pdf_text_bounded as _extract_pdf_text_bounded
 from .mortgage_tax_pdf import (
     MAX_PDF_BYTES,
     MAX_PDF_PAGES,
@@ -433,29 +434,14 @@ def upsert_owner_statement_cashflow(
 
 def extract_pdf_text_bounded(path: Path) -> str | None:
     """Safely extract bounded PDF text via `pdfplumber` respecting DoS size and page caps."""
-    try:
-        if path.stat().st_size > MAX_PDF_BYTES:
-            return None
-    except OSError:
-        return None
-
-    try:
-        import pdfplumber  # noqa: PLC0415
-
-        chunks: list[str] = []
-        total_chars = 0
-        with pdfplumber.open(str(path)) as pdf:
-            for page in pdf.pages[:MAX_PDF_PAGES]:
-                page_text = page.extract_text() or ""
-                if page_text.strip():
-                    chunks.append(page_text)
-                    total_chars += len(page_text)
-                    if total_chars >= MAX_TEXT_CHARS:
-                        break
-        full_text = "\n\n".join(chunks)[:MAX_TEXT_CHARS]
-        return full_text if full_text.strip() else None
-    except Exception:  # noqa: BLE001
-        return None
+    return _extract_pdf_text_bounded(
+        path,
+        max_bytes=MAX_PDF_BYTES,
+        max_pages=MAX_PDF_PAGES,
+        max_chars=MAX_TEXT_CHARS,
+        join_sep="\n\n",
+        skip_blank_pages=True,
+    )
 
 
 def _split_multi_property_sections(text: str) -> list[str]:

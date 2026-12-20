@@ -137,6 +137,79 @@ def extract_list(payload: Any, *keys: str) -> list[dict[str, Any]]:
     return []
 
 
+def prune_stale_and_mark_liquidated_holdings(
+    repo: LedgerRepository,
+    conn: Any,
+    *,
+    source_tag: str,
+    synced_tickers_by_acct_date: dict[tuple[str, str], set[str]],
+    synced_acct_dates: dict[str, str],
+    accounts_with_holdings: set[str],
+    currency_by_account: dict[str, str] | None = None,
+    only_check_latest_snapshot: bool = False,
+) -> None:
+    """Prune stale/sold same-day holdings and write ``CASH:ZERO`` markers for liquidated accounts.
+
+    Shared by ``persist_broker_snapshot`` (IBKR, Schwab, Robinhood) and ``PlaidConnector.sync``.
+    """
+    for (acc_id, as_of_d), active_tickers in synced_tickers_by_acct_date.items():
+        if not active_tickers:
+            continue
+        placeholders = ",".join("?" for _ in active_tickers)
+        conn.execute(
+            f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data') "  # noqa: S608
+            f"AND normalized_ticker NOT IN ({placeholders})",
+            [acc_id, as_of_d, source_tag, *sorted(active_tickers)],
+        )
+
+    for acc_id, as_of_d in synced_acct_dates.items():
+        if acc_id in accounts_with_holdings:
+            continue
+        if only_check_latest_snapshot:
+            prior_row = conn.execute(
+                """
+                SELECT 1
+                FROM holdings h
+                WHERE h.account_id = ?
+                  AND h.as_of_date = (SELECT MAX(as_of_date) FROM holdings WHERE account_id = ?)
+                  AND ABS(h.quantity) > 1e-9
+                LIMIT 1
+                """,
+                (acc_id, acc_id),
+            ).fetchone()
+        else:
+            prior_row = conn.execute(
+                "SELECT 1 FROM holdings WHERE account_id = ? AND ABS(quantity) > 1e-9 LIMIT 1",
+                (acc_id,),
+            ).fetchone()
+        if prior_row:
+            conn.execute(
+                "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data')",
+                (acc_id, as_of_d, source_tag),
+            )
+            repo.upsert_holding(
+                {
+                    "account_id": acc_id,
+                    "as_of_date": as_of_d,
+                    "ticker": "CASH:ZERO",
+                    "normalized_ticker": "CASH:ZERO",
+                    "name": "No Open Positions",
+                    "asset_category": "Cash",
+                    "raw_asset_class": "CASH",
+                    "source_category": None,
+                    "currency": (currency_by_account or {}).get(acc_id, "USD"),
+                    "quantity": 0.0,
+                    "cost_basis_local": 0.0,
+                    "market_price_local": 0.0,
+                    "market_value_local": 0.0,
+                    "market_value_usd": 0.0,
+                    "market_value_eur": 0.0,
+                    "source": source_tag,
+                },
+                conn=conn,
+            )
+
+
 def persist_broker_snapshot(
     repo: LedgerRepository,
     *,
@@ -293,51 +366,14 @@ def persist_broker_snapshot(
             )
 
         if not historical_only:
-            # Remove stale/sold holdings from the same (account_id, as_of_date) snapshot (including rows
-            # re-tagged with 'market_data' by daily or auto-unblock price refreshes)
-            for (acc_id, as_of_d), active_tickers in synced_tickers_by_acct_date.items():
-                placeholders = ",".join("?" for _ in active_tickers)
-                c.execute(
-                    f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data') "  # noqa: S608
-                    f"AND normalized_ticker NOT IN ({placeholders})",
-                    [acc_id, as_of_d, source_tag, *sorted(active_tickers)],
-                )
-
-            # If a synced broker account previously held positions and now reports 0 open holdings,
-            # advance its latest holdings date with a zero-quantity marker so sold positions are not double-counted.
-            for acc_id, as_of_d in synced_acct_dates.items():
-                if acc_id in accounts_with_holdings:
-                    continue
-                prior_row = c.execute(
-                    "SELECT 1 FROM holdings WHERE account_id = ? AND ABS(quantity) > 1e-9 LIMIT 1",
-                    (acc_id,),
-                ).fetchone()
-                if prior_row:
-                    c.execute(
-                        "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN (?, 'market_data')",
-                        (acc_id, as_of_d, source_tag),
-                    )
-                    repo.upsert_holding(
-                        {
-                            "account_id": acc_id,
-                            "as_of_date": as_of_d,
-                            "ticker": "CASH:ZERO",
-                            "normalized_ticker": "CASH:ZERO",
-                            "name": "No Open Positions",
-                            "asset_category": "Cash",
-                            "raw_asset_class": "CASH",
-                            "source_category": None,
-                            "currency": "USD",
-                            "quantity": 0.0,
-                            "cost_basis_local": 0.0,
-                            "market_price_local": 0.0,
-                            "market_value_local": 0.0,
-                            "market_value_usd": 0.0,
-                            "market_value_eur": 0.0,
-                            "source": source_tag,
-                        },
-                        conn=c,
-                    )
+            prune_stale_and_mark_liquidated_holdings(
+                repo,
+                c,
+                source_tag=source_tag,
+                synced_tickers_by_acct_date=synced_tickers_by_acct_date,
+                synced_acct_dates=synced_acct_dates,
+                accounts_with_holdings=accounts_with_holdings,
+            )
 
             # Refresh open tax lots for accounts that supplied lot-level data (avoid duplicate inserts on re-sync
             # and prevent cross-source double-counting across IBKR Flex API / Flex XML / Activity CSV imports)
