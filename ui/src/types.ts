@@ -1,35 +1,13 @@
-export type CurrencyCode = 'USD' | 'EUR' | 'GBP' | 'CHF' | 'JPY';
-
-export type FxRatesUsd = Partial<Record<CurrencyCode, number>>;
-
-export interface CurrencyMeta {
-  code: CurrencyCode;
-  symbol: string;
-  label: string;
-  decimals: number;
-}
-
-export const SUPPORTED_CURRENCIES: readonly CurrencyCode[] = ['USD', 'EUR', 'GBP', 'CHF', 'JPY'];
-
-export const CURRENCY_META: Record<CurrencyCode, CurrencyMeta> = {
-  USD: { code: 'USD', symbol: '$', label: 'USD ($)', decimals: 0 },
-  EUR: { code: 'EUR', symbol: '€', label: 'EUR (€)', decimals: 0 },
-  GBP: { code: 'GBP', symbol: '£', label: 'GBP (£)', decimals: 0 },
-  CHF: { code: 'CHF', symbol: 'CHF ', label: 'CHF', decimals: 0 },
-  JPY: { code: 'JPY', symbol: '¥', label: 'JPY (¥)', decimals: 0 },
-};
-
-export const DEFAULT_FX_USD_PER_CCY: Record<CurrencyCode, number> = {
-  USD: 1.0,
-  EUR: 1.1,
-  GBP: 1.27,
-  CHF: 1.13,
-  JPY: 1.0 / 150.0,
-};
-
-export function isCurrencyCode(value: unknown): value is CurrencyCode {
-  return typeof value === 'string' && (SUPPORTED_CURRENCIES as readonly string[]).includes(value);
-}
+import type { CurrencyCode, FxRatesUsd } from './lib/currency';
+export {
+  CURRENCY_META,
+  DEFAULT_FX_USD_PER_CCY,
+  SUPPORTED_CURRENCIES,
+  isCurrencyCode,
+  type CurrencyCode,
+  type CurrencyMeta,
+  type FxRatesUsd,
+} from './lib/currency';
 
 export type TimeframeId = '1M' | '3M' | 'YTD' | '1Y' | '3Y' | '5Y' | 'ALL';
 
@@ -921,7 +899,7 @@ export type {
 export type {
   SpendingAnalysisReport,
   SpendingTabFilters,
-} from './components/SpendingTab';
+} from './components/spending/types';
 
 export type {
   BankReconciliationSummary,
@@ -932,7 +910,7 @@ export type {
   PropertyLedgerEntryItem,
   PropertyPortalItem,
   RealEstateSummaryReport,
-} from './components/RealEstateTab';
+} from './components/realEstate/types';
 
 export type {
   AccumulationPlanReport,
@@ -990,69 +968,12 @@ export interface HostBridge {
   openLink: (url: string) => Promise<void>;
 }
 
-export function formatSignedCurrency(amount: number, currency: CurrencyCode, decimals = 0): string {
-  const meta = CURRENCY_META[currency] ?? CURRENCY_META.USD;
-  const effDecimals = currency === 'JPY' ? 0 : decimals;
-  const abs = Math.abs(amount);
-  const formatted = abs.toLocaleString('en-US', {
-    minimumFractionDigits: effDecimals,
-    maximumFractionDigits: effDecimals,
-  });
-  const isZero = !/[1-9]/.test(formatted);
-  return `${amount < 0 && !isZero ? '-' : ''}${meta.symbol}${formatted}`;
-}
-
-export function resolveCurrencyFxRate(
-  currency: CurrencyCode,
-  fxUsdPerEurOrRates?: number | FxRatesUsd | null,
-): number {
-  if (currency === 'USD') return 1.0;
-  if (typeof fxUsdPerEurOrRates === 'number') {
-    if (currency === 'EUR' && Number.isFinite(fxUsdPerEurOrRates) && fxUsdPerEurOrRates > 0) {
-      return fxUsdPerEurOrRates;
-    }
-    return DEFAULT_FX_USD_PER_CCY[currency];
-  }
-  if (fxUsdPerEurOrRates && typeof fxUsdPerEurOrRates === 'object') {
-    const candidate = fxUsdPerEurOrRates[currency];
-    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
-      return candidate;
-    }
-  }
-  return DEFAULT_FX_USD_PER_CCY[currency];
-}
-
-export function convertUsdToDisplay(
-  usdAmount: number,
-  currency: CurrencyCode,
-  fxUsdPerEurOrRates?: number | FxRatesUsd | null,
-): number {
-  const rate = resolveCurrencyFxRate(currency, fxUsdPerEurOrRates);
-  return currency === 'USD' ? usdAmount : usdAmount / rate;
-}
-
-export function formatMoney(
-  usdAmount: number,
-  currency: CurrencyCode,
-  fxUsdPerEurOrRates: number | FxRatesUsd,
-): string {
-  const val = convertUsdToDisplay(usdAmount, currency, fxUsdPerEurOrRates);
-  return formatSignedCurrency(val, currency, 0);
-}
-
-export function isSafeHttpUrl(rawUrl: string): boolean {
-  if (typeof rawUrl !== 'string') return false;
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > 2048 || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      Boolean(parsed.hostname) &&
-      !parsed.username &&
-      !parsed.password
-    );
-  } catch {
-    return false;
-  }
-}
+// Runtime formatting and URL helpers live in `lib/format.ts` and `lib/url.ts`;
+// re-exported here for backward compatibility across tabs and tests.
+export {
+  convertUsdToDisplay,
+  formatMoney,
+  formatSignedCurrency,
+  resolveCurrencyFxRate,
+} from './lib/format';
+export { isSafeHttpUrl } from './lib/url';

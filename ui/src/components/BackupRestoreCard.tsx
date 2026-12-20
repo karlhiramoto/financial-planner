@@ -26,6 +26,7 @@ import {
   CredentialChecklistSummary,
   HostBridge,
 } from '../types';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { errMsg, formatBytes } from '../lib/format';
 
 const MAX_UPLOAD_ARCHIVE_BYTES = 5 * 1024 * 1024; // 5 MiB direct upload limit (matches server)
@@ -273,20 +274,13 @@ export const BackupRestoreCard: React.FC<Props> = ({
 
   const handleCopyPath = async (text: string, tag: string) => {
     if (!text) return;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text);
-        if (mountedRef.current) {
-          setCopiedPathNotice(`Copied ${tag} path to clipboard.`);
-        }
-        return;
-      }
-    } catch {
-      // Fallback below when sandboxed iframe blocks clipboard writes
-    }
-    if (mountedRef.current) {
-      setCopiedPathNotice(`Clipboard restricted in sandbox — copy the ${tag} path from the selectable field.`);
-    }
+    const copied = await copyTextToClipboard(text);
+    if (!mountedRef.current) return;
+    setCopiedPathNotice(
+      copied
+        ? `Copied ${tag} path to clipboard.`
+        : `Clipboard restricted in sandbox — copy the ${tag} path from the selectable field.`,
+    );
   };
 
   const handleExportSubmit = async (e: React.FormEvent) => {

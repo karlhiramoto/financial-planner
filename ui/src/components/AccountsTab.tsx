@@ -9,7 +9,6 @@ import {
   Landmark,
   Lock,
   MessageSquare,
-  RotateCcw,
   Search,
   Shield,
   Sparkles,
@@ -17,10 +16,8 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
-  ACCOUNT_TYPE_OPTIONS,
   AccountDetailItem,
   AccountHoldingItem,
-  AccountType,
   AccountUpdateRequest,
   AccountsGroupFilter,
   AccountsOverviewReport,
@@ -28,7 +25,6 @@ import {
   BankInstitutionGroup,
   BrokerInstitutionGroup,
   CurrencyCode,
-  FxRatesUsd,
   HostBridge,
   ImportTickerCategoriesRequest,
   ImportTickerCategoriesResult,
@@ -36,20 +32,31 @@ import {
   RetirementInstitutionGroup,
   SetTickerCategoryRequest,
   SetTickerCategoryResult,
-  TAX_BUCKET_OPTIONS,
-  TaxBucket,
   TickerCategoryMapping,
-  convertUsdToDisplay,
   formatMoney,
-  formatSignedCurrency,
 } from '../types';
-import { CONTROL_CHAR_RE, errMsg, formatFxPairLabel, formatPct, resolveFxRates } from '../lib/format';
+import { errMsg, formatFxPairLabel, formatPct, resolveFxRates } from '../lib/format';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
   mergeInvestmentCategories,
 } from './TickerCategoryManager';
 import { LoadingCard } from './LoadingCard';
+import { InlineAccountEditForm } from './accounts/InlineAccountEditForm';
+import {
+  SYMBOL_CURRENCIES,
+  computeVisibleCurrencyTotals,
+  countsInNetWorth,
+  formatAccountTypeLabel,
+  formatDisplayMoney,
+  formatNativeAmount,
+  formatQty,
+  formatTaxBucketLabel,
+  isZeroBalanceAccount,
+  matchesAccountMeta,
+  matchesHolding,
+  normalizeAvailableInstId,
+} from './accounts/accountsUtils';
 
 type GroupFilter = AccountsGroupFilter;
 
@@ -71,115 +78,6 @@ interface Props {
   onImportTickerCategories?: (req: ImportTickerCategoriesRequest) => Promise<ImportTickerCategoriesResult>;
   onReclassifyHoldings?: () => Promise<ReclassifyHoldingsResult>;
   onOpenConnections: () => void;
-}
-
-const ACCOUNT_TYPE_LABELS: Record<string, string> = Object.fromEntries(
-  ACCOUNT_TYPE_OPTIONS.map((opt) => [opt.value, opt.label]),
-);
-
-const DEFAULT_BUCKET_BY_TYPE: Record<string, TaxBucket> = Object.fromEntries(
-  ACCOUNT_TYPE_OPTIONS.map((opt) => [opt.value, opt.defaultBucket]),
-);
-
-const TAX_BUCKET_LABELS: Record<string, string> = Object.fromEntries(
-  TAX_BUCKET_OPTIONS.map((opt) => [opt.value, opt.label]),
-);
-
-const SYMBOL_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'JPY']);
-
-function formatAccountTypeLabel(accountType: string): string {
-  return ACCOUNT_TYPE_LABELS[accountType] ?? accountType.replace(/_/g, ' ');
-}
-
-function formatTaxBucketLabel(taxBucket: string): string {
-  return TAX_BUCKET_LABELS[taxBucket] ?? taxBucket.replace(/_/g, ' ');
-}
-
-function formatNativeAmount(amount: number, ccy: string, decimals = 2): string {
-  const safe = Number.isFinite(amount) ? amount : 0;
-  const code = (ccy || 'USD').toUpperCase();
-  const effDecimals = code === 'JPY' ? 0 : decimals;
-  const abs = Math.abs(safe).toLocaleString('en-US', {
-    minimumFractionDigits: effDecimals,
-    maximumFractionDigits: effDecimals,
-  });
-  const isZero = !/[1-9]/.test(abs);
-  const sign = safe < 0 && !isZero ? '-' : '';
-  if (code === 'USD') return `${sign}$${abs}`;
-  if (code === 'EUR') return `${sign}€${abs}`;
-  if (code === 'GBP') return `${sign}£${abs}`;
-  if (code === 'JPY') return `${sign}¥${abs}`;
-  return `${sign}${code} ${abs}`;
-}
-
-function formatDisplayMoney(
-  usd: number,
-  eur: number | null | undefined,
-  currency: CurrencyCode,
-  fx: number | FxRatesUsd,
-  decimals = 0,
-): string {
-  if (currency === 'EUR' && typeof eur === 'number' && Number.isFinite(eur)) {
-    return formatSignedCurrency(eur, 'EUR', decimals);
-  }
-  const safeUsd = Number.isFinite(usd) ? usd : 0;
-  const val = convertUsdToDisplay(safeUsd, currency, fx);
-  return formatSignedCurrency(val, currency, decimals);
-}
-
-function formatQty(qty: number): string {
-  if (!Number.isFinite(qty)) return '0';
-  if (Math.abs(qty - Math.round(qty)) < 1e-6) {
-    return Math.round(qty).toLocaleString('en-US');
-  }
-  return qty.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 4 });
-}
-
-function isZeroBalanceAccount(acct: AccountDetailItem): boolean {
-  return (
-    Math.abs(acct.total_value_usd) < 0.005 &&
-    Math.abs(acct.cash_balance_local) < 0.005 &&
-    acct.holdings_count === 0 &&
-    acct.holdings.length === 0
-  );
-}
-
-function countsInNetWorth(acct: AccountDetailItem): boolean {
-  return (
-    acct.excluded_from_net_worth_reason === null &&
-    acct.include_in_net_worth &&
-    acct.is_dedup_primary &&
-    acct.active
-  );
-}
-
-function normalizeAvailableInstId(item: AvailableInstitutionItem & { institution_id?: string }): string {
-  return item.id || item.institution_id || '';
-}
-
-function computeVisibleCurrencyTotals(accounts: AccountDetailItem[]): Record<string, number> {
-  const map: Record<string, number> = {};
-  for (const acct of accounts) {
-    if (!countsInNetWorth(acct)) continue;
-    const ccy = (acct.currency || 'USD').toUpperCase();
-    if (acct.account_group === 'debt') {
-      map[ccy] = (map[ccy] ?? 0) - Math.abs(acct.cash_balance_local);
-      continue;
-    }
-    let hadHoldings = false;
-    for (const h of acct.holdings) {
-      const hCcy = (h.currency || ccy || 'USD').toUpperCase();
-      const mvLocal = Number.isFinite(h.market_value_local) ? h.market_value_local : 0;
-      if (mvLocal !== 0) {
-        map[hCcy] = (map[hCcy] ?? 0) + mvLocal;
-        hadHoldings = true;
-      }
-    }
-    if (Math.abs(acct.cash_balance_local) > 1e-9 || !hadHoldings) {
-      map[ccy] = (map[ccy] ?? 0) + acct.cash_balance_local;
-    }
-  }
-  return map;
 }
 
 function renderCurrencyPills(currencies: Record<string, number> | string[] | undefined): React.ReactNode {
@@ -217,331 +115,6 @@ function renderFreshnessBadge(isFresh: boolean, lastSyncedAt: string | null, sta
   }
   return <span className="fp-badge fp-badge--warn">Stale (&gt;24h)</span>;
 }
-
-function matchesAccountMeta(acct: AccountDetailItem, q: string): boolean {
-  const haystacks = [
-    acct.effective_name,
-    acct.display_name ?? '',
-    acct.name,
-    acct.account_suffix ?? '',
-    acct.external_id ?? '',
-    acct.account_type,
-    formatAccountTypeLabel(acct.account_type),
-    acct.tax_bucket,
-    acct.currency,
-    acct.institution_name,
-  ];
-  return haystacks.some((s) => s.toLowerCase().includes(q));
-}
-
-function matchesHolding(h: AccountHoldingItem, q: string): boolean {
-  const haystacks = [h.ticker, h.normalized_ticker, h.name, h.asset_category, h.currency];
-  return haystacks.some((s) => (s || '').toLowerCase().includes(q));
-}
-
-function isKnownAccountType(val: string): val is AccountType {
-  return ACCOUNT_TYPE_OPTIONS.some((o) => o.value === val);
-}
-
-function isKnownTaxBucket(val: string): val is TaxBucket {
-  return TAX_BUCKET_OPTIONS.some((o) => o.value === val);
-}
-
-interface InlineEditFormProps {
-  account: AccountDetailItem;
-  availableInstitutions: Array<{ id: string; name: string }>;
-  currency: CurrencyCode;
-  canEdit: boolean;
-  isSaving: boolean;
-  onSave: (req: AccountUpdateRequest) => Promise<void>;
-  onCancel: () => void;
-}
-
-const InlineAccountEditForm: React.FC<InlineEditFormProps> = ({
-  account,
-  availableInstitutions,
-  currency,
-  canEdit,
-  isSaving,
-  onSave,
-  onCancel,
-}) => {
-  const formIdPrefix = useId();
-  const [displayName, setDisplayName] = useState<string>(account.display_name ?? '');
-  const [accountType, setAccountType] = useState<AccountType>(
-    isKnownAccountType(account.account_type) ? account.account_type : 'other',
-  );
-  const [taxBucket, setTaxBucket] = useState<TaxBucket>(
-    isKnownTaxBucket(account.tax_bucket)
-      ? account.tax_bucket
-      : (DEFAULT_BUCKET_BY_TYPE[account.account_type] ?? 'taxable'),
-  );
-  const [institutionId, setInstitutionId] = useState<string>(account.institution_id);
-  const [includeInNetWorth, setIncludeInNetWorth] = useState<boolean>(account.include_in_net_worth);
-  const [localSaving, setLocalSaving] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const savingRef = useRef<boolean>(false);
-  const mountedRef = useRef<boolean>(true);
-  const nicknameInputRef = useRef<HTMLInputElement | null>(null);
-
-  const saving = isSaving || localSaving;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    nicknameInputRef.current?.focus();
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const instOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const list: Array<{ id: string; name: string }> = [];
-    for (const item of availableInstitutions) {
-      if (item.id && !seen.has(item.id)) {
-        seen.add(item.id);
-        list.push(item);
-      }
-    }
-    if (account.institution_id && !seen.has(account.institution_id)) {
-      list.unshift({ id: account.institution_id, name: account.institution_name || account.institution_id });
-    }
-    return list;
-  }, [availableInstitutions, account.institution_id, account.institution_name]);
-
-  const handleTypeChange = (nextType: AccountType) => {
-    setAccountType(nextType);
-    const defaultBucket = DEFAULT_BUCKET_BY_TYPE[nextType];
-    if (defaultBucket) {
-      setTaxBucket(defaultBucket);
-    }
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canEdit || savingRef.current || isSaving) return;
-    setErrorMsg(null);
-
-    const trimmedName = displayName.trim();
-    if (trimmedName.length > 80) {
-      setErrorMsg('Custom nickname must be 80 characters or fewer.');
-      return;
-    }
-    if (CONTROL_CHAR_RE.test(trimmedName)) {
-      setErrorMsg('Custom nickname cannot contain control characters.');
-      return;
-    }
-
-    const req: AccountUpdateRequest = {
-      account_id: account.id,
-      currency,
-    };
-    const origDisplay = (account.display_name ?? '').trim();
-    let hasChange = false;
-
-    if (trimmedName !== origDisplay) {
-      req.display_name = trimmedName;
-      hasChange = true;
-    }
-    const typeChanged = accountType !== account.account_type;
-    const bucketChanged = taxBucket !== account.tax_bucket;
-    if (typeChanged) {
-      req.account_type = accountType;
-      hasChange = true;
-    }
-    if (typeChanged || bucketChanged) {
-      req.tax_bucket = taxBucket;
-      hasChange = true;
-    }
-    if (institutionId !== account.institution_id) {
-      req.institution_id = institutionId;
-      hasChange = true;
-    }
-    if (includeInNetWorth !== account.include_in_net_worth) {
-      req.include_in_net_worth = includeInNetWorth;
-      hasChange = true;
-    }
-
-    if (!hasChange) {
-      onCancel();
-      return;
-    }
-
-    savingRef.current = true;
-    setLocalSaving(true);
-    try {
-      await onSave(req);
-    } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(errMsg(err));
-      }
-    } finally {
-      savingRef.current = false;
-      if (mountedRef.current) {
-        setLocalSaving(false);
-      }
-    }
-  };
-
-  const handleResetOverrides = async () => {
-    if (!canEdit || savingRef.current || isSaving) return;
-    setErrorMsg(null);
-    savingRef.current = true;
-    setLocalSaving(true);
-    try {
-      await onSave({
-        account_id: account.id,
-        reset_overrides: true,
-        currency,
-      });
-    } catch (err) {
-      if (mountedRef.current) {
-        setErrorMsg(errMsg(err));
-      }
-    } finally {
-      savingRef.current = false;
-      if (mountedRef.current) {
-        setLocalSaving(false);
-      }
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      if (savingRef.current || saving) return;
-      onCancel();
-    }
-  };
-
-  const nameId = `${formIdPrefix}-name`;
-  const typeId = `${formIdPrefix}-type`;
-  const bucketId = `${formIdPrefix}-bucket`;
-  const instId = `${formIdPrefix}-inst`;
-  const nwId = `${formIdPrefix}-nw`;
-
-  return (
-    <form
-      className="fp-acct-edit"
-      aria-label={`Edit account ${account.effective_name}`}
-      onSubmit={(e) => void handleSubmit(e)}
-      onKeyDown={handleKeyDown}
-    >
-      <div className="fp-acct-edit-header">
-        <strong>Sync-Safe Account Settings — {account.effective_name}</strong>
-        <span className="fp-kpi-sub">
-          Synced name: <code>{account.name}</code>
-          {account.account_suffix ? ` • ${account.account_suffix}` : ''}
-        </span>
-      </div>
-
-      {errorMsg && (
-        <div role="alert" className="fp-alert fp-alert--danger">
-          {errorMsg}
-        </div>
-      )}
-
-      <div className="fp-acct-edit-grid">
-        <div className="fp-acct-edit-field">
-          <label htmlFor={nameId}>Custom Nickname</label>
-          <input
-            ref={nicknameInputRef}
-            id={nameId}
-            type="text"
-            className="fp-input"
-            maxLength={80}
-            value={displayName}
-            placeholder={account.name}
-            onChange={(e) => setDisplayName(e.target.value)}
-            disabled={saving || !canEdit}
-          />
-          <span className="fp-kpi-sub">Preserved across syncs. Leave blank to use synced name.</span>
-        </div>
-
-        <div className="fp-acct-edit-field">
-          <label htmlFor={typeId}>Account Type</label>
-          <select
-            id={typeId}
-            className="fp-select"
-            value={accountType}
-            onChange={(e) => handleTypeChange(e.target.value as AccountType)}
-            disabled={saving || !canEdit}
-          >
-            {ACCOUNT_TYPE_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="fp-acct-edit-field">
-          <label htmlFor={bucketId}>Tax Bucket</label>
-          <select
-            id={bucketId}
-            className="fp-select"
-            value={taxBucket}
-            onChange={(e) => setTaxBucket(e.target.value as TaxBucket)}
-            disabled={saving || !canEdit}
-          >
-            {TAX_BUCKET_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="fp-acct-edit-field">
-          <label htmlFor={instId}>Move to Institution</label>
-          <select
-            id={instId}
-            className="fp-select"
-            value={institutionId}
-            onChange={(e) => setInstitutionId(e.target.value)}
-            disabled={saving || !canEdit}
-          >
-            {instOptions.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.name}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      <div className="fp-acct-edit-footer">
-        <label htmlFor={nwId} className="fp-acct-checkbox">
-          <input
-            id={nwId}
-            type="checkbox"
-            checked={includeInNetWorth}
-            onChange={(e) => setIncludeInNetWorth(e.target.checked)}
-            disabled={saving || !canEdit}
-          />
-          <span>Include in Net Worth totals</span>
-        </label>
-
-        <div className="fp-controls fp-wrap">
-          <button
-            type="button"
-            className="fp-btn"
-            aria-disabled={saving || !canEdit}
-            onClick={() => void handleResetOverrides()}
-          >
-            <RotateCcw size={12} aria-hidden="true" /> Reset Overrides
-          </button>
-          <button type="button" className="fp-btn" disabled={saving} onClick={onCancel}>
-            Cancel
-          </button>
-          <button type="submit" className="fp-btn fp-btn--primary" aria-disabled={saving || !canEdit}>
-            {saving ? 'Saving…' : 'Save'}
-          </button>
-        </div>
-      </div>
-    </form>
-  );
-};
 
 export const AccountsTab: React.FC<Props> = ({
   overview,

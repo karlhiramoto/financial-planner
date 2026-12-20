@@ -29,6 +29,9 @@ import {
   formatMoney,
 } from '../types';
 import { CONTROL_CHAR_RE, errMsg, resolveFxRates } from '../lib/format';
+import { useMountedRef } from '../hooks/useAsyncLifecycle';
+import { useChatHandoff } from '../hooks/useChatHandoff';
+import { FeedbackBanner } from './common/FeedbackBanner';
 import {
   InlineHoldingCategoryCell,
   TickerCategoryManager,
@@ -155,8 +158,9 @@ export const AllocationTab: React.FC<Props> = ({
   const [busyManagerCount, setBusyManagerCount] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { busyChat, chatError, clearChatError, handoffToChat } = useChatHandoff(bridge);
 
-  const mountedRef = useRef(true);
+  const mountedRef = useMountedRef();
   const rowIdSeqRef = useRef(1);
   const busyReclassifyRef = useRef(false);
   const busySaveTargetsRef = useRef(false);
@@ -168,13 +172,6 @@ export const AllocationTab: React.FC<Props> = ({
   const busyManager = busyManagerCount > 0;
 
   const nextRowId = () => `target-row-${rowIdSeqRef.current++}`;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     const target = pendingFocusPanelRef.current;
@@ -327,14 +324,10 @@ export const AllocationTab: React.FC<Props> = ({
       residual_drift_notes: rebalancing.residual_drift_notes,
       actions: rebalancing.categories.filter((c) => c.action !== 'Hold'),
     });
-    if (bridge.canUpdateContext) {
-      await bridge.updateModelContext(`Rebalancing Plan Snapshot: ${context}`);
-    }
-    if (bridge.canMessage) {
-      await bridge.sendMessage(
-        `Walk me through this ${rebalancing.mode} rebalancing plan for ${formatMoney(rebalancing.contribution_usd, currency, fx)} and suggest the cleanest tax-aware execution checklist I can perform manually.`,
-      );
-    }
+    await handoffToChat(
+      `Walk me through this ${rebalancing.mode} rebalancing plan for ${formatMoney(rebalancing.contribution_usd, currency, fx)} and suggest the cleanest tax-aware execution checklist I can perform manually.`,
+      `Rebalancing Plan Snapshot: ${context}`,
+    );
   };
 
   const runManagerMutation = async <T,>(fn: () => Promise<T>): Promise<T> => {
@@ -750,11 +743,24 @@ export const AllocationTab: React.FC<Props> = ({
             {busy ? 'Calculating...' : 'Recalculate Plan'}
           </button>
           {bridge.canMessage && (
-            <button type="button" className="fp-btn" onClick={handleDiscuss}>
-              <MessageSquare size={13} aria-hidden="true" /> Discuss Plan in Chat
+            <button
+              type="button"
+              className="fp-btn"
+              onClick={() => void handleDiscuss()}
+              disabled={busyChat}
+              aria-busy={busyChat}
+            >
+              <MessageSquare size={13} aria-hidden="true" /> {busyChat ? 'Opening Chat...' : 'Discuss Plan in Chat'}
             </button>
           )}
         </div>
+
+        <FeedbackBanner
+          message={chatError}
+          variant="danger"
+          dismissLabel="Dismiss chat error"
+          onDismiss={clearChatError}
+        />
 
         {statusMessage && (
           <div role="status" className="fp-alert fp-alert--row">
