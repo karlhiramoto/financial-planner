@@ -4460,4 +4460,91 @@ describe('Financial Planner MCP App', () => {
     expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(105000);
     expect(screen.getByLabelText(/Retirement Age:/i)).toHaveValue(58);
   });
+
+  it('renders a subtle Live Ledger badge in Live Mode and switches to Demo Mode (Isolated) via PlanningTab Load Demo Dataset', async () => {
+    let mode: 'live' | 'demo' = 'live';
+    const emptyDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      summary: {
+        ...SAMPLE_DRAWDOWN.summary,
+        starting_portfolio_at_retirement_usd: 0,
+        success_probability_pct: 0,
+        median_ending_balance_usd: 0,
+        p10_ending_balance_usd: 0,
+        p90_ending_balance_usd: 0,
+        initial_withdrawal_rate_pct: 0,
+      },
+      warnings: ['Starting investable portfolio is $0; sync broker accounts or load demo data to model drawdown.'],
+    };
+    const emptyAccumulation: AccumulationPlanReport = {
+      ...SAMPLE_ACCUMULATION,
+      summary: {
+        ...SAMPLE_ACCUMULATION.summary,
+        current_investable_usd: 0,
+      },
+    };
+    let resolveLoadDemo: (() => void) | null = null;
+    const callServerTool = vi.fn(async (name: string) => {
+      if (name === 'load_demo_data') {
+        await new Promise<void>((resolve) => {
+          resolveLoadDemo = resolve;
+        });
+        mode = 'demo';
+        return { status: 'ok', data_mode: 'demo' };
+      }
+      if (name === 'app_get_dashboard_state') {
+        return {
+          data_mode: mode,
+          currency: 'USD',
+          connections: { ...SAMPLE_CONNECTIONS, institutions: [], gdrive_folders: [] },
+          accumulation: mode === 'demo' ? SAMPLE_ACCUMULATION : emptyAccumulation,
+          drawdown: mode === 'demo' ? SAMPLE_DRAWDOWN : emptyDrawdown,
+        };
+      }
+      return {};
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'planning',
+          data_mode: 'live',
+          currency: 'USD',
+          net_worth: EMPTY_NW,
+          rebalancing: SAMPLE_REBAL,
+          connections: { ...SAMPLE_CONNECTIONS, institutions: [], gdrive_folders: [] },
+          accumulation: emptyAccumulation,
+          drawdown: emptyDrawdown,
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId('header-data-mode-badge')).toHaveTextContent('Live Ledger');
+
+    // Open Connections navigates to Connections tab from empty-Live Planning Notes
+    fireEvent.click(screen.getByTestId('planning-open-connections-btn'));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /Connections/i })).toHaveAttribute('aria-selected', 'true');
+    });
+
+    // Return to Planning and dispatch two synchronous clicks inside a single act() while
+    // load_demo_data is pending (before disabled={true} flushes) -> modeSwitchingRef deduplicates to 1 call
+    fireEvent.click(screen.getByRole('tab', { name: /Planning/i }));
+    const loadBtn = await screen.findByTestId('planning-load-demo-btn');
+    act(() => {
+      loadBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      loadBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(callServerTool.mock.calls.filter(([n]) => n === 'load_demo_data')).toHaveLength(1);
+    act(() => {
+      resolveLoadDemo?.();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('header-data-mode-badge')).toHaveTextContent('Demo Mode (Isolated)');
+    });
+    expect(callServerTool.mock.calls.filter(([n]) => n === 'load_demo_data')).toHaveLength(1);
+    expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+  });
 });

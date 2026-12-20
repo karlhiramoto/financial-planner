@@ -466,13 +466,19 @@ def test_demo_seed_v6_history_continuity_rebuild_consistency_and_restart_preserv
     assert corr["^GSPC"]["^NDX"] < 0.99
     assert perf5y["metrics"]["max_drawdown_pct"] <= -5.0
 
-    # 4. Real estate consistency: doc summary == owner_draw == 303.0, mortgage escrow == 0, 3 mortgage ledger entries
+    # 4. Real estate consistency: doc summary == owner_draw == 1383.0 (owner pays mortgage directly, so PM debt_service == 0),
+    # mortgage escrow == 0, 3 mortgage ledger entries
     docs = repo.list_ingested_documents()
     appfolio_doc = next(d for d in docs if d["external_id"] == "DEMO_DRIVE_FILE_001")
     import json as _json
 
     doc_summary = _json.loads(appfolio_doc["extracted_summary_json"])
-    assert doc_summary["net_cashflow"] == pytest.approx(303.0)
+    assert doc_summary["net_cashflow"] == pytest.approx(1383.0)
+    us_cfs = [cf for cf in repo.list_all_property_cashflows() if cf["property_id"] == "demo_us_rental_1"]
+    assert len(us_cfs) == 3
+    assert all(float(cf["debt_service"]) == 0.0 for cf in us_cfs)
+    newest_cf = next(cf for cf in us_cfs if cf["month"] == doc_summary["month"])
+    assert float(newest_cf["owner_draw"]) == pytest.approx(1383.0)
     props = {p["id"]: p for p in repo.list_properties_with_mortgages()}
     us_mtg = props["demo_us_rental_1"]["mortgages"][0]
     assert us_mtg["monthly_escrow"] == 0.0
@@ -2141,4 +2147,123 @@ def test_schema_v7_to_v8_migration_adds_retirement_usd_idempotently(tmp_path: Pa
         res2 = run_schema_migrations(c2, now_iso="2026-12-12T00:00:00Z")
         assert res2["applied_steps"] == []
         assert res2["to_version"] == 8
+
+
+def test_demo_seed_all_features_have_non_empty_data(tmp_path: Path) -> None:
+    """Every Financial Planner engine and UI feature produces non-empty, valid demo data in Demo Mode."""
+    from financial_planner.engines.accounts import compute_accounts_overview
+    from financial_planner.engines.accumulation import simulate_working_years_plan
+    from financial_planner.engines.analyst import analyze_portfolio_performance
+    from financial_planner.engines.drawdown import simulate_retirement_drawdown
+    from financial_planner.engines.net_worth import compute_net_worth_summary
+    from financial_planner.engines.real_estate import get_real_estate_summary
+    from financial_planner.engines.rebalancer import compute_rebalancing_plan
+    from financial_planner.engines.spending import analyze_spending
+    from financial_planner.engines.tax_planner import analyze_tax_loss_harvesting, simulate_tax_plan
+    from financial_planner.runtime import AppRuntime
+
+    rt = AppRuntime(data_dir=tmp_path, demo=True)
+    assert rt.demo is True
+
+    # 1. Overview / Net Worth
+    nw = compute_net_worth_summary(rt.repo, currency="USD")
+    assert nw["totals"]["total_usd"] > 1_000_000.0
+    assert nw["totals"]["investable_usd"] > 1_000_000.0
+    assert len(nw["history"]) >= 24
+    assert nw["fx_warnings"] == []
+
+    # 2. Accounts
+    acct = compute_accounts_overview(rt.repo, currency="USD", include_holdings=True, include_zero_balance=True)
+    assert len(acct["broker_institutions"]) >= 3
+    assert len(acct["retirement_institutions"]) >= 3
+    assert len(acct["bank_institutions"]) >= 3
+    assert acct["totals"]["dedup_excluded_count"] >= 1
+
+    # 3. Allocation / Rebalancing
+    rebal = compute_rebalancing_plan(rt.repo, contribution_usd=5000.0, mode="cash_only")
+    assert len(rebal["categories"]) >= 6
+    assert len(rebal["drift_alerts"]) >= 1
+    assert len(rebal["concentration_alerts"]) >= 1
+
+    # 4. Analyst
+    for tf in ("1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"):
+        an = analyze_portfolio_performance(
+            rt.repo,
+            timeframe=tf,
+            benchmarks=["^GSPC", "^NDX", "VT", "VGK", "AGG"],
+            currency="USD",
+        )
+        assert an["data_points"] >= 2
+        assert len(an["benchmarks"]) == 5
+    an_5y = analyze_portfolio_performance(rt.repo, timeframe="5Y", benchmarks=["^GSPC", "^NDX"], currency="USD")
+    assert an_5y["metrics"]["sharpe_ratio"] is not None
+    assert an_5y["metrics"]["max_drawdown_pct"] < 0.0
+    assert an_5y["xray"]["holdings_count"] >= 10
+
+    # 5. Tax & TLH (incl. parsed 1099-DIV & 1098 ingested tax forms)
+    tlh = analyze_tax_loss_harvesting(rt.repo, rt.profile)
+    assert len(tlh["opportunities"]) >= 2
+    assert any(o.get("wash_sale_risk") for o in tlh["opportunities"])
+    tp = simulate_tax_plan(rt.repo, rt.profile, roth_conversion_usd=25000.0, gain_harvest_target_usd=15000.0)
+    assert len(tp["gain_harvest_candidates"]) >= 1
+    assert len(tp["asset_location_audit"]) >= 14
+    assert len(tp["cross_border_watchpoints"]) >= 1
+    tax_form_types = {f["form_type"] for f in tp["ytd_summary"]["ingested_tax_forms"]}
+    assert {"1099-DIV", "1098"} <= tax_form_types
+
+    # 6. Spending (6 months history, rental cashflow exclusion, pending toggle, recurring, uncategorized, FX pair)
+    sp = analyze_spending(rt.repo, currency="USD", include_pending=False)
+    sp_pending = analyze_spending(rt.repo, currency="USD", include_pending=True)
+    assert sp["summary"]["total_spend_usd"] > 0.0
+    assert sp["summary"]["total_income_usd"] > 0.0
+    assert len(sp["monthly_trend"]) >= 6
+    assert sp["summary"]["internal_transfers_excluded_count"] >= 2
+    assert sp["summary"]["rental_cashflow_excluded_count"] == 6
+    assert sp["summary"]["rental_income_excluded_usd"] > 0.0
+    assert sp["summary"]["rental_expenses_excluded_usd"] > 0.0
+    assert len(sp["recurring_charges"]) >= 3
+    assert sp["uncategorized_summary"]["tx_count"] >= 1
+    assert sp_pending["summary"]["total_spend_usd"] > sp["summary"]["total_spend_usd"]
+
+    # 7. Real Estate (primary residence excluded from NOI, managed rental w/ reconciled bank_reconciliation, self-managed rental)
+    re_sum = get_real_estate_summary(rt.repo, currency="USD", period="TTM")
+    assert len(re_sum["primary_residences"]) == 1
+    assert len(re_sum["rentals"]) == 2
+    assert len(re_sum["portals"]) == 3
+    us_rental = next(r for r in re_sum["rentals"] if r["id"] == "demo_us_rental_1")
+    assert us_rental["cashflow_basis"] == "observed_statements"
+    assert us_rental["bank_reconciliation"] is not None
+    assert us_rental["bank_reconciliation"]["reconciled"] is True
+    assert us_rental["bank_reconciliation"]["bank_rent_inflows_usd"] == pytest.approx(1383.0 + 1418.0 + 1348.0)
+    assert us_rental["bank_reconciliation"]["bank_expense_outflows_usd"] == pytest.approx(3.0 * 1080.0)
+    assert us_rental["bank_reconciliation"]["draw_variance_usd"] == pytest.approx(0.0)
+    assert us_rental["bank_reconciliation"]["outflow_variance_usd"] == pytest.approx(0.0)
+    assert all(
+        float(cf["debt_service"]) == 0.0
+        for cf in rt.repo.list_all_property_cashflows()
+        if cf["property_id"] == "demo_us_rental_1"
+    )
+    assert all(float(s["owner_draw"]) == pytest.approx(float(s["noi"])) for s in us_rental["recent_statements"])
+
+    # 8. Planning: Working Years Accumulation
+    acc = simulate_working_years_plan(rt.repo, rt.profile, monthly_surplus_usd=3500.0, extra_mortgage_usd=500.0)
+    assert acc["summary"]["current_investable_usd"] > 1_000_000.0
+    assert len(acc["waterfall"]) >= 4
+    assert len(acc["diversification_schedule"]) >= 1
+    assert len(acc["trajectory"]) >= 10
+
+    # 9. Planning: Retirement Drawdown (all 3 strategies, SWR guide, mortgage payoffs, stress tests, bridge)
+    for strat in ("fixed_real", "guardrails", "vpw"):
+        dd = simulate_retirement_drawdown(rt.repo, rt.profile, strategy=strat, runs=400, seed=42)
+        assert dd["summary"]["starting_portfolio_at_retirement_usd"] > 1_000_000.0
+        assert dd["summary"]["success_probability_pct"] >= 90.0
+        assert len(dd["summary"]["mortgage_payoff_events"]) == 3
+        assert len(dd["historical_stress"]) == 4
+        assert len(dd["trajectories"]) >= 30
+        assert len(dd["cashflow_bridge"]) >= 30
+        assert dd["warnings"] == []
+        if strat in ("fixed_real", "guardrails"):
+            assert len(dd["safe_withdrawal_guide"]["tiers"]) == 3
+            assert all(t["achievable"] is True for t in dd["safe_withdrawal_guide"]["tiers"])
+
 
