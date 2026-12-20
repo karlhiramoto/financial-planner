@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -15,7 +15,9 @@ import { keepSeriesOrder } from '../lib/charts';
 import {
   AlertTriangle,
   Compass,
+  ExternalLink,
   Flame,
+  Info,
   MessageSquare,
   Settings,
   ShieldCheck,
@@ -32,6 +34,7 @@ import {
   formatMoney,
   formatSignedCurrency,
   isCurrencyCode,
+  isSafeHttpUrl,
 } from '../types';
 import {
   errMsg,
@@ -40,6 +43,11 @@ import {
   resolveFxRates,
 } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
+import {
+  WithdrawalStrategyId,
+  getSafeStrategyLinks,
+  getWithdrawalStrategyGuide,
+} from './planning/strategyGuides';
 
 export interface AccumulationPlanReport {
   inputs: Record<string, unknown>;
@@ -100,6 +108,28 @@ export interface AccumulationPlanReport {
   fx_rates_usd?: FxRatesUsd;
 }
 
+export interface SafeWithdrawalTier {
+  label: string;
+  target_success_pct: number;
+  achievable: boolean;
+  safe_annual_spend_usd: number | null;
+  safe_annual_spend_in_spend_ccy: number | null;
+  safe_initial_withdrawal_usd: number | null;
+  safe_initial_withdrawal_rate_pct: number | null;
+  achieved_success_pct: number | null;
+}
+
+export interface SafeWithdrawalGuide {
+  mode: 'target_success' | 'dynamic_vpw';
+  spend_currency: CurrencyCode | string;
+  vpw_initial_rate_pct?: number;
+  vpw_year1_withdrawal_usd?: number;
+  vpw_year1_withdrawal_in_spend_ccy?: number;
+  vpw_year1_total_spend_usd?: number;
+  vpw_year1_total_spend_in_spend_ccy?: number;
+  tiers: SafeWithdrawalTier[];
+}
+
 export interface DrawdownSimulationReport {
   inputs: Record<string, unknown>;
   summary: {
@@ -120,6 +150,7 @@ export interface DrawdownSimulationReport {
       annual_cashflow_stepup_usd: number;
     }>;
   };
+  safe_withdrawal_guide?: SafeWithdrawalGuide | null;
   trajectories: Array<{
     year: number;
     age: number;
@@ -173,7 +204,7 @@ export interface PlanningTabProps {
   currency: CurrencyCode;
   filters: PlanningTabFilters;
   bridge: HostBridge;
-  onRecalculate: (next: PlanningTabFilters) => Promise<void>;
+  onRecalculate: (next: PlanningTabFilters) => Promise<boolean | void>;
   onOpenSettings?: (section: SettingsSectionId) => void;
 }
 
@@ -240,7 +271,22 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   onRecalculate,
   onOpenSettings,
 }) => {
+  const strategyDescId = useId();
+  const vpwSpendNoteId = useId();
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  const busyChatRef = useRef(false);
+  const openLinkSeqRef = useRef(0);
+  const spendSyncSeqRef = useRef(0);
   const [activeMode, setActiveMode] = useState<'accumulation' | 'drawdown'>(filters.mode);
+  const [explainerLinkError, setExplainerLinkError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Accumulation inputs
   const [monthlySurplus, setMonthlySurplus] = useState(String(filters.monthly_surplus_usd));
@@ -270,6 +316,10 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     setAnnualSpend(String(filters.annual_spend));
     setAnnualSpendCurrency(filters.annual_spend_currency);
     setStrategy(filters.strategy);
+    spendSyncSeqRef.current += 1;
+    openLinkSeqRef.current += 1;
+    setActionError(null);
+    setExplainerLinkError(null);
     setRuns(String(filters.runs));
     setFxStressPct(String(filters.fx_stress_pct));
   }, [
@@ -286,23 +336,73 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     filters.fx_stress_pct,
   ]);
 
+  useEffect(() => {
+    setActionError(null);
+  }, [drawdown]);
+
   if (!accumulation && !drawdown) {
     return <LoadingCard message="Loading Accumulation & Retirement Drawdown Planning models..." />;
   }
 
   const fx = resolvePlanningFxRates(accumulation, drawdown);
 
-  const areInputsModified = (): boolean =>
-    monthlySurplus.trim() !== String(filters.monthly_surplus_usd) ||
-    horizonYears.trim() !== String(filters.horizon_years) ||
-    extraMortgage.trim() !== String(filters.extra_mortgage_usd) ||
+  const renderedDrawdownStrategy: WithdrawalStrategyId =
+    typeof drawdown?.inputs?.strategy === 'string' &&
+    (drawdown.inputs.strategy === 'fixed_real' ||
+      drawdown.inputs.strategy === 'guardrails' ||
+      drawdown.inputs.strategy === 'vpw')
+      ? drawdown.inputs.strategy
+      : filters.strategy;
+
+  const renderedSwrGuideCurrency: CurrencyCode =
+    drawdown?.safe_withdrawal_guide && isCurrencyCode(drawdown.safe_withdrawal_guide.spend_currency)
+      ? drawdown.safe_withdrawal_guide.spend_currency
+      : filters.annual_spend_currency;
+
+  const areNonSpendDrawdownInputsModified = (): boolean =>
     retirementAge.trim() !== String(filters.retirement_age) ||
     lifeExpectancy.trim() !== String(filters.life_expectancy) ||
-    annualSpend.trim() !== String(filters.annual_spend) ||
     annualSpendCurrency !== filters.annual_spend_currency ||
     strategy !== filters.strategy ||
     runs.trim() !== String(filters.runs) ||
     fxStressPct.trim() !== String(filters.fx_stress_pct);
+
+  const isRenderedDrawdownMismatched = (): boolean => {
+    const ddInputs = drawdown?.inputs;
+    const ddRetAge =
+      typeof ddInputs?.retirement_age === 'number' && Number.isFinite(ddInputs.retirement_age)
+        ? ddInputs.retirement_age
+        : null;
+    const ddLifeExp =
+      typeof ddInputs?.life_expectancy === 'number' && Number.isFinite(ddInputs.life_expectancy)
+        ? ddInputs.life_expectancy
+        : null;
+    const ddRuns =
+      typeof ddInputs?.runs === 'number' && Number.isFinite(ddInputs.runs) ? ddInputs.runs : null;
+    const ddFxStress =
+      typeof ddInputs?.fx_stress_pct === 'number' && Number.isFinite(ddInputs.fx_stress_pct)
+        ? ddInputs.fx_stress_pct
+        : null;
+
+    return (
+      (ddRetAge !== null && retirementAge.trim() !== String(ddRetAge)) ||
+      (ddLifeExp !== null && lifeExpectancy.trim() !== String(ddLifeExp)) ||
+      annualSpendCurrency !== renderedSwrGuideCurrency ||
+      strategy !== renderedDrawdownStrategy ||
+      (ddRuns !== null && runs.trim() !== String(ddRuns)) ||
+      (ddFxStress !== null && fxStressPct.trim() !== String(ddFxStress))
+    );
+  };
+
+  const isSwrGuideStale = (): boolean =>
+    areNonSpendDrawdownInputsModified() || isRenderedDrawdownMismatched();
+
+  const areInputsModified = (): boolean =>
+    monthlySurplus.trim() !== String(filters.monthly_surplus_usd) ||
+    horizonYears.trim() !== String(filters.horizon_years) ||
+    extraMortgage.trim() !== String(filters.extra_mortgage_usd) ||
+    annualSpend.trim() !== String(filters.annual_spend) ||
+    areNonSpendDrawdownInputsModified();
 
   const buildNextFilters = (modeOverride: 'accumulation' | 'drawdown'): PlanningTabFilters | null => {
     if (modeOverride === 'accumulation') {
@@ -376,22 +476,94 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   };
 
   const submitPlan = async (modeOverride: 'accumulation' | 'drawdown') => {
+    if (busyRef.current) return;
+    openLinkSeqRef.current += 1;
     setActionError(null);
+    setExplainerLinkError(null);
     const next = buildNextFilters(modeOverride);
     if (!next) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await onRecalculate(next);
     } catch (err) {
-      setActionError(`Could not run planning simulation: ${errMsg(err)}`);
+      if (mountedRef.current) {
+        setActionError(`Could not run planning simulation: ${errMsg(err)}`);
+      }
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleApplySafeSpend = async (tier: SafeWithdrawalTier, guideCcy: CurrencyCode) => {
+    if (
+      busyRef.current ||
+      !tier.achievable ||
+      typeof tier.safe_annual_spend_in_spend_ccy !== 'number' ||
+      !Number.isFinite(tier.safe_annual_spend_in_spend_ccy) ||
+      isSwrGuideStale()
+    ) {
+      return;
+    }
+    const nextSpend = tier.safe_annual_spend_in_spend_ccy;
+    const prevSpend = annualSpend;
+    const prevCcy = annualSpendCurrency;
+    const startSpendSyncSeq = ++spendSyncSeqRef.current;
+    openLinkSeqRef.current += 1;
+    setActionError(null);
+    setExplainerLinkError(null);
+    setAnnualSpend(String(nextSpend));
+    setAnnualSpendCurrency(guideCcy);
+    const next: PlanningTabFilters = {
+      ...filters,
+      mode: 'drawdown',
+      annual_spend: nextSpend,
+      annual_spend_currency: guideCcy,
+    };
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const applied = await onRecalculate(next);
+      if (applied === false && mountedRef.current && spendSyncSeqRef.current === startSpendSyncSeq) {
+        setAnnualSpend(prevSpend);
+        setAnnualSpendCurrency(prevCcy);
+      }
+    } catch (err) {
+      if (mountedRef.current && spendSyncSeqRef.current === startSpendSyncSeq) {
+        setAnnualSpend(prevSpend);
+        setAnnualSpendCurrency(prevCcy);
+        setActionError(`Could not apply safe withdrawal spend: ${errMsg(err)}`);
+      }
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleOpenExplainerLink = async (url: string) => {
+    if (!bridge.canOpenLinks || !isSafeHttpUrl(url)) return;
+    const seq = ++openLinkSeqRef.current;
+    setExplainerLinkError(null);
+    try {
+      await bridge.openLink(url);
+    } catch (err) {
+      if (mountedRef.current && openLinkSeqRef.current === seq) {
+        setExplainerLinkError(`Could not open explainer link: ${errMsg(err)}`);
+      }
     }
   };
 
   const handleSwitchMode = async (nextMode: 'accumulation' | 'drawdown') => {
+    if (busyRef.current) return;
+    openLinkSeqRef.current += 1;
     setActiveMode(nextMode);
     setActionError(null);
+    setExplainerLinkError(null);
     const hasLoadedTarget = nextMode === 'accumulation' ? Boolean(accumulation) : Boolean(drawdown);
     if (hasLoadedTarget && !areInputsModified()) {
       return;
@@ -405,6 +577,8 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   };
 
   const handleDiscuss = async () => {
+    if (busyChatRef.current) return;
+    busyChatRef.current = true;
     setBusyChat(true);
     setActionError(null);
     try {
@@ -428,10 +602,34 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       }
       if (drawdown) {
         const ds = drawdown.summary;
+        const ddSwrGuide = drawdown.safe_withdrawal_guide;
+        const swrTiers = Array.isArray(ddSwrGuide?.tiers) ? ddSwrGuide.tiers : [];
+        const balancedTier =
+          ddSwrGuide?.mode === 'target_success'
+            ? swrTiers.find((t) => t.target_success_pct === 90 && t.achievable)
+            : undefined;
+        const swrNote =
+          balancedTier &&
+          typeof balancedTier.safe_annual_spend_usd === 'number' &&
+          typeof balancedTier.safe_initial_withdrawal_rate_pct === 'number'
+            ? `, 90% Safe Spend ${formatMoney(balancedTier.safe_annual_spend_usd, currency, fx)}/yr (${balancedTier.safe_initial_withdrawal_rate_pct.toFixed(2)}% WR)`
+            : ddSwrGuide?.mode === 'dynamic_vpw' &&
+                typeof ddSwrGuide.vpw_initial_rate_pct === 'number' &&
+                typeof ddSwrGuide.vpw_year1_total_spend_usd === 'number'
+              ? `, VPW Yr-1 ${ddSwrGuide.vpw_initial_rate_pct.toFixed(2)}% (${formatMoney(ddSwrGuide.vpw_year1_total_spend_usd, currency, fx)}/yr total)`
+              : '';
+        const ctxRuns =
+          typeof drawdown.inputs?.runs === 'number' && Number.isFinite(drawdown.inputs.runs)
+            ? drawdown.inputs.runs
+            : filters.runs;
+        const ctxFxStress =
+          typeof drawdown.inputs?.fx_stress_pct === 'number' && Number.isFinite(drawdown.inputs.fx_stress_pct)
+            ? drawdown.inputs.fx_stress_pct
+            : filters.fx_stress_pct;
         ctxParts.push(
-          `Drawdown (${filters.strategy}, ${filters.runs} runs, FX stress ${filters.fx_stress_pct}%): ` +
+          `Drawdown (${renderedDrawdownStrategy}, ${ctxRuns} runs, FX stress ${ctxFxStress}%): ` +
             `Success ${ds.success_probability_pct.toFixed(1)}%, Median Ending ${formatMoney(ds.median_ending_balance_usd, currency, fx)}, ` +
-            `p10 Ending ${formatMoney(ds.p10_ending_balance_usd, currency, fx)}, Initial WR ${ds.initial_withdrawal_rate_pct !== null ? `${ds.initial_withdrawal_rate_pct.toFixed(2)}%` : '—'}, ` +
+            `p10 Ending ${formatMoney(ds.p10_ending_balance_usd, currency, fx)}, Initial WR ${ds.initial_withdrawal_rate_pct !== null ? `${ds.initial_withdrawal_rate_pct.toFixed(2)}%` : '—'}${swrNote}, ` +
             `Payoff Events: ${ds.mortgage_payoff_events.map((ev) => `${ev.property_name} (${ev.payoff_year})`).join(', ') || 'none'}.`,
         );
       }
@@ -443,16 +641,36 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
         const prompt =
           activeMode === 'accumulation'
             ? 'Review my working-years accumulation plan: evaluate my monthly savings waterfall, mortgage paydown vs. invest trade-off, RSU/single-stock diversification schedule, and FI / Coast-FI timeline.'
-            : `Review my retirement drawdown Monte Carlo simulation: evaluate my success probability, ${filters.annual_spend_currency} spending and FX stress exposure, mortgage payoff cash-flow step-ups, RMD tax sequencing, and historical stress-test resilience.`;
+            : `Review my retirement drawdown Monte Carlo simulation: evaluate my success probability, ${renderedAnnualSpendCurrency} spending and FX stress exposure, mortgage payoff cash-flow step-ups, RMD tax sequencing, and historical stress-test resilience.`;
         await bridge.sendMessage(prompt);
       }
     } catch (err) {
-      setActionError(`Could not send plan to chat: ${errMsg(err)}`);
+      if (mountedRef.current) {
+        setActionError(`Could not send plan to chat: ${errMsg(err)}`);
+      }
     } finally {
-      setBusyChat(false);
+      busyChatRef.current = false;
+      if (mountedRef.current) {
+        setBusyChat(false);
+      }
     }
   };
 
+  const activeStrategyGuide = getWithdrawalStrategyGuide(strategy);
+  const activeStrategyLinks = getSafeStrategyLinks(strategy);
+  const isVpwSelected = strategy === 'vpw';
+  const drawdownParamsEdited = isSwrGuideStale();
+  const swrGuide = drawdown?.safe_withdrawal_guide ?? null;
+  const swrGuideCurrency: CurrencyCode = renderedSwrGuideCurrency;
+  const swrGuideTiers = Array.isArray(swrGuide?.tiers) ? swrGuide.tiers : [];
+  const renderedAnnualSpend =
+    typeof drawdown?.inputs?.annual_spend === 'number' && Number.isFinite(drawdown.inputs.annual_spend)
+      ? drawdown.inputs.annual_spend
+      : filters.annual_spend;
+  const renderedAnnualSpendCurrency: CurrencyCode =
+    isCurrencyCode(drawdown?.inputs?.annual_spend_currency)
+      ? drawdown.inputs.annual_spend_currency
+      : filters.annual_spend_currency;
   const accSummary = accumulation?.summary;
   const ddSummary = drawdown?.summary;
 
@@ -541,6 +759,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                 type="button"
                 className="fp-btn fp-btn--primary"
                 disabled={busyChat}
+                aria-busy={busyChat}
                 onClick={handleDiscuss}
               >
                 <MessageSquare size={13} aria-hidden="true" /> Discuss Plan in Chat
@@ -621,111 +840,164 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
             </button>
           </form>
         ) : (
-          <form
-            className="fp-form-row"
-            noValidate
-            onSubmit={handleSubmitForm}
-            aria-label="Drawdown Controls"
-          >
-            <label htmlFor="fp-plan-ret-age" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Retirement Age:</span>
-              <input
-                id="fp-plan-ret-age"
-                type="number"
-                min={18}
-                max={100}
-                className="fp-input"
-                style={{ width: 64 }}
-                value={retirementAge}
-                onChange={(e) => setRetirementAge(e.target.value)}
-              />
-            </label>
-            <label htmlFor="fp-plan-life-exp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Life Expectancy:</span>
-              <input
-                id="fp-plan-life-exp"
-                type="number"
-                min={25}
-                max={120}
-                className="fp-input"
-                style={{ width: 64 }}
-                value={lifeExpectancy}
-                onChange={(e) => setLifeExpectancy(e.target.value)}
-              />
-            </label>
-            <label htmlFor="fp-plan-spend" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Annual Spend:</span>
-              <input
-                id="fp-plan-spend"
-                type="number"
-                min={0}
-                step={annualSpendCurrency === 'JPY' ? 10000 : 1000}
-                className="fp-input"
-                style={{ width: 108 }}
-                value={annualSpend}
-                onChange={(e) => setAnnualSpend(e.target.value)}
-              />
-            </label>
-            <label htmlFor="fp-plan-spend-ccy" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Spend Currency:</span>
-              <select
-                id="fp-plan-spend-ccy"
-                className="fp-select"
-                value={annualSpendCurrency}
-                onChange={(e) => setAnnualSpendCurrency(e.target.value as CurrencyCode)}
+          <>
+            <form
+              className="fp-form-row"
+              noValidate
+              onSubmit={handleSubmitForm}
+              aria-label="Drawdown Controls"
+            >
+              <label htmlFor="fp-plan-ret-age" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="fp-kpi-sub">Retirement Age:</span>
+                <input
+                  id="fp-plan-ret-age"
+                  type="number"
+                  min={18}
+                  max={100}
+                  className="fp-input"
+                  style={{ width: 64 }}
+                  value={retirementAge}
+                  onChange={(e) => setRetirementAge(e.target.value)}
+                />
+              </label>
+              <label htmlFor="fp-plan-life-exp" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="fp-kpi-sub">Life Expectancy:</span>
+                <input
+                  id="fp-plan-life-exp"
+                  type="number"
+                  min={25}
+                  max={120}
+                  className="fp-input"
+                  style={{ width: 64 }}
+                  value={lifeExpectancy}
+                  onChange={(e) => setLifeExpectancy(e.target.value)}
+                />
+              </label>
+              <label htmlFor="fp-plan-spend" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="fp-kpi-sub">
+                  Annual Spend{isVpwSelected ? ' (unused by VPW)' : ''}:
+                </span>
+                <input
+                  id="fp-plan-spend"
+                  type="number"
+                  min={0}
+                  step={annualSpendCurrency === 'JPY' ? 10000 : 1000}
+                  className={`fp-input${isVpwSelected ? ' fp-input--muted' : ''}`}
+                  style={{ width: 108 }}
+                  aria-describedby={isVpwSelected ? vpwSpendNoteId : undefined}
+                  value={annualSpend}
+                  onChange={(e) => {
+                    spendSyncSeqRef.current += 1;
+                    setAnnualSpend(e.target.value);
+                  }}
+                />
+              </label>
+              <label htmlFor="fp-plan-spend-ccy" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="fp-kpi-sub">Spend Currency:</span>
+                <select
+                  id="fp-plan-spend-ccy"
+                  className="fp-select"
+                  value={annualSpendCurrency}
+                  onChange={(e) => {
+                    spendSyncSeqRef.current += 1;
+                    setAnnualSpendCurrency(e.target.value as CurrencyCode);
+                  }}
+                >
+                  {SUPPORTED_CURRENCIES.map((ccy) => (
+                    <option key={ccy} value={ccy}>
+                      {CURRENCY_META[ccy].label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label htmlFor="fp-plan-strategy" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="fp-kpi-sub">Strategy:</span>
+                <select
+                  id="fp-plan-strategy"
+                  className="fp-select"
+                  aria-describedby={strategyDescId}
+                  value={strategy}
+                  onChange={(e) => {
+                    openLinkSeqRef.current += 1;
+                    setExplainerLinkError(null);
+                    setStrategy(e.target.value as WithdrawalStrategyId);
+                  }}
+                >
+                  <option value="guardrails">Guardrails (Guyton-Klinger)</option>
+                  <option value="fixed_real">Fixed Real (Constant Inflation-Adjusted)</option>
+                  <option value="vpw">VPW (Variable Percentage)</option>
+                </select>
+              </label>
+              <label htmlFor="fp-plan-runs" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="fp-kpi-sub">Monte Carlo Runs:</span>
+                <input
+                  id="fp-plan-runs"
+                  type="number"
+                  min={100}
+                  max={10000}
+                  step={100}
+                  className="fp-input"
+                  style={{ width: 82 }}
+                  value={runs}
+                  onChange={(e) => setRuns(e.target.value)}
+                />
+              </label>
+              <label htmlFor="fp-plan-fx-stress" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="fp-kpi-sub">FX Stress (%):</span>
+                <input
+                  id="fp-plan-fx-stress"
+                  type="number"
+                  min={-50}
+                  max={50}
+                  step={5}
+                  className="fp-input"
+                  style={{ width: 68 }}
+                  value={fxStressPct}
+                  onChange={(e) => setFxStressPct(e.target.value)}
+                />
+              </label>
+              <button type="submit" className="fp-btn fp-btn--primary" disabled={busy}>
+                {busy ? 'Simulating...' : 'Run Simulation'}
+              </button>
+            </form>
+
+            <div className="fp-strategy-explainer" data-testid="strategy-explainer">
+              <div className="fp-strategy-explainer__header">
+                <strong className="fp-strategy-explainer__title">
+                  <Info size={13} aria-hidden="true" /> {activeStrategyGuide.title}
+                </strong>
+                {bridge.canOpenLinks && activeStrategyLinks.length > 0 && (
+                  <div className="fp-strategy-explainer__links">
+                    {activeStrategyLinks.map((link) => (
+                      <button
+                        key={link.url}
+                        type="button"
+                        className="fp-btn fp-btn--xs"
+                        onClick={() => handleOpenExplainerLink(link.url)}
+                      >
+                        <ExternalLink size={11} aria-hidden="true" /> {link.label} ({link.source})
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <p className="fp-strategy-explainer__body">
+                <span id={strategyDescId}>{activeStrategyGuide.shortSummary}</span>{' '}
+                <span className="fp-muted">{activeStrategyGuide.howItWorks}</span>
+              </p>
+              <p
+                id={isVpwSelected ? vpwSpendNoteId : undefined}
+                className={`fp-strategy-explainer__note${isVpwSelected ? ' fp-strategy-explainer__note--warn' : ''}`}
               >
-                {SUPPORTED_CURRENCIES.map((ccy) => (
-                  <option key={ccy} value={ccy}>
-                    {CURRENCY_META[ccy].label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label htmlFor="fp-plan-strategy" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Strategy:</span>
-              <select
-                id="fp-plan-strategy"
-                className="fp-select"
-                value={strategy}
-                onChange={(e) => setStrategy(e.target.value as PlanningTabFilters['strategy'])}
-              >
-                <option value="guardrails">Guardrails (Guyton-Klinger)</option>
-                <option value="fixed_real">Fixed Real (Constant Inflation-Adjusted)</option>
-                <option value="vpw">VPW (Variable Percentage)</option>
-              </select>
-            </label>
-            <label htmlFor="fp-plan-runs" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">Monte Carlo Runs:</span>
-              <input
-                id="fp-plan-runs"
-                type="number"
-                min={100}
-                max={10000}
-                step={100}
-                className="fp-input"
-                style={{ width: 82 }}
-                value={runs}
-                onChange={(e) => setRuns(e.target.value)}
-              />
-            </label>
-            <label htmlFor="fp-plan-fx-stress" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <span className="fp-kpi-sub">FX Stress (%):</span>
-              <input
-                id="fp-plan-fx-stress"
-                type="number"
-                min={-50}
-                max={50}
-                step={5}
-                className="fp-input"
-                style={{ width: 68 }}
-                value={fxStressPct}
-                onChange={(e) => setFxStressPct(e.target.value)}
-              />
-            </label>
-            <button type="submit" className="fp-btn fp-btn--primary" disabled={busy}>
-              {busy ? 'Simulating...' : 'Run Simulation'}
-            </button>
-          </form>
+                {activeStrategyGuide.annualSpendNote} <strong>Trade-off:</strong> {activeStrategyGuide.tradeoff}
+              </p>
+              {explainerLinkError && (
+                <div role="alert" className="fp-alert fp-alert--danger">
+                  {explainerLinkError}
+                </div>
+              )}
+            </div>
+          </>
         )}
 
         {actionError && (
@@ -1106,6 +1378,162 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                   })()}
                 </div>
               </div>
+
+              {swrGuide && (
+                <div className="fp-card" data-testid="drawdown-swr-guide">
+                  <div className="fp-card-header">
+                    <h3 className="fp-card-title">
+                      Safe Withdrawal Rate Guide ({getWithdrawalStrategyGuide(renderedDrawdownStrategy).title})
+                    </h3>
+                    {drawdownParamsEdited && (
+                      <span className="fp-badge fp-badge--warn">
+                        Inputs edited — click Run Simulation to refresh
+                      </span>
+                    )}
+                  </div>
+                  {swrGuide.mode === 'dynamic_vpw' ? (
+                    <div className="fp-swr-vpw-summary">
+                      <p className="fp-muted" style={{ margin: 0 }}>
+                        VPW recalculates withdrawals every year from your remaining portfolio and horizon rather than
+                        testing a fixed Annual Spend for depletion.
+                      </p>
+                      <div className="fp-swr-grid">
+                        <div className="fp-swr-tier">
+                          <span className="fp-kpi-sub">Year-1 VPW Rate</span>
+                          <strong className="fp-swr-tier__value">
+                            {typeof swrGuide.vpw_initial_rate_pct === 'number' &&
+                            Number.isFinite(swrGuide.vpw_initial_rate_pct)
+                              ? `${swrGuide.vpw_initial_rate_pct.toFixed(2)}%`
+                              : '—'}
+                          </strong>
+                          <span className="fp-kpi-sub">Of starting portfolio at retirement</span>
+                        </div>
+                        <div className="fp-swr-tier">
+                          <span className="fp-kpi-sub">Projected Year-1 Portfolio Draw</span>
+                          <strong className="fp-swr-tier__value">
+                            {typeof swrGuide.vpw_year1_withdrawal_in_spend_ccy === 'number' &&
+                            Number.isFinite(swrGuide.vpw_year1_withdrawal_in_spend_ccy)
+                              ? `${formatSignedCurrency(swrGuide.vpw_year1_withdrawal_in_spend_ccy, swrGuideCurrency, 0)}/yr`
+                              : typeof swrGuide.vpw_year1_withdrawal_usd === 'number' &&
+                                  Number.isFinite(swrGuide.vpw_year1_withdrawal_usd)
+                                ? `${formatMoney(swrGuide.vpw_year1_withdrawal_usd, currency, fx)}/yr`
+                                : '—'}
+                          </strong>
+                          <span className="fp-kpi-sub">
+                            {swrGuideCurrency !== currency &&
+                            typeof swrGuide.vpw_year1_withdrawal_in_spend_ccy === 'number' &&
+                            Number.isFinite(swrGuide.vpw_year1_withdrawal_in_spend_ccy) &&
+                            typeof swrGuide.vpw_year1_withdrawal_usd === 'number' &&
+                            Number.isFinite(swrGuide.vpw_year1_withdrawal_usd)
+                              ? `≈ ${formatMoney(swrGuide.vpw_year1_withdrawal_usd, currency, fx)}/yr • Combined with rentals & pensions`
+                              : 'Combined with rentals & pensions'}
+                          </span>
+                        </div>
+                        <div className="fp-swr-tier">
+                          <span className="fp-kpi-sub">Projected Year-1 Total Spend</span>
+                          <strong className="fp-swr-tier__value">
+                            {typeof swrGuide.vpw_year1_total_spend_in_spend_ccy === 'number' &&
+                            Number.isFinite(swrGuide.vpw_year1_total_spend_in_spend_ccy)
+                              ? `${formatSignedCurrency(swrGuide.vpw_year1_total_spend_in_spend_ccy, swrGuideCurrency, 0)}/yr`
+                              : typeof swrGuide.vpw_year1_total_spend_usd === 'number' &&
+                                  Number.isFinite(swrGuide.vpw_year1_total_spend_usd)
+                                ? `${formatMoney(swrGuide.vpw_year1_total_spend_usd, currency, fx)}/yr`
+                                : '—'}
+                          </strong>
+                          <span className="fp-kpi-sub">
+                            {swrGuideCurrency !== currency &&
+                            typeof swrGuide.vpw_year1_total_spend_in_spend_ccy === 'number' &&
+                            Number.isFinite(swrGuide.vpw_year1_total_spend_in_spend_ccy) &&
+                            typeof swrGuide.vpw_year1_total_spend_usd === 'number' &&
+                            Number.isFinite(swrGuide.vpw_year1_total_spend_usd)
+                              ? `≈ ${formatMoney(swrGuide.vpw_year1_total_spend_usd, currency, fx)}/yr • Portfolio draw + Year-1 offsets`
+                              : 'Portfolio draw + Year-1 offsets'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="fp-kpi-sub" style={{ margin: 0 }}>
+                        Maximum sustainable Annual Spend (including your rental payoffs, pensions, RMDs, and FX stress)
+                        solved on the same Monte Carlo scenarios. Click <strong>Apply to Annual Spend</strong> to test a
+                        tier.
+                      </p>
+                      <div className="fp-swr-grid">
+                        {swrGuideTiers.map((tier) => {
+                          const spendLabel =
+                            tier.achievable &&
+                            typeof tier.safe_annual_spend_in_spend_ccy === 'number' &&
+                            Number.isFinite(tier.safe_annual_spend_in_spend_ccy)
+                              ? `${formatSignedCurrency(tier.safe_annual_spend_in_spend_ccy, swrGuideCurrency, 0)}/yr`
+                              : 'Not achievable';
+                          const secondarySpend =
+                            tier.achievable &&
+                            typeof tier.safe_annual_spend_usd === 'number' &&
+                            Number.isFinite(tier.safe_annual_spend_usd) &&
+                            swrGuideCurrency !== currency
+                              ? ` (≈ ${formatMoney(tier.safe_annual_spend_usd, currency, fx)}/yr)`
+                              : '';
+                          const isCurrentSpend =
+                            !drawdownParamsEdited &&
+                            tier.achievable &&
+                            typeof tier.safe_annual_spend_in_spend_ccy === 'number' &&
+                            Math.abs(renderedAnnualSpend - tier.safe_annual_spend_in_spend_ccy) < 0.5 &&
+                            renderedAnnualSpendCurrency === swrGuideCurrency;
+                          const applyButtonText = isCurrentSpend ? 'Applied' : 'Apply to Annual Spend';
+                          return (
+                            <div
+                              key={tier.target_success_pct}
+                              className="fp-swr-tier"
+                              data-testid={`swr-tier-${tier.target_success_pct}`}
+                            >
+                              <div className="fp-swr-tier__top">
+                                <strong>{tier.label}</strong>
+                                <span
+                                  className={`fp-badge ${
+                                    tier.target_success_pct >= 90 ? 'fp-badge--ok' : 'fp-badge--warn'
+                                  }`}
+                                >
+                                  {tier.target_success_pct}% target
+                                </span>
+                              </div>
+                              <div className="fp-swr-tier__value">
+                                {spendLabel}
+                                {secondarySpend && <span className="fp-kpi-sub">{secondarySpend}</span>}
+                              </div>
+                              <div className="fp-kpi-sub">
+                                {tier.achievable &&
+                                typeof tier.safe_initial_withdrawal_rate_pct === 'number' &&
+                                Number.isFinite(tier.safe_initial_withdrawal_rate_pct) ? (
+                                  <>
+                                    Initial WR:{' '}
+                                    <strong>{tier.safe_initial_withdrawal_rate_pct.toFixed(2)}%</strong>
+                                    {typeof tier.achieved_success_pct === 'number' &&
+                                    Number.isFinite(tier.achieved_success_pct)
+                                      ? ` • ${tier.achieved_success_pct.toFixed(1)}% success`
+                                      : ''}
+                                  </>
+                                ) : (
+                                  'Not achievable with current portfolio & cash flows'
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className={`fp-btn fp-btn--xs${isCurrentSpend ? ' fp-btn--primary' : ''}`}
+                                disabled={busy || !tier.achievable || drawdownParamsEdited}
+                                aria-label={`${applyButtonText} — ${tier.label} ${tier.target_success_pct}% safe annual spend`}
+                                onClick={() => handleApplySafeSpend(tier, swrGuideCurrency)}
+                              >
+                                {applyButtonText}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
 
               {ddSummary.mortgage_payoff_events.length > 0 && (
                 <div className="fp-alert" aria-label="Mortgage Payoff Events">

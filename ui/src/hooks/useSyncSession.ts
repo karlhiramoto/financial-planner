@@ -29,7 +29,7 @@ export interface UseSyncSessionOptions {
   activeTabRef: RefObject<TabId>;
   connectionsRef: RefObject<ConnectionsPayload | null>;
   /** App's current tab fetcher; called after a sync to reload the active tab. */
-  fetchTabStateRef: RefObject<(tab: TabId, ccy: CurrencyCode | null) => Promise<void>>;
+  fetchTabStateRef: RefObject<(tab: TabId, ccy: CurrencyCode | null) => Promise<unknown>>;
   /** Focus target when the drawer is dismissed after its Sync trigger has left the page. */
   refreshButtonRef: RefObject<HTMLButtonElement | null>;
   /** Shows drawer Browser Sync failures in App's action error banner. */

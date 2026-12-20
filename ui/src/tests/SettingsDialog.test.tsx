@@ -130,6 +130,14 @@ describe('SettingsDialog', () => {
     // Clear birthday re-enables manual age editing
     fireEvent.click(screen.getByRole('button', { name: /Clear birthday/i }));
     expect(ageInput.disabled).toBe(false);
+
+    // Default Withdrawal Strategy select shows live helper hint linked via aria-describedby without polluting its label
+    const stratSelect = screen.getByLabelText(/^Default Withdrawal Strategy$/i) as HTMLSelectElement;
+    const hintId = stratSelect.getAttribute('aria-describedby');
+    expect(hintId).toBeTruthy();
+    expect(document.getElementById(hintId!)).toHaveTextContent(/withdrawal rate drifts ±20%/i);
+    fireEvent.change(stratSelect, { target: { value: 'vpw' } });
+    expect(document.getElementById(hintId!)).toHaveTextContent(/rising percentage of your remaining portfolio/i);
   });
 
   it('validates and saves swap_pairs and country_groups and navigates to other tabs', async () => {

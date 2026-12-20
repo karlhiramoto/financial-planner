@@ -780,6 +780,7 @@ def _assert_tab_payload_contract(
             {
                 "inputs",
                 "summary",
+                "safe_withdrawal_guide",
                 "trajectories",
                 "cashflow_bridge",
                 "historical_stress",
@@ -788,6 +789,42 @@ def _assert_tab_payload_contract(
             },
             "drawdown",
         )
+        swr = dd["safe_withdrawal_guide"]
+        _assert_keys(swr, {"mode", "spend_currency", "tiers"}, "drawdown.safe_withdrawal_guide")
+        if swr["mode"] == "target_success":
+            assert [t["target_success_pct"] for t in swr["tiers"]] == [95, 90, 85]
+            for tier in swr["tiers"]:
+                _assert_keys(
+                    tier,
+                    {
+                        "label",
+                        "target_success_pct",
+                        "achievable",
+                        "safe_annual_spend_usd",
+                        "safe_annual_spend_in_spend_ccy",
+                        "safe_initial_withdrawal_usd",
+                        "safe_initial_withdrawal_rate_pct",
+                        "achieved_success_pct",
+                    },
+                    "drawdown.safe_withdrawal_guide.tier",
+                )
+        else:
+            assert swr["mode"] == "dynamic_vpw"
+            _assert_keys(
+                swr,
+                {
+                    "mode",
+                    "spend_currency",
+                    "vpw_initial_rate_pct",
+                    "vpw_year1_withdrawal_usd",
+                    "vpw_year1_withdrawal_in_spend_ccy",
+                    "vpw_year1_total_spend_usd",
+                    "vpw_year1_total_spend_in_spend_ccy",
+                    "tiers",
+                },
+                "drawdown.safe_withdrawal_guide.vpw",
+            )
+            assert swr["tiers"] == []
         _assert_keys(
             dd["summary"],
             {
@@ -1000,6 +1037,8 @@ async def test_interactive_filter_matrix_across_all_filterable_tabs(demo_server)
         assert data["drawdown"]["inputs"]["strategy"] == strategy
         assert data["drawdown"]["inputs"]["fx_stress_pct"] == pytest.approx(-10.0)
         assert data["drawdown"]["inputs"]["runs"] == 500
+        expected_swr_mode = "dynamic_vpw" if strategy == "vpw" else "target_success"
+        assert data["drawdown"]["safe_withdrawal_guide"]["mode"] == expected_swr_mode
         json.dumps(data, allow_nan=False)
 
 

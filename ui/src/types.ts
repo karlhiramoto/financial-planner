@@ -938,7 +938,10 @@ export type {
   AccumulationPlanReport,
   DrawdownSimulationReport,
   PlanningTabFilters,
+  SafeWithdrawalGuide,
+  SafeWithdrawalTier,
 } from './components/PlanningTab';
+export type { WithdrawalStrategyId } from './components/planning/strategyGuides';
 
 export interface CountryGroupConfigItem {
   label: string;

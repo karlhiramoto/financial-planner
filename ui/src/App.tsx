@@ -148,7 +148,7 @@ interface ErrorBannerState {
   message: string;
   source: 'payload' | 'action' | 'connection';
   tab?: TabId;
-  retryAction?: () => Promise<void>;
+  retryAction?: () => Promise<unknown>;
   retryLabel?: string;
 }
 
@@ -170,6 +170,20 @@ interface MutationToken {
  * `current` (apply it).
  */
 type MutationOutcome = 'dropped' | 'stale' | 'current';
+
+const DEFAULT_PLANNING_FILTERS: PlanningTabFilters = {
+  mode: 'accumulation',
+  monthly_surplus_usd: 3500,
+  horizon_years: 10,
+  extra_mortgage_usd: 0,
+  retirement_age: 55,
+  life_expectancy: 92,
+  annual_spend: 90000,
+  annual_spend_currency: 'USD',
+  strategy: 'guardrails',
+  runs: 2000,
+  fx_stress_pct: 0,
+};
 
 export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [activeTab, setActiveTab] = useState<TabId>(initialState?.active_tab || 'overview');
@@ -328,6 +342,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const connectedRef = useRef<boolean>(Boolean(testBridge));
   const serverToolsAvailableRef = useRef<boolean>(Boolean(testBridge));
   const planningUserEditedRef = useRef<boolean>(false);
+  const planningFilterSeqRef = useRef<number>(0);
   const receivedToolResultRef = useRef<boolean>(
     Boolean(
       initialState?.net_worth ||
@@ -348,9 +363,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<void> },
-    ) => Promise<void>
-  >(async () => {});
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<unknown> },
+    ) => Promise<boolean>
+  >(async () => false);
   const spendingFiltersRef = useRef<SpendingTabFilters>(spendingFilters);
   const spendingFilterSeqRef = useRef<number>(0);
   const realEstatePeriodRef = useRef<string>(realEstatePeriod);
@@ -595,10 +610,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     setErrorBanner,
   });
 
-  /** Drops state tied to the previous data mode: sync drawer, accounts, categories, allocation. */
+  /** Drops state tied to the previous data mode: sync drawer, accounts, categories, allocation, planning. */
   const clearModeScopedState = useCallback(
     (nextMode: 'demo' | 'live') => {
       dataModeRef.current = nextMode;
+      planningUserEditedRef.current = false;
+      planningFilterSeqRef.current += 1;
       clearSyncSession();
       setSettingsOpen(false);
       setProfile(null);
@@ -608,6 +625,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setRebalancing(null);
       setTickerCategories([]);
       setAvailableCategories([]);
+      setAccumulation(null);
+      setDrawdown(null);
+      setPlanningFilters(DEFAULT_PLANNING_FILTERS);
       resetAllocationFilters();
     },
     [clearSyncSession, resetAllocationFilters],
@@ -784,8 +804,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       tab: TabId,
       ccy: CurrencyCode | null,
       filters?: Record<string, unknown>,
-      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<void> },
-    ) => {
+      options?: { manualRefresh?: boolean; rethrowOnError?: boolean; onRetry?: () => Promise<unknown> },
+    ): Promise<boolean> => {
       const reqId = ++requestSeqRef.current;
       const isManual = Boolean(options?.manualRefresh);
       if (isManual) {
@@ -795,6 +815,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       } else {
         clearManualRefresh();
       }
+      let applied = false;
       let incompleteErr: Error | null = null;
       try {
         setErrorBanner((prev) => (prev?.source === 'payload' ? null : prev));
@@ -818,7 +839,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         const args: Record<string, unknown> = { tab, filters: effectiveFilters };
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
-        if (!mountedRef.current || reqId !== requestSeqRef.current) return;
+        if (!mountedRef.current || reqId !== requestSeqRef.current) return false;
         applyPayload(data);
         evaluateServerStatus(data, 'dashboard_state');
         if (typeof data.profile_reload_warning === 'string' && data.profile_reload_warning.trim()) {
@@ -841,9 +862,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           }
         } else {
           markTabLoaded(tab);
+          applied = true;
         }
       } catch (err) {
-        if (!mountedRef.current || reqId !== requestSeqRef.current) return;
+        if (!mountedRef.current || reqId !== requestSeqRef.current) return false;
         setErrorBanner({
           message: `Unable to load ${TAB_LABELS[tab]} data: ${errMsg(err)}`,
           source: 'payload',
@@ -862,6 +884,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (incompleteErr) {
         throw incompleteErr;
       }
+      return applied;
     },
     [
       bridge,
@@ -1342,6 +1365,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             annual_spend_currency: isCurrencyCode(pa.annual_spend_currency) ? pa.annual_spend_currency : 'USD',
             strategy: pa.withdrawal_strategy,
           };
+          planningFilterSeqRef.current += 1;
           setPlanningFilters(nextPlanningForFetch);
         }
         if (section === 'general') {
@@ -1487,7 +1511,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       } else {
         await bridge.callServerTool('switch_data_mode', { mode: 'live' });
       }
-      planningUserEditedRef.current = false;
       const clearedSpending = resetSpendingFilters();
       resetRealEstate();
       clearModeScopedState(target);
@@ -1521,6 +1544,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const handleBackupImported = async (mode: 'full' | 'connections_only' | 'credentials_only') => {
     if (mode === 'full' || mode === 'connections_only') {
       planningUserEditedRef.current = false;
+      planningFilterSeqRef.current += 1;
       setProfile(null);
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
@@ -1994,7 +2018,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             onStartBrowserSync={bridge.canMessage ? handleStartBrowserSync : undefined}
             onSyncCountry={handleRunCountrySync}
             onSyncInstitution={handleRunInstitutionSync}
-            onRefresh={() => fetchTabState('connections', currency)}
+            onRefresh={async () => {
+              await fetchTabState('connections', currency);
+            }}
             onBackupImported={handleBackupImported}
             onPluginUpdateChange={handlePluginUpdateChange}
             onLoadDemo={handleLoadDemo}
@@ -2136,6 +2162,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
         {!suppressEmptyLoading && activeTab === 'planning' && (
           <PlanningTab
+            key={dataMode}
             accumulation={accumulation}
             drawdown={drawdown}
             currency={currency}
@@ -2146,9 +2173,37 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               setSettingsOpen(true);
             }}
             onRecalculate={async (next) => {
-              planningUserEditedRef.current = true;
-              setPlanningFilters(next);
-              await fetchTabState('planning', currency, { ...next });
+              const applyPlanningFilters = async (target: PlanningTabFilters): Promise<boolean> => {
+                const startMode = dataModeRef.current;
+                const seq = ++planningFilterSeqRef.current;
+                const applied = await fetchTabStateRef.current(
+                  'planning',
+                  currencyRef.current,
+                  { ...target },
+                  {
+                    rethrowOnError: true,
+                    onRetry: async () => {
+                      try {
+                        await applyPlanningFilters(target);
+                      } catch {
+                        // Error banner is already updated by fetchTabStateRef.current
+                      }
+                    },
+                  },
+                );
+                if (
+                  applied &&
+                  mountedRef.current &&
+                  dataModeRef.current === startMode &&
+                  planningFilterSeqRef.current === seq
+                ) {
+                  planningUserEditedRef.current = true;
+                  setPlanningFilters(target);
+                  return true;
+                }
+                return false;
+              };
+              return applyPlanningFilters(next);
             }}
           />
         )}

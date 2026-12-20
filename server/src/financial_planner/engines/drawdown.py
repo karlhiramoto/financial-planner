@@ -14,6 +14,7 @@ Implements exact specifications from `design/04-financial-engines.md#8`:
 
 from __future__ import annotations
 
+import math
 from datetime import date
 from typing import Any, Literal
 
@@ -35,6 +36,11 @@ from .real_estate import get_real_estate_summary
 
 VALID_STRATEGIES = {"fixed_real", "guardrails", "vpw"}
 EQUITY_BOND_CORRELATION = 0.20
+SWR_TARGET_TIERS: tuple[tuple[str, int], ...] = (
+    ("Conservative", 95),
+    ("Balanced", 90),
+    ("Flexible", 85),
+)
 
 # IRS Uniform Lifetime Table divisors (SECURE 2.0, RMD starts age 73)
 IRS_UNIFORM_LIFETIME_DIVISORS: dict[int, float] = {
@@ -226,6 +232,289 @@ def _simulate_single_path(
         )
 
     return balances, bridge, min_balance, depletion_age
+
+
+def _run_mc_vectorized(
+    *,
+    init_buckets: np.ndarray,
+    port_returns: np.ndarray,
+    ages: list[int],
+    base_spend_usd: float,
+    rental_net_by_year: list[float],
+    pensions_by_year: list[float],
+    strategy: str,
+    mu_port: float,
+    life_exp: int,
+    record_matrix: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """Run vectorized Monte Carlo drawdown paths over pre-sampled `port_returns`."""
+    n_runs, n_years = port_returns.shape
+    starting_portfolio_at_ret = float(init_buckets.sum())
+    init_withdrawal = (
+        max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0]) if ages else 0.0
+    )
+
+    taxable = np.full(n_runs, init_buckets[0], dtype=np.float64)
+    tax_def = np.full(n_runs, init_buckets[1], dtype=np.float64)
+    eu_pen = np.full(n_runs, init_buckets[2], dtype=np.float64)
+    tax_free = np.full(n_runs, init_buckets[3], dtype=np.float64)
+    curr_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
+    initial_wr = max(0.01, (init_withdrawal / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.04)
+
+    bal_matrix = np.zeros((n_runs, n_years), dtype=np.float64) if record_matrix else None
+    survived_mask = np.ones(n_runs, dtype=bool)
+
+    for idx, age in enumerate(ages):
+        port = taxable + tax_def + eu_pen + tax_free
+        offsets = rental_net_by_year[idx] + pensions_by_year[idx]
+
+        target_spend: np.ndarray[Any, np.dtype[np.float64]]
+        if strategy == "fixed_real":
+            target_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
+        elif strategy == "guardrails":
+            if idx > 0:
+                pos = port > 0.0
+                curr_wr = np.zeros(n_runs, dtype=np.float64)
+                curr_wr[pos] = np.maximum(0.0, curr_spend[pos] - offsets) / port[pos]
+                cut = pos & (curr_wr > initial_wr * 1.20)
+                raise_ = pos & (curr_wr < initial_wr * 0.80)
+                curr_spend[cut] = np.maximum(base_spend_usd * 0.70, curr_spend[cut] * 0.90)
+                curr_spend[raise_] = np.minimum(base_spend_usd * 1.30, curr_spend[raise_] * 1.10)
+            target_spend = curr_spend
+        else:  # vpw
+            rate = _vpw_rate(life_exp - age + 2, mu_port)
+            target_spend = np.maximum(0.0, offsets + port * rate)
+
+        w_need = np.maximum(0.0, target_spend - offsets)
+
+        # IRS Uniform Lifetime Table RMD starting at age 73
+        div = _rmd_divisor(age)
+        if div is not None:
+            rmd = np.minimum(tax_def, np.maximum(0.0, tax_def / div))
+            tax_def -= rmd
+        else:
+            rmd = np.zeros(n_runs, dtype=np.float64)
+
+        excess_rmd = np.maximum(0.0, rmd - w_need)
+        taxable += excess_rmd
+        rem = np.maximum(0.0, w_need - rmd)
+
+        # Sequential tax-bucket withdrawal: taxable -> tax_deferred -> eu_pension -> tax_free
+        t_draw = np.minimum(taxable, rem)
+        taxable -= t_draw
+        rem -= t_draw
+
+        d_draw = np.minimum(tax_def, rem)
+        tax_def -= d_draw
+        rem -= d_draw
+
+        e_draw = np.minimum(eu_pen, rem)
+        eu_pen -= e_draw
+        rem -= e_draw
+
+        f_draw = np.minimum(tax_free, rem)
+        tax_free -= f_draw
+        rem -= f_draw
+
+        growth = np.maximum(0.05, 1.0 + port_returns[:, idx])
+        taxable *= growth
+        tax_def *= growth
+        eu_pen *= growth
+        tax_free *= growth
+
+        end_port = taxable + tax_def + eu_pen + tax_free
+        if bal_matrix is not None:
+            bal_matrix[:, idx] = end_port
+        survived_mask &= (rem <= 1.0) & (end_port > 0.01)
+
+    return bal_matrix, survived_mask
+
+
+def _compute_safe_withdrawal_guide(
+    *,
+    init_buckets: np.ndarray,
+    port_returns: np.ndarray,
+    ages: list[int],
+    ret_age: int,
+    life_exp: int,
+    mu_port: float,
+    strategy: str,
+    spend_ccy: str,
+    spend_fx_stressed: float,
+    rental_net_by_year: list[float],
+    pensions_by_year: list[float],
+) -> dict[str, Any]:
+    """Solve deterministic sustainable annual spend & safe initial withdrawal rates on the shared MC matrix.
+
+    Intentionally independent of the current `annual_spend` input so applying a suggested tier
+    reproduces identical solved tiers (strict idempotency).
+    """
+    starting_portfolio_at_ret = float(init_buckets.sum())
+    offsets_0 = (rental_net_by_year[0] + pensions_by_year[0]) if ages else 0.0
+
+    if strategy == "vpw":
+        vpw_y1_rate = _vpw_rate(life_exp - ret_age + 2, mu_port)
+        vpw_y1_raw_w_usd = starting_portfolio_at_ret * vpw_y1_rate
+        vpw_y1_total_usd = max(0.0, offsets_0 + vpw_y1_raw_w_usd)
+        # Match `cashflow_bridge[0]["portfolio_withdrawal_usd"]`, including negative rental offsets
+        vpw_y1_w_usd = min(starting_portfolio_at_ret, max(0.0, vpw_y1_total_usd - offsets_0))
+        vpw_y1_w_ccy = (vpw_y1_w_usd / spend_fx_stressed) if spend_fx_stressed > 1e-9 else 0.0
+        vpw_y1_total_ccy = (vpw_y1_total_usd / spend_fx_stressed) if spend_fx_stressed > 1e-9 else 0.0
+        dec = 0 if spend_ccy == "JPY" else 2
+        return {
+            "mode": "dynamic_vpw",
+            "spend_currency": spend_ccy,
+            "vpw_initial_rate_pct": round(vpw_y1_rate * 100.0, 2) if starting_portfolio_at_ret > 0.0 else 0.0,
+            "vpw_year1_withdrawal_usd": round(vpw_y1_w_usd, 2),
+            "vpw_year1_withdrawal_in_spend_ccy": round(vpw_y1_w_ccy, dec),
+            "vpw_year1_total_spend_usd": round(vpw_y1_total_usd, 2),
+            "vpw_year1_total_spend_in_spend_ccy": round(vpw_y1_total_ccy, dec),
+            "tiers": [],
+        }
+
+    def _empty_tier(label: str, target_pct: int) -> dict[str, Any]:
+        return {
+            "label": label,
+            "target_success_pct": target_pct,
+            "achievable": False,
+            "safe_annual_spend_usd": None,
+            "safe_annual_spend_in_spend_ccy": None,
+            "safe_initial_withdrawal_usd": None,
+            "safe_initial_withdrawal_rate_pct": None,
+            "achieved_success_pct": None,
+        }
+
+    if starting_portfolio_at_ret <= 0.0 or spend_fx_stressed <= 1e-9 or not ages:
+        return {
+            "mode": "target_success",
+            "spend_currency": spend_ccy,
+            "tiers": [_empty_tier(label, target_pct) for label, target_pct in SWR_TARGET_TIERS],
+        }
+
+    def _eval_survival_pct(spend_usd: float) -> float:
+        _, mask = _run_mc_vectorized(
+            init_buckets=init_buckets,
+            port_returns=port_returns,
+            ages=ages,
+            base_spend_usd=spend_usd,
+            rental_net_by_year=rental_net_by_year,
+            pensions_by_year=pensions_by_year,
+            strategy=strategy,
+            mu_port=mu_port,
+            life_exp=life_exp,
+            record_matrix=False,
+        )
+        return float(np.mean(mask) * 100.0)
+
+    prob_at_zero = _eval_survival_pct(0.0)
+    max_offsets = max((r + p for r, p in zip(rental_net_by_year, pensions_by_year, strict=True)), default=0.0)
+    # Solve in descending target order (95% -> 90% -> 85%) tracking exact integer `prev_lo_ccy`
+    # so float-division rounding can never violate `95% <= 90% <= 85%` monotonicity.
+    prev_lo_ccy = 0
+    prev_lo_usd = 0.0
+    prev_lo_valid = False
+    tol_usd = max(0.5, 0.5 * spend_fx_stressed)
+    ccy_unit = max(1, round(1.0 / spend_fx_stressed))
+    tiers: list[dict[str, Any]] = []
+
+    for label, target_pct in SWR_TARGET_TIERS:
+        target = float(target_pct)
+        if prob_at_zero < target:
+            tiers.append(_empty_tier(label, target_pct))
+            continue
+
+        min_ccy = prev_lo_ccy if prev_lo_valid else 0
+        hi_cap_usd = min(1e11 * spend_fx_stressed, max(1e9, starting_portfolio_at_ret * 2.0 + max(0.0, max_offsets) * 2.0))
+        lo = prev_lo_usd if prev_lo_valid else 0.0
+        hi = min(
+            hi_cap_usd,
+            max(
+                lo * 1.25 + 10_000.0,
+                starting_portfolio_at_ret * 0.20 + max(0.0, max_offsets),
+                50_000.0,
+            ),
+        )
+        hi_prob = _eval_survival_pct(hi)
+        for _ in range(25):
+            if hi_prob < target or hi >= hi_cap_usd:
+                break
+            lo = hi
+            hi = min(hi * 2.0, hi_cap_usd)
+            hi_prob = _eval_survival_pct(hi)
+
+        if hi_prob >= target:
+            lo = hi
+        else:
+            for _ in range(28):
+                if hi - lo <= tol_usd:
+                    break
+                mid = 0.5 * (lo + hi)
+                if _eval_survival_pct(mid) >= target:
+                    lo = mid
+                else:
+                    hi = mid
+
+        # Floor to whole currency unit clamped below by `min_ccy` so Apply guarantees >= target_success_pct
+        # and exact IEEE-754 non-USD divisions never drop 1 unit below a prior tier.
+        floored_ccy = max(min_ccy, min(100_000_000_000, math.floor(lo / spend_fx_stressed)))
+        applied_usd = float(floored_ccy) * spend_fx_stressed
+        achieved_pct = _eval_survival_pct(applied_usd)
+
+        # Guard rare Guyton-Klinger threshold discreteness if flooring crossed a guardrail step.
+        if achieved_pct < target:
+            span = max(0, floored_ccy - min_ccy)
+            raw_steps = [
+                1, 2, 5, 10, 25, 100,
+                ccy_unit, 2 * ccy_unit, 5 * ccy_unit, 10 * ccy_unit, 25 * ccy_unit, 100 * ccy_unit,
+                int(span * 0.01), int(span * 0.05), int(span * 0.15),
+            ]
+            step_candidates = sorted({s for s in raw_steps if 0 < s <= span})
+            for step in step_candidates:
+                cand_ccy = max(min_ccy, floored_ccy - step)
+                cand_usd = float(cand_ccy) * spend_fx_stressed
+                cand_pct = _eval_survival_pct(cand_usd)
+                if cand_pct >= target:
+                    floored_ccy = cand_ccy
+                    applied_usd = cand_usd
+                    achieved_pct = cand_pct
+                    break
+            else:
+                if prev_lo_valid:
+                    prev_usd = float(prev_lo_ccy) * spend_fx_stressed
+                    prev_pct = _eval_survival_pct(prev_usd)
+                    if prev_pct >= target:
+                        floored_ccy = prev_lo_ccy
+                        applied_usd = prev_usd
+                        achieved_pct = prev_pct
+                if achieved_pct < target:
+                    floored_ccy = 0
+                    applied_usd = 0.0
+                    achieved_pct = prob_at_zero
+
+        prev_lo_ccy = floored_ccy
+        prev_lo_usd = applied_usd
+        prev_lo_valid = True
+
+        safe_init_w_usd = max(0.0, applied_usd - offsets_0)
+        safe_init_wr_pct = (safe_init_w_usd / starting_portfolio_at_ret) * 100.0
+        tiers.append(
+            {
+                "label": label,
+                "target_success_pct": target_pct,
+                "achievable": True,
+                "safe_annual_spend_usd": round(applied_usd, 2),
+                "safe_annual_spend_in_spend_ccy": float(floored_ccy),
+                "safe_initial_withdrawal_usd": round(safe_init_w_usd, 2),
+                "safe_initial_withdrawal_rate_pct": round(safe_init_wr_pct, 2),
+                "achieved_success_pct": round(achieved_pct, 2),
+            }
+        )
+
+    return {
+        "mode": "target_success",
+        "spend_currency": spend_ccy,
+        "tiers": tiers,
+    }
 
 
 def parse_drawdown_spend_inputs(
@@ -504,8 +793,12 @@ def simulate_retirement_drawdown(
             spend_amount = legacy_spend_usd + legacy_spend_eur * base_fx
     else:
         base_spend_usd = spend_amount * spend_fx_stressed
-    init_withdrawal = max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0])
-    initial_wr_pct = (init_withdrawal / starting_portfolio_at_ret * 100.0) if starting_portfolio_at_ret > 0.0 else 0.0
+    if strategy == "vpw":
+        vpw_y1_rate = _vpw_rate(life_exp - ret_age + 2, mu_port)
+        initial_wr_pct = (vpw_y1_rate * 100.0) if starting_portfolio_at_ret > 0.0 else 0.0
+    else:
+        init_withdrawal = max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0])
+        initial_wr_pct = (init_withdrawal / starting_portfolio_at_ret * 100.0) if starting_portfolio_at_ret > 0.0 else 0.0
 
     # ── Seeded Correlated Monte Carlo (Vectorized across `n_runs`) ────────
     rng = np.random.default_rng(seed_val)
@@ -526,81 +819,38 @@ def simulate_retirement_drawdown(
     draws = rng.multivariate_normal(means, cov, size=(n_runs, n_years))
     port_returns = np.clip(w_eq * draws[:, :, 0] + w_bond * draws[:, :, 1], -0.85, 2.0)
 
-    taxable = np.full(n_runs, init_buckets[0], dtype=np.float64)
-    tax_def = np.full(n_runs, init_buckets[1], dtype=np.float64)
-    eu_pen = np.full(n_runs, init_buckets[2], dtype=np.float64)
-    tax_free = np.full(n_runs, init_buckets[3], dtype=np.float64)
-    curr_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
-    initial_wr = max(0.01, (init_withdrawal / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.04)
-
-    bal_matrix = np.zeros((n_runs, n_years), dtype=np.float64)
-    survived_mask = np.ones(n_runs, dtype=bool)
-
-    for idx, age in enumerate(ages):
-        port = taxable + tax_def + eu_pen + tax_free
-        offsets = rental_net_by_year[idx] + pensions_by_year[idx]
-
-        target_spend: np.ndarray[Any, np.dtype[np.float64]]
-        if strategy == "fixed_real":
-            target_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
-        elif strategy == "guardrails":
-            if idx > 0:
-                pos = port > 0.0
-                curr_wr = np.zeros(n_runs, dtype=np.float64)
-                curr_wr[pos] = np.maximum(0.0, curr_spend[pos] - offsets) / port[pos]
-                cut = pos & (curr_wr > initial_wr * 1.20)
-                raise_ = pos & (curr_wr < initial_wr * 0.80)
-                curr_spend[cut] = np.maximum(base_spend_usd * 0.70, curr_spend[cut] * 0.90)
-                curr_spend[raise_] = np.minimum(base_spend_usd * 1.30, curr_spend[raise_] * 1.10)
-            target_spend = curr_spend
-        else:  # vpw
-            rate = _vpw_rate(life_exp - age + 2, mu_port)
-            target_spend = np.maximum(0.0, offsets + port * rate)
-
-        w_need = np.maximum(0.0, target_spend - offsets)
-
-        # IRS Uniform Lifetime Table RMD starting at age 73
-        div = _rmd_divisor(age)
-        if div is not None:
-            rmd = np.minimum(tax_def, np.maximum(0.0, tax_def / div))
-            tax_def -= rmd
-        else:
-            rmd = np.zeros(n_runs, dtype=np.float64)
-
-        excess_rmd = np.maximum(0.0, rmd - w_need)
-        taxable += excess_rmd
-        rem = np.maximum(0.0, w_need - rmd)
-
-        # Sequential tax-bucket withdrawal: taxable -> tax_deferred -> eu_pension -> tax_free
-        t_draw = np.minimum(taxable, rem)
-        taxable -= t_draw
-        rem -= t_draw
-
-        d_draw = np.minimum(tax_def, rem)
-        tax_def -= d_draw
-        rem -= d_draw
-
-        e_draw = np.minimum(eu_pen, rem)
-        eu_pen -= e_draw
-        rem -= e_draw
-
-        f_draw = np.minimum(tax_free, rem)
-        tax_free -= f_draw
-        rem -= f_draw
-
-        growth = 1.0 + port_returns[:, idx]
-        taxable *= growth
-        tax_def *= growth
-        eu_pen *= growth
-        tax_free *= growth
-
-        end_port = taxable + tax_def + eu_pen + tax_free
-        bal_matrix[:, idx] = end_port
-        survived_mask &= (rem <= 1.0) & (end_port > 0.01)
+    bal_matrix, survived_mask = _run_mc_vectorized(
+        init_buckets=init_buckets,
+        port_returns=port_returns,
+        ages=ages,
+        base_spend_usd=base_spend_usd,
+        rental_net_by_year=rental_net_by_year,
+        pensions_by_year=pensions_by_year,
+        strategy=strategy,
+        mu_port=mu_port,
+        life_exp=life_exp,
+        record_matrix=True,
+    )
+    if bal_matrix is None:
+        raise RuntimeError("Expected Monte Carlo balance matrix when record_matrix=True.")
 
     ending_vals = bal_matrix[:, -1]
     success_prob = float(np.mean(survived_mask) * 100.0)
     p10_end, p50_end, p90_end = [float(x) for x in np.percentile(ending_vals, [10, 50, 90])]
+
+    safe_withdrawal_guide = _compute_safe_withdrawal_guide(
+        init_buckets=init_buckets,
+        port_returns=port_returns,
+        ages=ages,
+        ret_age=ret_age,
+        life_exp=life_exp,
+        mu_port=mu_port,
+        strategy=strategy,
+        spend_ccy=spend_ccy,
+        spend_fx_stressed=spend_fx_stressed,
+        rental_net_by_year=rental_net_by_year,
+        pensions_by_year=pensions_by_year,
+    )
 
     trajectories: list[dict[str, Any]] = []
     for idx, (yr, age) in enumerate(zip(years, ages, strict=True)):
@@ -698,6 +948,7 @@ def simulate_retirement_drawdown(
             "spend_fx_usd_stressed": round(spend_fx_stressed, 8),
             "mortgage_payoff_events": mortgage_payoff_events,
         },
+        "safe_withdrawal_guide": safe_withdrawal_guide,
         "trajectories": trajectories,
         "cashflow_bridge": cashflow_bridge,
         "historical_stress": historical_stress,

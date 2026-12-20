@@ -24,7 +24,7 @@ description: >-
    - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="planning")` so the user can inspect the Monte Carlo percentile fan chart, yearly cash-flow bridge (with rental mortgage payoff step-ups and RMDs), and historical stress table side-by-side.
 
 ## Presenting Structured Findings
-- **Headline Readiness Metrics:** Success Probability %, starting portfolio at retirement, initial withdrawal rate %, and p10 / Median (p50) / p90 ending balances at life expectancy.
+- **Headline Readiness Metrics:** Success Probability %, starting portfolio at retirement, initial withdrawal rate %, `safe_withdrawal_guide` sustainable spend & safe initial withdrawal rate tiers (95% Conservative / 90% Balanced / 85% Flexible for `guardrails`/`fixed_real`, or Year-1 VPW rate & projected Year-1 spend for `vpw`), and p10 / Median (p50) / p90 ending balances at life expectancy.
 - **Retirement Spending & FX Sensitivity:** State the annual spending amount and currency, stressed FX rate, and how Social Security and EU Pension offsets reduce portfolio withdrawals at claim ages.
 - **Mortgage Payoff Inflection Points & RMDs:** Call out exact years when rental or primary-residence mortgages pay off (showing annual rental cash-flow step-ups in the cash-flow bridge) and verify IRS RMDs beginning at age 73 on `tax_deferred` balances.
 - **Withdrawal Strategy & Historical Stress Tests:** Compare outcomes under `guardrails` (Guyton-Klinger), `fixed_real`, or `vpw`, and highlight survival and minimum balances across the 1966 Stagflation, 2000 Dot-Com, 2008 GFC, and 2022 stress sequences.

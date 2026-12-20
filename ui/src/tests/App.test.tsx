@@ -3927,4 +3927,537 @@ describe('Financial Planner MCP App', () => {
       );
     });
   });
+
+  it('does not commit planningFilters or falsely mark SWR tier Applied when Planning recalculation fails in App', async () => {
+    const baseBridge = makeBridge();
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_get_dashboard_state' && args.tab === 'planning') {
+        throw new Error('Drawdown RPC failed');
+      }
+      return baseBridge.callServerTool(name, args);
+    });
+
+    const drawdownWithSwr = {
+      inputs: {
+        fx_usd_per_eur: 1.14,
+        retirement_age: 55,
+        life_expectancy: 92,
+        annual_spend: 75000,
+        annual_spend_currency: 'USD',
+        strategy: 'guardrails',
+        runs: 2000,
+        fx_stress_pct: 0,
+      },
+      summary: {
+        success_probability_pct: 91.5,
+        median_ending_balance_usd: 2100000,
+        p10_ending_balance_usd: 450000,
+        p90_ending_balance_usd: 4800000,
+        starting_portfolio_at_retirement_usd: 1850000,
+        initial_withdrawal_rate_pct: 3.6,
+        fx_usd_per_eur_stressed: 1.14,
+        mortgage_payoff_events: [],
+      },
+      safe_withdrawal_guide: {
+        mode: 'target_success' as const,
+        spend_currency: 'USD' as const,
+        tiers: [
+          {
+            label: 'Conservative',
+            target_success_pct: 95,
+            achievable: true,
+            safe_annual_spend_usd: 72000,
+            safe_annual_spend_in_spend_ccy: 72000,
+            safe_initial_withdrawal_usd: 62000,
+            safe_initial_withdrawal_rate_pct: 3.35,
+            achieved_success_pct: 95.1,
+          },
+          {
+            label: 'Balanced',
+            target_success_pct: 90,
+            achievable: true,
+            safe_annual_spend_usd: 84000,
+            safe_annual_spend_in_spend_ccy: 84000,
+            safe_initial_withdrawal_usd: 74000,
+            safe_initial_withdrawal_rate_pct: 4.0,
+            achieved_success_pct: 90.2,
+          },
+          {
+            label: 'Flexible',
+            target_success_pct: 85,
+            achievable: true,
+            safe_annual_spend_usd: 94000,
+            safe_annual_spend_in_spend_ccy: 94000,
+            safe_initial_withdrawal_usd: 84000,
+            safe_initial_withdrawal_rate_pct: 4.54,
+            achieved_success_pct: 85.0,
+          },
+        ],
+      },
+      trajectories: [
+        { year: 2037, age: 55, p10_usd: 1500000, p25_usd: 1700000, p50_usd: 1850000, p75_usd: 2000000, p90_usd: 2200000 },
+        { year: 2074, age: 92, p10_usd: 450000, p25_usd: 1200000, p50_usd: 2100000, p75_usd: 3500000, p90_usd: 4800000 },
+      ],
+      cashflow_bridge: [
+        {
+          year: 2037,
+          age: 55,
+          total_spend_usd: 75000,
+          rental_net_usd: 10000,
+          pensions_usd: 0,
+          rmd_usd: 0,
+          portfolio_withdrawal_usd: 65000,
+          mortgage_payoff_note: null,
+        },
+      ],
+      historical_stress: [],
+      warnings: [],
+      advisory_disclaimer: 'Planning estimate only.',
+    };
+
+    render(
+      <App
+        testBridge={{ ...baseBridge, callServerTool }}
+        initialState={{
+          active_tab: 'planning',
+          currency: 'USD',
+          data_mode: 'demo',
+          net_worth: SAMPLE_NW,
+          accumulation: {
+            inputs: { monthly_surplus_usd: 3500, horizon_years: 10, extra_mortgage_usd: 0 },
+            summary: {
+              current_investable_usd: 750000,
+              monthly_surplus_usd: 3500,
+              annual_spend_usd: 75000,
+              rental_offset_annual_usd: 10000,
+              fi_target_usd: 1625000,
+              coast_fi_target_usd: 700000,
+              years_to_fi: 9.0,
+              fi_age: 53,
+              emergency_fund_target_usd: 37500,
+              emergency_fund_current_usd: 50000,
+              emergency_fund_gap_usd: 0,
+            },
+            waterfall: [],
+            mortgage_vs_invest: {
+              target_mortgage_id: null,
+              property_name: null,
+              mortgage_apr_pct: null,
+              extra_monthly_usd: 0,
+              interest_saved_usd: 0,
+              months_shaved: 0,
+              projected_invest_value_usd: 0,
+              net_invest_advantage_usd: 0,
+              recommendation: '',
+            },
+            diversification_schedule: [],
+            trajectory: [],
+            warnings: [],
+            advisory_disclaimer: 'Estimate only.',
+          },
+          drawdown: drawdownWithSwr,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    const apply90 = screen.getByRole('button', {
+      name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i,
+    });
+    fireEvent.click(apply90);
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').some((el) => /Drawdown RPC failed/i.test(el.textContent || ''))).toBe(true);
+    });
+    // Button must NOT falsely flip to "Applied" on failed RPC, and Annual Spend rolls back to 75000
+    expect(
+      screen.queryByRole('button', { name: /^Applied — Balanced 90% safe annual spend$/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(75000);
+
+    // Clicking the Retry loading Planning banner button re-dispatches the target 84000 via onRetry and commits Applied
+    const appliedDrawdown = {
+      ...drawdownWithSwr,
+      inputs: { ...drawdownWithSwr.inputs, annual_spend: 84000 },
+    };
+    callServerTool.mockImplementationOnce(async () => ({
+      data_mode: 'demo',
+      server_api_version: EXPECTED_SERVER_API_VERSION,
+      server_app_tools: [...REQUIRED_APP_TOOLS],
+      accumulation: {
+        inputs: { monthly_surplus_usd: 3500, horizon_years: 10, extra_mortgage_usd: 0 },
+        summary: {
+          current_investable_usd: 750000,
+          monthly_surplus_usd: 3500,
+          annual_spend_usd: 84000,
+          rental_offset_annual_usd: 10000,
+          fi_target_usd: 1850000,
+          coast_fi_target_usd: 700000,
+          years_to_fi: 9.5,
+          fi_age: 53,
+          emergency_fund_target_usd: 42000,
+          emergency_fund_current_usd: 50000,
+          emergency_fund_gap_usd: 0,
+        },
+        waterfall: [],
+        mortgage_vs_invest: {
+          target_mortgage_id: null,
+          property_name: null,
+          mortgage_apr_pct: null,
+          extra_monthly_usd: 0,
+          interest_saved_usd: 0,
+          months_shaved: 0,
+          projected_invest_value_usd: 0,
+          net_invest_advantage_usd: 0,
+          recommendation: '',
+        },
+        diversification_schedule: [],
+        trajectory: [],
+        warnings: [],
+        advisory_disclaimer: 'Estimate only.',
+      },
+      drawdown: appliedDrawdown,
+    }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry loading Planning/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: /^Applied — Balanced 90% safe annual spend$/i }),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(84000);
+    // Both App banner AND PlanningTab inline actionError clear after retry succeeds
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('drops superseded Planning Apply when currency toggle arrives first and isolates PlanningTab state across data-mode switches', async () => {
+    const baseBridge = makeBridge();
+    let resolveSlowApply!: (val: Record<string, unknown>) => void;
+    let planningCallCount = 0;
+
+    const makePlanningPayload = (spend: number, ccy: 'USD' | 'EUR' = 'USD', mode: 'demo' | 'live' = 'demo') => ({
+      data_mode: mode,
+      server_api_version: EXPECTED_SERVER_API_VERSION,
+      server_app_tools: [...REQUIRED_APP_TOOLS],
+      profile: {
+        base_currency: 'USD',
+        secondary_currency: 'EUR',
+        tax_residency_pack: 'US_ES',
+        ip_preflight_enabled: true,
+        default_sync_cadence_hours: 24,
+        country_groups: { GLOBAL: { label: 'Global', expected_ip_countries: [] } },
+        swap_pairs: {},
+        planning_assumptions: {
+          birth_date: null,
+          current_age: 42,
+          retirement_age: 55,
+          life_expectancy: 92,
+          annual_spend: spend,
+          annual_spend_currency: 'USD',
+          expected_equity_return_real: 0.055,
+          expected_bond_return_real: 0.018,
+          equity_volatility: 0.16,
+          bond_volatility: 0.06,
+          inflation_rate: 0.025,
+          withdrawal_strategy: 'guardrails',
+          social_security_age: 67,
+          social_security_annual_usd: 28000,
+          eu_pension_age: 65,
+          eu_pension_annual_eur: 14000,
+        },
+      },
+      accumulation: {
+        inputs: { monthly_surplus_usd: 3500, horizon_years: 10, extra_mortgage_usd: 0 },
+        summary: {
+          current_investable_usd: 750000,
+          monthly_surplus_usd: 3500,
+          annual_spend_usd: spend,
+          rental_offset_annual_usd: 10000,
+          fi_target_usd: 1625000,
+          coast_fi_target_usd: 700000,
+          years_to_fi: 9.0,
+          fi_age: 53,
+          emergency_fund_target_usd: 37500,
+          emergency_fund_current_usd: 50000,
+          emergency_fund_gap_usd: 0,
+        },
+        waterfall: [],
+        mortgage_vs_invest: {
+          target_mortgage_id: null,
+          property_name: null,
+          mortgage_apr_pct: null,
+          extra_monthly_usd: 0,
+          interest_saved_usd: 0,
+          months_shaved: 0,
+          projected_invest_value_usd: 0,
+          net_invest_advantage_usd: 0,
+          recommendation: '',
+        },
+        diversification_schedule: [],
+        trajectory: [],
+        warnings: [],
+        advisory_disclaimer: 'Estimate only.',
+      },
+      drawdown: {
+        inputs: {
+          fx_usd_per_eur: 1.14,
+          retirement_age: 55,
+          life_expectancy: 92,
+          annual_spend: spend,
+          annual_spend_currency: 'USD',
+          strategy: 'guardrails',
+          runs: 2000,
+          fx_stress_pct: 0,
+        },
+        summary: {
+          success_probability_pct: 91.5,
+          median_ending_balance_usd: 2100000,
+          p10_ending_balance_usd: 450000,
+          p90_ending_balance_usd: 4800000,
+          starting_portfolio_at_retirement_usd: 1850000,
+          initial_withdrawal_rate_pct: 3.6,
+          fx_usd_per_eur_stressed: 1.14,
+          mortgage_payoff_events: [],
+        },
+        safe_withdrawal_guide: {
+          mode: 'target_success' as const,
+          spend_currency: 'USD' as const,
+          tiers: [
+            {
+              label: 'Conservative',
+              target_success_pct: 95,
+              achievable: true,
+              safe_annual_spend_usd: 72000,
+              safe_annual_spend_in_spend_ccy: 72000,
+              safe_initial_withdrawal_usd: 62000,
+              safe_initial_withdrawal_rate_pct: 3.35,
+              achieved_success_pct: 95.1,
+            },
+            {
+              label: 'Balanced',
+              target_success_pct: 90,
+              achievable: true,
+              safe_annual_spend_usd: 84000,
+              safe_annual_spend_in_spend_ccy: 84000,
+              safe_initial_withdrawal_usd: 74000,
+              safe_initial_withdrawal_rate_pct: 4.0,
+              achieved_success_pct: 90.2,
+            },
+            {
+              label: 'Flexible',
+              target_success_pct: 85,
+              achievable: true,
+              safe_annual_spend_usd: 94000,
+              safe_annual_spend_in_spend_ccy: 94000,
+              safe_initial_withdrawal_usd: 84000,
+              safe_initial_withdrawal_rate_pct: 4.54,
+              achieved_success_pct: 85.0,
+            },
+          ],
+        },
+        trajectories: [
+          { year: 2037, age: 55, p10_usd: 1500000, p25_usd: 1700000, p50_usd: 1850000, p75_usd: 2000000, p90_usd: 2200000 },
+          { year: 2074, age: 92, p10_usd: 450000, p25_usd: 1200000, p50_usd: 2100000, p75_usd: 3500000, p90_usd: 4800000 },
+        ],
+        cashflow_bridge: [],
+        historical_stress: [],
+        warnings: [],
+        advisory_disclaimer: 'Planning estimate only.',
+      },
+      net_worth: { ...SAMPLE_NW, display_currency: ccy },
+    });
+
+    const callServerTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_get_dashboard_state' && args.tab === 'planning') {
+        planningCallCount += 1;
+        if (planningCallCount === 1) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            resolveSlowApply = resolve;
+          });
+        }
+        return makePlanningPayload(75000, args.currency === 'EUR' ? 'EUR' : 'USD');
+      }
+      return baseBridge.callServerTool(name, args);
+    });
+
+    const initialPayload = makePlanningPayload(75000);
+    render(
+      <App
+        testBridge={{ ...baseBridge, callServerTool }}
+        initialState={{
+          active_tab: 'planning',
+          currency: 'USD',
+          data_mode: 'demo',
+          net_worth: SAMPLE_NW,
+          accumulation: initialPayload.accumulation,
+          drawdown: initialPayload.drawdown,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    fireEvent.click(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    );
+
+    // Supersede the in-flight Apply with a currency toggle USD -> EUR
+    fireEvent.click(screen.getByRole('button', { name: /EUR \(€\)/i }));
+    await waitFor(() => {
+      expect(planningCallCount).toBe(2);
+    });
+
+    // Late resolution of the superseded Apply must NOT commit 84000 or flip button to Applied
+    await act(async () => {
+      resolveSlowApply(makePlanningPayload(84000, 'USD'));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(75000);
+    expect(
+      screen.queryByRole('button', { name: /^Applied — Balanced 90% safe annual spend$/i }),
+    ).not.toBeInTheDocument();
+
+    // Switching data mode (demo -> live via ConnectionsTab) remounts PlanningTab via key={dataMode},
+    // resets planningUserEditedRef, and hydrates the live mode's planning inputs cleanly
+    let resolveLivePlanning!: (val: Record<string, unknown>) => void;
+    callServerTool.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'switch_data_mode') {
+        return { data_mode: 'live' };
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'connections') {
+        return {
+          data_mode: 'demo',
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          server_app_tools: [...REQUIRED_APP_TOOLS],
+          connections: {
+            data_mode: 'demo',
+            imports_dir: '/tmp/imports',
+            ip_preflight_enabled: false,
+            country_groups: { GLOBAL: { label: 'Global', expected_ip_countries: [] } },
+            institutions: [],
+            institutions_by_country: {},
+            gdrive_folders: [],
+            gdrive_standalone_oauth_configured: false,
+            recent_documents: [],
+          },
+        };
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'planning') {
+        return new Promise<Record<string, unknown>>((resolve) => {
+          resolveLivePlanning = resolve;
+        });
+      }
+      return baseBridge.callServerTool(name, args);
+    });
+
+    // Leave an unsaved edit in Demo PlanningTab, then switch to Live in ConnectionsTab and return to Planning
+    fireEvent.change(screen.getByLabelText(/^Annual Spend:/i), { target: { value: '99999' } });
+    fireEvent.click(screen.getByRole('tab', { name: /Connections/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Switch to Live Ledger/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith('switch_data_mode', { mode: 'live' });
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /Planning/i }));
+    await waitFor(() => {
+      expect(callServerTool).toHaveBeenCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({ tab: 'planning', filters: {} }),
+      );
+    });
+    await act(async () => {
+      resolveLivePlanning(makePlanningPayload(62000, 'EUR', 'live'));
+      await Promise.resolve();
+    });
+    // key={dataMode} remounted PlanningTab so activeMode reset to Accumulation and live spend hydrated to 62000
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Working Years Accumulation/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(62000);
+
+    // Saving Planning Assumptions via SettingsDialog bumps planningFilterSeqRef so a slow in-flight Apply
+    // cannot overwrite the saved filters even if it settles after Settings save completes
+    let resolveBlockedApply!: (val: Record<string, unknown>) => void;
+    let savedSettings = false;
+    callServerTool.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_save_profile_settings') {
+        savedSettings = true;
+        return {
+          status: 'saved',
+          section: 'planning_assumptions',
+          profile: {
+            base_currency: 'USD',
+            secondary_currency: 'EUR',
+            tax_residency_pack: 'US_ES',
+            ip_preflight_enabled: true,
+            default_sync_cadence_hours: 24,
+            country_groups: { GLOBAL: { label: 'Global', expected_ip_countries: [] } },
+            swap_pairs: {},
+            planning_assumptions: {
+              birth_date: null,
+              current_age: 42,
+              retirement_age: 58,
+              life_expectancy: 92,
+              annual_spend: 105000,
+              annual_spend_currency: 'USD',
+              expected_equity_return_real: 0.055,
+              expected_bond_return_real: 0.018,
+              equity_volatility: 0.16,
+              bond_volatility: 0.06,
+              inflation_rate: 0.025,
+              withdrawal_strategy: 'guardrails',
+              social_security_age: 67,
+              social_security_annual_usd: 28000,
+              eu_pension_age: 65,
+              eu_pension_annual_eur: 14000,
+            },
+          },
+        };
+      }
+      if (name === 'app_get_dashboard_state' && args.tab === 'planning') {
+        if (!savedSettings) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            resolveBlockedApply = resolve;
+          });
+        }
+        return {
+          ...makePlanningPayload(105000, 'USD', 'live'),
+          drawdown: {
+            ...makePlanningPayload(105000, 'USD', 'live').drawdown,
+            inputs: {
+              ...makePlanningPayload(105000, 'USD', 'live').drawdown.inputs,
+              retirement_age: 58,
+            },
+          },
+        };
+      }
+      return baseBridge.callServerTool(name, args);
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /^Apply to Annual Spend — Balanced 90% safe annual spend$/i }),
+    );
+    fireEvent.click(screen.getByTestId('planning-edit-assumptions-btn'));
+    const saveSettingsBtn = await screen.findByRole('button', { name: /Save Planning Assumptions/i });
+    fireEvent.click(saveSettingsBtn);
+    await waitFor(() => {
+      expect(savedSettings).toBe(true);
+    });
+    // Resolve the superseded Apply late -> must NOT clobber 105000 / retirement_age 58
+    await act(async () => {
+      resolveBlockedApply(makePlanningPayload(84000, 'USD', 'live'));
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Close settings/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Retirement Drawdown/i }));
+    expect(screen.getByLabelText(/^Annual Spend:/i)).toHaveValue(105000);
+    expect(screen.getByLabelText(/Retirement Age:/i)).toHaveValue(58);
+  });
 });

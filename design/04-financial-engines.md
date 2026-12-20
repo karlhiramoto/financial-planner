@@ -154,11 +154,15 @@ Given total investable portfolio value $V$, net cash contribution/withdrawal $C$
 - **Withdrawal Strategies:**
   1. `fixed_real`: Inflation-adjusted constant real spending.
   2. `guardrails` (Guyton-Klinger): Adjusts spending -10% (floor 70% of base) if withdrawal rate rises 20% above initial rate, +10% (ceiling 130% of base) if it drops 20% below initial rate.
-  3. `vpw`: Start-of-year annuity-due Variable Percentage Withdrawal rate based on remaining horizon and expected real return.
+  3. `vpw`: Start-of-year annuity-due Variable Percentage Withdrawal rate based on remaining horizon (`life_expectancy - age + 2`) and expected real return; ignores `annual_spend` and reports VPW's actual Year-1 rate (`_vpw_rate * 100`, or `0.0` when starting portfolio `<= 0`) in `summary.initial_withdrawal_rate_pct`.
+- **Safe Withdrawal Rate Guide (`safe_withdrawal_guide`):**
+  - Reuses the exact seeded Monte Carlo `port_returns` matrix (`_run_mc_vectorized(..., record_matrix=False)`) so solving SWR never perturbs existing simulation outputs and remains strictly invariant to the current `annual_spend` input.
+  - For `fixed_real` and `guardrails` (`mode="target_success"`): solves maximum sustainable `annual_spend` (in `spend_currency`, floored to whole currency units and re-verified so re-running with the applied spend achieves `>= target_success_pct`) and implied `safe_initial_withdrawal_rate_pct` across **Conservative (95%)**, **Balanced (90%)**, and **Flexible (85%)** Monte Carlo survival targets in descending order (anchoring monotonic lower bounds `95% <= 90% <= 85%`, factoring in rental payoffs, pensions, RMDs, and FX stress). Marks tiers `achievable=False` when starting portfolio `<= 0`, `spend_fx_stressed <= 1e-9`, no retirement years exist, or `$0` spend cannot meet the target.
+  - For `vpw` (`mode="dynamic_vpw"`): reports `vpw_initial_rate_pct`, `vpw_year1_withdrawal_usd`, `vpw_year1_withdrawal_in_spend_ccy`, `vpw_year1_total_spend_usd`, and `vpw_year1_total_spend_in_spend_ccy` (with `tiers=[]`), matching `cashflow_bridge[0]` even under negative rental offsets.
 - **Tax-Bucket Sequencing & RMDs:**
   - Computes annual IRS RMD on `tax_deferred` balances starting at age 73 using IRS Uniform Lifetime Table divisors (SECURE 2.0).
   - Draws `W_y` in tax-aware order: RMDs first → `taxable` → `tax_deferred` → `eu_pension` → `tax_free` (Roth) last.
-- **Outputs:** Success probability (% of runs ending `> 0` at `life_expectancy`), 10th / 25th / 50th / 75th / 90th percentile portfolio trajectories, median/p10/p90 ending balances, mortgage payoff inflection events, historical stress-test table, yearly cash-flow bridge table, and advisory disclaimer.
+- **Outputs:** Success probability (% of runs ending `> 0` at `life_expectancy`), `safe_withdrawal_guide`, 10th / 25th / 50th / 75th / 90th percentile portfolio trajectories, median/p10/p90 ending balances, mortgage payoff inflection events, historical stress-test table, yearly cash-flow bridge table, and advisory disclaimer.
 
 ## 9. Per-Bank, Per-Broker & Per-Retirement Accounts & Holdings Overview (`engines/accounts.py`)
 
