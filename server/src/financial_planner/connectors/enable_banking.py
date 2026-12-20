@@ -28,10 +28,10 @@ import jwt
 
 from ..db.repository import LedgerRepository, normalize_iso_utc, parse_iso_utc, utc_now_iso
 from ..secrets import SecretStore
+from ..util.dates import utc_today
 from ..util.numbers import safe_float as _safe_float
-from ..util.text import CONTROL_CHAR_RE
+from ..util.text import CONTROL_CHAR_RE, mask_account_identifier
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
-from .statement_parsers.broker_csv_ofx import mask_account_identifier
 
 DEFAULT_ENABLE_BANKING_API_BASE = "https://api.enablebanking.com"
 ENABLE_BANKING_ALLOWED_HOSTS: tuple[str, ...] = ("api.enablebanking.com",)
@@ -136,6 +136,8 @@ def resolve_enable_banking_credentials(
     secrets: SecretStore,
     inst_id: str,
     cfg: dict[str, Any],
+    *,
+    shared_app_id: str | None = None,
 ) -> tuple[str, str | None, str]:
     """Resolve (app_id, private_key_pem, session_id) with shared `enable_banking` app fallback.
 
@@ -148,28 +150,26 @@ def resolve_enable_banking_credentials(
     if not private_key_pem and not is_shared:
         private_key_pem = secrets.get_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem")
 
+    fallback_shared_app = (
+        ""
+        if is_shared
+        else (
+            shared_app_id
+            if shared_app_id is not None
+            else (secrets.get_secret(SHARED_ENABLE_BANKING_SECRET_ID, "app_id") or "")
+        )
+    )
     raw_app_id = (
         cfg.get("application_id")
         or cfg.get("app_id")
         or secrets.get_secret(inst_id, "app_id")
-        or ("" if is_shared else (secrets.get_secret(SHARED_ENABLE_BANKING_SECRET_ID, "app_id") or ""))
+        or fallback_shared_app
     )
     app_id = str(raw_app_id or "").strip()
 
     raw_session_id = secrets.get_secret(inst_id, "session_id") or cfg.get("session_id") or ""
     session_id = str(raw_session_id).strip()
     return app_id, private_key_pem, session_id
-
-
-def has_shared_enable_banking_credentials(secrets: SecretStore) -> dict[str, bool]:
-    """Report boolean presence of shared `enable_banking` app credentials (never returns secrets)."""
-    has_key = secrets.has_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem")
-    has_app = secrets.has_secret(SHARED_ENABLE_BANKING_SECRET_ID, "app_id")
-    return {
-        "has_private_key": has_key,
-        "has_app_id": has_app,
-        "ready": has_key and has_app,
-    }
 
 
 def _mask_text_account_numbers(text: str) -> str:
@@ -1078,7 +1078,7 @@ class EnableBankingConnector:
                 error=redact_secrets(f"Enable Banking auth configuration error: {type(exc).__name__}: {exc}"),
             )
 
-        sync_today = date.today()
+        sync_today = utc_today()
         backfilled_accounts, remembered_max_by_acct = _parse_eb_backfill_state(cfg)
         newly_backfilled_accounts: dict[str, int] = {}
         discovered_max_by_acct: dict[str, int] = {}

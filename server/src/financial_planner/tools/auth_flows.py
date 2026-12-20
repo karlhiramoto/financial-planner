@@ -199,6 +199,9 @@ def register(ctx: ToolContext) -> None:
 
         bounded_days = _parse_int_range(valid_days, field="valid_days", default=MAX_PSD2_CONSENT_DAYS, min_val=1, max_val=MAX_PSD2_CONSENT_DAYS)
         api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
+        mode_demo = runtime.demo
+        start_epoch = runtime._restore_epoch[mode_demo]
+        target_repo = runtime.repo
         auth_res = await start_enable_banking_ais_auth(
             app_id,
             private_key_pem,
@@ -212,25 +215,36 @@ def register(ctx: ToolContext) -> None:
         )
 
         # Re-read latest config_json inside an immediate write transaction so concurrent institution
-        # edits or deletions made during the network request are respected without leaving orphan state.
+        # edits, mode switches, or deletions made during the network request are respected.
         validated_explicit_redirect = (
             validate_secure_endpoint_url(explicit_redirect, allow_localhost=True) if explicit_redirect else None
         )
-        with runtime.repo.immediate_transaction() as conn:
-            row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"Institution '{clean_id}' was deleted while starting authorization.")
-            latest_cfg = json.loads(row["config_json"] or "{}")
-            latest_cfg["aspsp_name"] = auth_res["aspsp_name"]
-            latest_cfg["aspsp_country"] = auth_res["aspsp_country"]
-            if validated_explicit_redirect is not None:
-                latest_cfg["redirect_url"] = validated_explicit_redirect
-            latest_cfg.pop("session_id", None)
-            conn.execute(
-                "UPDATE institutions SET config_json = ? WHERE id = ?",
-                (json.dumps(latest_cfg), clean_id),
-            )
-            runtime.store_pending_eb_auth(clean_id, auth_res["state"], normalize_iso_utc(auth_res["valid_until"]))
+        with runtime._lifecycle_lock:
+            if runtime._restore_epoch[mode_demo] != start_epoch:
+                raise RuntimeError(
+                    "Active database or data mode changed while starting Enable Banking authorization; "
+                    "aborted saving stale auth session. Please start authorization again."
+                )
+            with target_repo.immediate_transaction() as conn:
+                row = conn.execute("SELECT config_json FROM institutions WHERE id = ?", (clean_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Institution '{clean_id}' was deleted while starting authorization.")
+                latest_cfg = json.loads(row["config_json"] or "{}")
+                latest_cfg["aspsp_name"] = auth_res["aspsp_name"]
+                latest_cfg["aspsp_country"] = auth_res["aspsp_country"]
+                if validated_explicit_redirect is not None:
+                    latest_cfg["redirect_url"] = validated_explicit_redirect
+                latest_cfg.pop("session_id", None)
+                conn.execute(
+                    "UPDATE institutions SET config_json = ? WHERE id = ?",
+                    (json.dumps(latest_cfg), clean_id),
+                )
+                runtime.store_pending_eb_auth(
+                    clean_id,
+                    auth_res["state"],
+                    normalize_iso_utc(auth_res["valid_until"]),
+                    demo=mode_demo,
+                )
 
         return {
             "institution_id": clean_id,
@@ -261,7 +275,9 @@ def register(ctx: ToolContext) -> None:
         start_epoch = runtime._restore_epoch[mode_demo]
         target_repo = runtime.repo
         target_secrets = runtime.secrets
-        fallback_valid_until, lease_token = runtime.acquire_pending_eb_auth(clean_id, received_state)
+        fallback_valid_until, lease_token = runtime.acquire_pending_eb_auth(
+            clean_id, received_state, demo=mode_demo
+        )
 
         api_base = validate_enable_banking_api_base(cfg.get("api_base_url"))
         try:
@@ -274,15 +290,15 @@ def register(ctx: ToolContext) -> None:
             )
         except EnableBankingSessionExchangeError as exc:
             if exc.retryable:
-                runtime.release_pending_eb_auth(clean_id, lease_token)
+                runtime.release_pending_eb_auth(clean_id, lease_token, demo=mode_demo)
             else:
-                runtime.commit_pending_eb_auth(clean_id, lease_token)
+                runtime.commit_pending_eb_auth(clean_id, lease_token, demo=mode_demo)
             raise ValueError(str(exc)) from exc
         except Exception:
-            runtime.release_pending_eb_auth(clean_id, lease_token)
+            runtime.release_pending_eb_auth(clean_id, lease_token, demo=mode_demo)
             raise
 
-        runtime.commit_pending_eb_auth(clean_id, lease_token)
+        runtime.commit_pending_eb_auth(clean_id, lease_token, demo=mode_demo)
 
         effective_valid_until = normalize_iso_utc(session_res["valid_until"]) or normalize_iso_utc(fallback_valid_until)
         with runtime._lifecycle_lock:

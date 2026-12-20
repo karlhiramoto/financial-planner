@@ -23,6 +23,7 @@ from typing import Any, Literal
 from ..db.enums import AccountGroup, classify_account_group
 from ..db.repository import LedgerRepository
 from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.numbers import validate_finite
 from .net_worth import compute_net_worth_summary
 from .rebalancer import BROAD_FUND_TICKERS
 
@@ -394,10 +395,11 @@ def _load_benchmark_series_on_dates(
         weights = None
 
     if weights is not None:
-        if any(float(w) <= 0.0 for w in weights.values()):
-            return None, f"Benchmark '{symbol}' component weights must all be strictly positive."
-        total_w = sum(weights.values())
-        if total_w <= 0:
+        for k, w in weights.items():
+            if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(float(w)) or float(w) <= 0.0:
+                return None, f"Benchmark '{symbol}' component weight for '{k}' must be a finite positive number."
+        total_w = sum(float(w) for w in weights.values())
+        if not math.isfinite(total_w) or total_w <= 0:
             return None, f"Benchmark '{symbol}' has non-positive component weights."
         norm_w = {k: v / total_w for k, v in weights.items()}
         component_raw: dict[str, list[float | None]] = {}
@@ -679,6 +681,10 @@ def analyze_portfolio_performance(
     tf = timeframe.upper()
     if tf not in VALID_TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Expected one of {sorted(VALID_TIMEFRAMES)}.")
+    risk_free_rate = validate_finite("risk_free_rate", risk_free_rate, min_val=-0.5, max_val=1.0)
+    if custom_benchmark is not None:
+        for bm_k, bm_w in custom_benchmark.items():
+            validate_finite(f"custom_benchmark[{bm_k!r}]", bm_w)
 
     display_ccy = resolve_display_currency(currency)
     fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()

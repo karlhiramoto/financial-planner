@@ -15,7 +15,7 @@ from ..connectors.asset_classification import (
 )
 from ..connectors.market_data import normalize_ticker_for_yahoo
 from ..db.repository import LedgerRepository
-from ..util.numbers import round2
+from ..util.numbers import round2, validate_finite
 
 TAX_ADVANTAGED_BUCKETS = {"tax_free", "tax_deferred", "eu_pension"}
 VALID_MODES = {"cash_only", "tax_advantaged_first", "full_tax_aware"}
@@ -35,6 +35,10 @@ def compute_rebalancing_plan(
     """Compute allocation drift, concentration alerts, and read-only rebalancing checklist."""
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported rebalancing mode '{mode}'. Expected one of {sorted(VALID_MODES)}.")
+    contribution_usd = validate_finite("contribution_usd", contribution_usd)
+    if max_drift_pct is not None:
+        max_drift_pct = validate_finite("max_drift_pct", max_drift_pct, min_val=0.0)
+    single_stock_limit_pct = validate_finite("single_stock_limit_pct", single_stock_limit_pct, min_val=0.0, max_val=100.0)
 
     fx_rates_usd, _ = repo.get_display_fx_rates()
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
@@ -507,7 +511,14 @@ def _estimate_lot_ordered_gain(
     """Order taxable lots per design/04: (1) loss lots, (2) LT lowest gain ratio, (3) ST lowest gain ratio."""
     scored: list[tuple[int, float, float, float, str]] = []
     for lot in lots:
-        px = ticker_prices_usd.get(lot["normalized_ticker"], 0.0)
+        raw_t = str(lot.get("normalized_ticker") or "").strip()
+        upper_t = raw_t.upper()
+        canon_t = normalize_ticker_for_yahoo(upper_t) if upper_t else ""
+        px = ticker_prices_usd.get(raw_t, 0.0)
+        if px <= 0.0 and upper_t:
+            px = ticker_prices_usd.get(upper_t, 0.0)
+        if px <= 0.0 and canon_t:
+            px = ticker_prices_usd.get(canon_t, 0.0)
         qty = float(lot["quantity"])
         mv = px * qty
         basis = float(lot["cost_basis_usd"])

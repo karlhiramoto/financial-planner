@@ -340,6 +340,14 @@ def dispatch_statement_parser(
                 fx_usd_per_eur=fx_usd_per_eur,
                 conn=conn,
             )
+        if hint in {"ibkr_activity_csv", "ibkr_csv"}:
+            return parse_ibkr_activity_csv(
+                path,
+                repo,
+                document_id=document_id,
+                fx_usd_per_eur=fx_usd_per_eur,
+                conn=conn,
+            )
         if hint == "auto":
             for re_csv_fn in (
                 lambda: parse_ibkr_activity_csv(

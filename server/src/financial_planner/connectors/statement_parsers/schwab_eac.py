@@ -32,7 +32,7 @@ from ...util.dates import ISO_DATE_RE
 from ..asset_classification import infer_asset_category
 from ..broker_snapshot import is_stale_statement_date
 from ..market_data import normalize_ticker_for_yahoo
-from ._common import normalize_date_str, parse_number, read_bounded_text
+from ._common import normalize_date_str, parse_number, parse_number_optional, read_bounded_text
 
 MAX_EAC_PDF_BYTES = 25 * 1024 * 1024  # 25 MiB defensive cap
 MAX_EAC_PDF_PAGES = 100
@@ -109,7 +109,7 @@ def _parse_money_cell(raw: str | None) -> float | None:
     s = str(raw or "").strip()
     if not s or s == "--":
         return None
-    return parse_number(s)
+    return parse_number_optional(s)
 
 
 def _first_col_wins_dict(headers: list[str], cells: list[str]) -> dict[str, str]:
@@ -818,7 +818,7 @@ def parse_schwab_eac_pdf(
                 if activity not in {"deposit", "sale"}:
                     continue
                 fmv = _parse_money_cell(tm.group("acq_fmv")) or _parse_money_cell(tm.group("purch_px")) or 0.0
-                shares_raw = parse_number(tm.group("shares"))
+                shares_raw = parse_number_optional(tm.group("shares"))
                 if shares_raw is None or abs(shares_raw) < 1e-9:
                     continue
                 qty = abs(shares_raw)
@@ -977,8 +977,8 @@ def parse_schwab_eac_csv(
             symbol = (vals.get("symbol") or "").strip().upper()
             if symbol and primary_ticker is None:
                 primary_ticker = symbol
-            qty = parse_number(vals.get("quantity") or "")
-            amt = parse_number(vals.get("amount") or "")
+            qty = parse_number_optional(vals.get("quantity") or "")
+            amt = parse_number_optional(vals.get("amount") or "")
             desc = (vals.get("description") or action).strip()
             current_parent = {
                 "tx_date": tx_date,
@@ -1016,7 +1016,9 @@ def parse_schwab_eac_csv(
                 inline_vest_fmv = _parse_money_cell(vals.get("vestfmv") or vals.get("vestfairmarketvalue"))
                 if inline_sym and inline_vest_dt and inline_vest_fmv is not None and inline_vest_fmv > 0.0:
                     if action == "deposit":
-                        inline_dep_qty = parse_number(vals.get("shares") or "") or qty
+                        inline_dep_qty = parse_number_optional(vals.get("shares") or "")
+                        if inline_dep_qty is None:
+                            inline_dep_qty = qty
                         if inline_dep_qty is not None and abs(float(inline_dep_qty)) > 1e-9:
                             lot_events.append(
                                 {
@@ -1032,7 +1034,9 @@ def parse_schwab_eac_csv(
                                 }
                             )
                     elif action == "sale":
-                        inline_sold_qty = parse_number(vals.get("shares") or "") or qty
+                        inline_sold_qty = parse_number_optional(vals.get("shares") or "")
+                        if inline_sold_qty is None:
+                            inline_sold_qty = qty
                         if inline_sold_qty is not None and abs(float(inline_sold_qty)) > 1e-9:
                             sale_px = _parse_money_cell(vals.get("saleprice")) or 0.0
                             proceeds = _parse_money_cell(vals.get("grossproceeds"))
@@ -1074,7 +1078,9 @@ def parse_schwab_eac_csv(
             continue
 
         if action == "deposit":
-            dep_qty = parse_number(svals.get("shares") or "") or current_parent.get("quantity")
+            dep_qty = parse_number_optional(svals.get("shares") or "")
+            if dep_qty is None:
+                dep_qty = current_parent.get("quantity")
             if dep_qty is None or abs(float(dep_qty)) < 1e-9:
                 continue
             grant_id = (svals.get("awardid") or svals.get("grantid") or "RSU").strip()
@@ -1092,7 +1098,7 @@ def parse_schwab_eac_csv(
                 }
             )
         elif action == "sale":
-            sold_qty = parse_number(svals.get("shares") or "")
+            sold_qty = parse_number_optional(svals.get("shares") or "")
             if sold_qty is None or abs(float(sold_qty)) < 1e-9:
                 continue
             sale_px = _parse_money_cell(svals.get("saleprice")) or 0.0

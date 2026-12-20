@@ -34,7 +34,7 @@ from ..ibkr import (
     parse_ibkr_flex_xml,
 )
 from ..market_data import normalize_ticker_for_yahoo
-from ._common import normalize_date_str, parse_number, read_bounded_text
+from ._common import normalize_date_str, parse_number, parse_number_optional, read_bounded_text
 
 MAX_IBKR_CSV_ROWS = 200_000
 
@@ -296,7 +296,7 @@ def parse_ibkr_activity_csv(
                 continue
             vals = dict(zip(hdrs, row[2:], strict=False))
             asset_cls = (vals.get("Asset Class") or "").strip().lower()
-            curr_total = parse_number(vals.get("Current Total") or vals.get("Total") or "")
+            curr_total = parse_number_optional(vals.get("Current Total") or vals.get("Total") or "")
             if curr_total is None:
                 continue
             nav_acct = acct_code or "IBKR"
@@ -414,7 +414,7 @@ def parse_ibkr_activity_csv(
                 continue
             vals = dict(zip(hdrs, row[2:], strict=False))
             dt_raw = (vals.get("Settle Date") or vals.get("Date") or "").strip()
-            amt = parse_number(vals.get("Amount") or "")
+            amt = parse_number_optional(vals.get("Amount") or "")
             if not dt_raw or amt is None or abs(amt) < 1e-9:
                 continue
             t_date = _strict_iso_date(dt_raw)

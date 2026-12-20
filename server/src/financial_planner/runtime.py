@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, redact_secrets
 from .connectors.enable_banking import EnableBankingConnector
@@ -55,6 +55,7 @@ from .profile import (
     save_profile_with_bytes,
 )
 from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore
+from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
 
 
 def default_data_dir() -> Path:
@@ -524,6 +525,27 @@ class AppRuntime:
                 self._active_sync_count = max(0, self._active_sync_count - 1)
 
     @property
+    def data_mode(self) -> Literal["live", "demo"]:
+        return "demo" if self.demo else "live"
+
+    def resolve_display_currency(self, currency: Any, *, strict: bool = True) -> str:
+        """Validate/normalize a display currency, falling back to `profile.base_currency` when blank."""
+        allowed = sorted(SUPPORTED_DISPLAY_CURRENCIES)
+        if currency is not None and not isinstance(currency, str):
+            raise ValueError(f"currency must be one of {allowed}.")
+        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
+        req_ccy = clean_ccy or (self.profile.base_currency or "USD").strip().upper()
+        if req_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
+            if strict:
+                raise ValueError(f"Unsupported currency '{req_ccy}'. Expected one of {allowed}.")
+            return "USD"
+        return req_ccy
+
+    def _parse_live_profile_bytes(self, raw_bytes: bytes, *, allow_empty: bool = False) -> UserProfile:
+        live_fx_rates, _ = self.live_repo.get_display_fx_rates()
+        return parse_profile_bytes(raw_bytes, allow_empty=allow_empty, fx_rates_usd=live_fx_rates)
+
+    @property
     def last_profile_reload_warning(self) -> str | None:
         if self.demo:
             return None
@@ -538,8 +560,7 @@ class AppRuntime:
             self._last_profile_reload_warning = None
             return False
         try:
-            live_fx_rates, _ = self.live_repo.get_display_fx_rates()
-            reloaded = parse_profile_bytes(raw_bytes, allow_empty=False, fx_rates_usd=live_fx_rates)
+            reloaded = self._parse_live_profile_bytes(raw_bytes, allow_empty=False)
         except Exception as exc:  # noqa: BLE001
             self._last_profile_reload_warning = (
                 f"Could not reload profile.yaml ({type(exc).__name__}: {exc}); keeping last valid profile."
@@ -606,8 +627,7 @@ class AppRuntime:
             if raw_bytes == self._live_profile_bytes:
                 return
             try:
-                live_fx_rates, _ = self.live_repo.get_display_fx_rates()
-                parse_profile_bytes(raw_bytes, allow_empty=False, fx_rates_usd=live_fx_rates)
+                self._parse_live_profile_bytes(raw_bytes, allow_empty=False)
             except Exception as exc:  # noqa: BLE001
                 raise ValueError(
                     f"profile.yaml on disk was modified but is currently invalid or empty ({exc}). "
@@ -631,31 +651,29 @@ class AppRuntime:
         with self._profile_lock:
             if self.demo:
                 current = self._demo_profile or UserProfile()
-                prev_targets = [t.model_dump() for t in current.allocation_targets]
-                prev_cadence = int(current.default_sync_cadence_hours)
-                updated = mutator(current)
-                new_targets = [t.model_dump() for t in updated.allocation_targets]
-                new_cadence = int(updated.default_sync_cadence_hours)
-                self._demo_profile = updated
-                if force_sync_targets or new_targets != prev_targets:
-                    self.repo.replace_allocation_targets(new_targets)
-                if new_cadence != prev_cadence:
-                    self.repo.update_default_institution_sync_cadence(prev_cadence, new_cadence)
-                return updated
-            self._reload_live_profile_locked(strict=True)
-            prev_targets = [t.model_dump() for t in self.live_profile.allocation_targets]
-            prev_cadence = int(self.live_profile.default_sync_cadence_hours)
-            updated = mutator(self.live_profile)
+            else:
+                self._reload_live_profile_locked(strict=True)
+                current = self.live_profile
+            prev_targets = [t.model_dump() for t in current.allocation_targets]
+            prev_cadence = int(current.default_sync_cadence_hours)
+            updated = mutator(current)
             new_targets = [t.model_dump() for t in updated.allocation_targets]
             new_cadence = int(updated.default_sync_cadence_hours)
-            _, written_bytes = save_profile_with_bytes(self.data_dir, updated)
-            self.live_profile = updated
-            self._live_profile_bytes = written_bytes
-            self._last_profile_reload_warning = None
-            if force_sync_targets or (new_targets != prev_targets and new_targets):
-                self.live_repo.replace_allocation_targets(new_targets)
+            if self.demo:
+                self._demo_profile = updated
+                target_repo = self.repo
+                should_sync_targets = force_sync_targets or new_targets != prev_targets
+            else:
+                _, written_bytes = save_profile_with_bytes(self.data_dir, updated)
+                self.live_profile = updated
+                self._live_profile_bytes = written_bytes
+                self._last_profile_reload_warning = None
+                target_repo = self.live_repo
+                should_sync_targets = force_sync_targets or (new_targets != prev_targets and bool(new_targets))
+            if should_sync_targets:
+                target_repo.replace_allocation_targets(new_targets)
             if new_cadence != prev_cadence:
-                self.live_repo.update_default_institution_sync_cadence(prev_cadence, new_cadence)
+                target_repo.update_default_institution_sync_cadence(prev_cadence, new_cadence)
             return updated
 
     def _migrate_legacy_eb_sessions(self, target_repo: LedgerRepository, target_secrets: SecretStore) -> None:
@@ -681,6 +699,29 @@ class AppRuntime:
                     (json.dumps(cfg), inst_id),
                 )
 
+    def reset_live_state(self) -> None:
+        """Clear live ledger, profile.yaml, and live pending auth cleanly under locks (harness/tests)."""
+        with self._lifecycle_lock:
+            self._restore_epoch[False] += 1
+            self.clear_all_pending_auth(demo=False)
+            with self._profile_lock:
+                self.live_repo.clear_all_data()
+                profile_path = self.data_dir / "profile.yaml"
+                if profile_path.exists():
+                    try:
+                        profile_path.unlink()
+                    except OSError:
+                        pass
+                live_fx_rates, _ = self.live_repo.get_display_fx_rates()
+                self.live_profile = UserProfile.model_validate({}, context={"fx_rates_usd": live_fx_rates})
+                self._live_profile_bytes = None
+                self._last_profile_reload_warning = None
+                if self.live_profile.allocation_targets:
+                    self.live_repo.replace_allocation_targets(
+                        [t.model_dump() for t in self.live_profile.allocation_targets]
+                    )
+                self.ensure_default_global_sources(self.live_repo)
+
     def get_enable_banking_transport(self) -> Any | None:
         for custom_conn in self._connector_overrides:
             if isinstance(custom_conn, EnableBankingConnector) and custom_conn.http_transport is not None:
@@ -692,11 +733,21 @@ class AppRuntime:
         institution_id: str,
         state: str,
         valid_until: str | None = None,
+        *,
+        demo: bool | None = None,
     ) -> None:
-        self._pending_eb_auth.put((self.demo, institution_id), (state, valid_until))
+        mode_demo = self.demo if demo is None else demo
+        self._pending_eb_auth.put((mode_demo, institution_id), (state, valid_until))
 
-    def acquire_pending_eb_auth(self, institution_id: str, received_state: str) -> tuple[str | None, str]:
+    def acquire_pending_eb_auth(
+        self,
+        institution_id: str,
+        received_state: str,
+        *,
+        demo: bool | None = None,
+    ) -> tuple[str | None, str]:
         """Verify CSRF state and lease the pending auth entry in-flight (blocks concurrent replay while allowing retry on timeout)."""
+        mode_demo = self.demo if demo is None else demo
 
         def _check_state(payload: tuple[str, str | None]) -> None:
             if not received_state or not hmac.compare_digest(received_state, payload[0]):
@@ -705,7 +756,7 @@ class AppRuntime:
                 )
 
         (_, valid_until), lease_token = self._pending_eb_auth.acquire(
-            (self.demo, institution_id),
+            (mode_demo, institution_id),
             missing_message=(
                 "No active Enable Banking authorization session found for this institution "
                 "(or it expired after 30 minutes). Generate a fresh bank login link and try again."
@@ -715,19 +766,40 @@ class AppRuntime:
         )
         return valid_until, lease_token
 
-    def commit_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
-        self._pending_eb_auth.commit((self.demo, institution_id), lease_token)
+    def commit_pending_eb_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        self._pending_eb_auth.commit((mode_demo, institution_id), lease_token)
 
-    def release_pending_eb_auth(self, institution_id: str, lease_token: str) -> None:
-        self._pending_eb_auth.release((self.demo, institution_id), lease_token)
+    def release_pending_eb_auth(
+        self,
+        institution_id: str,
+        lease_token: str,
+        *,
+        demo: bool | None = None,
+    ) -> None:
+        mode_demo = self.demo if demo is None else demo
+        self._pending_eb_auth.release((mode_demo, institution_id), lease_token)
 
-    def consume_pending_eb_auth(self, institution_id: str, received_state: str) -> str | None:
-        valid_until, lease = self.acquire_pending_eb_auth(institution_id, received_state)
-        self.commit_pending_eb_auth(institution_id, lease)
+    def consume_pending_eb_auth(
+        self,
+        institution_id: str,
+        received_state: str,
+        *,
+        demo: bool | None = None,
+    ) -> str | None:
+        valid_until, lease = self.acquire_pending_eb_auth(institution_id, received_state, demo=demo)
+        self.commit_pending_eb_auth(institution_id, lease, demo=demo)
         return valid_until
 
-    def clear_pending_eb_auth(self, institution_id: str) -> None:
-        self._pending_eb_auth.discard((self.demo, institution_id))
+    def clear_pending_eb_auth(self, institution_id: str, *, demo: bool | None = None) -> None:
+        mode_demo = self.demo if demo is None else demo
+        self._pending_eb_auth.discard((mode_demo, institution_id))
 
     def get_robinhood_http_transport(self) -> Any | None:
         for custom_conn in self._connector_overrides:
@@ -823,8 +895,9 @@ class AppRuntime:
         mode_demo = self.demo if demo is None else demo
         self._pending_rh_auth.release((mode_demo, institution_id), lease_token)
 
-    def clear_pending_rh_auth(self, institution_id: str) -> None:
-        self._pending_rh_auth.discard((self.demo, institution_id))
+    def clear_pending_rh_auth(self, institution_id: str, *, demo: bool | None = None) -> None:
+        mode_demo = self.demo if demo is None else demo
+        self._pending_rh_auth.discard((mode_demo, institution_id))
 
     def get_plaid_http_transport(self) -> Any | None:
         for custom_conn in self._connector_overrides:

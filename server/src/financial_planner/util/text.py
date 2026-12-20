@@ -39,6 +39,19 @@ def mask_digits(text: str) -> str:
     return LONG_DIGITS_RE.sub(lambda m: f"****{m.group(0)[-4:]}", text).strip()
 
 
+def mask_account_identifier(raw_acct: str, prefix: str = "acct") -> str:
+    """Sanitize and mask any account number / IBAN containing > 4 digits down to its last 4 digits."""
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_acct.strip()).strip("_").lower()
+    if not cleaned:
+        return ""
+    digits = re.findall(r"\d", cleaned)
+    if len(digits) > 4:
+        tail4 = "".join(digits[-4:])
+        safe_prefix = re.sub(r"[^a-z0-9]+", "_", prefix.lower()).strip("_") or "acct"
+        return f"{safe_prefix}_{tail4}"
+    return cleaned[:48]
+
+
 def sha256_file(path: Path, *, chunk_size: int = 65536) -> str:
     """Stream ``path`` through SHA-256 and return the hex digest.
 

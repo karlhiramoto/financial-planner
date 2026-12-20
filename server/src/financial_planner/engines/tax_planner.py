@@ -329,7 +329,7 @@ def analyze_tax_loss_harvesting(
                 {
                     "tx_id": int(tx["id"]),
                     "account_id": str(tx["account_id"]),
-                    "account_name": str(acc["name"]),
+                    "account_name": (str(acc.get("display_name") or "").strip() or str(acc["name"])),
                     "account_bucket": acc_bucket,
                     "booking_date": tx_date.isoformat(),
                     "tx_type": str(tx.get("tx_type") or ""),
@@ -453,7 +453,7 @@ def analyze_tax_loss_harvesting(
         gain_usd = mv_usd - cb_usd
         gain_pct = (gain_usd / cb_usd) * 100.0
         if gain_usd < 0.0 and (gain_usd <= -min_loss_usd_val or gain_pct <= -min_loss_pct_val):
-            acct_label = str(h_acc.get("display_name") or h_acc["name"])
+            acct_label = (str(h_acc.get("display_name") or "").strip() or str(h_acc["name"]))
             warnings.append(
                 f"Position-level unrealized loss without tax lots: {norm} in {acct_label} "
                 f"(est. -${abs(gain_usd):,.2f}, {gain_pct:.2f}%). Import lot-level statements or enable "
@@ -724,7 +724,8 @@ def _evaluate_cross_border_watchpoints(
                 val = account_totals_usd.get(acc["id"], 0.0)
                 if val > 0.0:
                     fbar_total_usd += val
-                    fbar_accounts.append(f"{acc['name']} (${val:,.0f})")
+                    acct_label = (str(acc.get("display_name") or "").strip() or str(acc["name"]))
+                    fbar_accounts.append(f"{acct_label} (${val:,.0f})")
 
         fbar_threshold = 10_000.0
         fbar_triggered = fbar_total_usd >= fbar_threshold

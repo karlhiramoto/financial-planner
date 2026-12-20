@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ...db.repository import utc_now_iso
 from ...util.dates import ISO_DATE_RE as ISO_DATE_RE
+from ...util.text import mask_account_identifier as mask_account_identifier
 
 # DoS cap for text statements (OFX/QFX, broker/bank CSV), matching the 25 MiB PDF/XLSX caps.
 MAX_TEXT_STATEMENT_BYTES = 25 * 1024 * 1024
@@ -122,18 +123,17 @@ def _strip_bounded_edge_currency(
     return s, stripped_sym, stripped_iso
 
 
-def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
-    """Parse US (`10,000`, `1,234.56`), EU (`1.234,56`, `+12,50`), or accounting `(123.45)` numbers safely.
+def parse_number_optional(raw: str | None, *, eu_locale: bool | None = None) -> float | None:
+    """Parse US (`10,000`, `1,234.56`), EU (`1.234,56`, `+12,50`), or accounting `(123.45)` numbers.
 
-    Never mistakes US whole-dollar thousands (`$10,000`, `1,234`) for European decimals, and rejects
-    non-finite values (`INF`/`NaN`), underscores, embedded currency noise, conflicting signs, and
-    malformed commas cleanly as `0.0`.
+    Returns ``None`` for blank, placeholder (`-`, `--`, `–`, `—`, `N/A`), non-finite (`INF`/`NaN`),
+    or malformed numeric text instead of silently coercing to ``0.0``.
     """
     if raw is None:
-        return 0.0
+        return None
     s = str(raw).strip()
     if not s or s in {"-", "--", "–", "—", "N/A", "n/a"}:
-        return 0.0
+        return None
     s, had_sym, had_iso = _strip_bounded_edge_currency(s, allow_percent=True)
     negative = False
     if s.startswith("(") and s.endswith(")"):
@@ -142,23 +142,23 @@ def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
             s[1:-1], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
         )
         if not s or s[0] in "+-()":
-            return 0.0
+            return None
     elif s.startswith("-"):
         negative = True
         s, _, _ = _strip_bounded_edge_currency(
             s[1:], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
         )
         if not s or s[0] in "+-()":
-            return 0.0
+            return None
     elif s.startswith("+"):
         s, _, _ = _strip_bounded_edge_currency(
             s[1:], allow_percent=True, allow_sym=not had_sym, allow_iso=not had_iso
         )
         if not s or s[0] in "+-()":
-            return 0.0
+            return None
     s = s.replace("\u00a0", "").replace(" ", "")
     if not s or "_" in s:
-        return 0.0
+        return None
 
     if EU_THOUSANDS_DECIMAL_RE.match(s):
         s = s.replace(".", "").replace(",", ".")
@@ -169,29 +169,27 @@ def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
     elif SHORT_EU_COMMA_RE.match(s):
         s = s.replace(",", ".")
     elif "," in s:
-        return 0.0
+        return None
 
     try:
         val = float(s)
     except ValueError:
-        return 0.0
+        return None
     if not math.isfinite(val):
-        return 0.0
+        return None
     signed = -abs(val) if negative else val
     return 0.0 if signed == 0.0 else signed
 
 
-def mask_account_identifier(raw_acct: str, prefix: str = "acct") -> str:
-    """Sanitize and mask any account number / IBAN containing > 4 digits down to its last 4 digits."""
-    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_acct.strip()).strip("_").lower()
-    if not cleaned:
-        return ""
-    digits = re.findall(r"\d", cleaned)
-    if len(digits) > 4:
-        tail4 = "".join(digits[-4:])
-        safe_prefix = re.sub(r"[^a-z0-9]+", "_", prefix.lower()).strip("_") or "acct"
-        return f"{safe_prefix}_{tail4}"
-    return cleaned[:48]
+def parse_number(raw: str | None, *, eu_locale: bool | None = None) -> float:
+    """Parse US (`10,000`, `1,234.56`), EU (`1.234,56`, `+12,50`), or accounting `(123.45)` numbers safely.
+
+    Never mistakes US whole-dollar thousands (`$10,000`, `1,234`) for European decimals, and rejects
+    non-finite values (`INF`/`NaN`), underscores, embedded currency noise, conflicting signs, and
+    malformed commas cleanly as `0.0`.
+    """
+    val = parse_number_optional(raw, eu_locale=eu_locale)
+    return 0.0 if val is None else val
 
 
 def normalize_date_str(raw: str | None, *, day_first: bool = False) -> str:

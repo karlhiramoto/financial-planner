@@ -223,7 +223,7 @@ class SchwabApiConnector:
 
         cfg = institution.get("config") or {}
         api_base = validate_secure_endpoint_url(
-            str(cfg.get("api_base_url") or SCHWAB_API_BASE),
+            str(cfg.get("api_base_url") or cfg.get("base_url") or SCHWAB_API_BASE),
             allow_localhost=True,
         ).rstrip("/")
         token_url = validate_secure_endpoint_url(
