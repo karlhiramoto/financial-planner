@@ -24,7 +24,7 @@ from ..db.enums import (
 from ..db.repository import LedgerRepository
 from ..util.currency import (
     SUPPORTED_DISPLAY_CURRENCIES,
-    format_fx_pair,
+    format_fx_fallback_warning,
     resolve_display_currency,
 )
 from ..util.numbers import round2 as _round2
@@ -505,10 +505,7 @@ def compute_accounts_overview(
     scope_dedup_excluded_count = 0
     fx_warnings: set[str] = set()
     if display_ccy != "USD" and fx_as_of_by_ccy.get(display_ccy) == "fallback":
-        fx_warnings.add(
-            f"No cached {display_ccy}/USD FX rates found; using fallback rate "
-            f"({format_fx_pair(display_ccy, fx_rates_usd.get(display_ccy, 1.0))}) until GLOBAL market sync runs."
-        )
+        fx_warnings.add(format_fx_fallback_warning(display_ccy, fx_rates_usd.get(display_ccy, 1.0)))
 
     broker_accts_by_inst: dict[str, list[dict[str, Any]]] = {}
     retirement_accts_by_inst: dict[str, list[dict[str, Any]]] = {}

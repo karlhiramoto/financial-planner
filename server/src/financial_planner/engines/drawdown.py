@@ -24,7 +24,7 @@ from ..profile import UserProfile
 from ..util.currency import (
     SUPPORTED_DISPLAY_CURRENCIES,
     DisplayCurrency,
-    format_fx_pair,
+    format_fx_fallback_warning,
     resolve_display_currency,
 )
 from ..util.numbers import validate_finite as _validate_finite
@@ -352,10 +352,7 @@ def simulate_retirement_drawdown(
         src_fx = fx_rates_usd.get(src_ccy, 1.0)
         dst_fx = fx_rates_usd.get(spend_ccy, 1.0)
         if src_ccy != "USD" and fx_as_of_by_ccy.get(src_ccy) == "fallback":
-            src_warn = (
-                f"No cached {src_ccy}/USD FX rates found; using fallback rate "
-                f"({format_fx_pair(src_ccy, src_fx)}) for retirement spend until GLOBAL market sync runs."
-            )
+            src_warn = format_fx_fallback_warning(src_ccy, src_fx, subject="retirement spend")
             if src_warn not in warnings:
                 warnings.append(src_warn)
         if dst_fx > 1e-9:
@@ -372,10 +369,7 @@ def simulate_retirement_drawdown(
     fx_stressed = base_fx * fx_scale
     spend_fx_usd = fx_rates_usd.get(spend_ccy, 1.0)
     if spend_ccy != "USD" and fx_as_of_by_ccy.get(spend_ccy) == "fallback":
-        warnings.append(
-            f"No cached {spend_ccy}/USD FX rates found; using fallback rate "
-            f"({format_fx_pair(spend_ccy, spend_fx_usd)}) for retirement spend until GLOBAL market sync runs."
-        )
+        warnings.append(format_fx_fallback_warning(spend_ccy, spend_fx_usd, subject="retirement spend"))
     spend_fx_stressed = (spend_fx_usd * fx_scale) if spend_ccy != "USD" else 1.0
 
     # Portfolio asset mix & expected real return / volatility

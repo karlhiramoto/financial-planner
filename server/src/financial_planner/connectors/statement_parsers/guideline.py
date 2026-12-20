@@ -25,6 +25,7 @@ from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ..asset_classification import infer_asset_category
 from ..market_data import normalize_ticker_for_yahoo
 from ._common import normalize_date_str, parse_number, read_bounded_text
+from ._pdf_common import extract_pdf_text_bounded
 from .broker_csv_ofx import (
     _ensure_import_account,
     _resolve_import_institution_id,
@@ -540,23 +541,15 @@ def parse_guideline_statement_pdf(
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse a Guideline / Gusto 401(k) statement PDF and split holdings into Pre-Tax & Roth accounts."""
     _ = parser_hint
-    try:
-        if path.stat().st_size > MAX_GUIDELINE_PDF_BYTES:
-            return None
-    except OSError:
-        return None
-
-    try:
-        import pdfplumber
-
-        pages_text: list[str] = []
-        with pdfplumber.open(path) as pdf:
-            for idx, page in enumerate(pdf.pages):
-                if idx >= MAX_GUIDELINE_PDF_PAGES:
-                    break
-                pages_text.append(page.extract_text() or "")
-        full_text = "\n".join(pages_text)
-    except Exception:
+    full_text = extract_pdf_text_bounded(
+        path,
+        max_bytes=MAX_GUIDELINE_PDF_BYTES,
+        max_pages=MAX_GUIDELINE_PDF_PAGES,
+        join_sep="\n",
+        skip_blank_pages=False,
+        require_non_empty=False,
+    )
+    if full_text is None:
         return None
 
     parsed = parse_guideline_statement_text(full_text)

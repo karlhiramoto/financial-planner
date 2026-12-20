@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import re
-from bisect import bisect_right
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,10 +33,12 @@ from ..db.repository import LedgerRepository
 from ..util.currency import (
     DEFAULT_FX_USD_PER_CCY,
     SUPPORTED_DISPLAY_CURRENCIES,
-    format_fx_pair,
+    format_fx_fallback_warning,
     resolve_display_currency,
 )
 from ..util.numbers import round2 as _round2
+from ._fx import lookup_nearest_fx
+from ._valuation import holding_value_usd
 
 BROKER_CONNECTOR_TYPES: frozenset[str] = frozenset(
     {"ibkr_flex", "ibkr_mcp", "schwab_api", "schwab_mcp", "robinhood_mcp"}
@@ -118,14 +119,10 @@ def compute_fx_attribution(
 
 def _holding_value_usd(repo: LedgerRepository, holding: dict[str, Any], warnings: set[str]) -> float:
     """Convert holding local value dynamically at the latest cached FX rate."""
-    mv_local = float(holding.get("market_value_local") or 0.0)
-    ccy = str(holding.get("currency") or "USD").upper()
-    if mv_local != 0.0:
-        val, warn = repo.convert_to_usd(mv_local, ccy)
-        if warn:
-            warnings.add(warn)
-        return val
-    return float(holding.get("market_value_usd") or 0.0)
+    val, warn = holding_value_usd(repo, holding)
+    if warn:
+        warnings.add(warn)
+    return val
 
 
 def _split_recorded_investments(
@@ -181,10 +178,7 @@ def compute_net_worth_summary(
 
     fx_warnings: set[str] = set()
     if display_ccy != "USD" and display_fx_as_of == "fallback":
-        fx_warnings.add(
-            f"No cached {display_ccy}/USD FX rates found; using fallback rate "
-            f"({format_fx_pair(display_ccy, display_fx_rate)}) until GLOBAL market sync runs."
-        )
+        fx_warnings.add(format_fx_fallback_warning(display_ccy, display_fx_rate))
 
     debt_account_types = CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES
     holdings_by_account: dict[str, float] = {}
@@ -381,13 +375,13 @@ def compute_net_worth_summary(
         if display_ccy == "EUR":
             s_fx = float(snap_row.get("fx_usd_per_eur") or 0.0)
             return s_fx if s_fx > 0.0 else (fx_rate if fx_rate > 0.0 else DEFAULT_FX_USD_PER_CCY["EUR"])
-        if disp_fx_dates:
-            idx = bisect_right(disp_fx_dates, str(snap_row.get("as_of_date") or "")[:10]) - 1
-            if idx >= 0 and disp_fx_vals[idx] > 0.0:
-                return disp_fx_vals[idx]
-            if disp_fx_vals[0] > 0.0:
-                return disp_fx_vals[0]
-        return display_fx_rate if display_fx_rate > 0.0 else DEFAULT_FX_USD_PER_CCY.get(display_ccy, 1.0)
+        return lookup_nearest_fx(
+            disp_fx_dates,
+            disp_fx_vals,
+            str(snap_row.get("as_of_date") or "")[:10],
+            display_fx_rate,
+            default_fallback=DEFAULT_FX_USD_PER_CCY.get(display_ccy, 1.0),
+        )
 
     history: list[dict[str, Any]] = []
     group_by_account = {

@@ -18,13 +18,13 @@ from datetime import date
 import hashlib
 import re
 import sqlite3
-import stat
 from pathlib import Path
 from typing import Any
 
 from ...db.repository import LedgerRepository, utc_now_iso
 from ...util.currency import DEFAULT_FX_USD_PER_EUR
 from ._common import parse_number
+from ._pdf_common import extract_pdf_text_bounded
 from .broker_csv_ofx import _ensure_import_account, _resolve_import_institution_id
 
 MAX_SANTANDER_PDF_BYTES = 25 * 1024 * 1024
@@ -238,24 +238,17 @@ def parse_santander_pension_pdf(
 ) -> tuple[str, dict[str, Any]] | None:
     """Parse a Santander Pensiones or Santander Seguros statement PDF into `eu_pension` accounts & holdings."""
     _ = parser_hint
-    try:
-        st = path.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SANTANDER_PDF_BYTES:
-            return None
-    except OSError:
-        return None
-
-    try:
-        import pdfplumber
-
-        pages_text: list[str] = []
-        with pdfplumber.open(path) as pdf:
-            for idx, page in enumerate(pdf.pages):
-                if idx >= MAX_SANTANDER_PDF_PAGES:
-                    break
-                pages_text.append(page.extract_text() or "")
-        full_text = "\n".join(pages_text)[:MAX_SANTANDER_TEXT_CHARS]
-    except Exception:
+    full_text = extract_pdf_text_bounded(
+        path,
+        max_bytes=MAX_SANTANDER_PDF_BYTES,
+        max_pages=MAX_SANTANDER_PDF_PAGES,
+        max_chars=MAX_SANTANDER_TEXT_CHARS,
+        join_sep="\n",
+        skip_blank_pages=False,
+        require_regular_file_lstat=True,
+        require_non_empty=False,
+    )
+    if full_text is None:
         return None
 
     parsed = parse_santander_pension_text(full_text)

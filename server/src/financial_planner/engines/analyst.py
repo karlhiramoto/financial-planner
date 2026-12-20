@@ -15,17 +15,22 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from bisect import bisect_right
 from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import Any, Literal
 
 from ..db.enums import AccountGroup, classify_account_group
 from ..db.repository import LedgerRepository
-from ..util.currency import DEFAULT_FX_USD_PER_EUR, SUPPORTED_DISPLAY_CURRENCIES, resolve_display_currency
+from ..util.currency import (
+    DEFAULT_FX_USD_PER_EUR,
+    SUPPORTED_DISPLAY_CURRENCIES,
+    resolve_display_currency,
+)
 from ..util.numbers import validate_finite
+from ._fx import lookup_nearest_fx as _lookup_nearest_fx_shared
+from ._fx import lookup_prior as _lookup_prior
+from ._valuation import is_single_stock_holding
 from .net_worth import compute_net_worth_summary
-from .rebalancer import BROAD_FUND_TICKERS
 
 VALID_TIMEFRAMES = {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"}
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
@@ -352,23 +357,10 @@ def _timeframe_start(end_dt: date, timeframe: str) -> date | None:
     return None
 
 
-def _lookup_prior(sorted_dates: list[str], values: list[float], target_date: str) -> float | None:
-    """Return value at the latest date <= target_date (carry-forward), or None if target precedes series."""
-    if not sorted_dates:
-        return None
-    idx = bisect_right(sorted_dates, target_date) - 1
-    if idx < 0:
-        return None
-    return values[idx]
-
-
 def _lookup_nearest_fx(fx_dates: list[str], fx_vals: list[float], target_date: str, fallback: float) -> float:
-    val = _lookup_prior(fx_dates, fx_vals, target_date)
-    if val is not None and val > 0:
-        return val
-    if fx_vals and fx_vals[0] > 0:
-        return fx_vals[0]
-    return fallback if fallback > 0 else DEFAULT_FX_USD_PER_EUR
+    return _lookup_nearest_fx_shared(
+        fx_dates, fx_vals, target_date, fallback, default_fallback=DEFAULT_FX_USD_PER_EUR
+    )
 
 
 def _load_benchmark_series_on_dates(
@@ -629,14 +621,7 @@ def _compute_portfolio_xray(
             }
         )
 
-        mer = item["expense_ratio_bps"]
-        t_up = str(item["ticker"]).upper()
-        is_single = (mer == 0.0) or (
-            mer is None
-            and t_up not in BROAD_FUND_TICKERS
-            and not t_up.startswith(("CASH:", "MANUAL:", "TR-"))
-        )
-        if is_single and w_pct >= single_stock_limit_pct:
+        if is_single_stock_holding(item["ticker"], item["expense_ratio_bps"]) and w_pct >= single_stock_limit_pct:
             concentration_alerts.append(
                 {
                     "ticker": item["ticker"],

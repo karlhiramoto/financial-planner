@@ -545,50 +545,22 @@ class IbkrFlexConnector:
 
         try:
             async with httpx.AsyncClient(timeout=25.0, transport=self._transport) as client:
-                send_resp = await client.get(
-                    f"{base_url}/SendRequest",
-                    params={"t": token, "q": query_id, "v": "3"},
+                xml_payload, err_code, err_msg = await self._fetch_flex_xml(
+                    client=client,
+                    base_url=base_url,
+                    allowed_stmt_hosts=allowed_stmt_hosts,
+                    base_host=base_host,
+                    token=token,
+                    query_id=query_id,
                 )
-                send_resp.raise_for_status()
-                send_xml = _parse_xml_safely(send_resp.text)
-                status_text = (send_xml.findtext("Status") or "").strip()
-                if status_text.lower() != "success":
-                    code = (send_xml.findtext("ErrorCode") or "").strip()
-                    err_msg = redact_secrets((send_xml.findtext("ErrorMessage") or "Flex SendRequest failed").strip())
-                    return SyncResult(institution_id=inst_id, status="error", error=f"IBKR Flex {code}: {err_msg}")
-
-                ref_code = (send_xml.findtext("ReferenceCode") or "").strip()
-                raw_stmt_url = (send_xml.findtext("Url") or f"{base_url}/GetStatement").strip()
-                if not ref_code:
-                    return SyncResult(institution_id=inst_id, status="error", error="IBKR Flex missing ReferenceCode.")
-
-                stmt_url = validate_secure_endpoint_url(
-                    raw_stmt_url,
-                    allow_localhost=base_host in {"127.0.0.1", "localhost", "::1"},
-                    allowed_host_suffixes=allowed_stmt_hosts,
-                )
-
-                xml_payload: str | None = None
-                for attempt in range(self._max_poll_attempts):
-                    if attempt > 0:
-                        await self._sleep(min(2.0 * attempt, 6.0))
-                    get_resp = await client.get(
-                        stmt_url,
-                        params={"t": token, "q": ref_code, "v": "3"},
-                    )
-                    get_resp.raise_for_status()
-                    body = get_resp.text
-                    if "<ErrorCode>1019</ErrorCode>" in body or "<ErrorCode>1003</ErrorCode>" in body:
-                        continue
-                    xml_payload = body
-                    break
-
                 if not xml_payload:
-                    return SyncResult(
-                        institution_id=inst_id,
-                        status="error",
-                        error="IBKR Flex statement generation timed out after polling.",
-                    )
+                    if err_code in {"missing_ref", "timeout"}:
+                        detail = err_msg or "IBKR Flex request failed."
+                    elif err_code or err_msg:
+                        detail = f"IBKR Flex {err_code or ''}: {err_msg or 'Flex SendRequest failed'}"
+                    else:
+                        detail = "IBKR Flex returned an empty statement body."
+                    return SyncResult(institution_id=inst_id, status="error", error=detail)
 
             parsed = parse_ibkr_flex_xml(xml_payload)
             return _persist_broker_snapshot(

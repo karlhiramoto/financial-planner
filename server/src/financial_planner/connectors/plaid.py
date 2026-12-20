@@ -35,6 +35,7 @@ from ..util.text import CONTROL_CHAR_RE
 from ..util.text import mask_digits as _mask_digits
 from .asset_classification import infer_asset_category
 from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
+from .broker_snapshot import prune_stale_and_mark_liquidated_holdings
 from .market_data import is_unpriced_holding, normalize_ticker_for_yahoo
 
 SHARED_PLAID_SECRET_ID = "plaid"  # noqa: S105
@@ -1505,61 +1506,25 @@ class PlaidConnector:
                     repo.upsert_holding(h, conn=conn)
 
                 if investments_holdings_succeeded:
-                    # Remove stale/sold holdings from same-day snapshot (including 'market_data' price refreshes)
-                    for acc_id, active_tickers in synced_tickers_by_acct.items():
-                        placeholders = ",".join("?" for _ in active_tickers)
-                        conn.execute(
-                            f"DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN ('plaid', 'market_data') "  # noqa: S608
-                            f"AND normalized_ticker NOT IN ({placeholders})",
-                            [acc_id, as_of_today, *sorted(active_tickers)],
-                        )
-                    # If an investment account with prior non-zero holdings now holds 0 non-cash positions
-                    # (full liquidation to cash), write a zero-quantity marker at `as_of_today` to advance
-                    # `MAX(as_of_date)` so old positions are never double-counted alongside cash `balance_local`.
+                    inv_acct_dates: dict[str, str] = {}
+                    inv_acct_ccy: dict[str, str] = {}
                     for plaid_acct_id in investment_plaid_ids:
                         acct_rec = accounts_by_plaid_id.get(plaid_acct_id)
-                        if acct_rec is None:
-                            continue
-                        acc_id = acct_rec["id"]
-                        if acc_id in synced_tickers_by_acct:
-                            continue
-                        prior_row = conn.execute(
-                            """
-                            SELECT 1
-                            FROM holdings h
-                            WHERE h.account_id = ?
-                              AND h.as_of_date = (SELECT MAX(as_of_date) FROM holdings WHERE account_id = ?)
-                              AND ABS(h.quantity) > 1e-9
-                            LIMIT 1
-                            """,
-                            (acc_id, acc_id),
-                        ).fetchone()
-                        if prior_row:
-                            conn.execute(
-                                "DELETE FROM holdings WHERE account_id = ? AND as_of_date = ? AND source IN ('plaid', 'market_data')",
-                                (acc_id, as_of_today),
-                            )
-                            repo.upsert_holding(
-                                {
-                                    "account_id": acc_id,
-                                    "as_of_date": as_of_today,
-                                    "ticker": "CASH:ZERO",
-                                    "normalized_ticker": "CASH:ZERO",
-                                    "name": "No Open Positions",
-                                    "asset_category": "Cash",
-                                    "raw_asset_class": "CASH",
-                                    "source_category": None,
-                                    "currency": acct_rec["currency"],
-                                    "quantity": 0.0,
-                                    "cost_basis_local": 0.0,
-                                    "market_price_local": 0.0,
-                                    "market_value_local": 0.0,
-                                    "market_value_usd": 0.0,
-                                    "market_value_eur": 0.0,
-                                    "source": "plaid",
-                                },
-                                conn=conn,
-                            )
+                        if acct_rec is not None:
+                            inv_acct_dates[acct_rec["id"]] = as_of_today
+                            inv_acct_ccy[acct_rec["id"]] = acct_rec["currency"]
+                    prune_stale_and_mark_liquidated_holdings(
+                        repo,
+                        conn,
+                        source_tag="plaid",
+                        synced_tickers_by_acct_date={
+                            (acc_id, as_of_today): tickers for acc_id, tickers in synced_tickers_by_acct.items()
+                        },
+                        synced_acct_dates=inv_acct_dates,
+                        accounts_with_holdings=set(synced_tickers_by_acct),
+                        currency_by_account=inv_acct_ccy,
+                        only_check_latest_snapshot=True,
+                    )
 
                 if superseded_pending_by_posted and txs_to_persist:
                     pending_ids_by_acct: dict[str, set[str]] = {}

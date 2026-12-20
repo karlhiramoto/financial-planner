@@ -18,7 +18,6 @@ from __future__ import annotations
 import re
 import re._parser as _re_parser  # type: ignore[import-not-found]
 import statistics
-from bisect import bisect_right
 from datetime import date, timedelta
 from typing import Any
 
@@ -26,7 +25,7 @@ from ..db.repository import LedgerRepository
 from ..util.currency import (
     DEFAULT_FX_USD_PER_EUR,
     SUPPORTED_DISPLAY_CURRENCIES,
-    format_fx_pair,
+    format_fx_fallback_warning,
     resolve_display_currency,
 )
 from ..util.dates import parse_iso_date_lenient as _parse_row_date
@@ -34,6 +33,7 @@ from ..util.dates import parse_iso_date_strict as _parse_strict_iso_date
 from ..util.dates import utc_today
 from ..util.numbers import validate_int_range
 from .accounts import resolve_effective_account_names
+from ._fx import lookup_nearest_fx as _lookup_nearest_fx_shared
 
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
 BROKERAGE_PROTECTED_TX_TYPES = {"buy", "sell", "dividend", "interest"}
@@ -1220,13 +1220,8 @@ def _lookup_nearest_fx(
     target_date: str,
     fallback_fx: float,
 ) -> float:
-    """Return EUR->USD rate on or most recently before `target_date` (same pattern as analyst.py)."""
-    if not fx_dates:
-        return fallback_fx
-    idx = bisect_right(fx_dates, target_date)
-    if idx > 0:
-        return fx_vals[idx - 1]
-    return fx_vals[0]
+    """Return EUR->USD rate on or most recently before `target_date` (delegates to `engines._fx`)."""
+    return _lookup_nearest_fx_shared(fx_dates, fx_vals, target_date, fallback_fx, default_fallback=fallback_fx)
 
 
 def _fx_rate_between(
@@ -1702,10 +1697,7 @@ def analyze_spending(
         warnings.append(msg)
         seen_warnings.add(msg)
     if display_currency not in {"USD", "EUR"} and fx_as_of_by_ccy.get(display_currency) == "fallback":
-        disp_msg = (
-            f"No cached {display_currency}/USD FX rates found; using fallback rate "
-            f"({format_fx_pair(display_currency, disp_fx_latest)}) until GLOBAL market sync runs."
-        )
+        disp_msg = format_fx_fallback_warning(display_currency, disp_fx_latest)
         if disp_msg not in seen_warnings:
             warnings.append(disp_msg)
             seen_warnings.add(disp_msg)

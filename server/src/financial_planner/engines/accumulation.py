@@ -16,12 +16,12 @@ from typing import Any
 
 from ..db.repository import LedgerRepository
 from ..profile import UserProfile
-from ..util.currency import format_fx_pair, resolve_display_currency
+from ..util.currency import format_fx_fallback_warning, resolve_display_currency
 from ..util.numbers import validate_finite as _validate_finite
 from ..util.numbers import validate_int_range as _validate_int
 from .net_worth import compute_net_worth_summary
 from .real_estate import compute_amortization_schedule, get_real_estate_summary
-from .rebalancer import BROAD_FUND_TICKERS
+from ._valuation import holding_value_usd, is_single_stock_holding
 
 TAX_ADVANTAGED_MONTHLY_CAP_USD = 2500.0  # ~$30k/yr combined 401(k) + IRA guideline
 LTCG_TAX_RATE = 0.15
@@ -103,10 +103,7 @@ def simulate_working_years_plan(
     spend_ccy = resolve_display_currency(pa.annual_spend_currency)
     spend_rate_usd = fx_rates_usd.get(spend_ccy, 1.0)
     if spend_ccy != "USD" and fx_as_of_by_ccy.get(spend_ccy) == "fallback":
-        warnings.append(
-            f"No cached {spend_ccy}/USD FX rates found; using fallback rate "
-            f"({format_fx_pair(spend_ccy, spend_rate_usd)}) for annual spend until GLOBAL market sync runs."
-        )
+        warnings.append(format_fx_fallback_warning(spend_ccy, spend_rate_usd, subject="annual spend"))
     annual_spend_usd = float(pa.annual_spend) * spend_rate_usd
     ef_target_usd = (annual_spend_usd / 12.0) * ef_months
     ef_gap_usd = max(0.0, ef_target_usd - ef_current_usd)
@@ -310,19 +307,10 @@ def simulate_working_years_plan(
     stock_agg: dict[str, dict[str, Any]] = {}
     for h in holdings:
         norm = str(h.get("normalized_ticker") or h.get("ticker") or "").strip().upper()
-        if not norm:
-            continue
-        mer = h.get("expense_ratio_bps")
-        is_single = (mer == 0.0) or (
-            mer is None
-            and norm not in BROAD_FUND_TICKERS
-            and not norm.startswith(("CASH:", "MANUAL:", "TR-"))
-        )
-        if not is_single:
+        if not norm or not is_single_stock_holding(norm, h.get("expense_ratio_bps")):
             continue
         ccy = str(h.get("currency") or "USD").upper()
-        mv_local = float(h.get("market_value_local") or 0.0)
-        mv_usd = repo.convert_to_usd(mv_local, ccy)[0] if mv_local != 0.0 else float(h.get("market_value_usd") or 0.0)
+        mv_usd, _ = holding_value_usd(repo, h)
         cost_local = float(h.get("cost_basis_local") or 0.0)
         cost_usd = repo.convert_to_usd(cost_local, ccy)[0] if cost_local > 0.0 else 0.0
         entry = stock_agg.setdefault(
