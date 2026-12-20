@@ -337,6 +337,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const activeTabRef = useRef<TabId>(activeTab);
   const currencyRef = useRef<CurrencyCode>(currency);
   const dataModeRef = useRef<'demo' | 'live'>(dataMode);
+  const modeSwitchingRef = useRef<boolean>(false);
   const connectionsRef = useRef<ConnectionsPayload | null>(connections);
   const currencyInitializedRef = useRef<boolean>(Boolean(initialState?.currency));
   const connectedRef = useRef<boolean>(Boolean(testBridge));
@@ -1503,6 +1504,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   };
 
   const switchDataMode = async (target: 'demo' | 'live') => {
+    if (modeSwitchingRef.current) return;
+    modeSwitchingRef.current = true;
     setModeSwitching(true);
     try {
       setErrorBanner(null);
@@ -1533,6 +1536,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           target === 'demo' ? 'Retry loading demo dataset' : 'Retry switching to live ledger',
       });
     } finally {
+      modeSwitchingRef.current = false;
       if (mountedRef.current) setModeSwitching(false);
     }
   };
@@ -1718,7 +1722,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                   : 'Update available'}
             </button>
           )}
-          {dataMode === 'demo' && <span className="fp-badge fp-badge--warn">Demo Mode (Isolated)</span>}
+          {dataMode === 'demo' ? (
+            <span
+              className="fp-badge fp-badge--warn"
+              data-testid="header-data-mode-badge"
+              title="Viewing isolated synthetic demo dataset (demo_ledger.db)"
+            >
+              Demo Mode (Isolated)
+            </span>
+          ) : (
+            <span
+              className="fp-badge"
+              data-testid="header-data-mode-badge"
+              title="Viewing your private local live ledger (ledger.db)"
+            >
+              Live Ledger
+            </span>
+          )}
         </div>
         <div className="fp-header-actions">
           <button
@@ -2168,6 +2188,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             currency={currency}
             filters={planningFilters}
             bridge={bridge}
+            dataMode={dataMode}
+            modeSwitching={modeSwitching}
+            onLoadDemo={handleLoadDemo}
+            onGoConnections={() => void handleSelectTab('connections')}
             onOpenSettings={(sec) => {
               setSettingsSection(sec);
               setSettingsOpen(true);

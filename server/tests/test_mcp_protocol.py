@@ -231,9 +231,10 @@ async def test_phase3_tax_tools_dashboard_state_and_pdf_ingestion(tmp_path: Path
     assert plan["roth_conversion_plan"]["requested_conversion_usd"] == pytest.approx(25000.0)
     assert len(plan["roth_conversion_plan"]["projected_annual_schedule"]) >= 1
     forms = plan["ytd_summary"]["ingested_tax_forms"]
-    assert len(forms) == 1
-    assert forms[0]["form_type"] == "1099-DIV"
-    assert forms[0]["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
+    assert len(forms) == 3  # 2 demo seed forms (1099-DIV, 1098) + 1 test-ingested 2026 1099-DIV
+    test_form = next(f for f in forms if f["filename"] == tax_pdf.name)
+    assert test_form["form_type"] == "1099-DIV"
+    assert test_form["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
 
     # 4. app_get_dashboard_state(tab="tax") forwards all tax filters cleanly
     state_res = await mcp.call_tool(
