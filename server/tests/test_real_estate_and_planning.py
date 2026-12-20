@@ -3524,3 +3524,195 @@ def test_drawdown_underwater_basis_rental_debt_and_accumulation_cg_tax_regressio
     assert acc_0["diversification_schedule"][0]["annual_tranches"][0]["est_ltcg_tax_usd"] == pytest.approx(0.0)
     assert acc_30["diversification_schedule"][0]["annual_tranches"][0]["est_ltcg_tax_usd"] > 0.0
     assert acc_30["mortgage_vs_invest"]["net_invest_advantage_usd"] < acc_0["mortgage_vs_invest"]["net_invest_advantage_usd"]
+
+
+def test_drawdown_excess_credit_card_debt_cascades_across_buckets(tmp_path: Path) -> None:
+    """Excess credit-card debt above checking/savings cash must deduct from remaining buckets rather than vanishing."""
+    from financial_planner.engines.drawdown import _compute_initial_drawdown_buckets, simulate_retirement_drawdown
+    from financial_planner.engines.net_worth import compute_net_worth_summary
+    from financial_planner.profile import PlanningAssumptions
+
+    pa = PlanningAssumptions(
+        current_age=65,
+        retirement_age=65,
+        life_expectancy=70,
+        annual_spend=30_000.0,
+        annual_spend_currency="USD",
+        social_security_annual_usd=0.0,
+        eu_pension_annual_eur=0.0,
+        effective_income_tax_rate=0.0,
+        capital_gains_tax_rate=0.20,
+    )
+
+    # 1. PR #160 example: $5k checking, $20k card debt, $500k taxable ($300k basis -> 40% embedded gain)
+    repo1 = LedgerRepository(tmp_path / "cc_excess_1.db")
+    repo1.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.10, "test")
+    repo1.upsert_institution({"id": "b1", "name": "Bank & Broker", "connector_type": "manual", "country_group": "US"})
+    repo1.upsert_account({"id": "chk", "institution_id": "b1", "name": "Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "USD", "balance_local": 5_000.0})
+    repo1.upsert_account({"id": "cc", "institution_id": "b1", "name": "Card", "account_type": "credit_card", "tax_bucket": "debt", "currency": "USD", "balance_local": -20_000.0})
+    repo1.upsert_account({"id": "tax", "institution_id": "b1", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 0.0})
+    repo1.upsert_holding({"account_id": "tax", "as_of_date": "2026-06-15", "ticker": "VTI", "normalized_ticker": "VTI", "name": "VTI", "asset_category": "US Equity", "currency": "USD", "quantity": 2_000.0, "cost_basis_local": 300_000.0, "market_price_local": 250.0, "market_value_local": 500_000.0, "market_value_usd": 500_000.0, "market_value_eur": 454_545.45, "source": "test"})
+
+    nw1 = compute_net_worth_summary(repo1, currency="USD", persist_snapshot=False)
+    sim1 = simulate_retirement_drawdown(repo1, UserProfile(planning_assumptions=pa), strategy="fixed_real", runs=100, seed=42)
+    expected_liquid_investable = nw1["totals"]["cash_usd"] + nw1["totals"]["brokers_usd"] + nw1["totals"]["retirement_usd"]
+    assert expected_liquid_investable == pytest.approx(485_000.0, abs=0.01)
+    assert sim1["summary"]["starting_portfolio_at_retirement_usd"] == pytest.approx(485_000.0, abs=0.01)
+    assert sim1["summary"]["starting_buckets_usd"]["cash"] == pytest.approx(0.0, abs=0.01)
+    assert sim1["summary"]["starting_buckets_usd"]["taxable_brokerage"] == pytest.approx(485_000.0, abs=0.01)
+    # Embedded gain ratio is preserved pro-rata (300k / 500k = 60% basis -> 40% gain)
+    assert sim1["inputs"]["initial_taxable_gain_ratio_pct"] == pytest.approx(40.0, abs=0.05)
+
+    # 2. Multi-bucket cascade: $5k checking, $60k card debt (deficit $55k) across $20k taxable, $30k other, $100k 401k
+    repo2 = LedgerRepository(tmp_path / "cc_excess_2.db")
+    repo2.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.10, "test")
+    repo2.upsert_institution({"id": "b1", "name": "Bank & Broker", "connector_type": "manual", "country_group": "US"})
+    repo2.upsert_account({"id": "chk", "institution_id": "b1", "name": "Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "USD", "balance_local": 5_000.0})
+    repo2.upsert_account({"id": "cc", "institution_id": "b1", "name": "Card", "account_type": "credit_card", "tax_bucket": "debt", "currency": "USD", "balance_local": 60_000.0})
+    repo2.upsert_account({"id": "tax", "institution_id": "b1", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 20_000.0})
+    repo2.upsert_account({"id": "oth", "institution_id": "b1", "name": "Bond", "account_type": "bond", "tax_bucket": "taxable", "currency": "USD", "balance_local": 30_000.0})
+    repo2.upsert_account({"id": "ira", "institution_id": "b1", "name": "401k", "account_type": "401k", "tax_bucket": "tax_deferred", "currency": "USD", "balance_local": 100_000.0})
+
+    sim2 = simulate_retirement_drawdown(repo2, UserProfile(planning_assumptions=pa), strategy="fixed_real", runs=100, seed=42)
+    assert sim2["summary"]["starting_portfolio_at_retirement_usd"] == pytest.approx(95_000.0, abs=0.01)
+    assert sim2["summary"]["starting_buckets_usd"]["cash"] == pytest.approx(0.0, abs=0.01)
+    assert sim2["summary"]["starting_buckets_usd"]["taxable_brokerage"] == pytest.approx(0.0, abs=0.01)
+    assert sim2["summary"]["starting_buckets_usd"]["other_investments"] == pytest.approx(0.0, abs=0.01)
+    assert sim2["summary"]["starting_buckets_usd"]["private_pensions"] == pytest.approx(95_000.0, abs=0.01)
+
+    # 3. Total wipeout: $5k checking, $100k card debt, $50k taxable -> starting portfolio must be $0 (no fallback resurrection!)
+    repo3 = LedgerRepository(tmp_path / "cc_excess_3.db")
+    repo3.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.10, "test")
+    repo3.upsert_institution({"id": "b1", "name": "Bank & Broker", "connector_type": "manual", "country_group": "US"})
+    repo3.upsert_account({"id": "chk", "institution_id": "b1", "name": "Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "USD", "balance_local": 5_000.0})
+    repo3.upsert_account({"id": "cc", "institution_id": "b1", "name": "Card", "account_type": "credit_card", "tax_bucket": "debt", "currency": "USD", "balance_local": -100_000.0})
+    repo3.upsert_account({"id": "tax", "institution_id": "b1", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 50_000.0})
+
+    sim3 = simulate_retirement_drawdown(repo3, UserProfile(planning_assumptions=pa), strategy="fixed_real", runs=100, seed=42)
+    assert sim3["summary"]["starting_portfolio_at_retirement_usd"] == pytest.approx(0.0, abs=0.01)
+    assert sim3["summary"]["starting_buckets_usd"]["taxable_brokerage"] == pytest.approx(0.0, abs=0.01)
+    assert sim3["summary"]["success_probability_pct"] == pytest.approx(0.0, abs=0.01)
+
+    # 4. Empty-accounts fallback path with negative nw cash_usd also deducts deficit from fallback buckets
+    repo_empty = LedgerRepository(tmp_path / "cc_excess_empty.db")
+    buckets_fb, tb_fb, _ = _compute_initial_drawdown_buckets(
+        repo_empty,
+        {
+            "totals": {"cash_usd": -15_000.0, "brokers_usd": 500_000.0, "retirement_usd": 0.0},
+            "tax_buckets_usd": {"taxable": 500_000.0},
+        },
+    )
+    assert float(buckets_fb.sum()) == pytest.approx(485_000.0, abs=0.01)
+    assert float(buckets_fb[0]) == pytest.approx(0.0, abs=0.01)
+    assert float(buckets_fb[1]) == pytest.approx(485_000.0, abs=0.01)
+    assert tb_fb == pytest.approx(485_000.0 * 0.65, abs=0.01)
+
+    # 5. Negative non-cash bucket (underwater margin brokerage: $20k VTI - $50k margin = -$30k) deducts from positive cash
+    repo_margin = LedgerRepository(tmp_path / "margin_deficit.db")
+    repo_margin.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.10, "test")
+    repo_margin.upsert_institution({"id": "b1", "name": "Bank & Broker", "connector_type": "manual", "country_group": "US"})
+    repo_margin.upsert_account({"id": "chk", "institution_id": "b1", "name": "Checking", "account_type": "checking", "tax_bucket": "cash", "currency": "USD", "balance_local": 100_000.0})
+    repo_margin.upsert_account({"id": "mrg", "institution_id": "b1", "name": "Margin", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": -50_000.0})
+    repo_margin.upsert_holding({"account_id": "mrg", "as_of_date": "2026-06-15", "ticker": "VTI", "normalized_ticker": "VTI", "name": "VTI", "asset_category": "US Equity", "currency": "USD", "quantity": 100.0, "cost_basis_local": 20_000.0, "market_price_local": 200.0, "market_value_local": 20_000.0, "market_value_usd": 20_000.0, "market_value_eur": 18_181.82, "source": "test"})
+
+    nw_m = compute_net_worth_summary(repo_margin, currency="USD", persist_snapshot=False)
+    sim_m = simulate_retirement_drawdown(repo_margin, UserProfile(planning_assumptions=pa), strategy="fixed_real", runs=100, seed=42)
+    assert nw_m["totals"]["cash_usd"] + nw_m["totals"]["brokers_usd"] == pytest.approx(70_000.0, abs=0.01)
+    assert sim_m["summary"]["starting_portfolio_at_retirement_usd"] == pytest.approx(70_000.0, abs=0.01)
+    assert sim_m["summary"]["starting_buckets_usd"]["cash"] == pytest.approx(70_000.0, abs=0.01)
+    assert sim_m["summary"]["starting_buckets_usd"]["taxable_brokerage"] == pytest.approx(0.0, abs=0.01)
+
+    # 6. Underwater cost basis ($50k MV, $80k cost basis) is preserved across 10y pre-retirement compounding (no phantom gains)
+    repo_uw = LedgerRepository(tmp_path / "underwater_basis.db")
+    repo_uw.upsert_fx_rate("2026-06-15", "EUR", "USD", 1.10, "test")
+    repo_uw.upsert_institution({"id": "b1", "name": "Broker", "connector_type": "manual", "country_group": "US"})
+    repo_uw.upsert_account({"id": "tax", "institution_id": "b1", "name": "Taxable", "account_type": "taxable", "tax_bucket": "taxable", "currency": "USD", "balance_local": 0.0})
+    repo_uw.upsert_holding({"account_id": "tax", "as_of_date": "2026-06-15", "ticker": "VTI", "normalized_ticker": "VTI", "name": "VTI", "asset_category": "US Equity", "currency": "USD", "quantity": 500.0, "cost_basis_local": 80_000.0, "market_price_local": 100.0, "market_value_local": 50_000.0, "market_value_usd": 50_000.0, "market_value_eur": 45_454.55, "source": "test"})
+
+    pa_uw = PlanningAssumptions(
+        current_age=55,
+        retirement_age=65,
+        life_expectancy=67,
+        annual_spend=85_000.0,
+        annual_spend_currency="USD",
+        social_security_annual_usd=0.0,
+        eu_pension_annual_eur=0.0,
+        effective_income_tax_rate=0.0,
+        capital_gains_tax_rate=0.20,
+    )
+    sim_uw = simulate_retirement_drawdown(
+        repo_uw,
+        UserProfile(planning_assumptions=pa_uw),
+        strategy="fixed_real",
+        runs=100,
+        seed=42,
+        expected_real_return=0.05,
+    )
+    expected_ret_val = 50_000.0 * (1.05 ** 10)  # 81,444.73
+    expected_gain_ratio_pct = ((expected_ret_val - 80_000.0) / expected_ret_val) * 100.0  # ~1.77%
+    assert sim_uw["summary"]["starting_portfolio_at_retirement_usd"] == pytest.approx(expected_ret_val, abs=0.05)
+    assert sim_uw["inputs"]["initial_taxable_gain_ratio_pct"] == pytest.approx(expected_gain_ratio_pct, abs=0.05)
+    # Year-1 full liquidation CG tax is 20% of ~$1,444.73 (~$288.95), NOT 20% of $31,444.73 (~$6,288.95)
+    assert sim_uw["cashflow_bridge"][0]["estimated_cap_gains_tax_usd"] == pytest.approx(
+        (expected_ret_val - 80_000.0) * 0.20, abs=1.0
+    )
+
+    # 7. Underwater AT retirement (current_age == retirement_age): basis > MV must survive _normalize_bucket_inputs
+    #    and simulate_retirement_drawdown into in-retirement recovery without fabricating phantom gains
+    import numpy as np
+
+    from financial_planner.engines.drawdown import _normalize_bucket_inputs
+
+    b6_norm, tb_norm, ob_norm = _normalize_bucket_inputs(
+        np.array([0.0, 50_000.0, 40_000.0, 0.0, 0.0, 0.0]), (80_000.0, 60_000.0)
+    )
+    assert tb_norm == pytest.approx(80_000.0, abs=0.01)
+    assert ob_norm == pytest.approx(60_000.0, abs=0.01)
+
+    pa_uw_now = PlanningAssumptions(
+        current_age=65,
+        retirement_age=65,
+        life_expectancy=69,
+        annual_spend=10_000.0,
+        annual_spend_currency="USD",
+        social_security_annual_usd=0.0,
+        eu_pension_annual_eur=0.0,
+        effective_income_tax_rate=0.0,
+        capital_gains_tax_rate=0.20,
+    )
+    # Year 0: $50k MV, $80k basis, draw $10k (0% CG tax, remaining $40k MV / $64k basis).
+    # Grow 25% -> Year 1: $50k MV, $64k basis (STILL underwater -> 0% CG tax on Year 1 draw!).
+    # If basis had been clamped to $50k at retirement, Year 1 would have $40k basis on $50k MV -> 20% gain -> ~$416.67 phantom CG tax!
+    sim_uw_now = simulate_retirement_drawdown(
+        repo_uw,
+        UserProfile(planning_assumptions=pa_uw_now),
+        strategy="fixed_real",
+        runs=100,
+        seed=42,
+        expected_real_return=0.25,
+    )
+    assert sim_uw_now["cashflow_bridge"][0]["estimated_cap_gains_tax_usd"] == pytest.approx(0.0, abs=0.01)
+    assert sim_uw_now["cashflow_bridge"][1]["estimated_cap_gains_tax_usd"] == pytest.approx(0.0, abs=0.01)
+
+    # 8. Empty-accounts fallback with empty tax_buckets_usd & positive cash_usd + negative/positive brokers_usd
+    buckets_fb_neg, _, _ = _compute_initial_drawdown_buckets(
+        repo_empty,
+        {
+            "totals": {"cash_usd": 100_000.0, "brokers_usd": -30_000.0, "retirement_usd": 0.0},
+            "tax_buckets_usd": {},
+        },
+    )
+    assert float(buckets_fb_neg.sum()) == pytest.approx(70_000.0, abs=0.01)
+    assert float(buckets_fb_neg[0]) == pytest.approx(70_000.0, abs=0.01)
+    assert float(buckets_fb_neg[1]) == pytest.approx(0.0, abs=0.01)
+
+    buckets_fb_pos, _, _ = _compute_initial_drawdown_buckets(
+        repo_empty,
+        {
+            "totals": {"cash_usd": 50_000.0, "brokers_usd": 200_000.0, "retirement_usd": 0.0},
+            "tax_buckets_usd": {},
+        },
+    )
+    assert float(buckets_fb_pos.sum()) == pytest.approx(250_000.0, abs=0.01)
+    assert float(buckets_fb_pos[0]) == pytest.approx(50_000.0, abs=0.01)
+    assert float(buckets_fb_pos[1]) == pytest.approx(200_000.0, abs=0.01)

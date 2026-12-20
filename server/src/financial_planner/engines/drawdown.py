@@ -160,9 +160,47 @@ def _normalize_bucket_inputs(
         taxable_basis = float(b6[1])
         other_basis = float(b6[2])
     else:
-        taxable_basis = min(float(b6[1]), max(0.0, float(init_bases[0])))
-        other_basis = min(float(b6[2]), max(0.0, float(init_bases[1])))
+        taxable_basis = 0.0 if float(b6[1]) <= 1e-9 else max(0.0, float(init_bases[0]))
+        other_basis = 0.0 if float(b6[2]) <= 1e-9 else max(0.0, float(init_bases[1]))
     return b6, taxable_basis, other_basis
+
+
+def _absorb_bucket_deficits(
+    signed_buckets: np.ndarray,
+    taxable_basis: float,
+    other_basis: float,
+) -> tuple[np.ndarray, float, float]:
+    """Deduct any negative bucket balances (e.g., excess credit-card or margin debt) from positive buckets.
+
+    Order: cash -> taxable_brokerage -> other_investments -> tax_deferred -> eu_pension -> tax_free.
+    Reduces taxable/other cost basis pro-rata and preserves underwater basis (`basis > market_value`).
+    """
+    arr = np.asarray(signed_buckets, dtype=np.float64)
+    if arr.shape != (6,):
+        raise ValueError(f"Expected 6 drawdown buckets, got shape {arr.shape}.")
+    rem = float(np.sum(np.maximum(0.0, -arr)))
+    b = np.maximum(0.0, arr).copy()
+    tb = 0.0 if float(b[1]) <= 1e-9 else max(0.0, float(taxable_basis))
+    ob = 0.0 if float(b[2]) <= 1e-9 else max(0.0, float(other_basis))
+    if rem <= 1e-9:
+        return b, tb, ob
+
+    for idx in (0, 1, 2, 3, 4, 5):
+        if rem <= 1e-9:
+            break
+        bal = float(b[idx])
+        if bal <= 0.0:
+            continue
+        take = min(bal, rem)
+        new_bal = max(0.0, bal - take)
+        b[idx] = new_bal
+        if idx == 1:
+            tb = 0.0 if new_bal <= 1e-9 else max(0.0, tb * (new_bal / bal))
+        elif idx == 2:
+            ob = 0.0 if new_bal <= 1e-9 else max(0.0, ob * (new_bal / bal))
+        rem -= take
+
+    return b, tb, ob
 
 
 def _compute_initial_drawdown_buckets(
@@ -236,10 +274,12 @@ def _compute_initial_drawdown_buckets(
     tax_free = 0.0
 
     other_investment_types = {AccountType.BOND, AccountType.PRIVATE_NOTE, AccountType.OTHER}
+    has_primary_nw_account = False
 
     for acc in accounts:
         if not acc.get("include_in_net_worth") or not acc.get("is_dedup_primary"):
             continue
+        has_primary_nw_account = True
         parsed_type = parse_account_type(acc.get("account_type"), strict=False)
         parsed_bucket = parse_tax_bucket(
             acc.get("tax_bucket"),
@@ -273,41 +313,37 @@ def _compute_initial_drawdown_buckets(
         elif parsed_type.value in CREDIT_CARD_TYPES:
             cash -= abs(bal_usd)
 
-    raw_buckets = np.array(
-        [
-            max(0.0, cash),
-            max(0.0, taxable),
-            max(0.0, other_inv),
-            max(0.0, tax_def),
-            max(0.0, eu_pen),
-            max(0.0, tax_free),
-        ],
-        dtype=np.float64,
-    )
-
-    if raw_buckets.sum() <= 0.0:
+    if has_primary_nw_account:
+        signed_buckets = np.array(
+            [cash, taxable, other_inv, tax_def, eu_pen, tax_free],
+            dtype=np.float64,
+        )
+        raw_buckets, taxable_basis, other_basis = _absorb_bucket_deficits(
+            signed_buckets, taxable_basis, other_basis
+        )
+    else:
         buckets_now = nw.get("tax_buckets_usd") or {}
-        raw_buckets = np.array(
+        signed_buckets = np.array(
             [
-                max(0.0, float((nw.get("totals") or {}).get("cash_usd", 0.0))),
-                max(0.0, float(buckets_now.get("taxable", 0.0))),
+                float((nw.get("totals") or {}).get("cash_usd", 0.0)),
+                float(buckets_now.get("taxable", 0.0)),
                 0.0,
-                max(0.0, float(buckets_now.get("tax_deferred", 0.0))),
-                max(0.0, float(buckets_now.get("eu_pension", 0.0))),
-                max(0.0, float(buckets_now.get("tax_free", 0.0))),
+                float(buckets_now.get("tax_deferred", 0.0)),
+                float(buckets_now.get("eu_pension", 0.0)),
+                float(buckets_now.get("tax_free", 0.0)),
             ],
             dtype=np.float64,
         )
         investable_fallback_usd = float((nw.get("totals") or {}).get("brokers_usd", 0.0)) + float(
             (nw.get("totals") or {}).get("retirement_usd", 0.0)
         )
-        if raw_buckets.sum() <= 0.0 and investable_fallback_usd > 0.0:
-            raw_buckets[1] = investable_fallback_usd
-        taxable_basis = raw_buckets[1] * DEFAULT_MISSING_BASIS_RATIO
-        other_basis = raw_buckets[2]
-    else:
-        taxable_basis = min(float(raw_buckets[1]), max(0.0, taxable_basis))
-        other_basis = min(float(raw_buckets[2]), max(0.0, other_basis))
+        if not np.any(np.abs(signed_buckets[1:]) > 1e-9) and abs(investable_fallback_usd) > 1e-9:
+            signed_buckets[1] = investable_fallback_usd
+        taxable_basis = max(0.0, float(signed_buckets[1])) * DEFAULT_MISSING_BASIS_RATIO
+        other_basis = max(0.0, float(signed_buckets[2]))
+        raw_buckets, taxable_basis, other_basis = _absorb_bucket_deficits(
+            signed_buckets, taxable_basis, other_basis
+        )
 
     return raw_buckets, taxable_basis, other_basis
 
@@ -1454,8 +1490,8 @@ def simulate_retirement_drawdown(
         ],
         dtype=np.float64,
     )
-    init_taxable_basis = min(float(init_buckets[1]), raw_taxable_basis)
-    init_other_basis = min(float(init_buckets[2]), raw_other_basis)
+    init_taxable_basis = 0.0 if float(init_buckets[1]) <= 1e-9 else max(0.0, raw_taxable_basis)
+    init_other_basis = 0.0 if float(init_buckets[2]) <= 1e-9 else max(0.0, raw_other_basis)
     init_bases = (init_taxable_basis, init_other_basis)
     starting_portfolio_at_ret = float(init_buckets.sum())
     init_taxable_gain_ratio = (

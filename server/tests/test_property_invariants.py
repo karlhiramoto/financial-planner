@@ -1258,3 +1258,62 @@ def test_project_stabilized_rental_cashflows_parameter_monotonicity(
         for a_v, b_v in zip(cf_pm, cf_lo, strict=True):
             assert math.isclose(a_v, b_v, abs_tol=1e-6)
 
+
+@BASE_SETTINGS
+@given(
+    cash=st.floats(min_value=-500_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+    taxable=st.floats(min_value=-200_000.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
+    taxable_basis_ratio=st.floats(min_value=-0.5, max_value=2.0, allow_nan=False, allow_infinity=False),
+    other_inv=st.floats(min_value=-100_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+    other_basis_ratio=st.floats(min_value=-0.5, max_value=2.0, allow_nan=False, allow_infinity=False),
+    tax_def=st.floats(min_value=-100_000.0, max_value=1_000_000.0, allow_nan=False, allow_infinity=False),
+    eu_pen=st.floats(min_value=-100_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+    tax_free=st.floats(min_value=-100_000.0, max_value=500_000.0, allow_nan=False, allow_infinity=False),
+)
+def test_absorb_bucket_deficits_conserves_net_worth_and_basis_ratios(
+    cash: float,
+    taxable: float,
+    taxable_basis_ratio: float,
+    other_inv: float,
+    other_basis_ratio: float,
+    tax_def: float,
+    eu_pen: float,
+    tax_free: float,
+) -> None:
+    """Negative bucket deficits cascade in liquidity order, conserve net liquid/investable worth, and preserve underwater basis."""
+    import numpy as np
+
+    from financial_planner.engines.drawdown import _absorb_bucket_deficits
+
+    raw = np.array([cash, taxable, other_inv, tax_def, eu_pen, tax_free], dtype=np.float64)
+    pos_raw = np.maximum(0.0, raw)
+    tb0 = float(pos_raw[1]) * taxable_basis_ratio
+    ob0 = float(pos_raw[2]) * other_basis_ratio
+
+    out, tb1, ob1 = _absorb_bucket_deficits(raw, tb0, ob0)
+    assert out.shape == (6,)
+    assert np.all(out >= 0.0)
+    assert tb1 >= 0.0
+    assert ob1 >= 0.0
+    if float(out[1]) <= 1e-9:
+        assert tb1 == 0.0
+    if float(out[2]) <= 1e-9:
+        assert ob1 == 0.0
+
+    expected_total = max(0.0, float(raw.sum()))
+    assert math.isclose(float(out.sum()), expected_total, rel_tol=1e-9, abs_tol=1e-6)
+
+    # Strict liquidity cascade order: no later bucket is reduced while an earlier bucket remains positive
+    for earlier_idx in range(0, 5):
+        if float(out[earlier_idx]) > 1e-6:
+            for later_idx in range(earlier_idx + 1, 6):
+                assert math.isclose(float(out[later_idx]), float(pos_raw[later_idx]), rel_tol=1e-9, abs_tol=1e-6)
+
+    # Pro-rata basis preservation (including underwater basis > market value and floored negative basis)
+    expected_tb_ratio = max(0.0, taxable_basis_ratio)
+    expected_ob_ratio = max(0.0, other_basis_ratio)
+    if float(out[1]) > 1e-3 and float(pos_raw[1]) > 1e-3:
+        assert math.isclose(tb1 / float(out[1]), expected_tb_ratio, rel_tol=1e-6, abs_tol=1e-6)
+    if float(out[2]) > 1e-3 and float(pos_raw[2]) > 1e-3:
+        assert math.isclose(ob1 / float(out[2]), expected_ob_ratio, rel_tol=1e-6, abs_tol=1e-6)
+
