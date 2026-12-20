@@ -178,17 +178,7 @@ const OverviewHistoryTooltip: React.FC<OverviewTooltipProps> = ({ active, payloa
   if (!pt) return null;
   const cov = pt.coverage;
   return (
-    <div
-      style={{
-        background: 'var(--fp-bg)',
-        color: 'var(--fp-text)',
-        border: '1px solid var(--fp-border)',
-        borderRadius: 6,
-        padding: '8px 10px',
-        fontSize: 12,
-        lineHeight: 1.45,
-      }}
-    >
+    <div className="fp-chart-tooltip">
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginBottom: 4 }}>
         <strong>{pt.date}</strong>
         <span className="fp-badge" style={{ fontSize: 10 }}>
