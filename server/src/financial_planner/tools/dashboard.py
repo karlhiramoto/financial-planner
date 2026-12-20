@@ -41,7 +41,7 @@ from ..constants import (
 from ..engines.accounts import compute_accounts_overview
 from ..engines.accumulation import simulate_working_years_plan as compute_working_years_plan
 from ..engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
-from ..engines.drawdown import simulate_retirement_drawdown as compute_retirement_drawdown
+from ..engines.drawdown import parse_drawdown_spend_inputs, simulate_retirement_drawdown as compute_retirement_drawdown
 from ..engines.net_worth import compute_net_worth_summary
 from ..engines.net_worth_history import (
     maybe_refresh_reconstructed_history,
@@ -73,7 +73,6 @@ from ..tool_args import resolve_spending_window as _resolve_spending_window
 from ..util.currency import (
     SUPPORTED_DISPLAY_CURRENCIES,
     format_fx_pair,
-    resolve_display_currency,
 )
 from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE
@@ -228,14 +227,7 @@ def register(ctx: ToolContext) -> None:
     # ── App-Only Tools (Hidden from LLM; Called Directly by MCP App UI) ───
 
     def _resolve_strict_currency(currency: str | None) -> str:
-        allowed = sorted(SUPPORTED_DISPLAY_CURRENCIES)
-        if currency is not None and not isinstance(currency, str):
-            raise ValueError(f"currency must be one of {allowed}.")
-        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
-        req_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
-        if req_ccy not in SUPPORTED_DISPLAY_CURRENCIES:
-            raise ValueError(f"Unsupported currency '{req_ccy}'. Expected one of {allowed}.")
-        return req_ccy
+        return runtime.resolve_display_currency(currency, strict=True)
 
     def _parse_allocation_filters(
         allocation_filters: dict[str, Any] | None,
@@ -521,45 +513,25 @@ def register(ctx: ToolContext) -> None:
                 min_val=19,
                 max_val=120,
             )
-            has_unified_spend = (
-                f.get("annual_spend") is not None or f.get("annual_spend_currency") is not None
+            has_legacy_spend, parsed_spend, parsed_spend_ccy, legacy_usd, legacy_eur = parse_drawdown_spend_inputs(
+                annual_spend=f.get("annual_spend"),
+                annual_spend_currency=f.get("annual_spend_currency"),
+                annual_spend_usd=f.get("annual_spend_usd"),
+                annual_spend_eur=f.get("annual_spend_eur"),
+                default_annual_spend=float(pa.annual_spend),
+                default_annual_spend_currency=pa.annual_spend_currency,
+                allow_numeric_strings=True,
             )
-            has_legacy_spend = (
-                f.get("annual_spend_usd") is not None or f.get("annual_spend_eur") is not None
-            )
-            if has_unified_spend and has_legacy_spend:
-                raise ValueError(
-                    "Pass either annual_spend/annual_spend_currency OR legacy annual_spend_usd/annual_spend_eur, not both."
-                )
             drawdown_spend_kwargs: dict[str, Any]
             if has_legacy_spend:
                 drawdown_spend_kwargs = {
-                    "annual_spend_usd": _parse_non_negative_float(
-                        f.get("annual_spend_usd"), field="annual_spend_usd", default=0.0, max_value=1e11
-                    ),
-                    "annual_spend_eur": _parse_non_negative_float(
-                        f.get("annual_spend_eur"), field="annual_spend_eur", default=0.0, max_value=1e11
-                    ),
+                    "annual_spend_usd": legacy_usd,
+                    "annual_spend_eur": legacy_eur,
                 }
             else:
-                raw_spend = f.get("annual_spend")
-                annual_spend = (
-                    _parse_non_negative_float(raw_spend, field="annual_spend", default=0.0, max_value=1e11)
-                    if raw_spend is not None
-                    else None
-                )
-                raw_spend_ccy = f.get("annual_spend_currency")
-                if raw_spend_ccy is None or (isinstance(raw_spend_ccy, str) and not raw_spend_ccy.strip()):
-                    spend_ccy = pa.annual_spend_currency
-                elif isinstance(raw_spend_ccy, str):
-                    spend_ccy = resolve_display_currency(raw_spend_ccy)  # type: ignore[assignment]
-                else:
-                    raise ValueError(
-                        f"annual_spend_currency must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}."
-                    )
                 drawdown_spend_kwargs = {
-                    "annual_spend": annual_spend,
-                    "annual_spend_currency": spend_ccy,
+                    "annual_spend": parsed_spend if f.get("annual_spend") is not None else None,
+                    "annual_spend_currency": parsed_spend_ccy,
                 }
             raw_strat = f.get("strategy")
             if raw_strat is None:

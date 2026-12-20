@@ -21,6 +21,7 @@ from ..engines.spending import (
     reset_rule_matched_transactions,
 )
 from ..tool_args import resolve_spending_window as _resolve_spending_window
+from ..util.text import CONTROL_CHAR_RE
 from . import ToolContext
 
 
@@ -36,7 +37,7 @@ def register(ctx: ToolContext) -> None:
             raise ValueError("category cannot be empty.")
         if len(clean) > 80:
             raise ValueError("category must be <= 80 characters.")
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        if CONTROL_CHAR_RE.search(clean):
             raise ValueError("category cannot contain control characters.")
         if clean.lower() == "__custom__":
             raise ValueError("category '__custom__' is reserved.")
@@ -59,6 +60,27 @@ def register(ctx: ToolContext) -> None:
             )
         return clean
 
+    def _validate_sqlite_row_id(raw_id: Any, *, err_msg: str) -> int:
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not (1 <= raw_id <= _SQLITE_MAX_INT64):
+            raise ValueError(err_msg)
+        return raw_id
+
+    def _normalize_optional_property_id(property_id: Any) -> tuple[bool, str | None]:
+        if property_id is None:
+            return False, None
+        if not isinstance(property_id, str):
+            raise ValueError("property_id must be a string or null.")
+        return True, (property_id.strip() or None)
+
+    def _reset_rule_row(target_repo: Any, row: dict[str, Any]) -> int:
+        return reset_rule_matched_transactions(
+            target_repo,
+            old_pattern=str(row["pattern"]),
+            old_category=str(row["category"]),
+            old_tx_type=row.get("tx_type"),
+            old_property_id=row.get("property_id"),
+        )
+
     @_app_tool("app_update_category_rule")
     def app_update_category_rule(
         pattern: str,
@@ -80,17 +102,10 @@ def register(ctx: ToolContext) -> None:
             raise ValueError("Category rules cannot target 'Uncategorized'. Delete or disable conflicting rules instead.")
         compile_safe_category_regex(clean_pattern)
         clean_tx_type = _validate_rule_tx_type(tx_type)
-        prop_supplied = property_id is not None
-        clean_prop_id: str | None = None
-        if prop_supplied:
-            if not isinstance(property_id, str):
-                raise ValueError("property_id must be a string or null.")
-            clean_prop_id = property_id.strip() or None
+        prop_supplied, clean_prop_id = _normalize_optional_property_id(property_id)
 
-        if rule_id is not None and (
-            isinstance(rule_id, bool) or not isinstance(rule_id, int) or not (1 <= rule_id <= _SQLITE_MAX_INT64)
-        ):
-            raise ValueError("rule_id must be a positive 64-bit integer.")
+        if rule_id is not None:
+            _validate_sqlite_row_id(rule_id, err_msg="rule_id must be a positive 64-bit integer.")
         if priority is not None and (
             isinstance(priority, bool) or not isinstance(priority, int) or not (1 <= priority <= 10000)
         ):
@@ -129,23 +144,11 @@ def register(ctx: ToolContext) -> None:
                 or int(prev.get("priority") or 100) != eff_priority
                 or not enabled
             ):
-                reset_rule_matched_transactions(
-                    target_repo,
-                    old_pattern=str(prev["pattern"]),
-                    old_category=str(prev["category"]),
-                    old_tx_type=prev.get("tx_type"),
-                    old_property_id=prev.get("property_id"),
-                )
+                _reset_rule_row(target_repo, prev)
             if prev is not None:
                 for dup in prev.get("_replaced_duplicates") or []:
                     if bool(dup.get("enabled", 1)):
-                        reset_rule_matched_transactions(
-                            target_repo,
-                            old_pattern=str(dup["pattern"]),
-                            old_category=str(dup["category"]),
-                            old_tx_type=dup.get("tx_type"),
-                            old_property_id=dup.get("property_id"),
-                        )
+                        _reset_rule_row(target_repo, dup)
             stats = apply_categorization_and_dedup(target_repo)
         return {
             "status": "saved",
@@ -156,8 +159,7 @@ def register(ctx: ToolContext) -> None:
     @_app_tool("app_delete_category_rule")
     def app_delete_category_rule(rule_id: StrictInt, recategorize: StrictBool = True) -> dict[str, Any]:
         """Delete a category rule from the UI and optionally re-evaluate non-locked matching banking rows."""
-        if isinstance(rule_id, bool) or not isinstance(rule_id, int) or not (1 <= rule_id <= _SQLITE_MAX_INT64):
-            raise ValueError("rule_id must be a positive 64-bit integer.")
+        _validate_sqlite_row_id(rule_id, err_msg="rule_id must be a positive 64-bit integer.")
         if not isinstance(recategorize, bool):
             raise ValueError("recategorize must be a boolean.")
 
@@ -169,13 +171,7 @@ def register(ctx: ToolContext) -> None:
             reset_count = 0
             recategorized_count = 0
             if recategorize and bool(deleted.get("enabled", 1)):
-                reset_count = reset_rule_matched_transactions(
-                    target_repo,
-                    old_pattern=str(deleted["pattern"]),
-                    old_category=str(deleted["category"]),
-                    old_tx_type=deleted.get("tx_type"),
-                    old_property_id=deleted.get("property_id"),
-                )
+                reset_count = _reset_rule_row(target_repo, deleted)
                 stats = apply_categorization_and_dedup(target_repo)
                 recategorized_count = stats["categorized"]
         return {
@@ -198,20 +194,14 @@ def register(ctx: ToolContext) -> None:
             raise ValueError("transaction_ids must be a non-empty list of transaction IDs.")
         if len(transaction_ids) > 500:
             raise ValueError("transaction_ids cannot exceed 500 items per call.")
-        validated_ids: list[int] = []
-        for raw_id in transaction_ids:
-            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or not (1 <= raw_id <= _SQLITE_MAX_INT64):
-                raise ValueError("Every transaction_id must be a positive 64-bit integer.")
-            validated_ids.append(raw_id)
+        validated_ids = [
+            _validate_sqlite_row_id(raw_id, err_msg="Every transaction_id must be a positive 64-bit integer.")
+            for raw_id in transaction_ids
+        ]
 
         clean_category = _validate_category_label(category)
         clean_tx_type = _validate_rule_tx_type(tx_type)
-        prop_supplied = property_id is not None
-        clean_prop_id: str | None = None
-        if prop_supplied:
-            if not isinstance(property_id, str):
-                raise ValueError("property_id must be a string or null.")
-            clean_prop_id = property_id.strip() or None
+        prop_supplied, clean_prop_id = _normalize_optional_property_id(property_id)
         if not isinstance(lock, bool):
             raise ValueError("lock must be a boolean.")
         if clean_category == "Uncategorized" and lock:

@@ -10,8 +10,6 @@ import math
 import os
 import re
 import sys
-import threading
-import time
 from collections.abc import Mapping
 from datetime import date, datetime
 from pathlib import Path
@@ -20,16 +18,17 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from .util.atomic import atomic_write_bytes
 from .util.currency import (
     DEFAULT_FX_USD_PER_CCY,
     SUPPORTED_DISPLAY_CURRENCIES,
     DisplayCurrency,
 )
+from .util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
 
 GDRIVE_FOLDER_URL_RE = re.compile(r"/folders/([a-zA-Z0-9_-]{10,})")
 GDRIVE_RAW_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
 ISO_BIRTH_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -402,24 +401,8 @@ def save_profile_with_bytes(data_dir: Path, profile: UserProfile) -> tuple[Path,
     """Persist private profile.yaml atomically inside `${PLUGIN_DATA}` and return (path, written_bytes)."""
     data_dir = ensure_private_dir(data_dir)
     path = data_dir / "profile.yaml"
-    tmp_path = data_dir / f"profile.yaml.{os.getpid()}.{threading.get_ident()}.tmp"
     dumped_bytes = yaml.safe_dump(profile.model_dump(mode="json"), sort_keys=False).encode("utf-8")
-    tmp_path.write_bytes(dumped_bytes)
-    try:
-        for attempt in range(4):
-            try:
-                tmp_path.replace(path)
-                break
-            except PermissionError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    atomic_write_bytes(path, dumped_bytes, base_delay_seconds=0.02)
     return path, dumped_bytes
 
 

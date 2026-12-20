@@ -138,6 +138,8 @@ def _top_level_public_functions(path: Path) -> set[str]:
         pytest.param("constants.py", frozenset(), id="constants-stdlib-only"),
         pytest.param("tool_args.py", frozenset({"constants"}), id="tool-args-stdlib-and-constants"),
         pytest.param("pending_auth.py", frozenset(), id="pending-auth-stdlib-only"),
+        pytest.param("_release_common.py", frozenset(), id="release-common-stdlib-only"),
+        pytest.param("util/atomic.py", frozenset(), id="util-atomic-stdlib-only"),
     ],
 )
 def test_leaf_modules_only_import_allowed_dependencies(

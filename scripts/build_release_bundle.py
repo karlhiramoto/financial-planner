@@ -27,15 +27,32 @@ import subprocess
 import sys
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, UTC
-from html.parser import HTMLParser
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-UI_BUNDLE_REL = Path("server") / "src" / "financial_planner" / "ui_dist" / "dashboard.html"
+_SERVER_SRC = str(Path(__file__).resolve().parents[1] / "server" / "src")
+if _SERVER_SRC not in sys.path:
+    sys.path.insert(0, _SERVER_SRC)
+
+from financial_planner._release_common import (  # noqa: E402
+    SEMVER_RE as SEMVER_RE,
+)
+from financial_planner._release_common import (  # noqa: E402
+    UI_BUNDLE_REL as UI_BUNDLE_REL,
+)
+from financial_planner._release_common import (  # noqa: E402
+    ZERO_LEAK_PATTERNS as ZERO_LEAK_PATTERNS,
+)
+from financial_planner._release_common import (  # noqa: E402, F401
+    CspHtmlInspector as _CspHtmlInspector,
+)
+from financial_planner._release_common import (  # noqa: E402
+    verify_dashboard_html_bytes as _verify_dashboard_html_bytes,
+)
+
 UI_BUNDLE_SOFT_LIMIT_BYTES = 2 * 1024 * 1024
 UI_BUNDLE_HARD_LIMIT_BYTES = 10 * 1024 * 1024
-SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
 FIXED_ZIP_TIMESTAMP = (2026, 1, 1, 0, 0, 0)
 
 # Strictly allowlisted runtime files/trees packaged into the release plugin zip.
@@ -99,62 +116,8 @@ FORBIDDEN_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
-ZERO_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")),
-    ("SimpleFIN live credential URL", re.compile(r"https://[^/\s:]+:[^/\s@]+@bridge\.simplefin\.org")),
-    ("OAuth/API bearer token", re.compile(r"\b(?:ya29\.[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,})\b")),
-    ("JWT token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-    ("Cloud/LLM API key", re.compile(r"\b(?:AKIA[0-9A-Z]{16}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,})\b")),
-    ("Plaid live production access token", re.compile(r"\baccess-production-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")),
-    ("Personal Gmail address", re.compile(r"[a-zA-Z0-9._%+-]+@gmail\.com")),
-    ("Live Google Sheet URL with real ID", re.compile(r"docs\.google\.com/spreadsheets/d/[A-Za-z0-9_-]{25,}")),
-    ("Live Google Drive folder/file URL with real ID", re.compile(r"drive\.google\.com/(?:drive/folders|file/d)/(?!DEMO_)[A-Za-z0-9_-]{25,}")),
-    ("Personal OS user home path", re.compile(r"(?:[A-Za-z]:[/\\]{1,2}Users[/\\]{1,2}|/Users/|/home/)(?!your-user|example|runner|user\b)[a-zA-Z0-9._-]+")),
-)
-
-
 class ReleaseBundleError(RuntimeError):
     """Raised when release packaging or validation fails."""
-
-
-class _CspHtmlInspector(HTMLParser):
-    """Strict CSP single-file HTML inspector evaluating every attribute occurrence."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.violations: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag_l = tag.lower()
-        if tag_l == "script":
-            for k, v in attrs:
-                if k.lower() in {"src", "href", "xlink:href"} and (v or "").strip():
-                    self.violations.append(f"<script {k.lower()}={(v or '').strip()!r}>")
-        elif tag_l == "link":
-            for k, v in attrs:
-                if k.lower() == "href":
-                    href = (v or "").strip()
-                    if href and not href.lower().startswith("data:"):
-                        self.violations.append(f"<link href={href!r}>")
-        elif tag_l == "base":
-            for k, v in attrs:
-                if k.lower() == "href" and (v or "").strip():
-                    self.violations.append(f"<base href={(v or '').strip()!r}>")
-        elif tag_l in {"iframe", "frame", "embed"}:
-            for k, v in attrs:
-                kl = k.lower()
-                if kl == "src" and (v or "").strip():
-                    self.violations.append(f"<{tag_l} src={(v or '').strip()!r}>")
-                elif tag_l == "iframe" and kl == "srcdoc":
-                    self.violations.append("<iframe srcdoc=...>")
-        elif tag_l == "object":
-            for k, v in attrs:
-                if k.lower() == "data" and (v or "").strip():
-                    self.violations.append(f"<object data={(v or '').strip()!r}>")
-        elif tag_l == "meta":
-            is_refresh = any(k.lower() == "http-equiv" and (v or "").strip().lower() == "refresh" for k, v in attrs)
-            if is_refresh:
-                self.violations.append("<meta http-equiv='refresh'>")
 
 
 @dataclass(frozen=True)
@@ -255,23 +218,12 @@ def verify_dashboard_html(html_path: Path) -> tuple[int, str, list[str]]:
         )
     raw = html_path.read_bytes()
     size = len(raw)
-    if size == 0:
-        raise ReleaseBundleError(f"Built UI bundle '{html_path}' is empty.")
-    if size >= UI_BUNDLE_HARD_LIMIT_BYTES:
-        raise ReleaseBundleError(
-            f"Built UI bundle '{html_path}' is {size} bytes, exceeding Antigravity's 10 MiB hard limit."
-        )
-    try:
-        text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise ReleaseBundleError(f"Built UI bundle '{html_path}' is not valid UTF-8.") from exc
-    inspector = _CspHtmlInspector()
-    inspector.feed(text)
-    inspector.close()
-    if inspector.violations:
-        raise ReleaseBundleError(
-            f"Built UI bundle failed CSP single-file check: {', '.join(inspector.violations)}"
-        )
+    _verify_dashboard_html_bytes(
+        raw,
+        label=f"Built UI bundle '{html_path}'",
+        max_bytes=UI_BUNDLE_HARD_LIMIT_BYTES,
+        error_cls=ReleaseBundleError,
+    )
     warnings: list[str] = []
     if size >= UI_BUNDLE_SOFT_LIMIT_BYTES:
         warnings.append(

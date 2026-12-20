@@ -26,9 +26,7 @@ def register(ctx: ToolContext) -> None:
     runtime = ctx.runtime
     _app_tool = ctx.app_tool
 
-    @mcp.tool()
-    def check_plugin_updates(force: StrictBool = False) -> ToolResult:
-        """Check GitHub Releases for a newer Financial Planner plugin version (24h cached unless force=True)."""
+    def _do_check_updates(*, force: bool, suppress_demo_auto_check: bool = False) -> dict[str, Any]:
         if not isinstance(force, bool):
             raise ValueError("force must be a boolean.")
         runtime.reload_live_profile_if_changed()
@@ -40,6 +38,38 @@ def register(ctx: ToolContext) -> None:
             )
         except PluginUpdateError as exc:
             raise ValueError(str(exc)) from exc
+        if suppress_demo_auto_check and runtime.demo:
+            status["should_auto_check"] = False
+        return status
+
+    def _clean_target_version(target_version: str | None) -> str | None:
+        if target_version is not None and not isinstance(target_version, str):
+            raise ValueError("target_version must be a semver string or null.")
+        return target_version.strip() if isinstance(target_version, str) and target_version.strip() else None
+
+    def _do_install_update(clean_target: str | None) -> dict[str, Any]:
+        with runtime.plugin_update_lease():
+            try:
+                result = apply_plugin_update(
+                    runtime.data_dir,
+                    auto_check_updates=runtime.live_profile.auto_check_updates,
+                    target_version=clean_target,
+                )
+            except PluginUpdateError as exc:
+                raise ValueError(str(exc)) from exc
+            if result.get("restart_required"):
+                runtime.mark_restart_required(str(result.get("new_version") or "updated"))
+
+        updated_status = get_cached_update_status(
+            runtime.data_dir,
+            auto_check_updates=runtime.live_profile.auto_check_updates,
+        )
+        return {**result, "plugin_update": updated_status}
+
+    @mcp.tool()
+    def check_plugin_updates(force: StrictBool = False) -> ToolResult:
+        """Check GitHub Releases for a newer Financial Planner plugin version (24h cached unless force=True)."""
+        status = _do_check_updates(force=force)
 
         cur = status["current_version"]
         latest = status.get("latest_version")
@@ -79,9 +109,7 @@ def register(ctx: ToolContext) -> None:
         """Download, SHA-256-verify, and install a Financial Planner plugin update (requires explicit confirmation)."""
         if not isinstance(confirm, bool):
             raise ValueError("confirm must be a boolean.")
-        if target_version is not None and not isinstance(target_version, str):
-            raise ValueError("target_version must be a semver string or null.")
-        clean_target = target_version.strip() if isinstance(target_version, str) and target_version.strip() else None
+        clean_target = _clean_target_version(target_version)
 
         runtime.reload_live_profile_if_changed()
         if runtime.demo:
@@ -103,75 +131,26 @@ def register(ctx: ToolContext) -> None:
                 structured_content={"status": "confirmation_required", **cached},
             )
 
-        with runtime.plugin_update_lease():
-            try:
-                result = apply_plugin_update(
-                    runtime.data_dir,
-                    auto_check_updates=runtime.live_profile.auto_check_updates,
-                    target_version=clean_target,
-                )
-            except PluginUpdateError as exc:
-                raise ValueError(str(exc)) from exc
-            if result.get("restart_required"):
-                runtime.mark_restart_required(str(result.get("new_version") or "updated"))
-
-        updated_status = get_cached_update_status(
-            runtime.data_dir,
-            auto_check_updates=runtime.live_profile.auto_check_updates,
-        )
-        payload = {**result, "plugin_update": updated_status}
+        payload = _do_install_update(clean_target)
         return ToolResult(
-            content=[TextContent(type="text", text=str(result.get("message") or "Plugin update completed."))],
+            content=[TextContent(type="text", text=str(payload.get("message") or "Plugin update completed."))],
             structured_content=payload,
         )
 
     @_app_tool("app_check_plugin_updates")
     def app_check_plugin_updates(force: StrictBool = False) -> dict[str, Any]:
         """App-only: check GitHub Releases for plugin updates (24h cached unless force=True)."""
-        if not isinstance(force, bool):
-            raise ValueError("force must be a boolean.")
-        runtime.reload_live_profile_if_changed()
-        try:
-            status = check_for_updates(
-                runtime.data_dir,
-                auto_check_updates=runtime.live_profile.auto_check_updates,
-                force=force,
-            )
-        except PluginUpdateError as exc:
-            raise ValueError(str(exc)) from exc
-        if runtime.demo:
-            status["should_auto_check"] = False
+        status = _do_check_updates(force=force, suppress_demo_auto_check=True)
         return {"status": "ok", "plugin_update": status}
 
     @_app_tool("app_install_plugin_update")
     def app_install_plugin_update(target_version: str | None = None) -> dict[str, Any]:
         """App-only: download, SHA-256-verify, and apply a plugin update from the Connections UI."""
-        if target_version is not None and not isinstance(target_version, str):
-            raise ValueError("target_version must be a semver string or null.")
-        clean_target = target_version.strip() if isinstance(target_version, str) and target_version.strip() else None
-
+        clean_target = _clean_target_version(target_version)
         runtime.reload_live_profile_if_changed()
         if runtime.demo:
             raise ValueError(
                 "Cannot install plugin updates while in isolated Demo Mode. "
                 "Switch to Live Mode first."
             )
-        with runtime.plugin_update_lease():
-            try:
-                result = apply_plugin_update(
-                    runtime.data_dir,
-                    auto_check_updates=runtime.live_profile.auto_check_updates,
-                    target_version=clean_target,
-                )
-            except PluginUpdateError as exc:
-                raise ValueError(str(exc)) from exc
-            if result.get("restart_required"):
-                runtime.mark_restart_required(str(result.get("new_version") or "updated"))
-
-        updated_status = get_cached_update_status(
-            runtime.data_dir,
-            auto_check_updates=runtime.live_profile.auto_check_updates,
-        )
-        if runtime.demo:
-            updated_status["should_auto_check"] = False
-        return {**result, "plugin_update": updated_status}
+        return _do_install_update(clean_target)

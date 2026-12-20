@@ -30,7 +30,6 @@ from ..profile import resolve_expected_ip_countries
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from ..util.currency import (
-    SUPPORTED_DISPLAY_CURRENCIES,
     DisplayCurrency,
     resolve_display_currency,
 )
@@ -199,10 +198,7 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Return per-broker, per-retirement (with holdings), and per-bank cash/debt accounts reconciling with Net Worth."""
         runtime.reload_live_profile_if_changed()
-        if currency is not None and not isinstance(currency, str):
-            raise ValueError(f"currency must be one of {sorted(SUPPORTED_DISPLAY_CURRENCIES)}.")
-        clean_ccy = currency.strip().upper() if isinstance(currency, str) else ""
-        active_ccy = clean_ccy or (runtime.profile.base_currency or "USD").strip().upper()
+        active_ccy = runtime.resolve_display_currency(currency, strict=True)
         if holdings_limit_per_account is not None:
             if (
                 isinstance(holdings_limit_per_account, bool)

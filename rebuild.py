@@ -41,17 +41,47 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+_SERVER_SRC = str(Path(__file__).resolve().parent / "server" / "src")
+if _SERVER_SRC not in sys.path:
+    sys.path.insert(0, _SERVER_SRC)
+
+from financial_planner._release_common import (  # noqa: E402
+    ALLOWED_DOWNLOAD_HOSTS as RELEASE_DOWNLOAD_HOSTS,
+)
+from financial_planner._release_common import (  # noqa: E402
+    CONTROL_OR_WS_RE as RELEASE_URL_CONTROL_RE,
+)
+from financial_planner._release_common import (  # noqa: E402
+    GITHUB_REPO_NAME as GITHUB_REPO_NAME,
+)
+from financial_planner._release_common import (  # noqa: E402
+    GITHUB_REPO_OWNER as GITHUB_REPO_OWNER,
+)
+from financial_planner._release_common import (  # noqa: E402
+    SHA256_LINE_RE as SHA256_LINE_RE,
+)
+from financial_planner._release_common import (  # noqa: E402
+    CspHtmlInspector as _BundleCspHtmlParser,
+)
+from financial_planner._release_common import (  # noqa: E402
+    parse_semver as _parse_semver,
+)
+from financial_planner._release_common import (  # noqa: E402
+    parse_sha256sums as _parse_sha256sums,
+)
+from financial_planner._release_common import (  # noqa: E402
+    verify_dashboard_html_bytes as _verify_dashboard_html_bytes,
+)
+from financial_planner.util.atomic import atomic_write_bytes as _atomic_write_bytes  # noqa: E402
 
 if TYPE_CHECKING:
     CommandRunner = Callable[
@@ -855,56 +885,6 @@ def build_ui_bundle(
         raise RebuildError(f"`npm run build` failed in ui/ with exit code {res.returncode}.")
 
 
-class _BundleCspHtmlParser(HTMLParser):
-    """HTMLParser inspector that checks every attribute occurrence (first-attribute-wins safe)."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.violations: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag_lower = tag.lower()
-        if tag_lower == "script":
-            for k, v in attrs:
-                if k.lower() in {"src", "href", "xlink:href"} and (v or "").strip():
-                    self.violations.append(
-                        f"Found non-inlined <script {k.lower()}={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
-                    )
-        elif tag_lower == "link":
-            for k, v in attrs:
-                if k.lower() == "href":
-                    href = (v or "").strip()
-                    if href and not href.lower().startswith("data:"):
-                        self.violations.append(
-                            f"Found non-inlined <link href={href!r}> tag (violates Antigravity single-file CSP)."
-                        )
-        elif tag_lower == "base":
-            for k, v in attrs:
-                if k.lower() == "href" and (v or "").strip():
-                    self.violations.append(
-                        f"Found <base href={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
-                    )
-        elif tag_lower in {"iframe", "frame", "embed"}:
-            for k, v in attrs:
-                kl = k.lower()
-                if kl == "src" and (v or "").strip():
-                    self.violations.append(
-                        f"Found <{tag_lower} src={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
-                    )
-                elif tag_lower == "iframe" and kl == "srcdoc":
-                    self.violations.append("Found <iframe srcdoc=...> tag (violates Antigravity single-file CSP).")
-        elif tag_lower == "object":
-            for k, v in attrs:
-                if k.lower() == "data" and (v or "").strip():
-                    self.violations.append(
-                        f"Found <object data={(v or '').strip()!r}> tag (violates Antigravity single-file CSP)."
-                    )
-        elif tag_lower == "meta":
-            is_refresh = any(k.lower() == "http-equiv" and (v or "").strip().lower() == "refresh" for k, v in attrs)
-            if is_refresh:
-                self.violations.append("Found <meta http-equiv='refresh'> redirect tag.")
-
-
 def verify_ui_bundle(repo_root: Path) -> BundleCheckResult:
     """Verify the built single-file dashboard.html exists, fits Antigravity limits, and obeys CSP."""
     bundle_path = repo_root / UI_BUNDLE_REL
@@ -939,7 +919,9 @@ def verify_ui_bundle(repo_root: Path) -> BundleCheckResult:
     parser = _BundleCspHtmlParser()
     parser.feed(html)
     parser.close()
-    csp_violations = tuple(parser.violations)
+    csp_violations = tuple(
+        f"Found disallowed {v} tag (violates Antigravity single-file CSP)." for v in parser.violations
+    )
     errors.extend(csp_violations)
 
     return BundleCheckResult(
@@ -1367,20 +1349,8 @@ def check_plugin_registration(
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        rendered = json.dumps(payload, indent=2) + "\n"
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(rendered)
-            os.replace(tmp_path, path)
-        except BaseException:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        rendered = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(path, rendered)
     except OSError as exc:
         raise RebuildError(f"Failed to write '{path}': {exc}") from exc
 
@@ -1651,16 +1621,6 @@ def run_e2e_tests(
         )
 
 
-GITHUB_REPO_OWNER = "karlhiramoto"
-GITHUB_REPO_NAME = "financial-planner"
-RELEASE_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
-    {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
-)
-SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
-RELEASE_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
-RELEASE_URL_CONTROL_RE = re.compile(r"[\x00-\x20\x7f\\]")
-
-
 class _PinnedReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self,
@@ -1743,12 +1703,12 @@ def fetch_prebuilt_ui_bundle(
     """Download SHA-256-verified, CSP-checked prebuilt dashboard-vX.Y.Z.html from GitHub Releases."""
     manifest = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
     version_raw = str(manifest.get("version") or "").strip()
-    ver_match = RELEASE_SEMVER_RE.match(version_raw)
-    if not ver_match:
+    parsed_ver = _parse_semver(version_raw)
+    if parsed_ver is None:
         raise RebuildError(
             f"plugin.json version {version_raw!r} is not valid semver (MAJOR.MINOR.PATCH) for --fetch-ui."
         )
-    tag = f"v{ver_match.group(1)}"
+    tag = f"v{parsed_ver[0]}.{parsed_ver[1]}.{parsed_ver[2]}"
     asset_name = f"dashboard-{tag}.html"
     base_url = f"https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/download/{tag}"
     sums_url = f"{base_url}/SHA256SUMS.txt"
@@ -1766,20 +1726,8 @@ def fetch_prebuilt_ui_bundle(
     except UnicodeDecodeError as exc:
         raise RebuildError(f"SHA256SUMS.txt for {tag} is not valid UTF-8.") from exc
 
-    expected_sha: str | None = None
-    for raw_line in sums_text.splitlines():
-        m = SHA256_LINE_RE.match(raw_line.strip())
-        if not m:
-            continue
-        raw_name = m.group(2).strip()
-        if raw_name.startswith("./"):
-            raw_name = raw_name[2:]
-        if raw_name != asset_name:
-            continue
-        digest = m.group(1).lower()
-        if expected_sha is not None and expected_sha != digest:
-            raise RebuildError(f"SHA256SUMS.txt for {tag} contains conflicting checksums for '{asset_name}'.")
-        expected_sha = digest
+    sums_map = _parse_sha256sums(sums_text, error_cls=RebuildError)
+    expected_sha = sums_map.get(asset_name)
     if not expected_sha:
         raise RebuildError(f"SHA256SUMS.txt for {tag} does not list '{asset_name}'.")
 
@@ -1793,36 +1741,13 @@ def fetch_prebuilt_ui_bundle(
         )
 
     # Verify UTF-8 + single-file CSP BEFORE writing/replacing target on disk.
-    try:
-        html_text = html_bytes.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise RebuildError(f"Downloaded '{asset_name}' is not valid UTF-8.") from exc
-    csp_parser = _BundleCspHtmlParser()
-    csp_parser.feed(html_text)
-    csp_parser.close()
-    if csp_parser.violations:
-        raise RebuildError(
-            f"Downloaded '{asset_name}' failed CSP single-file check: {'; '.join(csp_parser.violations)}"
-        )
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_bytes(html_bytes)
-    try:
-        for attempt in range(4):
-            try:
-                tmp.replace(target)
-                break
-            except PermissionError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    _verify_dashboard_html_bytes(
+        html_bytes,
+        label=f"Downloaded '{asset_name}'",
+        max_bytes=UI_BUNDLE_HARD_LIMIT_BYTES,
+        error_cls=RebuildError,
+    )
+    _atomic_write_bytes(target, html_bytes)
     return target
 
 
