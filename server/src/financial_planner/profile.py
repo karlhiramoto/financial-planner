@@ -141,10 +141,16 @@ def _migrate_legacy_planning_spend(
     existing_ccy = str(raw_existing_ccy).strip().upper() if isinstance(raw_existing_ccy, str) else ""
     if existing_ccy in SUPPORTED_DISPLAY_CURRENCIES:
         clean_target = existing_ccy
+    elif usd_val == 0.0 and eur_val > 0.0:
+        # Preserve single-sided EUR spend exactly so FX stress and real EUR obligations stay intact.
+        clean_target = "EUR"
+    elif eur_val == 0.0 and usd_val > 0.0:
+        # Preserve single-sided USD spend exactly regardless of base_currency.
+        clean_target = "USD"
     else:
         clean_target = (str(target_currency or "").strip().upper()) if target_currency else ""
         if clean_target not in SUPPORTED_DISPLAY_CURRENCIES:
-            clean_target = "EUR" if (usd_val == 0.0 and eur_val > 0.0) else "USD"
+            clean_target = "USD"
     fx_eur_usd = _valid_pos_rate(rates.get("EUR"), DEFAULT_FX_USD_PER_CCY["EUR"])
     fx_target_usd = _valid_pos_rate(rates.get(clean_target), DEFAULT_FX_USD_PER_CCY.get(clean_target, 1.0))
     if usd_val == 0.0 and eur_val > 0.0 and clean_target == "EUR":

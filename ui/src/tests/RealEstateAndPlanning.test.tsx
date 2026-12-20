@@ -1435,5 +1435,23 @@ describe('PlanningTab', () => {
         }),
       );
     });
+
+    // When spend_fx_currency is USD, subtitle clarifies that EUR/USD is the non-USD flow stress rate
+    const usdSpendDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      summary: { ...SAMPLE_DRAWDOWN.summary, spend_fx_currency: 'USD' },
+    };
+    const { unmount } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={usdSpendDrawdown}
+        currency="JPY"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown', annual_spend_currency: 'USD' }}
+        bridge={makeBridge()}
+        onRecalculate={vi.fn(async () => {})}
+      />,
+    );
+    expect(screen.getByText(/EUR\/USD non-USD flow stress/i)).toBeInTheDocument();
+    unmount();
   });
 });

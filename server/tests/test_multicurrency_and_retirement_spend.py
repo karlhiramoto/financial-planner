@@ -497,3 +497,193 @@ def test_adversarial_drawdown_profile_fx_as_of_and_analyst_historical_fx(tmp_pat
     bm = next(b for b in perf_usd["benchmarks"] if b["symbol"] == "EUR_FLAT")
     assert bm["total_return_pct"] == pytest.approx(20.0, abs=0.2)
 
+
+async def test_pr153_review_regressions_fx_warnings_legacy_eur_currency_only_and_usdjpy_exception(
+    tmp_path: Path,
+) -> None:
+    """Regressions for all PR #153 review comments."""
+    # 1. Uncached GBP/CHF/JPY balances emit fallback FX warnings in convert_to_usd & net_worth,
+    #    and _fx_rate_between returns None so cross-currency transfers aren't paired on fallback rates.
+    repo_warn = LedgerRepository(tmp_path / "fx_warn.db")
+    repo_warn.upsert_institution({"id": "uk_bank", "name": "UK Bank", "connector_type": "manual", "country_group": "EU"})
+    repo_warn.upsert_account(
+        {
+            "id": "uk_chk",
+            "institution_id": "uk_bank",
+            "name": "UK Checking",
+            "account_type": "checking",
+            "tax_bucket": "cash",
+            "currency": "GBP",
+            "balance_local": 1000.0,
+        }
+    )
+    usd_val, warn = repo_warn.convert_to_usd(1000.0, "GBP")
+    assert usd_val == pytest.approx(1000.0 * DEFAULT_FX_USD_PER_CCY["GBP"])
+    assert warn is not None and "GBP/USD" in warn and "fallback" in warn.lower()
+
+    nw_warn = compute_net_worth_summary(repo_warn, currency="USD", persist_snapshot=False)
+    assert any("GBP/USD" in w and "fallback" in w.lower() for w in nw_warn["fx_warnings"])
+    # Viewing in GBP with an uncached GBP account must deduplicate to a single GBP/USD fallback warning
+    nw_warn_gbp = compute_net_worth_summary(repo_warn, currency="GBP", persist_snapshot=False)
+    gbp_warns = [w for w in nw_warn_gbp["fx_warnings"] if "GBP/USD" in w]
+    assert len(gbp_warns) == 1
+
+    # Uncached EUR rental property in get_real_estate_summary must deduplicate to a single EUR/USD fallback warning
+    repo_warn.upsert_property(
+        {
+            "id": "eu_flat",
+            "name": "Uncached EUR Flat",
+            "property_role": "managed_rental",
+            "country": "ES",
+            "currency": "EUR",
+            "estimated_value": 200000.0,
+            "monthly_rent_target": 1200.0,
+        }
+    )
+    re_warn = get_real_estate_summary(repo_warn, currency="USD")
+    assert len([w for w in re_warn["warnings"] if "EUR/USD" in w]) == 1
+
+    from financial_planner.engines.spending import _fx_rate_between
+
+    assert (
+        _fx_rate_between(
+            "GBP",
+            "USD",
+            "2026-06-15",
+            fx_dates=[],
+            fx_vals=[],
+            fallback_eur_usd=1.10,
+            repo=repo_warn,
+        )
+        is None
+    )
+    # Once GBP/USD is cached, _fx_rate_between returns GBP per 1 USD (1 / 1.28)
+    repo_warn.upsert_fx_rate("2026-06-15", "GBP", "USD", 1.28, "test")
+    cached_rate = _fx_rate_between(
+        "GBP",
+        "USD",
+        "2026-06-15",
+        fx_dates=[],
+        fx_vals=[],
+        fallback_eur_usd=1.10,
+        repo=repo_warn,
+    )
+    assert cached_rate == pytest.approx(1.0 / 1.28, rel=1e-6)
+
+    # 2. Legacy single-sided EUR under base_currency="USD" AND single-sided USD under base_currency="EUR"
+    #    both preserve their exact currency & amount
+    legacy_eur_under_usd = yaml.safe_dump(
+        {
+            "base_currency": "USD",
+            "planning_assumptions": {
+                "annual_spend_usd": 0.0,
+                "annual_spend_eur": 42000.0,
+            },
+        }
+    ).encode("utf-8")
+    p_es_retire = parse_profile_bytes(legacy_eur_under_usd)
+    assert p_es_retire.base_currency == "USD"
+    assert p_es_retire.planning_assumptions.annual_spend == pytest.approx(42000.0)
+    assert p_es_retire.planning_assumptions.annual_spend_currency == "EUR"
+
+    legacy_usd_under_eur = yaml.safe_dump(
+        {
+            "base_currency": "EUR",
+            "planning_assumptions": {
+                "annual_spend_usd": 65000.0,
+                "annual_spend_eur": 0.0,
+            },
+        }
+    ).encode("utf-8")
+    p_us_under_eur = parse_profile_bytes(legacy_usd_under_eur)
+    assert p_us_under_eur.base_currency == "EUR"
+    assert p_us_under_eur.planning_assumptions.annual_spend == pytest.approx(65000.0)
+    assert p_us_under_eur.planning_assumptions.annual_spend_currency == "USD"
+
+    repo_demo = LedgerRepository(tmp_path / "demo_pr153.db")
+    seed_demo_data(repo_demo)
+    dd_no_stress = simulate_retirement_drawdown(repo_demo, p_es_retire, runs=100, seed=42, fx_stress_pct=0.0)
+    dd_stressed = simulate_retirement_drawdown(repo_demo, p_es_retire, runs=100, seed=42, fx_stress_pct=20.0)
+    assert dd_stressed["inputs"]["total_annual_spend_usd"] == pytest.approx(
+        dd_no_stress["inputs"]["total_annual_spend_usd"] * 1.20, rel=1e-3
+    )
+
+    # 3. Passing annual_spend_currency without annual_spend converts profile spend instead of reusing raw magnitude
+    usd_profile = UserProfile(
+        base_currency="USD",
+        secondary_currency="EUR",
+        planning_assumptions=PlanningAssumptions(annual_spend=90000.0, annual_spend_currency="USD"),
+    )
+    dd_jpy_ccy_only = simulate_retirement_drawdown(
+        repo_demo, usd_profile, annual_spend_currency="JPY", runs=100, seed=42, fx_stress_pct=0.0
+    )
+    assert dd_jpy_ccy_only["inputs"]["annual_spend_currency"] == "JPY"
+    assert dd_jpy_ccy_only["inputs"]["annual_spend"] == pytest.approx(
+        round(90000.0 / DEMO_FX_USD_PER_JPY), abs=5.0
+    )
+    assert dd_jpy_ccy_only["inputs"]["total_annual_spend_usd"] == pytest.approx(90000.0, abs=10.0)
+
+    # Currency-only override from uncached GBP profile spend to USD warns about fallback GBP/USD rate
+    repo_uncached_gbp = LedgerRepository(tmp_path / "uncached_gbp_dd.db")
+    gbp_profile = UserProfile(
+        base_currency="GBP",
+        secondary_currency="USD",
+        planning_assumptions=PlanningAssumptions(annual_spend=60000.0, annual_spend_currency="GBP"),
+    )
+    dd_gbp_to_usd = simulate_retirement_drawdown(
+        repo_uncached_gbp, gbp_profile, annual_spend_currency="USD", runs=100, seed=42
+    )
+    assert dd_gbp_to_usd["inputs"]["annual_spend_currency"] == "USD"
+    assert dd_gbp_to_usd["inputs"]["annual_spend"] == pytest.approx(
+        60000.0 * DEFAULT_FX_USD_PER_CCY["GBP"], abs=1.0
+    )
+    assert any("GBP/USD" in w and "fallback" in w.lower() for w in dd_gbp_to_usd["warnings"])
+
+    # Also verify via app_get_dashboard_state(tab="planning", filters={"annual_spend_currency": "JPY"})
+    mcp, _rt = create_server(data_dir=tmp_path / "mcp_ccy_only", demo=True, secret_store=MemorySecretStore())
+    st_ccy_only = (
+        await mcp.call_tool(
+            "app_get_dashboard_state",
+            {
+                "tab": "planning",
+                "currency": "JPY",
+                "filters": {"mode": "drawdown", "annual_spend_currency": "JPY", "runs": 100},
+            },
+        )
+    ).structured_content
+    assert st_ccy_only["drawdown"]["inputs"]["annual_spend_currency"] == "JPY"
+    assert st_ccy_only["drawdown"]["inputs"]["annual_spend"] > 5_000_000.0
+
+    # 4. USDJPY=X exception falls through cleanly to JPYUSD=X for both spot sync and historical sync
+    repo_jpy_exc = LedgerRepository(tmp_path / "jpy_exc.db")
+    inst = {"id": "market_data_global", "name": "Market Data", "connector_type": "market_data", "country_group": "GLOBAL"}
+
+    def raising_spot(sym: str) -> float | None:
+        if sym == "USDJPY=X":
+            raise RuntimeError("Yahoo throttled USDJPY=X")
+        if sym == "JPYUSD=X":
+            return 0.0066
+        return None
+
+    def raising_hist(sym: str, _start: str) -> list[tuple[str, float]]:
+        if sym == "USDJPY=X":
+            raise RuntimeError("Yahoo throttled USDJPY=X history")
+        if sym == "JPYUSD=X":
+            return [("2025-01-31", 0.0065), ("2026-01-31", 0.0066)]
+        return []
+
+    md_exc = MarketDataConnector(
+        price_fetcher=raising_spot,
+        fx_history_fetcher=raising_hist,
+        benchmark_fetcher=lambda _s: [],
+    )
+    sync_res = await md_exc.sync(inst, repo_jpy_exc)
+    assert sync_res.status == "ok"
+    assert repo_jpy_exc.get_latest_fx_rate("JPY", "USD")[0] == pytest.approx(0.0066, rel=1e-6)
+
+    hist_res = await md_exc.sync_historical_prices(repo_jpy_exc, start_date="2025-01-01", include_benchmarks=False)
+    assert hist_res["fx_points_added"] >= 2
+    jpy_hist = repo_jpy_exc.list_fx_rates_to_usd("JPY")
+    assert any(r["as_of_date"] == "2025-01-31" and r["rate"] == pytest.approx(0.0065) for r in jpy_hist)
+
+

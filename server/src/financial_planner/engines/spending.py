@@ -1248,7 +1248,7 @@ def _fx_rate_between(
     if s == "EUR" and d == "USD":
         return (1.0 / eur_usd) if eur_usd > 0 else None
     rate, as_of = repo.get_latest_fx_rate(d, s)
-    if as_of == "missing" or rate <= 0.0:
+    if as_of in {"missing", "fallback"} or rate <= 0.0:
         return None
     return rate
 

@@ -1160,6 +1160,10 @@ def get_real_estate_summary(
         msg = f"No cached EUR/USD FX rates found; using fallback rate ({fallback_display:.2f}) until GLOBAL market sync runs."
         warnings.append(msg)
         seen_warnings.add(msg)
+        seen_warnings.add(
+            f"No cached EUR/USD FX rates found; using fallback rate ({format_fx_pair('EUR', fallback_display)}) "
+            "until GLOBAL market sync runs."
+        )
     if display_currency not in {"USD", "EUR"} and fx_as_of_by_ccy.get(display_currency) == "fallback":
         disp_msg = (
             f"No cached {display_currency}/USD FX rates found; using fallback rate "

@@ -1500,4 +1500,40 @@ describe('AccountsTab', () => {
     expect(pill('Brokers')).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText(/No accounts or holdings match/i)).toBeInTheDocument();
   });
+
+  it('suppresses negative zero for tiny negative JPY native amounts (-0.4 -> ¥0)', () => {
+    const jpyOverview: AccountsOverviewReport = {
+      ...SAMPLE_OVERVIEW,
+      bank_institutions: [
+        {
+          ...SAMPLE_OVERVIEW.bank_institutions[0],
+          currencies: { JPY: -0.4 },
+          accounts: [
+            {
+              ...SAMPLE_OVERVIEW.bank_institutions[0].accounts[0],
+              id: 'demo_jpy_zero',
+              effective_name: 'Demo JPY Checking',
+              currency: 'JPY',
+              cash_balance_local: -0.4,
+              cash_balance_usd: -0.002,
+              cash_balance_eur: -0.002,
+              total_value_usd: -0.002,
+              total_value_eur: -0.002,
+            },
+          ],
+        },
+      ],
+    };
+    const { container } = render(
+      <AccountsTab
+        overview={jpyOverview}
+        currency="USD"
+        bridge={makeBridge()}
+        onUpdateAccount={vi.fn(async () => {})}
+        onOpenConnections={vi.fn()}
+      />,
+    );
+    expect(container.textContent).not.toContain('-¥0');
+    expect(container.textContent).toContain('¥0');
+  });
 });

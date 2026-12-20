@@ -494,7 +494,7 @@ planning_assumptions:
   current_age: 42
   retirement_age: 55
   life_expectancy: 92
-  annual_spend: 90000                 # single annual retirement spend amount (legacy annual_spend_usd + annual_spend_eur auto-migrate into base_currency on load)
+  annual_spend: 90000                 # single annual retirement spend amount (single-sided legacy annual_spend_usd/eur preserves exact currency; dual-sided auto-combines into base_currency)
   annual_spend_currency: USD          # USD | EUR | GBP | CHF | JPY
   expected_equity_return_real: 0.055
   expected_bond_return_real: 0.018

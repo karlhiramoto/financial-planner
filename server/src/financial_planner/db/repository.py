@@ -18,6 +18,7 @@ from ..util.currency import (
     DEFAULT_FX_USD_PER_CCY,
     DEFAULT_FX_USD_PER_EUR,
     DISPLAY_CURRENCY_ORDER,
+    format_fx_pair,
 )
 from ..util.dates import ISO_DATE_RE
 from ..util.text import CONTROL_CHAR_RE as _CONTROL_CHAR_RE
@@ -3495,6 +3496,12 @@ class LedgerRepository:
         rate, as_of = self.get_latest_fx_rate(ccy, "USD")
         if as_of == "missing":
             return amount_local, f"Missing FX rate for {ccy}/USD; temporarily valued at 1:1 until FX is synced."
+        if as_of == "fallback":
+            return (
+                amount_local * rate,
+                f"No cached {ccy}/USD FX rates found; using fallback rate ({format_fx_pair(ccy, rate)}) "
+                "until GLOBAL market sync runs.",
+            )
         return amount_local * rate, None
 
     def list_fx_rates(self, base_currency: str = "EUR", quote_currency: str = "USD") -> list[dict[str, Any]]:

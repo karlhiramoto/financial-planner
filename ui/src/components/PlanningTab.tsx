@@ -1080,26 +1080,30 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
 
                 <div className="fp-card">
                   <div className="fp-card-title">Stressed FX & Payoffs</div>
-                  <div className="fp-kpi-value">
-                    {(() => {
-                      const spendCcy = isCurrencyCode(ddSummary.spend_fx_currency)
-                        ? ddSummary.spend_fx_currency
-                        : 'EUR';
-                      if (
-                        spendCcy !== 'USD' &&
-                        typeof ddSummary.spend_fx_usd_stressed === 'number' &&
-                        Number.isFinite(ddSummary.spend_fx_usd_stressed) &&
-                        ddSummary.spend_fx_usd_stressed > 0
-                      ) {
-                        return formatFxPairLabel(spendCcy, { [spendCcy]: ddSummary.spend_fx_usd_stressed });
-                      }
-                      return formatFxPairLabel('EUR', ddSummary.fx_usd_per_eur_stressed);
-                    })()}
-                  </div>
-                  <div className="fp-kpi-sub">
-                    {ddSummary.mortgage_payoff_events.length} mortgage payoff step-up
-                    {ddSummary.mortgage_payoff_events.length === 1 ? '' : 's'}
-                  </div>
+                  {(() => {
+                    const spendCcy = isCurrencyCode(ddSummary.spend_fx_currency)
+                      ? ddSummary.spend_fx_currency
+                      : 'EUR';
+                    const hasNonUsdSpendFx =
+                      spendCcy !== 'USD' &&
+                      typeof ddSummary.spend_fx_usd_stressed === 'number' &&
+                      Number.isFinite(ddSummary.spend_fx_usd_stressed) &&
+                      ddSummary.spend_fx_usd_stressed > 0;
+                    const stressedLabel = hasNonUsdSpendFx
+                      ? formatFxPairLabel(spendCcy, { [spendCcy]: ddSummary.spend_fx_usd_stressed as number })
+                      : formatFxPairLabel('EUR', ddSummary.fx_usd_per_eur_stressed);
+                    const payoffText = `${ddSummary.mortgage_payoff_events.length} mortgage payoff step-up${
+                      ddSummary.mortgage_payoff_events.length === 1 ? '' : 's'
+                    }`;
+                    return (
+                      <>
+                        <div className="fp-kpi-value">{stressedLabel}</div>
+                        <div className="fp-kpi-sub">
+                          {!hasNonUsdSpendFx ? `EUR/USD non-USD flow stress • ${payoffText}` : payoffText}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 

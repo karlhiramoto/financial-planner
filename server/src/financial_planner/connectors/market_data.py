@@ -719,9 +719,12 @@ class MarketDataConnector:
         rate: float | None = None
         if ccy == "JPY":
             # Prefer USDJPY=X inverted for 5-digit precision (JPYUSD=X often rounds to 4 decimals).
-            inv_rate = await asyncio.to_thread(self._price_fetcher, "USDJPY=X")
-            if inv_rate and math.isfinite(inv_rate) and inv_rate > 1e-9:
-                rate = 1.0 / inv_rate
+            try:
+                inv_rate = await asyncio.to_thread(self._price_fetcher, "USDJPY=X")
+                if inv_rate and math.isfinite(inv_rate) and inv_rate > 1e-9:
+                    rate = 1.0 / inv_rate
+            except Exception:  # noqa: BLE001
+                rate = None
         if rate is None:
             rate = await asyncio.to_thread(self._price_fetcher, f"{ccy}USD=X")
         if rate and math.isfinite(rate) and rate > 1e-9:
@@ -978,8 +981,11 @@ class MarketDataConnector:
                 try:
                     series: list[tuple[str, float]] = []
                     if ccy == "JPY":
-                        inv_series = await asyncio.to_thread(self._fx_history_fetcher, "USDJPY=X", anchor_start)
-                        series = [(dt_s, 1.0 / px) for dt_s, px in inv_series if math.isfinite(px) and px > 1e-9]
+                        try:
+                            inv_series = await asyncio.to_thread(self._fx_history_fetcher, "USDJPY=X", anchor_start)
+                            series = [(dt_s, 1.0 / px) for dt_s, px in inv_series if math.isfinite(px) and px > 1e-9]
+                        except Exception:  # noqa: BLE001
+                            series = []
                     if not series:
                         series = await asyncio.to_thread(self._fx_history_fetcher, f"{ccy}USD=X", anchor_start)
                     rows = [(dt_s, ccy, "USD", px, "yfinance_hist") for dt_s, px in series]

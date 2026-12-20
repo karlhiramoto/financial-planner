@@ -542,8 +542,11 @@ def register(ctx: ToolContext) -> None:
                     ),
                 }
             else:
-                annual_spend = _parse_non_negative_float(
-                    f.get("annual_spend"), field="annual_spend", default=float(pa.annual_spend), max_value=1e11
+                raw_spend = f.get("annual_spend")
+                annual_spend = (
+                    _parse_non_negative_float(raw_spend, field="annual_spend", default=0.0, max_value=1e11)
+                    if raw_spend is not None
+                    else None
                 )
                 raw_spend_ccy = f.get("annual_spend_currency")
                 if raw_spend_ccy is None or (isinstance(raw_spend_ccy, str) and not raw_spend_ccy.strip()):

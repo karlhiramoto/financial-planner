@@ -328,6 +328,26 @@ def simulate_retirement_drawdown(
     if rollover_warning:
         warnings.append(rollover_warning)
 
+    if not has_legacy_arg and annual_spend is None and spend_ccy != pa.annual_spend_currency:
+        src_ccy = pa.annual_spend_currency
+        src_fx = fx_rates_usd.get(src_ccy, 1.0)
+        dst_fx = fx_rates_usd.get(spend_ccy, 1.0)
+        if src_ccy != "USD" and fx_as_of_by_ccy.get(src_ccy) == "fallback":
+            src_warn = (
+                f"No cached {src_ccy}/USD FX rates found; using fallback rate "
+                f"({format_fx_pair(src_ccy, src_fx)}) for retirement spend until GLOBAL market sync runs."
+            )
+            if src_warn not in warnings:
+                warnings.append(src_warn)
+        if dst_fx > 1e-9:
+            converted = (spend_amount * src_fx) / dst_fx
+            spend_amount = _validate_finite(
+                "annual_spend",
+                round(converted, 0 if spend_ccy == "JPY" else 2),
+                min_val=0.0,
+                max_val=1e11,
+            )
+
     base_fx = float(nw["fx_usd_per_eur"])
     fx_scale = 1.0 + fx_stress / 100.0
     fx_stressed = base_fx * fx_scale

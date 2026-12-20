@@ -103,7 +103,8 @@ function formatNativeAmount(amount: number, ccy: string, decimals = 2): string {
     minimumFractionDigits: effDecimals,
     maximumFractionDigits: effDecimals,
   });
-  const sign = safe < 0 ? '-' : '';
+  const isZero = !/[1-9]/.test(abs);
+  const sign = safe < 0 && !isZero ? '-' : '';
   if (code === 'USD') return `${sign}$${abs}`;
   if (code === 'EUR') return `${sign}€${abs}`;
   if (code === 'GBP') return `${sign}£${abs}`;
