@@ -9,19 +9,15 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from ..connectors.asset_classification import (
-    TICKER_ASSET_CATEGORIES,
-    canonicalize_investment_category,
-)
+from ..connectors.asset_classification import canonicalize_investment_category
 from ..connectors.market_data import normalize_ticker_for_yahoo
 from ..db.repository import LedgerRepository
 from ..util.numbers import round2, validate_finite
+from ._valuation import BROAD_FUND_TICKERS as BROAD_FUND_TICKERS
+from ._valuation import is_single_stock_holding
 
 TAX_ADVANTAGED_BUCKETS = {"tax_free", "tax_deferred", "eu_pension"}
 VALID_MODES = {"cash_only", "tax_advantaged_first", "full_tax_aware"}
-
-# Well-known broad index ETFs/funds excluded from single-stock concentration alerts when MER metadata is absent
-BROAD_FUND_TICKERS: frozenset[str] = frozenset(TICKER_ASSET_CATEGORIES.keys())
 
 
 def compute_rebalancing_plan(
@@ -457,14 +453,7 @@ def compute_rebalancing_plan(
     if total_value_usd > 0:
         for t_info in sorted(ticker_totals.values(), key=lambda x: x["value_usd"], reverse=True):
             pct = t_info["value_usd"] / total_value_usd * 100.0
-            mer = t_info.get("expense_ratio_bps")
-            ticker_upper = str(t_info["ticker"]).upper()
-            is_single_stock = (mer == 0.0) or (
-                mer is None
-                and ticker_upper not in BROAD_FUND_TICKERS
-                and not ticker_upper.startswith(("CASH:", "MANUAL:", "TR-"))
-            )
-            if is_single_stock and pct >= single_stock_limit_pct:
+            if is_single_stock_holding(t_info["ticker"], t_info.get("expense_ratio_bps")) and pct >= single_stock_limit_pct:
                 concentration_alerts.append(
                     {
                         "ticker": t_info["ticker"],

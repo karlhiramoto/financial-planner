@@ -27,6 +27,8 @@ from ..db.enums import (
 from ..db.repository import LedgerRepository
 from ..util.currency import DEFAULT_FX_USD_PER_EUR
 from ..util.numbers import round2 as _round2
+from ._fx import lookup_nearest_fx as _lookup_nearest_fx
+from ._fx import lookup_prior as _lookup_prior
 from .net_worth import compute_net_worth_summary
 from .real_estate import reconstruct_mortgage_balance_history
 
@@ -61,22 +63,8 @@ def _iter_months(start_ym: str, end_ym: str) -> list[str]:
     return out
 
 
-def _lookup_prior(sorted_dates: list[str], values: list[float], target_date: str) -> float | None:
-    if not sorted_dates:
-        return None
-    idx = bisect_right(sorted_dates, target_date) - 1
-    if idx < 0:
-        return None
-    return values[idx]
-
-
 def _lookup_nearest_or_prior(sorted_dates: list[str], values: list[float], target_date: str, fallback: float) -> float:
-    val = _lookup_prior(sorted_dates, values, target_date)
-    if val is not None and val > 0.0:
-        return val
-    if values and values[0] > 0.0:
-        return values[0]
-    return fallback
+    return _lookup_nearest_fx(sorted_dates, values, target_date, fallback, default_fallback=fallback)
 
 
 class _HistoricalFxLookup:
@@ -86,10 +74,7 @@ class _HistoricalFxLookup:
         self._series: dict[str, tuple[list[str], list[float]]] = {}
         self._latest: dict[str, float] = {"USD": 1.0}
         self.missing_currencies: set[str] = set()
-        with repo.connect() as conn:
-            rows = conn.execute(
-                "SELECT base_currency, quote_currency, as_of_date, rate FROM fx_rates ORDER BY as_of_date ASC"
-            ).fetchall()
+        rows = repo.list_all_fx_rates()
         grouped: dict[str, list[tuple[str, float]]] = {}
         for r in rows:
             b = str(r["base_currency"]).upper()

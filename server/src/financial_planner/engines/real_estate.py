@@ -22,7 +22,7 @@ from ..db.repository import LedgerRepository
 from ..util.currency import (
     DEFAULT_FX_USD_PER_EUR,
     SUPPORTED_DISPLAY_CURRENCIES,
-    format_fx_pair,
+    format_fx_fallback_warning,
     resolve_display_currency,
 )
 from ..util.dates import add_months as _add_months
@@ -1160,15 +1160,9 @@ def get_real_estate_summary(
         msg = f"No cached EUR/USD FX rates found; using fallback rate ({fallback_display:.2f}) until GLOBAL market sync runs."
         warnings.append(msg)
         seen_warnings.add(msg)
-        seen_warnings.add(
-            f"No cached EUR/USD FX rates found; using fallback rate ({format_fx_pair('EUR', fallback_display)}) "
-            "until GLOBAL market sync runs."
-        )
+        seen_warnings.add(format_fx_fallback_warning("EUR", fallback_display))
     if display_currency not in {"USD", "EUR"} and fx_as_of_by_ccy.get(display_currency) == "fallback":
-        disp_msg = (
-            f"No cached {display_currency}/USD FX rates found; using fallback rate "
-            f"({format_fx_pair(display_currency, fx_rates_usd.get(display_currency, 1.0))}) until GLOBAL market sync runs."
-        )
+        disp_msg = format_fx_fallback_warning(display_currency, fx_rates_usd.get(display_currency, 1.0))
         if disp_msg not in seen_warnings:
             warnings.append(disp_msg)
             seen_warnings.add(disp_msg)
@@ -1185,34 +1179,9 @@ def get_real_estate_summary(
             warnings.append(f"Property '{cleaned_pid}' not found in active properties.")
 
     with repo.connect() as conn:
-        cf_rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT pc.*, d.filename AS doc_filename, d.source_url AS doc_source_url
-                FROM property_cashflows pc
-                LEFT JOIN ingested_documents d ON d.id = pc.source_document_id
-                ORDER BY pc.month DESC, pc.id DESC
-                """
-            ).fetchall()
-        ]
+        cf_rows = repo.list_property_cashflows_with_documents(conn=conn)
         ledger_rows = repo.list_property_ledger_entries(conn=conn)
-        bank_prop_rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT t.property_id, t.booking_date, t.amount_local, t.currency, t.tx_type
-                FROM transactions t
-                JOIN accounts a ON a.id = t.account_id
-                WHERE t.property_id IS NOT NULL
-                  AND t.is_internal_transfer = 0
-                  AND t.tx_type IN ('rent', 'property_expense')
-                  AND a.active = 1
-                  AND a.is_dedup_primary = 1
-                ORDER BY t.booking_date DESC, t.id DESC
-                """
-            ).fetchall()
-        ]
+        bank_prop_rows = repo.list_property_bank_transactions(conn=conn)
 
     cfs_by_prop: dict[str, list[dict[str, Any]]] = {}
     all_years_set: set[int] = set()

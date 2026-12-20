@@ -28,6 +28,7 @@ from ..util.currency import DEFAULT_FX_USD_PER_EUR
 from ..util.dates import add_months as _add_months
 from ..util.dates import parse_iso_date_lenient as _parse_iso_date
 from ..util.numbers import validate_finite as _validate_finite_number
+from ._valuation import holding_value_usd as _holding_value_usd
 from ..util.numbers import validate_int_range as _validate_int_range
 
 VALID_TAX_RESIDENCY_PACKS = {"US", "ES", "US_ES", "EU_GENERIC"}
@@ -106,15 +107,6 @@ def _build_latest_ticker_prices_usd(
             prices_with_date[norm] = (as_of, price_usd)
 
     return {k: v[1] for k, v in prices_with_date.items()}, warnings
-
-
-def _holding_value_usd(repo: LedgerRepository, h: dict[str, Any]) -> tuple[float, str | None]:
-    """Compute dynamic USD market value for a holding row."""
-    ccy = str(h.get("currency") or "USD").upper()
-    mv_local = float(h.get("market_value_local") or 0.0)
-    if mv_local != 0.0:
-        return repo.convert_to_usd(mv_local, ccy)
-    return float(h.get("market_value_usd") or 0.0), None
 
 
 def _ticker_patterns(ticker: str) -> list[re.Pattern[str]]:
@@ -902,24 +894,7 @@ def simulate_tax_plan(
     # 1. YTD realized short-term & long-term gains from closed taxable lots
     realized_st_gain_usd = 0.0
     realized_lt_gain_usd = 0.0
-    with repo.connect() as conn:
-        closed_rows = conn.execute(
-            """
-            SELECT tl.id, tl.normalized_ticker, tl.acquired_date, tl.disposed_date,
-                   tl.cost_basis_usd, tl.proceeds_usd
-            FROM tax_lots tl
-            JOIN accounts a ON a.id = tl.account_id
-            WHERE tl.is_open = 0
-              AND a.active = 1
-              AND a.is_dedup_primary = 1
-              AND a.include_in_net_worth = 1
-              AND a.tax_bucket = 'taxable'
-              AND tl.disposed_date IS NOT NULL
-              AND tl.disposed_date >= ?
-              AND tl.disposed_date <= ?
-            """,
-            (year_start, year_end),
-        ).fetchall()
+    closed_rows = repo.list_closed_tax_lots(start_date=year_start, end_date=year_end)
 
     for row in closed_rows:
         if row["proceeds_usd"] is None:
