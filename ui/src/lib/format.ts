@@ -8,12 +8,60 @@ import {
   CURRENCY_META,
   DEFAULT_FX_USD_PER_CCY,
   SUPPORTED_CURRENCIES,
-  formatSignedCurrency,
   isCurrencyCode,
-  resolveCurrencyFxRate,
   type CurrencyCode,
   type FxRatesUsd,
-} from '../types';
+} from './currency';
+
+export function formatSignedCurrency(amount: number, currency: CurrencyCode, decimals = 0): string {
+  const meta = CURRENCY_META[currency] ?? CURRENCY_META.USD;
+  const effDecimals = currency === 'JPY' ? 0 : decimals;
+  const abs = Math.abs(amount);
+  const formatted = abs.toLocaleString('en-US', {
+    minimumFractionDigits: effDecimals,
+    maximumFractionDigits: effDecimals,
+  });
+  const isZero = !/[1-9]/.test(formatted);
+  return `${amount < 0 && !isZero ? '-' : ''}${meta.symbol}${formatted}`;
+}
+
+export function resolveCurrencyFxRate(
+  currency: CurrencyCode,
+  fxUsdPerEurOrRates?: number | FxRatesUsd | null,
+): number {
+  if (currency === 'USD') return 1.0;
+  if (typeof fxUsdPerEurOrRates === 'number') {
+    if (currency === 'EUR' && Number.isFinite(fxUsdPerEurOrRates) && fxUsdPerEurOrRates > 0) {
+      return fxUsdPerEurOrRates;
+    }
+    return DEFAULT_FX_USD_PER_CCY[currency];
+  }
+  if (fxUsdPerEurOrRates && typeof fxUsdPerEurOrRates === 'object') {
+    const candidate = fxUsdPerEurOrRates[currency];
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
+  }
+  return DEFAULT_FX_USD_PER_CCY[currency];
+}
+
+export function convertUsdToDisplay(
+  usdAmount: number,
+  currency: CurrencyCode,
+  fxUsdPerEurOrRates?: number | FxRatesUsd | null,
+): number {
+  const rate = resolveCurrencyFxRate(currency, fxUsdPerEurOrRates);
+  return currency === 'USD' ? usdAmount : usdAmount / rate;
+}
+
+export function formatMoney(
+  usdAmount: number,
+  currency: CurrencyCode,
+  fxUsdPerEurOrRates: number | FxRatesUsd,
+): string {
+  const val = convertUsdToDisplay(usdAmount, currency, fxUsdPerEurOrRates);
+  return formatSignedCurrency(val, currency, 0);
+}
 
 /** C0 controls, DEL and C1 controls. Source: AccountsTab, AllocationTab, TickerCategoryManager. */
 export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
