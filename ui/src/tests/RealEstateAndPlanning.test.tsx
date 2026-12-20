@@ -2491,6 +2491,8 @@ describe('PlanningTab', () => {
     const openConnBtn = screen.getByTestId('planning-open-connections-btn');
     expect(loadDemoBtn).toBeEnabled();
     expect(openConnBtn).toBeEnabled();
+    // Engine warnings are present, so the empty-warnings fallback note should not render
+    expect(screen.queryByText(/Current investable portfolio is \$0 in your Live Ledger/i)).not.toBeInTheDocument();
 
     fireEvent.click(loadDemoBtn);
     fireEvent.click(openConnBtn);
@@ -2531,16 +2533,17 @@ describe('PlanningTab', () => {
     expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('planning-open-connections-btn')).not.toBeInTheDocument();
 
-    // Accumulation mode: empty Live portfolio shows explanatory fallback note + buttons, and modeSwitching disables them
+    // Accumulation mode: empty Live portfolio shows explanatory fallback note + buttons (even with funded drawdown),
+    // and modeSwitching disables them with aria-busy
     const emptyAccumulation: AccumulationPlanReport = {
       ...SAMPLE_ACCUMULATION,
       summary: { ...SAMPLE_ACCUMULATION.summary, current_investable_usd: 0 },
       warnings: [],
     };
-    const { rerender: rerenderAcc } = render(
+    rerender(
       <PlanningTab
         accumulation={emptyAccumulation}
-        drawdown={emptyDrawdown}
+        drawdown={SAMPLE_DRAWDOWN}
         currency="USD"
         filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'accumulation' }}
         bridge={bridge}
@@ -2560,11 +2563,11 @@ describe('PlanningTab', () => {
     expect(switchingLoadBtn).toHaveTextContent('Loading Demo Dataset…');
     expect(screen.getByTestId('planning-open-connections-btn')).toBeDisabled();
 
-    // Accumulation mode: hidden when Live portfolio has positive investable balance
-    rerenderAcc(
+    // Accumulation mode: hidden when Live portfolio has positive investable balance (even with empty drawdown)
+    rerender(
       <PlanningTab
         accumulation={SAMPLE_ACCUMULATION}
-        drawdown={SAMPLE_DRAWDOWN}
+        drawdown={emptyDrawdown}
         currency="USD"
         filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'accumulation' }}
         bridge={bridge}

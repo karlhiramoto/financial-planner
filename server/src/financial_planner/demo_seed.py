@@ -537,7 +537,7 @@ def _seed_demo_data_locked(
                 "property_id": "demo_us_rental_1",
                 "month": prev_month,
                 "gross_rent": 2150.0,
-                "net_cashflow": 303.0,
+                "net_cashflow": 1383.0,
             },
         }
     )
@@ -595,11 +595,13 @@ def _seed_demo_data_locked(
         }
     )
 
-    # 3 months of AppFolio owner statements averaging exactly $1,383/mo NOI ($16,596/yr)
+    # 3 months of AppFolio owner statements averaging exactly $1,383/mo NOI ($16,596/yr).
+    # Owner pays the $1,080/mo mortgage directly from demo_us_checking (single payer), so
+    # PM statement debt_service is 0.0 and owner_draw equals monthly NOI.
     monthly_repairs = [120.0, 85.0, 155.0]
     for idx_m, ym in enumerate(prev_months):
         rep = monthly_repairs[idx_m]
-        draw = round(2150.0 - 172.0 - rep - 475.0 - 1080.0, 2)
+        draw = round(2150.0 - 172.0 - rep - 475.0, 2)
         repo.upsert_property_cashflow(
             {
                 "property_id": "demo_us_rental_1",
@@ -609,7 +611,7 @@ def _seed_demo_data_locked(
                 "management_fee": 172.0,
                 "repairs_maintenance": rep,
                 "taxes_insurance_hoa": 475.0,
-                "debt_service": 1080.0,
+                "debt_service": 0.0,
                 "owner_draw": draw,
                 "beginning_reserve": 500.0,
                 "ending_reserve": 500.0,

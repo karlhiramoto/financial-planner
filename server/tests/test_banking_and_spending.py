@@ -1529,7 +1529,7 @@ def test_spending_demo_seed_end_to_end_and_zero_income_savings_rate(tmp_path: Pa
     assert res["summary"]["internal_transfers_excluded_count"] == 2
     assert res["summary"]["internal_transfers_excluded_usd"] == pytest.approx(2280.0)
     assert res["summary"]["rental_cashflow_excluded_count"] == 6
-    assert res["summary"]["rental_income_excluded_usd"] == pytest.approx(303.0 + 338.0 + 268.0)
+    assert res["summary"]["rental_income_excluded_usd"] == pytest.approx(1383.0 + 1418.0 + 1348.0)
     assert res["summary"]["rental_expenses_excluded_usd"] == pytest.approx(3.0 * 1080.0)
     assert res["summary"]["recurring_monthly_usd"] == pytest.approx(expected_monthly_usd)
     assert res["summary"]["savings_rate_pct"] == pytest.approx(

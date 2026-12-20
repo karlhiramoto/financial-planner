@@ -466,13 +466,19 @@ def test_demo_seed_v6_history_continuity_rebuild_consistency_and_restart_preserv
     assert corr["^GSPC"]["^NDX"] < 0.99
     assert perf5y["metrics"]["max_drawdown_pct"] <= -5.0
 
-    # 4. Real estate consistency: doc summary == owner_draw == 303.0, mortgage escrow == 0, 3 mortgage ledger entries
+    # 4. Real estate consistency: doc summary == owner_draw == 1383.0 (owner pays mortgage directly, so PM debt_service == 0),
+    # mortgage escrow == 0, 3 mortgage ledger entries
     docs = repo.list_ingested_documents()
     appfolio_doc = next(d for d in docs if d["external_id"] == "DEMO_DRIVE_FILE_001")
     import json as _json
 
     doc_summary = _json.loads(appfolio_doc["extracted_summary_json"])
-    assert doc_summary["net_cashflow"] == pytest.approx(303.0)
+    assert doc_summary["net_cashflow"] == pytest.approx(1383.0)
+    us_cfs = [cf for cf in repo.list_all_property_cashflows() if cf["property_id"] == "demo_us_rental_1"]
+    assert len(us_cfs) == 3
+    assert all(float(cf["debt_service"]) == 0.0 for cf in us_cfs)
+    newest_cf = next(cf for cf in us_cfs if cf["month"] == doc_summary["month"])
+    assert float(newest_cf["owner_draw"]) == pytest.approx(1383.0)
     props = {p["id"]: p for p in repo.list_properties_with_mortgages()}
     us_mtg = props["demo_us_rental_1"]["mortgages"][0]
     assert us_mtg["monthly_escrow"] == 0.0
@@ -2228,8 +2234,16 @@ def test_demo_seed_all_features_have_non_empty_data(tmp_path: Path) -> None:
     assert us_rental["cashflow_basis"] == "observed_statements"
     assert us_rental["bank_reconciliation"] is not None
     assert us_rental["bank_reconciliation"]["reconciled"] is True
+    assert us_rental["bank_reconciliation"]["bank_rent_inflows_usd"] == pytest.approx(1383.0 + 1418.0 + 1348.0)
+    assert us_rental["bank_reconciliation"]["bank_expense_outflows_usd"] == pytest.approx(3.0 * 1080.0)
     assert us_rental["bank_reconciliation"]["draw_variance_usd"] == pytest.approx(0.0)
     assert us_rental["bank_reconciliation"]["outflow_variance_usd"] == pytest.approx(0.0)
+    assert all(
+        float(cf["debt_service"]) == 0.0
+        for cf in rt.repo.list_all_property_cashflows()
+        if cf["property_id"] == "demo_us_rental_1"
+    )
+    assert all(float(s["owner_draw"]) == pytest.approx(float(s["noi"])) for s in us_rental["recent_statements"])
 
     # 8. Planning: Working Years Accumulation
     acc = simulate_working_years_plan(rt.repo, rt.profile, monthly_surplus_usd=3500.0, extra_mortgage_usd=500.0)

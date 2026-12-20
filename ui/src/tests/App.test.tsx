@@ -4483,8 +4483,12 @@ describe('Financial Planner MCP App', () => {
         current_investable_usd: 0,
       },
     };
+    let resolveLoadDemo: (() => void) | null = null;
     const callServerTool = vi.fn(async (name: string) => {
       if (name === 'load_demo_data') {
+        await new Promise<void>((resolve) => {
+          resolveLoadDemo = resolve;
+        });
         mode = 'demo';
         return { status: 'ok', data_mode: 'demo' };
       }
@@ -4525,11 +4529,18 @@ describe('Financial Planner MCP App', () => {
       expect(screen.getByRole('tab', { name: /Connections/i })).toHaveAttribute('aria-selected', 'true');
     });
 
-    // Return to Planning and rapidly double-click Load Demo Dataset -> modeSwitchingRef deduplicates to 1 call
+    // Return to Planning and dispatch two synchronous clicks inside a single act() while
+    // load_demo_data is pending (before disabled={true} flushes) -> modeSwitchingRef deduplicates to 1 call
     fireEvent.click(screen.getByRole('tab', { name: /Planning/i }));
     const loadBtn = await screen.findByTestId('planning-load-demo-btn');
-    fireEvent.click(loadBtn);
-    fireEvent.click(loadBtn);
+    act(() => {
+      loadBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      loadBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(callServerTool.mock.calls.filter(([n]) => n === 'load_demo_data')).toHaveLength(1);
+    act(() => {
+      resolveLoadDemo?.();
+    });
     await waitFor(() => {
       expect(screen.getByTestId('header-data-mode-badge')).toHaveTextContent('Demo Mode (Isolated)');
     });
