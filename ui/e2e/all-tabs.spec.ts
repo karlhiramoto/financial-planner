@@ -41,28 +41,34 @@ async function withTranslucentDarkHostVars(
   setTheme: (theme: 'light' | 'dark') => Promise<void>,
   fn: () => Promise<void>,
 ): Promise<void> {
-  const initialTheme = (await frame.locator('html').getAttribute('data-theme')) === 'dark' ? 'dark' : 'light';
-  await setTheme('dark');
-  await expect(frame.locator('html')).toHaveAttribute('data-theme', 'dark');
-  const savedHostVars = await frame.locator('html').evaluate((el, overrides) => {
-    const prev: Record<string, string> = {};
-    for (const [k, v] of Object.entries(overrides)) {
-      prev[k] = el.style.getPropertyValue(k);
-      el.style.setProperty(k, v);
-    }
-    return prev;
-  }, TRANSLUCENT_DARK_HOST_VARS);
+  const html = frame.locator('html');
+  const initial = await html.evaluate((el) => ({
+    themeAttr: el.getAttribute('data-theme'),
+    styleAttr: el.getAttribute('style'),
+  }));
+  const needsThemeSwitch = initial.themeAttr !== 'dark';
   try {
+    if (needsThemeSwitch) {
+      await setTheme('dark');
+      await expect(html).toHaveAttribute('data-theme', 'dark');
+    }
+    await html.evaluate((el, overrides) => {
+      for (const [k, v] of Object.entries(overrides)) {
+        el.style.setProperty(k, v);
+      }
+    }, TRANSLUCENT_DARK_HOST_VARS);
     await fn();
   } finally {
-    await frame.locator('html').evaluate((el, prev) => {
-      for (const [k, v] of Object.entries(prev)) {
-        if (v) el.style.setProperty(k, v);
-        else el.style.removeProperty(k);
-      }
-    }, savedHostVars);
-    await setTheme(initialTheme);
-    await expect(frame.locator('html')).toHaveAttribute('data-theme', initialTheme);
+    if (needsThemeSwitch) {
+      await setTheme('light');
+      await expect(html).toHaveAttribute('data-theme', 'light');
+    }
+    await html.evaluate((el, snap) => {
+      if (snap.themeAttr === null) el.removeAttribute('data-theme');
+      else el.setAttribute('data-theme', snap.themeAttr);
+      if (snap.styleAttr === null) el.removeAttribute('style');
+      else el.setAttribute('style', snap.styleAttr);
+    }, initial);
   }
 }
 
@@ -1274,6 +1280,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
         expect(verticalOverlap.maxTop).toBeGreaterThan(100);
         expect(verticalOverlap.wrapBgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
         expect(verticalOverlap.wrapBgImage).toContain('linear-gradient');
+        expect(verticalOverlap.wrapBgImage).toContain('rgba(7, 7, 8, 0.92)');
         expect(verticalOverlap.behindHeadCorner).toBe(true);
         expect(verticalOverlap.behindHeadNum).toBe(true);
         expect(verticalOverlap.behindFootCorner).toBe(true);
@@ -1372,8 +1379,9 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
           head: getComputedStyle(wrap.querySelector('thead th')!).backgroundImage,
           bodyTh: getComputedStyle(wrap.querySelector('tbody th')!).backgroundImage,
           footTh: getComputedStyle(wrap.querySelector('tfoot th')!).backgroundImage,
+          footTd: getComputedStyle(wrap.querySelector('tfoot td')!).backgroundImage,
         }));
-        expect(forcedTableBgs).toEqual({ wrap: 'none', head: 'none', bodyTh: 'none', footTh: 'none' });
+        expect(forcedTableBgs).toEqual({ wrap: 'none', head: 'none', bodyTh: 'none', footTh: 'none', footTd: 'none' });
         await page.emulateMedia({ forcedColors: 'none' });
 
         // Narrow stacked-card layout (< 600px): sticky tbody th & tfoot th occlude scrolled td rows
