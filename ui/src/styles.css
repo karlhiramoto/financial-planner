@@ -1798,6 +1798,22 @@ textarea:focus-visible {
   line-height: 1.45;
 }
 
+/* Override Recharts DefaultTooltipContent inline #fff/#ccc/#000 styles so dark & translucent hosts stay readable */
+.recharts-default-tooltip {
+  background-color: var(--fp-surface-base) !important;
+  background-image: var(--fp-opaque-bg-image);
+  color: var(--fp-text) !important;
+  border: 1px solid var(--fp-border) !important;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.recharts-default-tooltip .recharts-tooltip-label,
+.recharts-default-tooltip .recharts-tooltip-item {
+  color: var(--fp-text) !important;
+}
+
 /* ── Settings Modal Dialog (<dialog>) ─────────────────────────────────────── */
 dialog.fp-settings-dialog {
   padding: 0;

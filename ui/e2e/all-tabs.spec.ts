@@ -1198,6 +1198,70 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(panel).toContainText('Mortgage Payoff Cash-Flow Inflection Points:');
     await assertRechartsRendered(frame, 2);
 
+    // Default Recharts <Tooltip> (.recharts-default-tooltip) must override inline #fff/#ccc/#000 styles
+    // in dark fallback mode (no host --color-* tokens), under translucent dark host tokens, and in forced-colors.
+    const drawdownChartWrap = panel.locator('.recharts-wrapper').first();
+    await drawdownChartWrap.scrollIntoViewIfNeeded();
+    await withTranslucentDarkHostVars(frame, setTheme, async () => {
+      const html = frame.locator('html');
+      try {
+        // 1. Translucent dark host tokens
+        const chartSvg = drawdownChartWrap.locator('> svg.recharts-surface');
+        const chartBox = await chartSvg.boundingBox();
+        expect(chartBox).not.toBeNull();
+        await page.mouse.move(chartBox!.x + chartBox!.width * 0.5, chartBox!.y + chartBox!.height * 0.4);
+        const defaultTip = drawdownChartWrap.locator('.recharts-default-tooltip');
+        await expect(defaultTip).toBeVisible();
+        const translucentTip = await defaultTip.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          const labelEl = el.querySelector('.recharts-tooltip-label');
+          const itemEl = el.querySelector('.recharts-tooltip-item');
+          return {
+            bgColor: cs.backgroundColor,
+            bgImage: cs.backgroundImage,
+            labelColor: labelEl ? getComputedStyle(labelEl).color : null,
+            itemColor: itemEl ? getComputedStyle(itemEl).color : null,
+          };
+        });
+        expect(translucentTip.bgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+        expect(translucentTip.bgColor).not.toBe('rgb(255, 255, 255)');
+        expect(translucentTip.bgImage).toContain('rgba(7, 7, 8, 0.92)');
+        expect(translucentTip.labelColor).toBe('rgb(248, 250, 252)');
+        expect(translucentTip.itemColor).toBe('rgb(248, 250, 252)');
+
+        // 2. Dark fallback mode with all host --color-* variables removed (repro for light text on #fff box)
+        await html.evaluate((el) => {
+          for (const prop of Array.from(el.style)) {
+            if (prop.startsWith('--color-')) el.style.removeProperty(prop);
+          }
+        });
+        const fallbackTip = await defaultTip.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          const labelEl = el.querySelector('.recharts-tooltip-label');
+          const itemEl = el.querySelector('.recharts-tooltip-item');
+          return {
+            bgColor: cs.backgroundColor,
+            bgImage: cs.backgroundImage,
+            borderColor: cs.borderTopColor,
+            labelColor: labelEl ? getComputedStyle(labelEl).color : null,
+            itemColor: itemEl ? getComputedStyle(itemEl).color : null,
+          };
+        });
+        expect(fallbackTip.bgColor).toBe('rgb(15, 23, 42)');
+        expect(fallbackTip.bgImage).toContain('rgb(15, 23, 42)');
+        expect(fallbackTip.borderColor).toBe('rgb(71, 85, 105)');
+        expect(fallbackTip.labelColor).toBe('rgb(241, 245, 249)');
+        expect(fallbackTip.itemColor).toBe('rgb(241, 245, 249)');
+
+        // 3. forced-colors: active clears gradient background-image
+        await page.emulateMedia({ forcedColors: 'active' });
+        expect(await defaultTip.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe('none');
+      } finally {
+        await page.emulateMedia({ forcedColors: 'none' });
+        await page.mouse.move(0, 0);
+      }
+    });
+
     // Strategy Explainer & Safe Withdrawal Rate Guide render and 1-click Apply recalculates Annual Spend
     const strategyExplainer = panel.getByTestId('strategy-explainer');
     await expect(strategyExplainer).toContainText('Guardrails (Guyton-Klinger)');
