@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
-from keyring.errors import PasswordDeleteError
+from keyring.errors import InitError, KeyringLocked, NoKeyringError, PasswordDeleteError
 from pydantic import StrictBool
 
 from ..connector_config import (
@@ -48,6 +48,7 @@ from ..constants import (
 )
 from ..db.enums import AccountType, TaxBucket
 from ..engines.accounts import _mask_external_id, compute_accounts_overview
+from ..secrets import format_keyring_unavailable_message, get_secret_store_status
 from ..engines.net_worth import compute_net_worth_summary
 from ..engines.net_worth_history import maybe_refresh_reconstructed_history
 from ..iso_countries import is_valid_iso_country_code
@@ -451,21 +452,39 @@ def register(ctx: ToolContext) -> None:
         # M7: Clear per-institution session_id BEFORE committing DB deletion so re-creating the slug
         # never silently inherits an old session (and track honestly whether session cleanup succeeded).
         warnings: list[str] = []
+        inst_existed = runtime.repo.get_institution(clean_id) is not None
+        keyring_available = False
         session_cleared = True
-        try:
-            runtime.secrets.delete_secret(clean_id, "session_id")
-        except PasswordDeleteError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            session_cleared = False
-            warnings.append(f"Could not delete keyring entry '{clean_id}:session_id': {type(exc).__name__}")
+        if inst_existed:
+            kr_status = get_secret_store_status(runtime.secrets)
+            keyring_available = bool(kr_status["available"])
+            if not keyring_available:
+                session_cleared = False
+                warnings.append(
+                    format_keyring_unavailable_message(
+                        kr_status,
+                        action=f"delete keyring entries for '{clean_id}'",
+                    )
+                )
+            else:
+                try:
+                    runtime.secrets.delete_secret(clean_id, "session_id")
+                except PasswordDeleteError:
+                    pass
+                except (KeyringLocked, InitError, NoKeyringError) as exc:
+                    session_cleared = False
+                    keyring_available = False
+                    warnings.append(f"Could not delete keyring entry '{clean_id}:session_id': {exc}")
+                except Exception as exc:  # noqa: BLE001
+                    session_cleared = False
+                    warnings.append(f"Could not delete keyring entry '{clean_id}:session_id': {type(exc).__name__}")
 
         deleted, deleted_accounts = runtime.repo.delete_institution(clean_id)
         runtime.clear_pending_eb_auth(clean_id)
         runtime.clear_pending_rh_auth(clean_id)
         runtime.clear_pending_plaid_auth(clean_id)
 
-        if deleted and delete_credentials:
+        if deleted and delete_credentials and keyring_available:
             for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
                 if field_name == "session_id":
                     continue
@@ -473,6 +492,9 @@ def register(ctx: ToolContext) -> None:
                     runtime.secrets.delete_secret(clean_id, field_name)
                 except PasswordDeleteError:
                     pass
+                except (KeyringLocked, InitError, NoKeyringError) as exc:
+                    warnings.append(f"Could not delete keyring entry '{clean_id}:{field_name}': {exc}")
+                    break
                 except Exception as exc:  # noqa: BLE001
                     warnings.append(
                         f"Could not delete keyring entry '{clean_id}:{field_name}': {type(exc).__name__}"

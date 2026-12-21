@@ -42,6 +42,7 @@ import yaml
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from keyring.errors import InitError, KeyringLocked, NoKeyringError
 
 from .connector_config import (
     ALLOWED_CONFIG_KEYS_BY_CONNECTOR,
@@ -103,10 +104,13 @@ from .profile import (
 )
 from .secrets import (
     MAX_SECRET_UTF8_BYTES,
+    KeyringStatus,
     SecretStore,
     _secret_key,
+    _UnavailableSecretReadView,
     format_keyring_unavailable_message,
     get_secret_store_status,
+    get_secret_strict,
     non_blocking_read_view,
 )
 from .util.atomic import set_private_file_mode as _set_private_file_mode
@@ -689,12 +693,17 @@ def build_credential_setup_checklist(
     *,
     source_required_credentials: list[dict[str, Any]] | None = None,
     encrypted_credential_keys: list[str] | None = None,
+    prechecked_status: KeyringStatus | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate every configured/imported connection against `target_secrets` (zero secret values returned).
 
     Reuses connector validation helpers directly so status matches `_credentials_present()` and `check_health()`.
     """
-    target_secrets, _ = non_blocking_read_view(target_secrets)
+    if prechecked_status is not None:
+        if not prechecked_status["available"]:
+            target_secrets = _UnavailableSecretReadView(prechecked_status)
+    else:
+        target_secrets, _ = non_blocking_read_view(target_secrets)
     source_map: dict[str, bool] | None = None
     if source_required_credentials is not None:
         source_map = {}
@@ -1410,7 +1419,7 @@ def collect_exportable_credentials(
 
     collected: list[dict[str, str]] = []
     for sid, fld in candidates:
-        val = source_secrets.get_secret(sid, fld)
+        val = get_secret_strict(source_secrets, sid, fld)
         if val:
             collected.append({"secret_id": sid, "field": fld, "value": val})
     return collected
@@ -1992,11 +2001,16 @@ def create_backup_archive(
             fd["property_id"] = None
         gdrive_folders_dump.append(fd)
 
+    kr_status = get_secret_store_status(source_secrets)
+    if include_encrypted_credentials and not kr_status["available"]:
+        raise ValueError(format_keyring_unavailable_message(kr_status, action="export encrypted credentials"))
+
     # Build source required-credentials inventory (record `was_configured_on_source`, never values!).
     source_checklist = build_credential_setup_checklist(
         sanitized_institutions,
         gdrive_folders_dump,
         source_secrets,
+        prechecked_status=kr_status,
     )
     required_creds_manifest = [
         {
@@ -2022,10 +2036,17 @@ def create_backup_archive(
     if include_encrypted_credentials:
         if passphrase is None:
             raise ValueError("Passphrase is required when include_encrypted_credentials=True.")
-        kr_status = get_secret_store_status(source_secrets)
-        if not kr_status["available"]:
-            raise ValueError(format_keyring_unavailable_message(kr_status, action="export encrypted credentials"))
-        cred_entries = collect_exportable_credentials(sanitized_institutions, gdrive_folders_dump, source_secrets)
+        try:
+            cred_entries = collect_exportable_credentials(sanitized_institutions, gdrive_folders_dump, source_secrets)
+        except (KeyringLocked, InitError, NoKeyringError) as exc:
+            raise ValueError(f"Cannot export encrypted credentials: OS Keyring access blocked ({exc})") from exc
+        # Re-verify keyring availability unconditionally after collecting secrets so a mid-export lock
+        # never silently produces a partial credentials.enc missing later keys.
+        kr_status_after = get_secret_store_status(source_secrets)
+        if not kr_status_after["available"]:
+            raise ValueError(
+                format_keyring_unavailable_message(kr_status_after, action="export encrypted credentials")
+            )
         if not cred_entries:
             raise ValueError(
                 "No stored credentials were found in OS Keyring for the configured institutions. "
@@ -2324,12 +2345,14 @@ def inspect_backup_source(
                     "Switch to Live Ledger before importing this backup."
                 )
 
+            inspect_kr_status = get_secret_store_status(target_secrets)
             checklist = build_credential_setup_checklist(
                 validated_institutions,
                 gdrive_folders_dump,
                 target_secrets,
                 source_required_credentials=req_creds_list,
                 encrypted_credential_keys=enc_keys if has_enc else None,
+                prechecked_status=inspect_kr_status,
             )
 
             return {
@@ -2353,6 +2376,7 @@ def inspect_backup_source(
                 "has_encrypted_credentials": has_enc,
                 "encrypted_credentials_count": enc_count,
                 "encrypted_credential_keys": enc_keys,
+                "keyring_status": inspect_kr_status,
                 "summary": summary,
                 "connections_preview": {
                     "institutions": [
@@ -2411,10 +2435,12 @@ def inspect_backup_source(
                     "Switch to Live Ledger before importing a raw SQLite .db file."
                 )
 
+            inspect_kr_status = get_secret_store_status(target_secrets)
             checklist = build_credential_setup_checklist(
                 validated_institutions,
                 [],
                 target_secrets,
+                prechecked_status=inspect_kr_status,
             )
             return {
                 "status": "ok",
@@ -2437,6 +2463,7 @@ def inspect_backup_source(
                 "has_encrypted_credentials": False,
                 "encrypted_credentials_count": 0,
                 "encrypted_credential_keys": [],
+                "keyring_status": inspect_kr_status,
                 "summary": dict(db_info["summary"]),
                 "connections_preview": {
                     "institutions": [
@@ -2856,6 +2883,7 @@ def import_backup_source(
             creds_imported = 0
             creds_skipped_existing = 0
             failed_unlock_keys: list[str] = []
+            locked_unlock_hint: str | None = None
             for entry in decrypted_entries:
                 sid, fld, val = entry["secret_id"], entry["field"], entry["value"]
                 if not overwrite_existing_credentials and target_secrets.has_secret(sid, fld):
@@ -2865,25 +2893,37 @@ def import_backup_source(
                 try:
                     target_secrets.set_secret(sid, fld, val)
                     creds_imported += 1
+                except (KeyringLocked, InitError, NoKeyringError) as exc:
+                    failed_unlock_keys.append(f"{sid}:{fld}")
+                    if locked_unlock_hint is None:
+                        locked_unlock_hint = str(exc)
+                    continue
                 except Exception:  # noqa: BLE001
                     failed_unlock_keys.append(f"{sid}:{fld}")
                     continue
                 if fld == "access_token" and prev_token != val:
                     _reset_plaid_item_sync_state(target_repo, sid)
             if failed_unlock_keys:
+                hint_suffix = (
+                    f" {locked_unlock_hint}"
+                    if locked_unlock_hint
+                    else " Check OS Keyring availability and try again."
+                )
                 raise RuntimeError(
                     f"Failed to store {len(failed_unlock_keys)} OS Keyring key(s) "
-                    f"({', '.join(failed_unlock_keys[:6])}). Check OS Keyring availability and try again."
+                    f"({', '.join(failed_unlock_keys[:6])}).{hint_suffix}"
                 )
 
             live_insts = target_repo.list_institutions(enabled_only=False)
             live_gdrive = [f.model_dump(mode="json") for f in current_profile.gdrive_folders]
+            post_kr_status = get_secret_store_status(target_secrets)
             checklist = build_credential_setup_checklist(
                 live_insts,
                 live_gdrive,
                 target_secrets,
                 source_required_credentials=source_required_creds,
                 encrypted_credential_keys=enc_keys,
+                prechecked_status=post_kr_status,
             )
             return {
                 "status": "imported",
@@ -2899,6 +2939,7 @@ def import_backup_source(
                 "credentials_imported": creds_imported,
                 "credentials_skipped_existing": creds_skipped_existing,
                 "encrypted_credentials_skipped": False,
+                "keyring_status": post_kr_status,
                 "credential_setup_checklist": checklist,
                 "credential_setup_summary": summarize_credential_checklist(checklist),
                 "warnings": [],
@@ -3141,13 +3182,15 @@ def import_backup_source(
         creds_imported = 0
         creds_skipped_existing = 0
         failed_keyring_keys: list[str] = []
+        locked_import_hint: str | None = None
         keyring_blocked_warning: str | None = None
+        import_kr_status: KeyringStatus | None = None
         if decrypted_entries:
-            kr_status = get_secret_store_status(target_secrets)
-            if not kr_status["available"]:
+            import_kr_status = get_secret_store_status(target_secrets)
+            if not import_kr_status["available"]:
                 keyring_blocked_warning = (
                     f"Database/config import succeeded, but {len(decrypted_entries)} encrypted OS Keyring key(s) "
-                    f"could not be saved. {format_keyring_unavailable_message(kr_status, action='store imported credentials')} "
+                    f"could not be saved. {format_keyring_unavailable_message(import_kr_status, action='store imported credentials')} "
                     "Re-run 'Unlock Encrypted Keys Only' once unlocked."
                 )
             else:
@@ -3164,6 +3207,11 @@ def import_backup_source(
                     try:
                         target_secrets.set_secret(sid, fld, val)
                         creds_imported += 1
+                    except (KeyringLocked, InitError, NoKeyringError) as exc:
+                        failed_keyring_keys.append(f"{sid}:{fld}")
+                        if locked_import_hint is None:
+                            locked_import_hint = str(exc)
+                        continue
                     except Exception:  # noqa: BLE001
                         failed_keyring_keys.append(f"{sid}:{fld}")
                         continue
@@ -3175,9 +3223,11 @@ def import_backup_source(
         if keyring_blocked_warning:
             warnings.append(keyring_blocked_warning)
         if failed_keyring_keys:
+            lock_suffix = f" {locked_import_hint}" if locked_import_hint else ""
             warnings.append(
                 f"Database/config import succeeded, but {len(failed_keyring_keys)} OS Keyring key(s) could not be saved "
-                f"({', '.join(failed_keyring_keys[:6])}). Re-run 'Unlock Encrypted Keys Only' or configure them manually."
+                f"({', '.join(failed_keyring_keys[:6])}).{lock_suffix} "
+                "Re-run 'Unlock Encrypted Keys Only' or configure them manually."
             )
 
         if encrypted_credentials_skipped:
@@ -3193,12 +3243,18 @@ def import_backup_source(
 
         live_insts = target_repo.list_institutions(enabled_only=False)
         live_gdrive = [f.model_dump(mode="json") for f in active_profile.gdrive_folders]
+        post_kr_status = (
+            import_kr_status
+            if (import_kr_status is not None and not failed_keyring_keys)
+            else get_secret_store_status(target_secrets)
+        )
         checklist = build_credential_setup_checklist(
             live_insts,
             live_gdrive,
             target_secrets,
             source_required_credentials=source_required_creds,
             encrypted_credential_keys=enc_keys,
+            prechecked_status=post_kr_status,
         )
 
         return {
@@ -3215,6 +3271,7 @@ def import_backup_source(
             "credentials_imported": creds_imported,
             "credentials_skipped_existing": creds_skipped_existing,
             "encrypted_credentials_skipped": encrypted_credentials_skipped,
+            "keyring_status": post_kr_status,
             "credential_setup_checklist": checklist,
             "credential_setup_summary": summarize_credential_checklist(checklist),
             "warnings": warnings,

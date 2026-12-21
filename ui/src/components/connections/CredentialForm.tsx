@@ -61,7 +61,9 @@ export function CredentialForm({ form, keyringStatus, dataMode = 'live' }: Crede
           className="fp-alert fp-alert--warn"
         >
           OS Keyring ({keyringStatus.backend}) is currently{' '}
-          {keyringStatus.state === 'locked' ? 'locked' : 'unavailable'}. Unlock it before clicking Save to Keyring.
+          {keyringStatus.state === 'locked'
+            ? 'locked. Unlock it before clicking Save to Keyring.'
+            : 'unavailable. Start or configure your OS keyring service before clicking Save to Keyring.'}
         </div>
       )}
       <div className="fp-form-row">

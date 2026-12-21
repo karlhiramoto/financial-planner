@@ -34,6 +34,7 @@ const MIN_PASSPHRASE_LEN = 12;
 
 interface Props {
   connections: ConnectionsPayload;
+  dataMode?: 'demo' | 'live';
   bridge: HostBridge;
   onRefresh: () => Promise<void>;
   onBackupImported?: (mode: 'full' | 'connections_only' | 'credentials_only') => Promise<void>;
@@ -80,7 +81,13 @@ function readFileBytes(file: File): Promise<Uint8Array> {
   });
 }
 
-function statusBadgeInfo(status: CredentialChecklistStatus): { label: string; className: string } {
+function statusBadgeInfo(
+  status: CredentialChecklistStatus,
+  keyringUnverified = false,
+): { label: string; className: string } {
+  if (keyringUnverified && status === 'missing') {
+    return { label: 'Unverified', className: 'fp-badge fp-badge--warn' };
+  }
   switch (status) {
     case 'ready':
       return { label: 'Ready', className: 'fp-badge fp-badge--ok' };
@@ -118,6 +125,35 @@ function actionButtonLabel(item: CredentialChecklistItem): string | null {
   }
 }
 
+function computeChecklistActionCounts(
+  items: CredentialChecklistItem[],
+  summary: CredentialChecklistSummary | undefined,
+  keyringUnavailable: boolean,
+): { actionNeeded: number; keyringUnverifiedCount: number; otherActionNeeded: number } {
+  const actionNeeded =
+    summary?.action_required ??
+    items.filter(
+      (i) =>
+        i.required &&
+        i.institution_enabled &&
+        (i.status === 'missing' || i.status === 'invalid' || i.status === 'config_missing'),
+    ).length;
+  const keyringUnverifiedCount = keyringUnavailable
+    ? items.filter(
+        (i) =>
+          i.required &&
+          i.institution_enabled &&
+          (i.kind === 'keyring_key' || i.kind === 'oauth_or_sca_flow') &&
+          i.status === 'missing',
+      ).length
+    : 0;
+  return {
+    actionNeeded,
+    keyringUnverifiedCount,
+    otherActionNeeded: Math.max(0, actionNeeded - keyringUnverifiedCount),
+  };
+}
+
 function summarizeRecordCounts(summary: Record<string, number>): string {
   const parts: string[] = [];
   const keys: Array<[string, string]> = [
@@ -142,6 +178,7 @@ function summarizeRecordCounts(summary: Record<string, number>): string {
 
 export const BackupRestoreCard: React.FC<Props> = ({
   connections,
+  dataMode,
   bridge,
   onRefresh,
   onBackupImported,
@@ -239,6 +276,8 @@ export const BackupRestoreCard: React.FC<Props> = ({
     }
   }, [bridge]);
 
+  const effectiveMode = dataMode ?? connections.data_mode;
+
   // Reset mode-scoped state, invalidate in-flight RPCs & clear sensitive passphrases whenever Live <-> Demo toggles
   useEffect(() => {
     listSeqRef.current += 1;
@@ -270,7 +309,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
     setExportLabel('');
     setConfirmingFullReplace(false);
     setAllowDemoIntoLive(false);
-  }, [connections.data_mode]);
+  }, [effectiveMode]);
 
   const handleCopyPath = async (text: string, tag: string) => {
     if (!text) return;
@@ -434,7 +473,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
     }
     if (
       inspection.source_data_mode === 'demo' &&
-      connections.data_mode === 'live' &&
+      effectiveMode === 'live' &&
       !allowDemoIntoLive
     ) {
       setImportError('Confirm the Demo-into-Live checkbox above before importing a Demo export into Live mode.');
@@ -587,20 +626,22 @@ export const BackupRestoreCard: React.FC<Props> = ({
       );
     }
 
-    const actionNeeded =
-      summary?.action_required ??
-      items.filter(
-        (i) =>
-          i.required &&
-          i.institution_enabled &&
-          (i.status === 'missing' || i.status === 'invalid' || i.status === 'config_missing'),
-      ).length;
     const readyCount = summary?.ready ?? items.filter((i) => i.status === 'ready').length;
-    const keyringStatus = connections.keyring_status;
+    const keyringStatus =
+      context === 'preview'
+        ? (inspection?.keyring_status ?? connections.keyring_status)
+        : context === 'post_import'
+          ? ((hasRefreshedLiveChecklist ? connections.keyring_status : lastImport?.keyring_status) ??
+            connections.keyring_status)
+          : connections.keyring_status;
     const showKeyringLockedNote =
-      context === 'live' &&
-      connections.data_mode !== 'demo' &&
-      Boolean(keyringStatus && !keyringStatus.available);
+      effectiveMode !== 'demo' && Boolean(keyringStatus && !keyringStatus.available);
+    const isKeyringLocked = keyringStatus?.state === 'locked';
+    const { keyringUnverifiedCount, otherActionNeeded } = computeChecklistActionCounts(
+      items,
+      summary,
+      showKeyringLockedNote,
+    );
 
     return (
       <div className="fp-subpanel fp-backup-checklist" role="region" aria-label={title}>
@@ -610,8 +651,13 @@ export const BackupRestoreCard: React.FC<Props> = ({
           </h4>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             <span className="fp-badge fp-badge--ok">{readyCount} ready</span>
-            {actionNeeded > 0 && (
-              <span className="fp-badge fp-badge--danger">{actionNeeded} setup needed</span>
+            {keyringUnverifiedCount > 0 && (
+              <span className="fp-badge fp-badge--warn">
+                {keyringUnverifiedCount} unverified ({isKeyringLocked ? 'keyring locked' : 'keyring unavailable'})
+              </span>
+            )}
+            {otherActionNeeded > 0 && (
+              <span className="fp-badge fp-badge--danger">{otherActionNeeded} setup needed</span>
             )}
           </div>
         </div>
@@ -623,8 +669,9 @@ export const BackupRestoreCard: React.FC<Props> = ({
             style={{ marginBottom: 8 }}
           >
             OS Keyring ({keyringStatus.backend}) is{' '}
-            {keyringStatus.state === 'locked' ? 'locked' : 'unavailable'} — keyring-backed entries temporarily show as
-            missing until unlocked.
+            {isKeyringLocked
+              ? 'locked — keyring-backed entries cannot be verified until unlocked.'
+              : 'unavailable — keyring-backed entries cannot be verified while the OS keyring service is unavailable.'}
           </div>
         )}
         <div className="fp-table-wrap">
@@ -640,7 +687,10 @@ export const BackupRestoreCard: React.FC<Props> = ({
             </thead>
             <tbody>
               {items.map((item) => {
-                const badge = statusBadgeInfo(item.status);
+                const isKeyringUnverifiedRow =
+                  showKeyringLockedNote &&
+                  (item.kind === 'keyring_key' || item.kind === 'oauth_or_sca_flow');
+                const badge = statusBadgeInfo(item.status, isKeyringUnverifiedRow);
                 const btnLabel = actionButtonLabel(item);
                 return (
                   <tr key={`${item.scope}:${item.key_id}:${item.connector_type}`}>
@@ -700,7 +750,20 @@ export const BackupRestoreCard: React.FC<Props> = ({
     );
   };
 
-  const isDemoMode = connections.data_mode === 'demo';
+  const isDemoMode = effectiveMode === 'demo';
+  const liveKeyringUnavailable =
+    !isDemoMode && Boolean(connections.keyring_status && !connections.keyring_status.available);
+  const {
+    actionNeeded: liveTotalActionNeeded,
+    keyringUnverifiedCount: liveKeyringUnverifiedCount,
+    otherActionNeeded: liveOtherActionNeeded,
+  } = computeChecklistActionCounts(liveChecklist, liveChecklistSummary, liveKeyringUnavailable);
+  const liveChecklistToggleCountLabel =
+    liveKeyringUnavailable && liveKeyringUnverifiedCount > 0
+      ? liveOtherActionNeeded > 0
+        ? `${liveKeyringUnverifiedCount} unverified, ${liveOtherActionNeeded} needed`
+        : `${liveKeyringUnverifiedCount} unverified`
+      : `${liveTotalActionNeeded} needed`;
   const demoIntoLiveBlocked =
     Boolean(inspection) &&
     inspection!.source_data_mode === 'demo' &&
@@ -730,8 +793,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
           aria-expanded={showLiveChecklist}
         >
           <KeyRound size={12} aria-hidden="true" />{' '}
-          {showLiveChecklist ? 'Hide' : 'Show'} Current Machine Keys ({liveChecklistSummary?.action_required ?? 0}{' '}
-          needed)
+          {showLiveChecklist ? 'Hide' : 'Show'} Current Machine Keys ({liveChecklistToggleCountLabel})
         </button>
       </div>
 

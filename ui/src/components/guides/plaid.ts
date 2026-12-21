@@ -78,19 +78,34 @@ export function buildPlaidGuide(base: GuideBase): InstitutionLinkingGuide {
                 { strong: 'Plaid Dashboard → Developers → Keys' },
                 ').',
               ]
-          : [
-              'Sign up for a free ',
-              { strong: 'Plaid Trial Plan' },
-              ' (',
-              { code: 'dashboard.plaid.com/signup' },
-              ' — up to 10 live US/CA bank connections, no business registration needed), copy your ',
-              { strong: 'client_id' },
-              ' and ',
-              { strong: 'Production secret' },
-              ' from Developers → Keys, and save both once in OS Keyring under shared slug ',
-              { code: 'plaid' },
-              '.',
-            ];
+          : ctx.keyringUnavailableState
+            ? [
+                'Your OS Keyring is currently ',
+                { strong: ctx.keyringUnavailableState === 'locked' ? 'locked' : 'unavailable' },
+                ' — saved shared Plaid credentials (',
+                { code: 'plaid:client_id' },
+                ' / ',
+                { code: 'plaid:secret' },
+                ' / optional ',
+                { code: 'plaid:sandbox_secret' },
+                ') cannot be verified right now. ',
+                ctx.keyringUnavailableState === 'locked'
+                  ? 'Unlock your system keyring and click Re-check Keyring before repeating Plaid setup.'
+                  : 'Start or configure your OS keyring service and click Re-check Keyring before repeating Plaid setup.',
+              ]
+            : [
+                'Sign up for a free ',
+                { strong: 'Plaid Trial Plan' },
+                ' (',
+                { code: 'dashboard.plaid.com/signup' },
+                ' — up to 10 live US/CA bank connections, no business registration needed), copy your ',
+                { strong: 'client_id' },
+                ' and ',
+                { strong: 'Production secret' },
+                ' from Developers → Keys, and save both once in OS Keyring under shared slug ',
+                { code: 'plaid' },
+                '.',
+              ];
 
   const countryStepSegments: GuideSegment[] = ctx.isEditing
     ? hasCaGroup

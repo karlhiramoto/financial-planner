@@ -23,7 +23,14 @@ import threading
 from typing import Any, Literal, Protocol, TypedDict
 
 import keyring
-from keyring.errors import InitError, KeyringLocked, NoKeyringError, PasswordDeleteError
+from keyring.errors import (
+    InitError,
+    KeyringError,
+    KeyringLocked,
+    NoKeyringError,
+    PasswordDeleteError,
+    PasswordSetError,
+)
 
 SERVICE_NAME = "antigravity-financial-planner"
 CHUNK_MANIFEST_FLAG = "__fp_chunked_v1__"
@@ -43,24 +50,29 @@ KeyringState = Literal["unlocked", "locked", "unavailable", "in_memory"]
 _LINUX_SECRETSERVICE_BACKEND_LABEL = "Linux Secret Service (GNOME Keyring)"
 _LINUX_SECRETSERVICE_UNLOCK_HINT = (
     "Unlock your desktop keyring (for example via Chrome Remote Desktop or Passwords and Keys / seahorse, "
-    "or run `gnome-keyring-daemon --unlock` in your desktop session), then click Re-check Keyring."
+    "or run `gnome-keyring-daemon --unlock` in your desktop session), then retry."
 )
 _LINUX_KWALLET_BACKEND_LABEL = "KDE KWallet"
 _LINUX_KWALLET_UNLOCK_HINT = (
-    "Unlock your KDE KWallet (for example via KWalletManager in your desktop session), "
-    "then click Re-check Keyring."
+    "Unlock your KDE KWallet (for example via KWalletManager in your desktop session), then retry."
 )
 _MACOS_KEYCHAIN_BACKEND_LABEL = "macOS Keychain"
 _MACOS_KEYCHAIN_UNLOCK_HINT = (
     "Unlock your macOS login keychain via Keychain Access or run "
-    "`security unlock-keychain login.keychain-db` in Terminal, then click Re-check Keyring."
+    "`security unlock-keychain login.keychain-db` in Terminal, then retry."
 )
 _UNAVAILABLE_KEYRING_HINT = (
     "Start or unlock your OS keyring service (GNOME Keyring / Secret Service, KDE KWallet, "
-    "macOS Keychain, or Windows Credential Manager), then click Re-check Keyring."
+    "macOS Keychain, or Windows Credential Manager), then retry."
 )
 
+_SECRETSERVICE_DBUS_TIMEOUT_SECONDS = 3.0
+_SECRETSERVICE_TIMEOUT_SEM = threading.BoundedSemaphore(2)
+_KWALLET_DBUS_TIMEOUT_SECONDS = 3.0
+_KWALLET_LOCK = threading.Lock()
+
 _MACOS_KSEC_UNLOCK_STATE_STATUS = 0x1
+_MACOS_ERR_SEC_USER_CANCELED = -128
 _MACOS_ERR_SEC_NO_DEFAULT_KEYCHAIN = -25307
 _MACOS_ERR_SEC_INTERACTION_NOT_ALLOWED = -25308
 _MACOS_SECURITY_LIB_LOCK = threading.Lock()
@@ -139,7 +151,7 @@ class _UnavailableSecretReadView:
         self._status = status
 
     def get_status(self) -> KeyringStatus:
-        return self._status
+        return KeyringStatus(**self._status)
 
     def get_secret(self, connector_id: str, field: str) -> str | None:
         _secret_key(connector_id, field)
@@ -162,6 +174,17 @@ def non_blocking_read_view(store: SecretStore) -> tuple[SecretStore, KeyringStat
     if status["available"]:
         return store, status
     return _UnavailableSecretReadView(status), status
+
+
+def get_secret_strict(store: SecretStore, connector_id: str, field: str) -> str | None:
+    """Read a secret while propagating `KeyringLocked`/`InitError`/`NoKeyringError` instead of failing closed.
+
+    Used by encrypted backup export so a per-item or transient keyring lock aborts cleanly instead of
+    silently omitting secrets from `credentials.enc`.
+    """
+    if isinstance(store, KeyringSecretStore):
+        return store.get_secret(connector_id, field, raise_on_locked=True)
+    return store.get_secret(connector_id, field)
 
 
 def _is_backend_subclass(obj: Any, module_name: str, class_name: str) -> bool:
@@ -212,25 +235,23 @@ def _import_dbus() -> Any:
 
 def _load_macos_security_framework() -> Any:
     global _MACOS_SECURITY_LIB, _MACOS_SECURITY_LIB_LOADED
-    if _MACOS_SECURITY_LIB_LOADED:
-        return _MACOS_SECURITY_LIB
     with _MACOS_SECURITY_LIB_LOCK:
         if _MACOS_SECURITY_LIB_LOADED:
             return _MACOS_SECURITY_LIB
-        _MACOS_SECURITY_LIB_LOADED = True
-        if sys.platform != "darwin":
-            return None
+        lib: Any = None
         try:
-            lib_path = ctypes.util.find_library("Security")
-            if not lib_path:
-                return None
-            lib = ctypes.CDLL(lib_path)
-            fn = lib.SecKeychainGetStatus
-            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-            fn.restype = ctypes.c_int32
-            _MACOS_SECURITY_LIB = lib
+            if sys.platform == "darwin":
+                lib_path = ctypes.util.find_library("Security")
+                if lib_path:
+                    loaded = ctypes.CDLL(lib_path)
+                    fn = loaded.SecKeychainGetStatus
+                    fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+                    fn.restype = ctypes.c_int32
+                    lib = loaded
         except (AttributeError, OSError):
-            _MACOS_SECURITY_LIB = None
+            lib = None
+        _MACOS_SECURITY_LIB = lib
+        _MACOS_SECURITY_LIB_LOADED = True
         return _MACOS_SECURITY_LIB
 
 
@@ -267,7 +288,43 @@ def _secretservice_query(backend: Any, service: str, username: str, **extra: Any
     return query
 
 
-def _open_secretservice_collection_nonblocking(backend: Any) -> tuple[Any, Any, Any]:
+def _run_secretservice_with_timeout(fn: Any) -> Any:
+    """Execute a SecretService D-Bus operation with a hard timeout and bounded worker slots."""
+    acquire_timeout = min(0.5, max(0.0, float(_SECRETSERVICE_DBUS_TIMEOUT_SECONDS)))
+    if not _SECRETSERVICE_TIMEOUT_SEM.acquire(timeout=acquire_timeout):
+        raise InitError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
+    done = threading.Event()
+    cancelled = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            outcome["value"] = fn(cancelled)
+        except BaseException as exc:  # noqa: BLE001
+            outcome["exc"] = exc
+        finally:
+            _SECRETSERVICE_TIMEOUT_SEM.release()
+            done.set()
+
+    thread = threading.Thread(target=_worker, name="fp-secretservice-dbus", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        _SECRETSERVICE_TIMEOUT_SEM.release()
+        raise
+    if not done.wait(timeout=_SECRETSERVICE_DBUS_TIMEOUT_SECONDS):
+        cancelled.set()
+        raise InitError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
+    if "exc" in outcome:
+        raise outcome["exc"]
+    return outcome.get("value")
+
+
+def _open_secretservice_collection_nonblocking(
+    backend: Any,
+    *,
+    cancelled: threading.Event | None = None,
+) -> tuple[Any, Any, Any]:
     """Open D-Bus session and locate the SecretService collection without ever calling unlock() or create_collection().
 
     Returns `(bus, collection, ss_exc_module)`. Caller MUST close `bus` in `finally`.
@@ -283,12 +340,13 @@ def _open_secretservice_collection_nonblocking(backend: Any) -> tuple[Any, Any, 
 
     item_not_found_cls = getattr(ss_exc, "ItemNotFoundException", ())
     locked_exc_cls = getattr(ss_exc, "LockedException", ())
-    ss_base_exc_cls = getattr(ss_exc, "SecretStorageException", ())
 
     bus: Any = None
+    preferred = getattr(backend, "preferred_collection", None)
     try:
         bus = ss.dbus_init()
-        preferred = getattr(backend, "preferred_collection", None)
+        if cancelled is not None and cancelled.is_set():
+            raise InitError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
         if preferred:
             collection = ss.Collection(bus, preferred)
         else:
@@ -303,13 +361,20 @@ def _open_secretservice_collection_nonblocking(backend: Any) -> tuple[Any, Any, 
                 "Default Linux keyring is locked; skipped interactive unlock prompt to prevent hanging. "
                 + _LINUX_SECRETSERVICE_UNLOCK_HINT
             )
+        if cancelled is not None and cancelled.is_set():
+            raise InitError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
         return bus, collection, ss_exc
     except KeyringLocked:
+        _close_quietly(bus)
+        raise
+    except InitError:
         _close_quietly(bus)
         raise
     except Exception as exc:  # noqa: BLE001
         _close_quietly(bus)
         if item_not_found_cls and isinstance(exc, item_not_found_cls):
+            if preferred:
+                raise InitError("Configured Linux Secret Service preferred_collection was not found.") from exc
             raise KeyringLocked(
                 "Default Linux Secret Service keyring has not been created or unlocked yet. "
                 + _LINUX_SECRETSERVICE_UNLOCK_HINT
@@ -319,14 +384,19 @@ def _open_secretservice_collection_nonblocking(backend: Any) -> tuple[Any, Any, 
                 "Default Linux keyring is locked; skipped interactive unlock prompt to prevent hanging. "
                 + _LINUX_SECRETSERVICE_UNLOCK_HINT
             ) from exc
-        if ss_base_exc_cls and isinstance(exc, ss_base_exc_cls):
-            raise InitError(f"Linux Secret Service unavailable ({type(exc).__name__}).") from exc
         raise InitError(f"Linux Secret Service unavailable ({type(exc).__name__}).") from exc
+    except BaseException:
+        _close_quietly(bus)
+        raise
 
 
 def _probe_secretservice_backend(backend: Any) -> KeyringStatus:
+    def _run(cancelled: threading.Event) -> None:
+        bus, _, _ = _open_secretservice_collection_nonblocking(backend, cancelled=cancelled)
+        _close_quietly(bus)
+
     try:
-        bus, _, _ = _open_secretservice_collection_nonblocking(backend)
+        _run_secretservice_with_timeout(_run)
     except KeyringLocked as exc:
         msg = str(exc)
         reason = msg.replace(_LINUX_SECRETSERVICE_UNLOCK_HINT, "").strip() or (
@@ -339,6 +409,14 @@ def _probe_secretservice_backend(backend: Any) -> KeyringStatus:
             reason=reason,
             unlock_hint=_LINUX_SECRETSERVICE_UNLOCK_HINT,
         )
+    except InitError as exc:
+        return KeyringStatus(
+            available=False,
+            state="unavailable",
+            backend=_LINUX_SECRETSERVICE_BACKEND_LABEL,
+            reason=str(exc) or f"Linux Secret Service unavailable ({type(exc).__name__}).",
+            unlock_hint=_LINUX_SECRETSERVICE_UNLOCK_HINT,
+        )
     except Exception as exc:  # noqa: BLE001
         return KeyringStatus(
             available=False,
@@ -347,7 +425,6 @@ def _probe_secretservice_backend(backend: Any) -> KeyringStatus:
             reason=f"Linux Secret Service unavailable ({type(exc).__name__}).",
             unlock_hint=_LINUX_SECRETSERVICE_UNLOCK_HINT,
         )
-    _close_quietly(bus)
     return KeyringStatus(
         available=True,
         state="unlocked",
@@ -358,86 +435,116 @@ def _probe_secretservice_backend(backend: Any) -> KeyringStatus:
 
 
 def _secretservice_get_password(backend: Any, service: str, username: str) -> str | None:
-    bus, collection, ss_exc = _open_secretservice_collection_nonblocking(backend)
-    locked_exc_cls = getattr(ss_exc, "LockedException", ())
-    try:
-        items = collection.search_items(_secretservice_query(backend, service, username))
-        for item in items:
-            if item.is_locked():
+    def _run(cancelled: threading.Event) -> str | None:
+        bus, collection, ss_exc = _open_secretservice_collection_nonblocking(backend, cancelled=cancelled)
+        locked_exc_cls = getattr(ss_exc, "LockedException", ())
+        try:
+            items = collection.search_items(_secretservice_query(backend, service, username))
+            for item in items:
+                if item.is_locked():
+                    raise KeyringLocked(
+                        "Linux Secret Service entry is locked; skipped interactive unlock prompt to prevent hanging. "
+                        + _LINUX_SECRETSERVICE_UNLOCK_HINT
+                    )
+                raw_secret = item.get_secret()
+                if isinstance(raw_secret, bytes):
+                    return raw_secret.decode("utf-8")
+                return str(raw_secret)
+            return None
+        except KeyringLocked:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if locked_exc_cls and isinstance(exc, locked_exc_cls):
                 raise KeyringLocked(
                     "Linux Secret Service entry is locked; skipped interactive unlock prompt to prevent hanging. "
                     + _LINUX_SECRETSERVICE_UNLOCK_HINT
-                )
-            raw_secret = item.get_secret()
-            if isinstance(raw_secret, bytes):
-                return raw_secret.decode("utf-8")
-            return str(raw_secret)
-        return None
-    except KeyringLocked:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        if locked_exc_cls and isinstance(exc, locked_exc_cls):
-            raise KeyringLocked(
-                "Linux Secret Service entry is locked; skipped interactive unlock prompt to prevent hanging. "
-                + _LINUX_SECRETSERVICE_UNLOCK_HINT
-            ) from exc
-        raise
-    finally:
-        _close_quietly(bus)
+                ) from exc
+            raise
+        finally:
+            _close_quietly(bus)
+
+    return _run_secretservice_with_timeout(_run)
 
 
 def _secretservice_set_password(backend: Any, service: str, username: str, password: str) -> None:
-    bus, collection, ss_exc = _open_secretservice_collection_nonblocking(backend)
-    locked_exc_cls = getattr(ss_exc, "LockedException", ())
-    try:
-        appid = getattr(backend, "appid", "Python keyring library")
-        attributes = _secretservice_query(backend, service, username, application=appid)
-        label = f"Password for '{username}' on '{service}'"
-        collection.create_item(label, attributes, password, replace=True)
-    except KeyringLocked:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        if locked_exc_cls and isinstance(exc, locked_exc_cls):
-            raise KeyringLocked(
-                "Default Linux keyring locked while saving credential. " + _LINUX_SECRETSERVICE_UNLOCK_HINT
-            ) from exc
-        raise
-    finally:
-        _close_quietly(bus)
+    def _run(cancelled: threading.Event) -> None:
+        bus, collection, ss_exc = _open_secretservice_collection_nonblocking(backend, cancelled=cancelled)
+        locked_exc_cls = getattr(ss_exc, "LockedException", ())
+        try:
+            for item in collection.search_items(_secretservice_query(backend, service, username)):
+                if item.is_locked():
+                    raise KeyringLocked(
+                        "Linux Secret Service entry is locked; skipped interactive unlock prompt to prevent hanging. "
+                        + _LINUX_SECRETSERVICE_UNLOCK_HINT
+                    )
+            if cancelled.is_set():
+                raise InitError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
+            appid = getattr(backend, "appid", "Python keyring library")
+            attributes = _secretservice_query(backend, service, username, application=appid)
+            label = f"Password for '{username}' on '{service}'"
+            collection.create_item(label, attributes, password, replace=True)
+        except (KeyringLocked, InitError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if locked_exc_cls and isinstance(exc, locked_exc_cls):
+                raise KeyringLocked(
+                    "Default Linux keyring locked while saving credential. " + _LINUX_SECRETSERVICE_UNLOCK_HINT
+                ) from exc
+            raise
+        finally:
+            _close_quietly(bus)
+
+    _run_secretservice_with_timeout(_run)
 
 
 def _secretservice_delete_password(backend: Any, service: str, username: str) -> None:
-    bus, collection, ss_exc = _open_secretservice_collection_nonblocking(backend)
-    locked_exc_cls = getattr(ss_exc, "LockedException", ())
-    try:
-        items = collection.search_items(_secretservice_query(backend, service, username))
-        for item in items:
-            if item.is_locked():
+    def _run(cancelled: threading.Event) -> None:
+        bus, collection, ss_exc = _open_secretservice_collection_nonblocking(backend, cancelled=cancelled)
+        locked_exc_cls = getattr(ss_exc, "LockedException", ())
+        try:
+            items = collection.search_items(_secretservice_query(backend, service, username))
+            for item in items:
+                if item.is_locked():
+                    raise KeyringLocked(
+                        "Linux Secret Service entry is locked; skipped interactive unlock prompt to prevent hanging. "
+                        + _LINUX_SECRETSERVICE_UNLOCK_HINT
+                    )
+                if cancelled.is_set():
+                    raise InitError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
+                item.delete()
+                return
+            raise PasswordDeleteError("No such password!")
+        except (KeyringLocked, PasswordDeleteError, InitError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if locked_exc_cls and isinstance(exc, locked_exc_cls):
                 raise KeyringLocked(
-                    "Linux Secret Service entry is locked; skipped interactive unlock prompt to prevent hanging. "
-                    + _LINUX_SECRETSERVICE_UNLOCK_HINT
-                )
-            item.delete()
-            return
-        raise PasswordDeleteError("No such password!")
-    except (KeyringLocked, PasswordDeleteError):
-        raise
-    except Exception as exc:  # noqa: BLE001
-        if locked_exc_cls and isinstance(exc, locked_exc_cls):
-            raise KeyringLocked(
-                "Default Linux keyring locked while deleting credential. " + _LINUX_SECRETSERVICE_UNLOCK_HINT
-            ) from exc
-        raise
-    finally:
-        _close_quietly(bus)
+                    "Default Linux keyring locked while deleting credential. " + _LINUX_SECRETSERVICE_UNLOCK_HINT
+                ) from exc
+            raise
+        finally:
+            _close_quietly(bus)
+
+    _run_secretservice_with_timeout(_run)
 
 
-def _probe_kwallet_backend(backend: Any) -> KeyringStatus:
+def _dbus_call_with_timeout(fn: Any, *args: Any) -> Any:
+    """Invoke a D-Bus proxy method with an explicit timeout, falling back for minimal test doubles."""
+    try:
+        return fn(*args, timeout=_KWALLET_DBUS_TIMEOUT_SECONDS)
+    except TypeError as exc:
+        if "timeout" in str(exc):
+            return fn(*args)
+        raise
+
+
+def _probe_kwallet_backend_unlocked(backend: Any) -> KeyringStatus:
+    """Probe KDE KWallet status over D-Bus without calling `open()` or auto-activating an inactive daemon."""
     try:
         handle = getattr(backend, "handle", -1)
         existing_iface = getattr(backend, "iface", None)
-        if isinstance(handle, int) and handle >= 0 and existing_iface is not None:
-            if bool(existing_iface.isOpen(handle)):
+        if isinstance(handle, int) and not isinstance(handle, bool) and handle >= 0 and existing_iface is not None:
+            if bool(_dbus_call_with_timeout(existing_iface.isOpen, handle)):
                 return KeyringStatus(
                     available=True,
                     state="unlocked",
@@ -449,11 +556,50 @@ def _probe_kwallet_backend(backend: Any) -> KeyringStatus:
         dbus = _import_dbus()
         bus = dbus.SessionBus()
         bus_name = getattr(backend, "bus_name", "org.kde.kwalletd5")
+        call_blocking = getattr(bus, "call_blocking", None)
+        name_has_owner = getattr(bus, "name_has_owner", None)
+        has_owner: bool | None = None
+        if callable(call_blocking):
+            has_owner = bool(
+                call_blocking(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "NameHasOwner",
+                    "s",
+                    (bus_name,),
+                    timeout=_KWALLET_DBUS_TIMEOUT_SECONDS,
+                )
+            )
+        elif callable(name_has_owner):
+            has_owner = bool(name_has_owner(bus_name))
+        if has_owner is False:
+            return KeyringStatus(
+                available=False,
+                state="unavailable",
+                backend=_LINUX_KWALLET_BACKEND_LABEL,
+                reason="KDE KWallet D-Bus service is not running in this session.",
+                unlock_hint=_LINUX_KWALLET_UNLOCK_HINT,
+            )
         object_path = getattr(backend, "object_path", "/modules/kwalletd5")
-        remote_obj = bus.get_object(bus_name, object_path)
+        try:
+            remote_obj = bus.get_object(bus_name, object_path, introspect=False)
+        except TypeError as exc:
+            if "introspect" in str(exc):
+                remote_obj = bus.get_object(bus_name, object_path)
+            else:
+                raise
         iface = dbus.Interface(remote_obj, "org.kde.KWallet")
-        wallet_name = iface.networkWallet()
-        if not wallet_name or not bool(iface.isOpen(wallet_name)):
+        wallet_name = _dbus_call_with_timeout(iface.networkWallet)
+        if not wallet_name:
+            return KeyringStatus(
+                available=False,
+                state="unavailable",
+                backend=_LINUX_KWALLET_BACKEND_LABEL,
+                reason="KDE KWallet is disabled or has no configured network wallet.",
+                unlock_hint=_LINUX_KWALLET_UNLOCK_HINT,
+            )
+        if not bool(_dbus_call_with_timeout(iface.isOpen, wallet_name)):
             return KeyringStatus(
                 available=False,
                 state="locked",
@@ -478,7 +624,119 @@ def _probe_kwallet_backend(backend: Any) -> KeyringStatus:
         )
 
 
-def _probe_macos_backend() -> KeyringStatus:
+def _probe_kwallet_backend(backend: Any) -> KeyringStatus:
+    with _KWALLET_LOCK:
+        return _probe_kwallet_backend_unlocked(backend)
+
+
+def _kwallet_open_handle_if_ready(backend: Any) -> tuple[Any, int, str] | None:
+    """Return `(iface, handle, appid)` when `backend` already holds an open KWallet handle."""
+    handle = getattr(backend, "handle", -1)
+    iface = getattr(backend, "iface", None)
+    if isinstance(handle, int) and not isinstance(handle, bool) and handle >= 0 and iface is not None:
+        if all(
+            callable(getattr(iface, m, None))
+            for m in ("isOpen", "hasEntry", "readPassword", "writePassword", "removeEntry")
+        ):
+            try:
+                is_open = bool(_dbus_call_with_timeout(iface.isOpen, handle))
+            except Exception as exc:  # noqa: BLE001
+                raise InitError(f"KDE KWallet unavailable ({type(exc).__name__}).") from exc
+            if is_open:
+                appid = str(getattr(backend, "appid", "Python keyring library"))
+                return iface, handle, appid
+    return None
+
+
+def _check_kwallet_rc(iface: Any, handle: int, rc: Any, action: str) -> None:
+    """Reject non-zero KWallet D-Bus return codes instead of treating failed writes/deletes as success."""
+    if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+        try:
+            still_open = bool(_dbus_call_with_timeout(iface.isOpen, handle))
+        except Exception:  # noqa: BLE001
+            still_open = True
+        if not still_open:
+            raise KeyringLocked(
+                f"KDE KWallet locked while {action} credential. " + _LINUX_KWALLET_UNLOCK_HINT
+            )
+        msg = f"KDE KWallet failed while {action} credential (code {rc})."
+        if action == "saving":
+            raise PasswordSetError(msg)
+        raise KeyringError(msg)
+
+
+def _kwallet_get_password(backend: Any, service: str, username: str) -> str | None:
+    with _KWALLET_LOCK:
+        direct = _kwallet_open_handle_if_ready(backend)
+        if direct is not None:
+            iface, handle, appid = direct
+            if not bool(_dbus_call_with_timeout(iface.hasEntry, handle, service, username, appid)):
+                return None
+            return str(_dbus_call_with_timeout(iface.readPassword, handle, service, username, appid))
+        # Always verify open state atomically under _KWALLET_LOCK when handle < 0 so a cross-process
+        # close cannot slip between a prior probe and backend.connected() -> open().
+        status = _probe_kwallet_backend_unlocked(backend)
+        if not status["available"]:
+            _raise_for_unavailable_status(status)
+        return backend.get_password(service, username)
+
+
+def _kwallet_set_password(backend: Any, service: str, username: str, password: str) -> None:
+    with _KWALLET_LOCK:
+        direct = _kwallet_open_handle_if_ready(backend)
+        if direct is not None:
+            iface, handle, appid = direct
+            rc = _dbus_call_with_timeout(iface.writePassword, handle, service, username, password, appid)
+            _check_kwallet_rc(iface, handle, rc, "saving")
+            return
+        status = _probe_kwallet_backend_unlocked(backend)
+        if not status["available"]:
+            _raise_for_unavailable_status(status)
+        try:
+            backend.set_password(service, username, password)
+        except PasswordSetError as exc:
+            if "cancelled by user" in str(exc).lower():
+                raise KeyringLocked(
+                    "KDE KWallet access was cancelled or locked. " + _LINUX_KWALLET_UNLOCK_HINT
+                ) from exc
+            raise
+
+
+def _kwallet_delete_password(backend: Any, service: str, username: str) -> None:
+    with _KWALLET_LOCK:
+        direct = _kwallet_open_handle_if_ready(backend)
+        if direct is not None:
+            iface, handle, appid = direct
+            if not bool(_dbus_call_with_timeout(iface.hasEntry, handle, service, username, appid)):
+                raise PasswordDeleteError("Password not found")
+            rc = _dbus_call_with_timeout(iface.removeEntry, handle, service, username, appid)
+            _check_kwallet_rc(iface, handle, rc, "deleting")
+            return
+        status = _probe_kwallet_backend_unlocked(backend)
+        if not status["available"]:
+            _raise_for_unavailable_status(status)
+        try:
+            backend.delete_password(service, username)
+        except PasswordDeleteError as exc:
+            if "cancelled by user" in str(exc).lower():
+                raise KeyringLocked(
+                    "KDE KWallet access was cancelled or locked. " + _LINUX_KWALLET_UNLOCK_HINT
+                ) from exc
+            raise
+
+
+def _probe_macos_backend(backend: Any = None) -> KeyringStatus:
+    # When a custom KEYCHAIN_PATH is configured on macOS.Keyring, fail open rather than falsely
+    # blocking based on the default login keychain's lock state.
+    custom_keychain = getattr(backend, "keychain", None) if backend is not None else None
+    if isinstance(custom_keychain, str) and custom_keychain.strip():
+        return KeyringStatus(
+            available=True,
+            state="unlocked",
+            backend=_MACOS_KEYCHAIN_BACKEND_LABEL,
+            reason=None,
+            unlock_hint=None,
+        )
     res = _macos_keychain_get_status()
     if res is not None:
         rc, status_bits = res
@@ -515,7 +773,23 @@ def _is_macos_interaction_not_allowed(exc: BaseException) -> bool:
         for arg in getattr(cur, "args", ()):
             if arg == _MACOS_ERR_SEC_INTERACTION_NOT_ALLOWED:
                 return True
-        if str(_MACOS_ERR_SEC_INTERACTION_NOT_ALLOWED) in str(cur):
+        if re.search(rf"(?<!\d){_MACOS_ERR_SEC_INTERACTION_NOT_ALLOWED}(?!\d)", str(cur)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _is_macos_keychain_denied(exc: BaseException) -> bool:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ == "KeychainDenied":
+            return True
+        for arg in getattr(cur, "args", ()):
+            if arg == _MACOS_ERR_SEC_USER_CANCELED:
+                return True
+        if f"({_MACOS_ERR_SEC_USER_CANCELED}," in str(cur):
             return True
         cur = cur.__cause__ or cur.__context__
     return False
@@ -527,7 +801,7 @@ def _probe_single_backend(backend: Any) -> KeyringStatus:
     if _is_backend_subclass(backend, "keyring.backends.kwallet", "DBusKeyring"):
         return _probe_kwallet_backend(backend)
     if _is_backend_subclass(backend, "keyring.backends.macOS", "Keyring"):
-        return _probe_macos_backend()
+        return _probe_macos_backend(backend)
     if _is_backend_subclass(backend, "keyring.backends.Windows", "WinVaultKeyring"):
         return KeyringStatus(
             available=True,
@@ -569,18 +843,20 @@ def _raise_for_unavailable_status(status: KeyringStatus) -> None:
     raise InitError(format_keyring_unavailable_message(status))
 
 
-def _single_backend_get_password(backend: Any, service: str, username: str) -> str | None:
+def _single_backend_get_password(
+    backend: Any, service: str, username: str, *, skip_probe: bool = False
+) -> str | None:
+    if _is_non_persistent_backend(backend):
+        _raise_for_unavailable_status(_probe_single_backend(backend))
     if _is_backend_subclass(backend, "keyring.backends.SecretService", "Keyring"):
         return _secretservice_get_password(backend, service, username)
     if _is_backend_subclass(backend, "keyring.backends.kwallet", "DBusKeyring"):
-        status = _probe_kwallet_backend(backend)
-        if not status["available"]:
-            _raise_for_unavailable_status(status)
-        return backend.get_password(service, username)
+        return _kwallet_get_password(backend, service, username)
     if _is_backend_subclass(backend, "keyring.backends.macOS", "Keyring"):
-        status = _probe_macos_backend()
-        if not status["available"]:
-            _raise_for_unavailable_status(status)
+        if not skip_probe:
+            status = _probe_macos_backend(backend)
+            if not status["available"]:
+                _raise_for_unavailable_status(status)
         try:
             return backend.get_password(service, username)
         except KeyringLocked as exc:
@@ -597,20 +873,22 @@ def _single_backend_get_password(backend: Any, service: str, username: str) -> s
     return backend.get_password(service, username)
 
 
-def _single_backend_set_password(backend: Any, service: str, username: str, password: str) -> None:
+def _single_backend_set_password(
+    backend: Any, service: str, username: str, password: str, *, skip_probe: bool = False
+) -> None:
+    if _is_non_persistent_backend(backend):
+        _raise_for_unavailable_status(_probe_single_backend(backend))
     if _is_backend_subclass(backend, "keyring.backends.SecretService", "Keyring"):
         _secretservice_set_password(backend, service, username, password)
         return
     if _is_backend_subclass(backend, "keyring.backends.kwallet", "DBusKeyring"):
-        status = _probe_kwallet_backend(backend)
-        if not status["available"]:
-            _raise_for_unavailable_status(status)
-        backend.set_password(service, username, password)
+        _kwallet_set_password(backend, service, username, password)
         return
     if _is_backend_subclass(backend, "keyring.backends.macOS", "Keyring"):
-        status = _probe_macos_backend()
-        if not status["available"]:
-            _raise_for_unavailable_status(status)
+        if not skip_probe:
+            status = _probe_macos_backend(backend)
+            if not status["available"]:
+                _raise_for_unavailable_status(status)
         try:
             backend.set_password(service, username, password)
             return
@@ -628,20 +906,22 @@ def _single_backend_set_password(backend: Any, service: str, username: str, pass
     backend.set_password(service, username, password)
 
 
-def _single_backend_delete_password(backend: Any, service: str, username: str) -> None:
+def _single_backend_delete_password(
+    backend: Any, service: str, username: str, *, skip_probe: bool = False
+) -> None:
+    if _is_non_persistent_backend(backend):
+        _raise_for_unavailable_status(_probe_single_backend(backend))
     if _is_backend_subclass(backend, "keyring.backends.SecretService", "Keyring"):
         _secretservice_delete_password(backend, service, username)
         return
     if _is_backend_subclass(backend, "keyring.backends.kwallet", "DBusKeyring"):
-        status = _probe_kwallet_backend(backend)
-        if not status["available"]:
-            _raise_for_unavailable_status(status)
-        backend.delete_password(service, username)
+        _kwallet_delete_password(backend, service, username)
         return
     if _is_backend_subclass(backend, "keyring.backends.macOS", "Keyring"):
-        status = _probe_macos_backend()
-        if not status["available"]:
-            _raise_for_unavailable_status(status)
+        if not skip_probe:
+            status = _probe_macos_backend(backend)
+            if not status["available"]:
+                _raise_for_unavailable_status(status)
         try:
             backend.delete_password(service, username)
             return
@@ -654,6 +934,10 @@ def _single_backend_delete_password(backend: Any, service: str, username: str) -
                 raise KeyringLocked(
                     "macOS Keychain requires interactive authorization in a non-interactive session (-25308). "
                     + _MACOS_KEYCHAIN_UNLOCK_HINT
+                ) from exc
+            if _is_macos_keychain_denied(exc):
+                raise KeyringLocked(
+                    "macOS Keychain access was denied or locked (-128). " + _MACOS_KEYCHAIN_UNLOCK_HINT
                 ) from exc
             raise
     backend.delete_password(service, username)
@@ -748,10 +1032,34 @@ class KeyringSecretStore:
         self._max_chunk_utf16_bytes = max_chunk_utf16_bytes
         self._lock = threading.Lock()
 
+    def _resolve_active_and_children(self) -> tuple[Any, list[Any] | None]:
+        """Resolve the active backend (and flattened ChainerBackend children), translating init errors to InitError."""
+        try:
+            active = _resolve_active_backend(self._backend)
+            if _is_backend_subclass(active, "keyring.backends.chainer", "ChainerBackend"):
+                return active, _unwrap_chainer_backends(active)
+            return active, None
+        except (KeyringLocked, InitError, NoKeyringError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise InitError(
+                format_keyring_unavailable_message(
+                    KeyringStatus(
+                        available=False,
+                        state="unavailable",
+                        backend="OS Keyring",
+                        reason=f"Could not initialize OS Keyring ({type(exc).__name__}).",
+                        unlock_hint=_UNAVAILABLE_KEYRING_HINT,
+                    )
+                )
+            ) from exc
+
     def get_status(self) -> KeyringStatus:
         """Probe active OS Keyring availability/lock state without triggering interactive password prompts."""
         try:
             active = _resolve_active_backend(self._backend)
+            is_chainer = _is_backend_subclass(active, "keyring.backends.chainer", "ChainerBackend")
+            children = _unwrap_chainer_backends(active) if is_chainer else None
         except Exception as exc:  # noqa: BLE001
             return KeyringStatus(
                 available=False,
@@ -761,10 +1069,9 @@ class KeyringSecretStore:
                 unlock_hint=_UNAVAILABLE_KEYRING_HINT,
             )
 
-        if not _is_backend_subclass(active, "keyring.backends.chainer", "ChainerBackend"):
+        if children is None:
             return _probe_single_backend(active)
 
-        children = _unwrap_chainer_backends(active)
         usable = [c for c in children if not _is_non_persistent_backend(c)]
         if not usable:
             return KeyringStatus(
@@ -775,26 +1082,29 @@ class KeyringSecretStore:
                 unlock_hint=_UNAVAILABLE_KEYRING_HINT,
             )
 
-        primary_status = _probe_single_backend(usable[0])
-        if primary_status["available"] or primary_status["state"] == "locked":
-            # Primary locked must report locked (never silently mask behind a lower-priority keyring).
-            return primary_status
-
-        first_locked: KeyringStatus | None = None
-        for child in usable[1:]:
+        first_unavailable: KeyringStatus | None = None
+        for child in usable:
             st = _probe_single_backend(child)
-            if st["available"]:
+            if st["available"] or st["state"] == "locked":
+                # Highest-priority non-unavailable backend governs lock state (never mask a locked
+                # higher-priority keyring behind a lower-priority unlocked one).
                 return st
-            if st["state"] == "locked" and first_locked is None:
-                first_locked = st
-        return first_locked or primary_status
+            if first_unavailable is None:
+                first_unavailable = st
+        return first_unavailable or KeyringStatus(
+            available=False,
+            state="unavailable",
+            backend="No OS Keyring",
+            reason="No supported OS Keyring backend is available in this session.",
+            unlock_hint=_UNAVAILABLE_KEYRING_HINT,
+        )
 
     def _dispatch_get_password(self, service: str, username: str) -> str | None:
-        active = _resolve_active_backend(self._backend)
-        if not _is_backend_subclass(active, "keyring.backends.chainer", "ChainerBackend"):
+        active, children = self._resolve_active_and_children()
+        if children is None:
             return _single_backend_get_password(active, service, username)
 
-        usable = [c for c in _unwrap_chainer_backends(active) if not _is_non_persistent_backend(c)]
+        usable = [c for c in children if not _is_non_persistent_backend(c)]
         if not usable:
             raise NoKeyringError(
                 format_keyring_unavailable_message(
@@ -808,41 +1118,78 @@ class KeyringSecretStore:
                 )
             )
 
-        primary = usable[0]
-        primary_status = _probe_single_backend(primary)
-        if primary_status["state"] == "locked":
-            _raise_for_unavailable_status(primary_status)
-
         any_usable_checked = False
-        first_unavailable: KeyringStatus | None = None
-        for idx, child in enumerate(usable):
-            status = primary_status if idx == 0 else _probe_single_backend(child)
+        first_locked_exc: KeyringLocked | None = None
+        first_locked_status: KeyringStatus | None = None
+        first_unavailable_exc: InitError | None = None
+        first_unavailable_status: KeyringStatus | None = None
+        for child in usable:
+            if _is_backend_subclass(child, "keyring.backends.SecretService", "Keyring"):
+                try:
+                    val = _secretservice_get_password(child, service, username)
+                except KeyringLocked as exc:
+                    if not any_usable_checked:
+                        # Highest-priority non-unavailable backend is locked: fail fast (matches get_status/set).
+                        raise
+                    if first_locked_exc is None:
+                        first_locked_exc = exc
+                    continue
+                except InitError as exc:
+                    if first_unavailable_exc is None:
+                        first_unavailable_exc = exc
+                    continue
+                any_usable_checked = True
+                if val is not None:
+                    return val
+                continue
+
+            status = _probe_single_backend(child)
+            if status["state"] == "locked":
+                if not any_usable_checked:
+                    _raise_for_unavailable_status(status)
+                if first_locked_status is None:
+                    first_locked_status = status
+                # Skip locked secondary backends so cache misses never fall through and hang.
+                continue
             if not status["available"]:
-                if first_unavailable is None:
-                    first_unavailable = status
-                # Skip locked/unavailable secondary backends so cache misses never fall through and hang.
+                if first_unavailable_status is None:
+                    first_unavailable_status = status
+                continue
+            was_first_active = not any_usable_checked
+            try:
+                val = _single_backend_get_password(child, service, username, skip_probe=True)
+            except KeyringLocked as exc:
+                if was_first_active:
+                    raise
+                if first_locked_exc is None:
+                    first_locked_exc = exc
+                continue
+            except InitError as exc:
+                if first_unavailable_exc is None:
+                    first_unavailable_exc = exc
                 continue
             any_usable_checked = True
-            try:
-                val = _single_backend_get_password(child, service, username)
-            except KeyringLocked:
-                if idx == 0:
-                    raise
-                continue
             if val is not None:
                 return val
 
-        if not any_usable_checked and first_unavailable is not None:
-            _raise_for_unavailable_status(first_unavailable)
+        if not any_usable_checked:
+            if first_locked_exc is not None:
+                raise first_locked_exc
+            if first_locked_status is not None:
+                _raise_for_unavailable_status(first_locked_status)
+            if first_unavailable_exc is not None:
+                raise first_unavailable_exc
+            if first_unavailable_status is not None:
+                _raise_for_unavailable_status(first_unavailable_status)
         return None
 
     def _dispatch_set_password(self, service: str, username: str, password: str) -> None:
-        active = _resolve_active_backend(self._backend)
-        if not _is_backend_subclass(active, "keyring.backends.chainer", "ChainerBackend"):
+        active, children = self._resolve_active_and_children()
+        if children is None:
             _single_backend_set_password(active, service, username, password)
             return
 
-        usable = [c for c in _unwrap_chainer_backends(active) if not _is_non_persistent_backend(c)]
+        usable = [c for c in children if not _is_non_persistent_backend(c)]
         if not usable:
             raise NoKeyringError(
                 format_keyring_unavailable_message(
@@ -856,66 +1203,139 @@ class KeyringSecretStore:
                 )
             )
 
-        first_unavailable: KeyringStatus | None = None
+        first_unavailable_exc: InitError | None = None
+        first_unavailable_status: KeyringStatus | None = None
         for child in usable:
+            if _is_backend_subclass(child, "keyring.backends.SecretService", "Keyring"):
+                try:
+                    _secretservice_set_password(child, service, username, password)
+                    return
+                except KeyringLocked:
+                    # Never silently split-brain writes onto a secondary keyring when a higher-priority one is locked.
+                    raise
+                except InitError as exc:
+                    if first_unavailable_exc is None:
+                        first_unavailable_exc = exc
+                    continue
+                except NotImplementedError:
+                    continue
+
             status = _probe_single_backend(child)
             if status["state"] == "locked":
                 # Never silently split-brain writes onto a secondary keyring when a higher-priority one is locked.
                 _raise_for_unavailable_status(status)
             if not status["available"]:
-                if first_unavailable is None:
-                    first_unavailable = status
+                if first_unavailable_status is None:
+                    first_unavailable_status = status
                 continue
             try:
-                _single_backend_set_password(child, service, username, password)
+                _single_backend_set_password(child, service, username, password, skip_probe=True)
                 return
+            except InitError as exc:
+                if first_unavailable_exc is None:
+                    first_unavailable_exc = exc
+                continue
             except NotImplementedError:
                 continue
-        if first_unavailable is not None:
-            _raise_for_unavailable_status(first_unavailable)
+        if first_unavailable_exc is not None:
+            raise first_unavailable_exc
+        if first_unavailable_status is not None:
+            _raise_for_unavailable_status(first_unavailable_status)
         raise NoKeyringError("No writable OS Keyring backend is available.")
 
     def _dispatch_delete_password(self, service: str, username: str) -> None:
-        active = _resolve_active_backend(self._backend)
-        if not _is_backend_subclass(active, "keyring.backends.chainer", "ChainerBackend"):
+        active, children = self._resolve_active_and_children()
+        if children is None:
             _single_backend_delete_password(active, service, username)
             return
 
-        usable = [c for c in _unwrap_chainer_backends(active) if not _is_non_persistent_backend(c)]
+        usable = [c for c in children if not _is_non_persistent_backend(c)]
         if not usable:
-            raise NoKeyringError("No OS Keyring backend is available.")
-
-        primary_status = _probe_single_backend(usable[0])
-        if primary_status["state"] == "locked":
-            _raise_for_unavailable_status(primary_status)
+            raise NoKeyringError(
+                format_keyring_unavailable_message(
+                    KeyringStatus(
+                        available=False,
+                        state="unavailable",
+                        backend="No OS Keyring",
+                        reason="No supported OS Keyring backend is available in this session.",
+                        unlock_hint=_UNAVAILABLE_KEYRING_HINT,
+                    )
+                )
+            )
 
         any_usable_checked = False
-        first_unavailable: KeyringStatus | None = None
+        first_locked_exc: KeyringLocked | None = None
+        first_locked_status: KeyringStatus | None = None
+        first_unavailable_exc: InitError | None = None
+        first_unavailable_status: KeyringStatus | None = None
         saw_not_found = False
-        for idx, child in enumerate(usable):
-            status = primary_status if idx == 0 else _probe_single_backend(child)
-            if not status["available"]:
-                if first_unavailable is None:
-                    first_unavailable = status
+        for child in usable:
+            if _is_backend_subclass(child, "keyring.backends.SecretService", "Keyring"):
+                try:
+                    _secretservice_delete_password(child, service, username)
+                    return
+                except NotImplementedError:
+                    continue
+                except PasswordDeleteError:
+                    any_usable_checked = True
+                    saw_not_found = True
+                    continue
+                except KeyringLocked as exc:
+                    if not any_usable_checked:
+                        raise
+                    if first_locked_exc is None:
+                        first_locked_exc = exc
+                    continue
+                except InitError as exc:
+                    if first_unavailable_exc is None:
+                        first_unavailable_exc = exc
+                    continue
+
+            status = _probe_single_backend(child)
+            if status["state"] == "locked":
+                if not any_usable_checked:
+                    _raise_for_unavailable_status(status)
+                if first_locked_status is None:
+                    first_locked_status = status
                 continue
-            any_usable_checked = True
+            if not status["available"]:
+                if first_unavailable_status is None:
+                    first_unavailable_status = status
+                continue
+            was_first_active = not any_usable_checked
             try:
-                _single_backend_delete_password(child, service, username)
+                _single_backend_delete_password(child, service, username, skip_probe=True)
                 return
             except NotImplementedError:
                 continue
             except PasswordDeleteError:
+                any_usable_checked = True
                 saw_not_found = True
                 continue
-            except KeyringLocked:
-                if idx == 0:
+            except KeyringLocked as exc:
+                if was_first_active:
                     raise
+                if first_locked_exc is None:
+                    first_locked_exc = exc
+                continue
+            except InitError as exc:
+                if first_unavailable_exc is None:
+                    first_unavailable_exc = exc
                 continue
 
+        # Never report "already deleted" (PasswordDeleteError) when a locked secondary backend
+        # could not be checked and may still hold the secret.
+        if first_locked_exc is not None:
+            raise first_locked_exc
+        if first_locked_status is not None:
+            _raise_for_unavailable_status(first_locked_status)
         if saw_not_found:
             raise PasswordDeleteError("No such password!")
-        if not any_usable_checked and first_unavailable is not None:
-            _raise_for_unavailable_status(first_unavailable)
+        if not any_usable_checked:
+            if first_unavailable_exc is not None:
+                raise first_unavailable_exc
+            if first_unavailable_status is not None:
+                _raise_for_unavailable_status(first_unavailable_status)
         raise PasswordDeleteError("No such password!")
 
     def _best_effort_delete_raw(self, key: str) -> None:
@@ -994,10 +1414,14 @@ class KeyringSecretStore:
             if previous_manifest is not None:
                 self._best_effort_delete_generation(base_key, previous_manifest[0], previous_manifest[1])
 
-    def get_secret(self, connector_id: str, field: str) -> str | None:
+    def get_secret(self, connector_id: str, field: str, *, raise_on_locked: bool = False) -> str | None:
         base_key = _secret_key(connector_id, field)
         try:
             raw = self._read_raw(base_key)
+        except (KeyringLocked, InitError, NoKeyringError):
+            if raise_on_locked:
+                raise
+            return None
         except Exception:  # noqa: BLE001
             # Fail closed on backend read errors (including KeyringLocked and Windows pywintypes.error)
             # so read-only status checks (has_secret / get_connections_status) never crash or hang.
@@ -1017,6 +1441,10 @@ class KeyringSecretStore:
         for idx in range(count):
             try:
                 part = self._read_raw(_chunk_key(base_key, gen, idx))
+            except (KeyringLocked, InitError, NoKeyringError):
+                if raise_on_locked:
+                    raise
+                return None
             except Exception:  # noqa: BLE001
                 return None
             if part is None:

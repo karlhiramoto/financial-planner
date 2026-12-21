@@ -38,6 +38,7 @@ interface InstitutionFormProps {
   modeSwitching?: boolean;
   /** The credential form's save is in flight: the guide's Pre-fill buttons are `aria-disabled`. */
   savingCredential: boolean;
+  keyringUnavailableState?: 'locked' | 'unavailable' | false;
   handlePreFillKeyring: (shortcut: KeyringShortcut) => void;
 }
 
@@ -47,6 +48,7 @@ export function InstitutionForm({
   canOpenLinks,
   modeSwitching = false,
   savingCredential,
+  keyringUnavailableState = false,
   handlePreFillKeyring,
 }: InstitutionFormProps) {
   const linkingGuideHeadingId = useId();
@@ -116,6 +118,7 @@ export function InstitutionForm({
     sharedEnableBanking: connections.shared_enable_banking,
     sharedPlaid: connections.shared_plaid,
     gdriveStandaloneOauthConfigured: connections.gdrive_standalone_oauth_configured,
+    keyringUnavailableState,
     importsDir: connections.imports_dir,
   });
 

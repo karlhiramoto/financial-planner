@@ -428,8 +428,26 @@ class AppRuntime:
     def activate_live_mode(self) -> None:
         """Switch active view back to the user's private live `ledger.db`."""
         self.demo = False
-        if not self._live_sessions_migrated:
-            self._live_sessions_migrated = self._migrate_legacy_eb_sessions(self.live_repo, self.live_secrets)
+        self.retry_pending_live_session_migration()
+
+    def retry_pending_live_session_migration(self, *, keyring_available: bool | None = None) -> bool:
+        """Retry deferred legacy Enable Banking `session_id` migration once the live OS Keyring unlocks.
+
+        Returns True only when a pending migration attempt actually ran (so callers can refresh cached rows).
+        """
+        if self.demo or self._live_sessions_migrated:
+            return False
+        if keyring_available is False:
+            return False
+        with self._lifecycle_lock:
+            if self.demo or self._live_sessions_migrated:
+                return False
+            self._live_sessions_migrated = self._migrate_legacy_eb_sessions(
+                self.live_repo,
+                self.live_secrets,
+                prechecked_available=keyring_available,
+            )
+            return True
 
     def mark_restart_required(self, version: str) -> None:
         """Record that updated plugin code was written to disk so write-heavy tools wait for an MCP restart."""
@@ -674,7 +692,13 @@ class AppRuntime:
                 target_repo.update_default_institution_sync_cadence(prev_cadence, new_cadence)
             return updated
 
-    def _migrate_legacy_eb_sessions(self, target_repo: LedgerRepository, target_secrets: SecretStore) -> bool:
+    def _migrate_legacy_eb_sessions(
+        self,
+        target_repo: LedgerRepository,
+        target_secrets: SecretStore,
+        *,
+        prechecked_available: bool | None = None,
+    ) -> bool:
         """Best-effort one-time migration of legacy SQLite `config.session_id` into OS Keyring.
 
         Returns True when all legacy sessions (if any) were migrated or none existed, and False if
@@ -691,7 +715,9 @@ class AppRuntime:
             candidates.append((str(inst["id"]), cfg, legacy_sess))
         if not candidates:
             return True
-        if not get_secret_store_status(target_secrets)["available"]:
+        if prechecked_available is False:
+            return False
+        if prechecked_available is None and not get_secret_store_status(target_secrets)["available"]:
             return False
 
         all_migrated = True

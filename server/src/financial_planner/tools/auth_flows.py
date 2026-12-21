@@ -145,6 +145,7 @@ def register(ctx: ToolContext) -> None:
         inst = runtime.repo.get_institution(inst_slug) if institution_id else None
         if inst is not None and inst["connector_type"] != "enable_banking":
             raise ValueError(f"Institution '{inst_slug}' uses connector '{inst['connector_type']}', not 'enable_banking'.")
+        _raise_if_keyring_unavailable(runtime.secrets, action="list Enable Banking banks")
         cfg = (inst.get("config") or {}) if inst else {}
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, inst_slug, cfg)
         if not private_key_pem or not app_id:
@@ -175,6 +176,7 @@ def register(ctx: ToolContext) -> None:
         """Start a strictly read-only Enable Banking AIS bank authorization (POST /auth)."""
         clean_id = str(institution_id or "").strip()
         inst = _require_institution(runtime.repo, clean_id, "enable_banking")
+        _raise_if_keyring_unavailable(runtime.secrets, action="start Enable Banking authorization")
 
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
@@ -273,6 +275,7 @@ def register(ctx: ToolContext) -> None:
         """Complete an Enable Banking AIS consent handshake (POST /sessions) and store session_id in OS Keyring."""
         clean_id = str(institution_id or "").strip()
         inst = _require_institution(runtime.repo, clean_id, "enable_banking")
+        _raise_if_keyring_unavailable(runtime.secrets, action="complete Enable Banking authorization")
 
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
@@ -367,6 +370,7 @@ def register(ctx: ToolContext) -> None:
         target_secrets = runtime.secrets
 
         inst = _require_institution(target_repo, clean_id, "robinhood_mcp")
+        _raise_if_keyring_unavailable(target_secrets, action="start Robinhood OAuth authorization")
 
         cfg = dict(inst.get("config") or {})
         mcp_url = validate_robinhood_mcp_url(cfg.get("mcp_url"))
@@ -441,6 +445,7 @@ def register(ctx: ToolContext) -> None:
         target_secrets = runtime.secrets
 
         _require_institution(target_repo, clean_id, "robinhood_mcp")
+        _raise_if_keyring_unavailable(target_secrets, action="complete Robinhood OAuth authorization")
 
         code, received_state, received_iss = parse_robinhood_callback(callback_url)
         start_epoch = runtime._restore_epoch[mode_demo]
@@ -521,6 +526,7 @@ def register(ctx: ToolContext) -> None:
         target_secrets = runtime.secrets
 
         inst = _require_institution(target_repo, clean_id, "plaid")
+        _raise_if_keyring_unavailable(target_secrets, action="start Plaid Link")
 
         cfg = dict(inst.get("config") or {})
         env = validate_plaid_environment(environment or cfg.get("environment"))
@@ -612,6 +618,7 @@ def register(ctx: ToolContext) -> None:
             start_epoch = runtime._restore_epoch[mode_demo]
 
         inst = _require_institution(target_repo, clean_id, "plaid")
+        _raise_if_keyring_unavailable(target_secrets, action="complete Plaid Link")
 
         cfg = dict(inst.get("config") or {})
         manual_pub = str(public_token or "").strip()

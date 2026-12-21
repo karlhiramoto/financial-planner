@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..db.repository import LedgerRepository, normalize_iso_utc, utc_now_iso
-from ..secrets import SecretStore
+from ..secrets import SecretStore, format_keyring_unavailable_message, get_secret_store_status
 from ..util.numbers import safe_float as _safe_float
 from ..util.numbers import safe_optional_float as _safe_optional_float
 from ..util.text import CONTROL_CHAR_RE
@@ -1486,6 +1486,18 @@ class PlaidConnector:
                     or latest_cursor != initial_cursor
                     or latest_access_token != access_token
                 ):
+                    if not latest_access_token:
+                        kr_status = get_secret_store_status(self.secrets)
+                        if not kr_status["available"]:
+                            return SyncResult(
+                                institution_id=inst_id,
+                                status="error",
+                                error=format_keyring_unavailable_message(
+                                    kr_status,
+                                    action=f"commit Plaid sync for '{inst_id}'",
+                                ),
+                                warnings=warnings,
+                            )
                     return SyncResult(
                         institution_id=inst_id,
                         status="error",

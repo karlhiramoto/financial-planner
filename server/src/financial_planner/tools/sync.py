@@ -69,6 +69,8 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
         with runtime.sync_lease(reload_profile=True) as lease:
+            if not lease.demo:
+                runtime.retry_pending_live_session_migration()
             target_repo = lease.repo
             orch = lease.orchestrator
             result = await orch.run_sync(

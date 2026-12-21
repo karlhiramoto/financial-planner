@@ -632,6 +632,7 @@ export interface BackupInspectionReport {
   has_encrypted_credentials: boolean;
   encrypted_credentials_count: number;
   encrypted_credential_keys: string[];
+  keyring_status?: KeyringStatus;
   summary: Record<string, number>;
   connections_preview: {
     institutions: Array<{
@@ -668,6 +669,7 @@ export interface BackupImportResult {
   credentials_imported: number;
   credentials_skipped_existing: number;
   encrypted_credentials_skipped: boolean;
+  keyring_status?: KeyringStatus;
   credential_setup_checklist: CredentialChecklistItem[];
   credential_setup_summary: CredentialChecklistSummary;
   warnings: string[];

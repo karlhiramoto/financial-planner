@@ -96,15 +96,35 @@ export function formatInstitutionFreshnessLabel(inst: Pick<InstitutionItem, 'is_
   return 'Never';
 }
 
-/** Auth cell label aligned with `comparePrimary(..., 'auth')` (`has_credentials` partition). */
+/** Auth cell label aligned with `getInstitutionAuthSortRank` / `comparePrimary(..., 'auth')`. */
 export function formatInstitutionAuthLabel(
-  inst: Pick<InstitutionItem, 'has_credentials'>,
+  inst: Pick<InstitutionItem, 'has_credentials'> & { connector_type?: string },
   keyringUnavailableState: 'locked' | 'unavailable' | false = false,
 ): string {
   if (inst.has_credentials) return 'Ready';
+  if (inst.connector_type === 'gdrive_folder') {
+    if (keyringUnavailableState === 'locked') return 'Optional OAuth (Locked)';
+    if (keyringUnavailableState === 'unavailable') return 'Optional OAuth (Unavailable)';
+    return 'Needs Setup';
+  }
   if (keyringUnavailableState === 'locked') return 'Keyring Locked';
   if (keyringUnavailableState === 'unavailable') return 'Keyring Unavailable';
   return 'Needs Setup';
+}
+
+/**
+ * Auth sort rank shared with `formatInstitutionAuthLabel`:
+ *   0 = Needs Setup / Keyring Locked / Keyring Unavailable (attention first)
+ *   1 = Optional OAuth (Locked / Unavailable) (`gdrive_folder` — plugin sync unaffected)
+ *   2 = Ready
+ */
+export function getInstitutionAuthSortRank(
+  inst: Pick<InstitutionItem, 'has_credentials'> & { connector_type?: string },
+  keyringUnavailableState: 'locked' | 'unavailable' | false = false,
+): number {
+  if (inst.has_credentials) return 2;
+  if (inst.connector_type === 'gdrive_folder' && keyringUnavailableState) return 1;
+  return 0;
 }
 
 function compareStatus(a: InstitutionItem, b: InstitutionItem): number {
@@ -178,6 +198,7 @@ function comparePrimary(
   b: InstitutionItem,
   key: InstitutionSortKey,
   nowMs: number,
+  keyringUnavailableState: 'locked' | 'unavailable' | false = false,
 ): number {
   switch (key) {
     case 'country':
@@ -191,7 +212,10 @@ function comparePrimary(
     case 'freshness':
       return compareFreshness(a, b, nowMs);
     case 'auth':
-      return (a.has_credentials ? 1 : 0) - (b.has_credentials ? 1 : 0);
+      return (
+        getInstitutionAuthSortRank(a, keyringUnavailableState) -
+        getInstitutionAuthSortRank(b, keyringUnavailableState)
+      );
   }
 }
 
@@ -215,8 +239,9 @@ export function compareInstitutions(
   b: InstitutionItem,
   sort: InstitutionSortState,
   nowMs: number = Date.now(),
+  keyringUnavailableState: 'locked' | 'unavailable' | false = false,
 ): number {
-  const primary = comparePrimary(a, b, sort.key, nowMs);
+  const primary = comparePrimary(a, b, sort.key, nowMs, keyringUnavailableState);
   if (primary !== 0) {
     return sort.direction === 'asc' ? primary : -primary;
   }
@@ -227,8 +252,9 @@ export function sortInstitutions(
   institutions: ReadonlyArray<InstitutionItem>,
   sort: InstitutionSortState,
   nowMs: number = Date.now(),
+  keyringUnavailableState: 'locked' | 'unavailable' | false = false,
 ): InstitutionItem[] {
-  return [...institutions].sort((a, b) => compareInstitutions(a, b, sort, nowMs));
+  return [...institutions].sort((a, b) => compareInstitutions(a, b, sort, nowMs, keyringUnavailableState));
 }
 
 export function getNextInstitutionSort(
