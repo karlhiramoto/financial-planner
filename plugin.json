@@ -1,7 +1,7 @@
 {
   "name": "financial-planner",
   "displayName": "Financial Planner",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Strictly read-only personal wealth planner: VPN-safe broker, EU PSD2/XS2A & US bank sync, linked Google Drive statements, portfolio benchmarks, tax-loss harvesting, real estate, and retirement drawdown.",
   "logo": "assets/logo.svg",
   "author": {
