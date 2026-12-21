@@ -744,14 +744,15 @@ def test_simulate_tax_plan_end_to_end(tmp_path: Path) -> None:
     assert ytd["dividends_usd"] == pytest.approx(850.0 + 620.0)
     assert ytd["interest_usd"] == pytest.approx(210.0 + 95.0)
     assert ytd["taxes_withheld_usd"] == pytest.approx(125.0 + 45.0)
-    assert len(ytd["ingested_tax_forms"]) == 2
-    by_form = {f["form_type"]: f for f in ytd["ingested_tax_forms"]}
-    form = by_form["1099-DIV"]
+    assert len(ytd["ingested_tax_forms"]) == 4  # 2 demo seed forms (1099-DIV, 1098) + 2 test fixtures above
+    by_filename = {f["filename"]: f for f in ytd["ingested_tax_forms"]}
+    form = by_filename[pdf_path.name]
+    assert form["form_type"] == "1099-DIV"
     assert form["tax_year"] == 2026
     assert form["totals"]["ordinary_dividends_usd"] == pytest.approx(1840.25)
     assert form["totals"]["qualified_dividends_usd"] == pytest.approx(1510.00)
     assert form["totals"]["foreign_tax_paid_usd"] == pytest.approx(42.75)
-    assert "corrected" not in by_form["1099-INT"]["totals"]
+    assert "corrected" not in by_filename["verified_1099.pdf"]["totals"]
 
     # 2. Gain harvest candidates (appreciated LT lots as of ref_date ranked by lowest gain ratio first)
     ghc = plan["gain_harvest_candidates"]

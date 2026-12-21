@@ -227,7 +227,9 @@ describe('PluginUpdatesCard', () => {
       'Financial Planner v1.0.0 (v1.2.0 available on GitHub)',
     );
     const updatePill = screen.getByTestId('header-update-badge');
-    expect(updatePill).toHaveTextContent('v1.2.0 available');
+    expect(updatePill).toHaveTextContent('Update available (v1.2.0)');
+    expect(updatePill).toHaveAttribute('aria-label', 'Plugin update available (v1.2.0). Open Connections tab');
+    expect(updatePill).toHaveAttribute('title', 'Plugin update available (v1.2.0) — click to open Connections');
     expect(screen.getByTestId('connections-update-dot')).toBeInTheDocument();
     // Tab accessible name stays unchanged
     expect(screen.getByRole('tab', { name: 'Connections' })).toBeInTheDocument();
@@ -277,7 +279,7 @@ describe('PluginUpdatesCard', () => {
     expect(screen.queryByTestId('header-update-badge')).not.toBeInTheDocument();
     await waitFor(() => {
       expect(callServerTool).toHaveBeenCalledWith('app_check_plugin_updates', { force: false });
-      expect(screen.getByTestId('header-update-badge')).toHaveTextContent('v1.3.0 available');
+      expect(screen.getByTestId('header-update-badge')).toHaveTextContent('Update available (v1.3.0)');
     });
   });
 
@@ -317,6 +319,27 @@ describe('PluginUpdatesCard', () => {
       />,
     );
     expect(screen.queryByTestId('header-update-badge')).not.toBeInTheDocument();
+
+    rerender(
+      <App
+        key="blank-latest"
+        testBridge={makeBridge()}
+        initialState={{
+          active_tab: 'overview',
+          data_mode: 'live',
+          plugin_update: makeUpdateStatus({
+            current_version: '1.0.0',
+            running_version: '1.0.0',
+            latest_version: '   ',
+            update_available: true,
+          }),
+        }}
+      />,
+    );
+    const fallbackPill = screen.getByTestId('header-update-badge');
+    expect(fallbackPill.textContent).toBe('Update available');
+    expect(fallbackPill).toHaveAttribute('aria-label', 'Plugin update available. Open Connections tab');
+    expect(fallbackPill).toHaveAttribute('title', 'Plugin update available — click to open Connections');
   });
 
   it('App hides header update pill and skips background GitHub check in Demo Mode', async () => {

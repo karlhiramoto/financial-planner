@@ -1642,7 +1642,7 @@ async def test_live_and_raw_db_blocked_in_demo_mode_plaid_token_reset_and_pre_im
 
 
 def test_server_api_version_and_manifest_constants_sanity() -> None:
-    assert SERVER_API_VERSION == 15
+    assert SERVER_API_VERSION == 16
     assert CURRENT_SCHEMA_VERSION == 8
     assert BACKUP_FORMAT == "financial-planner-backup"
     assert BACKUP_FORMAT_VERSION == 1
@@ -1732,3 +1732,117 @@ def test_plaid_pending_residual_cash_reconcile_backup_validation_and_strip(tmp_p
         bad_inst = {**base_inst, "config": {"environment": "production", "pending_residual_cash_reconcile": bad_pr}}
         with pytest.raises(ValueError, match="pending_residual_cash_reconcile"):
             validate_and_sanitize_institution(bad_inst)
+
+
+def test_rental_and_tax_planning_assumptions_backup_roundtrip_and_legacy_fallback(tmp_path: Path) -> None:
+    """Full & connections_config backups preserve custom rental/tax assumptions and legacy backups default cleanly."""
+    from financial_planner.backup import create_backup_archive, import_backup_source
+    from financial_planner.profile import PlanningAssumptions, UserProfile, load_profile, save_profile
+
+    src_dir = tmp_path / "src_pa"
+    dst_dir = tmp_path / "dst_pa"
+    src_dir.mkdir()
+    dst_dir.mkdir()
+
+    src_repo = LedgerRepository(src_dir / "ledger.db")
+    dst_repo = LedgerRepository(dst_dir / "ledger.db")
+    src_secrets = MemorySecretStore()
+    dst_secrets = MemorySecretStore()
+
+    custom_pa = PlanningAssumptions(
+        rental_vacancy_rate=0.07,
+        rental_maintenance_pct=0.11,
+        rental_capex_pct=0.06,
+        rental_management_fee_pct=0.09,
+        rental_real_growth_rate=0.015,
+        effective_income_tax_rate=0.26,
+        capital_gains_tax_rate=0.18,
+    )
+    src_profile = UserProfile(planning_assumptions=custom_pa)
+    save_profile(src_dir, src_profile)
+
+    full_exp = create_backup_archive(
+        repo=src_repo,
+        profile=src_profile,
+        source_secrets=src_secrets,
+        backups_dir=src_dir / "backups",
+        scope="full",
+        data_mode="live",
+    )
+    def _replace_dst(p: UserProfile) -> UserProfile:
+        save_profile(dst_dir, p)
+        return p
+
+    full_bytes = Path(full_exp["backup_path"]).read_bytes()
+    import_backup_source(
+        archive_bytes=full_bytes,
+        filename="custom_pa_full.zip",
+        target_repo=dst_repo,
+        current_profile=load_profile(dst_dir),
+        replace_profile_fn=_replace_dst,
+        target_secrets=dst_secrets,
+        backups_dir=dst_dir / "backups",
+        imports_dir=dst_dir / "imports",
+        active_data_mode="live",
+        ensure_default_global_fn=lambda _r: None,
+        import_mode="full",
+    )
+    restored = load_profile(dst_dir).planning_assumptions
+    assert restored.rental_vacancy_rate == pytest.approx(0.07)
+    assert restored.rental_maintenance_pct == pytest.approx(0.11)
+    assert restored.rental_capex_pct == pytest.approx(0.06)
+    assert restored.rental_management_fee_pct == pytest.approx(0.09)
+    assert restored.rental_real_growth_rate == pytest.approx(0.015)
+    assert restored.effective_income_tax_rate == pytest.approx(0.26)
+    assert restored.capital_gains_tax_rate == pytest.approx(0.18)
+
+    cfg_exp = create_backup_archive(
+        repo=src_repo,
+        profile=src_profile,
+        source_secrets=src_secrets,
+        backups_dir=src_dir / "backups",
+        scope="connections_config",
+        data_mode="live",
+    )
+    with zipfile.ZipFile(cfg_exp["backup_path"], "r") as zf:
+        from financial_planner.profile import parse_profile_bytes
+
+        cfg_pa = parse_profile_bytes(zf.read("profile.yaml")).planning_assumptions
+    assert cfg_pa.rental_vacancy_rate == pytest.approx(0.07)
+    assert cfg_pa.rental_maintenance_pct == pytest.approx(0.11)
+    assert cfg_pa.effective_income_tax_rate == pytest.approx(0.26)
+    assert cfg_pa.capital_gains_tax_rate == pytest.approx(0.18)
+
+    # Legacy backup whose profile.yaml omits all 7 new fields restores cleanly with defaults
+    (dst_dir / "backups").mkdir(parents=True, exist_ok=True)
+    legacy_zip = dst_dir / "backups" / "legacy_no_rental_tax.zip"
+    with zipfile.ZipFile(full_exp["backup_path"], "r") as zin, zipfile.ZipFile(legacy_zip, "w") as zout:
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        legacy_yaml = b"base_currency: USD\nplanning_assumptions:\n  current_age: 44\n  retirement_age: 56\n  life_expectancy: 91\n"
+        import hashlib
+
+        manifest["files"]["profile.yaml"] = {
+            "sha256": hashlib.sha256(legacy_yaml).hexdigest(),
+            "bytes": len(legacy_yaml),
+        }
+        zout.writestr("manifest.json", json.dumps(manifest))
+        zout.writestr("profile.yaml", legacy_yaml)
+        zout.writestr("ledger.db", zin.read("ledger.db"))
+
+    import_backup_source(
+        backup_path=str(legacy_zip),
+        target_repo=dst_repo,
+        current_profile=load_profile(dst_dir),
+        replace_profile_fn=_replace_dst,
+        target_secrets=dst_secrets,
+        backups_dir=dst_dir / "backups",
+        imports_dir=dst_dir / "imports",
+        active_data_mode="live",
+        ensure_default_global_fn=lambda _r: None,
+        import_mode="full",
+    )
+    legacy_restored = load_profile(dst_dir).planning_assumptions
+    assert legacy_restored.rental_vacancy_rate == pytest.approx(0.05)
+    assert legacy_restored.rental_maintenance_pct == pytest.approx(0.08)
+    assert legacy_restored.effective_income_tax_rate == pytest.approx(0.22)
+    assert legacy_restored.capital_gains_tax_rate == pytest.approx(0.15)

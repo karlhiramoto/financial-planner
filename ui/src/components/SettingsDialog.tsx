@@ -49,6 +49,13 @@ const DEFAULT_PLANNING_ASSUMPTIONS: PlanningAssumptionsConfig = {
   social_security_annual_usd: 28000,
   eu_pension_age: 65,
   eu_pension_annual_eur: 14000,
+  rental_vacancy_rate: 0.05,
+  rental_maintenance_pct: 0.08,
+  rental_capex_pct: 0.05,
+  rental_management_fee_pct: 0.0,
+  rental_real_growth_rate: 0.0,
+  effective_income_tax_rate: 0.22,
+  capital_gains_tax_rate: 0.15,
 };
 
 const DEFAULT_SWAP_PAIRS: Record<string, string[]> = {
@@ -101,9 +108,15 @@ export function computeAgeFromBirthDate(birthDate: string, asOf?: Date): number 
   return todayY - y - (todayM < m || (todayM === m && todayD < d) ? 1 : 0);
 }
 
-function formatPctInput(decimal: number): string {
-  const pct = Number((decimal * 100).toFixed(4));
-  return String(pct);
+function formatPctInput(decimal: number | undefined | null, fallback = 0): string {
+  const safe = typeof decimal === 'number' && Number.isFinite(decimal) ? decimal : fallback;
+  const pct = Number((safe * 100).toFixed(4));
+  return String(pct === 0 ? 0 : pct);
+}
+
+function pctToDecimal(pct: number): number {
+  const d = Number((pct / 100).toFixed(6));
+  return d === 0 ? 0 : d;
 }
 
 function parseStrictFinite(raw: string): number | null {
@@ -206,6 +219,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [ssAnnualUsd, setSsAnnualUsd] = useState<string>('28000');
   const [euPensionAge, setEuPensionAge] = useState<string>('65');
   const [euPensionAnnualEur, setEuPensionAnnualEur] = useState<string>('14000');
+  const [rentalVacancyPct, setRentalVacancyPct] = useState<string>('5');
+  const [rentalMaintenancePct, setRentalMaintenancePct] = useState<string>('8');
+  const [rentalCapexPct, setRentalCapexPct] = useState<string>('5');
+  const [rentalMgmtFeePct, setRentalMgmtFeePct] = useState<string>('0');
+  const [rentalRealGrowthPct, setRentalRealGrowthPct] = useState<string>('0');
+  const [incomeTaxPct, setIncomeTaxPct] = useState<string>('22');
+  const [capGainsTaxPct, setCapGainsTaxPct] = useState<string>('15');
 
   // Swap Pairs form state
   const [swapRows, setSwapRows] = useState<SwapRowDraft[]>([]);
@@ -232,15 +252,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         : DEFAULT_PLANNING_ASSUMPTIONS.annual_spend_currency,
     );
     setWithdrawalStrategy(pa.withdrawal_strategy);
-    setEquityReturnPct(formatPctInput(pa.expected_equity_return_real));
-    setBondReturnPct(formatPctInput(pa.expected_bond_return_real));
-    setEquityVolPct(formatPctInput(pa.equity_volatility));
-    setBondVolPct(formatPctInput(pa.bond_volatility));
-    setInflationPct(formatPctInput(pa.inflation_rate));
+    setEquityReturnPct(formatPctInput(pa.expected_equity_return_real, DEFAULT_PLANNING_ASSUMPTIONS.expected_equity_return_real));
+    setBondReturnPct(formatPctInput(pa.expected_bond_return_real, DEFAULT_PLANNING_ASSUMPTIONS.expected_bond_return_real));
+    setEquityVolPct(formatPctInput(pa.equity_volatility, DEFAULT_PLANNING_ASSUMPTIONS.equity_volatility));
+    setBondVolPct(formatPctInput(pa.bond_volatility, DEFAULT_PLANNING_ASSUMPTIONS.bond_volatility));
+    setInflationPct(formatPctInput(pa.inflation_rate, DEFAULT_PLANNING_ASSUMPTIONS.inflation_rate));
     setSsAge(String(pa.social_security_age));
     setSsAnnualUsd(String(pa.social_security_annual_usd));
     setEuPensionAge(String(pa.eu_pension_age));
     setEuPensionAnnualEur(String(pa.eu_pension_annual_eur));
+    setRentalVacancyPct(formatPctInput(pa.rental_vacancy_rate, 0.05));
+    setRentalMaintenancePct(formatPctInput(pa.rental_maintenance_pct, 0.08));
+    setRentalCapexPct(formatPctInput(pa.rental_capex_pct, 0.05));
+    setRentalMgmtFeePct(formatPctInput(pa.rental_management_fee_pct, 0.0));
+    setRentalRealGrowthPct(formatPctInput(pa.rental_real_growth_rate, 0.0));
+    setIncomeTaxPct(formatPctInput(pa.effective_income_tax_rate, 0.22));
+    setCapGainsTaxPct(formatPctInput(pa.capital_gains_tax_rate, 0.15));
 
     const pairs = p?.swap_pairs ?? DEFAULT_SWAP_PAIRS;
     setSwapRows(
@@ -526,6 +553,43 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return;
     }
 
+    const parsedRentalVac = parseStrictFinite(rentalVacancyPct);
+    const parsedRentalMaint = parseStrictFinite(rentalMaintenancePct);
+    const parsedRentalCapex = parseStrictFinite(rentalCapexPct);
+    const parsedRentalMgmt = parseStrictFinite(rentalMgmtFeePct);
+    const parsedRentalGrowth = parseStrictFinite(rentalRealGrowthPct);
+    const parsedIncTax = parseStrictFinite(incomeTaxPct);
+    const parsedCgTax = parseStrictFinite(capGainsTaxPct);
+
+    if (parsedRentalVac === null || parsedRentalVac < 0 || parsedRentalVac > 50) {
+      setErrorMsg('Rental vacancy rate must be between 0% and 50%.');
+      return;
+    }
+    if (parsedRentalMaint === null || parsedRentalMaint < 0 || parsedRentalMaint > 50) {
+      setErrorMsg('Rental maintenance & repairs reserve must be between 0% and 50%.');
+      return;
+    }
+    if (parsedRentalCapex === null || parsedRentalCapex < 0 || parsedRentalCapex > 50) {
+      setErrorMsg('Rental CapEx reserve must be between 0% and 50%.');
+      return;
+    }
+    if (parsedRentalMgmt === null || parsedRentalMgmt < 0 || parsedRentalMgmt > 30) {
+      setErrorMsg('Rental management fee fallback must be between 0% and 30%.');
+      return;
+    }
+    if (parsedRentalGrowth === null || parsedRentalGrowth < -5 || parsedRentalGrowth > 10) {
+      setErrorMsg('Rental real rent growth must be between -5% and 10%.');
+      return;
+    }
+    if (parsedIncTax === null || parsedIncTax < 0 || parsedIncTax > 60) {
+      setErrorMsg('Estimated income tax rate must be between 0% and 60%.');
+      return;
+    }
+    if (parsedCgTax === null || parsedCgTax < 0 || parsedCgTax > 50) {
+      setErrorMsg('Estimated capital gains tax rate must be between 0% and 50%.');
+      return;
+    }
+
     await runSave(
       'planning',
       'planning_assumptions',
@@ -537,15 +601,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         annual_spend: parsedAnnualSpend,
         annual_spend_currency: annualSpendCurrency,
         withdrawal_strategy: withdrawalStrategy,
-        expected_equity_return_real: Number((eqRet / 100).toFixed(6)),
-        expected_bond_return_real: Number((bondRet / 100).toFixed(6)),
-        equity_volatility: Number((eqVol / 100).toFixed(6)),
-        bond_volatility: Number((bondVol / 100).toFixed(6)),
-        inflation_rate: Number((infl / 100).toFixed(6)),
+        expected_equity_return_real: pctToDecimal(eqRet),
+        expected_bond_return_real: pctToDecimal(bondRet),
+        equity_volatility: pctToDecimal(eqVol),
+        bond_volatility: pctToDecimal(bondVol),
+        inflation_rate: pctToDecimal(infl),
         social_security_age: parsedSsAge,
         social_security_annual_usd: parsedSsUsd,
         eu_pension_age: parsedEuAge,
         eu_pension_annual_eur: parsedEuEur,
+        rental_vacancy_rate: pctToDecimal(parsedRentalVac),
+        rental_maintenance_pct: pctToDecimal(parsedRentalMaint),
+        rental_capex_pct: pctToDecimal(parsedRentalCapex),
+        rental_management_fee_pct: pctToDecimal(parsedRentalMgmt),
+        rental_real_growth_rate: pctToDecimal(parsedRentalGrowth),
+        effective_income_tax_rate: pctToDecimal(parsedIncTax),
+        capital_gains_tax_rate: pctToDecimal(parsedCgTax),
       },
       'Planning & retirement assumptions saved.',
     );
@@ -1097,6 +1168,156 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       onChange={(e) => setEuPensionAnnualEur(e.target.value)}
                     />
                   </label>
+                </div>
+              </fieldset>
+
+              <fieldset className="fp-settings-fieldset">
+                <legend>Rental Property Projection Assumptions (%)</legend>
+                <div className="fp-settings-grid">
+                  <div className="fp-field">
+                    <label htmlFor="fp-set-rental-vacancy" className="fp-field-label">
+                      Rental Vacancy Rate (%)
+                    </label>
+                    <input
+                      id="fp-set-rental-vacancy"
+                      type="number"
+                      className="fp-input"
+                      min={0}
+                      max={50}
+                      step={0.5}
+                      aria-describedby="fp-set-rental-vacancy-hint"
+                      value={rentalVacancyPct}
+                      onChange={(e) => setRentalVacancyPct(e.target.value)}
+                    />
+                    <span id="fp-set-rental-vacancy-hint" className="fp-field-hint">
+                      Long-run vacancy allowance (% of gross rent); replaces TTM vacancy in projections.
+                    </span>
+                  </div>
+
+                  <div className="fp-field">
+                    <label htmlFor="fp-set-rental-maint" className="fp-field-label">
+                      Maintenance &amp; Repairs (% of Rent)
+                    </label>
+                    <input
+                      id="fp-set-rental-maint"
+                      type="number"
+                      className="fp-input"
+                      min={0}
+                      max={50}
+                      step={0.5}
+                      aria-describedby="fp-set-rental-maint-hint"
+                      value={rentalMaintenancePct}
+                      onChange={(e) => setRentalMaintenancePct(e.target.value)}
+                    />
+                    <span id="fp-set-rental-maint-hint" className="fp-field-hint">
+                      Ongoing repairs &amp; turnover reserve (% of gross rent); replaces TTM repairs in projections.
+                    </span>
+                  </div>
+
+                  <div className="fp-field">
+                    <label htmlFor="fp-set-rental-capex" className="fp-field-label">
+                      CapEx Reserve (% of Rent)
+                    </label>
+                    <input
+                      id="fp-set-rental-capex"
+                      type="number"
+                      className="fp-input"
+                      min={0}
+                      max={50}
+                      step={0.5}
+                      aria-describedby="fp-set-rental-capex-hint"
+                      value={rentalCapexPct}
+                      onChange={(e) => setRentalCapexPct(e.target.value)}
+                    />
+                    <span id="fp-set-rental-capex-hint" className="fp-field-hint">
+                      Long-term capital reserve (roof, HVAC, appliances) as % of gross rent.
+                    </span>
+                  </div>
+
+                  <div className="fp-field">
+                    <label htmlFor="fp-set-rental-mgmt" className="fp-field-label">
+                      Management Fee Fallback (%)
+                    </label>
+                    <input
+                      id="fp-set-rental-mgmt"
+                      type="number"
+                      className="fp-input"
+                      min={0}
+                      max={30}
+                      step={0.5}
+                      aria-describedby="fp-set-rental-mgmt-hint"
+                      value={rentalMgmtFeePct}
+                      onChange={(e) => setRentalMgmtFeePct(e.target.value)}
+                    />
+                    <span id="fp-set-rental-mgmt-hint" className="fp-field-hint">
+                      % of collected rent (EGI); applied only to self-managed or target-based rentals with no observed PM fee.
+                    </span>
+                  </div>
+
+                  <div className="fp-field">
+                    <label htmlFor="fp-set-rental-growth" className="fp-field-label">
+                      Real Rent Growth (% above Inflation)
+                    </label>
+                    <input
+                      id="fp-set-rental-growth"
+                      type="number"
+                      className="fp-input"
+                      min={-5}
+                      max={10}
+                      step={0.1}
+                      aria-describedby="fp-set-rental-growth-hint"
+                      value={rentalRealGrowthPct}
+                      onChange={(e) => setRentalRealGrowthPct(e.target.value)}
+                    />
+                    <span id="fp-set-rental-growth-hint" className="fp-field-hint">
+                      0% keeps gross rent flat in real (inflation-adjusted) dollars.
+                    </span>
+                  </div>
+                </div>
+              </fieldset>
+
+              <fieldset className="fp-settings-fieldset">
+                <legend>Retirement Tax Assumptions (%)</legend>
+                <div className="fp-settings-grid">
+                  <div className="fp-field">
+                    <label htmlFor="fp-set-income-tax" className="fp-field-label">
+                      Estimated Income Tax Rate (%)
+                    </label>
+                    <input
+                      id="fp-set-income-tax"
+                      type="number"
+                      className="fp-input"
+                      min={0}
+                      max={60}
+                      step={0.5}
+                      aria-describedby="fp-set-income-tax-hint"
+                      value={incomeTaxPct}
+                      onChange={(e) => setIncomeTaxPct(e.target.value)}
+                    />
+                    <span id="fp-set-income-tax-hint" className="fp-field-hint">
+                      Applied to Traditional IRA/401(k) &amp; RMDs, EU private pensions, Govt pensions, and positive net rental income.
+                    </span>
+                  </div>
+
+                  <div className="fp-field">
+                    <label htmlFor="fp-set-cg-tax" className="fp-field-label">
+                      Estimated Capital Gains Tax Rate (%)
+                    </label>
+                    <input
+                      id="fp-set-cg-tax"
+                      type="number"
+                      className="fp-input"
+                      min={0}
+                      max={50}
+                      step={0.5}
+                      aria-describedby="fp-set-cg-tax-hint"
+                      value={capGainsTaxPct}
+                      onChange={(e) => setCapGainsTaxPct(e.target.value)}
+                    />
+                    <span id="fp-set-cg-tax-hint" className="fp-field-hint">
+                      Applied to the realized gain portion of Taxable Brokerage and appreciated Other Investment withdrawals.
+                    </span>
+                  </div>
                 </div>
               </fieldset>
 

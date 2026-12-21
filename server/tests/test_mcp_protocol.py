@@ -231,9 +231,10 @@ async def test_phase3_tax_tools_dashboard_state_and_pdf_ingestion(tmp_path: Path
     assert plan["roth_conversion_plan"]["requested_conversion_usd"] == pytest.approx(25000.0)
     assert len(plan["roth_conversion_plan"]["projected_annual_schedule"]) >= 1
     forms = plan["ytd_summary"]["ingested_tax_forms"]
-    assert len(forms) == 1
-    assert forms[0]["form_type"] == "1099-DIV"
-    assert forms[0]["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
+    assert len(forms) == 3  # 2 demo seed forms (1099-DIV, 1098) + 1 test-ingested 2026 1099-DIV
+    test_form = next(f for f in forms if f["filename"] == tax_pdf.name)
+    assert test_form["form_type"] == "1099-DIV"
+    assert test_form["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
 
     # 4. app_get_dashboard_state(tab="tax") forwards all tax filters cleanly
     state_res = await mcp.call_tool(
@@ -1967,7 +1968,7 @@ async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_ca
 
 async def test_investment_category_app_tools_and_allocation_targets_hardening(tmp_path: Path) -> None:
     mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
-    assert main_mod.SERVER_API_VERSION == 15
+    assert main_mod.SERVER_API_VERSION == 16
 
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
@@ -2033,7 +2034,7 @@ async def test_investment_category_app_tools_and_allocation_targets_hardening(tm
     # 1. app_get_dashboard_state on accounts & allocation includes ticker_categories and available_categories
     for tab_name in ("accounts", "allocation"):
         st = (await mcp.call_tool("app_get_dashboard_state", {"tab": tab_name})).structured_content
-        assert st["server_api_version"] == 15
+        assert st["server_api_version"] == 16
         assert st["ticker_categories"] == []
         assert "Tech" in st["available_categories"]
         dash = (await mcp.call_tool("open_financial_dashboard", {"tab": tab_name})).structured_content

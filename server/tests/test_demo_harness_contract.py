@@ -834,6 +834,20 @@ def _assert_tab_payload_contract(
             )
             assert swr["tiers"] == []
         _assert_keys(
+            dd["inputs"],
+            {
+                "rental_vacancy_rate_pct",
+                "rental_maintenance_pct",
+                "rental_capex_pct",
+                "rental_management_fee_pct",
+                "rental_real_growth_rate_pct",
+                "effective_income_tax_rate_pct",
+                "capital_gains_tax_rate_pct",
+                "initial_taxable_gain_ratio_pct",
+            },
+            "drawdown.inputs",
+        )
+        _assert_keys(
             dd["summary"],
             {
                 "success_probability_pct",
@@ -844,6 +858,10 @@ def _assert_tab_payload_contract(
                 "initial_withdrawal_rate_pct",
                 "fx_usd_per_eur_stressed",
                 "mortgage_payoff_events",
+                "starting_buckets_usd",
+                "lifetime_total_withdraw_usd",
+                "lifetime_estimated_cap_gains_tax_usd",
+                "lifetime_estimated_income_tax_usd",
             },
             "drawdown.summary",
         )
@@ -851,6 +869,42 @@ def _assert_tab_payload_contract(
         assert len(dd["summary"]["mortgage_payoff_events"]) >= 1
         assert len(dd["trajectories"]) >= 2
         assert len(dd["cashflow_bridge"]) >= 2
+        for row in dd["cashflow_bridge"]:
+            _assert_keys(
+                row,
+                {
+                    "year",
+                    "age",
+                    "total_spend_usd",
+                    "rental_net_usd",
+                    "pensions_usd",
+                    "rmd_usd",
+                    "portfolio_withdrawal_usd",
+                    "mortgage_payoff_note",
+                    "total_withdraw_usd",
+                    "taxable_brokerage_usd",
+                    "cash_usd",
+                    "private_pensions_usd",
+                    "govt_pension_usd",
+                    "rental_properties_usd",
+                    "other_investments_usd",
+                    "estimated_cap_gains_tax_usd",
+                    "estimated_income_tax_usd",
+                    "excess_reinvested_usd",
+                    "ending_balance_usd",
+                },
+                f"drawdown.cashflow_bridge[{row.get('year')}]",
+            )
+            cat_sum = round(
+                row["taxable_brokerage_usd"]
+                + row["cash_usd"]
+                + row["private_pensions_usd"]
+                + row["govt_pension_usd"]
+                + row["rental_properties_usd"]
+                + row["other_investments_usd"],
+                2,
+            )
+            assert row["total_withdraw_usd"] == pytest.approx(cat_sum, abs=0.005)
         assert len(dd["historical_stress"]) == 4
 
 
@@ -1250,12 +1304,14 @@ async def test_harness_asgi_reset_isolation_extras_and_offline_vpn_stubs() -> No
                 )
             ).json()["structuredContent"]
             forms = tax_state["tax_plan"]["ytd_summary"]["ingested_tax_forms"]
-            assert len(forms) == 1
-            assert forms[0]["form_type"] == "1099-DIV"
-            assert forms[0]["tax_year"] == 2026
-            assert forms[0]["source_url"] == "https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view"
-            assert forms[0]["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
-            assert forms[0]["totals"]["qualified_dividends_usd"] == pytest.approx(1050.0)
+            assert len(forms) == 3  # 2 demo seed forms (1099-DIV, 1098) + 1 test-ingested 2026 1099-DIV
+            test_form = next(
+                f for f in forms if f["source_url"] == "https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view"
+            )
+            assert test_form["form_type"] == "1099-DIV"
+            assert test_form["tax_year"] == 2026
+            assert test_form["totals"]["ordinary_dividends_usd"] == pytest.approx(1250.0)
+            assert test_form["totals"]["qualified_dividends_usd"] == pytest.approx(1050.0)
 
             spending_state = (
                 await client.post(
@@ -1284,7 +1340,9 @@ async def test_harness_asgi_reset_isolation_extras_and_offline_vpn_stubs() -> No
                     json={"name": "app_get_dashboard_state", "arguments": {"tab": "tax"}},
                 )
             ).json()["structuredContent"]
-            assert tax_clean["tax_plan"]["ytd_summary"]["ingested_tax_forms"] == []
+            clean_forms = tax_clean["tax_plan"]["ytd_summary"]["ingested_tax_forms"]
+            assert len(clean_forms) == 2
+            assert all(f["source_url"] != "https://drive.google.com/file/d/DEMO_DRIVE_1099_DIV/view" for f in clean_forms)
 
             # 5. Offline VPN pre-flight mismatch ("DE") vs match ("US") + null config
             cfg_de = await client.post("/api/harness/config", json={"ip_country": "DE"})

@@ -417,4 +417,156 @@ describe('SettingsDialog', () => {
       );
     });
   });
+
+  it('hydrates, validates, and saves rental property projection and retirement tax assumptions', async () => {
+    const onSave = vi.fn().mockResolvedValue(true);
+    const profileWithCustomRates: UserProfileConfig = {
+      ...SAMPLE_PROFILE,
+      planning_assumptions: {
+        ...SAMPLE_PROFILE.planning_assumptions,
+        rental_vacancy_rate: 0.06,
+        rental_maintenance_pct: 0.09,
+        rental_capex_pct: 0.04,
+        rental_management_fee_pct: 0.08,
+        rental_real_growth_rate: 0.01,
+        effective_income_tax_rate: 0.24,
+        capital_gains_tax_rate: 0.16,
+      },
+    };
+    render(
+      <SettingsDialog
+        open={true}
+        initialSection="planning"
+        profile={profileWithCustomRates}
+        dataMode="live"
+        canEdit={true}
+        onClose={vi.fn()}
+        onSaveSection={onSave}
+        onNavigateTab={vi.fn()}
+      />,
+    );
+
+    const vacInput = screen.getByLabelText(/Rental Vacancy Rate/i) as HTMLInputElement;
+    const maintInput = screen.getByLabelText(/Maintenance & Repairs/i) as HTMLInputElement;
+    const capexInput = screen.getByLabelText(/CapEx Reserve/i) as HTMLInputElement;
+    const mgmtInput = screen.getByLabelText(/Management Fee Fallback/i) as HTMLInputElement;
+    const growthInput = screen.getByLabelText(/Real Rent Growth/i) as HTMLInputElement;
+    const incTaxInput = screen.getByLabelText(/Estimated Income Tax Rate/i) as HTMLInputElement;
+    const cgTaxInput = screen.getByLabelText(/Estimated Capital Gains Tax Rate/i) as HTMLInputElement;
+
+    // Verify hydrated percentages
+    expect(vacInput.value).toBe('6');
+    expect(maintInput.value).toBe('9');
+    expect(capexInput.value).toBe('4');
+    expect(mgmtInput.value).toBe('8');
+    expect(growthInput.value).toBe('1');
+    expect(incTaxInput.value).toBe('24');
+    expect(cgTaxInput.value).toBe('16');
+
+    // Verify hints are wired via aria-describedby (not concatenated into label accessible names)
+    expect(vacInput.getAttribute('aria-describedby')).toBe('fp-set-rental-vacancy-hint');
+    expect(document.getElementById('fp-set-rental-vacancy-hint')).toHaveTextContent(/replaces TTM vacancy/i);
+
+    // Out-of-range checks across all 7 new fields
+    const badRangeCases: Array<{ input: HTMLInputElement; badVal: string; errRe: RegExp; restoreVal: string }> = [
+      { input: vacInput, badVal: '55', errRe: /Rental vacancy rate must be between 0% and 50%/i, restoreVal: '7.5' },
+      { input: maintInput, badVal: '-1', errRe: /Rental maintenance & repairs reserve must be between 0% and 50%/i, restoreVal: '10' },
+      { input: capexInput, badVal: '51', errRe: /Rental CapEx reserve must be between 0% and 50%/i, restoreVal: '6.5' },
+      { input: mgmtInput, badVal: '35', errRe: /Rental management fee fallback must be between 0% and 30%/i, restoreVal: '9' },
+      { input: growthInput, badVal: '-6', errRe: /Rental real rent growth must be between -5% and 10%/i, restoreVal: '-0' },
+      { input: incTaxInput, badVal: '70', errRe: /Estimated income tax rate must be between 0% and 60%/i, restoreVal: '28' },
+      { input: cgTaxInput, badVal: '', errRe: /Estimated capital gains tax rate must be between 0% and 50%/i, restoreVal: '18.5' },
+    ];
+    for (const c of badRangeCases) {
+      fireEvent.change(c.input, { target: { value: c.badVal } });
+      fireEvent.click(screen.getByRole('button', { name: /Save Planning Assumptions/i }));
+      expect(screen.getByTestId('settings-error')).toHaveTextContent(c.errRe);
+      expect(onSave).not.toHaveBeenCalled();
+      fireEvent.change(c.input, { target: { value: c.restoreVal } });
+    }
+
+    // Valid edits serialize cleanly as decimals (with -0 clamped to +0)
+    fireEvent.click(screen.getByRole('button', { name: /Save Planning Assumptions/i }));
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith(
+        'planning_assumptions',
+        expect.objectContaining({
+          rental_vacancy_rate: 0.075,
+          rental_maintenance_pct: 0.1,
+          rental_capex_pct: 0.065,
+          rental_management_fee_pct: 0.09,
+          rental_real_growth_rate: 0,
+          effective_income_tax_rate: 0.28,
+          capital_gains_tax_rate: 0.185,
+        }),
+      );
+    });
+    const savedPayload = onSave.mock.calls[0][1] as Record<string, number>;
+    expect(Object.is(savedPayload.rental_real_growth_rate, -0)).toBe(false);
+  });
+
+  it('hydrates legacy profiles omitting rental/tax keys with defaults and avoids IEEE-754 float display drift', () => {
+    const { rerender } = render(
+      <SettingsDialog
+        open={true}
+        initialSection="planning"
+        profile={SAMPLE_PROFILE}
+        dataMode="live"
+        canEdit={true}
+        onClose={vi.fn()}
+        onSaveSection={vi.fn().mockResolvedValue(true)}
+        onNavigateTab={vi.fn()}
+      />,
+    );
+    expect((screen.getByLabelText(/Rental Vacancy Rate/i) as HTMLInputElement).value).toBe('5');
+    expect((screen.getByLabelText(/Maintenance & Repairs/i) as HTMLInputElement).value).toBe('8');
+    expect((screen.getByLabelText(/CapEx Reserve/i) as HTMLInputElement).value).toBe('5');
+    expect((screen.getByLabelText(/Management Fee Fallback/i) as HTMLInputElement).value).toBe('0');
+    expect((screen.getByLabelText(/Real Rent Growth/i) as HTMLInputElement).value).toBe('0');
+    expect((screen.getByLabelText(/Estimated Income Tax Rate/i) as HTMLInputElement).value).toBe('22');
+    expect((screen.getByLabelText(/Estimated Capital Gains Tax Rate/i) as HTMLInputElement).value).toBe('15');
+
+    // IEEE-754 tricky values (0.07 * 100 === 7.000000000000001, 0.14 * 100 === 14.000000000000002)
+    rerender(
+      <SettingsDialog
+        open={false}
+        initialSection="planning"
+        profile={{
+          ...SAMPLE_PROFILE,
+          planning_assumptions: {
+            ...SAMPLE_PROFILE.planning_assumptions,
+            rental_vacancy_rate: 0.07,
+            capital_gains_tax_rate: 0.14,
+          },
+        }}
+        dataMode="live"
+        canEdit={true}
+        onClose={vi.fn()}
+        onSaveSection={vi.fn().mockResolvedValue(true)}
+        onNavigateTab={vi.fn()}
+      />,
+    );
+    rerender(
+      <SettingsDialog
+        open={true}
+        initialSection="planning"
+        profile={{
+          ...SAMPLE_PROFILE,
+          planning_assumptions: {
+            ...SAMPLE_PROFILE.planning_assumptions,
+            rental_vacancy_rate: 0.07,
+            capital_gains_tax_rate: 0.14,
+          },
+        }}
+        dataMode="live"
+        canEdit={true}
+        onClose={vi.fn()}
+        onSaveSection={vi.fn().mockResolvedValue(true)}
+        onNavigateTab={vi.fn()}
+      />,
+    );
+    expect((screen.getByLabelText(/Rental Vacancy Rate/i) as HTMLInputElement).value).toBe('7');
+    expect((screen.getByLabelText(/Estimated Capital Gains Tax Rate/i) as HTMLInputElement).value).toBe('14');
+  });
 });

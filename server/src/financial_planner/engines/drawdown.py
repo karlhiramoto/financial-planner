@@ -2,13 +2,15 @@
 
 Implements exact specifications from `design/04-financial-engines.md#8`:
 - Seeded `numpy.random.default_rng(seed)` correlated equity/bond real-return Monte Carlo
-- Dual-currency living spend (`USD + EUR * stressed_FX`) with configurable FX stress (±50%)
-- Dynamic income offsets: rental NOI automatically stepping UP in the exact year each
-  rental mortgage pays off (`projected_payoff_date`), plus Social Security & EU Pension
+- Dual-currency living spend with configurable FX stress (±50%)
+- Stabilized rental property projections (vacancy, maintenance/repairs, CapEx, optional
+  management-fee fallback, real rent growth) with exact mortgage payoff step-ups
+- 6-category account & cost-basis partitioning (Taxable Brokerage, Cash, Private Pensions,
+  Govt Pension, Rental Properties, Other Investments)
+- Closed-form after-tax withdrawal gross-up (effective income tax + capital gains tax on
+  tracked embedded gain ratios) and IRS Uniform Lifetime Table RMDs starting at age 73
 - Three withdrawal strategies: `fixed_real`, `guardrails` (Guyton-Klinger ±20% WR -> ±10% spend),
   and `vpw` (Variable Percentage Withdrawal)
-- IRS Uniform Lifetime Table RMDs starting at age 73 on `tax_deferred` balances +
-  tax-bucket withdrawal sequencing (`RMDs -> taxable -> tax_deferred -> eu_pension -> tax_free`)
 - Historical Sequence-of-Returns Stress Tests (1966 Stagflation, 2000 Dot-Com, 2008 GFC, 2022)
 """
 
@@ -20,6 +22,17 @@ from typing import Any, Literal
 
 import numpy as np
 
+from ..db.enums import (
+    CREDIT_CARD_TYPES,
+    DEFAULT_TAX_BUCKET_BY_TYPE,
+    STANDALONE_DEBT_TYPES,
+    AccountGroup,
+    AccountType,
+    TaxBucket,
+    classify_account_group,
+    parse_account_type,
+    parse_tax_bucket,
+)
 from ..db.repository import LedgerRepository
 from ..profile import UserProfile
 from ..util.currency import (
@@ -30,12 +43,17 @@ from ..util.currency import (
 )
 from ..util.numbers import validate_finite as _validate_finite
 from ..util.numbers import validate_int_range as _validate_int
+from ._valuation import holding_value_usd
 from .accumulation import _estimate_equity_bond_mix
 from .net_worth import compute_net_worth_summary
-from .real_estate import get_real_estate_summary
+from .real_estate import (
+    get_real_estate_summary,
+    project_stabilized_rental_cashflows as project_stabilized_rental_cashflows,
+)
 
 VALID_STRATEGIES = {"fixed_real", "guardrails", "vpw"}
 EQUITY_BOND_CORRELATION = 0.20
+DEFAULT_MISSING_BASIS_RATIO = 0.65
 SWR_TARGET_TIERS: tuple[tuple[str, int], ...] = (
     ("Conservative", 95),
     ("Balanced", 90),
@@ -98,10 +116,16 @@ HISTORICAL_STRESS_SEQUENCES: list[tuple[str, int, list[tuple[float, float]]]] = 
 ]
 
 ADVISORY_DISCLAIMER = (
-    "Monte Carlo retirement drawdown simulations, RMD projections, mortgage payoff step-ups, and historical "
-    "stress tests are probabilistic planning estimates — not guarantees of future returns or licensed "
-    "financial/tax advice. Consult a qualified financial planner or CPA before setting withdrawal policies."
+    "Monte Carlo retirement drawdown simulations, RMD projections, estimated income and capital gains "
+    "taxes, rental operating reserves, mortgage payoff step-ups, and historical stress tests are "
+    "probabilistic planning estimates — not guarantees of future returns or licensed financial/tax "
+    "advice. Consult a qualified financial planner or CPA before setting withdrawal policies."
 )
+
+
+def _clean_zero(val: float) -> float:
+    r = round(float(val), 2)
+    return 0.0 if abs(r) < 1e-12 else r
 
 
 def _rmd_divisor(age: int) -> float | None:
@@ -119,9 +143,568 @@ def _vpw_rate(remaining_years: int, expected_return: float) -> float:
     return min(1.0, r / ((1.0 + r) * (1.0 - (1.0 + r) ** (-n))))
 
 
+def _normalize_bucket_inputs(
+    init_buckets: np.ndarray,
+    init_bases: tuple[float, float] | None,
+) -> tuple[np.ndarray, float, float]:
+    """Normalize 4-bucket `[taxable, tax_def, eu_pen, tax_free]` or 6-bucket `[cash, taxable, other, tax_def, eu_pen, tax_free]`."""
+    arr = np.asarray(init_buckets, dtype=np.float64)
+    if arr.shape == (4,):
+        b6 = np.array([0.0, arr[0], 0.0, arr[1], arr[2], arr[3]], dtype=np.float64)
+    elif arr.shape == (6,):
+        b6 = arr.copy()
+    else:
+        raise ValueError(f"Expected 4 or 6 drawdown buckets, got shape {arr.shape}.")
+    b6 = np.maximum(0.0, b6)
+    if init_bases is None:
+        taxable_basis = float(b6[1])
+        other_basis = float(b6[2])
+    else:
+        taxable_basis = 0.0 if float(b6[1]) <= 1e-9 else max(0.0, float(init_bases[0]))
+        other_basis = 0.0 if float(b6[2]) <= 1e-9 else max(0.0, float(init_bases[1]))
+    return b6, taxable_basis, other_basis
+
+
+def _absorb_bucket_deficits(
+    signed_buckets: np.ndarray,
+    taxable_basis: float,
+    other_basis: float,
+) -> tuple[np.ndarray, float, float]:
+    """Deduct any negative bucket balances (e.g., excess credit-card or margin debt) from positive buckets.
+
+    Order: cash -> taxable_brokerage -> other_investments -> tax_deferred -> eu_pension -> tax_free.
+    Reduces taxable/other cost basis pro-rata and preserves underwater basis (`basis > market_value`).
+    """
+    arr = np.asarray(signed_buckets, dtype=np.float64)
+    if arr.shape != (6,):
+        raise ValueError(f"Expected 6 drawdown buckets, got shape {arr.shape}.")
+    rem = float(np.sum(np.maximum(0.0, -arr)))
+    b = np.maximum(0.0, arr).copy()
+    tb = 0.0 if float(b[1]) <= 1e-9 else max(0.0, float(taxable_basis))
+    ob = 0.0 if float(b[2]) <= 1e-9 else max(0.0, float(other_basis))
+    if rem <= 1e-9:
+        return b, tb, ob
+
+    for idx in (0, 1, 2, 3, 4, 5):
+        if rem <= 1e-9:
+            break
+        bal = float(b[idx])
+        if bal <= 0.0:
+            continue
+        take = min(bal, rem)
+        new_bal = max(0.0, bal - take)
+        b[idx] = new_bal
+        if idx == 1:
+            tb = 0.0 if new_bal <= 1e-9 else max(0.0, tb * (new_bal / bal))
+        elif idx == 2:
+            ob = 0.0 if new_bal <= 1e-9 else max(0.0, ob * (new_bal / bal))
+        rem -= take
+
+    return b, tb, ob
+
+
+def _compute_initial_drawdown_buckets(
+    repo: LedgerRepository,
+    nw: dict[str, Any],
+) -> tuple[np.ndarray, float, float]:
+    """Partition active primary net-worth accounts into 6 drawdown buckets + cost basis.
+
+    Returns `(raw_buckets, raw_taxable_basis, raw_other_basis)` where `raw_buckets` is
+    `[cash, taxable_brokerage, other_investments, tax_deferred, eu_pension, tax_free]`.
+    """
+    accounts = repo.list_accounts(active_only=True)
+    holdings = repo.list_latest_holdings(primary_only=True)
+    open_lots = repo.list_open_tax_lots(primary_only=True)
+    debt_account_types = CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES
+
+    lot_basis_by_acct_ticker: dict[tuple[str, str], float] = {}
+    for lot in open_lots:
+        if float(lot.get("quantity") or 0.0) <= 0.0:
+            continue
+        aid = str(lot["account_id"])
+        tk = str(lot.get("normalized_ticker") or "").strip().upper()
+        lot_cb = float(lot.get("cost_basis_usd") or 0.0)
+        if lot_cb <= 0.0:
+            cb_local = float(lot.get("cost_basis_local") or 0.0)
+            if cb_local > 0.0:
+                lot_cb = repo.convert_to_usd(cb_local, str(lot.get("currency") or "USD"))[0]
+        if lot_cb > 0.0:
+            lot_basis_by_acct_ticker[(aid, tk)] = lot_basis_by_acct_ticker.get((aid, tk), 0.0) + lot_cb
+
+    holdings_val_by_acct: dict[str, float] = {}
+    holdings_basis_by_acct: dict[str, float] = {}
+    for h in holdings:
+        if str(h.get("account_type") or "").strip().lower() in debt_account_types:
+            continue
+        mv_usd, _ = holding_value_usd(repo, h)
+        aid = str(h["account_id"])
+        holdings_val_by_acct[aid] = holdings_val_by_acct.get(aid, 0.0) + mv_usd
+
+        if mv_usd <= 0.0:
+            continue
+
+        ccy = str(h.get("currency") or "USD").upper()
+        tk = str(h.get("normalized_ticker") or h.get("ticker") or "").strip().upper()
+        cb_local = float(h.get("cost_basis_local") or 0.0)
+        if cb_local > 0.0:
+            cb_usd = repo.convert_to_usd(cb_local, ccy)[0]
+        else:
+            lot_cb = lot_basis_by_acct_ticker.pop((aid, tk), 0.0)
+            if lot_cb > 0.0:
+                cb_usd = lot_cb
+            else:
+                cat_l = str(h.get("asset_category") or "").strip().lower()
+                raw_cls = str(h.get("raw_asset_class") or "").strip().upper()
+                is_cash_holding = (
+                    tk.startswith("CASH:")
+                    or raw_cls in {"CASH", "CASH_EQUIVALENT", "CURRENCY"}
+                    or cat_l in {"cash", "cash & money market"}
+                    or "money market" in cat_l
+                )
+                cb_usd = mv_usd * (1.0 if is_cash_holding else DEFAULT_MISSING_BASIS_RATIO)
+        holdings_basis_by_acct[aid] = holdings_basis_by_acct.get(aid, 0.0) + max(0.0, cb_usd)
+
+    cash = 0.0
+    taxable = 0.0
+    taxable_basis = 0.0
+    other_inv = 0.0
+    other_basis = 0.0
+    tax_def = 0.0
+    eu_pen = 0.0
+    tax_free = 0.0
+
+    other_investment_types = {AccountType.BOND, AccountType.PRIVATE_NOTE, AccountType.OTHER}
+    has_primary_nw_account = False
+
+    for acc in accounts:
+        if not acc.get("include_in_net_worth") or not acc.get("is_dedup_primary"):
+            continue
+        has_primary_nw_account = True
+        parsed_type = parse_account_type(acc.get("account_type"), strict=False)
+        parsed_bucket = parse_tax_bucket(
+            acc.get("tax_bucket"),
+            strict=False,
+            default=DEFAULT_TAX_BUCKET_BY_TYPE[parsed_type],
+        )
+        acct_group = classify_account_group(parsed_type, tax_bucket=parsed_bucket)
+        bal_usd = repo.convert_to_usd(float(acc.get("balance_local") or 0.0), str(acc.get("currency") or "USD"))[0]
+        aid = str(acc["id"])
+        pos_usd = holdings_val_by_acct.get(aid, 0.0)
+        pos_basis = holdings_basis_by_acct.get(aid, 0.0)
+
+        if acct_group == AccountGroup.RETIREMENT:
+            acct_total = pos_usd + bal_usd
+            if parsed_bucket == TaxBucket.TAX_FREE:
+                tax_free += acct_total
+            elif parsed_bucket == TaxBucket.EU_PENSION:
+                eu_pen += acct_total
+            else:
+                tax_def += acct_total
+        elif parsed_type in other_investment_types:
+            acct_total = pos_usd + bal_usd
+            other_inv += acct_total
+            other_basis += pos_basis + bal_usd
+        elif acct_group == AccountGroup.BROKER:
+            acct_total = pos_usd + bal_usd
+            taxable += acct_total
+            taxable_basis += pos_basis + bal_usd
+        elif parsed_type in {AccountType.CHECKING, AccountType.SAVINGS}:
+            cash += bal_usd + pos_usd
+        elif parsed_type.value in CREDIT_CARD_TYPES:
+            cash -= abs(bal_usd)
+
+    if has_primary_nw_account:
+        signed_buckets = np.array(
+            [cash, taxable, other_inv, tax_def, eu_pen, tax_free],
+            dtype=np.float64,
+        )
+        raw_buckets, taxable_basis, other_basis = _absorb_bucket_deficits(
+            signed_buckets, taxable_basis, other_basis
+        )
+    else:
+        buckets_now = nw.get("tax_buckets_usd") or {}
+        signed_buckets = np.array(
+            [
+                float((nw.get("totals") or {}).get("cash_usd", 0.0)),
+                float(buckets_now.get("taxable", 0.0)),
+                0.0,
+                float(buckets_now.get("tax_deferred", 0.0)),
+                float(buckets_now.get("eu_pension", 0.0)),
+                float(buckets_now.get("tax_free", 0.0)),
+            ],
+            dtype=np.float64,
+        )
+        investable_fallback_usd = float((nw.get("totals") or {}).get("brokers_usd", 0.0)) + float(
+            (nw.get("totals") or {}).get("retirement_usd", 0.0)
+        )
+        if not np.any(np.abs(signed_buckets[1:]) > 1e-9) and abs(investable_fallback_usd) > 1e-9:
+            signed_buckets[1] = investable_fallback_usd
+        taxable_basis = max(0.0, float(signed_buckets[1])) * DEFAULT_MISSING_BASIS_RATIO
+        other_basis = max(0.0, float(signed_buckets[2]))
+        raw_buckets, taxable_basis, other_basis = _absorb_bucket_deficits(
+            signed_buckets, taxable_basis, other_basis
+        )
+
+    return raw_buckets, taxable_basis, other_basis
+
+
+def _draw_net_gap_scalar(
+    *,
+    net_rem: float,
+    cash: float,
+    taxable: float,
+    taxable_basis: float,
+    other_inv: float,
+    other_basis: float,
+    tax_def: float,
+    eu_pen: float,
+    tax_free: float,
+    inc_rate: float,
+    cg_rate: float,
+) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float]:
+    """Closed-form tax-grossed-up sequential draw to cover an after-tax `net_rem` gap.
+
+    Order: Cash -> Taxable Brokerage -> Other Investments -> Traditional IRA/401k -> EU Pension -> Roth IRA.
+    Returns `(cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+              draw_cash, draw_tax, draw_other, draw_def, draw_eu, draw_free, cg_tax, inc_tax, net_rem)`.
+    """
+    draw_cash = draw_tax = draw_other = draw_def = draw_eu = draw_free = 0.0
+    cg_tax = inc_tax = 0.0
+    if net_rem <= 0.0:
+        return (
+            cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+            draw_cash, draw_tax, draw_other, draw_def, draw_eu, draw_free, cg_tax, inc_tax, 0.0,
+        )
+
+    # 1. Cash (0% tax)
+    draw_cash = min(cash, net_rem)
+    cash -= draw_cash
+    net_rem = max(0.0, net_rem - draw_cash)
+
+    # 2. Taxable Brokerage (LTCG tax on embedded gain ratio)
+    if net_rem > 0.0 and taxable > 1e-9:
+        taxable_before = taxable
+        g_tax = max(0.0, 1.0 - taxable_basis / taxable_before)
+        k_tax = max(1e-6, 1.0 - g_tax * cg_rate)
+        draw_tax = min(taxable_before, net_rem / k_tax)
+        tax_cg_1 = draw_tax * g_tax * cg_rate
+        taxable = max(0.0, taxable_before - draw_tax)
+        taxable_basis = 0.0 if taxable <= 1e-9 else max(0.0, taxable_basis * (taxable / taxable_before))
+        cg_tax += tax_cg_1
+        net_rem = max(0.0, net_rem - (draw_tax - tax_cg_1))
+
+    # 3. Other Investments (LTCG tax on embedded gain ratio)
+    if net_rem > 0.0 and other_inv > 1e-9:
+        other_before = other_inv
+        g_other = max(0.0, 1.0 - other_basis / other_before)
+        k_other = max(1e-6, 1.0 - g_other * cg_rate)
+        draw_other = min(other_before, net_rem / k_other)
+        tax_cg_2 = draw_other * g_other * cg_rate
+        other_inv = max(0.0, other_before - draw_other)
+        other_basis = 0.0 if other_inv <= 1e-9 else max(0.0, other_basis * (other_inv / other_before))
+        cg_tax += tax_cg_2
+        net_rem = max(0.0, net_rem - (draw_other - tax_cg_2))
+
+    # 4. Traditional IRA / 401(k) (ordinary income tax)
+    k_inc = max(1e-6, 1.0 - inc_rate)
+    if net_rem > 0.0 and tax_def > 1e-9:
+        draw_def = min(tax_def, net_rem / k_inc)
+        tax_inc_def = draw_def * inc_rate
+        tax_def -= draw_def
+        inc_tax += tax_inc_def
+        net_rem = max(0.0, net_rem - (draw_def - tax_inc_def))
+
+    # 5. EU Private Pension (ordinary income tax)
+    if net_rem > 0.0 and eu_pen > 1e-9:
+        draw_eu = min(eu_pen, net_rem / k_inc)
+        tax_inc_eu = draw_eu * inc_rate
+        eu_pen -= draw_eu
+        inc_tax += tax_inc_eu
+        net_rem = max(0.0, net_rem - (draw_eu - tax_inc_eu))
+
+    # 6. Roth / Tax-Free (0% tax — drawn last)
+    if net_rem > 0.0 and tax_free > 1e-9:
+        draw_free = min(tax_free, net_rem)
+        tax_free -= draw_free
+        net_rem = max(0.0, net_rem - draw_free)
+
+    return (
+        cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+        draw_cash, draw_tax, draw_other, draw_def, draw_eu, draw_free, cg_tax, inc_tax, net_rem,
+    )
+
+
+def _draw_gross_budget_scalar(
+    *,
+    gross_rem: float,
+    cash: float,
+    taxable: float,
+    taxable_basis: float,
+    other_inv: float,
+    other_basis: float,
+    tax_def: float,
+    eu_pen: float,
+    tax_free: float,
+    inc_rate: float,
+    cg_rate: float,
+) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float]:
+    """Sequential gross-amount draw (used by VPW) recording exact capital gains & income tax."""
+    draw_cash = draw_tax = draw_other = draw_def = draw_eu = draw_free = 0.0
+    cg_tax = inc_tax = 0.0
+    if gross_rem <= 0.0:
+        return (
+            cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+            draw_cash, draw_tax, draw_other, draw_def, draw_eu, draw_free, cg_tax, inc_tax,
+        )
+
+    draw_cash = min(cash, gross_rem)
+    cash -= draw_cash
+    gross_rem -= draw_cash
+
+    if gross_rem > 0.0 and taxable > 1e-9:
+        taxable_before = taxable
+        g_tax = max(0.0, 1.0 - taxable_basis / taxable_before)
+        draw_tax = min(taxable_before, gross_rem)
+        cg_tax += draw_tax * g_tax * cg_rate
+        taxable = max(0.0, taxable_before - draw_tax)
+        taxable_basis = 0.0 if taxable <= 1e-9 else max(0.0, taxable_basis * (taxable / taxable_before))
+        gross_rem -= draw_tax
+
+    if gross_rem > 0.0 and other_inv > 1e-9:
+        other_before = other_inv
+        g_other = max(0.0, 1.0 - other_basis / other_before)
+        draw_other = min(other_before, gross_rem)
+        cg_tax += draw_other * g_other * cg_rate
+        other_inv = max(0.0, other_before - draw_other)
+        other_basis = 0.0 if other_inv <= 1e-9 else max(0.0, other_basis * (other_inv / other_before))
+        gross_rem -= draw_other
+
+    if gross_rem > 0.0 and tax_def > 1e-9:
+        draw_def = min(tax_def, gross_rem)
+        inc_tax += draw_def * inc_rate
+        tax_def -= draw_def
+        gross_rem -= draw_def
+
+    if gross_rem > 0.0 and eu_pen > 1e-9:
+        draw_eu = min(eu_pen, gross_rem)
+        inc_tax += draw_eu * inc_rate
+        eu_pen -= draw_eu
+        gross_rem -= draw_eu
+
+    if gross_rem > 0.0 and tax_free > 1e-9:
+        draw_free = min(tax_free, gross_rem)
+        tax_free -= draw_free
+        gross_rem -= draw_free
+
+    return (
+        cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+        draw_cash, draw_tax, draw_other, draw_def, draw_eu, draw_free, cg_tax, inc_tax,
+    )
+
+
+def _execute_single_year_step(
+    *,
+    cash: float,
+    taxable: float,
+    taxable_basis: float,
+    other_inv: float,
+    other_basis: float,
+    tax_def: float,
+    eu_pen: float,
+    tax_free: float,
+    age: int,
+    rental_net: float,
+    govt_pension: float,
+    target_spend: float,
+    strategy: str,
+    mu_port: float,
+    life_expectancy: int,
+    inc_rate: float,
+    cg_rate: float,
+) -> dict[str, float]:
+    """Execute one retirement year's withdrawal, RMD, and closed-form tax step (before compounding)."""
+    port = cash + taxable + other_inv + tax_def + eu_pen + tax_free
+
+    # 1. IRS RMD on tax_deferred starting at age 73
+    div = _rmd_divisor(age)
+    rmd = (tax_def / div) if (div is not None and tax_def > 0.0) else 0.0
+    rmd = min(rmd, tax_def)
+    tax_def -= rmd
+
+    base_inc_tax = (max(0.0, rental_net) + govt_pension + rmd) * inc_rate
+    net_passive = rental_net + govt_pension + rmd - base_inc_tax
+
+    draw_cash = draw_tax = draw_other = draw_def = draw_eu = draw_free = 0.0
+    cg_tax = 0.0
+    inc_tax = base_inc_tax
+    excess_reinvested = 0.0
+    net_rem = 0.0
+
+    if strategy == "vpw":
+        vpw_gross_w = max(0.0, port * _vpw_rate(life_expectancy - age + 2, mu_port))
+        if rmd >= vpw_gross_w:
+            # Excess RMD above VPW target is reinvested after-tax into taxable brokerage
+            excess_after_tax = (rmd - vpw_gross_w) * (1.0 - inc_rate)
+            # Only reinvest surplus that isn't needed to offset negative rental cash flow
+            available_after_offsets = net_passive
+            if available_after_offsets > 0.0:
+                excess_reinvested = min(excess_after_tax, available_after_offsets)
+                taxable += excess_reinvested
+                taxable_basis += excess_reinvested
+            net_after_vpw = net_passive - excess_reinvested
+        else:
+            gross_rem = vpw_gross_w - rmd
+            (
+                cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+                draw_cash, draw_tax, draw_other, draw_def, draw_eu, draw_free, cg_1, inc_1,
+            ) = _draw_gross_budget_scalar(
+                gross_rem=gross_rem,
+                cash=cash,
+                taxable=taxable,
+                taxable_basis=taxable_basis,
+                other_inv=other_inv,
+                other_basis=other_basis,
+                tax_def=tax_def,
+                eu_pen=eu_pen,
+                tax_free=tax_free,
+                inc_rate=inc_rate,
+                cg_rate=cg_rate,
+            )
+            cg_tax += cg_1
+            inc_tax += inc_1
+            net_after_vpw = (
+                net_passive
+                + (draw_cash + draw_tax + draw_other + draw_def + draw_eu + draw_free)
+                - cg_1
+                - inc_1
+            )
+
+        # If severe negative rental cash flow pushes net cash below $0, top up from remaining portfolio
+        if net_after_vpw < 0.0:
+            (
+                cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+                tc, tt, to, td, te, tf, cg_2, inc_2, net_rem,
+            ) = _draw_net_gap_scalar(
+                net_rem=-net_after_vpw,
+                cash=cash,
+                taxable=taxable,
+                taxable_basis=taxable_basis,
+                other_inv=other_inv,
+                other_basis=other_basis,
+                tax_def=tax_def,
+                eu_pen=eu_pen,
+                tax_free=tax_free,
+                inc_rate=inc_rate,
+                cg_rate=cg_rate,
+            )
+            draw_cash += tc
+            draw_tax += tt
+            draw_other += to
+            draw_def += td
+            draw_eu += te
+            draw_free += tf
+            cg_tax += cg_2
+            inc_tax += inc_2
+            actual_spend = 0.0
+        else:
+            actual_spend = net_after_vpw
+    else:
+        if net_passive >= target_spend:
+            excess_reinvested = net_passive - target_spend
+            taxable += excess_reinvested
+            taxable_basis += excess_reinvested
+            actual_spend = target_spend
+        else:
+            (
+                cash, taxable, taxable_basis, other_inv, other_basis, tax_def, eu_pen, tax_free,
+                draw_cash, draw_tax, draw_other, draw_def, draw_eu, draw_free, cg_1, inc_1, net_rem,
+            ) = _draw_net_gap_scalar(
+                net_rem=target_spend - net_passive,
+                cash=cash,
+                taxable=taxable,
+                taxable_basis=taxable_basis,
+                other_inv=other_inv,
+                other_basis=other_basis,
+                tax_def=tax_def,
+                eu_pen=eu_pen,
+                tax_free=tax_free,
+                inc_rate=inc_rate,
+                cg_rate=cg_rate,
+            )
+            cg_tax += cg_1
+            inc_tax += inc_1
+            actual_spend = max(0.0, target_spend - net_rem)
+
+    private_pensions = rmd + draw_def + draw_eu + draw_free
+    gross_port_drawn = draw_cash + draw_tax + draw_other + private_pensions
+    net_port_withdrawal = max(0.0, gross_port_drawn - excess_reinvested)
+
+    return {
+        "cash": cash,
+        "taxable": taxable,
+        "taxable_basis": taxable_basis,
+        "other_inv": other_inv,
+        "other_basis": other_basis,
+        "tax_def": tax_def,
+        "eu_pen": eu_pen,
+        "tax_free": tax_free,
+        "rmd": rmd,
+        "draw_cash": draw_cash,
+        "draw_tax": draw_tax,
+        "draw_other": draw_other,
+        "draw_def": draw_def,
+        "draw_eu": draw_eu,
+        "draw_free": draw_free,
+        "private_pensions": private_pensions,
+        "gross_port_drawn": gross_port_drawn,
+        "net_port_withdrawal": net_port_withdrawal,
+        "cg_tax": cg_tax,
+        "inc_tax": inc_tax,
+        "excess_reinvested": excess_reinvested,
+        "actual_spend": actual_spend,
+        "net_rem": net_rem,
+    }
+
+
+def _compute_year1_step(
+    *,
+    init_buckets: np.ndarray,
+    init_bases: tuple[float, float] | None,
+    age0: int,
+    base_spend_usd: float,
+    rental_net_0: float,
+    govt_pension_0: float,
+    strategy: str,
+    mu_port: float,
+    life_expectancy: int,
+    income_tax_rate: float,
+    cap_gains_tax_rate: float,
+) -> dict[str, float]:
+    b6, tb, ob = _normalize_bucket_inputs(init_buckets, init_bases)
+    return _execute_single_year_step(
+        cash=float(b6[0]),
+        taxable=float(b6[1]),
+        taxable_basis=tb,
+        other_inv=float(b6[2]),
+        other_basis=ob,
+        tax_def=float(b6[3]),
+        eu_pen=float(b6[4]),
+        tax_free=float(b6[5]),
+        age=age0,
+        rental_net=rental_net_0,
+        govt_pension=govt_pension_0,
+        target_spend=base_spend_usd,
+        strategy=strategy,
+        mu_port=mu_port,
+        life_expectancy=life_expectancy,
+        inc_rate=income_tax_rate,
+        cg_rate=cap_gains_tax_rate,
+    )
+
+
 def _simulate_single_path(
     *,
-    init_buckets: np.ndarray,  # [taxable, tax_deferred, eu_pension, tax_free]
+    init_buckets: np.ndarray,  # 6-bucket [cash, taxable, other, tax_def, eu_pen, tax_free] or legacy 4-bucket
     returns: np.ndarray,       # shape (n_years,)
     ages: list[int],
     years: list[int],
@@ -132,14 +715,26 @@ def _simulate_single_path(
     strategy: str,
     mu_port: float,
     life_expectancy: int,
+    init_bases: tuple[float, float] | None = None,
+    income_tax_rate: float = 0.0,
+    cap_gains_tax_rate: float = 0.0,
 ) -> tuple[list[float], list[dict[str, Any]], float, int | None]:
-    """Run one deterministic retirement path (used for cashflow bridge and historical stress tests)."""
-    taxable, tax_def, eu_pen, tax_free = [float(x) for x in init_buckets]
-    start_port = taxable + tax_def + eu_pen + tax_free
+    """Run one deterministic retirement path (used for yearly drawdown table and historical stress tests)."""
+    b6, taxable_basis, other_basis = _normalize_bucket_inputs(init_buckets, init_bases)
+    cash, taxable, other_inv, tax_def, eu_pen, tax_free = [float(x) for x in b6]
+    start_port = cash + taxable + other_inv + tax_def + eu_pen + tax_free
     curr_spend = base_spend_usd
-    init_w = max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0]) if ages else 0.0
-    initial_wr = (init_w / start_port) if start_port > 0.0 else 0.04
-    initial_wr = max(0.01, initial_wr)
+
+    if ages:
+        net_off_0 = (
+            rental_net_by_year[0]
+            + pensions_by_year[0]
+            - (max(0.0, rental_net_by_year[0]) + pensions_by_year[0]) * income_tax_rate
+        )
+        init_net_w = max(0.0, base_spend_usd - net_off_0)
+    else:
+        init_net_w = 0.0
+    initial_wr = max(0.01, (init_net_w / start_port) if start_port > 0.0 else 0.04)
 
     balances: list[float] = []
     bridge: list[dict[str, Any]] = []
@@ -147,91 +742,167 @@ def _simulate_single_path(
     depletion_age: int | None = None
 
     for idx, (yr, age) in enumerate(zip(years, ages, strict=True)):
-        port = taxable + tax_def + eu_pen + tax_free
+        port = cash + taxable + other_inv + tax_def + eu_pen + tax_free
         rental_net = rental_net_by_year[idx]
-        pensions = pensions_by_year[idx]
-        offsets = rental_net + pensions
+        govt_pension = pensions_by_year[idx]
+        net_offsets_no_rmd = rental_net + govt_pension - (max(0.0, rental_net) + govt_pension) * income_tax_rate
 
         if strategy == "fixed_real":
             target_spend = base_spend_usd
         elif strategy == "guardrails":
             if idx > 0 and port > 0.0:
-                curr_w = max(0.0, curr_spend - offsets)
+                curr_w = max(0.0, curr_spend - net_offsets_no_rmd)
                 curr_wr = curr_w / port
                 if curr_wr > initial_wr * 1.20:
                     curr_spend = max(base_spend_usd * 0.70, curr_spend * 0.90)
                 elif curr_wr < initial_wr * 0.80:
                     curr_spend = min(base_spend_usd * 1.30, curr_spend * 1.10)
             target_spend = curr_spend
-        else:  # vpw (horizon extends 1 year past life_expectancy so portfolio stays positive through final year)
-            vpw_w = port * _vpw_rate(life_expectancy - age + 2, mu_port)
-            target_spend = max(0.0, offsets + vpw_w)
-
-        withdrawal_needed = max(0.0, target_spend - offsets)
-
-        # 1. IRS RMD on tax_deferred starting at age 73
-        div = _rmd_divisor(age)
-        rmd = (tax_def / div) if (div is not None and tax_def > 0.0) else 0.0
-        rmd = min(rmd, tax_def)
-        tax_def -= rmd
-
-        actual_drawn = rmd
-        if rmd >= withdrawal_needed:
-            # Reinvest excess RMD into taxable bucket
-            taxable += rmd - withdrawal_needed
-            rem_need = 0.0
         else:
-            rem_need = withdrawal_needed - rmd
+            target_spend = 0.0
 
-        # 2. Tax-bucket withdrawal sequencing: taxable -> tax_deferred -> eu_pension -> tax_free
-        take_taxable = min(taxable, rem_need)
-        taxable -= take_taxable
-        rem_need -= take_taxable
-        actual_drawn += take_taxable
+        step = _execute_single_year_step(
+            cash=cash,
+            taxable=taxable,
+            taxable_basis=taxable_basis,
+            other_inv=other_inv,
+            other_basis=other_basis,
+            tax_def=tax_def,
+            eu_pen=eu_pen,
+            tax_free=tax_free,
+            age=age,
+            rental_net=rental_net,
+            govt_pension=govt_pension,
+            target_spend=target_spend,
+            strategy=strategy,
+            mu_port=mu_port,
+            life_expectancy=life_expectancy,
+            inc_rate=income_tax_rate,
+            cg_rate=cap_gains_tax_rate,
+        )
 
-        take_def = min(tax_def, rem_need)
-        tax_def -= take_def
-        rem_need -= take_def
-        actual_drawn += take_def
+        cash = step["cash"]
+        taxable = step["taxable"]
+        taxable_basis = step["taxable_basis"]
+        other_inv = step["other_inv"]
+        other_basis = step["other_basis"]
+        tax_def = step["tax_def"]
+        eu_pen = step["eu_pen"]
+        tax_free = step["tax_free"]
 
-        take_eu = min(eu_pen, rem_need)
-        eu_pen -= take_eu
-        rem_need -= take_eu
-        actual_drawn += take_eu
-
-        take_free = min(tax_free, rem_need)
-        tax_free -= take_free
-        rem_need -= take_free
-        actual_drawn += take_free
-
-        # 3. Apply annual real return
+        # Apply annual real return (invested buckets compound at market return; Cash holds 0% real)
         growth = max(0.05, 1.0 + float(returns[idx]))
         taxable *= growth
+        other_inv *= growth
         tax_def *= growth
         eu_pen *= growth
         tax_free *= growth
 
-        end_port = taxable + tax_def + eu_pen + tax_free
+        end_port = cash + taxable + other_inv + tax_def + eu_pen + tax_free
         balances.append(end_port)
         if end_port < min_balance:
             min_balance = end_port
-        if depletion_age is None and (end_port <= 0.01 or rem_need > 1.0):
+        if depletion_age is None and (end_port <= 0.01 or step["net_rem"] > 1.0):
             depletion_age = age
+
+        r_tax = _clean_zero(step["draw_tax"])
+        r_cash = _clean_zero(step["draw_cash"])
+        r_priv = _clean_zero(step["private_pensions"])
+        r_govt = _clean_zero(govt_pension)
+        r_rent = _clean_zero(rental_net)
+        r_other = _clean_zero(step["draw_other"])
+        r_total_withdraw = _clean_zero(r_tax + r_cash + r_priv + r_govt + r_rent + r_other)
 
         bridge.append(
             {
                 "year": yr,
                 "age": age,
-                "total_spend_usd": round(target_spend, 2),
-                "rental_net_usd": round(rental_net, 2),
-                "pensions_usd": round(pensions, 2),
-                "rmd_usd": round(rmd, 2),
-                "portfolio_withdrawal_usd": round(min(withdrawal_needed, actual_drawn), 2),
+                "total_spend_usd": _clean_zero(step["actual_spend"]),
+                "rental_net_usd": r_rent,
+                "pensions_usd": r_govt,
+                "rmd_usd": _clean_zero(step["rmd"]),
+                "portfolio_withdrawal_usd": _clean_zero(step["net_port_withdrawal"]),
                 "mortgage_payoff_note": payoff_notes_by_year.get(yr),
+                "total_withdraw_usd": r_total_withdraw,
+                "taxable_brokerage_usd": r_tax,
+                "cash_usd": r_cash,
+                "private_pensions_usd": r_priv,
+                "govt_pension_usd": r_govt,
+                "rental_properties_usd": r_rent,
+                "other_investments_usd": r_other,
+                "estimated_cap_gains_tax_usd": _clean_zero(step["cg_tax"]),
+                "estimated_income_tax_usd": _clean_zero(step["inc_tax"]),
+                "excess_reinvested_usd": _clean_zero(step["excess_reinvested"]),
+                "ending_balance_usd": _clean_zero(end_port),
             }
         )
 
     return balances, bridge, min_balance, depletion_age
+
+
+def _draw_net_gap_vec(
+    *,
+    net_rem: np.ndarray,
+    cash: np.ndarray,
+    taxable: np.ndarray,
+    taxable_basis: np.ndarray,
+    other_inv: np.ndarray,
+    other_basis: np.ndarray,
+    tax_def: np.ndarray,
+    eu_pen: np.ndarray,
+    tax_free: np.ndarray,
+    inc_rate: float,
+    cg_rate: float,
+) -> np.ndarray:
+    """In-place vectorized closed-form after-tax gap drawdown across `n_runs`; returns remaining `net_rem`."""
+    # 1. Cash (0% tax)
+    c_draw = np.minimum(cash, net_rem)
+    cash -= c_draw
+    net_rem = np.maximum(0.0, net_rem - c_draw)
+
+    # 2. Taxable Brokerage
+    taxable_before = taxable.copy()
+    pos_t = taxable_before > 1e-9
+    g_t = np.zeros_like(taxable)
+    g_t[pos_t] = np.maximum(0.0, 1.0 - taxable_basis[pos_t] / taxable_before[pos_t])
+    k_t = np.maximum(1e-6, 1.0 - g_t * cg_rate)
+    t_draw = np.minimum(taxable_before, net_rem / k_t)
+    t_tax = t_draw * g_t * cg_rate
+    taxable[:] = np.maximum(0.0, taxable_before - t_draw)
+    safe_t_before = np.where(pos_t, taxable_before, 1.0)
+    taxable_basis[:] = np.where(taxable <= 1e-9, 0.0, np.maximum(0.0, taxable_basis * (taxable / safe_t_before)))
+    net_rem = np.maximum(0.0, net_rem - (t_draw - t_tax))
+
+    # 3. Other Investments
+    other_before = other_inv.copy()
+    pos_o = other_before > 1e-9
+    g_o = np.zeros_like(other_inv)
+    g_o[pos_o] = np.maximum(0.0, 1.0 - other_basis[pos_o] / other_before[pos_o])
+    k_o = np.maximum(1e-6, 1.0 - g_o * cg_rate)
+    o_draw = np.minimum(other_before, net_rem / k_o)
+    o_tax = o_draw * g_o * cg_rate
+    other_inv[:] = np.maximum(0.0, other_before - o_draw)
+    safe_o_before = np.where(pos_o, other_before, 1.0)
+    other_basis[:] = np.where(other_inv <= 1e-9, 0.0, np.maximum(0.0, other_basis * (other_inv / safe_o_before)))
+    net_rem = np.maximum(0.0, net_rem - (o_draw - o_tax))
+
+    # 4. Traditional IRA / 401(k)
+    k_inc = max(1e-6, 1.0 - inc_rate)
+    d_draw = np.minimum(tax_def, net_rem / k_inc)
+    tax_def -= d_draw
+    net_rem = np.maximum(0.0, net_rem - d_draw * k_inc)
+
+    # 5. EU Private Pension
+    e_draw = np.minimum(eu_pen, net_rem / k_inc)
+    eu_pen -= e_draw
+    net_rem = np.maximum(0.0, net_rem - e_draw * k_inc)
+
+    # 6. Roth / Tax-Free
+    f_draw = np.minimum(tax_free, net_rem)
+    tax_free -= f_draw
+    net_rem = np.maximum(0.0, net_rem - f_draw)
+
+    return net_rem
 
 
 def _run_mc_vectorized(
@@ -246,46 +917,47 @@ def _run_mc_vectorized(
     mu_port: float,
     life_exp: int,
     record_matrix: bool = True,
+    init_bases: tuple[float, float] | None = None,
+    income_tax_rate: float = 0.0,
+    cap_gains_tax_rate: float = 0.0,
 ) -> tuple[np.ndarray | None, np.ndarray]:
-    """Run vectorized Monte Carlo drawdown paths over pre-sampled `port_returns`."""
+    """Run vectorized Monte Carlo drawdown paths over pre-sampled `port_returns` with closed-form tax gross-up."""
     n_runs, n_years = port_returns.shape
-    starting_portfolio_at_ret = float(init_buckets.sum())
-    init_withdrawal = (
-        max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0]) if ages else 0.0
-    )
+    b6, tb0, ob0 = _normalize_bucket_inputs(init_buckets, init_bases)
+    starting_portfolio_at_ret = float(b6.sum())
 
-    taxable = np.full(n_runs, init_buckets[0], dtype=np.float64)
-    tax_def = np.full(n_runs, init_buckets[1], dtype=np.float64)
-    eu_pen = np.full(n_runs, init_buckets[2], dtype=np.float64)
-    tax_free = np.full(n_runs, init_buckets[3], dtype=np.float64)
+    if ages:
+        net_off_0 = (
+            rental_net_by_year[0]
+            + pensions_by_year[0]
+            - (max(0.0, rental_net_by_year[0]) + pensions_by_year[0]) * income_tax_rate
+        )
+        init_net_w = max(0.0, base_spend_usd - net_off_0)
+    else:
+        init_net_w = 0.0
+
+    cash = np.full(n_runs, b6[0], dtype=np.float64)
+    taxable = np.full(n_runs, b6[1], dtype=np.float64)
+    taxable_basis = np.full(n_runs, tb0, dtype=np.float64)
+    other_inv = np.full(n_runs, b6[2], dtype=np.float64)
+    other_basis = np.full(n_runs, ob0, dtype=np.float64)
+    tax_def = np.full(n_runs, b6[3], dtype=np.float64)
+    eu_pen = np.full(n_runs, b6[4], dtype=np.float64)
+    tax_free = np.full(n_runs, b6[5], dtype=np.float64)
+
     curr_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
-    initial_wr = max(0.01, (init_withdrawal / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.04)
+    initial_wr = max(0.01, (init_net_w / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.04)
 
     bal_matrix = np.zeros((n_runs, n_years), dtype=np.float64) if record_matrix else None
     survived_mask = np.ones(n_runs, dtype=bool)
+    k_inc = max(1e-6, 1.0 - income_tax_rate)
 
     for idx, age in enumerate(ages):
-        port = taxable + tax_def + eu_pen + tax_free
-        offsets = rental_net_by_year[idx] + pensions_by_year[idx]
-
-        target_spend: np.ndarray[Any, np.dtype[np.float64]]
-        if strategy == "fixed_real":
-            target_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
-        elif strategy == "guardrails":
-            if idx > 0:
-                pos = port > 0.0
-                curr_wr = np.zeros(n_runs, dtype=np.float64)
-                curr_wr[pos] = np.maximum(0.0, curr_spend[pos] - offsets) / port[pos]
-                cut = pos & (curr_wr > initial_wr * 1.20)
-                raise_ = pos & (curr_wr < initial_wr * 0.80)
-                curr_spend[cut] = np.maximum(base_spend_usd * 0.70, curr_spend[cut] * 0.90)
-                curr_spend[raise_] = np.minimum(base_spend_usd * 1.30, curr_spend[raise_] * 1.10)
-            target_spend = curr_spend
-        else:  # vpw
-            rate = _vpw_rate(life_exp - age + 2, mu_port)
-            target_spend = np.maximum(0.0, offsets + port * rate)
-
-        w_need = np.maximum(0.0, target_spend - offsets)
+        port = cash + taxable + other_inv + tax_def + eu_pen + tax_free
+        rental_net = rental_net_by_year[idx]
+        govt_pension = pensions_by_year[idx]
+        base_passive_tax = (max(0.0, rental_net) + govt_pension) * income_tax_rate
+        net_offsets_no_rmd = rental_net + govt_pension - base_passive_tax
 
         # IRS Uniform Lifetime Table RMD starting at age 73
         div = _rmd_divisor(age)
@@ -295,37 +967,130 @@ def _run_mc_vectorized(
         else:
             rmd = np.zeros(n_runs, dtype=np.float64)
 
-        excess_rmd = np.maximum(0.0, rmd - w_need)
-        taxable += excess_rmd
-        rem = np.maximum(0.0, w_need - rmd)
+        net_passive = net_offsets_no_rmd + rmd * k_inc
 
-        # Sequential tax-bucket withdrawal: taxable -> tax_deferred -> eu_pension -> tax_free
-        t_draw = np.minimum(taxable, rem)
-        taxable -= t_draw
-        rem -= t_draw
+        if strategy == "vpw":
+            rate = _vpw_rate(life_exp - age + 2, mu_port)
+            vpw_gross_w = np.maximum(0.0, port * rate)
+            excess_rmd_after_tax = np.maximum(0.0, rmd - vpw_gross_w) * k_inc
+            reinvest = np.where(net_passive > 0.0, np.minimum(excess_rmd_after_tax, net_passive), 0.0)
+            taxable += reinvest
+            taxable_basis += reinvest
 
-        d_draw = np.minimum(tax_def, rem)
-        tax_def -= d_draw
-        rem -= d_draw
+            gross_rem = np.maximum(0.0, vpw_gross_w - rmd)
+            c_draw = np.minimum(cash, gross_rem)
+            cash -= c_draw
+            gross_rem -= c_draw
 
-        e_draw = np.minimum(eu_pen, rem)
-        eu_pen -= e_draw
-        rem -= e_draw
+            taxable_before = taxable.copy()
+            pos_t = taxable_before > 1e-9
+            g_t = np.zeros_like(taxable)
+            g_t[pos_t] = np.maximum(0.0, 1.0 - taxable_basis[pos_t] / taxable_before[pos_t])
+            t_draw = np.minimum(taxable_before, gross_rem)
+            t_tax = t_draw * g_t * cap_gains_tax_rate
+            taxable[:] = np.maximum(0.0, taxable_before - t_draw)
+            safe_t_before = np.where(pos_t, taxable_before, 1.0)
+            taxable_basis[:] = np.where(
+                taxable <= 1e-9, 0.0, np.maximum(0.0, taxable_basis * (taxable / safe_t_before))
+            )
+            gross_rem -= t_draw
 
-        f_draw = np.minimum(tax_free, rem)
-        tax_free -= f_draw
-        rem -= f_draw
+            other_before = other_inv.copy()
+            pos_o = other_before > 1e-9
+            g_o = np.zeros_like(other_inv)
+            g_o[pos_o] = np.maximum(0.0, 1.0 - other_basis[pos_o] / other_before[pos_o])
+            o_draw = np.minimum(other_before, gross_rem)
+            o_tax = o_draw * g_o * cap_gains_tax_rate
+            other_inv[:] = np.maximum(0.0, other_before - o_draw)
+            safe_o_before = np.where(pos_o, other_before, 1.0)
+            other_basis[:] = np.where(
+                other_inv <= 1e-9, 0.0, np.maximum(0.0, other_basis * (other_inv / safe_o_before))
+            )
+            gross_rem -= o_draw
+
+            d_draw = np.minimum(tax_def, gross_rem)
+            tax_def -= d_draw
+            gross_rem -= d_draw
+
+            e_draw = np.minimum(eu_pen, gross_rem)
+            eu_pen -= e_draw
+            gross_rem -= e_draw
+
+            f_draw = np.minimum(tax_free, gross_rem)
+            tax_free -= f_draw
+            gross_rem -= f_draw
+
+            net_after_vpw = (
+                net_passive
+                - reinvest
+                + c_draw
+                + (t_draw - t_tax)
+                + (o_draw - o_tax)
+                + (d_draw + e_draw) * k_inc
+                + f_draw
+            )
+            shortfall = np.maximum(0.0, -net_after_vpw)
+            if np.any(shortfall > 0.0):
+                net_rem = _draw_net_gap_vec(
+                    net_rem=shortfall,
+                    cash=cash,
+                    taxable=taxable,
+                    taxable_basis=taxable_basis,
+                    other_inv=other_inv,
+                    other_basis=other_basis,
+                    tax_def=tax_def,
+                    eu_pen=eu_pen,
+                    tax_free=tax_free,
+                    inc_rate=income_tax_rate,
+                    cg_rate=cap_gains_tax_rate,
+                )
+            else:
+                net_rem = np.zeros(n_runs, dtype=np.float64)
+        else:
+            target_spend: np.ndarray[Any, np.dtype[np.float64]]
+            if strategy == "fixed_real":
+                target_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
+            else:  # guardrails
+                if idx > 0:
+                    pos = port > 0.0
+                    curr_wr = np.zeros(n_runs, dtype=np.float64)
+                    curr_wr[pos] = np.maximum(0.0, curr_spend[pos] - net_offsets_no_rmd) / port[pos]
+                    cut = pos & (curr_wr > initial_wr * 1.20)
+                    raise_ = pos & (curr_wr < initial_wr * 0.80)
+                    curr_spend[cut] = np.maximum(base_spend_usd * 0.70, curr_spend[cut] * 0.90)
+                    curr_spend[raise_] = np.minimum(base_spend_usd * 1.30, curr_spend[raise_] * 1.10)
+                target_spend = curr_spend
+
+            excess = np.maximum(0.0, net_passive - target_spend)
+            taxable += excess
+            taxable_basis += excess
+            net_gap = np.maximum(0.0, target_spend - net_passive)
+
+            net_rem = _draw_net_gap_vec(
+                net_rem=net_gap,
+                cash=cash,
+                taxable=taxable,
+                taxable_basis=taxable_basis,
+                other_inv=other_inv,
+                other_basis=other_basis,
+                tax_def=tax_def,
+                eu_pen=eu_pen,
+                tax_free=tax_free,
+                inc_rate=income_tax_rate,
+                cg_rate=cap_gains_tax_rate,
+            )
 
         growth = np.maximum(0.05, 1.0 + port_returns[:, idx])
         taxable *= growth
+        other_inv *= growth
         tax_def *= growth
         eu_pen *= growth
         tax_free *= growth
 
-        end_port = taxable + tax_def + eu_pen + tax_free
+        end_port = cash + taxable + other_inv + tax_def + eu_pen + tax_free
         if bal_matrix is not None:
             bal_matrix[:, idx] = end_port
-        survived_mask &= (rem <= 1.0) & (end_port > 0.01)
+        survived_mask &= (net_rem <= 1.0) & (end_port > 0.01)
 
     return bal_matrix, survived_mask
 
@@ -343,21 +1108,39 @@ def _compute_safe_withdrawal_guide(
     spend_fx_stressed: float,
     rental_net_by_year: list[float],
     pensions_by_year: list[float],
+    init_bases: tuple[float, float] | None = None,
+    income_tax_rate: float = 0.0,
+    cap_gains_tax_rate: float = 0.0,
 ) -> dict[str, Any]:
-    """Solve deterministic sustainable annual spend & safe initial withdrawal rates on the shared MC matrix.
+    """Solve deterministic sustainable after-tax annual spend & safe initial withdrawal rates on the shared MC matrix.
 
     Intentionally independent of the current `annual_spend` input so applying a suggested tier
     reproduces identical solved tiers (strict idempotency).
     """
-    starting_portfolio_at_ret = float(init_buckets.sum())
-    offsets_0 = (rental_net_by_year[0] + pensions_by_year[0]) if ages else 0.0
+    b6, tb0, ob0 = _normalize_bucket_inputs(init_buckets, init_bases)
+    starting_portfolio_at_ret = float(b6.sum())
 
     if strategy == "vpw":
         vpw_y1_rate = _vpw_rate(life_exp - ret_age + 2, mu_port)
-        vpw_y1_raw_w_usd = starting_portfolio_at_ret * vpw_y1_rate
-        vpw_y1_total_usd = max(0.0, offsets_0 + vpw_y1_raw_w_usd)
-        # Match `cashflow_bridge[0]["portfolio_withdrawal_usd"]`, including negative rental offsets
-        vpw_y1_w_usd = min(starting_portfolio_at_ret, max(0.0, vpw_y1_total_usd - offsets_0))
+        if ages:
+            y1 = _compute_year1_step(
+                init_buckets=b6,
+                init_bases=(tb0, ob0),
+                age0=ages[0],
+                base_spend_usd=0.0,
+                rental_net_0=rental_net_by_year[0],
+                govt_pension_0=pensions_by_year[0],
+                strategy="vpw",
+                mu_port=mu_port,
+                life_expectancy=life_exp,
+                income_tax_rate=income_tax_rate,
+                cap_gains_tax_rate=cap_gains_tax_rate,
+            )
+            vpw_y1_w_usd = y1["net_port_withdrawal"]
+            vpw_y1_total_usd = y1["actual_spend"]
+        else:
+            vpw_y1_w_usd = 0.0
+            vpw_y1_total_usd = 0.0
         vpw_y1_w_ccy = (vpw_y1_w_usd / spend_fx_stressed) if spend_fx_stressed > 1e-9 else 0.0
         vpw_y1_total_ccy = (vpw_y1_total_usd / spend_fx_stressed) if spend_fx_stressed > 1e-9 else 0.0
         dec = 0 if spend_ccy == "JPY" else 2
@@ -365,9 +1148,9 @@ def _compute_safe_withdrawal_guide(
             "mode": "dynamic_vpw",
             "spend_currency": spend_ccy,
             "vpw_initial_rate_pct": round(vpw_y1_rate * 100.0, 2) if starting_portfolio_at_ret > 0.0 else 0.0,
-            "vpw_year1_withdrawal_usd": round(vpw_y1_w_usd, 2),
+            "vpw_year1_withdrawal_usd": _clean_zero(vpw_y1_w_usd),
             "vpw_year1_withdrawal_in_spend_ccy": round(vpw_y1_w_ccy, dec),
-            "vpw_year1_total_spend_usd": round(vpw_y1_total_usd, 2),
+            "vpw_year1_total_spend_usd": _clean_zero(vpw_y1_total_usd),
             "vpw_year1_total_spend_in_spend_ccy": round(vpw_y1_total_ccy, dec),
             "tiers": [],
         }
@@ -393,7 +1176,7 @@ def _compute_safe_withdrawal_guide(
 
     def _eval_survival_pct(spend_usd: float) -> float:
         _, mask = _run_mc_vectorized(
-            init_buckets=init_buckets,
+            init_buckets=b6,
             port_returns=port_returns,
             ages=ages,
             base_spend_usd=spend_usd,
@@ -403,6 +1186,9 @@ def _compute_safe_withdrawal_guide(
             mu_port=mu_port,
             life_exp=life_exp,
             record_matrix=False,
+            init_bases=(tb0, ob0),
+            income_tax_rate=income_tax_rate,
+            cap_gains_tax_rate=cap_gains_tax_rate,
         )
         return float(np.mean(mask) * 100.0)
 
@@ -424,7 +1210,10 @@ def _compute_safe_withdrawal_guide(
             continue
 
         min_ccy = prev_lo_ccy if prev_lo_valid else 0
-        hi_cap_usd = min(1e11 * spend_fx_stressed, max(1e9, starting_portfolio_at_ret * 2.0 + max(0.0, max_offsets) * 2.0))
+        hi_cap_usd = min(
+            1e11 * spend_fx_stressed,
+            max(1e9, starting_portfolio_at_ret * 2.0 + max(0.0, max_offsets) * 2.0),
+        )
         lo = prev_lo_usd if prev_lo_valid else 0.0
         hi = min(
             hi_cap_usd,
@@ -495,16 +1284,29 @@ def _compute_safe_withdrawal_guide(
         prev_lo_usd = applied_usd
         prev_lo_valid = True
 
-        safe_init_w_usd = max(0.0, applied_usd - offsets_0)
+        y1_tier = _compute_year1_step(
+            init_buckets=b6,
+            init_bases=(tb0, ob0),
+            age0=ages[0],
+            base_spend_usd=applied_usd,
+            rental_net_0=rental_net_by_year[0],
+            govt_pension_0=pensions_by_year[0],
+            strategy=strategy,
+            mu_port=mu_port,
+            life_expectancy=life_exp,
+            income_tax_rate=income_tax_rate,
+            cap_gains_tax_rate=cap_gains_tax_rate,
+        )
+        safe_init_w_usd = y1_tier["net_port_withdrawal"]
         safe_init_wr_pct = (safe_init_w_usd / starting_portfolio_at_ret) * 100.0
         tiers.append(
             {
                 "label": label,
                 "target_success_pct": target_pct,
                 "achievable": True,
-                "safe_annual_spend_usd": round(applied_usd, 2),
+                "safe_annual_spend_usd": _clean_zero(applied_usd),
                 "safe_annual_spend_in_spend_ccy": float(floored_ccy),
-                "safe_initial_withdrawal_usd": round(safe_init_w_usd, 2),
+                "safe_initial_withdrawal_usd": _clean_zero(safe_init_w_usd),
                 "safe_initial_withdrawal_rate_pct": round(safe_init_wr_pct, 2),
                 "achieved_success_pct": round(achieved_pct, 2),
             }
@@ -584,7 +1386,7 @@ def simulate_retirement_drawdown(
     expected_real_return: float | None = None,
     fx_stress_pct: float = 0.0,
 ) -> dict[str, Any]:
-    """Run seeded Monte Carlo retirement drawdown simulation with mortgage payoffs, RMDs, and stress tests."""
+    """Run seeded Monte Carlo retirement drawdown simulation with rental reserves, tax gross-up, RMDs, and stress tests."""
     pa = profile.planning_assumptions
     current_age = pa.effective_current_age()
     rollover_warning: str | None = None
@@ -669,26 +1471,34 @@ def simulate_retirement_drawdown(
     sig_bond = float(pa.bond_volatility)
     mu_port = custom_ret if custom_ret is not None else (w_eq * mu_eq + w_bond * mu_bond)
 
-    # Current tax-bucket balances compounded deterministically to retirement_age
-    buckets_now = nw.get("tax_buckets_usd") or {}
-    raw_buckets = np.array(
+    inc_tax_rate = float(pa.effective_income_tax_rate)
+    cg_tax_rate = float(pa.capital_gains_tax_rate)
+
+    # Current 6-bucket balances + cost basis compounded deterministically to retirement_age
+    # Order: [cash, taxable_brokerage, other_investments, tax_deferred, eu_pension, tax_free]
+    raw_buckets, raw_taxable_basis, raw_other_basis = _compute_initial_drawdown_buckets(repo, nw)
+    years_to_ret = max(0, ret_age - current_age)
+    pre_ret_growth = (1.0 + mu_port) ** years_to_ret
+    init_buckets = np.array(
         [
-            max(0.0, float(buckets_now.get("taxable", 0.0))),
-            max(0.0, float(buckets_now.get("tax_deferred", 0.0))),
-            max(0.0, float(buckets_now.get("eu_pension", 0.0))),
-            max(0.0, float(buckets_now.get("tax_free", 0.0))),
+            raw_buckets[0],  # Cash holds 0% real return
+            raw_buckets[1] * pre_ret_growth,
+            raw_buckets[2] * pre_ret_growth,
+            raw_buckets[3] * pre_ret_growth,
+            raw_buckets[4] * pre_ret_growth,
+            raw_buckets[5] * pre_ret_growth,
         ],
         dtype=np.float64,
     )
-    # Include investable total if brokerage buckets are empty
-    investable_fallback_usd = float(nw["totals"]["brokers_usd"]) + float(nw["totals"].get("retirement_usd", 0.0))
-    if raw_buckets.sum() <= 0.0 and investable_fallback_usd > 0.0:
-        raw_buckets[0] = investable_fallback_usd
-
-    years_to_ret = max(0, ret_age - current_age)
-    pre_ret_growth = (1.0 + mu_port) ** years_to_ret
-    init_buckets = raw_buckets * pre_ret_growth
+    init_taxable_basis = 0.0 if float(init_buckets[1]) <= 1e-9 else max(0.0, raw_taxable_basis)
+    init_other_basis = 0.0 if float(init_buckets[2]) <= 1e-9 else max(0.0, raw_other_basis)
+    init_bases = (init_taxable_basis, init_other_basis)
     starting_portfolio_at_ret = float(init_buckets.sum())
+    init_taxable_gain_ratio = (
+        max(0.0, 1.0 - init_taxable_basis / float(init_buckets[1]))
+        if float(init_buckets[1]) > 1e-9
+        else 0.0
+    )
 
     base_year = date.today().year
     ret_start_year = base_year + years_to_ret
@@ -696,88 +1506,17 @@ def simulate_retirement_drawdown(
     years = [ret_start_year + i for i in range(n_years)]
     ages = [ret_age + i for i in range(n_years)]
 
-    # ── Dynamic Rental Net Cash Flow + Mortgage Payoff Inflection Points ──
-    mortgage_payoff_events: list[dict[str, Any]] = []
-    rental_stepups_by_year: dict[int, float] = {}
-    payoff_notes_by_year: dict[int, str] = {}
+    # ── Stabilized Rental Net Cash Flow + Mortgage Payoff Inflection Points ──
+    rental_net_by_year, mortgage_payoff_events, payoff_notes_by_year = project_stabilized_rental_cashflows(
+        re_data,
+        pa,
+        years=years,
+        base_year=base_year,
+        fx_scale=fx_scale,
+    )
 
-    base_rental_net_usd = 0.0
-    for prop in re_data["rentals"]:
-        p_ccy = str(prop["currency"]).upper()
-        ccy_factor = fx_scale if p_ccy != "USD" else 1.0
-        base_rental_net_usd += float(prop["annual_net_cashflow_usd"]) * ccy_factor
-        for m in prop.get("mortgages") or []:
-            # Skip paid-off or non-amortizing mortgages so we never emit phantom payoff step-ups
-            if float(m.get("principal_balance_usd") or 0.0) <= 0.01:
-                continue
-            if m.get("months_remaining") == 0 or m.get("amortizing") is False:
-                continue
-            payoff_str = m.get("projected_payoff_date") or m.get("maturity_date")
-            if not payoff_str:
-                continue
-            try:
-                payoff_yr = int(str(payoff_str)[:4])
-            except ValueError:
-                continue
-            m_ccy = str(m.get("currency") or p_ccy).upper()
-            m_factor = fx_scale if m_ccy != "USD" else 1.0
-            stepup_usd = 12.0 * float(m.get("monthly_pi_usd") or 0.0) * m_factor
-            if stepup_usd <= 0.0:
-                continue
-            mortgage_payoff_events.append(
-                {
-                    "property_name": str(prop["name"]),
-                    "property_role": str(prop["property_role"]),
-                    "payoff_year": payoff_yr,
-                    "annual_cashflow_stepup_usd": round(stepup_usd, 2),
-                }
-            )
-            rental_stepups_by_year[payoff_yr] = rental_stepups_by_year.get(payoff_yr, 0.0) + stepup_usd
-            note = f"{prop['name']} mortgage paid off (+${stepup_usd:,.0f}/yr rental cash flow)"
-            payoff_notes_by_year[payoff_yr] = (
-                f"{payoff_notes_by_year[payoff_yr]}; {note}" if payoff_yr in payoff_notes_by_year else note
-            )
-
-    for prop in re_data["primary_residences"]:
-        p_ccy = str(prop["currency"]).upper()
-        for m in prop.get("mortgages") or []:
-            if float(m.get("principal_balance_usd") or 0.0) <= 0.01:
-                continue
-            if m.get("months_remaining") == 0 or m.get("amortizing") is False:
-                continue
-            payoff_str = m.get("projected_payoff_date") or m.get("maturity_date")
-            if not payoff_str:
-                continue
-            try:
-                payoff_yr = int(str(payoff_str)[:4])
-            except ValueError:
-                continue
-            m_ccy = str(m.get("currency") or p_ccy).upper()
-            m_factor = fx_scale if m_ccy != "USD" else 1.0
-            stepup_usd = 12.0 * float(m.get("monthly_pi_usd") or 0.0) * m_factor
-            if stepup_usd <= 0.0:
-                continue
-            mortgage_payoff_events.append(
-                {
-                    "property_name": str(prop["name"]),
-                    "property_role": "primary_residence",
-                    "payoff_year": payoff_yr,
-                    "annual_cashflow_stepup_usd": round(stepup_usd, 2),
-                }
-            )
-            note = f"{prop['name']} primary mortgage paid off (-${stepup_usd:,.0f}/yr housing debt service)"
-            payoff_notes_by_year[payoff_yr] = (
-                f"{payoff_notes_by_year[payoff_yr]}; {note}" if payoff_yr in payoff_notes_by_year else note
-            )
-
-    mortgage_payoff_events.sort(key=lambda e: (e["payoff_year"], e["property_name"]))
-
-    rental_net_by_year: list[float] = []
     pensions_by_year: list[float] = []
-    for yr, age in zip(years, ages, strict=True):
-        cum_stepup = sum(amt for p_yr, amt in rental_stepups_by_year.items() if p_yr <= yr)
-        rental_net_by_year.append(base_rental_net_usd + cum_stepup)
-
+    for age in ages:
         pen = 0.0
         if age >= int(pa.social_security_age):
             pen += float(pa.social_security_annual_usd)
@@ -793,12 +1532,27 @@ def simulate_retirement_drawdown(
             spend_amount = legacy_spend_usd + legacy_spend_eur * base_fx
     else:
         base_spend_usd = spend_amount * spend_fx_stressed
+
     if strategy == "vpw":
         vpw_y1_rate = _vpw_rate(life_exp - ret_age + 2, mu_port)
         initial_wr_pct = (vpw_y1_rate * 100.0) if starting_portfolio_at_ret > 0.0 else 0.0
+    elif starting_portfolio_at_ret > 0.0 and ages:
+        y1 = _compute_year1_step(
+            init_buckets=init_buckets,
+            init_bases=init_bases,
+            age0=ages[0],
+            base_spend_usd=base_spend_usd,
+            rental_net_0=rental_net_by_year[0],
+            govt_pension_0=pensions_by_year[0],
+            strategy=strategy,
+            mu_port=mu_port,
+            life_expectancy=life_exp,
+            income_tax_rate=inc_tax_rate,
+            cap_gains_tax_rate=cg_tax_rate,
+        )
+        initial_wr_pct = (y1["net_port_withdrawal"] / starting_portfolio_at_ret) * 100.0
     else:
-        init_withdrawal = max(0.0, base_spend_usd - rental_net_by_year[0] - pensions_by_year[0])
-        initial_wr_pct = (init_withdrawal / starting_portfolio_at_ret * 100.0) if starting_portfolio_at_ret > 0.0 else 0.0
+        initial_wr_pct = 0.0
 
     # ── Seeded Correlated Monte Carlo (Vectorized across `n_runs`) ────────
     rng = np.random.default_rng(seed_val)
@@ -830,6 +1584,9 @@ def simulate_retirement_drawdown(
         mu_port=mu_port,
         life_exp=life_exp,
         record_matrix=True,
+        init_bases=init_bases,
+        income_tax_rate=inc_tax_rate,
+        cap_gains_tax_rate=cg_tax_rate,
     )
     if bal_matrix is None:
         raise RuntimeError("Expected Monte Carlo balance matrix when record_matrix=True.")
@@ -850,6 +1607,9 @@ def simulate_retirement_drawdown(
         spend_fx_stressed=spend_fx_stressed,
         rental_net_by_year=rental_net_by_year,
         pensions_by_year=pensions_by_year,
+        init_bases=init_bases,
+        income_tax_rate=inc_tax_rate,
+        cap_gains_tax_rate=cg_tax_rate,
     )
 
     trajectories: list[dict[str, Any]] = []
@@ -859,15 +1619,15 @@ def simulate_retirement_drawdown(
             {
                 "year": yr,
                 "age": age,
-                "p10_usd": round(p10, 2),
-                "p25_usd": round(p25, 2),
-                "p50_usd": round(p50, 2),
-                "p75_usd": round(p75, 2),
-                "p90_usd": round(p90, 2),
+                "p10_usd": _clean_zero(p10),
+                "p25_usd": _clean_zero(p25),
+                "p50_usd": _clean_zero(p50),
+                "p75_usd": _clean_zero(p75),
+                "p90_usd": _clean_zero(p90),
             }
         )
 
-    # Deterministic median-return yearly cashflow bridge
+    # Deterministic median-return yearly cashflow bridge & drawdown table
     det_returns = np.full(n_years, mu_port, dtype=np.float64)
     _, cashflow_bridge, _, _ = _simulate_single_path(
         init_buckets=init_buckets,
@@ -881,6 +1641,9 @@ def simulate_retirement_drawdown(
         strategy=strategy,
         mu_port=mu_port,
         life_expectancy=life_exp,
+        init_bases=init_bases,
+        income_tax_rate=inc_tax_rate,
+        cap_gains_tax_rate=cg_tax_rate,
     )
 
     # Historical Sequence-of-Returns Stress Tests
@@ -902,6 +1665,9 @@ def simulate_retirement_drawdown(
             strategy=strategy,
             mu_port=mu_port,
             life_expectancy=life_exp,
+            init_bases=init_bases,
+            income_tax_rate=inc_tax_rate,
+            cap_gains_tax_rate=cg_tax_rate,
         )
         end_b = path_bals[-1] if path_bals else 0.0
         historical_stress.append(
@@ -909,14 +1675,18 @@ def simulate_retirement_drawdown(
                 "scenario": scenario_name,
                 "start_year": start_yr,
                 "survived": bool(dep_age is None and end_b > 0.01),
-                "ending_balance_usd": round(end_b, 2),
-                "min_balance_usd": round(min_bal, 2),
+                "ending_balance_usd": _clean_zero(end_b),
+                "min_balance_usd": _clean_zero(min_bal),
                 "depletion_age": dep_age,
             }
         )
 
     if starting_portfolio_at_ret <= 0.0:
         warnings.append("Starting investable portfolio is $0; sync broker accounts or load demo data to model drawdown.")
+
+    lifetime_total_withdraw = sum(row["total_withdraw_usd"] for row in cashflow_bridge)
+    lifetime_cg_tax = sum(row["estimated_cap_gains_tax_usd"] for row in cashflow_bridge)
+    lifetime_inc_tax = sum(row["estimated_income_tax_usd"] for row in cashflow_bridge)
 
     return {
         "fx_usd_per_eur": round(base_fx, 6),
@@ -926,27 +1696,44 @@ def simulate_retirement_drawdown(
             "birth_date": pa.birth_date,
             "retirement_age": ret_age,
             "life_expectancy": life_exp,
-            "annual_spend": round(spend_amount, 2),
+            "annual_spend": _clean_zero(spend_amount),
             "annual_spend_currency": spend_ccy,
-            "total_annual_spend_usd": round(base_spend_usd, 2),
+            "total_annual_spend_usd": _clean_zero(base_spend_usd),
             "strategy": strategy,
             "runs": n_runs,
             "seed": seed_val,
-            "expected_real_return_pct": round(mu_port * 100.0, 2),
-            "fx_stress_pct": round(fx_stress, 2),
+            "expected_real_return_pct": _clean_zero(mu_port * 100.0),
+            "fx_stress_pct": _clean_zero(fx_stress),
+            "rental_vacancy_rate_pct": _clean_zero(float(pa.rental_vacancy_rate) * 100.0),
+            "rental_maintenance_pct": _clean_zero(float(pa.rental_maintenance_pct) * 100.0),
+            "rental_capex_pct": _clean_zero(float(pa.rental_capex_pct) * 100.0),
+            "rental_management_fee_pct": _clean_zero(float(pa.rental_management_fee_pct) * 100.0),
+            "rental_real_growth_rate_pct": _clean_zero(float(pa.rental_real_growth_rate) * 100.0),
+            "effective_income_tax_rate_pct": _clean_zero(inc_tax_rate * 100.0),
+            "capital_gains_tax_rate_pct": _clean_zero(cg_tax_rate * 100.0),
+            "initial_taxable_gain_ratio_pct": _clean_zero(init_taxable_gain_ratio * 100.0),
         },
         "summary": {
             "success_probability_pct": round(success_prob, 2),
-            "median_ending_balance_usd": round(p50_end, 2),
-            "p10_ending_balance_usd": round(p10_end, 2),
-            "p90_ending_balance_usd": round(p90_end, 2),
-            "starting_portfolio_at_retirement_usd": round(starting_portfolio_at_ret, 2),
+            "median_ending_balance_usd": _clean_zero(p50_end),
+            "p10_ending_balance_usd": _clean_zero(p10_end),
+            "p90_ending_balance_usd": _clean_zero(p90_end),
+            "starting_portfolio_at_retirement_usd": _clean_zero(starting_portfolio_at_ret),
+            "starting_buckets_usd": {
+                "cash": _clean_zero(float(init_buckets[0])),
+                "taxable_brokerage": _clean_zero(float(init_buckets[1])),
+                "other_investments": _clean_zero(float(init_buckets[2])),
+                "private_pensions": _clean_zero(float(init_buckets[3] + init_buckets[4] + init_buckets[5])),
+            },
             "initial_withdrawal_rate_pct": round(initial_wr_pct, 2),
             "fx_usd_per_eur_stressed": round(fx_stressed, 6),
             "spend_fx_currency": spend_ccy,
             "spend_fx_usd_rate": round(spend_fx_usd, 8),
             "spend_fx_usd_stressed": round(spend_fx_stressed, 8),
             "mortgage_payoff_events": mortgage_payoff_events,
+            "lifetime_total_withdraw_usd": _clean_zero(lifetime_total_withdraw),
+            "lifetime_estimated_cap_gains_tax_usd": _clean_zero(lifetime_cg_tax),
+            "lifetime_estimated_income_tax_usd": _clean_zero(lifetime_inc_tax),
         },
         "safe_withdrawal_guide": safe_withdrawal_guide,
         "trajectories": trajectories,

@@ -925,6 +925,7 @@ export type {
 
 export type {
   AccumulationPlanReport,
+  DrawdownCashflowRow,
   DrawdownSimulationReport,
   PlanningTabFilters,
   SafeWithdrawalGuide,
@@ -954,6 +955,13 @@ export interface PlanningAssumptionsConfig {
   social_security_annual_usd: number;
   eu_pension_age: number;
   eu_pension_annual_eur: number;
+  rental_vacancy_rate?: number;
+  rental_maintenance_pct?: number;
+  rental_capex_pct?: number;
+  rental_management_fee_pct?: number;
+  rental_real_growth_rate?: number;
+  effective_income_tax_rate?: number;
+  capital_gains_tax_rate?: number;
 }
 
 export interface UserProfileConfig {

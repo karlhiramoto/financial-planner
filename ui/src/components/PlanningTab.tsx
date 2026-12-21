@@ -130,6 +130,28 @@ export interface SafeWithdrawalGuide {
   tiers: SafeWithdrawalTier[];
 }
 
+export interface DrawdownCashflowRow {
+  year: number;
+  age: number;
+  total_spend_usd: number;
+  rental_net_usd: number;
+  pensions_usd: number;
+  rmd_usd: number;
+  portfolio_withdrawal_usd: number;
+  mortgage_payoff_note: string | null;
+  total_withdraw_usd?: number;
+  taxable_brokerage_usd?: number;
+  cash_usd?: number;
+  private_pensions_usd?: number;
+  govt_pension_usd?: number;
+  rental_properties_usd?: number;
+  other_investments_usd?: number;
+  estimated_cap_gains_tax_usd?: number;
+  estimated_income_tax_usd?: number;
+  excess_reinvested_usd?: number;
+  ending_balance_usd?: number;
+}
+
 export interface DrawdownSimulationReport {
   inputs: Record<string, unknown>;
   summary: {
@@ -138,6 +160,12 @@ export interface DrawdownSimulationReport {
     p10_ending_balance_usd: number;
     p90_ending_balance_usd: number;
     starting_portfolio_at_retirement_usd: number;
+    starting_buckets_usd?: {
+      cash: number;
+      taxable_brokerage: number;
+      other_investments: number;
+      private_pensions: number;
+    };
     initial_withdrawal_rate_pct: number | null;
     fx_usd_per_eur_stressed: number;
     spend_fx_currency?: CurrencyCode;
@@ -149,6 +177,9 @@ export interface DrawdownSimulationReport {
       payoff_year: number;
       annual_cashflow_stepup_usd: number;
     }>;
+    lifetime_total_withdraw_usd?: number;
+    lifetime_estimated_cap_gains_tax_usd?: number;
+    lifetime_estimated_income_tax_usd?: number;
   };
   safe_withdrawal_guide?: SafeWithdrawalGuide | null;
   trajectories: Array<{
@@ -160,16 +191,7 @@ export interface DrawdownSimulationReport {
     p75_usd: number;
     p90_usd: number;
   }>;
-  cashflow_bridge: Array<{
-    year: number;
-    age: number;
-    total_spend_usd: number;
-    rental_net_usd: number;
-    pensions_usd: number;
-    rmd_usd: number;
-    portfolio_withdrawal_usd: number;
-    mortgage_payoff_note: string | null;
-  }>;
+  cashflow_bridge: DrawdownCashflowRow[];
   historical_stress: Array<{
     scenario: string;
     start_year: number;
@@ -204,6 +226,10 @@ export interface PlanningTabProps {
   currency: CurrencyCode;
   filters: PlanningTabFilters;
   bridge: HostBridge;
+  dataMode?: 'demo' | 'live';
+  modeSwitching?: boolean;
+  onLoadDemo?: () => Promise<void> | void;
+  onGoConnections?: () => void;
   onRecalculate: (next: PlanningTabFilters) => Promise<boolean | void>;
   onOpenSettings?: (section: SettingsSectionId) => void;
 }
@@ -276,11 +302,16 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
   currency,
   filters,
   bridge,
+  dataMode,
+  modeSwitching = false,
+  onLoadDemo,
+  onGoConnections,
   onRecalculate,
   onOpenSettings,
 }) => {
   const strategyDescId = useId();
   const vpwSpendNoteId = useId();
+  const yearlyTableHeadingId = useId();
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const busyChatRef = useRef(false);
@@ -317,6 +348,9 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
 
   useEffect(() => {
     setActiveMode(filters.mode);
+  }, [filters.mode]);
+
+  useEffect(() => {
     setMonthlySurplus(String(filters.monthly_surplus_usd));
     setHorizonYears(String(filters.horizon_years));
     setExtraMortgage(String(filters.extra_mortgage_usd));
@@ -333,7 +367,6 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     setRuns(String(filters.runs));
     setFxStressPct(String(filters.fx_stress_pct));
   }, [
-    filters.mode,
     filters.monthly_surplus_usd,
     filters.horizon_years,
     filters.extra_mortgage_usd,
@@ -668,10 +701,20 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
           typeof drawdown.inputs?.fx_stress_pct === 'number' && Number.isFinite(drawdown.inputs.fx_stress_pct)
             ? drawdown.inputs.fx_stress_pct
             : filters.fx_stress_pct;
+        const hasFiniteIncTax =
+          typeof ds.lifetime_estimated_income_tax_usd === 'number' &&
+          Number.isFinite(ds.lifetime_estimated_income_tax_usd);
+        const hasFiniteCgTax =
+          typeof ds.lifetime_estimated_cap_gains_tax_usd === 'number' &&
+          Number.isFinite(ds.lifetime_estimated_cap_gains_tax_usd);
+        const taxNote =
+          hasFiniteIncTax || hasFiniteCgTax
+            ? `, Lifetime Est. Taxes: Income ${formatMoney(hasFiniteIncTax ? ds.lifetime_estimated_income_tax_usd! : 0, currency, fx)} / Cap Gains ${formatMoney(hasFiniteCgTax ? ds.lifetime_estimated_cap_gains_tax_usd! : 0, currency, fx)}`
+            : '';
         ctxParts.push(
           `Drawdown (${renderedDrawdownStrategy}, ${ctxRuns} runs, FX stress ${ctxFxStress}%): ` +
             `Success ${ds.success_probability_pct.toFixed(1)}%, Median Ending ${formatMoney(ds.median_ending_balance_usd, currency, fx)}, ` +
-            `p10 Ending ${formatMoney(ds.p10_ending_balance_usd, currency, fx)}, Initial WR ${ds.initial_withdrawal_rate_pct !== null ? `${ds.initial_withdrawal_rate_pct.toFixed(2)}%` : '—'}${swrNote}, ` +
+            `p10 Ending ${formatMoney(ds.p10_ending_balance_usd, currency, fx)}, Initial WR ${ds.initial_withdrawal_rate_pct !== null ? `${ds.initial_withdrawal_rate_pct.toFixed(2)}%` : '—'}${swrNote}${taxNote}, ` +
             `Payoff Events: ${ds.mortgage_payoff_events.map((ev) => `${ev.property_name} (${ev.payoff_year})`).join(', ') || 'none'}.`,
         );
       }
@@ -738,6 +781,123 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
     PortfolioWithdrawal: Math.round(convertUsdToDisplay(pt.portfolio_withdrawal_usd, currency, fx)),
   }));
 
+  const finiteOr = (val: unknown, fallback = 0): number => {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return val === 0 ? 0 : val;
+    }
+    return fallback === 0 ? 0 : fallback;
+  };
+
+  const drawdownColLabels = {
+    totalWithdraw: 'Total Withdraw',
+    taxable: 'Taxable Brokerage',
+    cash: 'Cash',
+    privatePensions: 'Private Pensions',
+    govtPension: 'Govt Pension',
+    rentals: 'Rental Properties',
+    otherInv: 'Other Investments',
+    capGainsTax: 'Est. Cap Gains Tax',
+    incomeTax: 'Est. Income Tax',
+  } as const;
+
+  const yearlyRows = (drawdown?.cashflow_bridge || []).map((row) => {
+    const rmd = finiteOr(row.rmd_usd, 0);
+    const legacyPortDraw = finiteOr(row.portfolio_withdrawal_usd, 0);
+    const taxable = finiteOr(row.taxable_brokerage_usd, Math.max(0, legacyPortDraw - rmd));
+    const cash = finiteOr(row.cash_usd, 0);
+    const privatePensions = finiteOr(row.private_pensions_usd, rmd);
+    const govtPension = finiteOr(row.govt_pension_usd, finiteOr(row.pensions_usd, 0));
+    const rentals = finiteOr(row.rental_properties_usd, finiteOr(row.rental_net_usd, 0));
+    const otherInv = finiteOr(row.other_investments_usd, 0);
+    const totalWithdraw = finiteOr(
+      row.total_withdraw_usd,
+      taxable + cash + privatePensions + govtPension + rentals + otherInv,
+    );
+    const capGainsTax = finiteOr(row.estimated_cap_gains_tax_usd, 0);
+    const incomeTax = finiteOr(row.estimated_income_tax_usd, 0);
+    const excessReinvested = finiteOr(row.excess_reinvested_usd, 0);
+    return {
+      year: row.year,
+      age: row.age,
+      rmd,
+      mortgagePayoffNote: row.mortgage_payoff_note,
+      totalWithdraw,
+      taxable,
+      cash,
+      privatePensions,
+      govtPension,
+      rentals,
+      otherInv,
+      capGainsTax,
+      incomeTax,
+      excessReinvested,
+    };
+  });
+
+  const amountCellClass = (val: number, allowNeg = false): string => {
+    const disp = convertUsdToDisplay(val, currency, fx);
+    if (!Number.isFinite(disp) || Math.abs(disp) < 0.5) return 'num fp-muted';
+    if (allowNeg && disp <= -0.5) return 'num fp-neg';
+    return 'num';
+  };
+
+  const footerCellClass = (val: number, allowNeg = false): string => {
+    const disp = convertUsdToDisplay(val, currency, fx);
+    if (allowNeg && Number.isFinite(disp) && disp <= -0.5) return 'num fp-neg';
+    return 'num';
+  };
+
+  const yearlyTotals = yearlyRows.reduce(
+    (acc, r) => ({
+      totalWithdraw: acc.totalWithdraw + r.totalWithdraw,
+      taxable: acc.taxable + r.taxable,
+      cash: acc.cash + r.cash,
+      privatePensions: acc.privatePensions + r.privatePensions,
+      govtPension: acc.govtPension + r.govtPension,
+      rentals: acc.rentals + r.rentals,
+      otherInv: acc.otherInv + r.otherInv,
+      capGainsTax: acc.capGainsTax + r.capGainsTax,
+      incomeTax: acc.incomeTax + r.incomeTax,
+    }),
+    {
+      totalWithdraw: 0,
+      taxable: 0,
+      cash: 0,
+      privatePensions: 0,
+      govtPension: 0,
+      rentals: 0,
+      otherInv: 0,
+      capGainsTax: 0,
+      incomeTax: 0,
+    },
+  );
+
+  const readInputPct = (key: string): number | null => {
+    const v = drawdown?.inputs?.[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+  };
+  const ddIncomeTaxPct = readInputPct('effective_income_tax_rate_pct');
+  const ddCapGainsPct = readInputPct('capital_gains_tax_rate_pct');
+  const ddRentalVacPct = readInputPct('rental_vacancy_rate_pct');
+  const ddRentalMaintPct = readInputPct('rental_maintenance_pct');
+  const ddRentalCapexPct = readInputPct('rental_capex_pct');
+  const ddRentalMgmtPct = readInputPct('rental_management_fee_pct');
+  const ddRentalGrowthPct = readInputPct('rental_real_growth_rate_pct');
+  const assumptionsSummaryParts: string[] = [];
+  if (ddIncomeTaxPct !== null) assumptionsSummaryParts.push(`Income Tax ${ddIncomeTaxPct}%`);
+  if (ddCapGainsPct !== null) assumptionsSummaryParts.push(`Cap Gains ${ddCapGainsPct}%`);
+  if (ddRentalVacPct !== null) assumptionsSummaryParts.push(`Rental Vac ${ddRentalVacPct}%`);
+  if (ddRentalMaintPct !== null) assumptionsSummaryParts.push(`Maint ${ddRentalMaintPct}%`);
+  if (ddRentalCapexPct !== null) assumptionsSummaryParts.push(`CapEx ${ddRentalCapexPct}%`);
+  if (ddRentalMgmtPct !== null && ddRentalMgmtPct > 0) {
+    assumptionsSummaryParts.push(`Mgmt Fallback ${ddRentalMgmtPct}%`);
+  }
+  if (ddRentalGrowthPct !== null && ddRentalGrowthPct !== 0) {
+    assumptionsSummaryParts.push(
+      `Rent Growth ${ddRentalGrowthPct > 0 ? '+' : ''}${ddRentalGrowthPct}%/yr`,
+    );
+  }
+
   const activeWarnings =
     activeMode === 'accumulation' ? accumulation?.warnings || [] : drawdown?.warnings || [];
   const activeDisclaimer =
@@ -767,6 +927,12 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
       : typeof accumulation?.inputs?.birth_date === 'string' && accumulation.inputs.birth_date
         ? accumulation.inputs.birth_date
         : null;
+
+  const isEmptyLivePortfolio =
+    dataMode === 'live' &&
+    (activeMode === 'drawdown'
+      ? Boolean(ddSummary && ddSummary.starting_portfolio_at_retirement_usd <= 0)
+      : Boolean(accSummary && accSummary.current_investable_usd <= 0));
 
   return (
     <>
@@ -1061,7 +1227,7 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
         )}
       </div>
 
-      {activeWarnings.length > 0 && (
+      {(activeWarnings.length > 0 || (isEmptyLivePortfolio && (onLoadDemo || onGoConnections))) && (
         <div className="fp-alert fp-alert--warn">
           <strong>
             <AlertTriangle size={13} aria-hidden="true" style={{ verticalAlign: 'middle' }} /> Planning
@@ -1072,6 +1238,39 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
               • {w}
             </span>
           ))}
+          {isEmptyLivePortfolio && activeWarnings.length === 0 && (
+            <span className="fp-muted">
+              • Current investable portfolio is $0 in your Live Ledger; sync broker accounts in Connections
+              or load the isolated Demo Dataset to explore a sample plan.
+            </span>
+          )}
+          {isEmptyLivePortfolio && (onLoadDemo || onGoConnections) && (
+            <div className="fp-form-row" style={{ marginTop: 8 }}>
+              {onLoadDemo && (
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--primary"
+                  data-testid="planning-load-demo-btn"
+                  disabled={modeSwitching || busy}
+                  aria-busy={modeSwitching}
+                  onClick={() => void onLoadDemo()}
+                >
+                  {modeSwitching ? 'Loading Demo Dataset…' : 'Load Demo Dataset'}
+                </button>
+              )}
+              {onGoConnections && (
+                <button
+                  type="button"
+                  className="fp-btn"
+                  data-testid="planning-open-connections-btn"
+                  disabled={modeSwitching}
+                  onClick={onGoConnections}
+                >
+                  Open Connections
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -1749,6 +1948,230 @@ export const PlanningTab: React.FC<PlanningTabProps> = ({
                           </tr>
                         ))}
                       </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="fp-card" data-testid="drawdown-yearly-card">
+                <div className="fp-card-header fp-wrap">
+                  <h3 id={yearlyTableHeadingId} className="fp-card-title">
+                    Yearly Drawdown &amp; Tax Schedule ({currency})
+                  </h3>
+                  <div className="fp-form-row">
+                    {assumptionsSummaryParts.length > 0 && (
+                      <span className="fp-badge" data-testid="drawdown-assumptions-summary">
+                        {assumptionsSummaryParts.join(' • ')}
+                      </span>
+                    )}
+                    {onOpenSettings && (
+                      <button
+                        type="button"
+                        className="fp-btn fp-btn--xs"
+                        data-testid="drawdown-table-edit-assumptions-btn"
+                        onClick={() => onOpenSettings('planning')}
+                      >
+                        <Settings size={12} aria-hidden="true" /> Edit Rental &amp; Tax Assumptions
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p className="fp-kpi-sub" style={{ margin: 0 }}>
+                  Median expected real-return projection by source. After-tax Annual Spend is grossed up so
+                  withdrawals cover estimated taxes; Total Withdraw equals the sum of all six categories.
+                </p>
+
+                {yearlyRows.length === 0 ? (
+                  <p className="fp-muted" style={{ margin: 0 }}>
+                    No yearly drawdown schedule generated.
+                  </p>
+                ) : (
+                  <div
+                    tabIndex={0}
+                    role="region"
+                    aria-labelledby={yearlyTableHeadingId}
+                    className="fp-drawdown-table-wrap"
+                    data-testid="drawdown-yearly-table"
+                  >
+                    <table className="fp-table fp-drawdown-table">
+                      <caption className="fp-sr-only">
+                        Year-by-year retirement drawdown by source category and estimated capital gains and income taxes
+                      </caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">Year</th>
+                          <th scope="col" className="num">{drawdownColLabels.totalWithdraw}</th>
+                          <th scope="col" className="num">{drawdownColLabels.taxable}</th>
+                          <th scope="col" className="num">{drawdownColLabels.cash}</th>
+                          <th
+                            scope="col"
+                            className="num"
+                            title="Traditional IRA, 401(k), EU Private Pension, and Roth IRA withdrawals (including age-73 RMDs)"
+                          >
+                            {drawdownColLabels.privatePensions}
+                          </th>
+                          <th
+                            scope="col"
+                            className="num"
+                            title="US Social Security and EU Government Pension benefits"
+                          >
+                            {drawdownColLabels.govtPension}
+                          </th>
+                          <th
+                            scope="col"
+                            className="num"
+                            title="Stabilized net rental property cash flow after mortgage P&I, vacancy, maintenance, and CapEx reserves"
+                          >
+                            {drawdownColLabels.rentals}
+                          </th>
+                          <th
+                            scope="col"
+                            className="num"
+                            title="Bonds, Private Notes, and Other non-retirement investment accounts"
+                          >
+                            {drawdownColLabels.otherInv}
+                          </th>
+                          <th
+                            scope="col"
+                            className="num"
+                            title="Estimated capital gains tax on the realized gain portion of Taxable Brokerage and Other Investment withdrawals"
+                          >
+                            {drawdownColLabels.capGainsTax}
+                          </th>
+                          <th
+                            scope="col"
+                            className="num"
+                            title="Estimated ordinary income tax on IRA/401(k) & RMD draws, EU private pensions, Govt pensions, and positive net rental income"
+                          >
+                            {drawdownColLabels.incomeTax}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {yearlyRows.map((r) => {
+                          const rowNotes: string[] = [];
+                          if (r.mortgagePayoffNote) rowNotes.push(r.mortgagePayoffNote);
+                          if (r.rmd > 0.01) {
+                            rowNotes.push(`IRS RMD: ${formatMoney(r.rmd, currency, fx)}`);
+                          }
+                          if (r.excessReinvested > 0.01) {
+                            rowNotes.push(
+                              `Surplus reinvested into Taxable: ${formatMoney(r.excessReinvested, currency, fx)}`,
+                            );
+                          }
+                          return (
+                            <tr key={r.year}>
+                              <th scope="row" title={rowNotes.length > 0 ? rowNotes.join(' • ') : undefined}>
+                                <span className="fp-drawdown-year-cell">
+                                  <strong>{r.year}</strong>
+                                  <span className="fp-muted">({r.age})</span>
+                                  {r.mortgagePayoffNote && (
+                                    <span className="fp-drawdown-tag fp-drawdown-tag--ok">Payoff</span>
+                                  )}
+                                  {r.rmd > 0.01 && (
+                                    <span className="fp-drawdown-tag">RMD</span>
+                                  )}
+                                  {r.excessReinvested > 0.01 && (
+                                    <span className="fp-drawdown-tag fp-drawdown-tag--info">+Reinv</span>
+                                  )}
+                                </span>
+                              </th>
+                              <td
+                                className={amountCellClass(r.totalWithdraw, true)}
+                                data-label={drawdownColLabels.totalWithdraw}
+                              >
+                                <strong>{formatMoney(r.totalWithdraw, currency, fx)}</strong>
+                              </td>
+                              <td
+                                className={amountCellClass(r.taxable)}
+                                data-label={drawdownColLabels.taxable}
+                              >
+                                {formatMoney(r.taxable, currency, fx)}
+                              </td>
+                              <td
+                                className={amountCellClass(r.cash)}
+                                data-label={drawdownColLabels.cash}
+                              >
+                                {formatMoney(r.cash, currency, fx)}
+                              </td>
+                              <td
+                                className={amountCellClass(r.privatePensions)}
+                                data-label={drawdownColLabels.privatePensions}
+                              >
+                                {formatMoney(r.privatePensions, currency, fx)}
+                              </td>
+                              <td
+                                className={amountCellClass(r.govtPension)}
+                                data-label={drawdownColLabels.govtPension}
+                              >
+                                {formatMoney(r.govtPension, currency, fx)}
+                              </td>
+                              <td
+                                className={amountCellClass(r.rentals, true)}
+                                data-label={drawdownColLabels.rentals}
+                              >
+                                {formatMoney(r.rentals, currency, fx)}
+                              </td>
+                              <td
+                                className={amountCellClass(r.otherInv)}
+                                data-label={drawdownColLabels.otherInv}
+                              >
+                                {formatMoney(r.otherInv, currency, fx)}
+                              </td>
+                              <td
+                                className={amountCellClass(r.capGainsTax)}
+                                data-label={drawdownColLabels.capGainsTax}
+                              >
+                                {formatMoney(r.capGainsTax, currency, fx)}
+                              </td>
+                              <td
+                                className={amountCellClass(r.incomeTax)}
+                                data-label={drawdownColLabels.incomeTax}
+                              >
+                                {formatMoney(r.incomeTax, currency, fx)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot>
+                        <tr>
+                          <th scope="row">Total ({yearlyRows.length} yrs)</th>
+                          <td
+                            className={footerCellClass(yearlyTotals.totalWithdraw, true)}
+                            data-label={drawdownColLabels.totalWithdraw}
+                          >
+                            <strong>{formatMoney(yearlyTotals.totalWithdraw, currency, fx)}</strong>
+                          </td>
+                          <td className="num" data-label={drawdownColLabels.taxable}>
+                            <strong>{formatMoney(yearlyTotals.taxable, currency, fx)}</strong>
+                          </td>
+                          <td className="num" data-label={drawdownColLabels.cash}>
+                            <strong>{formatMoney(yearlyTotals.cash, currency, fx)}</strong>
+                          </td>
+                          <td className="num" data-label={drawdownColLabels.privatePensions}>
+                            <strong>{formatMoney(yearlyTotals.privatePensions, currency, fx)}</strong>
+                          </td>
+                          <td className="num" data-label={drawdownColLabels.govtPension}>
+                            <strong>{formatMoney(yearlyTotals.govtPension, currency, fx)}</strong>
+                          </td>
+                          <td
+                            className={footerCellClass(yearlyTotals.rentals, true)}
+                            data-label={drawdownColLabels.rentals}
+                          >
+                            <strong>{formatMoney(yearlyTotals.rentals, currency, fx)}</strong>
+                          </td>
+                          <td className="num" data-label={drawdownColLabels.otherInv}>
+                            <strong>{formatMoney(yearlyTotals.otherInv, currency, fx)}</strong>
+                          </td>
+                          <td className="num" data-label={drawdownColLabels.capGainsTax}>
+                            <strong>{formatMoney(yearlyTotals.capGainsTax, currency, fx)}</strong>
+                          </td>
+                          <td className="num" data-label={drawdownColLabels.incomeTax}>
+                            <strong>{formatMoney(yearlyTotals.incomeTax, currency, fx)}</strong>
+                          </td>
+                        </tr>
+                      </tfoot>
                     </table>
                   </div>
                 )}

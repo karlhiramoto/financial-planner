@@ -257,7 +257,19 @@ const SAMPLE_ACCUMULATION: AccumulationPlanReport = {
 };
 
 const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
-  inputs: { fx_usd_per_eur: 1.14, life_expectancy: 95, strategy: 'guardrails' },
+  inputs: {
+    fx_usd_per_eur: 1.14,
+    life_expectancy: 95,
+    strategy: 'guardrails',
+    rental_vacancy_rate_pct: 5,
+    rental_maintenance_pct: 8,
+    rental_capex_pct: 5,
+    rental_management_fee_pct: 0,
+    rental_real_growth_rate_pct: 0,
+    effective_income_tax_rate_pct: 22,
+    capital_gains_tax_rate_pct: 15,
+    initial_taxable_gain_ratio_pct: 35,
+  },
   summary: {
     success_probability_pct: 91.5,
     median_ending_balance_usd: 2150000,
@@ -266,6 +278,9 @@ const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
     starting_portfolio_at_retirement_usd: 1880000,
     initial_withdrawal_rate_pct: 3.65,
     fx_usd_per_eur_stressed: 1.254,
+    lifetime_total_withdraw_usd: 182500,
+    lifetime_estimated_cap_gains_tax_usd: 3200,
+    lifetime_estimated_income_tax_usd: 12800,
     mortgage_payoff_events: [
       {
         property_name: 'Demo Austin Rental',
@@ -332,6 +347,17 @@ const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
       rmd_usd: 0,
       portfolio_withdrawal_usd: 68496,
       mortgage_payoff_note: null,
+      total_withdraw_usd: 82500,
+      taxable_brokerage_usd: 42900,
+      cash_usd: 25000,
+      private_pensions_usd: 0,
+      govt_pension_usd: 0,
+      rental_properties_usd: 9600,
+      other_investments_usd: 5000,
+      estimated_cap_gains_tax_usd: 2292,
+      estimated_income_tax_usd: 2112,
+      excess_reinvested_usd: 0,
+      ending_balance_usd: 1850000,
     },
     {
       year: 2043,
@@ -342,6 +368,17 @@ const SAMPLE_DRAWDOWN: DrawdownSimulationReport = {
       rmd_usd: 0,
       portfolio_withdrawal_usd: 56496,
       mortgage_payoff_note: 'Demo Austin Rental mortgage paid off (+$12,000/yr)',
+      total_withdraw_usd: 100000,
+      taxable_brokerage_usd: 30000,
+      cash_usd: 0,
+      private_pensions_usd: 48400,
+      govt_pension_usd: 0,
+      rental_properties_usd: 21600,
+      other_investments_usd: 0,
+      estimated_cap_gains_tax_usd: 908,
+      estimated_income_tax_usd: 10688,
+      excess_reinvested_usd: 0,
+      ending_balance_usd: 1920000,
     },
   ],
   historical_stress: [
@@ -2453,5 +2490,377 @@ describe('PlanningTab', () => {
       resolveDrawdownReturn(false);
       await Promise.resolve();
     });
+  });
+
+  it('renders Yearly Drawdown & Tax Schedule with 10 ordered columns, badges, negative rental styling, lifetime totals, currency conversion, and settings link', () => {
+    const bridge = makeBridge();
+    const onOpenSettings = vi.fn();
+    const drawdownWithMilestones: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      inputs: {
+        ...SAMPLE_DRAWDOWN.inputs,
+        rental_management_fee_pct: 8,
+        rental_real_growth_rate_pct: 1.5,
+      },
+      cashflow_bridge: [
+        {
+          year: 2037,
+          age: 55,
+          total_spend_usd: 75000,
+          rental_net_usd: -2400,
+          pensions_usd: 0,
+          rmd_usd: 0,
+          portfolio_withdrawal_usd: 82400,
+          mortgage_payoff_note: null,
+          total_withdraw_usd: 80000,
+          taxable_brokerage_usd: 50000,
+          cash_usd: 22400,
+          private_pensions_usd: 0,
+          govt_pension_usd: 0,
+          rental_properties_usd: -2400,
+          other_investments_usd: 10000,
+          estimated_cap_gains_tax_usd: 5000,
+          estimated_income_tax_usd: 0,
+          excess_reinvested_usd: 0,
+          ending_balance_usd: 1800000,
+        },
+        {
+          year: 2055,
+          age: 73,
+          total_spend_usd: 75000,
+          rental_net_usd: 21600,
+          pensions_usd: 42000,
+          rmd_usd: 58000,
+          portfolio_withdrawal_usd: 58000,
+          mortgage_payoff_note: 'Demo Austin Rental mortgage paid off (+$12,000/yr)',
+          total_withdraw_usd: 121600,
+          taxable_brokerage_usd: 0,
+          cash_usd: 0,
+          private_pensions_usd: 58000,
+          govt_pension_usd: 42000,
+          rental_properties_usd: 21600,
+          other_investments_usd: 0,
+          estimated_cap_gains_tax_usd: 0,
+          estimated_income_tax_usd: 26752,
+          excess_reinvested_usd: 19848,
+          ending_balance_usd: 2100000,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={drawdownWithMilestones}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        onRecalculate={vi.fn(async () => true)}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+
+    const card = screen.getByTestId('drawdown-yearly-card');
+    expect(card).toBeInTheDocument();
+
+    // Active assumptions summary strip + Edit Rental & Tax Assumptions button
+    const summaryBadge = within(card).getByTestId('drawdown-assumptions-summary');
+    expect(summaryBadge).toHaveTextContent(/Income Tax 22%/i);
+    expect(summaryBadge).toHaveTextContent(/Cap Gains 15%/i);
+    expect(summaryBadge).toHaveTextContent(/Rental Vac 5%/i);
+    expect(summaryBadge).toHaveTextContent(/Maint 8%/i);
+    expect(summaryBadge).toHaveTextContent(/CapEx 5%/i);
+    expect(summaryBadge).toHaveTextContent(/Mgmt Fallback 8%/i);
+    expect(summaryBadge).toHaveTextContent(/Rent Growth \+1\.5%/i);
+
+    fireEvent.click(within(card).getByTestId('drawdown-table-edit-assumptions-btn'));
+    expect(onOpenSettings).toHaveBeenCalledWith('planning');
+
+    // Exact 10 column headers in order
+    const tableWrap = within(card).getByTestId('drawdown-yearly-table');
+    const headers = Array.from(tableWrap.querySelectorAll('thead th')).map((th) => th.textContent?.trim());
+    expect(headers).toEqual([
+      'Year',
+      'Total Withdraw',
+      'Taxable Brokerage',
+      'Cash',
+      'Private Pensions',
+      'Govt Pension',
+      'Rental Properties',
+      'Other Investments',
+      'Est. Cap Gains Tax',
+      'Est. Income Tax',
+    ]);
+
+    // Body rows: Year 2037 has negative rental with fp-neg; Year 2055 has Payoff, RMD, and +Reinv tags
+    const bodyRows = Array.from(tableWrap.querySelectorAll('tbody tr'));
+    expect(bodyRows).toHaveLength(2);
+    expect(bodyRows[0]).toHaveTextContent('2037');
+    expect(bodyRows[0]).toHaveTextContent('(55)');
+    expect(bodyRows[0]).toHaveTextContent('$80,000');
+    expect(bodyRows[0]).toHaveTextContent('-$2,400');
+    expect(bodyRows[0].querySelector('td.fp-neg')).toHaveTextContent('-$2,400');
+
+    expect(bodyRows[1]).toHaveTextContent('2055');
+    expect(bodyRows[1]).toHaveTextContent('(73)');
+    expect(bodyRows[1]).toHaveTextContent('Payoff');
+    expect(bodyRows[1]).toHaveTextContent('RMD');
+    expect(bodyRows[1]).toHaveTextContent('+Reinv');
+    expect(bodyRows[1]).toHaveTextContent('$121,600');
+    expect(bodyRows[1]).toHaveTextContent('$58,000');
+    expect(bodyRows[1]).toHaveTextContent('$42,000');
+    expect(bodyRows[1]).toHaveTextContent('$26,752');
+
+    // Footer row totals (80000 + 121600 = 201600; rentals -2400 + 21600 = 19200)
+    const footerRow = tableWrap.querySelector('tfoot tr');
+    expect(footerRow).not.toBeNull();
+    expect(footerRow).toHaveTextContent('Total (2 yrs)');
+    expect(footerRow).toHaveTextContent('$201,600');
+    expect(footerRow).toHaveTextContent('$19,200');
+    expect(footerRow).toHaveTextContent('$5,000');
+    expect(footerRow).toHaveTextContent('$26,752');
+
+    // Switching display currency to EUR converts exact amounts using fx_usd_per_eur (1.14: $80,000 / 1.14 = €70,175)
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...drawdownWithMilestones,
+          fx_rates_usd: { USD: 1, EUR: 1.14, GBP: 1.28, CHF: 1.12, JPY: 0.0065 },
+        }}
+        currency="EUR"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        onRecalculate={vi.fn(async () => true)}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+    expect(within(screen.getByTestId('drawdown-yearly-card')).getByRole('heading')).toHaveTextContent(
+      'Yearly Drawdown & Tax Schedule (EUR)',
+    );
+    expect(screen.getByTestId('drawdown-yearly-table')).toHaveTextContent('€70,175');
+
+    // GBP conversion via fx_rates_usd ($80,000 / 1.28 = £62,500)
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{
+          ...drawdownWithMilestones,
+          fx_rates_usd: { USD: 1, EUR: 1.14, GBP: 1.28, CHF: 1.12, JPY: 0.0065 },
+        }}
+        currency="GBP"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        onRecalculate={vi.fn(async () => true)}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+    expect(screen.getByTestId('drawdown-yearly-table')).toHaveTextContent('£62,500');
+
+    // Legacy pre-v16 payload, NaN resilience, small-negative display rounding (-$0.25 -> $0 muted, NOT red),
+    // empty bridge, and omitted onOpenSettings button
+    const legacyMalformed: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      summary: {
+        ...SAMPLE_DRAWDOWN.summary,
+        lifetime_estimated_income_tax_usd: Number.NaN,
+        lifetime_estimated_cap_gains_tax_usd: 1500,
+      },
+      cashflow_bridge: [
+        {
+          year: 2040,
+          age: 58,
+          total_spend_usd: 50000,
+          rental_net_usd: -0.25,
+          pensions_usd: 10000,
+          rmd_usd: 5000,
+          portfolio_withdrawal_usd: 40000,
+          mortgage_payoff_note: null,
+          estimated_cap_gains_tax_usd: Number.NaN,
+        },
+      ],
+    };
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={legacyMalformed}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        onRecalculate={vi.fn(async () => true)}
+      />,
+    );
+    const legacyCard = screen.getByTestId('drawdown-yearly-card');
+    expect(within(legacyCard).queryByTestId('drawdown-table-edit-assumptions-btn')).not.toBeInTheDocument();
+    const legacyTable = within(legacyCard).getByTestId('drawdown-yearly-table');
+    expect(legacyTable).not.toHaveTextContent('NaN');
+    expect(legacyTable).not.toHaveTextContent('Infinity');
+    // Pre-v16 fallback subtracts RMD ($5k) from portfolio_withdrawal ($40k) -> $35k Taxable + $5k Private Pensions
+    expect(legacyTable).toHaveTextContent('$35,000');
+    expect(legacyTable).toHaveTextContent('$5,000');
+    // -$0.25 USD rounds to $0 in USD display -> must get fp-muted, NOT fp-neg
+    expect(legacyTable.querySelector('tbody td.fp-neg')).toBeNull();
+    // Every body td carries its column data-label for stacked narrow cards
+    expect(legacyTable.querySelector('tbody td[data-label="Total Withdraw"]')).not.toBeNull();
+    expect(legacyTable.querySelector('tbody td[data-label="Est. Income Tax"]')).not.toBeNull();
+
+    // Empty cashflow_bridge shows clean empty message without crashing
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={{ ...SAMPLE_DRAWDOWN, cashflow_bridge: [] }}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        onRecalculate={vi.fn(async () => true)}
+      />,
+    );
+    expect(screen.getByTestId('drawdown-yearly-card')).toHaveTextContent(/No yearly drawdown schedule generated/i);
+  });
+
+  it('includes finite Lifetime Est. Taxes in Discuss Plan in Chat context without NaN', async () => {
+    const bridge = makeBridge();
+    render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        onRecalculate={vi.fn(async () => true)}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Discuss Plan in Chat/i }));
+    await waitFor(() => {
+      expect(bridge.updateModelContext).toHaveBeenCalledWith(
+        expect.stringContaining('Lifetime Est. Taxes: Income $12,800 / Cap Gains $3,200'),
+      );
+    });
+  });
+
+  it('shows Load Demo Dataset and Open Connections actions in Planning Notes on an empty Live portfolio only', () => {
+    const bridge = makeBridge();
+    const onLoadDemo = vi.fn();
+    const onGoConnections = vi.fn();
+    const emptyDrawdown: DrawdownSimulationReport = {
+      ...SAMPLE_DRAWDOWN,
+      summary: {
+        ...SAMPLE_DRAWDOWN.summary,
+        starting_portfolio_at_retirement_usd: 0,
+        success_probability_pct: 0,
+        median_ending_balance_usd: 0,
+        p10_ending_balance_usd: 0,
+        p90_ending_balance_usd: 0,
+        initial_withdrawal_rate_pct: 0,
+      },
+      warnings: ['Starting investable portfolio is $0; sync broker accounts or load demo data to model drawdown.'],
+    };
+
+    const { rerender } = render(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={emptyDrawdown}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        dataMode="live"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+
+    const loadDemoBtn = screen.getByTestId('planning-load-demo-btn');
+    const openConnBtn = screen.getByTestId('planning-open-connections-btn');
+    expect(loadDemoBtn).toBeEnabled();
+    expect(openConnBtn).toBeEnabled();
+    // Engine warnings are present, so the empty-warnings fallback note should not render
+    expect(screen.queryByText(/Current investable portfolio is \$0 in your Live Ledger/i)).not.toBeInTheDocument();
+
+    fireEvent.click(loadDemoBtn);
+    fireEvent.click(openConnBtn);
+    expect(onLoadDemo).toHaveBeenCalledTimes(1);
+    expect(onGoConnections).toHaveBeenCalledTimes(1);
+
+    // Hidden when already in Demo Mode
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={emptyDrawdown}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        dataMode="demo"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('planning-open-connections-btn')).not.toBeInTheDocument();
+
+    // Hidden in Live Mode when portfolio balance is positive (drawdown)
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'drawdown' }}
+        bridge={bridge}
+        dataMode="live"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('planning-open-connections-btn')).not.toBeInTheDocument();
+
+    // Accumulation mode: empty Live portfolio shows explanatory fallback note + buttons (even with funded drawdown),
+    // and modeSwitching disables them with aria-busy
+    const emptyAccumulation: AccumulationPlanReport = {
+      ...SAMPLE_ACCUMULATION,
+      summary: { ...SAMPLE_ACCUMULATION.summary, current_investable_usd: 0 },
+      warnings: [],
+    };
+    rerender(
+      <PlanningTab
+        accumulation={emptyAccumulation}
+        drawdown={SAMPLE_DRAWDOWN}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'accumulation' }}
+        bridge={bridge}
+        dataMode="live"
+        modeSwitching={true}
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(/Current investable portfolio is \$0 in your Live Ledger/i),
+    ).toBeInTheDocument();
+    const switchingLoadBtn = screen.getByTestId('planning-load-demo-btn');
+    expect(switchingLoadBtn).toBeDisabled();
+    expect(switchingLoadBtn).toHaveAttribute('aria-busy', 'true');
+    expect(switchingLoadBtn).toHaveTextContent('Loading Demo Dataset…');
+    expect(screen.getByTestId('planning-open-connections-btn')).toBeDisabled();
+
+    // Accumulation mode: hidden when Live portfolio has positive investable balance (even with empty drawdown)
+    rerender(
+      <PlanningTab
+        accumulation={SAMPLE_ACCUMULATION}
+        drawdown={emptyDrawdown}
+        currency="USD"
+        filters={{ ...DEFAULT_PLANNING_FILTERS, mode: 'accumulation' }}
+        bridge={bridge}
+        dataMode="live"
+        onLoadDemo={onLoadDemo}
+        onGoConnections={onGoConnections}
+        onRecalculate={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('planning-open-connections-btn')).not.toBeInTheDocument();
   });
 });
