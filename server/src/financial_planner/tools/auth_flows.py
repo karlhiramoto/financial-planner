@@ -57,8 +57,15 @@ from ..db.repository import (
     LedgerRepository,
     normalize_iso_utc,
 )
+from ..secrets import SecretStore, format_keyring_unavailable_message, get_secret_store_status
 from ..tool_args import parse_int_range as _parse_int_range
 from . import ToolContext
+
+
+def _raise_if_keyring_unavailable(secrets: SecretStore, *, action: str) -> None:
+    status = get_secret_store_status(secrets)
+    if not status["available"]:
+        raise ValueError(format_keyring_unavailable_message(status, action=action))
 
 
 def _require_institution(repo: LedgerRepository, clean_id: str, connector_type: str) -> dict[str, Any]:
@@ -141,6 +148,7 @@ def register(ctx: ToolContext) -> None:
         cfg = (inst.get("config") or {}) if inst else {}
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, inst_slug, cfg)
         if not private_key_pem or not app_id:
+            _raise_if_keyring_unavailable(runtime.secrets, action="list Enable Banking banks")
             raise ValueError(
                 "Enable Banking 'private_key_pem' and 'app_id' are required in OS Keyring "
                 "(store once under slug 'enable_banking' to share across all EU banks)."
@@ -171,6 +179,7 @@ def register(ctx: ToolContext) -> None:
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
         if not private_key_pem or not app_id:
+            _raise_if_keyring_unavailable(runtime.secrets, action="start Enable Banking authorization")
             raise ValueError(
                 "Enable Banking 'private_key_pem' and 'app_id' are missing. "
                 "Store them once under slug 'enable_banking' (or this institution's slug) in OS Keyring."
@@ -268,6 +277,7 @@ def register(ctx: ToolContext) -> None:
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
         if not private_key_pem or not app_id:
+            _raise_if_keyring_unavailable(runtime.secrets, action="complete Enable Banking authorization")
             raise ValueError("Enable Banking 'private_key_pem' and 'app_id' are missing.")
 
         code, received_state = parse_enable_banking_callback(callback_url_or_code)
@@ -528,6 +538,7 @@ def register(ctx: ToolContext) -> None:
             target_secrets, clean_id, cfg, environment=env
         )
         if not client_id or not secret:
+            _raise_if_keyring_unavailable(target_secrets, action="start Plaid Link")
             raise ValueError(
                 "Plaid 'client_id' and 'secret' are missing. Store them once under shared slug 'plaid' "
                 "(or this institution's slug) in OS Keyring."
@@ -621,6 +632,7 @@ def register(ctx: ToolContext) -> None:
                 target_secrets, clean_id, cfg, environment=inferred_env
             )
             if not client_id or not secret:
+                _raise_if_keyring_unavailable(target_secrets, action="complete Plaid Link")
                 raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
             try:
                 exchanged = await exchange_plaid_public_token(
@@ -674,6 +686,7 @@ def register(ctx: ToolContext) -> None:
                 target_secrets, clean_id, cfg, environment=pending_env
             )
             if not client_id or not secret:
+                _raise_if_keyring_unavailable(target_secrets, action="complete Plaid Link")
                 raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
 
             poll_res = await poll_plaid_hosted_link(

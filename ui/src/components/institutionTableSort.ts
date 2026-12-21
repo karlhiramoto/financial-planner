@@ -96,6 +96,17 @@ export function formatInstitutionFreshnessLabel(inst: Pick<InstitutionItem, 'is_
   return 'Never';
 }
 
+/** Auth cell label aligned with `comparePrimary(..., 'auth')` (`has_credentials` partition). */
+export function formatInstitutionAuthLabel(
+  inst: Pick<InstitutionItem, 'has_credentials'>,
+  keyringUnavailableState: 'locked' | 'unavailable' | false = false,
+): string {
+  if (inst.has_credentials) return 'Ready';
+  if (keyringUnavailableState === 'locked') return 'Keyring Locked';
+  if (keyringUnavailableState === 'unavailable') return 'Keyring Unavailable';
+  return 'Needs Setup';
+}
+
 function compareStatus(a: InstitutionItem, b: InstitutionItem): number {
   const sa = normalizeInstitutionStatus(a.last_sync_status);
   const sb = normalizeInstitutionStatus(b.last_sync_status);

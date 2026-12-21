@@ -596,6 +596,11 @@ export const BackupRestoreCard: React.FC<Props> = ({
           (i.status === 'missing' || i.status === 'invalid' || i.status === 'config_missing'),
       ).length;
     const readyCount = summary?.ready ?? items.filter((i) => i.status === 'ready').length;
+    const keyringStatus = connections.keyring_status;
+    const showKeyringLockedNote =
+      context === 'live' &&
+      connections.data_mode !== 'demo' &&
+      Boolean(keyringStatus && !keyringStatus.available);
 
     return (
       <div className="fp-subpanel fp-backup-checklist" role="region" aria-label={title}>
@@ -610,6 +615,18 @@ export const BackupRestoreCard: React.FC<Props> = ({
             )}
           </div>
         </div>
+        {showKeyringLockedNote && keyringStatus && (
+          <div
+            role="status"
+            data-testid="checklist-keyring-warning"
+            className="fp-alert fp-alert--warn"
+            style={{ marginBottom: 8 }}
+          >
+            OS Keyring ({keyringStatus.backend}) is{' '}
+            {keyringStatus.state === 'locked' ? 'locked' : 'unavailable'} — keyring-backed entries temporarily show as
+            missing until unlocked.
+          </div>
+        )}
         <div className="fp-table-wrap">
           <table className="fp-table">
             <thead>

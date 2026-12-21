@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Globe,
   Link2,
+  Lock,
   Pencil,
   RefreshCw,
   Shield,
@@ -45,6 +46,7 @@ import {
   INSTITUTION_SORT_COLUMNS,
   InstitutionSortState,
   daysUntilConsentExpiry,
+  formatInstitutionAuthLabel,
   formatInstitutionFreshnessLabel,
   getNextInstitutionSort,
   normalizeInstitutionStatus,
@@ -145,6 +147,9 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [driveSyncPending, setDriveSyncPending] = useState(false);
   const driveSyncPendingRef = useRef(false);
   const driveSyncSeqRef = useRef(0);
+  const [recheckingKeyring, setRecheckingKeyring] = useState(false);
+  const recheckingKeyringRef = useRef(false);
+  const recheckKeyringSeqRef = useRef(0);
   const effectiveDataMode: 'demo' | 'live' = dataMode ?? connections?.data_mode ?? 'live';
   const dataModeRef = useRef<'demo' | 'live'>(effectiveDataMode);
   dataModeRef.current = effectiveDataMode;
@@ -202,6 +207,9 @@ export const ConnectionsTab: React.FC<Props> = ({
     driveSyncSeqRef.current += 1;
     driveSyncPendingRef.current = false;
     setDriveSyncPending(false);
+    recheckKeyringSeqRef.current += 1;
+    recheckingKeyringRef.current = false;
+    setRecheckingKeyring(false);
   }, [
     effectiveDataMode,
     dataModeResetSeq,
@@ -291,6 +299,32 @@ export const ConnectionsTab: React.FC<Props> = ({
   if (!connections) {
     return <LoadingCard message="Loading connections & sync status..." />;
   }
+
+  const keyringStatus = connections.keyring_status ?? null;
+  const keyringUnavailable =
+    effectiveDataMode === 'live' && Boolean(keyringStatus && !keyringStatus.available);
+  const isKeyringLocked = keyringUnavailable && keyringStatus?.state === 'locked';
+  const keyringUnavailableState: 'locked' | 'unavailable' | false = keyringUnavailable
+    ? isKeyringLocked
+      ? 'locked'
+      : 'unavailable'
+    : false;
+  const keyringUnavailableBadgeLabel = isKeyringLocked ? 'Keyring Locked' : 'Keyring Unavailable';
+
+  const handleRecheckKeyring = async () => {
+    if (!canSync || recheckingKeyringRef.current || modeSwitchingRef.current) return;
+    const seq = ++recheckKeyringSeqRef.current;
+    recheckingKeyringRef.current = true;
+    setRecheckingKeyring(true);
+    try {
+      await onRefresh();
+    } finally {
+      if (recheckKeyringSeqRef.current === seq) {
+        recheckingKeyringRef.current = false;
+        if (mountedRef.current) setRecheckingKeyring(false);
+      }
+    }
+  };
 
   const runCountrySync = async (country: string, triggerEl: HTMLButtonElement | null) => {
     setFeedback(null);
@@ -630,6 +664,46 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   return (
     <>
+      {keyringUnavailable && keyringStatus && (
+        <div
+          role="alert"
+          aria-atomic="true"
+          data-testid="keyring-status-banner"
+          className="fp-alert fp-alert--warn fp-alert--row"
+        >
+          <div className="fp-alert-body" style={{ flex: '1 1 200px', minWidth: 0 }}>
+            <Lock size={15} aria-hidden="true" className="fp-alert-icon" />
+            <div>
+              <div style={{ fontWeight: 600 }}>
+                {isKeyringLocked ? 'OS Keyring Locked' : 'OS Keyring Unavailable'} ({keyringStatus.backend})
+              </div>
+              <div>
+                {keyringStatus.reason ||
+                  'Saved bank and broker credentials cannot be read or saved until your OS Keyring is unlocked.'}{' '}
+                Local ledger analytics, statement imports, and Demo Mode remain available.
+              </div>
+              {keyringStatus.unlock_hint && (
+                <div className="fp-kpi-sub" style={{ marginTop: 4 }}>
+                  {keyringStatus.unlock_hint}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="fp-controls">
+            <button
+              type="button"
+              className="fp-btn"
+              disabled={!canSync || recheckingKeyring || isModeSwitching}
+              aria-busy={recheckingKeyring || undefined}
+              onClick={() => void handleRecheckKeyring()}
+            >
+              <RefreshCw size={12} aria-hidden="true" className={recheckingKeyring ? 'fp-spin' : undefined} />{' '}
+              {recheckingKeyring ? 'Checking…' : 'Re-check Keyring'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="fp-card">
         <div className="fp-card-header">
           <h3 className="fp-card-title">VPN-Safe On-Demand Sync (Once/Day Cache)</h3>
@@ -729,9 +803,18 @@ export const ConnectionsTab: React.FC<Props> = ({
             {connections.shared_enable_banking && (
               <span
                 className={`fp-badge ${connections.shared_enable_banking.ready ? 'fp-badge--ok' : 'fp-badge--warn'}`}
-                title="Store private_key_pem and app_id once under slug 'enable_banking' to share across all EU PSD2 banks."
+                title={
+                  keyringUnavailable && !connections.shared_enable_banking.ready
+                    ? 'OS Keyring is locked or unavailable — unlock your system keyring to verify shared Enable Banking credentials.'
+                    : "Store private_key_pem and app_id once under slug 'enable_banking' to share across all EU PSD2 banks."
+                }
               >
-                Shared Enable Banking Key: {connections.shared_enable_banking.ready ? 'Ready' : 'Not Set'}
+                Shared Enable Banking Key:{' '}
+                {connections.shared_enable_banking.ready
+                  ? 'Ready'
+                  : keyringUnavailable
+                    ? keyringUnavailableBadgeLabel
+                    : 'Not Set'}
               </span>
             )}
             {connections.shared_plaid && (() => {
@@ -752,11 +835,17 @@ export const ConnectionsTab: React.FC<Props> = ({
                   ? 'Sandbox Only'
                   : hasAnyStored && hasInvalidStored
                     ? 'Invalid Format'
-                    : 'Not Set';
+                    : keyringUnavailable
+                      ? keyringUnavailableBadgeLabel
+                      : 'Not Set';
               return (
                 <span
                   className={`fp-badge ${badgeClass}`}
-                  title="Store client_id and secret once under slug 'plaid' to share across all US/CA Plaid banks."
+                  title={
+                    keyringUnavailable && !sp.ready && !sp.sandbox_ready
+                      ? 'OS Keyring is locked or unavailable — unlock your system keyring to verify shared Plaid credentials.'
+                      : "Store client_id and secret once under slug 'plaid' to share across all US/CA Plaid banks."
+                  }
                 >
                   Shared Plaid Key: {badgeLabel}
                 </span>
@@ -874,8 +963,15 @@ export const ConnectionsTab: React.FC<Props> = ({
                       )}
                     </td>
                     <td>
-                      <span className={`fp-badge ${inst.has_credentials ? 'fp-badge--ok' : 'fp-badge--warn'}`}>
-                        {inst.has_credentials ? 'Ready' : 'Needs Setup'}
+                      <span
+                        className={`fp-badge ${inst.has_credentials ? 'fp-badge--ok' : 'fp-badge--warn'}`}
+                        title={
+                          !inst.has_credentials && keyringUnavailable
+                            ? 'OS Keyring is locked or unavailable — unlock your system keyring to verify saved credentials.'
+                            : undefined
+                        }
+                      >
+                        {formatInstitutionAuthLabel(inst, keyringUnavailableState)}
                       </span>
                     </td>
                     <td style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -1251,7 +1347,11 @@ export const ConnectionsTab: React.FC<Props> = ({
           handlePreFillKeyring={handlePreFillKeyring}
         />
 
-        <CredentialForm form={credentialForm} />
+        <CredentialForm
+          form={credentialForm}
+          keyringStatus={keyringStatus}
+          dataMode={effectiveDataMode}
+        />
       </div>
 
       <BackupRestoreCard

@@ -33,7 +33,7 @@ from .connectors.plaid import (
 from .constants import MODEL_PUBLIC_CONFIG_KEYS, UI_EDITABLE_CONFIG_KEYS
 from .db.migrations import CURRENT_SCHEMA_VERSION
 from .runtime import AppRuntime
-from .secrets import SecretStore
+from .secrets import SecretStore, non_blocking_read_view
 from .updater import get_cached_update_status
 
 
@@ -173,9 +173,12 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
     ) -> dict[str, Any]:
         institutions = runtime.repo.list_institutions(country_group=country)
         account_counts = runtime.repo.count_accounts_by_institution()
+        # Probe OS Keyring status ONCE per payload so locked/unavailable keyrings fail fast without
+        # triggering interactive GUI prompts or N redundant D-Bus/Keychain probes.
+        read_secrets, keyring_status = non_blocking_read_view(runtime.secrets)
         # Resolve shared Enable Banking credentials ONCE per payload to avoid O(N) chunked keyring reads.
-        shared_eb_has_key = runtime.secrets.has_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem")
-        shared_eb_app_id = str(runtime.secrets.get_secret(SHARED_ENABLE_BANKING_SECRET_ID, "app_id") or "").strip()
+        shared_eb_has_key = read_secrets.has_secret(SHARED_ENABLE_BANKING_SECRET_ID, "private_key_pem")
+        shared_eb_app_id = str(read_secrets.get_secret(SHARED_ENABLE_BANKING_SECRET_ID, "app_id") or "").strip()
         shared_eb_app_valid = False
         if shared_eb_app_id:
             try:
@@ -189,13 +192,13 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             "ready": shared_eb_has_key and shared_eb_app_valid,
         }
         # Resolve shared Plaid app credentials ONCE per payload (no duplicate OS Keyring reads).
-        shared_plaid_client_id = str(runtime.secrets.get_secret(SHARED_PLAID_SECRET_ID, "client_id") or "").strip()
-        shared_plaid_secret = str(runtime.secrets.get_secret(SHARED_PLAID_SECRET_ID, "secret") or "").strip()
+        shared_plaid_client_id = str(read_secrets.get_secret(SHARED_PLAID_SECRET_ID, "client_id") or "").strip()
+        shared_plaid_secret = str(read_secrets.get_secret(SHARED_PLAID_SECRET_ID, "secret") or "").strip()
         shared_plaid_sandbox_secret = str(
-            runtime.secrets.get_secret(SHARED_PLAID_SECRET_ID, "sandbox_secret") or ""
+            read_secrets.get_secret(SHARED_PLAID_SECRET_ID, "sandbox_secret") or ""
         ).strip()
         shared_plaid_status = get_shared_plaid_status(
-            runtime.secrets,
+            read_secrets,
             raw_client_id=shared_plaid_client_id,
             raw_secret=shared_plaid_secret,
             raw_sandbox_secret=shared_plaid_sandbox_secret,
@@ -208,7 +211,7 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             inst_id = str(inst["id"])
             is_eb = inst.get("connector_type") == "enable_banking"
             has_session = (
-                bool(str(raw_cfg.get("session_id") or "").strip() or runtime.secrets.has_secret(inst_id, "session_id"))
+                bool(str(raw_cfg.get("session_id") or "").strip() or read_secrets.has_secret(inst_id, "session_id"))
                 if is_eb
                 else False
             )
@@ -224,7 +227,7 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
                     "is_fresh_24h": runtime.repo.is_institution_fresh(inst),
                     "has_credentials": _credentials_present(
                         inst,
-                        runtime.secrets,
+                        read_secrets,
                         shared_eb_has_key=shared_eb_has_key,
                         shared_eb_app_id=shared_eb_app_id,
                         has_eb_session=has_session if is_eb else None,
@@ -244,13 +247,14 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             "backups_dir": str(runtime.backups_dir),
             "current_schema_version": CURRENT_SCHEMA_VERSION,
             "ip_preflight_enabled": runtime.profile.ip_preflight_enabled,
+            "keyring_status": keyring_status,
             "country_groups": {k: v.model_dump() for k, v in runtime.profile.country_groups.items()},
             "institutions": enriched,
             "institutions_by_country": grouped,
             "shared_enable_banking": shared_eb_status,
             "shared_plaid": shared_plaid_status,
             "gdrive_folders": [f.model_dump() for f in runtime.profile.gdrive_folders],
-            "gdrive_standalone_oauth_configured": runtime.secrets.has_secret("gdrive_oauth", "token_json"),
+            "gdrive_standalone_oauth_configured": read_secrets.has_secret("gdrive_oauth", "token_json"),
             "recent_documents": runtime.repo.list_ingested_documents(limit=25, include_preview=False),
             "document_status_counts": runtime.repo.count_ingested_documents_by_status(),
             "recent_sync_runs": runtime.repo.list_recent_sync_runs(limit=10),
@@ -258,7 +262,7 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
         payload["plugin_update"] = read_local_plugin_update(runtime)
         if include_ui_config:
             gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
-            checklist = build_credential_setup_checklist(institutions, gdrive_dump, runtime.secrets)
+            checklist = build_credential_setup_checklist(institutions, gdrive_dump, read_secrets)
             payload["credential_setup_checklist"] = checklist
             payload["credential_setup_summary"] = summarize_credential_checklist(checklist)
             payload["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)

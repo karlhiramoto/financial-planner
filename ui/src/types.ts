@@ -708,12 +708,23 @@ export interface PluginUpdateInstallResult {
   plugin_update?: PluginUpdateStatus;
 }
 
+export type KeyringState = 'unlocked' | 'locked' | 'unavailable' | 'in_memory';
+
+export interface KeyringStatus {
+  available: boolean;
+  state: KeyringState;
+  backend: string;
+  reason: string | null;
+  unlock_hint: string | null;
+}
+
 export interface ConnectionsPayload {
   data_mode: 'demo' | 'live';
   imports_dir: string;
   backups_dir?: string;
   current_schema_version?: number;
   ip_preflight_enabled: boolean;
+  keyring_status?: KeyringStatus;
   plugin_update?: PluginUpdateStatus | null;
   country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
   institutions: InstitutionItem[];

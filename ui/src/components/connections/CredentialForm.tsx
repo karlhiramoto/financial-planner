@@ -6,13 +6,16 @@
 import { useId } from 'react';
 import { Eye, EyeOff, FileText, KeyRound, RotateCcw, Upload, X } from 'lucide-react';
 import { formatBytes } from '../../lib/format';
+import type { KeyringStatus } from '../../types';
 import { CREDENTIAL_FIELD_OPTIONS, CUSTOM_FIELD_OPTION, type CredentialFormState } from './useCredentialForm';
 
 interface CredentialFormProps {
   form: CredentialFormState;
+  keyringStatus?: KeyringStatus | null;
+  dataMode?: 'demo' | 'live';
 }
 
-export function CredentialForm({ form }: CredentialFormProps) {
+export function CredentialForm({ form, keyringStatus, dataMode = 'live' }: CredentialFormProps) {
   const credValueInputId = useId();
   const credStatusId = useId();
   const credErrorId = useId();
@@ -51,6 +54,16 @@ export function CredentialForm({ form }: CredentialFormProps) {
       <p className="fp-kpi-sub" style={{ margin: 0 }}>
         Tokens and PEM keys entered or selected here go straight from this UI to your local OS Keyring via an app-only tool. The AI model never sees them. Choose a <code>*_pem</code> field (e.g. <code>private_key_pem</code>) to paste PEM text or select a <code>.pem</code> file.
       </p>
+      {dataMode !== 'demo' && keyringStatus && !keyringStatus.available && (
+        <div
+          role="status"
+          data-testid="credential-form-keyring-warning"
+          className="fp-alert fp-alert--warn"
+        >
+          OS Keyring ({keyringStatus.backend}) is currently{' '}
+          {keyringStatus.state === 'locked' ? 'locked' : 'unavailable'}. Unlock it before clicking Save to Keyring.
+        </div>
+      )}
       <div className="fp-form-row">
         <input
           ref={credInstInputRef}

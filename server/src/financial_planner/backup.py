@@ -101,7 +101,14 @@ from .profile import (
     ensure_private_dir,
     parse_profile_bytes,
 )
-from .secrets import MAX_SECRET_UTF8_BYTES, SecretStore, _secret_key
+from .secrets import (
+    MAX_SECRET_UTF8_BYTES,
+    SecretStore,
+    _secret_key,
+    format_keyring_unavailable_message,
+    get_secret_store_status,
+    non_blocking_read_view,
+)
 from .util.atomic import set_private_file_mode as _set_private_file_mode
 from .util.text import CONTROL_CHAR_RE as BACKUP_CONTROL_CHAR_RE
 from .util.text import sha256_file as _sha256_file
@@ -687,6 +694,7 @@ def build_credential_setup_checklist(
 
     Reuses connector validation helpers directly so status matches `_credentials_present()` and `check_health()`.
     """
+    target_secrets, _ = non_blocking_read_view(target_secrets)
     source_map: dict[str, bool] | None = None
     if source_required_credentials is not None:
         source_map = {}
@@ -2014,6 +2022,9 @@ def create_backup_archive(
     if include_encrypted_credentials:
         if passphrase is None:
             raise ValueError("Passphrase is required when include_encrypted_credentials=True.")
+        kr_status = get_secret_store_status(source_secrets)
+        if not kr_status["available"]:
+            raise ValueError(format_keyring_unavailable_message(kr_status, action="export encrypted credentials"))
         cred_entries = collect_exportable_credentials(sanitized_institutions, gdrive_folders_dump, source_secrets)
         if not cred_entries:
             raise ValueError(
@@ -2836,6 +2847,12 @@ def import_backup_source(
         # Handle credentials-only unlock path cleanly without touching DB or profile
         # (except resetting item-coupled Plaid cursors if an existing Plaid access_token changes).
         if credentials_only:
+            if decrypted_entries:
+                kr_status = get_secret_store_status(target_secrets)
+                if not kr_status["available"]:
+                    raise RuntimeError(
+                        format_keyring_unavailable_message(kr_status, action="import encrypted credentials")
+                    )
             creds_imported = 0
             creds_skipped_existing = 0
             failed_unlock_keys: list[str] = []
@@ -3124,27 +3141,39 @@ def import_backup_source(
         creds_imported = 0
         creds_skipped_existing = 0
         failed_keyring_keys: list[str] = []
-        for entry in decrypted_entries:
-            sid, fld, val = entry["secret_id"], entry["field"], entry["value"]
-            if not overwrite_existing_credentials and target_secrets.has_secret(sid, fld):
-                creds_skipped_existing += 1
-                continue
-            prev_token = (
-                target_secrets.get_secret(sid, fld)
-                if (import_mode == "connections_only" and fld == "access_token")
-                else None
-            )
-            try:
-                target_secrets.set_secret(sid, fld, val)
-                creds_imported += 1
-            except Exception:  # noqa: BLE001
-                failed_keyring_keys.append(f"{sid}:{fld}")
-                continue
-            # When connections_only replaces a Plaid access_token with a different token, drop the local
-            # machine's item-coupled Plaid metadata/cursor so the next sync never pairs mismatched items.
-            if import_mode == "connections_only" and fld == "access_token" and prev_token != val:
-                _reset_plaid_item_sync_state(target_repo, sid)
+        keyring_blocked_warning: str | None = None
+        if decrypted_entries:
+            kr_status = get_secret_store_status(target_secrets)
+            if not kr_status["available"]:
+                keyring_blocked_warning = (
+                    f"Database/config import succeeded, but {len(decrypted_entries)} encrypted OS Keyring key(s) "
+                    f"could not be saved. {format_keyring_unavailable_message(kr_status, action='store imported credentials')} "
+                    "Re-run 'Unlock Encrypted Keys Only' once unlocked."
+                )
+            else:
+                for entry in decrypted_entries:
+                    sid, fld, val = entry["secret_id"], entry["field"], entry["value"]
+                    if not overwrite_existing_credentials and target_secrets.has_secret(sid, fld):
+                        creds_skipped_existing += 1
+                        continue
+                    prev_token = (
+                        target_secrets.get_secret(sid, fld)
+                        if (import_mode == "connections_only" and fld == "access_token")
+                        else None
+                    )
+                    try:
+                        target_secrets.set_secret(sid, fld, val)
+                        creds_imported += 1
+                    except Exception:  # noqa: BLE001
+                        failed_keyring_keys.append(f"{sid}:{fld}")
+                        continue
+                    # When connections_only replaces a Plaid access_token with a different token, drop the local
+                    # machine's item-coupled Plaid metadata/cursor so the next sync never pairs mismatched items.
+                    if import_mode == "connections_only" and fld == "access_token" and prev_token != val:
+                        _reset_plaid_item_sync_state(target_repo, sid)
 
+        if keyring_blocked_warning:
+            warnings.append(keyring_blocked_warning)
         if failed_keyring_keys:
             warnings.append(
                 f"Database/config import succeeded, but {len(failed_keyring_keys)} OS Keyring key(s) could not be saved "

@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..profile import UserProfile, resolve_expected_ip_countries
+from ..secrets import KeyringStatus, format_keyring_unavailable_message, get_secret_store_status
 from .residual_cash import ResidualCashWatch
 
 URL_CREDS_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+@)", re.IGNORECASE)
@@ -209,6 +210,7 @@ class SyncOrchestrator:
         market_data_synced_ok = False
         market_data_attempted_ids: set[str] = set()
         market_data_result_idx: dict[str, int] = {}
+        checked_secret_stores: dict[int, KeyringStatus] = {}
         residual_cash = ResidualCashWatch(self.repo)
         pre_sync_prices = self.repo.snapshot_known_holding_prices()
 
@@ -255,6 +257,20 @@ class SyncOrchestrator:
                     )
                 )
                 continue
+
+            conn_secrets = getattr(connector, "secrets", None)
+            if conn_secrets is not None:
+                store_key = id(conn_secrets)
+                kr_status = checked_secret_stores.get(store_key)
+                if kr_status is None:
+                    kr_status = get_secret_store_status(conn_secrets)
+                    checked_secret_stores[store_key] = kr_status
+                if not kr_status["available"]:
+                    had_errors = True
+                    msg = format_keyring_unavailable_message(kr_status, action=f"sync '{inst['name']}'")
+                    self.repo.update_institution_sync_state(inst_id, status="error", error=msg)
+                    results.append(SyncResult(institution_id=inst_id, status="error", error=msg))
+                    continue
 
             try:
                 if inst["connector_type"] == "market_data":
