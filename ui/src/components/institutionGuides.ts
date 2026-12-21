@@ -70,6 +70,7 @@ export interface LinkingGuideContext {
     ready: boolean;
   };
   gdriveStandaloneOauthConfigured?: boolean;
+  keyringUnavailableState?: 'locked' | 'unavailable' | false;
   importsDir?: string;
 }
 

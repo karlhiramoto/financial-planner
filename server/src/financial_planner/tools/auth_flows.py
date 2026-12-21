@@ -57,8 +57,15 @@ from ..db.repository import (
     LedgerRepository,
     normalize_iso_utc,
 )
+from ..secrets import SecretStore, format_keyring_unavailable_message, get_secret_store_status
 from ..tool_args import parse_int_range as _parse_int_range
 from . import ToolContext
+
+
+def _raise_if_keyring_unavailable(secrets: SecretStore, *, action: str) -> None:
+    status = get_secret_store_status(secrets)
+    if not status["available"]:
+        raise ValueError(format_keyring_unavailable_message(status, action=action))
 
 
 def _require_institution(repo: LedgerRepository, clean_id: str, connector_type: str) -> dict[str, Any]:
@@ -138,9 +145,11 @@ def register(ctx: ToolContext) -> None:
         inst = runtime.repo.get_institution(inst_slug) if institution_id else None
         if inst is not None and inst["connector_type"] != "enable_banking":
             raise ValueError(f"Institution '{inst_slug}' uses connector '{inst['connector_type']}', not 'enable_banking'.")
+        _raise_if_keyring_unavailable(runtime.secrets, action="list Enable Banking banks")
         cfg = (inst.get("config") or {}) if inst else {}
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, inst_slug, cfg)
         if not private_key_pem or not app_id:
+            _raise_if_keyring_unavailable(runtime.secrets, action="list Enable Banking banks")
             raise ValueError(
                 "Enable Banking 'private_key_pem' and 'app_id' are required in OS Keyring "
                 "(store once under slug 'enable_banking' to share across all EU banks)."
@@ -167,10 +176,12 @@ def register(ctx: ToolContext) -> None:
         """Start a strictly read-only Enable Banking AIS bank authorization (POST /auth)."""
         clean_id = str(institution_id or "").strip()
         inst = _require_institution(runtime.repo, clean_id, "enable_banking")
+        _raise_if_keyring_unavailable(runtime.secrets, action="start Enable Banking authorization")
 
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
         if not private_key_pem or not app_id:
+            _raise_if_keyring_unavailable(runtime.secrets, action="start Enable Banking authorization")
             raise ValueError(
                 "Enable Banking 'private_key_pem' and 'app_id' are missing. "
                 "Store them once under slug 'enable_banking' (or this institution's slug) in OS Keyring."
@@ -264,10 +275,12 @@ def register(ctx: ToolContext) -> None:
         """Complete an Enable Banking AIS consent handshake (POST /sessions) and store session_id in OS Keyring."""
         clean_id = str(institution_id or "").strip()
         inst = _require_institution(runtime.repo, clean_id, "enable_banking")
+        _raise_if_keyring_unavailable(runtime.secrets, action="complete Enable Banking authorization")
 
         cfg = dict(inst.get("config") or {})
         app_id, private_key_pem, _ = resolve_enable_banking_credentials(runtime.secrets, clean_id, cfg)
         if not private_key_pem or not app_id:
+            _raise_if_keyring_unavailable(runtime.secrets, action="complete Enable Banking authorization")
             raise ValueError("Enable Banking 'private_key_pem' and 'app_id' are missing.")
 
         code, received_state = parse_enable_banking_callback(callback_url_or_code)
@@ -357,6 +370,7 @@ def register(ctx: ToolContext) -> None:
         target_secrets = runtime.secrets
 
         inst = _require_institution(target_repo, clean_id, "robinhood_mcp")
+        _raise_if_keyring_unavailable(target_secrets, action="start Robinhood OAuth authorization")
 
         cfg = dict(inst.get("config") or {})
         mcp_url = validate_robinhood_mcp_url(cfg.get("mcp_url"))
@@ -431,6 +445,7 @@ def register(ctx: ToolContext) -> None:
         target_secrets = runtime.secrets
 
         _require_institution(target_repo, clean_id, "robinhood_mcp")
+        _raise_if_keyring_unavailable(target_secrets, action="complete Robinhood OAuth authorization")
 
         code, received_state, received_iss = parse_robinhood_callback(callback_url)
         start_epoch = runtime._restore_epoch[mode_demo]
@@ -511,6 +526,7 @@ def register(ctx: ToolContext) -> None:
         target_secrets = runtime.secrets
 
         inst = _require_institution(target_repo, clean_id, "plaid")
+        _raise_if_keyring_unavailable(target_secrets, action="start Plaid Link")
 
         cfg = dict(inst.get("config") or {})
         env = validate_plaid_environment(environment or cfg.get("environment"))
@@ -528,6 +544,7 @@ def register(ctx: ToolContext) -> None:
             target_secrets, clean_id, cfg, environment=env
         )
         if not client_id or not secret:
+            _raise_if_keyring_unavailable(target_secrets, action="start Plaid Link")
             raise ValueError(
                 "Plaid 'client_id' and 'secret' are missing. Store them once under shared slug 'plaid' "
                 "(or this institution's slug) in OS Keyring."
@@ -601,6 +618,7 @@ def register(ctx: ToolContext) -> None:
             start_epoch = runtime._restore_epoch[mode_demo]
 
         inst = _require_institution(target_repo, clean_id, "plaid")
+        _raise_if_keyring_unavailable(target_secrets, action="complete Plaid Link")
 
         cfg = dict(inst.get("config") or {})
         manual_pub = str(public_token or "").strip()
@@ -621,6 +639,7 @@ def register(ctx: ToolContext) -> None:
                 target_secrets, clean_id, cfg, environment=inferred_env
             )
             if not client_id or not secret:
+                _raise_if_keyring_unavailable(target_secrets, action="complete Plaid Link")
                 raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
             try:
                 exchanged = await exchange_plaid_public_token(
@@ -674,6 +693,7 @@ def register(ctx: ToolContext) -> None:
                 target_secrets, clean_id, cfg, environment=pending_env
             )
             if not client_id or not secret:
+                _raise_if_keyring_unavailable(target_secrets, action="complete Plaid Link")
                 raise ValueError("Plaid 'client_id' and 'secret' are missing in OS Keyring.")
 
             poll_res = await poll_plaid_hosted_link(

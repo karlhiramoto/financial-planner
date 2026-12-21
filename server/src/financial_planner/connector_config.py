@@ -33,6 +33,17 @@ ALLOWED_CONNECTOR_TYPES: frozenset[str] = frozenset(
     }
 )
 
+# Connectors that do not store per-institution sessions or credentials in the OS Keyring.
+CREDENTIAL_FREE_CONNECTOR_TYPES: frozenset[str] = frozenset(
+    {
+        "gdrive_folder",
+        "browser_fallback",
+        "sheets_bootstrap",
+        "market_data",
+        "manual",
+    }
+)
+
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}\Z")
 
 ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {

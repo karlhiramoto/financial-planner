@@ -21,13 +21,23 @@ export function buildGdriveFolderGuide(base: GuideBase): InstitutionLinkingGuide
         { strong: 'Sync Drive Statements' },
         '.',
       ],
-      [
-        'For direct sync outside chat (standalone mode), store ',
-        { code: 'token_json' },
-        ' under shared slug ',
-        { code: 'gdrive_oauth' },
-        ' in OS Keyring.',
-      ],
+      !ctx.gdriveStandaloneOauthConfigured && ctx.keyringUnavailableState
+        ? [
+            'Optional standalone Drive OAuth (',
+            { code: 'gdrive_oauth:token_json' },
+            ') cannot be verified while your OS Keyring is ',
+            { strong: ctx.keyringUnavailableState === 'locked' ? 'locked' : 'unavailable' },
+            '; Antigravity’s ',
+            { code: 'gdrive' },
+            ' plugin sync above remains available without OS Keyring access.',
+          ]
+        : [
+            'For direct sync outside chat (standalone mode), store ',
+            { code: 'token_json' },
+            ' under shared slug ',
+            { code: 'gdrive_oauth' },
+            ' in OS Keyring.',
+          ],
     ],
     keyringShortcuts: [
       {

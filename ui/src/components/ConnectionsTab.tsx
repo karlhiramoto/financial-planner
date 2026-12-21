@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Globe,
   Link2,
+  Lock,
   Pencil,
   RefreshCw,
   Shield,
@@ -45,6 +46,7 @@ import {
   INSTITUTION_SORT_COLUMNS,
   InstitutionSortState,
   daysUntilConsentExpiry,
+  formatInstitutionAuthLabel,
   formatInstitutionFreshnessLabel,
   getNextInstitutionSort,
   normalizeInstitutionStatus,
@@ -91,7 +93,7 @@ interface Props {
     force: boolean,
     triggerEl?: HTMLButtonElement | null,
   ) => Promise<void>;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<boolean | void>;
   onBackupImported?: (mode: 'full' | 'connections_only' | 'credentials_only') => Promise<void>;
   onPluginUpdateChange?: (next: PluginUpdateStatus) => void;
   onLoadDemo: () => Promise<void>;
@@ -145,6 +147,17 @@ export const ConnectionsTab: React.FC<Props> = ({
   const [driveSyncPending, setDriveSyncPending] = useState(false);
   const driveSyncPendingRef = useRef(false);
   const driveSyncSeqRef = useRef(0);
+  const [recheckingKeyring, setRecheckingKeyring] = useState(false);
+  const recheckingKeyringRef = useRef(false);
+  const recheckKeyringSeqRef = useRef(0);
+  const pendingRecheckFocusRef = useRef<{
+    seq: number;
+    startMode: 'demo' | 'live';
+    prevConnections: ConnectionsPayload | null;
+  } | null>(null);
+  const refreshConnectionsVoid = async () => {
+    await onRefresh();
+  };
   const effectiveDataMode: 'demo' | 'live' = dataMode ?? connections?.data_mode ?? 'live';
   const dataModeRef = useRef<'demo' | 'live'>(effectiveDataMode);
   dataModeRef.current = effectiveDataMode;
@@ -159,7 +172,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     dataModeRef,
     modeSwitchingRef,
     setFeedback,
-    onRefresh,
+    onRefresh: refreshConnectionsVoid,
   });
   const {
     editingInstId,
@@ -173,15 +186,41 @@ export const ConnectionsTab: React.FC<Props> = ({
     loadInstitutionForEdit,
   } = institutionForm;
 
-  const credentialForm = useCredentialForm({ bridge, mountedRef, setFeedback, onRefresh, instId, editingInstId });
+  const credentialForm = useCredentialForm({
+    bridge,
+    mountedRef,
+    setFeedback,
+    onRefresh: refreshConnectionsVoid,
+    instId,
+    editingInstId,
+  });
   const { savingCredential, setShowCredSecret, handlePreFillKeyring, prefillCredentialFromChecklist } = credentialForm;
-  const enableBankingAuth = useEnableBankingAuth({ bridge, mountedRef, setFeedback, feedbackRef, onRefresh });
+  const enableBankingAuth = useEnableBankingAuth({
+    bridge,
+    mountedRef,
+    setFeedback,
+    feedbackRef,
+    onRefresh: refreshConnectionsVoid,
+  });
   const { authTargetIdRef, authPanelHeadingRef, resetEnableBankingAuthState, openEnableBankingAuthPanel } =
     enableBankingAuth;
-  const robinhoodAuth = useRobinhoodAuth({ bridge, mountedRef, setFeedback, feedbackRef, onRefresh });
+  const robinhoodAuth = useRobinhoodAuth({
+    bridge,
+    mountedRef,
+    setFeedback,
+    feedbackRef,
+    onRefresh: refreshConnectionsVoid,
+  });
   const { rhAuthTargetIdRef, rhAuthPanelHeadingRef, resetRobinhoodAuthState, openRobinhoodAuthPanel } =
     robinhoodAuth;
-  const plaidLink = usePlaidLink({ bridge, connections, mountedRef, setFeedback, feedbackRef, onRefresh });
+  const plaidLink = usePlaidLink({
+    bridge,
+    connections,
+    mountedRef,
+    setFeedback,
+    feedbackRef,
+    onRefresh: refreshConnectionsVoid,
+  });
   const { plaidTargetIdRef, plaidPanelHeadingRef, resetPlaidLinkState, openPlaidLinkPanel } = plaidLink;
 
   const resetSyncHelperState = () => {
@@ -202,6 +241,10 @@ export const ConnectionsTab: React.FC<Props> = ({
     driveSyncSeqRef.current += 1;
     driveSyncPendingRef.current = false;
     setDriveSyncPending(false);
+    recheckKeyringSeqRef.current += 1;
+    recheckingKeyringRef.current = false;
+    pendingRecheckFocusRef.current = null;
+    setRecheckingKeyring(false);
   }, [
     effectiveDataMode,
     dataModeResetSeq,
@@ -233,13 +276,53 @@ export const ConnectionsTab: React.FC<Props> = ({
     };
   }, []);
 
+  const keyringStatus = connections?.keyring_status ?? null;
+  const keyringUnavailable =
+    effectiveDataMode === 'live' && Boolean(keyringStatus && !keyringStatus.available);
+  const isKeyringLocked = keyringUnavailable && keyringStatus?.state === 'locked';
+  const keyringUnavailableState: 'locked' | 'unavailable' | false = keyringUnavailable
+    ? isKeyringLocked
+      ? 'locked'
+      : 'unavailable'
+    : false;
+  const keyringUnavailableBadgeLabel = isKeyringLocked ? 'Keyring Locked' : 'Keyring Unavailable';
+
+  // Post-commit focus handoff after Re-check Keyring unlocks and unmounts the warning banner:
+  // Only restore focus to the status banner if focus was actually dropped on unmount (never steal focus
+  // from another control the user moved to during a slow check, and disarm if a refresh commits still locked).
+  useEffect(() => {
+    const intent = pendingRecheckFocusRef.current;
+    if (!intent) return;
+    if (
+      recheckKeyringSeqRef.current !== intent.seq ||
+      dataModeRef.current !== intent.startMode ||
+      !feedback
+    ) {
+      pendingRecheckFocusRef.current = null;
+      return;
+    }
+    if (!keyringUnavailable) {
+      pendingRecheckFocusRef.current = null;
+      if (document.activeElement === document.body || document.activeElement === null) {
+        feedbackRef.current?.focus();
+      }
+    } else if (connections !== intent.prevConnections) {
+      pendingRecheckFocusRef.current = null;
+    }
+  }, [feedback, keyringUnavailable, connections]);
+
   const { sortedInstitutions, sortReferenceNowMs } = useMemo(() => {
     const nowMs = Date.now();
     return {
-      sortedInstitutions: sortInstitutions(connections?.institutions ?? [], instSort, nowMs),
+      sortedInstitutions: sortInstitutions(
+        connections?.institutions ?? [],
+        instSort,
+        nowMs,
+        keyringUnavailableState,
+      ),
       sortReferenceNowMs: nowMs,
     };
-  }, [connections?.institutions, instSort]);
+  }, [connections?.institutions, instSort, keyringUnavailableState]);
 
   const visibleSyncCountries = useMemo(() => {
     const institutions = connections?.institutions ?? [];
@@ -291,6 +374,38 @@ export const ConnectionsTab: React.FC<Props> = ({
   if (!connections) {
     return <LoadingCard message="Loading connections & sync status..." />;
   }
+
+  const handleRecheckKeyring = async () => {
+    if (!canSync || recheckingKeyringRef.current || modeSwitchingRef.current) return;
+    const seq = ++recheckKeyringSeqRef.current;
+    const startMode = dataModeRef.current;
+    const prevConnections = connections;
+    recheckingKeyringRef.current = true;
+    pendingRecheckFocusRef.current = null;
+    setRecheckingKeyring(true);
+    setFeedback(null);
+    try {
+      const refreshed = await onRefresh();
+      if (
+        refreshed !== false &&
+        mountedRef.current &&
+        recheckKeyringSeqRef.current === seq &&
+        dataModeRef.current === startMode
+      ) {
+        pendingRecheckFocusRef.current = { seq, startMode, prevConnections };
+        setFeedback({ kind: 'status', text: 'Re-checked OS Keyring status.' });
+      }
+    } catch (err) {
+      if (mountedRef.current && recheckKeyringSeqRef.current === seq && dataModeRef.current === startMode) {
+        setFeedback({ kind: 'error', text: `Could not re-check OS Keyring: ${errMsg(err)}` });
+      }
+    } finally {
+      if (recheckKeyringSeqRef.current === seq) {
+        recheckingKeyringRef.current = false;
+        if (mountedRef.current) setRecheckingKeyring(false);
+      }
+    }
+  };
 
   const runCountrySync = async (country: string, triggerEl: HTMLButtonElement | null) => {
     setFeedback(null);
@@ -630,6 +745,61 @@ export const ConnectionsTab: React.FC<Props> = ({
 
   return (
     <>
+      {keyringUnavailable && keyringStatus && (
+        <div
+          data-testid="keyring-status-banner"
+          className="fp-alert fp-alert--warn fp-alert--row"
+        >
+          <div
+            role="alert"
+            aria-atomic="true"
+            className="fp-alert-body"
+            style={{ flex: '1 1 200px', minWidth: 0 }}
+          >
+            <Lock size={15} aria-hidden="true" className="fp-alert-icon" />
+            <div>
+              <div style={{ fontWeight: 600 }}>
+                {isKeyringLocked ? 'OS Keyring Locked' : 'OS Keyring Unavailable'} ({keyringStatus.backend})
+              </div>
+              <div>
+                {keyringStatus.reason ||
+                  (isKeyringLocked
+                    ? 'Saved bank and broker credentials cannot be read or saved until your OS Keyring is unlocked.'
+                    : 'Saved bank and broker credentials cannot be read or saved while your OS Keyring service is unavailable.')}{' '}
+                Local ledger analytics, statement imports, and Demo Mode remain available.
+              </div>
+              {keyringStatus.unlock_hint && (
+                <div className="fp-kpi-sub" style={{ marginTop: 4 }}>
+                  {keyringStatus.unlock_hint}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="fp-controls">
+            <button
+              type="button"
+              className="fp-btn"
+              disabled={!canSync || isModeSwitching}
+              aria-disabled={recheckingKeyring ? 'true' : undefined}
+              aria-busy={recheckingKeyring || undefined}
+              title={
+                !canSync
+                  ? 'Server tools are unavailable in this host — refresh from chat or reconnect the MCP server.'
+                  : isModeSwitching
+                    ? 'Switching data mode — please wait.'
+                    : recheckingKeyring
+                      ? 'Re-checking OS Keyring status…'
+                      : undefined
+              }
+              onClick={() => void handleRecheckKeyring()}
+            >
+              <RefreshCw size={12} aria-hidden="true" className={recheckingKeyring ? 'fp-spin' : undefined} />{' '}
+              {recheckingKeyring ? 'Checking…' : 'Re-check Keyring'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="fp-card">
         <div className="fp-card-header">
           <h3 className="fp-card-title">VPN-Safe On-Demand Sync (Once/Day Cache)</h3>
@@ -719,7 +889,7 @@ export const ConnectionsTab: React.FC<Props> = ({
         driveSyncPending={driveSyncPending}
         onSyncDriveStatements={handleTriggerDriveSyncChat}
         setFeedback={setFeedback}
-        onRefresh={onRefresh}
+        onRefresh={refreshConnectionsVoid}
       />
 
       <div className="fp-card">
@@ -729,9 +899,20 @@ export const ConnectionsTab: React.FC<Props> = ({
             {connections.shared_enable_banking && (
               <span
                 className={`fp-badge ${connections.shared_enable_banking.ready ? 'fp-badge--ok' : 'fp-badge--warn'}`}
-                title="Store private_key_pem and app_id once under slug 'enable_banking' to share across all EU PSD2 banks."
+                title={
+                  keyringUnavailable && !connections.shared_enable_banking.ready
+                    ? isKeyringLocked
+                      ? 'OS Keyring is locked — unlock your system keyring to verify shared Enable Banking credentials.'
+                      : 'OS Keyring is unavailable — start or configure your OS keyring service to verify shared Enable Banking credentials.'
+                    : "Store private_key_pem and app_id once under slug 'enable_banking' to share across all EU PSD2 banks."
+                }
               >
-                Shared Enable Banking Key: {connections.shared_enable_banking.ready ? 'Ready' : 'Not Set'}
+                Shared Enable Banking Key:{' '}
+                {connections.shared_enable_banking.ready
+                  ? 'Ready'
+                  : keyringUnavailable
+                    ? keyringUnavailableBadgeLabel
+                    : 'Not Set'}
               </span>
             )}
             {connections.shared_plaid && (() => {
@@ -752,11 +933,19 @@ export const ConnectionsTab: React.FC<Props> = ({
                   ? 'Sandbox Only'
                   : hasAnyStored && hasInvalidStored
                     ? 'Invalid Format'
-                    : 'Not Set';
+                    : keyringUnavailable
+                      ? keyringUnavailableBadgeLabel
+                      : 'Not Set';
               return (
                 <span
                   className={`fp-badge ${badgeClass}`}
-                  title="Store client_id and secret once under slug 'plaid' to share across all US/CA Plaid banks."
+                  title={
+                    keyringUnavailable && !sp.ready && !sp.sandbox_ready && !(hasAnyStored && hasInvalidStored)
+                      ? isKeyringLocked
+                        ? 'OS Keyring is locked — unlock your system keyring to verify shared Plaid credentials.'
+                        : 'OS Keyring is unavailable — start or configure your OS keyring service to verify shared Plaid credentials.'
+                      : "Store client_id and secret once under slug 'plaid' to share across all US/CA Plaid banks."
+                  }
                 >
                   Shared Plaid Key: {badgeLabel}
                 </span>
@@ -874,8 +1063,27 @@ export const ConnectionsTab: React.FC<Props> = ({
                       )}
                     </td>
                     <td>
-                      <span className={`fp-badge ${inst.has_credentials ? 'fp-badge--ok' : 'fp-badge--warn'}`}>
-                        {inst.has_credentials ? 'Ready' : 'Needs Setup'}
+                      <span
+                        className={`fp-badge ${
+                          inst.has_credentials
+                            ? 'fp-badge--ok'
+                            : inst.connector_type === 'gdrive_folder' && keyringUnavailable
+                              ? ''
+                              : 'fp-badge--warn'
+                        }`}
+                        title={
+                          !inst.has_credentials && keyringUnavailable
+                            ? inst.connector_type === 'gdrive_folder'
+                              ? isKeyringLocked
+                                ? 'Google Drive plugin sync remains available; unlock your system keyring to verify optional standalone Drive OAuth credentials.'
+                                : 'Google Drive plugin sync remains available; start or configure your OS keyring service to verify optional standalone Drive OAuth credentials.'
+                              : isKeyringLocked
+                                ? 'OS Keyring is locked — unlock your system keyring to verify saved credentials.'
+                                : 'OS Keyring is unavailable — start or configure your OS keyring service to verify saved credentials.'
+                            : undefined
+                        }
+                      >
+                        {formatInstitutionAuthLabel(inst, keyringUnavailableState)}
                       </span>
                     </td>
                     <td style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -1248,16 +1456,22 @@ export const ConnectionsTab: React.FC<Props> = ({
           canOpenLinks={bridge.canOpenLinks}
           modeSwitching={isModeSwitching}
           savingCredential={savingCredential}
+          keyringUnavailableState={keyringUnavailableState}
           handlePreFillKeyring={handlePreFillKeyring}
         />
 
-        <CredentialForm form={credentialForm} />
+        <CredentialForm
+          form={credentialForm}
+          keyringStatus={keyringStatus}
+          dataMode={effectiveDataMode}
+        />
       </div>
 
       <BackupRestoreCard
         connections={connections}
+        dataMode={effectiveDataMode}
         bridge={bridge}
-        onRefresh={onRefresh}
+        onRefresh={refreshConnectionsVoid}
         onBackupImported={async (mode) => {
           // Server clears pending OAuth/SCA/Plaid auth leases on all backup/credential imports,
           // so fully reset all interactive auth dialogs, seq refs, in-flight locks, and pasted inputs.
@@ -1288,7 +1502,7 @@ export const ConnectionsTab: React.FC<Props> = ({
         modeSwitching={isModeSwitching}
         canOpenLinks={bridge.canOpenLinks}
         onOpenExternal={handleOpenExternal}
-        onRefresh={onRefresh}
+        onRefresh={refreshConnectionsVoid}
       />
 
       <PluginUpdatesCard
