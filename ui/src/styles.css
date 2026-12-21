@@ -1,7 +1,16 @@
 :root {
+  --fp-surface-base: #ffffff;
   --fp-bg: var(--color-background-primary, #ffffff);
   --fp-bg-soft: var(--color-background-secondary, #f6f8fa);
   --fp-bg-elevated: var(--color-background-tertiary, #eef2f6);
+  /* Guaranteed-opaque compositing layers for sticky surfaces when host tokens use alpha < 1 */
+  --fp-opaque-bg-image: linear-gradient(var(--fp-bg), var(--fp-bg));
+  --fp-opaque-soft-image:
+    linear-gradient(var(--fp-bg-soft), var(--fp-bg-soft)),
+    linear-gradient(var(--fp-bg), var(--fp-bg));
+  --fp-opaque-elevated-image:
+    linear-gradient(var(--fp-bg-elevated), var(--fp-bg-elevated)),
+    linear-gradient(var(--fp-bg), var(--fp-bg));
   --fp-text: var(--color-text-primary, #111827);
   --fp-text-muted: var(--color-text-secondary, #4b5563);
   --fp-border: var(--color-border-primary, #d1d5db);
@@ -16,6 +25,13 @@
 }
 
 :root[data-theme='dark'] {
+  --fp-surface-base: #0f172a;
+  --fp-bg: var(--color-background-primary, #0f172a);
+  --fp-bg-soft: var(--color-background-secondary, #1e293b);
+  --fp-bg-elevated: var(--color-background-tertiary, #243044);
+  --fp-text: var(--color-text-primary, #f1f5f9);
+  --fp-text-muted: var(--color-text-secondary, #cbd5e1);
+  --fp-border: var(--color-border-primary, #475569);
   --fp-success: var(--color-text-success, #34d399);
   --fp-warning: var(--color-text-warning, #f59e0b);
   --fp-danger: var(--color-text-danger, #f87171);
@@ -807,7 +823,8 @@ textarea:focus-visible {
   bottom: 0;
   z-index: 30;
   border-top: 1px solid var(--fp-border);
-  background: var(--fp-bg-soft);
+  background-color: var(--fp-surface-base);
+  background-image: var(--fp-opaque-soft-image);
   box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.08);
 }
 
@@ -825,12 +842,22 @@ textarea:focus-visible {
 
 .fp-sync-drawer--warn {
   border-top-color: var(--fp-warning);
-  background: color-mix(in srgb, var(--fp-warning) 6%, var(--fp-bg-soft));
+  background-image:
+    linear-gradient(
+      color-mix(in srgb, var(--fp-warning) 6%, transparent),
+      color-mix(in srgb, var(--fp-warning) 6%, transparent)
+    ),
+    var(--fp-opaque-soft-image);
 }
 
 .fp-sync-drawer--danger {
   border-top-color: var(--fp-danger);
-  background: color-mix(in srgb, var(--fp-danger) 6%, var(--fp-bg-soft));
+  background-image:
+    linear-gradient(
+      color-mix(in srgb, var(--fp-danger) 6%, transparent),
+      color-mix(in srgb, var(--fp-danger) 6%, transparent)
+    ),
+    var(--fp-opaque-soft-image);
 }
 
 .fp-sync-progress {
@@ -1760,12 +1787,40 @@ textarea:focus-visible {
   background: var(--fp-bg-elevated);
 }
 
+.fp-chart-tooltip {
+  background-color: var(--fp-surface-base);
+  background-image: var(--fp-opaque-bg-image);
+  color: var(--fp-text);
+  border: 1px solid var(--fp-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Override Recharts DefaultTooltipContent inline #fff/#ccc/#000 styles so dark & translucent hosts stay readable */
+.recharts-default-tooltip {
+  background-color: var(--fp-surface-base) !important;
+  background-image: var(--fp-opaque-bg-image);
+  color: var(--fp-text) !important;
+  border: 1px solid var(--fp-border) !important;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.recharts-default-tooltip .recharts-tooltip-label,
+.recharts-default-tooltip .recharts-tooltip-item {
+  color: var(--fp-text) !important;
+}
+
 /* ── Settings Modal Dialog (<dialog>) ─────────────────────────────────────── */
 dialog.fp-settings-dialog {
   padding: 0;
   border: 1px solid var(--fp-border);
   border-radius: 10px;
-  background: var(--fp-bg);
+  background-color: var(--fp-surface-base);
+  background-image: var(--fp-opaque-bg-image);
   color: var(--fp-text);
   width: min(760px, calc(100vw - 24px));
   max-height: calc(100vh - 32px);
@@ -2069,7 +2124,8 @@ dialog.fp-settings-dialog::backdrop {
   max-block-size: min(520px, 70vh);
   border: 1px solid var(--fp-border);
   border-radius: 7px;
-  background: var(--fp-bg);
+  background-color: var(--fp-surface-base);
+  background-image: var(--fp-opaque-bg-image);
   container-type: inline-size;
 }
 
@@ -2088,7 +2144,8 @@ dialog.fp-settings-dialog::backdrop {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
-  background: var(--fp-bg-elevated);
+  background-color: var(--fp-surface-base);
+  background-image: var(--fp-opaque-elevated-image);
   border-bottom: 1px solid var(--fp-border);
 }
 
@@ -2102,17 +2159,25 @@ dialog.fp-settings-dialog::backdrop {
 .fp-drawdown-table tfoot th {
   position: sticky;
   inset-inline-start: 0;
-  z-index: 1;
-  background: var(--fp-bg);
   color: var(--fp-text);
   font-weight: 600;
   border-right: 1px solid var(--fp-border);
 }
 
+.fp-drawdown-table tbody th {
+  z-index: 1;
+  background-color: var(--fp-surface-base);
+  background-image: var(--fp-opaque-bg-image);
+}
+
 @container (inline-size >= 600px) {
-  .fp-drawdown-table tbody tr:hover td,
-  .fp-drawdown-table tbody tr:hover th {
+  .fp-drawdown-table tbody tr:hover td {
     background: var(--fp-bg-soft);
+  }
+
+  .fp-drawdown-table tbody tr:hover th {
+    background-color: var(--fp-surface-base);
+    background-image: var(--fp-opaque-soft-image);
   }
 }
 
@@ -2121,7 +2186,8 @@ dialog.fp-settings-dialog::backdrop {
   position: sticky;
   inset-block-end: 0;
   z-index: 2;
-  background: var(--fp-bg-elevated);
+  background-color: var(--fp-surface-base);
+  background-image: var(--fp-opaque-elevated-image);
   border-top: 2px solid var(--fp-border);
   border-bottom: none;
 }
@@ -2203,11 +2269,8 @@ dialog.fp-settings-dialog::backdrop {
     z-index: 2;
     border-right: none;
     border-bottom: 1px solid var(--fp-border);
-    background: var(--fp-bg-elevated);
-  }
-
-  .fp-drawdown-table tbody tr:hover th {
-    background: var(--fp-bg-elevated);
+    background-color: var(--fp-surface-base);
+    background-image: var(--fp-opaque-elevated-image);
   }
 
   .fp-drawdown-table tfoot td {
@@ -2233,5 +2296,20 @@ dialog.fp-settings-dialog::backdrop {
     color: var(--fp-text-muted);
     text-align: left;
     white-space: normal;
+  }
+}
+
+/* Preserve system High Contrast Canvas surfaces (UA forces background-color but not background-image) */
+@media (forced-colors: active) {
+  :root,
+  :root[data-theme='dark'] {
+    --fp-opaque-bg-image: none;
+    --fp-opaque-soft-image: none;
+    --fp-opaque-elevated-image: none;
+  }
+
+  .fp-sync-drawer--warn,
+  .fp-sync-drawer--danger {
+    background-image: none;
   }
 }
