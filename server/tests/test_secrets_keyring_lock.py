@@ -515,6 +515,129 @@ def test_secretservice_dbus_unavailable_reports_unavailable(monkeypatch: pytest.
         store.set_secret("ibkr_us", "token", "synthetic-tok")
 
 
+def test_secretservice_chunked_manifest_timeout_preserves_chunks_across_late_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coll = _FakeSSCollection(locked=False)
+    fake_ss = _FakeSecretStorageModule(default_collection=coll)
+    monkeypatch.setattr(secrets_mod, "_import_secretstorage", lambda: fake_ss)
+    monkeypatch.setattr(secrets_mod, "_SECRETSERVICE_DBUS_TIMEOUT_SECONDS", 0.05)
+
+    store = KeyringSecretStore(
+        service_name="fp-test",
+        backend=_FakeSecretServiceKeyring(),
+        max_chunk_utf16_bytes=512,
+    )
+    old_val = "OLD-" + ("A" * 700)
+    new_val = "NEW-" + ("B" * 700)
+    store.set_secret("eb_es", "private_key_pem", old_val)
+    assert store.get_secret("eb_es", "private_key_pem") == old_val
+
+    release_late_write = threading.Event()
+    late_write_started = threading.Event()
+    late_write_finished = threading.Event()
+    orig_create_item = coll.create_item
+
+    def _delayed_manifest_create(
+        label: str, attributes: dict[str, Any], secret: str | bytes, replace: bool = True
+    ) -> _FakeSSItem:
+        username = str(attributes.get("username") or "")
+        if username == "eb_es:private_key_pem":
+            late_write_started.set()
+            release_late_write.wait(timeout=2.0)
+            try:
+                return orig_create_item(label, attributes, secret, replace=replace)
+            finally:
+                late_write_finished.set()
+        return orig_create_item(label, attributes, secret, replace=replace)
+
+    monkeypatch.setattr(coll, "create_item", _delayed_manifest_create)
+    try:
+        with pytest.raises(InitError, match="timed out"):
+            store.set_secret("eb_es", "private_key_pem", new_val)
+        assert late_write_started.is_set()
+        # Before the late manifest commits, the old secret is still completely readable.
+        monkeypatch.setattr(secrets_mod, "_SECRETSERVICE_DBUS_TIMEOUT_SECONDS", 3.0)
+        assert store.get_secret("eb_es", "private_key_pem") == old_val
+        # Release the stalled daemon worker so the late manifest overwrites base_key.
+        release_late_write.set()
+        assert late_write_finished.wait(timeout=2.0)
+        # Because new_gen chunks were preserved on timeout, the late manifest resolves cleanly!
+        assert store.get_secret("eb_es", "private_key_pem") == new_val
+    finally:
+        release_late_write.set()
+
+    # Non-timeout manifest errors (e.g. KeyringLocked) MUST still roll back new_gen chunks.
+    items_before = len(coll.items)
+
+    def _locked_manifest_create(
+        label: str, attributes: dict[str, Any], secret: str | bytes, replace: bool = True
+    ) -> _FakeSSItem:
+        if str(attributes.get("username") or "") == "eb_es:private_key_pem":
+            raise _FakeLockedException("locked right before manifest write")
+        return orig_create_item(label, attributes, secret, replace=replace)
+
+    monkeypatch.setattr(coll, "create_item", _locked_manifest_create)
+    with pytest.raises(KeyringLocked):
+        store.set_secret("eb_es", "private_key_pem", "THIRD-" + ("C" * 700))
+    assert len(coll.items) == items_before
+    assert store.get_secret("eb_es", "private_key_pem") == new_val
+
+    # D-Bus NoReply timeout on manifest write (e.g. KWallet) also preserves new_gen chunks.
+    class _FakeDBusNoReplyError(Exception):
+        def get_dbus_name(self) -> str:
+            return "org.freedesktop.DBus.Error.NoReply"
+
+    def _dbus_noreply_manifest_create(
+        label: str, attributes: dict[str, Any], secret: str | bytes, replace: bool = True
+    ) -> _FakeSSItem:
+        if str(attributes.get("username") or "") == "eb_es:private_key_pem":
+            orig_create_item(label, attributes, secret, replace=replace)
+            raise _FakeDBusNoReplyError("Did not receive a reply")
+        return orig_create_item(label, attributes, secret, replace=replace)
+
+    monkeypatch.setattr(coll, "create_item", _dbus_noreply_manifest_create)
+    fourth_val = "FOURTH-" + ("D" * 700)
+    with pytest.raises(_FakeDBusNoReplyError):
+        store.set_secret("eb_es", "private_key_pem", fourth_val)
+    assert store.get_secret("eb_es", "private_key_pem") == fourth_val
+
+    # jeepney DBusErrorResponse-style `.name` and `__cause__`-wrapped timeouts also preserve new_gen chunks.
+    class _FakeJeepneyNoReplyError(Exception):
+        name = "org.freedesktop.DBus.Error.NoReply"
+
+    def _jeepney_wrapped_manifest_create(
+        label: str, attributes: dict[str, Any], secret: str | bytes, replace: bool = True
+    ) -> _FakeSSItem:
+        if str(attributes.get("username") or "") == "eb_es:private_key_pem":
+            orig_create_item(label, attributes, secret, replace=replace)
+            raise InitError("wrapped secretstorage error") from _FakeJeepneyNoReplyError("NoReply")
+        return orig_create_item(label, attributes, secret, replace=replace)
+
+    monkeypatch.setattr(coll, "create_item", _jeepney_wrapped_manifest_create)
+    fifth_val = "FIFTH-" + ("E" * 700)
+    with pytest.raises(InitError, match="wrapped secretstorage error"):
+        store.set_secret("eb_es", "private_key_pem", fifth_val)
+    assert store.get_secret("eb_es", "private_key_pem") == fifth_val
+
+    # Anti-tautology: timeout during a CHUNK write (manifest_started=False) MUST still roll back written chunks!
+    items_before_chunk_to = len(coll.items)
+
+    def _chunk_timeout_create(
+        label: str, attributes: dict[str, Any], secret: str | bytes, replace: bool = True
+    ) -> _FakeSSItem:
+        username = str(attributes.get("username") or "")
+        if "::chunk:" in username and username.endswith(":1"):
+            raise TimeoutError("chunk 1 timed out")
+        return orig_create_item(label, attributes, secret, replace=replace)
+
+    monkeypatch.setattr(coll, "create_item", _chunk_timeout_create)
+    with pytest.raises(TimeoutError, match="chunk 1 timed out"):
+        store.set_secret("eb_es", "private_key_pem", "SIXTH-" + ("F" * 700))
+    assert len(coll.items) == items_before_chunk_to
+    assert store.get_secret("eb_es", "private_key_pem") == fifth_val
+
+
 # ── 2. Linux KDE KWallet Tests ───────────────────────────────────────────────
 
 
@@ -822,33 +945,97 @@ def test_chainer_nested_cyclic_and_unavailable_primary_locked_secondary(monkeypa
     inner.backends.append(outer)  # cycle!
     assert secrets_mod._unwrap_chainer_backends(outer) == [leaf]
 
-    # [unavailable primary (KWallet D-Bus error), locked secondary (SecretService)] -> consistent locked across ops
+    # [unavailable primary (KWallet D-Bus error), locked secondary (SecretService)] -> consistent unavailable
+    # across all 4 ops without wasting a secondary D-Bus probe or prompting a dead-end secondary unlock.
     monkeypatch.setattr(secrets_mod, "_import_dbus", lambda: (_ for _ in ()).throw(RuntimeError("No dbus")))
     fake_ss = _FakeSecretStorageModule(default_collection=_FakeSSCollection(locked=True))
     monkeypatch.setattr(secrets_mod, "_import_secretstorage", lambda: fake_ss)
     chainer = _FakeChainerBackend([_FakeKWalletKeyring(), _FakeSecretServiceKeyring()])
     store = KeyringSecretStore(service_name="fp-test", backend=_KeyringModuleWrapper(chainer))
-    assert store.get_status()["state"] == "locked"
-    with pytest.raises(KeyringLocked):
+    assert store.get_status()["state"] == "unavailable"
+    assert len(fake_ss.buses) == 0
+    with pytest.raises(InitError):
         store._dispatch_get_password("fp-test", "ibkr_us:token")
-    with pytest.raises(KeyringLocked):
+    with pytest.raises(InitError):
         store._dispatch_set_password("fp-test", "ibkr_us:token", "val")
-    with pytest.raises(KeyringLocked):
+    with pytest.raises(InitError):
         store._dispatch_delete_password("fp-test", "ibkr_us:token")
+    assert len(fake_ss.buses) == 0
 
-    # 3-backend chain [unavailable, locked, unlocked] MUST report locked consistently across all 4 ops
+    # 3-backend chain [unavailable, locked, unlocked] MUST fail fast consistently across all 4 ops
+    # and never write to or mutate unlocked_tail
     unlocked_tail = _FakeWinVaultKeyring()
     unlocked_tail.set_password("fp-test", "ibkr_us:token", "tail-val")
     chainer3 = _FakeChainerBackend([_FakeKWalletKeyring(), _FakeSecretServiceKeyring(), unlocked_tail])
     store3 = KeyringSecretStore(service_name="fp-test", backend=_KeyringModuleWrapper(chainer3))
-    assert store3.get_status()["state"] == "locked"
-    with pytest.raises(KeyringLocked):
+    assert store3.get_status()["state"] == "unavailable"
+    with pytest.raises(InitError):
         store3._dispatch_get_password("fp-test", "ibkr_us:token")
-    with pytest.raises(KeyringLocked):
+    with pytest.raises(InitError):
         store3._dispatch_set_password("fp-test", "ibkr_us:token", "new-val")
-    with pytest.raises(KeyringLocked):
+    with pytest.raises(InitError):
         store3._dispatch_delete_password("fp-test", "ibkr_us:token")
     assert unlocked_tail.get_password("fp-test", "ibkr_us:token") == "tail-val"
+
+    # Primary SecretService transient InitError (e.g., D-Bus timeout/hiccup) ahead of unlocked secondary
+    # MUST NOT split-brain writes, promote secondary in get_status/reads, or mask deletes!
+    fake_ss_unavail = _FakeSecretStorageModule(dbus_error=_FakeSecretStorageException("D-Bus timeout"))
+    monkeypatch.setattr(secrets_mod, "_import_secretstorage", lambda: fake_ss_unavail)
+    secondary_writable = _FakeWinVaultKeyring()
+    chainer_ss_unavail = _FakeChainerBackend([_FakeSecretServiceKeyring(), secondary_writable])
+    store_ss_unavail = KeyringSecretStore(
+        service_name="fp-test", backend=_KeyringModuleWrapper(chainer_ss_unavail)
+    )
+    st_ss_unavail = store_ss_unavail.get_status()
+    assert st_ss_unavail["available"] is False
+    assert st_ss_unavail["state"] == "unavailable"
+    with pytest.raises(InitError):
+        store_ss_unavail._dispatch_get_password("fp-test", "schwab_us:oauth_token_json")
+    with pytest.raises(InitError):
+        store_ss_unavail._dispatch_set_password("fp-test", "schwab_us:oauth_token_json", "rotated-token")
+    assert secondary_writable.entries == {}
+    # Empty unlocked secondary must NOT mask unavailable primary as PasswordDeleteError ("already deleted")
+    with pytest.raises(InitError):
+        store_ss_unavail.delete_secret("schwab_us", "oauth_token_json")
+    # Stale copy in unlocked secondary must NOT return early as deleted while primary is unavailable
+    secondary_writable.set_password("fp-test", "schwab_us:oauth_token_json", "stale-copy")
+    with pytest.raises(InitError):
+        store_ss_unavail._dispatch_delete_password("fp-test", "schwab_us:oauth_token_json")
+    assert secondary_writable.get_password("fp-test", "schwab_us:oauth_token_json") == "stale-copy"
+    secondary_writable.entries.clear()
+
+    # [UnlockedPrimary(empty), UnavailableSecondary] stops cleanly on the disabled/unavailable secondary
+    # (matching _dispatch_get_password so disabled secondaries like KWallet with empty networkWallet never
+    # brick app_delete_institution), while never touching a lower-priority tertiary backend past it.
+    unlocked_empty_primary = _FakeWinVaultKeyring()
+    tertiary_after_unavail = _FakeWinVaultKeyring()
+    tertiary_after_unavail.set_password("fp-test", "schwab_us:oauth_token_json", "keep-tertiary")
+    chainer_empty_then_unavail = _FakeChainerBackend(
+        [unlocked_empty_primary, _FakeSecretServiceKeyring(), tertiary_after_unavail]
+    )
+    store_empty_then_unavail = KeyringSecretStore(
+        service_name="fp-test", backend=_KeyringModuleWrapper(chainer_empty_then_unavail)
+    )
+    with pytest.raises(PasswordDeleteError):
+        store_empty_then_unavail._dispatch_delete_password("fp-test", "schwab_us:oauth_token_json")
+    assert tertiary_after_unavail.get_password("fp-test", "schwab_us:oauth_token_json") == "keep-tertiary"
+
+    # Primary unavailable KWallet probe ahead of unlocked secondary MUST NOT split-brain writes or promote status!
+    chainer_kw_unavail = _FakeChainerBackend([_FakeKWalletKeyring(), secondary_writable])
+    store_kw_unavail = KeyringSecretStore(
+        service_name="fp-test", backend=_KeyringModuleWrapper(chainer_kw_unavail)
+    )
+    assert store_kw_unavail.get_status()["available"] is False
+    with pytest.raises(InitError):
+        store_kw_unavail._dispatch_get_password("fp-test", "schwab_us:oauth_token_json")
+    with pytest.raises(InitError):
+        store_kw_unavail._dispatch_set_password("fp-test", "schwab_us:oauth_token_json", "rotated-token")
+    assert secondary_writable.entries == {}
+    with pytest.raises(InitError):
+        store_kw_unavail.delete_secret("schwab_us", "oauth_token_json")
+
+    # Restore locked SecretService mock for remaining assertions in this test
+    monkeypatch.setattr(secrets_mod, "_import_secretstorage", lambda: fake_ss)
 
     # ChainerBackend.backends raising RuntimeError (upstream classproperty when D-Bus exits mid-session)
     class _ExplodingChainer(keyring_chainer.ChainerBackend):
@@ -885,6 +1072,23 @@ def test_chainer_nested_cyclic_and_unavailable_primary_locked_secondary(monkeypa
     with pytest.raises(InitError):
         store_ro_unavail._dispatch_delete_password("fp-test", "ibkr_us:token")
 
+    # Read-only-only ChainerBackend MUST raise NoKeyringError on both set and delete (never mask as PasswordDeleteError)
+    chainer_ro_only = _FakeChainerBackend([_ReadOnlyBackend(), keyring_fail.Keyring()])
+    store_ro_only = KeyringSecretStore(service_name="fp-test", backend=_KeyringModuleWrapper(chainer_ro_only))
+    with pytest.raises(NoKeyringError, match="writable"):
+        store_ro_only._dispatch_set_password("fp-test", "ibkr_us:token", "val")
+    with pytest.raises(NoKeyringError, match="writable"):
+        store_ro_only._dispatch_delete_password("fp-test", "ibkr_us:token")
+    with pytest.raises(NoKeyringError, match="writable"):
+        store_ro_only.delete_secret("ibkr_us", "token")
+
+    # ChainerBackend set with [ReadOnlyBackend(NotImplementedError), UnlockedBackend] STILL falls through
+    ro_set_target = _FakeWinVaultKeyring()
+    chainer_ro_set = _FakeChainerBackend([_ReadOnlyBackend(), ro_set_target])
+    store_ro_set = KeyringSecretStore(service_name="fp-test", backend=_KeyringModuleWrapper(chainer_ro_set))
+    store_ro_set._dispatch_set_password("fp-test", "ibkr_us:token", "from-fallback")
+    assert ro_set_target.get_password("fp-test", "ibkr_us:token") == "from-fallback"
+
     # ChainerBackend delete with [ReadOnlyBackend(NotImplementedError), LockedBackend, UnlockedBackend] MUST fail fast
     unlocked_after_locked = _FakeWinVaultKeyring()
     unlocked_after_locked.set_password("fp-test", "ibkr_us:token", "should-stay")
@@ -893,6 +1097,28 @@ def test_chainer_nested_cyclic_and_unavailable_primary_locked_secondary(monkeypa
     with pytest.raises(KeyringLocked):
         store_ro_locked._dispatch_delete_password("fp-test", "ibkr_us:token")
     assert unlocked_after_locked.get_password("fp-test", "ibkr_us:token") == "should-stay"
+
+    # ChainerBackend delete with [UnlockedPrimary(empty), LockedSecondary, UnlockedTertiary(stale-copy)] MUST
+    # raise KeyringLocked immediately instead of deleting the tertiary copy and masking the locked secondary!
+    empty_primary = _FakeWinVaultKeyring()
+    tertiary_stale = _FakeWinVaultKeyring()
+    tertiary_stale.set_password("fp-test", "ibkr_us:token", "stale-tertiary")
+    chainer_empty_locked_stale = _FakeChainerBackend(
+        [empty_primary, _FakeSecretServiceKeyring(), tertiary_stale]
+    )
+    store_empty_locked_stale = KeyringSecretStore(
+        service_name="fp-test", backend=_KeyringModuleWrapper(chainer_empty_locked_stale)
+    )
+    with pytest.raises(KeyringLocked):
+        store_empty_locked_stale.delete_secret("ibkr_us", "token")
+    assert tertiary_stale.get_password("fp-test", "ibkr_us:token") == "stale-tertiary"
+    # Reads past a locked or unavailable secondary MUST also stop instead of returning a shadowed tertiary value!
+    assert store_empty_locked_stale._dispatch_get_password("fp-test", "ibkr_us:token") is None
+    chainer_empty_unavail_stale = _FakeChainerBackend([empty_primary, _FakeKWalletKeyring(), tertiary_stale])
+    store_empty_unavail_stale = KeyringSecretStore(
+        service_name="fp-test", backend=_KeyringModuleWrapper(chainer_empty_unavail_stale)
+    )
+    assert store_empty_unavail_stale._dispatch_get_password("fp-test", "ibkr_us:token") is None
 
 
 def test_chainer_with_only_fail_or_null_backends_reports_unavailable() -> None:
@@ -1377,7 +1603,8 @@ def test_locked_keyring_dashboard_connections_sync_auth_and_backup_e2e(
             asyncio.run(fn(**kwargs))
         assert len(fake_ss.buses) == 1, f"{tool_name} should probe keyring once, got {len(fake_ss.buses)}"
 
-    # 5b. app_delete_institution probes once and emits 1 actionable warning instead of 15 terse warnings
+    # 5b. app_delete_institution refuses deleting credential-bearing institutions while keyring is locked
+    # (preventing orphaned session_id/credentials from being silently inherited on slug re-creation)
     runtime.repo.upsert_institution(
         {
             "id": "temp_del_us",
@@ -1390,15 +1617,62 @@ def test_locked_keyring_dashboard_connections_sync_auth_and_backup_e2e(
             "config_json": json.dumps({}),
         }
     )
-    fake_ss.buses.clear()
     del_inst = _tool_fn(mcp, "app_delete_institution")
-    del_res = del_inst(institution_id="temp_del_us", delete_credentials=True)
+    for del_creds in (True, False):
+        fake_ss.buses.clear()
+        with pytest.raises(ValueError, match="OS Keyring.*locked"):
+            del_inst(institution_id="temp_del_us", delete_credentials=del_creds)
+        assert len(fake_ss.buses) == 1
+        assert runtime.repo.get_institution("temp_del_us") is not None
+
+    # Credential-free institutions (e.g. manual) CAN still be deleted while locked when delete_credentials=False
+    # (with 0 keyring probes), but refuse when delete_credentials=True.
+    runtime.repo.upsert_institution(
+        {
+            "id": "temp_manual_us",
+            "name": "Temp Manual",
+            "connector_type": "manual",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "enabled": True,
+            "sync_cadence_hours": 24,
+            "config_json": json.dumps({}),
+        }
+    )
+    fake_ss.buses.clear()
+    with pytest.raises(ValueError, match="OS Keyring.*locked"):
+        del_inst(institution_id="temp_manual_us", delete_credentials=True)
     assert len(fake_ss.buses) == 1
-    assert del_res["status"] == "deleted"
-    assert del_res["session_cleared"] is False
-    assert del_res["credentials_deleted"] is False
-    assert len(del_res["warnings"]) == 1
-    assert "OS Keyring" in del_res["warnings"][0] and "locked" in del_res["warnings"][0]
+    assert runtime.repo.get_institution("temp_manual_us") is not None
+
+    fake_ss.buses.clear()
+    del_manual = del_inst(institution_id="temp_manual_us", delete_credentials=False)
+    assert del_manual["status"] == "deleted"
+    assert del_manual["session_cleared"] is False
+    assert del_manual["credentials_deleted"] is False
+    assert del_manual["warnings"] == []
+    assert len(fake_ss.buses) == 0
+    assert runtime.repo.get_institution("temp_manual_us") is None
+
+    # Anti-tautology: credential-free connector using a RESERVED_SHARED_CREDENTIAL_SLUGS id MUST still refuse
+    # deletion while locked even with delete_credentials=False!
+    runtime.repo.upsert_institution(
+        {
+            "id": "gdrive_oauth",
+            "name": "Reserved Drive OAuth Row",
+            "connector_type": "manual",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+            "enabled": True,
+            "sync_cadence_hours": 24,
+            "config_json": json.dumps({}),
+        }
+    )
+    fake_ss.buses.clear()
+    with pytest.raises(ValueError, match="OS Keyring.*locked"):
+        del_inst(institution_id="gdrive_oauth", delete_credentials=False)
+    assert len(fake_ss.buses) == 1
+    assert runtime.repo.get_institution("gdrive_oauth") is not None
 
     # Deleting a non-existent institution while locked emits 0 warnings and performs 0 keyring probes
     fake_ss.buses.clear()
@@ -1407,12 +1681,12 @@ def test_locked_keyring_dashboard_connections_sync_auth_and_backup_e2e(
     assert del_missing["warnings"] == []
     assert len(fake_ss.buses) == 0
 
-    # Mid-delete InitError short-circuits remaining fields instead of emitting 15 warnings
+    # Mid-delete InitError on session_id or subsequent credential field refuses DB deletion & short-circuits
     runtime.repo.upsert_institution(
         {
             "id": "temp_initerr_us",
             "name": "Temp InitErr",
-            "connector_type": "ibkr_flex",
+            "connector_type": "plaid",
             "country_group": "US",
             "require_vpn_match": False,
             "enabled": True,
@@ -1422,20 +1696,61 @@ def test_locked_keyring_dashboard_connections_sync_auth_and_backup_e2e(
     )
     coll.locked = False
     orig_del_sec = locked_store.delete_secret
-    del_calls = {"n": 0}
+    del_calls: list[str] = []
 
     def _init_err_on_del(cid: str, fld: str) -> None:
-        del_calls["n"] += 1
+        del_calls.append(fld)
         raise InitError("D-Bus daemon exited mid-delete")
 
     monkeypatch.setattr(locked_store, "delete_secret", _init_err_on_del)
-    del_init_res = del_inst(institution_id="temp_initerr_us", delete_credentials=True)
+    with pytest.raises(ValueError, match="D-Bus daemon exited mid-delete"):
+        del_inst(institution_id="temp_initerr_us", delete_credentials=True)
+    assert del_calls == ["session_id"]
+    assert runtime.repo.get_institution("temp_initerr_us") is not None
+
+    # Also verify mid-delete lock AFTER session_id succeeds (on a later credential field) still aborts DB delete
+    del_calls.clear()
+
+    def _locked_on_second_field(cid: str, fld: str) -> None:
+        del_calls.append(fld)
+        if fld != "session_id":
+            raise KeyringLocked("Keyring re-locked mid-delete")
+
+    monkeypatch.setattr(locked_store, "delete_secret", _locked_on_second_field)
+    with pytest.raises(ValueError, match="Keyring re-locked mid-delete"):
+        del_inst(institution_id="temp_initerr_us", delete_credentials=True)
+    assert len(del_calls) == 2
+    assert del_calls[0] == "session_id"
+    assert runtime.repo.get_institution("temp_initerr_us") is not None
+
+    # Generic non-keyring Exception mid-delete aborts DB deletion and logs only exception class (never raw message)
+    def _generic_err_on_session(cid: str, fld: str) -> None:
+        raise RuntimeError("sensitive-token-should-not-leak")
+
+    monkeypatch.setattr(locked_store, "delete_secret", _generic_err_on_session)
+    with pytest.raises(ValueError) as exc_sess:
+        del_inst(institution_id="temp_initerr_us", delete_credentials=False)
+    assert "RuntimeError" in str(exc_sess.value)
+    assert "sensitive-token-should-not-leak" not in str(exc_sess.value)
+    assert runtime.repo.get_institution("temp_initerr_us") is not None
+
+    def _generic_err_on_second_field(cid: str, fld: str) -> None:
+        if fld != "session_id":
+            raise RuntimeError("sensitive-second-field-token")
+
+    monkeypatch.setattr(locked_store, "delete_secret", _generic_err_on_second_field)
+    with pytest.raises(ValueError) as exc_field:
+        del_inst(institution_id="temp_initerr_us", delete_credentials=True)
+    assert "RuntimeError" in str(exc_field.value)
+    assert "sensitive-second-field-token" not in str(exc_field.value)
+    assert runtime.repo.get_institution("temp_initerr_us") is not None
+
+    # Clean up temporary institutions while unlocked
     monkeypatch.setattr(locked_store, "delete_secret", orig_del_sec)
+    assert del_inst(institution_id="temp_del_us", delete_credentials=True)["status"] == "deleted"
+    assert del_inst(institution_id="temp_initerr_us", delete_credentials=True)["status"] == "deleted"
+    assert del_inst(institution_id="gdrive_oauth", delete_credentials=False)["status"] == "deleted"
     coll.locked = True
-    assert del_calls["n"] == 1
-    assert del_init_res["session_cleared"] is False
-    assert len(del_init_res["warnings"]) == 1
-    assert "D-Bus daemon exited mid-delete" in del_init_res["warnings"][0]
 
     # 6. Encrypted backup export fails fast with locked-keyring guidance (single probe, not "No stored credentials")
     fake_ss.buses.clear()

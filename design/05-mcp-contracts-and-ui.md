@@ -299,7 +299,7 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
 - **Behavior:**
   - Manages linked broker/bank/portal institutions inside atomic `BEGIN IMMEDIATE` transactions.
   - Supports create/update with optional `mode: "create" | "update"`, connector-type immutability on existing rows, per-connector config key allowlisting and type validation, reserved shared keyring slug protection for `enable_banking`/`plaid`/`gdrive_oauth`, server-side config merging, and legacy `config.session_id` keyring migration.
-  - Supports enable/disable and delete with cascaded account cleanup, `dedup_group` primary promotion, built-in `market_data_global` protection, pre-commit `<slug>:session_id` cleanup, and opt-in standard OS Keyring secret removal.
+  - Supports enable/disable and delete with cascaded account cleanup, `dedup_group` primary promotion, built-in `market_data_global` protection, and pre-commit `<slug>:session_id` + opt-in standard OS Keyring secret removal (refusing DB deletion with actionable keyring guidance whenever the OS Keyring is locked/unavailable or cleanup fails for credential-bearing connectors, reserved shared slugs, or `delete_credentials=True`).
 
 #### `app_enable_banking_list_aspsps`, `app_enable_banking_start_auth`, & `app_enable_banking_complete_auth`
 - **Signatures:**

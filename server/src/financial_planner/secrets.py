@@ -288,6 +288,45 @@ def _secretservice_query(backend: Any, service: str, username: str, **extra: Any
     return query
 
 
+class _UncertainWriteTimeoutError(InitError):
+    """Raised when a keyring operation timed out after dispatch so its write outcome is unknown."""
+
+
+def _is_uncertain_write_timeout(exc: BaseException) -> bool:
+    """Return True when a write timed out after dispatch and may still commit asynchronously."""
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    dbus_timeout_names = (
+        "org.freedesktop.DBus.Error.NoReply",
+        "org.freedesktop.DBus.Error.Timeout",
+        "org.freedesktop.DBus.Error.TimedOut",
+    )
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (_UncertainWriteTimeoutError, TimeoutError)):
+            return True
+        get_dbus_name = getattr(cur, "get_dbus_name", None)
+        if callable(get_dbus_name):
+            try:
+                dbus_name = str(get_dbus_name() or "")
+            except Exception:  # noqa: BLE001
+                dbus_name = ""
+            if dbus_name in dbus_timeout_names:
+                return True
+        # jeepney.wrappers.DBusErrorResponse (used by Linux secretstorage) exposes `.name`.
+        raw_name = getattr(cur, "name", None)
+        if isinstance(raw_name, str) and raw_name in dbus_timeout_names:
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return False
+
+
 def _run_secretservice_with_timeout(fn: Any) -> Any:
     """Execute a SecretService D-Bus operation with a hard timeout and bounded worker slots."""
     acquire_timeout = min(0.5, max(0.0, float(_SECRETSERVICE_DBUS_TIMEOUT_SECONDS)))
@@ -314,7 +353,7 @@ def _run_secretservice_with_timeout(fn: Any) -> Any:
         raise
     if not done.wait(timeout=_SECRETSERVICE_DBUS_TIMEOUT_SECONDS):
         cancelled.set()
-        raise InitError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
+        raise _UncertainWriteTimeoutError("Linux Secret Service timed out (D-Bus daemon unresponsive).")
     if "exc" in outcome:
         raise outcome["exc"]
     return outcome.get("value")
@@ -1082,22 +1121,10 @@ class KeyringSecretStore:
                 unlock_hint=_UNAVAILABLE_KEYRING_HINT,
             )
 
-        first_unavailable: KeyringStatus | None = None
-        for child in usable:
-            st = _probe_single_backend(child)
-            if st["available"] or st["state"] == "locked":
-                # Highest-priority non-unavailable backend governs lock state (never mask a locked
-                # higher-priority keyring behind a lower-priority unlocked one).
-                return st
-            if first_unavailable is None:
-                first_unavailable = st
-        return first_unavailable or KeyringStatus(
-            available=False,
-            state="unavailable",
-            backend="No OS Keyring",
-            reason="No supported OS Keyring backend is available in this session.",
-            unlock_hint=_UNAVAILABLE_KEYRING_HINT,
-        )
+        # Highest-priority usable backend governs availability/lock state consistently across
+        # get_status(), reads, writes, and deletes (never promoting a lower-priority unlocked store
+        # or prompting to unlock a secondary store behind an unavailable primary).
+        return _probe_single_backend(usable[0])
 
     def _dispatch_get_password(self, service: str, username: str) -> str | None:
         active, children = self._resolve_active_and_children()
@@ -1119,68 +1146,36 @@ class KeyringSecretStore:
             )
 
         any_usable_checked = False
-        first_locked_exc: KeyringLocked | None = None
-        first_locked_status: KeyringStatus | None = None
-        first_unavailable_exc: InitError | None = None
-        first_unavailable_status: KeyringStatus | None = None
         for child in usable:
             if _is_backend_subclass(child, "keyring.backends.SecretService", "Keyring"):
                 try:
                     val = _secretservice_get_password(child, service, username)
-                except KeyringLocked as exc:
+                except (KeyringLocked, InitError):
                     if not any_usable_checked:
-                        # Highest-priority non-unavailable backend is locked: fail fast (matches get_status/set).
                         raise
-                    if first_locked_exc is None:
-                        first_locked_exc = exc
-                    continue
-                except InitError as exc:
-                    if first_unavailable_exc is None:
-                        first_unavailable_exc = exc
-                    continue
+                    # Stop searching lower-priority backends past a locked/unavailable secondary
+                    # so cache misses never hang and shadowed stale secrets are never returned.
+                    break
                 any_usable_checked = True
                 if val is not None:
                     return val
                 continue
 
             status = _probe_single_backend(child)
-            if status["state"] == "locked":
+            if not status["available"]:
                 if not any_usable_checked:
                     _raise_for_unavailable_status(status)
-                if first_locked_status is None:
-                    first_locked_status = status
-                # Skip locked secondary backends so cache misses never fall through and hang.
-                continue
-            if not status["available"]:
-                if first_unavailable_status is None:
-                    first_unavailable_status = status
-                continue
-            was_first_active = not any_usable_checked
+                break
             try:
                 val = _single_backend_get_password(child, service, username, skip_probe=True)
-            except KeyringLocked as exc:
-                if was_first_active:
+            except (KeyringLocked, InitError):
+                if not any_usable_checked:
                     raise
-                if first_locked_exc is None:
-                    first_locked_exc = exc
-                continue
-            except InitError as exc:
-                if first_unavailable_exc is None:
-                    first_unavailable_exc = exc
-                continue
+                break
             any_usable_checked = True
             if val is not None:
                 return val
 
-        if not any_usable_checked:
-            if first_locked_exc is not None:
-                raise first_locked_exc
-            if first_locked_status is not None:
-                _raise_for_unavailable_status(first_locked_status)
-            if first_unavailable_exc is not None:
-                raise first_unavailable_exc
-            if first_unavailable_status is not None:
-                _raise_for_unavailable_status(first_unavailable_status)
         return None
 
     def _dispatch_set_password(self, service: str, username: str, password: str) -> None:
@@ -1203,44 +1198,26 @@ class KeyringSecretStore:
                 )
             )
 
-        first_unavailable_exc: InitError | None = None
-        first_unavailable_status: KeyringStatus | None = None
         for child in usable:
             if _is_backend_subclass(child, "keyring.backends.SecretService", "Keyring"):
                 try:
                     _secretservice_set_password(child, service, username, password)
                     return
-                except KeyringLocked:
-                    # Never silently split-brain writes onto a secondary keyring when a higher-priority one is locked.
-                    raise
-                except InitError as exc:
-                    if first_unavailable_exc is None:
-                        first_unavailable_exc = exc
-                    continue
                 except NotImplementedError:
                     continue
+                # Never silently split-brain writes onto a lower-priority keyring on KeyringLocked,
+                # InitError (timeout/D-Bus hiccup), or any other failure (matches upstream ChainerBackend).
 
             status = _probe_single_backend(child)
-            if status["state"] == "locked":
-                # Never silently split-brain writes onto a secondary keyring when a higher-priority one is locked.
-                _raise_for_unavailable_status(status)
             if not status["available"]:
-                if first_unavailable_status is None:
-                    first_unavailable_status = status
-                continue
+                # Never silently split-brain writes onto a lower-priority keyring when a higher-priority
+                # usable backend is locked or unavailable.
+                _raise_for_unavailable_status(status)
             try:
                 _single_backend_set_password(child, service, username, password, skip_probe=True)
                 return
-            except InitError as exc:
-                if first_unavailable_exc is None:
-                    first_unavailable_exc = exc
-                continue
             except NotImplementedError:
                 continue
-        if first_unavailable_exc is not None:
-            raise first_unavailable_exc
-        if first_unavailable_status is not None:
-            _raise_for_unavailable_status(first_unavailable_status)
         raise NoKeyringError("No writable OS Keyring backend is available.")
 
     def _dispatch_delete_password(self, service: str, username: str) -> None:
@@ -1263,11 +1240,6 @@ class KeyringSecretStore:
                 )
             )
 
-        any_usable_checked = False
-        first_locked_exc: KeyringLocked | None = None
-        first_locked_status: KeyringStatus | None = None
-        first_unavailable_exc: InitError | None = None
-        first_unavailable_status: KeyringStatus | None = None
         saw_not_found = False
         for child in usable:
             if _is_backend_subclass(child, "keyring.backends.SecretService", "Keyring"):
@@ -1277,66 +1249,41 @@ class KeyringSecretStore:
                 except NotImplementedError:
                     continue
                 except PasswordDeleteError:
-                    any_usable_checked = True
                     saw_not_found = True
                     continue
-                except KeyringLocked as exc:
-                    if not any_usable_checked:
+                except InitError:
+                    # If no higher-priority writable backend was checked, propagate InitError;
+                    # if an unlocked primary was already checked and a secondary is unavailable/disabled,
+                    # stop cleanly (matching _dispatch_get_password) so disabled secondaries never brick deletes.
+                    if not saw_not_found:
                         raise
-                    if first_locked_exc is None:
-                        first_locked_exc = exc
-                    continue
-                except InitError as exc:
-                    if first_unavailable_exc is None:
-                        first_unavailable_exc = exc
-                    continue
+                    break
+                # Propagate KeyringLocked immediately so we never touch lower-priority backends
+                # or mask a locked backend as PasswordDeleteError ("already deleted").
 
             status = _probe_single_backend(child)
             if status["state"] == "locked":
-                if not any_usable_checked:
-                    _raise_for_unavailable_status(status)
-                if first_locked_status is None:
-                    first_locked_status = status
-                continue
+                _raise_for_unavailable_status(status)
             if not status["available"]:
-                if first_unavailable_status is None:
-                    first_unavailable_status = status
-                continue
-            was_first_active = not any_usable_checked
+                if not saw_not_found:
+                    _raise_for_unavailable_status(status)
+                break
             try:
                 _single_backend_delete_password(child, service, username, skip_probe=True)
                 return
             except NotImplementedError:
                 continue
             except PasswordDeleteError:
-                any_usable_checked = True
                 saw_not_found = True
                 continue
-            except KeyringLocked as exc:
-                if was_first_active:
+            except InitError:
+                if not saw_not_found:
                     raise
-                if first_locked_exc is None:
-                    first_locked_exc = exc
-                continue
-            except InitError as exc:
-                if first_unavailable_exc is None:
-                    first_unavailable_exc = exc
-                continue
+                break
 
-        # Never report "already deleted" (PasswordDeleteError) when a locked secondary backend
-        # could not be checked and may still hold the secret.
-        if first_locked_exc is not None:
-            raise first_locked_exc
-        if first_locked_status is not None:
-            _raise_for_unavailable_status(first_locked_status)
         if saw_not_found:
             raise PasswordDeleteError("No such password!")
-        if not any_usable_checked:
-            if first_unavailable_exc is not None:
-                raise first_unavailable_exc
-            if first_unavailable_status is not None:
-                _raise_for_unavailable_status(first_unavailable_status)
-        raise PasswordDeleteError("No such password!")
+        raise NoKeyringError("No writable OS Keyring backend is available.")
 
     def _best_effort_delete_raw(self, key: str) -> None:
         """Swallow backend errors ONLY for rollback or post-commit old-generation cleanup."""
@@ -1402,13 +1349,19 @@ class KeyringSecretStore:
             )
 
             written = 0
+            manifest_started = False
             try:
                 for idx, chunk in enumerate(chunks):
                     self._dispatch_set_password(self.service_name, _chunk_key(base_key, new_gen, idx), chunk)
                     written = idx + 1
+                manifest_started = True
                 self._dispatch_set_password(self.service_name, base_key, manifest)
-            except Exception:
-                self._best_effort_delete_generation(base_key, new_gen, written)
+            except Exception as exc:
+                # If the manifest write timed out after dispatch, a background/D-Bus worker may still
+                # commit `base_key = manifest` afterwards. Skip rolling back `new_gen` chunks so both
+                # old and new generations remain valid regardless of whether the late manifest lands.
+                if not (manifest_started and _is_uncertain_write_timeout(exc)):
+                    self._best_effort_delete_generation(base_key, new_gen, written)
                 raise
 
             if previous_manifest is not None:
