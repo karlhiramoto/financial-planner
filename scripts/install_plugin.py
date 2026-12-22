@@ -10,14 +10,17 @@ or atomically updates `~/.gemini/config/plugins/financial-planner/` so end users
 need Node.js, npm, or manual `git pull && python rebuild.py`.
 
 Privacy invariant:
-    Never touches `${PLUGIN_DATA}`, `ledger.db`, `profile.yaml`, `imports/`, `backups/`,
-    or OS Keyring secrets.
+    Only warms `${PLUGIN_DATA}/venv` (the disposable Python runtime virtualenv) when
+    pre-syncing dependencies; NEVER reads, modifies, or deletes `ledger.db`,
+    `profile.yaml`, `imports/`, `backups/`, or OS Keyring secrets.
 
 Typical usage:
-    python install_plugin.py                    # Install or update to latest GitHub Release
-    python install_plugin.py --version v0.2.0   # Install a specific release tag
-    python install_plugin.py --check-only       # Check installed vs. latest release without writing
-    python install_plugin.py --dry-run          # Show planned actions without modifying disk
+    python install_plugin.py                         # Install/update and pre-warm runtime venv
+    python install_plugin.py --version v0.2.0        # Install a specific release tag
+    python install_plugin.py --use-system-uv-index   # Re-lock installed copy for firewalled mirrors
+    python install_plugin.py --skip-venv-sync        # Skip pre-warming ${PLUGIN_DATA}/venv
+    python install_plugin.py --check-only            # Check installed vs. latest release without writing
+    python install_plugin.py --dry-run               # Show planned actions without modifying disk
 """
 
 from __future__ import annotations
@@ -32,7 +35,9 @@ import os
 import posixpath
 import re
 import shutil
+import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -42,7 +47,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -69,10 +74,14 @@ MAX_ZIP_TOTAL_BYTES = 25 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 ZIP_CHUNK_BYTES = 65536
 HTTP_TIMEOUT_SECONDS = 20
+VENV_SYNC_TIMEOUT_SECONDS = 300
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
 CONTROL_OR_WS_RE = re.compile(r"[\x00-\x20\x7f\\]")
+URL_CREDENTIAL_RE = re.compile(r"(https?://)([^/\s?#]+)@", re.IGNORECASE)
+WINDOWS_LOCK_ERROR_RE = re.compile(r"(?:os error 32|being used by another process)", re.IGNORECASE)
 WINDOWS_FORBIDDEN_CHARS_RE = re.compile(r'[:<>"|?*\x00-\x1f\x7f]')
+MACOS_SYSTEM_CA_BUNDLE = Path("/etc/ssl/cert.pem")
 WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
     {
         "CON",
@@ -193,6 +202,32 @@ def validate_https_url(url: str, allowed_hosts: frozenset[str]) -> str:
     return cleaned
 
 
+def _capath_has_certs(capath: str | None) -> bool:
+    if not capath:
+        return False
+    p = Path(capath)
+    if not p.is_dir():
+        return False
+    try:
+        return any(entry.is_file() and not entry.name.startswith(".") for entry in p.iterdir())
+    except OSError:
+        return False
+
+
+def _build_ssl_context() -> ssl.SSLContext | None:
+    """Fall back to macOS's system CA bundle when Homebrew/custom Python has no usable default certs."""
+    if sys.platform != "darwin":
+        return None
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return None
+    verify_paths = ssl.get_default_verify_paths()
+    if verify_paths.cafile or _capath_has_certs(verify_paths.capath):
+        return None
+    if MACOS_SYSTEM_CA_BUNDLE.is_file():
+        return ssl.create_default_context(cafile=str(MACOS_SYSTEM_CA_BUNDLE))
+    return None
+
+
 def default_fetch_bytes(url: str, *, allowed_hosts: frozenset[str], max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     """Download bytes over HTTPS with strict host pinning and size cap."""
     safe_url = validate_https_url(url, allowed_hosts)
@@ -204,8 +239,12 @@ def default_fetch_bytes(url: str, *, allowed_hosts: frozenset[str], max_bytes: i
         },
         method="GET",
     )
-    opener = urllib.request.build_opener(_PinnedHostRedirectHandler(allowed_hosts))
     try:
+        handlers: list[urllib.request.BaseHandler] = [_PinnedHostRedirectHandler(allowed_hosts)]
+        ssl_ctx = _build_ssl_context()
+        if ssl_ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:  # noqa: S310
             chunks: list[bytes] = []
             total = 0
@@ -220,7 +259,7 @@ def default_fetch_bytes(url: str, *, allowed_hosts: frozenset[str], max_bytes: i
             return b"".join(chunks)
     except urllib.error.HTTPError as exc:
         raise InstallError(f"GitHub returned HTTP {exc.code} for {safe_url}.") from exc
-    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, OSError) as exc:
         raise InstallError(f"Network error reaching {safe_url}: {exc}") from exc
 
 
@@ -708,6 +747,237 @@ def _check_plugins_json_collision(target_dir: Path, plugins_json_path: Path | No
     return None
 
 
+def default_plugin_data_dir() -> Path:
+    """Return Antigravity's default persistent `${PLUGIN_DATA}` directory for Financial Planner."""
+    return Path.home() / ".gemini" / "antigravity" / "plugin_data" / PLUGIN_DIR_NAME
+
+
+def _uv_fallback_candidates() -> tuple[Path, ...]:
+    home = Path.home()
+    if sys.platform == "win32":
+        return (
+            home / ".local" / "bin" / "uv.exe",
+            home / ".cargo" / "bin" / "uv.exe",
+        )
+    return (
+        Path("/opt/homebrew/bin/uv"),
+        Path("/usr/local/bin/uv"),
+        home / ".local" / "bin" / "uv",
+        home / ".cargo" / "bin" / "uv",
+    )
+
+
+def find_uv_binary() -> tuple[str | None, bool]:
+    """Locate `uv`, returning `(executable_path, found_on_path)`."""
+    on_path = shutil.which("uv")
+    if on_path:
+        return on_path, True
+    for candidate in _uv_fallback_candidates():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate), False
+    return None, False
+
+
+def _redact_command_output(text: str) -> str:
+    return URL_CREDENTIAL_RE.sub(r"\1***@", text).strip()
+
+
+def _default_venv_runner(
+    cmd: Sequence[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        [str(part) for part in cmd],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=timeout_seconds,
+    )
+
+
+def prewarm_plugin_venv(
+    target_dir: Path,
+    data_dir: Path,
+    *,
+    use_system_uv_index: bool = False,
+    uv_bin: str | None = None,
+    uv_on_path: bool | None = None,
+    runner: Callable[[Sequence[str], Path, dict[str, str], int], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Pre-sync `${PLUGIN_DATA}/venv` with `uv sync --frozen --no-dev` so Antigravity starts instantaneously.
+
+    Never touches `ledger.db`, `profile.yaml`, `imports/`, `backups/`, or OS Keyring secrets.
+    Failures return a structured warning rather than rolling back verified plugin files.
+    """
+    resolved_target = target_dir.expanduser().resolve()
+    resolved_data = data_dir.expanduser().resolve()
+    server_dir = resolved_target / "server"
+    venv_dir = resolved_data / "venv"
+    if not ((server_dir / "pyproject.toml").is_file() and (server_dir / "uv.lock").is_file()):
+        return {
+            "status": "skipped",
+            "venv_dir": str(venv_dir),
+            "uv_bin": None,
+            "uv_on_path": False,
+            "warning": "Installed bundle does not contain server/pyproject.toml and server/uv.lock; skipped venv pre-warm.",
+        }
+
+    if uv_bin is None:
+        resolved_uv, detected_on_path = find_uv_binary()
+    else:
+        resolved_uv = uv_bin
+        detected_on_path = True if uv_on_path is None else uv_on_path
+
+    if not resolved_uv:
+        return {
+            "status": "skipped",
+            "venv_dir": str(venv_dir),
+            "uv_bin": None,
+            "uv_on_path": False,
+            "warning": (
+                "`uv` was not found; skipped pre-warming the Python runtime virtualenv. "
+                "Install `uv` from https://docs.astral.sh/uv/getting-started/installation/ before launching in Antigravity."
+            ),
+        }
+
+    run_fn = runner or _default_venv_runner
+    env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["UV_COMPILE_BYTECODE"] = "1"
+    env["UV_NO_PROGRESS"] = "1"
+    env["UV_PROJECT_ENVIRONMENT"] = str(venv_dir)
+
+    if use_system_uv_index:
+        if (resolved_target / ".git").exists():
+            return {
+                "status": "failed",
+                "venv_dir": str(venv_dir),
+                "uv_bin": resolved_uv,
+                "uv_on_path": detected_on_path,
+                "warning": "Refusing `--use-system-uv-index` inside a git checkout so tracked server/uv.lock is never modified.",
+            }
+        lock_cmd = [resolved_uv, "--directory", str(server_dir), "lock"]
+        try:
+            lock_res = run_fn(lock_cmd, resolved_target, env, VENV_SYNC_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {
+                "status": "failed",
+                "venv_dir": str(venv_dir),
+                "uv_bin": resolved_uv,
+                "uv_on_path": detected_on_path,
+                "warning": f"`uv lock` against system uv index failed ({exc.__class__.__name__}).",
+            }
+        if lock_res.returncode != 0:
+            raw_lock_err = (lock_res.stderr or "").strip() or (lock_res.stdout or "").strip()
+            detail = _redact_command_output(raw_lock_err)[:300] or f"exit {lock_res.returncode}"
+            return {
+                "status": "failed",
+                "venv_dir": str(venv_dir),
+                "uv_bin": resolved_uv,
+                "uv_on_path": detected_on_path,
+                "warning": f"`uv lock` against system uv index failed ({detail}).",
+            }
+
+    sync_cmd = [resolved_uv, "--directory", str(server_dir), "sync", "--frozen", "--no-dev"]
+    try:
+        sync_res = run_fn(sync_cmd, resolved_target, env, VENV_SYNC_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "failed",
+            "venv_dir": str(venv_dir),
+            "uv_bin": resolved_uv,
+            "uv_on_path": detected_on_path,
+            "warning": (
+                f"Pre-warming `{venv_dir}` timed out after {VENV_SYNC_TIMEOUT_SECONDS}s. "
+                "Antigravity will retry syncing on MCP server startup."
+            ),
+        }
+    except OSError as exc:
+        return {
+            "status": "failed",
+            "venv_dir": str(venv_dir),
+            "uv_bin": resolved_uv,
+            "uv_on_path": detected_on_path,
+            "warning": f"Could not execute `{resolved_uv}` to pre-warm `{venv_dir}` ({exc.__class__.__name__}).",
+        }
+
+    if sync_res.returncode == 0:
+        return {
+            "status": "synced",
+            "venv_dir": str(venv_dir),
+            "uv_bin": resolved_uv,
+            "uv_on_path": detected_on_path,
+            "warning": None,
+        }
+
+    combined = f"{sync_res.stdout}\n{sync_res.stderr}"
+    if WINDOWS_LOCK_ERROR_RE.search(combined) and (venv_dir / "pyvenv.cfg").is_file():
+        fb_cmd = [*sync_cmd, "--inexact", "--no-install-project"]
+        try:
+            fb_res = run_fn(fb_cmd, resolved_target, env, VENV_SYNC_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {
+                "status": "failed",
+                "venv_dir": str(venv_dir),
+                "uv_bin": resolved_uv,
+                "uv_on_path": detected_on_path,
+                "warning": (
+                    f"Windows file lock prevented replacing the running launcher, and fallback dependency sync "
+                    f"failed ({exc.__class__.__name__}). Close or disable Financial Planner in Antigravity and restart."
+                ),
+            }
+        if fb_res.returncode == 0:
+            return {
+                "status": "synced_deps_only",
+                "venv_dir": str(venv_dir),
+                "uv_bin": resolved_uv,
+                "uv_on_path": detected_on_path,
+                "warning": (
+                    "Third-party dependencies were synced into the runtime virtualenv, while the running MCP server "
+                    "held a lock on the launcher executable. Restart 'financial-planner_planner' in Antigravity to finish."
+                ),
+            }
+        raw_fb_err = (fb_res.stderr or "").strip() or (fb_res.stdout or "").strip()
+        fb_detail = _redact_command_output(raw_fb_err)[:300] or f"exit {fb_res.returncode}"
+        return {
+            "status": "failed",
+            "venv_dir": str(venv_dir),
+            "uv_bin": resolved_uv,
+            "uv_on_path": detected_on_path,
+            "warning": (
+                f"Windows file lock prevented replacing the running launcher, and fallback dependency sync "
+                f"failed ({fb_detail}). Close or disable Financial Planner in Antigravity and restart."
+            ),
+        }
+
+    raw_err = (sync_res.stderr or "").strip() or (sync_res.stdout or "").strip()
+    detail = _redact_command_output(raw_err)[:300] or f"exit {sync_res.returncode}"
+    mirror_hint = (
+        " If a corporate firewall blocks files.pythonhosted.org and requires your configured uv mirror, "
+        "re-run with `--use-system-uv-index`."
+        if not use_system_uv_index
+        else ""
+    )
+    return {
+        "status": "failed",
+        "venv_dir": str(venv_dir),
+        "uv_bin": resolved_uv,
+        "uv_on_path": detected_on_path,
+        "warning": (
+            f"Could not pre-warm `{venv_dir}` ({detail}). "
+            f"Plugin files were installed successfully, and Antigravity will retry syncing on startup.{mirror_hint}"
+        ),
+    }
+
+
 def install_from_release(
     *,
     target_dir: Path,
@@ -717,6 +987,10 @@ def install_from_release(
     force: bool = False,
     fetch_bytes: Callable[..., bytes] = default_fetch_bytes,
     plugins_json_path: Path | None = None,
+    data_dir: Path | None = None,
+    skip_venv_sync: bool = False,
+    use_system_uv_index: bool = False,
+    venv_runner: Callable[[Sequence[str], Path, dict[str, str], int], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Install or update Financial Planner from a SHA-256-verified GitHub Release."""
     release_data = fetch_release_metadata(version=version, fetch_bytes=fetch_bytes)
@@ -787,7 +1061,7 @@ def install_from_release(
         except OSError as exc:
             raise InstallError(f"Could not write installed plugin files safely: {exc.__class__.__name__}") from exc
 
-    return {
+    result: dict[str, Any] = {
         "status": "installed" if prev_ver is None else "updated",
         "previous_version": prev_ver,
         "installed_version": target_ver,
@@ -797,6 +1071,14 @@ def install_from_release(
         "sha256": actual_sha,
         "collision_warning": collision_warning,
     }
+    if data_dir is not None and not skip_venv_sync:
+        result["venv_sync"] = prewarm_plugin_venv(
+            target_dir,
+            data_dir,
+            use_system_uv_index=use_system_uv_index,
+            runner=venv_runner,
+        )
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -822,6 +1104,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Destination Antigravity plugin directory (default: ~/.gemini/config/plugins/financial-planner).",
     )
     parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=default_plugin_data_dir(),
+        help="Antigravity plugin data directory whose `venv/` runtime will be pre-warmed (default: ~/.gemini/antigravity/plugin_data/financial-planner).",
+    )
+    parser.add_argument(
+        "--skip-venv-sync",
+        action="store_true",
+        help="Skip pre-warming `${PLUGIN_DATA}/venv` with `uv sync --frozen --no-dev` after installing.",
+    )
+    parser.add_argument(
+        "--use-system-uv-index",
+        action="store_true",
+        help="Re-lock the installed plugin copy (outside git) against your configured uv.toml index for firewalled enterprise mirrors that block files.pythonhosted.org.",
+    )
+    parser.add_argument(
         "--check-only",
         action="store_true",
         help="Check installed version against latest GitHub Release without writing.",
@@ -838,10 +1136,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not shutil.which("uv"):
+    uv_bin, uv_on_path = find_uv_binary()
+    if not uv_bin:
         sys.stderr.write(
             "[WARN] `uv` was not found on PATH. Financial Planner requires `uv` to run its local Python MCP server.\n"
             "       Install uv from https://docs.astral.sh/uv/getting-started/installation/\n"
+        )
+    elif not uv_on_path:
+        uv_parent = str(Path(uv_bin).parent)
+        sys.stderr.write(
+            f"[WARN] Found `uv` at '{uv_bin}', but '{uv_parent}' is not on PATH.\n"
+            "       Add that directory to your shell/system PATH so Antigravity can launch the MCP server.\n"
         )
     if not shutil.which("python"):
         sys.stderr.write(
@@ -855,6 +1160,9 @@ def main(argv: list[str] | None = None) -> int:
             check_only=args.check_only,
             dry_run=args.dry_run,
             force=args.force,
+            data_dir=args.data_dir,
+            skip_venv_sync=args.skip_venv_sync,
+            use_system_uv_index=args.use_system_uv_index,
         )
     except InstallError as exc:
         sys.stderr.write(f"[ERROR] {exc}\n")
@@ -872,6 +1180,13 @@ def main(argv: list[str] | None = None) -> int:
             f"[OK] {verb} Financial Planner {res['tag']}{prev} into {res['target_dir']} "
             f"({res['file_count']} files, sha256={res['sha256'][:12]}...)"
         )
+        venv_sync = res.get("venv_sync")
+        if isinstance(venv_sync, dict):
+            vs_status = venv_sync.get("status")
+            if vs_status == "synced":
+                print(f"[OK] Pre-warmed runtime Python virtualenv at {venv_sync['venv_dir']}")
+            elif venv_sync.get("warning"):
+                print(f"[WARN] {venv_sync['warning']}")
         print(
             "Next step: Restart 'financial-planner_planner' in Antigravity MCP Servers settings "
             "(or reload Antigravity) to activate the new version."

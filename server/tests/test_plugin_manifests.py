@@ -99,10 +99,13 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() ->
     antigravity_server = _load(REPO_ROOT / "mcp_config.json")["mcpServers"]["planner"]
     antigravity_args = antigravity_server["args"]
     antigravity_env = antigravity_server["env"]
-    assert "--locked" in antigravity_args
+    # Runtime launchers MUST use `--frozen` (never `--locked`) so custom/corporate uv.toml indexes and offline runs work.
+    assert "--frozen" in antigravity_args
+    assert "--locked" not in antigravity_args
     assert antigravity_env["PYTHONUTF8"] == "1"
     assert antigravity_env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert antigravity_env["UV_COMPILE_BYTECODE"] == "1"
+    assert antigravity_env["UV_NO_PROGRESS"] == "1"
     assert antigravity_env["UV_PROJECT_ENVIRONMENT"] == "${PLUGIN_DATA}/venv"
 
     claude = _load(CLAUDE_DIR / "plugin.json")
@@ -110,12 +113,15 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() ->
     claude_args = claude_server["args"]
 
     assert claude_server["command"] == "uv"
+    assert "--frozen" in claude_args
+    assert "--locked" not in claude_args
     assert claude_args[:5] == [a.replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}") for a in antigravity_args[:5]]
     assert claude_args[5:] == ["--host-mode", "claude-code"]
     # ${CLAUDE_PLUGIN_DATA} is deleted on uninstall and --data-dir is omitted so default_data_dir() is used.
     assert "--data-dir" not in claude_args
     assert not any("CLAUDE_PLUGIN_DATA" in a for a in claude_args)
     assert claude_server["env"]["PYTHONUTF8"] == "1"
+    assert claude_server["env"]["UV_NO_PROGRESS"] == "1"
 
     guard_mod = _load_readonly_guard_module()
     assert f"plugin_{claude['name']}_planner" == guard_mod.CLAUDE_LOCAL_PLANNER_SERVER

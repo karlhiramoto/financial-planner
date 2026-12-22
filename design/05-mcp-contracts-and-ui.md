@@ -172,7 +172,7 @@
 - **Arguments:** `confirm: StrictBool = False`, `target_version: str | None = None`
 - **Output (`structuredContent`):**
   - Gated by `force_ask` in `hooks/readonly_guard.py`; requires `confirm=True` (returns a zero-network dry-check payload when `confirm=False`) and refuses while an active financial sync is running.
-  - In `release_managed` mode, downloads & SHA-256-verifies `financial-planner-vX.Y.Z-plugin.zip` against `SHA256SUMS.txt`, validates zip-slip/symlink/CSP integrity, and atomically updates `${PLUGIN_ROOT}` with rollback on failure; in `git_checkout` mode, requires clean `main`, runs `git pull --ff-only`, and refreshes `dashboard.html` via local Vite or SHA-256-verified release HTML; in `marketplace_readonly` mode, returns advisory status without writing. Never touches `${PLUGIN_DATA}/ledger.db`, `profile.yaml`, `imports/`, `backups/`, or OS Keyring.
+  - In `release_managed` mode, downloads & SHA-256-verifies `financial-planner-vX.Y.Z-plugin.zip` against `SHA256SUMS.txt`, validates zip-slip/symlink/CSP integrity, and atomically updates `${PLUGIN_ROOT}` with rollback on failure; in `git_checkout` mode, requires clean `main`, runs `git pull --ff-only`, and refreshes `dashboard.html` via local Vite or SHA-256-verified release HTML; in `marketplace_readonly` mode, returns advisory status without writing. After persisting `update_state.json` on updates, runs a best-effort `uv sync --frozen --no-dev --inexact --no-install-project` pre-warm against an already-initialized runtime venv (returning `venv_prewarmed` and optional `warnings`). Never touches `${PLUGIN_DATA}/ledger.db`, `profile.yaml`, `imports/`, `backups/`, or OS Keyring.
 
 #### `analyze_portfolio_performance`
 - **Phase:** 2
@@ -426,7 +426,7 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
 
 #### `app_install_plugin_update`
 - **Signature:** `app_install_plugin_update(target_version: str | None = None)`
-- **Behavior:** App-only counterpart to `update_plugin` (also listed in `LOCAL_FORCE_ASK_TOOLS` to protect against LLM invocation); invoked after two-step inline confirmation in `PluginUpdatesCard.tsx`, returning `{status, install_mode, previous_version, new_version, ui_updated, restart_required, message, plugin_update}`.
+- **Behavior:** App-only counterpart to `update_plugin` (also listed in `LOCAL_FORCE_ASK_TOOLS` to protect against LLM invocation); invoked after two-step inline confirmation in `PluginUpdatesCard.tsx`, returning `{status, install_mode, previous_version, new_version, ui_updated, venv_prewarmed, restart_required, message, warnings?, plugin_update}`.
 
 ## 3. MCP App Frontend Specification (`ui/`)
 

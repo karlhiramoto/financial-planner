@@ -38,10 +38,11 @@ def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
                 "mcpServers": {
                     "planner": {
                         "command": "uv",
-                        "args": ["--directory", "${PLUGIN_ROOT}/server", "run", "--locked", "financial-planner-mcp"],
+                        "args": ["--directory", "${PLUGIN_ROOT}/server", "run", "--frozen", "financial-planner-mcp"],
                         "env": {
                             "PYTHONUTF8": "1",
                             "PYTHONDONTWRITEBYTECODE": "1",
+                            "UV_NO_PROGRESS": "1",
                             "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv",
                         },
                     }
@@ -337,7 +338,7 @@ def test_rebuild_fetch_ui_verifies_sha256_and_writes_bundle(tmp_path: Path) -> N
 
 
 def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp_path: Path) -> None:
-    """Verify mcp_config.json's UV_PROJECT_ENVIRONMENT keeps PLUGIN_ROOT strictly read-only."""
+    """Verify mcp_config.json's `--frozen` + `UV_PROJECT_ENVIRONMENT` keep PLUGIN_ROOT read-only and survive hostile uv.toml."""
     uv_bin = shutil.which("uv")
     if not uv_bin:
         pytest.skip("uv executable not available on PATH")
@@ -351,6 +352,19 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
     )
     shutil.copyfile(REPO_ROOT / "server" / "pyproject.toml", server_dst / "pyproject.toml")
     shutil.copyfile(REPO_ROOT / "server" / "uv.lock", server_dst / "uv.lock")
+
+    # Hostile uv.toml simulating a corporate default index + strict exclude-newer/resolution overrides:
+    # `--locked` would unconditionally fail here, while `--frozen` must succeed cleanly offline.
+    hostile_uv_toml = tmp_path / "hostile_uv.toml"
+    hostile_uv_toml.write_text(
+        'exclude-newer = "2020-01-01T00:00:00Z"\n'
+        'resolution = "lowest-direct"\n'
+        "[[index]]\n"
+        'name = "unreachable_corp_mirror"\n'
+        'url = "http://127.0.0.1:1/simple/"\n'
+        "default = true\n",
+        encoding="utf-8",
+    )
 
     # Make plugin root read-only on POSIX (and files read-only on Windows)
     def _set_readonly(path: Path, readonly: bool) -> None:
@@ -373,9 +387,11 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
     _set_readonly(ro_plugin, True)
     try:
         env = dict(os.environ)
+        env.pop("VIRTUAL_ENV", None)
         env["PYTHONUTF8"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["UV_COMPILE_BYTECODE"] = "1"
+        env["UV_NO_PROGRESS"] = "1"
         env["UV_PROJECT_ENVIRONMENT"] = str(plugin_data_venv)
         res = subprocess.run(
             [
@@ -383,7 +399,7 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
                 "--directory",
                 str(server_dst),
                 "run",
-                "--locked",
+                "--frozen",
                 "--offline",
                 "financial-planner-mcp",
                 "--help",
@@ -404,6 +420,50 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
         assert "Financial Planner" in res.stdout
         assert not (server_dst / ".venv").exists()
         assert plugin_data_venv.is_dir()
+
+        # Verify warm launch under a hostile uv.toml succeeds offline with `--frozen` and fails with `--locked`.
+        env_hostile = dict(env)
+        env_hostile["UV_CONFIG_FILE"] = str(hostile_uv_toml)
+        res_hostile = subprocess.run(
+            [
+                uv_bin,
+                "--directory",
+                str(server_dst),
+                "run",
+                "--frozen",
+                "--offline",
+                "financial-planner-mcp",
+                "--help",
+            ],
+            env=env_hostile,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=60,
+        )
+        assert res_hostile.returncode == 0, f"--frozen failed under hostile uv.toml: {res_hostile.stderr}"
+        assert "Financial Planner" in res_hostile.stdout
+
+        res_locked = subprocess.run(
+            [
+                uv_bin,
+                "--directory",
+                str(server_dst),
+                "run",
+                "--locked",
+                "--offline",
+                "financial-planner-mcp",
+                "--help",
+            ],
+            env=env_hostile,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=60,
+        )
+        assert res_locked.returncode != 0, "Anti-tautology: --locked should reject hostile uv.toml overrides"
     finally:
         _set_readonly(ro_plugin, False)
 
@@ -553,3 +613,176 @@ def test_install_plugin_min_python_guard_and_py39_import_safety(
     captured = capsys.readouterr()
     assert rc == 1
     assert "Python 3.12+" in captured.err
+
+
+def test_install_plugin_prewarm_venv_windows_lock_corporate_index_and_tls_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify install_plugin.py pre-warms `${PLUGIN_DATA}/venv`, handles Windows locks, opt-in system index, and macOS TLS."""
+    installer = _load_script("scripts/install_plugin.py", "fp_install_prewarm_test")
+    target = tmp_path / "plugin"
+    (target / "server").mkdir(parents=True)
+    (target / "server" / "pyproject.toml").write_text('[project]\nname="financial-planner-mcp"\n', encoding="utf-8")
+    (target / "server" / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    data_dir = tmp_path / "plugin_data"
+
+    # 1. Happy path: resolves relative data_dir to absolute UV_PROJECT_ENVIRONMENT and strips inherited VIRTUAL_ENV
+    seen_cmds: list[list[str]] = []
+    seen_envs: list[dict[str, str]] = []
+    monkeypatch.setenv("VIRTUAL_ENV", "/unrelated/host/venv")
+    monkeypatch.chdir(tmp_path)
+
+    def ok_runner(cmd: Any, cwd: Path, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append([str(c) for c in cmd])
+        seen_envs.append(env)
+        assert timeout == installer.VENV_SYNC_TIMEOUT_SECONDS
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    res_ok = installer.prewarm_plugin_venv(
+        Path("plugin"),
+        Path("plugin_data"),
+        uv_bin="/opt/homebrew/bin/uv",
+        uv_on_path=True,
+        runner=ok_runner,
+    )
+    assert res_ok["status"] == "synced"
+    assert res_ok["warning"] is None
+    assert seen_cmds == [
+        ["/opt/homebrew/bin/uv", "--directory", str((target / "server").resolve()), "sync", "--frozen", "--no-dev"]
+    ]
+    assert seen_envs[0]["UV_PROJECT_ENVIRONMENT"] == str((data_dir / "venv").resolve())
+    assert Path(seen_envs[0]["UV_PROJECT_ENVIRONMENT"]).is_absolute()
+    assert "VIRTUAL_ENV" not in seen_envs[0]
+    assert seen_envs[0]["UV_NO_PROGRESS"] == "1"
+    assert seen_envs[0]["UV_COMPILE_BYTECODE"] == "1"
+
+    # 2. Windows locked `.exe` falls back to `--inexact --no-install-project`; fallback failure surfaces fallback detail
+    #    without the misleading corporate-firewall hint
+    (data_dir / "venv").mkdir(parents=True, exist_ok=True)
+    (data_dir / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    win_cmds: list[list[str]] = []
+
+    def win_lock_runner(cmd: Any, cwd: Path, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+        cmd_s = [str(c) for c in cmd]
+        win_cmds.append(cmd_s)
+        if "--no-install-project" not in cmd_s:
+            return subprocess.CompletedProcess(
+                cmd,
+                2,
+                stdout="",
+                stderr="error: failed to remove financial-planner-mcp.exe: being used by another process. (os error 32)",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    res_win = installer.prewarm_plugin_venv(target, data_dir, uv_bin="uv", uv_on_path=True, runner=win_lock_runner)
+    assert res_win["status"] == "synced_deps_only"
+    assert "Restart" in (res_win["warning"] or "")
+    assert len(win_cmds) == 2
+    assert "--inexact" in win_cmds[1] and "--no-install-project" in win_cmds[1]
+
+    def win_fb_fail_runner(cmd: Any, cwd: Path, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+        if "--no-install-project" not in [str(c) for c in cmd]:
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="os error 32")
+        return subprocess.CompletedProcess(cmd, 9, stdout="fallback disk full", stderr="  \n")
+
+    res_win_fail = installer.prewarm_plugin_venv(target, data_dir, uv_bin="uv", uv_on_path=True, runner=win_fb_fail_runner)
+    assert res_win_fail["status"] == "failed"
+    assert "fallback disk full" in (res_win_fail["warning"] or "")
+    assert "--use-system-uv-index" not in (res_win_fail["warning"] or "")
+
+    # 3. Network failure redacts email-as-username + uppercase scheme BEFORE 300-char truncation & suggests `--use-system-uv-index`
+    boundary_err = "x" * 285 + "HTTPS://alice@corp.example:supersecret@proxy.example/simple/pyyaml/?email=a@b"
+
+    def fail_runner(cmd: Any, cwd: Path, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 2, stdout=boundary_err, stderr=" \t\n")
+
+    res_fail = installer.prewarm_plugin_venv(target, data_dir, uv_bin="uv", uv_on_path=True, runner=fail_runner)
+    assert res_fail["status"] == "failed"
+    assert "supersecret" not in (res_fail["warning"] or "")
+    assert "HTTPS://***@" in (res_fail["warning"] or "")
+    assert "--use-system-uv-index" in (res_fail["warning"] or "")
+    assert installer._redact_command_output("https://host.example/?email=a@b") == "https://host.example/?email=a@b"
+
+    # 4. Explicit `--use-system-uv-index` runs `uv lock` then `uv sync --frozen --no-dev` outside git,
+    #    but refuses inside a git checkout WITHOUT invoking the runner.
+    idx_cmds: list[list[str]] = []
+
+    def idx_runner(cmd: Any, cwd: Path, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+        idx_cmds.append([str(c) for c in cmd])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    res_idx = installer.prewarm_plugin_venv(
+        target,
+        data_dir,
+        use_system_uv_index=True,
+        uv_bin="uv",
+        uv_on_path=True,
+        runner=idx_runner,
+    )
+    assert res_idx["status"] == "synced"
+    assert len(idx_cmds) == 2
+    assert idx_cmds[0][-1] == "lock"
+    assert "sync" in idx_cmds[1] and "--frozen" in idx_cmds[1]
+
+    (target / ".git").mkdir()
+    res_git_refused = installer.prewarm_plugin_venv(
+        target,
+        data_dir,
+        use_system_uv_index=True,
+        uv_bin="uv",
+        uv_on_path=True,
+        runner=idx_runner,
+    )
+    assert res_git_refused["status"] == "failed"
+    assert "git checkout" in (res_git_refused["warning"] or "")
+    assert len(idx_cmds) == 2
+
+    # 5. find_uv_binary falls back to standard locations when uv is not on PATH
+    fake_uv = tmp_path / "fallback_bin" / "uv"
+    fake_uv.parent.mkdir()
+    fake_uv.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(fake_uv, 0o700)
+    monkeypatch.setattr(installer.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(installer, "_uv_fallback_candidates", lambda: (fake_uv,))
+    found_path, on_path = installer.find_uv_binary()
+    assert found_path == str(fake_uv)
+    assert on_path is False
+
+    # 6. macOS Homebrew TLS fallback activates when cafile=None and capath only holds hidden `.keepme`,
+    #    but does NOT override a capath that contains real certificate files or an explicit SSL_CERT_FILE.
+    fake_ca = tmp_path / "cert.pem"
+    fake_ca.write_text("dummy", encoding="utf-8")
+    empty_capath = tmp_path / "empty_certs"
+    empty_capath.mkdir()
+    (empty_capath / ".keepme").write_text("", encoding="utf-8")
+    populated_capath = tmp_path / "populated_certs"
+    populated_capath.mkdir()
+    (populated_capath / "deadbeef.0").write_text("cert", encoding="utf-8")
+    seen_cafile: list[str] = []
+
+    class _FakeVerifyPaths:
+        def __init__(self, cafile: str | None, capath: str | None = None) -> None:
+            self.cafile = cafile
+            self.capath = capath
+
+    monkeypatch.setattr(installer.sys, "platform", "darwin")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(installer, "MACOS_SYSTEM_CA_BUNDLE", fake_ca)
+    monkeypatch.setattr(installer.ssl, "get_default_verify_paths", lambda: _FakeVerifyPaths(None, str(empty_capath)))
+    monkeypatch.setattr(
+        installer.ssl,
+        "create_default_context",
+        lambda *, cafile=None: (seen_cafile.append(str(cafile)) or "FAKE_CTX"),
+    )
+    assert installer._build_ssl_context() == "FAKE_CTX"
+    assert seen_cafile == [str(fake_ca)]
+
+    monkeypatch.setattr(installer.ssl, "get_default_verify_paths", lambda: _FakeVerifyPaths(None, str(populated_capath)))
+    assert installer._build_ssl_context() is None
+    monkeypatch.setattr(installer.ssl, "get_default_verify_paths", lambda: _FakeVerifyPaths("/etc/ssl/cert.pem", None))
+    assert installer._build_ssl_context() is None
+    monkeypatch.setattr(installer.ssl, "get_default_verify_paths", lambda: _FakeVerifyPaths(None, None))
+    monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
+    assert installer._build_ssl_context() is None

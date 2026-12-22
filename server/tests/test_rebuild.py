@@ -436,6 +436,7 @@ def test_parse_pyproject_scripts_reads_tomllib_console_scripts(tmp_path: Path) -
 
 def test_sync_python_server_windows_locked_launcher_fallback_and_strict_failures(tmp_path: Path) -> None:
     repo = _make_fake_repo(tmp_path)
+    (repo / "server" / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     scripts_dir = repo / "server" / ".venv" / "Scripts"
     scripts_dir.mkdir(parents=True)
     (scripts_dir / "financial-planner-mcp.exe").write_bytes(b"exe")
@@ -490,7 +491,22 @@ def test_sync_python_server_windows_locked_launcher_fallback_and_strict_failures
     warnings = rebuild.sync_python_server(repo, toolchain, include_dev=True, dry_run=False, runner=runner_ok)
     assert len(warnings) == 1
     assert "financial-planner-harness.exe" in warnings[0]
-    assert any("--inexact" in c and "--no-install-project" in c for c in calls_ok)
+    sync_calls = [c for c in calls_ok if "sync" in c]
+    assert len(sync_calls) == 2
+    assert all("--frozen" in c for c in sync_calls)
+    assert "--inexact" in sync_calls[1] and "--no-install-project" in sync_calls[1]
+
+    # Without server/uv.lock, sync_python_server omits `--frozen`
+    (repo / "server" / "uv.lock").unlink()
+    unlocked_calls: list[list[str]] = []
+
+    def unlocked_runner(cmd, cwd, env, capture, tee, stdin_text):
+        unlocked_calls.append([str(c) for c in cmd])
+        return rebuild.CommandResult(returncode=0)
+
+    rebuild.sync_python_server(repo, toolchain, include_dev=True, dry_run=False, runner=unlocked_runner)
+    assert len(unlocked_calls) == 1 and "--frozen" not in unlocked_calls[0]
+    (repo / "server" / "uv.lock").write_text("version = 1\n", encoding="utf-8")
 
     # 2. Fallback sync failure reports its distinct exit code
     runner_fb_fail, _ = make_runner(
@@ -1093,3 +1109,43 @@ def test_verify_server_smoke_exercises_real_readonly_guard_and_fails_if_hook_mis
 
     with pytest.raises(rebuild.RebuildError, match="SessionStart"):
         rebuild.verify_server_smoke(REPO_ROOT, toolchain, dry_run=False, runner=bad_session_runner)
+
+
+def test_build_release_ssl_context_falls_back_on_macos_when_cafile_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_ca = tmp_path / "cert.pem"
+    fake_ca.write_text("dummy", encoding="utf-8")
+    seen_cafile: list[str] = []
+
+    class _FakeVerifyPaths:
+        def __init__(self, cafile: str | None, capath: str | None = None) -> None:
+            self.cafile = cafile
+            self.capath = capath
+
+    empty_capath = tmp_path / "empty_certs"
+    empty_capath.mkdir()
+    (empty_capath / ".keepme").write_text("", encoding="utf-8")
+    populated_capath = tmp_path / "populated_certs"
+    populated_capath.mkdir()
+    (populated_capath / "deadbeef.0").write_text("cert", encoding="utf-8")
+
+    monkeypatch.setattr(rebuild.sys, "platform", "darwin")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(rebuild, "MACOS_SYSTEM_CA_BUNDLE", fake_ca)
+    monkeypatch.setattr(rebuild.ssl, "get_default_verify_paths", lambda: _FakeVerifyPaths(None, str(empty_capath)))
+    monkeypatch.setattr(
+        rebuild.ssl,
+        "create_default_context",
+        lambda *, cafile=None: (seen_cafile.append(str(cafile)) or "FAKE_CTX"),
+    )
+    assert rebuild._build_release_ssl_context() == "FAKE_CTX"
+    assert seen_cafile == [str(fake_ca)]
+
+    monkeypatch.setattr(rebuild.ssl, "get_default_verify_paths", lambda: _FakeVerifyPaths(None, str(populated_capath)))
+    assert rebuild._build_release_ssl_context() is None
+
+    monkeypatch.setattr(rebuild.sys, "platform", "linux")
+    assert rebuild._build_release_ssl_context() is None

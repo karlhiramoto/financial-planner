@@ -910,3 +910,138 @@ def test_existing_profile_with_auto_check_updates_false_is_preserved(tmp_path: P
     state = asyncio.run(mcp.call_tool("app_get_dashboard_state", {"tab": "overview", "filters": {}}))
     assert state.structured_content["plugin_update"]["auto_check_updates"] is False
     assert state.structured_content["plugin_update"]["should_auto_check"] is False
+
+
+def test_prewarm_runtime_venv_uses_frozen_no_install_project_and_handles_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Updater pre-warms existing venvs with `--frozen --no-dev --inexact --no-install-project` and never fails updates."""
+    plugin_root = tmp_path / "plugin"
+    (plugin_root / "server").mkdir(parents=True)
+    (plugin_root / "server" / "pyproject.toml").write_text('[project]\nname="financial-planner-mcp"\n', encoding="utf-8")
+    (plugin_root / "server" / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    data_dir = tmp_path / "plugin_data"
+    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+    monkeypatch.setattr(updater, "_find_uv_binary", lambda: "/opt/homebrew/bin/uv")
+
+    # 1. No existing pyvenv.cfg -> silent no-op (never creates a stray venv)
+    ran: list[list[str]] = []
+
+    def tracking_runner(cmd: Any, cwd: Path) -> subprocess.CompletedProcess[str]:
+        ran.append([str(c) for c in cmd])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    ok_noop, warn_noop = updater._prewarm_runtime_venv(
+        plugin_root,
+        data_dir,
+        install_mode="release_managed",
+        runner=tracking_runner,
+    )
+    assert ok_noop is False
+    assert warn_noop is None
+    assert ran == []
+
+    # 2. Existing release_managed venv -> pre-warms with `--frozen --no-dev --inexact --no-install-project`
+    (data_dir / "venv").mkdir(parents=True)
+    (data_dir / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    ok_sync, warn_sync = updater._prewarm_runtime_venv(
+        plugin_root,
+        data_dir,
+        install_mode="release_managed",
+        runner=tracking_runner,
+    )
+    assert ok_sync is True
+    assert warn_sync is None
+    assert ran == [
+        [
+            "/opt/homebrew/bin/uv",
+            "--directory",
+            str(plugin_root / "server"),
+            "sync",
+            "--frozen",
+            "--no-dev",
+            "--inexact",
+            "--no-install-project",
+        ]
+    ]
+
+    # 3. git_checkout resolves server/.venv, UV_PROJECT_ENVIRONMENT overrides it, and `${PLUGIN_DATA}` placeholder is ignored
+    (plugin_root / "server" / ".venv").mkdir(parents=True)
+    (plugin_root / "server" / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    assert updater._resolve_existing_runtime_venv(
+        plugin_root, data_dir, install_mode="git_checkout"
+    ) == (plugin_root / "server" / ".venv").resolve()
+
+    custom_venv = tmp_path / "custom_env"
+    custom_venv.mkdir()
+    (custom_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(custom_venv))
+    assert updater._resolve_existing_runtime_venv(
+        plugin_root, data_dir, install_mode="git_checkout"
+    ) == custom_venv.resolve()
+
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "${PLUGIN_DATA}/venv")
+    assert updater._resolve_existing_runtime_venv(
+        plugin_root, data_dir, install_mode="release_managed"
+    ) == (data_dir / "venv").resolve()
+    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+
+    # 4. Non-zero sync redacts email-as-username, uppercase scheme, and secret straddling the 300-char boundary BEFORE truncation,
+    #    falls back to stdout when stderr is whitespace-only, and preserves query-string `@` parameters.
+    boundary_msg = "x" * 285 + "HTTPS://alice@corp.example:topsecret@mirror.example/pyyaml.whl?contact=a@b"
+
+    def failing_runner(cmd: Any, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, stdout=boundary_msg, stderr="   \n")
+
+    ok_fail, warn_fail = updater._prewarm_runtime_venv(
+        plugin_root,
+        data_dir,
+        install_mode="release_managed",
+        runner=failing_runner,
+    )
+    assert ok_fail is False
+    assert warn_fail is not None
+    assert "topsecret" not in warn_fail
+    assert "HTTPS://***@" in warn_fail
+    assert updater._redact_git_output("https://mirror.example/simple?email=a@b") == "https://mirror.example/simple?email=a@b"
+
+    # 5. Missing `uv` and runner timeout/OSError degrade cleanly into non-fatal warnings
+    monkeypatch.setattr(updater, "_find_uv_binary", lambda: None)
+    ok_missing, warn_missing = updater._prewarm_runtime_venv(
+        plugin_root, data_dir, install_mode="release_managed", runner=tracking_runner
+    )
+    assert ok_missing is False and warn_missing is not None and "`uv`" in warn_missing
+
+    monkeypatch.setattr(updater, "_find_uv_binary", lambda: "/opt/homebrew/bin/uv")
+
+    def raising_runner(cmd: Any, cwd: Path) -> subprocess.CompletedProcess[str]:
+        raise updater.PluginUpdateError("Update command 'uv' timed out after 180 seconds.")
+
+    ok_to, warn_to = updater._prewarm_runtime_venv(
+        plugin_root, data_dir, install_mode="release_managed", runner=raising_runner
+    )
+    assert ok_to is False and warn_to is not None and "timed out" in warn_to
+
+    # 6. Default runner uses distinct VENV_PREWARM_TIMEOUT_SECONDS, sets UV_PROJECT_ENVIRONMENT/UV_NO_PROGRESS, and strips VIRTUAL_ENV
+    seen_env: dict[str, str] = {}
+    monkeypatch.setattr(updater, "VENV_PREWARM_TIMEOUT_SECONDS", 245)
+    monkeypatch.setenv("VIRTUAL_ENV", "/unrelated/active/venv")
+
+    def fake_subproc_run(cmd: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_env.update(kw["env"])
+        assert kw["timeout"] == 245
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(updater.subprocess, "run", fake_subproc_run)
+    ok_default, warn_default = updater._prewarm_runtime_venv(
+        plugin_root,
+        data_dir,
+        install_mode="release_managed",
+        runner=updater._default_command_runner,
+    )
+    assert ok_default is True
+    assert warn_default is None
+    assert seen_env["UV_PROJECT_ENVIRONMENT"] == str((data_dir / "venv").resolve())
+    assert seen_env["UV_NO_PROGRESS"] == "1"
+    assert "VIRTUAL_ENV" not in seen_env

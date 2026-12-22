@@ -3114,3 +3114,53 @@ async def test_post_write_price_unblock_lifecycle_demo_scoping_and_recommit_regr
     assert any("demo mode offline fallback" in w for w in demo_rec["price_resolution"]["warnings"])
 
 
+def test_mcp_server_cli_exits_zero_on_sigterm(tmp_path: Path) -> None:
+    """POSIX SIGTERM during stdio MCP execution must exit 0 instead of 143 so hosts reload cleanly."""
+    import select
+    import signal
+    import subprocess
+    import sys
+
+    if not hasattr(signal, "SIGTERM") or sys.platform == "win32":
+        pytest.skip("POSIX SIGTERM clean-exit test only applies on Unix")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "financial_planner.main", "--data-dir", str(tmp_path / "sigterm_data")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        # Send MCP initialize over stdio so we verify SIGTERM after FastMCP's event loop is actively serving.
+        init_req = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "sigterm-test", "version": "1.0"},
+                },
+            }
+        )
+        proc.stdin.write((init_req + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stdout], [], [], 15.0)
+        assert ready, "Timed out waiting for MCP initialize response over stdio"
+        response_line = proc.stdout.readline().decode("utf-8", errors="replace")
+        assert '"result"' in response_line, f"Expected MCP initialize response, got: {response_line!r}"
+
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10)
+        assert rc == 0, f"Expected exit code 0 on SIGTERM (not 143), got {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
