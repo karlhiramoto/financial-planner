@@ -148,6 +148,104 @@ def test_build_release_bundle_and_roundtrip_install(tmp_path: Path) -> None:
     assert (install_target / "server/src/financial_planner/ui_dist/dashboard.html").is_file()
 
 
+def test_build_release_bundle_packages_readme_screenshots_and_rejects_broken_asset_refs(tmp_path: Path) -> None:
+    """Release zip must package README-referenced PNG screenshots under assets/screenshots/ and reject broken/unsafe assets."""
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_assets")
+    mini_repo = tmp_path / "repo_assets"
+    _make_mini_repo(mini_repo, version="0.2.0")
+    (mini_repo / "README.md").write_text(
+        "# Financial Planner\n"
+        '<img src="./assets/logo.svg" />\n'
+        '<img SRC="./assets/screenshots/overview.png#gh-dark-mode-only" />\n'
+        '![Analyst](assets/screenshots/analyst.png?raw=true "Analyst tab")\n'
+        "[Tax screenshot](./assets/screenshots/tax.png)\n",
+        encoding="utf-8",
+    )
+
+    # 1. Missing README-referenced screenshots (HTML + fragment, Markdown + query + title, Markdown link) fail loudly
+    with pytest.raises(bundler.ReleaseBundleError, match="missing from release bundle") as exc_missing:
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_missing", expect_tag="v0.2.0")
+    for expected_missing in (
+        "assets/screenshots/overview.png",
+        "assets/screenshots/analyst.png",
+        "assets/screenshots/tax.png",
+    ):
+        assert expected_missing in str(exc_missing.value)
+
+    # 2. Providing valid PNGs under assets/screenshots/ succeeds and packages them inside the zip
+    ss_dir = mini_repo / "assets" / "screenshots"
+    ss_dir.mkdir(parents=True, exist_ok=True)
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    for fname in ("overview.png", "analyst.png", "tax.png"):
+        (ss_dir / fname).write_bytes(png_bytes)
+    res = bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_ok", expect_tag="v0.2.0")
+    with zipfile.ZipFile(res.zip_path, "r") as zf:
+        names = set(zf.namelist())
+        for fname in ("overview.png", "analyst.png", "tax.png"):
+            assert f"assets/screenshots/{fname}" in names
+            assert zf.read(f"assets/screenshots/{fname}") == png_bytes
+
+    # 3. Disguised text file named `*.png` (missing PNG magic header) is rejected so secrets cannot bypass zero-leak scan
+    fake_png = ss_dir / "fake.png"
+    fake_png.write_text("not actually a png", encoding="utf-8")
+    with pytest.raises(bundler.ReleaseBundleError, match="PNG signature"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_fake_png", expect_tag="v0.2.0")
+    fake_png.unlink()
+
+    # 4. Non-PNG file & forbidden filenames under assets/screenshots/ are rejected
+    bad_ext = ss_dir / "notes.txt"
+    bad_ext.write_text("bad", encoding="utf-8")
+    with pytest.raises(bundler.ReleaseBundleError, match="Unexpected file extension"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_bad_ext", expect_tag="v0.2.0")
+    bad_ext.unlink()
+
+    ds_store = ss_dir / ".DS_Store"
+    ds_store.write_bytes(b"junk")
+    with pytest.raises(bundler.ReleaseBundleError, match="Forbidden private/local file"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_ds", expect_tag="v0.2.0")
+    ds_store.unlink()
+
+    # 5. Symlinked PNG inside assets/screenshots/ is rejected (on platforms supporting symlinks)
+    outside_png = tmp_path / "outside.png"
+    outside_png.write_bytes(png_bytes)
+    symlink_png = ss_dir / "escape.png"
+    try:
+        symlink_png.symlink_to(outside_png)
+    except OSError:
+        symlink_png = None
+    if symlink_png is not None:
+        try:
+            with pytest.raises(bundler.ReleaseBundleError, match="symlink"):
+                bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_sym", expect_tag="v0.2.0")
+        finally:
+            symlink_png.unlink()
+
+    # 6. PNG under server/src/ is still strictly forbidden
+    stray_png = mini_repo / "server" / "src" / "financial_planner" / "stray.png"
+    stray_png.write_bytes(png_bytes)
+    with pytest.raises(bundler.ReleaseBundleError, match="Unexpected file extension"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_stray_png", expect_tag="v0.2.0")
+    stray_png.unlink()
+
+    # 7. Real repository README.md local asset references all exist on disk AND are covered by release packaging rules
+    real_readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    real_refs = sorted(
+        {
+            m.group(2) or m.group(3)
+            for m in bundler.README_LOCAL_ASSET_RE.finditer(real_readme)
+            if (m.group(2) or m.group(3))
+        }
+    )
+    assert "assets/logo.svg" in real_refs
+    assert "assets/screenshots/overview.png" in real_refs
+    allowed_asset_prefixes = tuple(f"{tree}/" for tree, _ in bundler.INCLUDED_OPTIONAL_ASSET_TREES)
+    for rel in real_refs:
+        assert (REPO_ROOT / rel).is_file(), f"README asset missing in repo: {rel}"
+        assert rel in bundler.INCLUDED_STATIC_FILES or rel.startswith(allowed_asset_prefixes), (
+            f"README asset '{rel}' is not covered by INCLUDED_STATIC_FILES or INCLUDED_OPTIONAL_ASSET_TREES"
+        )
+
+
 def test_build_release_bundle_rejects_version_drift_csp_forbidden_ext_and_leaks(tmp_path: Path) -> None:
     bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_neg")
     mini_repo = tmp_path / "repo"

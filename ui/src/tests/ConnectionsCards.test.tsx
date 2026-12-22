@@ -398,7 +398,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
           },
         };
       }
-      if (name === 'app_update_ingested_documents_status') {
+      if (name === 'app_update_ingested_doc_status') {
         const action = args?.action;
         doc2Status = action === 'ignore' ? 'ignored' : 'needs_review';
         return {
@@ -445,11 +445,11 @@ describe('Recent Ingested Documents & Provenance card', () => {
     });
     expect(sendMessage).toHaveBeenCalledWith(expect.stringContaining('document #2'));
 
-    // Dismissing calls app_update_ingested_documents_status and refreshes parent
+    // Dismissing calls app_update_ingested_doc_status and refreshes parent
     await act(async () => {
       fireEvent.click(within(card).getByRole('button', { name: 'Dismiss synthetic_broker_export.csv' }));
     });
-    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_documents_status', {
+    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_doc_status', {
       document_ids: [2],
       action: 'ignore',
     });
@@ -465,7 +465,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
     await act(async () => {
       fireEvent.click(restoreBtn);
     });
-    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_documents_status', {
+    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_doc_status', {
       document_ids: [2],
       action: 'restore',
     });
@@ -524,7 +524,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
           },
         };
       }
-      if (name === 'app_update_ingested_documents_status') {
+      if (name === 'app_update_ingested_doc_status') {
         hasPage2Item = false;
         return {
           structuredContent: {

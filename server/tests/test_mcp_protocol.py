@@ -1968,7 +1968,7 @@ async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_ca
 
 async def test_investment_category_app_tools_and_allocation_targets_hardening(tmp_path: Path) -> None:
     mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
-    assert main_mod.SERVER_API_VERSION == 16
+    assert main_mod.SERVER_API_VERSION == 17
 
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
@@ -2034,7 +2034,7 @@ async def test_investment_category_app_tools_and_allocation_targets_hardening(tm
     # 1. app_get_dashboard_state on accounts & allocation includes ticker_categories and available_categories
     for tab_name in ("accounts", "allocation"):
         st = (await mcp.call_tool("app_get_dashboard_state", {"tab": tab_name})).structured_content
-        assert st["server_api_version"] == 16
+        assert st["server_api_version"] == 17
         assert st["ticker_categories"] == []
         assert "Tech" in st["available_categories"]
         dash = (await mcp.call_tool("open_financial_dashboard", {"tab": tab_name})).structured_content

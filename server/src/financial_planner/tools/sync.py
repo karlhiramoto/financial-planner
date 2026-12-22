@@ -741,8 +741,8 @@ def register(ctx: ToolContext) -> None:
             "preview_truncated": preview_truncated,
         }
 
-    @_app_tool("app_update_ingested_documents_status")
-    def app_update_ingested_documents_status(
+    @_app_tool("app_update_ingested_doc_status")
+    def app_update_ingested_doc_status(
         document_ids: list[StrictInt],
         action: Literal["ignore", "restore"],
     ) -> dict[str, Any]:
