@@ -5,7 +5,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { App } from '../App';
+import { App, EXPECTED_SERVER_API_VERSION } from '../App';
 import { ConnectionsTab } from '../components/ConnectionsTab';
 import { formatInstitutionAuthLabel, getInstitutionAuthSortRank } from '../components/institutionTableSort';
 import { getInstitutionLinkingGuide } from '../components/institutionGuides';
@@ -374,7 +374,7 @@ describe('OS Keyring locked / unavailable UI diagnostics', () => {
             throw new Error('MCP server busy');
           }
           return {
-            server_api_version: 16,
+            server_api_version: EXPECTED_SERVER_API_VERSION,
             data_mode: 'live',
             connections: unlockedConns,
           };

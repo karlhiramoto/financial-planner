@@ -160,7 +160,7 @@ LOCAL_SAFE_TOOLS = {
     "app_upsert_balance_checkpoint",
     "app_list_ingested_documents",
     "app_get_ingested_document_preview",
-    "app_update_ingested_documents_status",
+    "app_update_ingested_doc_status",
     "app_check_plugin_updates",
 }
 

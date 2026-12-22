@@ -36,6 +36,18 @@ if _SERVER_SRC not in sys.path:
     sys.path.insert(0, _SERVER_SRC)
 
 from financial_planner._release_common import (  # noqa: E402
+    MAX_DOWNLOAD_BYTES as MAX_DOWNLOAD_BYTES,
+)
+from financial_planner._release_common import (  # noqa: E402
+    MAX_ZIP_FILES as MAX_ZIP_FILES,
+)
+from financial_planner._release_common import (  # noqa: E402
+    MAX_ZIP_SINGLE_FILE_BYTES as MAX_ZIP_SINGLE_FILE_BYTES,
+)
+from financial_planner._release_common import (  # noqa: E402
+    MAX_ZIP_TOTAL_BYTES as MAX_ZIP_TOTAL_BYTES,
+)
+from financial_planner._release_common import (  # noqa: E402
     SEMVER_RE as SEMVER_RE,
 )
 from financial_planner._release_common import (  # noqa: E402
@@ -46,6 +58,9 @@ from financial_planner._release_common import (  # noqa: E402
 )
 from financial_planner._release_common import (  # noqa: E402, F401
     CspHtmlInspector as _CspHtmlInspector,
+)
+from financial_planner._release_common import (  # noqa: E402
+    safe_zip_member_path as _safe_zip_member_path,
 )
 from financial_planner._release_common import (  # noqa: E402
     verify_dashboard_html_bytes as _verify_dashboard_html_bytes,
@@ -79,6 +94,19 @@ INCLUDED_STATIC_FILES: tuple[str, ...] = (
 INCLUDED_TREES: tuple[str, ...] = (
     "skills",
     "server/src/financial_planner",
+)
+
+# Strictly allowlisted binary media asset trees packaged alongside README.md (so Antigravity's
+# Plugins Manager view renders README screenshots offline without `failed to stat` errors).
+INCLUDED_OPTIONAL_ASSET_TREES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("assets/screenshots", frozenset({".png"})),
+)
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+README_LOCAL_ASSET_RE = re.compile(
+    r"""(?:src|href)\s*=\s*(["'])(?:\./)?(assets/[^"'#?]+)(?:[#?][^"']*)?\1"""
+    r"""|!?\[[^\]]*\]\(\s*(?:\./)?(assets/[^)#?\s]+)(?:[#?][^)\s]*)?(?:\s+[^)]*)?\)""",
+    re.IGNORECASE,
 )
 
 # Explicit extension allowlist for files inside INCLUDED_TREES (prevents accidental packaging
@@ -252,26 +280,41 @@ def _detect_git_commit(repo_root: Path) -> str:
     return "unknown"
 
 
+def _assert_no_symlink_in_rel_path(repo_root: Path, rel: str) -> Path:
+    """Resolve `repo_root / rel`, rejecting any symlink along intermediate parent segments or the leaf."""
+    resolved_root = repo_root.resolve()
+    cur = resolved_root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ReleaseBundleError(f"Refusing to package symlink path: {rel}")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ReleaseBundleError(f"Path escapes repository root: {rel}") from exc
+    return resolved
+
+
 def _collect_release_files(repo_root: Path) -> list[tuple[str, Path]]:
     """Collect and validate strictly allowlisted release files as sorted (arcname, path) pairs."""
+    resolved_root = repo_root.resolve()
     collected: dict[str, Path] = {}
 
     for rel in (*INCLUDED_ROOT_FILES, *INCLUDED_STATIC_FILES):
-        src = repo_root / rel
-        if src.is_symlink():
-            raise ReleaseBundleError(f"Refusing to package symlink: {rel}")
+        src = _assert_no_symlink_in_rel_path(resolved_root, rel)
         if not src.is_file():
             raise ReleaseBundleError(f"Required release file missing: {rel}")
         collected[rel] = src
 
     for tree_rel in INCLUDED_TREES:
-        tree_root = repo_root / tree_rel
-        if tree_root.is_symlink() or not tree_root.is_dir():
+        tree_root = _assert_no_symlink_in_rel_path(resolved_root, tree_rel)
+        if not tree_root.is_dir():
             raise ReleaseBundleError(f"Required release directory missing or symlinked: {tree_rel}")
         for item in sorted(tree_root.rglob("*")):
             if item.is_symlink():
                 raise ReleaseBundleError(f"Refusing to package symlink inside release tree: {item}")
-            rel_parts = item.relative_to(repo_root).parts
+            rel_parts = item.relative_to(resolved_root).parts
             if any(part in EXCLUDED_DIR_NAMES for part in rel_parts):
                 continue
             if not item.is_file():
@@ -280,10 +323,86 @@ def _collect_release_files(repo_root: Path) -> list[tuple[str, Path]]:
                 raise ReleaseBundleError(f"Forbidden private/local file found in release tree: {item}")
             if item.suffix.lower() not in ALLOWED_TREE_EXTENSIONS:
                 raise ReleaseBundleError(
-                    f"Unexpected file extension '{item.suffix}' found in release tree: {item.relative_to(repo_root).as_posix()}"
+                    f"Unexpected file extension '{item.suffix}' found in release tree: {item.relative_to(resolved_root).as_posix()}"
                 )
-            arcname = item.relative_to(repo_root).as_posix()
+            resolved_item = item.resolve()
+            try:
+                resolved_item.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ReleaseBundleError(f"Release file escapes repository root: {item}") from exc
+            arcname = item.relative_to(resolved_root).as_posix()
             collected[arcname] = item
+
+    for tree_rel, allowed_exts in INCLUDED_OPTIONAL_ASSET_TREES:
+        tree_root = _assert_no_symlink_in_rel_path(resolved_root, tree_rel)
+        if not tree_root.exists():
+            continue
+        if not tree_root.is_dir():
+            raise ReleaseBundleError(f"Expected asset directory at '{tree_rel}', found non-directory.")
+        for item in sorted(tree_root.rglob("*")):
+            if item.is_symlink():
+                raise ReleaseBundleError(f"Refusing to package symlink inside release asset tree: {item}")
+            rel_parts = item.relative_to(resolved_root).parts
+            if any(part in EXCLUDED_DIR_NAMES for part in rel_parts):
+                continue
+            if not item.is_file():
+                continue
+            if item.name in FORBIDDEN_FILENAMES or item.name.startswith(".env."):
+                raise ReleaseBundleError(f"Forbidden private/local file found in release asset tree: {item}")
+            if item.suffix.lower() not in allowed_exts:
+                raise ReleaseBundleError(
+                    f"Unexpected file extension '{item.suffix}' found in release asset tree: "
+                    f"{item.relative_to(resolved_root).as_posix()}"
+                )
+            resolved_item = item.resolve()
+            try:
+                resolved_item.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ReleaseBundleError(f"Release asset escapes repository root: {item}") from exc
+            if item.suffix.lower() == ".png":
+                with item.open("rb") as fh:
+                    header = fh.read(len(PNG_SIGNATURE))
+                if header != PNG_SIGNATURE:
+                    raise ReleaseBundleError(
+                        f"Asset '{item.relative_to(resolved_root).as_posix()}' does not have a valid PNG signature."
+                    )
+            arcname = item.relative_to(resolved_root).as_posix()
+            collected[arcname] = item
+
+    # Ensure every local `./assets/...` or `assets/...` path referenced in README.md is packaged in the release zip.
+    readme_text = (resolved_root / "README.md").read_text(encoding="utf-8")
+    referenced_assets = sorted(
+        {m.group(2) or m.group(3) for m in README_LOCAL_ASSET_RE.finditer(readme_text) if (m.group(2) or m.group(3))}
+    )
+    missing_assets = [rel for rel in referenced_assets if rel not in collected]
+    if missing_assets:
+        raise ReleaseBundleError(
+            f"README.md references local asset(s) missing from release bundle: {', '.join(missing_assets)}"
+        )
+
+    # Enforce installer/updater zip safety caps upfront so `--verify-only` catches budget regressions before publish.
+    if len(collected) + 1 > MAX_ZIP_FILES:
+        raise ReleaseBundleError(
+            f"Release bundle has {len(collected) + 1} files, exceeding installer limit ({MAX_ZIP_FILES})."
+        )
+    seen_ci: set[str] = {"release_metadata.json"}
+    total_bytes = 0
+    for arcname, src in sorted(collected.items()):
+        _safe_zip_member_path(arcname, error_cls=ReleaseBundleError)
+        ci_key = arcname.casefold()
+        if ci_key in seen_ci:
+            raise ReleaseBundleError(f"Case-colliding release bundle path is forbidden: {arcname!r}")
+        seen_ci.add(ci_key)
+        fsize = src.stat().st_size
+        if fsize > MAX_ZIP_SINGLE_FILE_BYTES:
+            raise ReleaseBundleError(
+                f"Release file '{arcname}' ({fsize} bytes) exceeds installer single-file cap ({MAX_ZIP_SINGLE_FILE_BYTES})."
+            )
+        total_bytes += fsize
+    if total_bytes > MAX_ZIP_TOTAL_BYTES - 65536:
+        raise ReleaseBundleError(
+            f"Release bundle uncompressed size ({total_bytes} bytes) exceeds installer safety cap ({MAX_ZIP_TOTAL_BYTES})."
+        )
 
     # Ensure every SKILL.md stays under Antigravity's 24 KB body limit.
     for arcname, src in collected.items():
@@ -294,10 +413,10 @@ def _collect_release_files(repo_root: Path) -> list[tuple[str, Path]]:
                     f"Skill '{arcname}' is {size} bytes, exceeding Antigravity's 24,000-byte loader cap."
                 )
 
-    # Zero-leak scan on every packaged file except the compiled dashboard.html (verified by CSP check).
+    # Zero-leak scan on every packaged text file (skip compiled dashboard.html, verified by CSP check, and validated PNGs).
     ui_rel_posix = UI_BUNDLE_REL.as_posix()
     for arcname, src in collected.items():
-        if arcname == ui_rel_posix:
+        if arcname == ui_rel_posix or src.suffix.lower() == ".png":
             continue
         content = src.read_text(encoding="utf-8", errors="ignore")
         for label, pattern in ZERO_LEAK_PATTERNS:
@@ -393,6 +512,11 @@ def build_release_bundle(
             meta_info.compress_type = zipfile.ZIP_DEFLATED
             meta_info.external_attr = (0o100000 | 0o644) << 16
             zf.writestr(meta_info, metadata_bytes)
+        zip_size = tmp_zip.stat().st_size
+        if zip_size > MAX_DOWNLOAD_BYTES:
+            raise ReleaseBundleError(
+                f"Release zip size ({zip_size} bytes) exceeds installer download cap ({MAX_DOWNLOAD_BYTES})."
+            )
         tmp_zip.replace(zip_path)
     finally:
         if tmp_zip.exists():
