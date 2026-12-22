@@ -212,7 +212,7 @@ python install_plugin.py
 Remove-Item install_plugin.py
 ```
 
-*(Every published GitHub Release also lists `install_plugin.py` in `SHA256SUMS.txt`. On macOS/Linux, ensure `python` — not just `python3` — is on `PATH` for Antigravity's `PreToolUse` safety hook, e.g., `python-is-python3` on Debian/Ubuntu or a `python -> python3` symlink on macOS.)*
+*(Every published GitHub Release also lists `install_plugin.py` in `SHA256SUMS.txt`. The installer automatically pre-warms `${PLUGIN_DATA}/venv` with `uv sync --frozen --no-dev` so first Antigravity startup connects cleanly without download timeouts; behind a strict corporate firewall that blocks `files.pythonhosted.org` and requires a configured `uv.toml` mirror, pass `--use-system-uv-index`. Ensure `uv` is on your system `PATH` — e.g. `/opt/homebrew/bin` or `~/.local/bin` — and on macOS/Linux ensure `python` is also on `PATH` for Antigravity's `PreToolUse` safety hook, e.g., `python-is-python3` on Debian/Ubuntu or a `python -> python3` symlink on macOS.)*
 
 **After installing:** reload/restart Google Antigravity (or toggle the plugin on under **Customizations → Plugins**), then open **Financial Planner** from the side-pane `+` menu or left sidebar and click **Load Isolated Demo Data** to explore. Future updates are **one click** in **Connections → Plugin Version & Updates** (with automatic 24h GitHub Releases checks in Live Mode that can be toggled off anytime; server startup and Demo Mode stay zero-network).
 
@@ -265,7 +265,7 @@ python3 rebuild.py --check-only             # Read-only check of toolchains, bui
 Manual equivalent commands:
 
 ```bash
-cd server && uv sync --locked --extra dev
+cd server && uv sync --frozen --extra dev
 cd ../ui && npm ci && npm run build
 ```
 
@@ -277,7 +277,7 @@ Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and `git` (no Nod
 
 ```bash
 git clone https://github.com/karlhiramoto/financial-planner.git
-uv --directory ./financial-planner/server sync --locked
+uv --directory ./financial-planner/server sync --frozen
 claude plugin marketplace add ./financial-planner
 claude plugin install financial-planner@financial-planner
 

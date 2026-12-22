@@ -38,6 +38,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -674,10 +675,14 @@ def sync_python_server(
     dry_run: bool,
     runner: CommandRunner = default_command_runner,
 ) -> list[str]:
-    """Sync Python server dependencies via `uv sync`, handling Windows locked MCP launcher gracefully."""
+    """Sync Python server dependencies via `uv sync --frozen`, handling Windows locked MCP launcher gracefully."""
     uv_path = _require_tool_path(toolchain.uv_path, "uv")
     server_dir = repo_root / "server"
-    cmd = [uv_path, "sync", "--directory", str(server_dir)]
+    cmd = [uv_path, "sync"]
+    if (server_dir / "uv.lock").is_file():
+        # Trust the committed lockfile as-is so custom/corporate uv.toml indexes never rewrite server/uv.lock.
+        cmd.append("--frozen")
+    cmd.extend(["--directory", str(server_dir)])
     if include_dev:
         cmd.extend(["--extra", "dev"])
 
@@ -1664,6 +1669,35 @@ def _validate_release_url(url: str) -> str:
     return cleaned
 
 
+MACOS_SYSTEM_CA_BUNDLE = Path("/etc/ssl/cert.pem")
+
+
+def _capath_has_certs(capath: str | None) -> bool:
+    if not capath:
+        return False
+    p = Path(capath)
+    if not p.is_dir():
+        return False
+    try:
+        return any(entry.is_file() and not entry.name.startswith(".") for entry in p.iterdir())
+    except OSError:
+        return False
+
+
+def _build_release_ssl_context() -> ssl.SSLContext | None:
+    """Fall back to macOS's system CA bundle when Homebrew/custom Python has no usable default certs."""
+    if sys.platform != "darwin":
+        return None
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return None
+    verify_paths = ssl.get_default_verify_paths()
+    if verify_paths.cafile or _capath_has_certs(verify_paths.capath):
+        return None
+    if MACOS_SYSTEM_CA_BUNDLE.is_file():
+        return ssl.create_default_context(cafile=str(MACOS_SYSTEM_CA_BUNDLE))
+    return None
+
+
 def _download_release_bytes(url: str, *, max_bytes: int) -> bytes:
     safe_url = _validate_release_url(url)
     req = urllib.request.Request(  # noqa: S310  # scheme & host strictly pinned by _validate_release_url
@@ -1671,8 +1705,12 @@ def _download_release_bytes(url: str, *, max_bytes: int) -> bytes:
         headers={"User-Agent": "financial-planner-rebuild/1.0"},
         method="GET",
     )
-    opener = urllib.request.build_opener(_PinnedReleaseRedirectHandler())
     try:
+        handlers: list[urllib.request.BaseHandler] = [_PinnedReleaseRedirectHandler()]
+        ssl_ctx = _build_release_ssl_context()
+        if ssl_ctx is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=20) as resp:  # noqa: S310
             chunks: list[bytes] = []
             total = 0
@@ -1690,7 +1728,7 @@ def _download_release_bytes(url: str, *, max_bytes: int) -> bytes:
             f"Could not download '{safe_url}' (HTTP {exc.code}). "
             "If this version has not been published to GitHub Releases yet, build locally with Node.js 22+."
         ) from exc
-    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, OSError) as exc:
         raise RebuildError(f"Network error downloading '{safe_url}': {exc}") from exc
 
 

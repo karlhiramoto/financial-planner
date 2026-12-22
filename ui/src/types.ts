@@ -704,9 +704,11 @@ export interface PluginUpdateInstallResult {
   sha256?: string;
   ui_updated: boolean;
   ui_method?: string;
+  venv_prewarmed?: boolean;
   restart_required: boolean;
   release_url?: string | null;
   message: string;
+  warnings?: string[];
   plugin_update?: PluginUpdateStatus;
 }
 

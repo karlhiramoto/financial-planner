@@ -18,13 +18,14 @@
         "--directory",
         "${CLAUDE_PLUGIN_ROOT}/server",
         "run",
-        "--locked",
+        "--frozen",
         "financial-planner-mcp",
         "--host-mode",
         "claude-code"
       ],
       "env": {
-        "PYTHONUTF8": "1"
+        "PYTHONUTF8": "1",
+        "UV_NO_PROGRESS": "1"
       }
     }
   },
