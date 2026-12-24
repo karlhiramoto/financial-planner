@@ -271,9 +271,12 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
         if keyring_status["available"] and (
             bool(getattr(target_secrets, "is_locked", False))
             or bool(getattr(target_secrets, "has_corrupt_vault", False))
+            or bool(getattr(target_secrets, "is_legacy_paused", False))
         ):
-            read_secrets, keyring_status = non_blocking_read_view(target_secrets)
-            payload["keyring_status"] = keyring_status
+            refreshed_secrets, refreshed_status = non_blocking_read_view(target_secrets)
+            if not refreshed_status["available"]:
+                read_secrets, keyring_status = refreshed_secrets, refreshed_status
+                payload["keyring_status"] = keyring_status
         if include_ui_config:
             gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
             checklist = build_credential_setup_checklist(
@@ -288,8 +291,11 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
         if keyring_status["available"] and (
             bool(getattr(target_secrets, "is_locked", False))
             or bool(getattr(target_secrets, "has_corrupt_vault", False))
+            or bool(getattr(target_secrets, "is_legacy_paused", False))
         ):
-            payload["keyring_status"] = get_secret_store_status(target_secrets)
+            refreshed_status = get_secret_store_status(target_secrets)
+            if not refreshed_status["available"]:
+                payload["keyring_status"] = refreshed_status
         return payload
 
     return _build_connections_payload

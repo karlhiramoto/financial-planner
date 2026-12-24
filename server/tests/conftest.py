@@ -14,13 +14,14 @@ import pytest
 from fastmcp import FastMCP
 from keyring.errors import PasswordDeleteError
 
+from financial_planner import secrets as secrets_mod
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.main import AppRuntime, create_server
 from financial_planner.secrets import MemorySecretStore
 
 
 @pytest.fixture(autouse=True)
-def _isolate_os_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_os_keyring(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Prevent any test from accidentally reading, mutating, or prompting the host OS Keyring."""
     ephemeral: dict[tuple[str, str], str] = {}
 
@@ -37,6 +38,8 @@ def _isolate_os_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
             del ephemeral[(service_name, username)]
 
     backend = _EphemeralTestKeyring()
+    state_dir = tmp_path / "keyring_state"
+    monkeypatch.setattr(secrets_mod, "_default_keyring_state_dir", lambda: state_dir)
     monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
     monkeypatch.setattr(keyring, "get_password", backend.get_password)
     monkeypatch.setattr(keyring, "set_password", backend.set_password)
