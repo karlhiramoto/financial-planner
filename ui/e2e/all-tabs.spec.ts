@@ -1,11 +1,9 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures';
 import type { FrameLocator, Locator, Page } from '@playwright/test';
 import type { TabId } from '../src/types';
 import {
-  StrictGuardHandle,
   assertRechartsRendered,
   assertTabHealthy,
-  attachStrictGuards,
   mountDashboard,
   resetHarness,
   setVpnCountry,
@@ -96,17 +94,6 @@ async function shotElementInterior(
   expect(height).toBeGreaterThan(10);
   return page.screenshot({ clip: { x, y, width, height }, animations: 'disabled' });
 }
-
-let guards: StrictGuardHandle;
-
-test.beforeEach(async ({ page, request }) => {
-  await resetHarness(request, { mode: 'demo', seed_extras: false, ip_country: 'US' });
-  guards = await attachStrictGuards(page);
-});
-
-test.afterEach(() => {
-  guards.assertClean();
-});
 
 test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
   test('1. Bootstrap handshake works identically in Push and Pull launch modes', async ({ page }) => {

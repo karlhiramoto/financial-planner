@@ -1,12 +1,15 @@
+import os from 'node:os';
 import { defineConfig, devices } from '@playwright/test';
 
-const HARNESS_URL = 'http://127.0.0.1:8765';
+const DEFAULT_LOCAL_WORKERS = Math.min(4, Math.max(2, Math.floor(os.cpus().length / 2)));
+const WORKERS = process.env.FP_HARNESS_URL?.trim() ? 1 : process.env.CI ? 2 : DEFAULT_LOCAL_WORKERS;
 
 export default defineConfig({
   testDir: './e2e',
   outputDir: './test-results',
-  fullyParallel: false,
-  workers: 1,
+  globalSetup: './e2e/global-setup.ts',
+  fullyParallel: true,
+  workers: WORKERS,
   retries: process.env.CI ? 1 : 0,
   timeout: 60_000,
   expect: {
@@ -14,7 +17,6 @@ export default defineConfig({
   },
   reporter: [['list'], ['html', { outputFolder: 'playwright-report', open: 'never' }]],
   use: {
-    baseURL: HARNESS_URL,
     viewport: { width: 1280, height: 900 },
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
@@ -28,10 +30,4 @@ export default defineConfig({
       },
     },
   ],
-  webServer: {
-    command: 'uv run --directory ../server financial-planner-harness --host 127.0.0.1 --port 8765 --no-open',
-    url: `${HARNESS_URL}/api/harness/health`,
-    reuseExistingServer: !process.env.CI,
-    timeout: 60_000,
-  },
 });

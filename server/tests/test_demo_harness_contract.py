@@ -1123,6 +1123,7 @@ async def test_harness_asgi_health_shell_csp_and_503_guard(
     # 1. Force missing UI bundle via missing path override -> 503 when allow_fallback=False
     missing_html = tmp_path / "nonexistent_dashboard.html"
     monkeypatch.delenv("FINANCIAL_PLANNER_UI_HTML", raising=False)
+    monkeypatch.delenv("FP_HARNESS_INSTANCE_ID", raising=False)
     monkeypatch.setattr("financial_planner.main.UI_DIST_HTML", missing_html)
 
     app_strict, state_strict = create_harness_app(allow_fallback=False)
@@ -1134,8 +1135,30 @@ async def test_harness_asgi_health_shell_csp_and_503_guard(
             assert health["status"] == "ok"
             assert health["data_mode"] == "demo"
             assert health["ui_built"] is False
+            assert "instance_id" not in health
+
             assert health["ui_bytes"] > 0
             assert health["tools_count"] >= 25
+
+            monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "worker-test-123")
+            health_with_id = (await client.get("/api/harness/health")).json()
+            assert health_with_id["instance_id"] == "worker-test-123"
+
+            monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "  worker-test-123\n")
+            health_trimmed_id = (await client.get("/api/harness/health")).json()
+            assert health_trimmed_id["instance_id"] == "worker-test-123"
+
+            monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "a" * 128)
+            health_max_len_id = (await client.get("/api/harness/health")).json()
+            assert health_max_len_id["instance_id"] == "a" * 128
+
+            monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "bad value with spaces!")
+            health_invalid_id = (await client.get("/api/harness/health")).json()
+            assert "instance_id" not in health_invalid_id
+
+            monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "a" * 129)
+            health_too_long = (await client.get("/api/harness/health")).json()
+            assert "instance_id" not in health_too_long
 
             dash_503 = await client.get("/app/dashboard.html")
             assert dash_503.status_code == 503

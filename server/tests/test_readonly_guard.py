@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -13,16 +15,39 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GUARD_SCRIPT = REPO_ROOT / "hooks" / "readonly_guard.py"
 
 
-def run_guard(payload: dict | str) -> dict:
-    stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
+def _load_guard_module() -> Any:
+    spec = importlib.util.spec_from_file_location("readonly_guard_under_test", GUARD_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_GUARD_MOD = _load_guard_module()
+
+
+def _encode_guard_stdin(payload: dict[str, Any] | str | bytes) -> bytes:
+    if isinstance(payload, bytes):
+        return payload
+    if isinstance(payload, str):
+        return payload.encode("utf-8")
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def run_guard(payload: dict[str, Any] | str | bytes) -> dict[str, Any]:
+    out_bytes = _GUARD_MOD.process_stdin_bytes(_encode_guard_stdin(payload), fmt="antigravity")
+    return json.loads(out_bytes.decode("utf-8"))
+
+
+def run_guard_cli(payload: dict[str, Any] | str | bytes) -> dict[str, Any]:
     proc = subprocess.run(
         [sys.executable, str(GUARD_SCRIPT)],
-        input=stdin_text,
+        input=_encode_guard_stdin(payload),
         capture_output=True,
-        text=True,
         check=True,
     )
-    return json.loads(proc.stdout)
+    assert proc.stderr == b""
+    return json.loads(proc.stdout.decode("utf-8"))
 
 
 @pytest.mark.parametrize(
@@ -411,11 +436,43 @@ def test_handles_utf8_non_ascii_payload_on_windows() -> None:
             "args": {"Replacement": "Total: €1,000,000 → +14.5% • Símbolo"},
         },
     }
-    proc = subprocess.run(
-        [sys.executable, str(GUARD_SCRIPT)],
-        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        capture_output=True,
-        check=True,
-    )
-    res = json.loads(proc.stdout.decode("utf-8"))
+    res = run_guard_cli(payload)
     assert res["decision"] == "allow"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_decision"),
+    [
+        (
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "mcp_financial_planner_get_net_worth_summary", "args": {"currency": "USD"}},
+            },
+            "allow",
+        ),
+        (
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "mcp_ibkr_place_order", "args": {}},
+            },
+            "deny",
+        ),
+        (
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gdrive mutate trash FILE_ID"}},
+            },
+            "force_ask",
+        ),
+        ("{not-valid-json", "force_ask"),
+        (b'{"toolCall":{"name":"edit_file","args":{"Replacement":"ok \xff"}}}', "allow"),
+    ],
+)
+def test_antigravity_cli_subprocess_smoke(payload: dict[str, Any] | str | bytes, expected_decision: str) -> None:
+    res = run_guard_cli(payload)
+    assert res["decision"] == expected_decision
+
+
+def test_process_stdin_bytes_rejects_unknown_format() -> None:
+    with pytest.raises(ValueError, match="Unsupported hook format"):
+        _GUARD_MOD.process_stdin_bytes(b"{}", fmt="cursor")

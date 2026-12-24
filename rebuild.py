@@ -1612,7 +1612,7 @@ def run_e2e_tests(
     npm_path = _require_tool_path(toolchain.npm_path, "npm")
     ui_dir = repo_root / "ui"
     # Invoke local playwright directly (--no prevents npm registry downloads) since rebuild.py already built the bundle.
-    # Pass UV_NO_SYNC=1 so playwright.config.ts's harness webServer reuses the freshly synced venv
+    # Pass UV_NO_SYNC=1 so ui/e2e/global-setup.ts and ui/e2e/fixtures.ts reuse the freshly synced venv
     # without hitting Windows .exe locks when Antigravity is open.
     cmd = [npm_path, "exec", "--no", "--", "playwright", "test"]
     if dry_run:
