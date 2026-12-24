@@ -335,8 +335,16 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
           },
         );
 
+        // Fixture teardown never runs if the worker exits while waitForHealth is pending (e.g. Ctrl-C),
+        // and the detached group does not receive the terminal's SIGINT, so signal it on exit.
+        const killOnExit = () => signalPosixProcess(child, 'SIGTERM');
+        if (isPosix) {
+          process.once('exit', killOnExit);
+        }
+
         const closePromise = new Promise<void>((resolve) => {
           child.once('close', () => {
+            process.removeListener('exit', killOnExit);
             logs = appendBounded(logs, stdoutDecoder.end() + stderrDecoder.end());
             resolve();
           });
@@ -383,7 +391,8 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
 
       throw lastErr instanceof Error ? lastErr : new Error('Failed to start isolated harness server.');
     },
-    { scope: 'worker' },
+    // Outlast HEALTH_TIMEOUT_MS so waitForHealth can report captured harness logs before Playwright gives up.
+    { scope: 'worker', timeout: HEALTH_TIMEOUT_MS + 30_000 },
   ],
 
   baseURL: async ({ harnessUrl }, use) => {
