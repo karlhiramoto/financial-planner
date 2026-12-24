@@ -198,7 +198,7 @@ def test_app_document_review_tools_and_validation(tmp_path: Path) -> None:
 
     updated = _call(
         mcp,
-        "app_update_ingested_documents_status",
+        "app_update_ingested_doc_status",
         {"document_ids": [ids["review_2"]], "action": "ignore"},
     )
     assert updated["updated_count"] == 1

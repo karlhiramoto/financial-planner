@@ -111,7 +111,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 16;
+export const EXPECTED_SERVER_API_VERSION = 17;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',
@@ -153,7 +153,7 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_upsert_balance_checkpoint',
   'app_list_ingested_documents',
   'app_get_ingested_document_preview',
-  'app_update_ingested_documents_status',
+  'app_update_ingested_doc_status',
   'app_check_plugin_updates',
   'app_install_plugin_update',
 ];

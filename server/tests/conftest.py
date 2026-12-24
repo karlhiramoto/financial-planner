@@ -24,20 +24,23 @@ def _isolate_os_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent any test from accidentally reading, mutating, or prompting the host OS Keyring."""
     ephemeral: dict[tuple[str, str], str] = {}
 
-    def _get(service_name: str, username: str) -> str | None:
-        return ephemeral.get((service_name, username))
+    class _EphemeralTestKeyring:
+        def get_password(self, service_name: str, username: str) -> str | None:
+            return ephemeral.get((service_name, username))
 
-    def _set(service_name: str, username: str, password: str) -> None:
-        ephemeral[(service_name, username)] = password
+        def set_password(self, service_name: str, username: str, password: str) -> None:
+            ephemeral[(service_name, username)] = password
 
-    def _delete(service_name: str, username: str) -> None:
-        if (service_name, username) not in ephemeral:
-            raise PasswordDeleteError("Not found")
-        del ephemeral[(service_name, username)]
+        def delete_password(self, service_name: str, username: str) -> None:
+            if (service_name, username) not in ephemeral:
+                raise PasswordDeleteError("Not found")
+            del ephemeral[(service_name, username)]
 
-    monkeypatch.setattr(keyring, "get_password", _get)
-    monkeypatch.setattr(keyring, "set_password", _set)
-    monkeypatch.setattr(keyring, "delete_password", _delete)
+    backend = _EphemeralTestKeyring()
+    monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
+    monkeypatch.setattr(keyring, "get_password", backend.get_password)
+    monkeypatch.setattr(keyring, "set_password", backend.set_password)
+    monkeypatch.setattr(keyring, "delete_password", backend.delete_password)
 
 
 @pytest.fixture

@@ -58,6 +58,19 @@ export function buildEnableBankingGuide(base: GuideBase): InstitutionLinkingGuid
       { code: 'enable_banking' },
       ' in OS Keyring.',
     ];
+  } else if (ctx.keyringUnavailableState) {
+    sharedSetupStep = [
+      'Your OS Keyring is currently ',
+      { strong: ctx.keyringUnavailableState === 'locked' ? 'locked' : 'unavailable' },
+      ' — saved shared Enable Banking credentials (',
+      { code: 'enable_banking:app_id' },
+      ' / ',
+      { code: 'enable_banking:private_key_pem' },
+      ') cannot be verified right now. ',
+      ctx.keyringUnavailableState === 'locked'
+        ? 'Unlock your system keyring and click Re-check Keyring before repeating one-time app setup.'
+        : 'Start or configure your OS keyring service and click Re-check Keyring before repeating one-time app setup.',
+    ];
   } else {
     sharedSetupStep = [
       'One-time app setup: Create a free Restricted Production app in ',

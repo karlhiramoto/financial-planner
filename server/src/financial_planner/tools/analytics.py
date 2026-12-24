@@ -27,6 +27,7 @@ from ..engines.tax_planner import (
     simulate_tax_plan as compute_tax_plan_simulation,
 )
 from ..profile import resolve_expected_ip_countries
+from ..secrets import format_keyring_unavailable_message, get_secret_store_status
 from ..tool_args import parse_non_negative_float as _parse_non_negative_float
 from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from ..util.currency import (
@@ -117,18 +118,32 @@ def register(ctx: ToolContext) -> None:
                 if not ibkr_insts:
                     extra_warnings.append("No enabled ibkr_flex institution configured for historical backfill.")
                 else:
+                    ibkr_conn = orch.connectors.get("ibkr_flex")
+                    if not isinstance(ibkr_conn, IbkrFlexConnector):
+                        ibkr_conn = IbkrFlexConnector(runtime.secrets)
+
+                    kr_status = get_secret_store_status(ibkr_conn.secrets)
+                    if not kr_status["available"]:
+                        kr_msg = format_keyring_unavailable_message(
+                            kr_status,
+                            action="run IBKR Flex historical backfill",
+                        )
+                        extra_warnings.append(kr_msg)
+                        for inst in ibkr_insts:
+                            ibkr_backfill_res.append(
+                                {"institution_id": inst["id"], "status": "error", "error": kr_msg}
+                            )
+                        ibkr_insts = []
+
                     detected_country: str | None = None
                     needs_ip = (
-                        pinned_profile.ip_preflight_enabled
+                        bool(ibkr_insts)
+                        and pinned_profile.ip_preflight_enabled
                         and not skip_vpn_check
                         and any(bool(i.get("require_vpn_match")) for i in ibkr_insts)
                     )
                     if needs_ip:
                         detected_country = await orch.ip_checker.detect_country()
-
-                    ibkr_conn = orch.connectors.get("ibkr_flex")
-                    if not isinstance(ibkr_conn, IbkrFlexConnector):
-                        ibkr_conn = IbkrFlexConnector(runtime.secrets)
 
                     for inst in ibkr_insts:
                         if pinned_profile.ip_preflight_enabled and not skip_vpn_check and inst.get("require_vpn_match"):

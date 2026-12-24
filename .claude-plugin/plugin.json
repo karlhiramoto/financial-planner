@@ -1,7 +1,7 @@
 {
   "name": "financial-planner",
   "displayName": "Financial Planner",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "description": "Strictly read-only personal wealth planner: VPN-safe broker, EU PSD2/XS2A & US bank sync, linked Google Drive statements, portfolio benchmarks, tax-loss harvesting, real estate, and retirement drawdown.",
   "author": {
     "name": "Karl Hiramoto",
@@ -18,13 +18,14 @@
         "--directory",
         "${CLAUDE_PLUGIN_ROOT}/server",
         "run",
-        "--locked",
+        "--frozen",
         "financial-planner-mcp",
         "--host-mode",
         "claude-code"
       ],
       "env": {
-        "PYTHONUTF8": "1"
+        "PYTHONUTF8": "1",
+        "UV_NO_PROGRESS": "1"
       }
     }
   },

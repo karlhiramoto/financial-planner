@@ -360,7 +360,7 @@ export function IngestedDocumentsCard({
     setCardNotice(null);
     const startResetSeq = resetSeqRef.current;
     try {
-      const raw = await bridge.callServerTool('app_update_ingested_documents_status', {
+      const raw = await bridge.callServerTool('app_update_ingested_doc_status', {
         document_ids: docIds,
         action,
       });

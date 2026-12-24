@@ -372,6 +372,7 @@ def _assert_tab_payload_contract(
                 "backups_dir",
                 "current_schema_version",
                 "ip_preflight_enabled",
+                "keyring_status",
                 "country_groups",
                 "institutions",
                 "institutions_by_country",
@@ -383,6 +384,13 @@ def _assert_tab_payload_contract(
             "connections",
         )
         assert conns["data_mode"] == "demo"
+        _assert_keys(
+            conns["keyring_status"],
+            {"available", "state", "backend", "reason", "unlock_hint"},
+            "connections.keyring_status",
+        )
+        assert conns["keyring_status"]["available"] is True
+        assert conns["keyring_status"]["state"] == "in_memory"
         _assert_keys(
             conns["plugin_update"],
             {

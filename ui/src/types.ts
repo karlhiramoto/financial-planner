@@ -632,6 +632,7 @@ export interface BackupInspectionReport {
   has_encrypted_credentials: boolean;
   encrypted_credentials_count: number;
   encrypted_credential_keys: string[];
+  keyring_status?: KeyringStatus;
   summary: Record<string, number>;
   connections_preview: {
     institutions: Array<{
@@ -668,6 +669,7 @@ export interface BackupImportResult {
   credentials_imported: number;
   credentials_skipped_existing: number;
   encrypted_credentials_skipped: boolean;
+  keyring_status?: KeyringStatus;
   credential_setup_checklist: CredentialChecklistItem[];
   credential_setup_summary: CredentialChecklistSummary;
   warnings: string[];
@@ -702,10 +704,22 @@ export interface PluginUpdateInstallResult {
   sha256?: string;
   ui_updated: boolean;
   ui_method?: string;
+  venv_prewarmed?: boolean;
   restart_required: boolean;
   release_url?: string | null;
   message: string;
+  warnings?: string[];
   plugin_update?: PluginUpdateStatus;
+}
+
+export type KeyringState = 'unlocked' | 'locked' | 'unavailable' | 'in_memory';
+
+export interface KeyringStatus {
+  available: boolean;
+  state: KeyringState;
+  backend: string;
+  reason: string | null;
+  unlock_hint: string | null;
 }
 
 export interface ConnectionsPayload {
@@ -714,8 +728,7 @@ export interface ConnectionsPayload {
   backups_dir?: string;
   current_schema_version?: number;
   ip_preflight_enabled: boolean;
-  keyring_locked?: boolean;
-  keyring_lock_message?: string | null;
+  keyring_status?: KeyringStatus;
   plugin_update?: PluginUpdateStatus | null;
   country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
   institutions: InstitutionItem[];

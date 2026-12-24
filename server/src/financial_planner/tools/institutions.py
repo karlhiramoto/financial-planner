@@ -9,12 +9,13 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
-from keyring.errors import PasswordDeleteError
+from keyring.errors import InitError, KeyringLocked, NoKeyringError, PasswordDeleteError
 from pydantic import StrictBool
 
 from ..connector_config import (
     ALLOWED_CONFIG_KEYS_BY_CONNECTOR,
     ALLOWED_CONNECTOR_TYPES,
+    CREDENTIAL_FREE_CONNECTOR_TYPES,
     RESERVED_SHARED_CREDENTIAL_SLUGS,
     SLUG_RE,
 )
@@ -48,6 +49,7 @@ from ..constants import (
 )
 from ..db.enums import AccountType, TaxBucket
 from ..engines.accounts import _mask_external_id, compute_accounts_overview
+from ..secrets import format_keyring_unavailable_message, get_secret_store_status
 from ..engines.net_worth import compute_net_worth_summary
 from ..engines.net_worth_history import maybe_refresh_reconstructed_history
 from ..iso_countries import is_valid_iso_country_code
@@ -448,35 +450,69 @@ def register(ctx: ToolContext) -> None:
                     "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
                 )
 
-        # M7: Clear per-institution session_id BEFORE committing DB deletion so re-creating the slug
-        # never silently inherits an old session (and track honestly whether session cleanup succeeded).
+        # M7: Clear per-institution session_id (and requested credentials) BEFORE committing DB
+        # deletion so re-creating the slug never silently inherits an old session or token.
+        # Refuse deletion when the OS Keyring is locked/unavailable or cleanup fails for any
+        # institution that may hold keyring secrets (or when delete_credentials=True).
+        connector_type = str(existing.get("connector_type") or "")
+        may_have_keyring_secrets = (
+            delete_credentials
+            or connector_type not in CREDENTIAL_FREE_CONNECTOR_TYPES
+            or clean_id in RESERVED_SHARED_CREDENTIAL_SLUGS
+        )
         warnings: list[str] = []
-        session_cleared = True
-        try:
-            runtime.secrets.delete_secret(clean_id, "session_id")
-        except PasswordDeleteError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            session_cleared = False
-            warnings.append(f"Could not delete keyring entry '{clean_id}:session_id': {type(exc).__name__}")
+        session_cleared = False
+        credentials_deleted = False
+        if may_have_keyring_secrets:
+            kr_status = get_secret_store_status(runtime.secrets)
+            if not kr_status["available"]:
+                raise ValueError(
+                    format_keyring_unavailable_message(
+                        kr_status,
+                        action=f"delete institution '{clean_id}' without orphaning stored credentials",
+                    )
+                )
+            try:
+                runtime.secrets.delete_secret(clean_id, "session_id")
+            except PasswordDeleteError:
+                pass
+            except (KeyringLocked, InitError, NoKeyringError) as exc:
+                raise ValueError(
+                    f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                    f"'{clean_id}:session_id': {exc}"
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(
+                    f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                    f"'{clean_id}:session_id' ({type(exc).__name__})."
+                ) from exc
+            session_cleared = True
+
+            if delete_credentials:
+                for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
+                    if field_name == "session_id":
+                        continue
+                    try:
+                        runtime.secrets.delete_secret(clean_id, field_name)
+                    except PasswordDeleteError:
+                        pass
+                    except (KeyringLocked, InitError, NoKeyringError) as exc:
+                        raise ValueError(
+                            f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                            f"'{clean_id}:{field_name}': {exc}"
+                        ) from exc
+                    except Exception as exc:  # noqa: BLE001
+                        raise ValueError(
+                            f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                            f"'{clean_id}:{field_name}' ({type(exc).__name__})."
+                        ) from exc
+                credentials_deleted = True
 
         deleted, deleted_accounts = runtime.repo.delete_institution(clean_id)
         runtime.clear_pending_eb_auth(clean_id)
         runtime.clear_pending_rh_auth(clean_id)
         runtime.clear_pending_plaid_auth(clean_id)
 
-        if deleted and delete_credentials:
-            for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
-                if field_name == "session_id":
-                    continue
-                try:
-                    runtime.secrets.delete_secret(clean_id, field_name)
-                except PasswordDeleteError:
-                    pass
-                except Exception as exc:  # noqa: BLE001
-                    warnings.append(
-                        f"Could not delete keyring entry '{clean_id}:{field_name}': {type(exc).__name__}"
-                    )
         if deleted and deleted_accounts > 0:
             compute_net_worth_summary(runtime.repo, persist_snapshot=True)
             maybe_refresh_reconstructed_history(runtime.repo)
@@ -485,7 +521,7 @@ def register(ctx: ToolContext) -> None:
             "institution_id": clean_id,
             "deleted_accounts": deleted_accounts,
             "session_cleared": bool(deleted and session_cleared),
-            "credentials_deleted": bool(deleted and delete_credentials and not warnings),
+            "credentials_deleted": bool(deleted and credentials_deleted),
             "custom_fields_not_enumerated": bool(deleted and delete_credentials),
             "warnings": warnings,
         }

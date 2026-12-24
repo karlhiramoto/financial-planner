@@ -95,43 +95,6 @@ function documentsCard(): HTMLElement {
 }
 
 describe('Linked Google Drive Statement Folders card', () => {
-  it('renders an OS Keyring lock warning alert when keyring_locked is true and hides it when false', () => {
-    const { rerender } = render(
-      <ConnectionsTab
-        connections={makeConnections({
-          keyring_locked: true,
-          keyring_lock_message: 'OS Keyring access was denied or locked; retry after granting Always Allow.',
-        })}
-        bridge={makeBridge()}
-        canSync={true}
-        syncPending={false}
-        syncingCountry={null}
-        onSyncCountry={vi.fn(async () => {})}
-        onRefresh={vi.fn(async () => {})}
-        onLoadDemo={vi.fn(async () => {})}
-        onSwitchToLive={vi.fn(async () => {})}
-      />,
-    );
-    const alert = screen.getByRole('alert');
-    expect(alert.textContent).toContain('OS Keyring Locked / Access Denied');
-    expect(alert.textContent).toContain('retry after granting Always Allow');
-
-    rerender(
-      <ConnectionsTab
-        connections={makeConnections({ keyring_locked: false, keyring_lock_message: null })}
-        bridge={makeBridge()}
-        canSync={true}
-        syncPending={false}
-        syncingCountry={null}
-        onSyncCountry={vi.fn(async () => {})}
-        onRefresh={vi.fn(async () => {})}
-        onLoadDemo={vi.fn(async () => {})}
-        onSwitchToLive={vi.fn(async () => {})}
-      />,
-    );
-    expect(screen.queryByText(/OS Keyring Locked \/ Access Denied/i)).toBeNull();
-  });
-
   it('shows the private-storage empty state and no table when no folders are linked', () => {
     renderTab(makeConnections());
     const card = driveCard();
@@ -435,7 +398,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
           },
         };
       }
-      if (name === 'app_update_ingested_documents_status') {
+      if (name === 'app_update_ingested_doc_status') {
         const action = args?.action;
         doc2Status = action === 'ignore' ? 'ignored' : 'needs_review';
         return {
@@ -482,11 +445,11 @@ describe('Recent Ingested Documents & Provenance card', () => {
     });
     expect(sendMessage).toHaveBeenCalledWith(expect.stringContaining('document #2'));
 
-    // Dismissing calls app_update_ingested_documents_status and refreshes parent
+    // Dismissing calls app_update_ingested_doc_status and refreshes parent
     await act(async () => {
       fireEvent.click(within(card).getByRole('button', { name: 'Dismiss synthetic_broker_export.csv' }));
     });
-    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_documents_status', {
+    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_doc_status', {
       document_ids: [2],
       action: 'ignore',
     });
@@ -502,7 +465,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
     await act(async () => {
       fireEvent.click(restoreBtn);
     });
-    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_documents_status', {
+    expect(callServerTool).toHaveBeenCalledWith('app_update_ingested_doc_status', {
       document_ids: [2],
       action: 'restore',
     });
@@ -561,7 +524,7 @@ describe('Recent Ingested Documents & Provenance card', () => {
           },
         };
       }
-      if (name === 'app_update_ingested_documents_status') {
+      if (name === 'app_update_ingested_doc_status') {
         hasPage2Item = false;
         return {
           structuredContent: {

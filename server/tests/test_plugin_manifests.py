@@ -99,10 +99,13 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() ->
     antigravity_server = _load(REPO_ROOT / "mcp_config.json")["mcpServers"]["planner"]
     antigravity_args = antigravity_server["args"]
     antigravity_env = antigravity_server["env"]
-    assert "--locked" in antigravity_args
+    # Runtime launchers MUST use `--frozen` (never `--locked`) so custom/corporate uv.toml indexes and offline runs work.
+    assert "--frozen" in antigravity_args
+    assert "--locked" not in antigravity_args
     assert antigravity_env["PYTHONUTF8"] == "1"
     assert antigravity_env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert antigravity_env["UV_COMPILE_BYTECODE"] == "1"
+    assert antigravity_env["UV_NO_PROGRESS"] == "1"
     assert antigravity_env["UV_PROJECT_ENVIRONMENT"] == "${PLUGIN_DATA}/venv"
 
     claude = _load(CLAUDE_DIR / "plugin.json")
@@ -110,12 +113,15 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() ->
     claude_args = claude_server["args"]
 
     assert claude_server["command"] == "uv"
+    assert "--frozen" in claude_args
+    assert "--locked" not in claude_args
     assert claude_args[:5] == [a.replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}") for a in antigravity_args[:5]]
     assert claude_args[5:] == ["--host-mode", "claude-code"]
     # ${CLAUDE_PLUGIN_DATA} is deleted on uninstall and --data-dir is omitted so default_data_dir() is used.
     assert "--data-dir" not in claude_args
     assert not any("CLAUDE_PLUGIN_DATA" in a for a in claude_args)
     assert claude_server["env"]["PYTHONUTF8"] == "1"
+    assert claude_server["env"]["UV_NO_PROGRESS"] == "1"
 
     guard_mod = _load_readonly_guard_module()
     assert f"plugin_{claude['name']}_planner" == guard_mod.CLAUDE_LOCAL_PLANNER_SERVER
@@ -250,3 +256,33 @@ def test_antigravity_layout_is_untouched_by_claude_files() -> None:
     antigravity_hooks = _load(REPO_ROOT / "hooks.json")
     command = antigravity_hooks["financial-readonly-guard"]["PreToolUse"][0]["hooks"][0]["command"]
     assert command == "python hooks/readonly_guard.py"
+
+
+def test_every_mcp_tool_name_fits_antigravity_64_char_limit(tmp_path: Path) -> None:
+    """Antigravity namespaces plugin tools as `mcp_<plugin>_<server>_<tool>` and rejects names violating ^[a-zA-Z0-9_-]{1,64}$."""
+    import asyncio
+
+    from financial_planner.main import create_server
+    from financial_planner.secrets import MemorySecretStore
+
+    plugin_name = _load(REPO_ROOT / "plugin.json")["name"]
+    assert isinstance(plugin_name, str) and plugin_name
+    mcp_servers = _load(REPO_ROOT / "mcp_config.json")["mcpServers"]
+    assert mcp_servers
+    tool_re = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+    # Anti-tautology: confirm the guard rejects the former 66-char name and disallowed punctuation.
+    assert not tool_re.fullmatch(f"mcp_{plugin_name}_planner_app_update_ingested_documents_status")
+    assert not tool_re.fullmatch(f"mcp_{plugin_name}_planner_bad.tool")
+
+    mcp, _ = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore(), host_mode="antigravity")
+    tools = asyncio.run(mcp.list_tools())
+    assert tools and any(t.name.startswith("app_") for t in tools)
+
+    invalid: list[str] = []
+    for server_key in mcp_servers:
+        for tool in tools:
+            qualified = f"mcp_{plugin_name}_{server_key}_{tool.name}"
+            if not tool_re.fullmatch(qualified):
+                invalid.append(f"{qualified} (len={len(qualified)})")
+    assert not invalid, f"MCP tool names exceed Antigravity's 64-char limit or charset: {invalid}"

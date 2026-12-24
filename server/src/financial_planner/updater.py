@@ -157,7 +157,7 @@ UPDATE_CHECK_TTL_HOURS = 24
 MIN_NODE_VERSION = (22, 12)
 ALLOWED_GIT_REMOTE_PREFIXES: tuple[str, ...] = ("https://", "ssh://", "git@")
 NODE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)")
-URL_CREDENTIAL_RE = re.compile(r"(https?://)([^/\s@]+)@")
+URL_CREDENTIAL_RE = re.compile(r"(https?://)([^/\s?#]+)@", re.IGNORECASE)
 UPDATE_STATE_FILENAME = "update_state.json"
 
 CHECK_TIMEOUT_SECONDS = 5.0
@@ -167,6 +167,7 @@ MAX_RELEASE_NOTES_CHARS = 1600
 _UPDATE_APPLY_LOCK = threading.Lock()
 _PROCESS_BOOT_ID = uuid.uuid4().hex
 GIT_COMMAND_TIMEOUT_SECONDS = 180
+VENV_PREWARM_TIMEOUT_SECONDS = 180
 UI_REBUILD_TIMEOUT_SECONDS = 600
 
 
@@ -177,12 +178,26 @@ class PluginUpdateError(RuntimeError):
 CommandRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 
 
-def _default_command_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+def _default_command_runner(
+    cmd: Sequence[str],
+    cwd: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["LC_ALL"] = "C"
+    if extra_env:
+        if "UV_PROJECT_ENVIRONMENT" in extra_env:
+            env.pop("VIRTUAL_ENV", None)
+        env.update(extra_env)
     cmd_args = [str(p) for p in cmd]
-    timeout_sec = UI_REBUILD_TIMEOUT_SECONDS if any("rebuild.py" in a for a in cmd_args) else GIT_COMMAND_TIMEOUT_SECONDS
+    if any("rebuild.py" in a for a in cmd_args):
+        timeout_sec = UI_REBUILD_TIMEOUT_SECONDS
+    elif "sync" in cmd_args:
+        timeout_sec = VENV_PREWARM_TIMEOUT_SECONDS
+    else:
+        timeout_sec = GIT_COMMAND_TIMEOUT_SECONDS
     try:
         return subprocess.run(  # noqa: S603
             cmd_args,
@@ -198,6 +213,118 @@ def _default_command_runner(cmd: Sequence[str], cwd: Path) -> subprocess.Complet
     except subprocess.TimeoutExpired as exc:
         exe = Path(cmd_args[0]).name if cmd_args else "command"
         raise PluginUpdateError(f"Update command '{exe}' timed out after {timeout_sec} seconds.") from exc
+
+
+def _find_uv_binary() -> str | None:
+    on_path = shutil.which("uv")
+    if on_path:
+        return on_path
+    home = Path.home()
+    candidates = (
+        (home / ".local" / "bin" / "uv.exe", home / ".cargo" / "bin" / "uv.exe")
+        if sys.platform == "win32"
+        else (
+            Path("/opt/homebrew/bin/uv"),
+            Path("/usr/local/bin/uv"),
+            home / ".local" / "bin" / "uv",
+            home / ".cargo" / "bin" / "uv",
+        )
+    )
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _resolve_existing_runtime_venv(
+    plugin_root: Path,
+    data_dir: Path,
+    *,
+    install_mode: InstallMode,
+) -> Path | None:
+    """Locate an already-initialized runtime virtualenv to pre-warm without creating stray venvs."""
+    env_venv = (os.environ.get("UV_PROJECT_ENVIRONMENT") or "").strip()
+    if env_venv and "${" not in env_venv:
+        candidate = Path(env_venv)
+        if (candidate / "pyvenv.cfg").is_file():
+            return candidate.resolve()
+    if install_mode == "release_managed":
+        data_venv = data_dir / "venv"
+        if (data_venv / "pyvenv.cfg").is_file():
+            return data_venv.resolve()
+    elif install_mode == "git_checkout":
+        repo_venv = plugin_root / "server" / ".venv"
+        if (repo_venv / "pyvenv.cfg").is_file():
+            return repo_venv.resolve()
+    return None
+
+
+def _prewarm_runtime_venv(
+    plugin_root: Path,
+    data_dir: Path,
+    *,
+    install_mode: InstallMode,
+    runner: CommandRunner,
+) -> tuple[bool, str | None]:
+    """Best-effort dependency pre-warm (`uv sync --frozen --no-dev --inexact --no-install-project`).
+
+    Uses `--inexact --no-install-project` so running launcher executables (especially on Windows) and
+    existing editable/dev packages stay untouched while updated third-party wheels are installed ahead
+    of the MCP restart; the subsequent restart then refreshes editable metadata offline in milliseconds.
+    """
+    server_dir = plugin_root / "server"
+    if not ((server_dir / "pyproject.toml").is_file() and (server_dir / "uv.lock").is_file()):
+        return False, None
+    target_venv = _resolve_existing_runtime_venv(plugin_root, data_dir, install_mode=install_mode)
+    if target_venv is None:
+        return False, None
+
+    uv_bin = _find_uv_binary()
+    if not uv_bin:
+        return (
+            False,
+            "Could not locate `uv` to pre-warm Python dependencies; Antigravity will sync dependencies on restart.",
+        )
+
+    cmd = [
+        uv_bin,
+        "--directory",
+        str(server_dir),
+        "sync",
+        "--frozen",
+        "--no-dev",
+        "--inexact",
+        "--no-install-project",
+    ]
+    extra_env = {
+        "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "UV_COMPILE_BYTECODE": "1",
+        "UV_NO_PROGRESS": "1",
+        "UV_PROJECT_ENVIRONMENT": str(target_venv),
+    }
+    try:
+        if runner is _default_command_runner:
+            res = _default_command_runner(cmd, plugin_root, extra_env=extra_env)
+        else:
+            res = runner(cmd, plugin_root)
+    except (OSError, PluginUpdateError) as exc:
+        detail = _redact_git_output(str(exc))[:300]
+        return (
+            False,
+            f"Could not pre-warm Python dependencies ({detail}). "
+            "Restarting the MCP server will retry syncing automatically.",
+        )
+
+    if res.returncode == 0:
+        return True, None
+    raw_err = (res.stderr or "").strip() or (res.stdout or "").strip()
+    detail = _redact_git_output(raw_err)[:300] or f"exit {res.returncode}"
+    return (
+        False,
+        f"Could not pre-warm Python dependencies ({detail}). "
+        "Restarting the MCP server will retry syncing automatically.",
+    )
 
 
 def _redact_git_output(text: str) -> str:
@@ -898,12 +1025,24 @@ def _update_git_checkout(
         _prune_stale_pending_restart(state, plugin_root)
     _save_update_state(data_dir, state)
 
+    venv_prewarmed = False
+    if head_changed:
+        venv_prewarmed, venv_warn = _prewarm_runtime_venv(
+            plugin_root,
+            data_dir,
+            install_mode="git_checkout",
+            runner=runner,
+        )
+        if venv_warn:
+            warnings.append(venv_warn)
+
     restart_required = head_changed or new_version != PACKAGE_VERSION
     if restart_required:
         if ui_updated:
             msg = (
                 f"Updated git checkout to v{new_version} (UI refreshed via {ui_method}). "
-                "Restart 'financial-planner_planner' in Antigravity MCP Servers settings (or reload Antigravity) "
+                + (" ".join(warnings) + " " if warnings else "")
+                + "Restart 'financial-planner_planner' in Antigravity MCP Servers settings (or reload Antigravity) "
                 "to activate updated server code."
             )
         else:
@@ -924,6 +1063,7 @@ def _update_git_checkout(
         "new_version": new_version,
         "ui_updated": ui_updated,
         "ui_method": ui_method,
+        "venv_prewarmed": venv_prewarmed,
         "restart_required": restart_required,
         "release_url": _sanitize_release_page_url(state.get("release_url")),
         "message": msg,
@@ -958,6 +1098,7 @@ def apply_plugin_update(
                 "previous_version": previous_version,
                 "new_version": previous_version,
                 "ui_updated": False,
+                "venv_prewarmed": False,
                 "restart_required": False,
                 "message": (
                     "This installation is read-only / managed by Antigravity Marketplace. "
@@ -1043,6 +1184,7 @@ def apply_plugin_update(
                 "previous_version": previous_version,
                 "new_version": previous_version,
                 "ui_updated": False,
+                "venv_prewarmed": False,
                 "restart_required": False,
                 "release_url": latest_status.get("release_url"),
                 "message": f"Financial Planner is already up to date (v{previous_version}).",
@@ -1083,7 +1225,23 @@ def apply_plugin_update(
             fresh_state["pending_restart_version"] = None
         _save_update_state(data_dir, fresh_state)
 
-        return {
+        venv_prewarmed, venv_warn = _prewarm_runtime_venv(
+            root,
+            data_dir,
+            install_mode="release_managed",
+            runner=runner,
+        )
+        warnings: list[str] = [venv_warn] if venv_warn else []
+
+        msg = (
+            f"Updated Financial Planner from v{previous_version} to v{resolved_target} "
+            f"({file_count} verified files). Restart 'financial-planner_planner' in Antigravity "
+            "MCP Servers settings (or reload Antigravity) to activate the new server version."
+        )
+        if warnings:
+            msg = f"{msg} ({' '.join(warnings)})"
+
+        result_payload: dict[str, Any] = {
             "status": "updated",
             "install_mode": install_mode,
             "previous_version": previous_version,
@@ -1091,13 +1249,13 @@ def apply_plugin_update(
             "file_count": file_count,
             "sha256": zip_sha,
             "ui_updated": True,
+            "venv_prewarmed": venv_prewarmed,
             "restart_required": resolved_target != PACKAGE_VERSION,
             "release_url": latest_status.get("release_url"),
-            "message": (
-                f"Updated Financial Planner from v{previous_version} to v{resolved_target} "
-                f"({file_count} verified files). Restart 'financial-planner_planner' in Antigravity "
-                "MCP Servers settings (or reload Antigravity) to activate the new server version."
-            ),
+            "message": msg,
         }
+        if warnings:
+            result_payload["warnings"] = warnings
+        return result_payload
     finally:
         _UPDATE_APPLY_LOCK.release()

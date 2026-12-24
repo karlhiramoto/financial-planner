@@ -69,12 +69,14 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
         with runtime.sync_lease(reload_profile=True) as lease:
-            target_repo = lease.repo
-            orch = lease.orchestrator
             if force:
                 reset_fn = getattr(runtime.secrets, "reset_lock_state", None)
                 if callable(reset_fn):
                     reset_fn()
+            if not lease.demo:
+                runtime.retry_pending_live_session_migration()
+            target_repo = lease.repo
+            orch = lease.orchestrator
             result = await orch.run_sync(
                 country=country,
                 institution_ids=institution_ids,
@@ -743,8 +745,8 @@ def register(ctx: ToolContext) -> None:
             "preview_truncated": preview_truncated,
         }
 
-    @_app_tool("app_update_ingested_documents_status")
-    def app_update_ingested_documents_status(
+    @_app_tool("app_update_ingested_doc_status")
+    def app_update_ingested_doc_status(
         document_ids: list[StrictInt],
         action: Literal["ignore", "restore"],
     ) -> dict[str, Any]:

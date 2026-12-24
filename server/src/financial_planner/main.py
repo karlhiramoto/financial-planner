@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -173,6 +175,24 @@ def create_server(
     return mcp, runtime
 
 
+def _install_clean_shutdown_handlers() -> Any:
+    """Install a POSIX SIGTERM handler that exits 0 immediately, returning the prior handler (if any).
+
+    FastMCP's stdio transport reads `stdin` from a background worker thread blocked in `read(0)`, which
+    prevents `SystemExit(0)` from completing interpreter shutdown if the host sends SIGTERM before closing stdin.
+    All SQLite operations in `LedgerRepository` use short-lived WAL transactions, and FastMCP flushes each
+    complete JSON-RPC frame as it is written, so calling `os._exit(0)` directly (without calling buffered
+    Python `stream.flush()` inside signal context, which risks `RuntimeError` reentrancy or blocking) is safe
+    and deterministic.
+    """
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            os._exit(0)
+
+        return signal.signal(signal.SIGTERM, _handle_sigterm)
+    return None
+
+
 def cli(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server")
     parser.add_argument("--data-dir", type=str, default=None, help="Private data directory (${PLUGIN_DATA})")
@@ -193,12 +213,20 @@ def cli(argv: list[str] | None = None) -> None:
             uv_env,
         )
 
-    mcp, _ = create_server(
-        data_dir=resolve_data_dir_arg(args.data_dir),
-        demo=args.demo,
-        host_mode=args.host_mode,
-    )
-    mcp.run()
+    prev_sigterm = _install_clean_shutdown_handlers()
+    try:
+        mcp, _ = create_server(
+            data_dir=resolve_data_dir_arg(args.data_dir),
+            demo=args.demo,
+            host_mode=args.host_mode,
+        )
+        try:
+            mcp.run()
+        except KeyboardInterrupt:
+            return
+    finally:
+        if prev_sigterm is not None and hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":

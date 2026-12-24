@@ -8,7 +8,7 @@ from datetime import date, UTC
 from pathlib import Path
 
 import pytest
-from keyring.errors import KeyringError, KeyringLocked, PasswordDeleteError
+from keyring.errors import InitError, KeyringError, KeyringLocked, PasswordDeleteError
 
 from financial_planner.connectors.market_data import MarketDataConnector
 from financial_planner.connectors.sheets_bootstrap import (
@@ -572,7 +572,11 @@ def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries() -
 
     lock_mig_backend.set_password = _deny_vault_write  # type: ignore[method-assign]
     lock_mig_store = KeyringSecretStore(
-        service_name="test-svc", backend=lock_mig_backend, cache_enabled=True, use_single_vault=True
+        service_name="test-svc",
+        backend=lock_mig_backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        lock_cooldown_seconds=60.0,
     )
     assert lock_mig_store.get_secret("ibkr", "token") == "legacy-tok-2"
     assert lock_mig_store.is_locked is True
@@ -589,7 +593,13 @@ def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries() -
     iso_backend.entries[("test-svc", "legacy_bank:session_id")] = "old-sess"
     iso_backend.read_error = KeyringLocked("Keychain Access Denied (-128)")
     iso_backend.read_error_on_key = "legacy_bank:session_id"
-    iso_reader = KeyringSecretStore(service_name="test-svc", backend=iso_backend, cache_enabled=True, use_single_vault=True)
+    iso_reader = KeyringSecretStore(
+        service_name="test-svc",
+        backend=iso_backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        lock_cooldown_seconds=60.0,
+    )
     # Load vault via first secret
     assert iso_reader.get_secret("plaid", "client_id") == "cid-1"
     # Unmigrated legacy key trips lock circuit breaker
@@ -624,14 +634,16 @@ async def test_connections_payload_surfaces_keyring_lock_status_and_force_sync_r
         backend=backend,
         cache_enabled=True,
         use_single_vault=True,
+        lock_cooldown_seconds=60.0,
     )
     mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=store)
     build_payload = make_connections_payload_builder(runtime)
     payload = build_payload(include_ui_config=True)
 
-    assert payload["keyring_locked"] is True
-    assert isinstance(payload["keyring_lock_message"], str)
-    assert "denied or locked" in payload["keyring_lock_message"].lower()
+    assert payload["keyring_status"]["available"] is False
+    assert payload["keyring_status"]["state"] == "locked"
+    assert isinstance(payload["keyring_status"]["reason"], str)
+    assert "denied or locked" in payload["keyring_status"]["reason"].lower()
     # Circuit breaker stopped the prompt storm after the very first vault read!
     assert backend.get_calls == [VAULT_KEY]
 
@@ -640,8 +652,47 @@ async def test_connections_payload_surfaces_keyring_lock_status_and_force_sync_r
     await mcp.call_tool("sync_sources", {"institution_ids": ["nonexistent_inst"], "force": True, "skip_vpn_check": True})
     assert store.is_locked is False
     payload_after = build_payload(include_ui_config=False)
-    assert payload_after["keyring_locked"] is False
-    assert payload_after["keyring_lock_message"] is None
+    assert payload_after["keyring_status"]["available"] is True
+    assert payload_after["keyring_status"]["state"] == "unlocked"
+
+    # Single-vault raise_on_locked=True translates -25293 KeyringError and pre-tripped cooldown to KeyringLocked
+    strict_backend = _CountingKeyringBackend()
+    strict_backend.read_error = KeyringError("Security Auth Failure (-25293)")
+    strict_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=strict_backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        lock_cooldown_seconds=60.0,
+    )
+    with pytest.raises(KeyringLocked, match="-25293"):
+        strict_store.get_secret("plaid", "client_id", raise_on_locked=True)
+    assert strict_store.is_locked is True
+    # Pre-tripped cooldown also raises KeyringLocked without re-querying backend
+    strict_backend.get_calls.clear()
+    with pytest.raises(KeyringLocked):
+        strict_store.get_secret("plaid", "secret", raise_on_locked=True)
+    assert strict_backend.get_calls == []
+
+    # InitError cooldown surfaces state="unavailable" (not "locked") in get_status()
+    unavail_backend = _CountingKeyringBackend()
+    unavail_backend.read_error = InitError("D-Bus session unavailable")
+    unavail_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=unavail_backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        lock_cooldown_seconds=60.0,
+    )
+    assert unavail_store.get_secret("plaid", "client_id") is None
+    st_unavail = unavail_store.get_status()
+    assert st_unavail["available"] is False
+    assert st_unavail["state"] == "unavailable"
+
+    # Autouse _isolate_os_keyring isolates KeyringSecretStore() with backend=None from host OS Keyring
+    default_store = KeyringSecretStore(service_name="test-autouse-isolation")
+    default_store.set_secret("demo_iso", "token", "ephemeral-val")
+    assert default_store.get_secret("demo_iso", "token") == "ephemeral-val"
 
 
 def test_demo_seed_populates_expected_entities(tmp_path: Path) -> None:

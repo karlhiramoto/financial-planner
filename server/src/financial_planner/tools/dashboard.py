@@ -219,6 +219,15 @@ def register(ctx: ToolContext) -> None:
             f"Drift alerts: {len(rebal['drift_alerts'])}; "
             f"Linked institutions: {len(conns['institutions'])}, Drive folders: {len(conns['gdrive_folders'])}."
         )
+        kr_status = conns.get("keyring_status")
+        if isinstance(kr_status, dict) and not kr_status.get("available", True):
+            kr_state = str(kr_status.get("state") or "locked")
+            kr_backend = str(kr_status.get("backend") or "OS Keyring")
+            kr_hint = str(kr_status.get("unlock_hint") or "").strip()
+            summary_text += (
+                f" Notice: OS Keyring ({kr_backend}) is {kr_state} — local analytics and Demo Mode remain available"
+                + (f"; {kr_hint}" if kr_hint else ".")
+            )
         return ToolResult(
             content=[TextContent(type="text", text=summary_text)],
             structured_content=structured,

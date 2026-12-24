@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import type { FrameLocator, Locator, Page } from '@playwright/test';
 import type { TabId } from '../src/types';
 import {
   StrictGuardHandle,
@@ -21,6 +22,80 @@ const ALL_TABS: TabId[] = [
   'real_estate',
   'planning',
 ];
+
+const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean =>
+  a.length === b.length && a.every((byte, idx) => byte === b[idx]);
+
+const CLIP_INSET_X = 6;
+const CLIP_INSET_Y = 1;
+
+const TRANSLUCENT_DARK_HOST_VARS = {
+  '--color-background-primary': 'rgba(7, 7, 8, 0.92)',
+  '--color-background-secondary': 'rgba(255, 255, 255, 0.05)',
+  '--color-background-tertiary': 'rgba(255, 255, 255, 0.07)',
+  '--color-border-primary': 'rgba(255, 255, 255, 0.14)',
+} as const;
+
+async function withTranslucentDarkHostVars(
+  frame: FrameLocator,
+  setTheme: (theme: 'light' | 'dark') => Promise<void>,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const html = frame.locator('html');
+  const initial = await html.evaluate((el) => ({
+    themeAttr: el.getAttribute('data-theme'),
+    styleAttr: el.getAttribute('style'),
+  }));
+  const needsThemeSwitch = initial.themeAttr !== 'dark';
+  try {
+    if (needsThemeSwitch) {
+      await setTheme('dark');
+      await expect(html).toHaveAttribute('data-theme', 'dark');
+    }
+    await html.evaluate((el, overrides) => {
+      for (const [k, v] of Object.entries(overrides)) {
+        el.style.setProperty(k, v);
+      }
+    }, TRANSLUCENT_DARK_HOST_VARS);
+    await fn();
+  } finally {
+    if (needsThemeSwitch) {
+      await setTheme('light');
+      await expect(html).toHaveAttribute('data-theme', 'light');
+    }
+    await html.evaluate((el, snap) => {
+      if (snap.themeAttr === null) el.removeAttribute('data-theme');
+      else el.setAttribute('data-theme', snap.themeAttr);
+      if (snap.styleAttr === null) el.removeAttribute('style');
+      else el.setAttribute('style', snap.styleAttr);
+    }, initial);
+  }
+}
+
+async function shotElementInterior(
+  page: Page,
+  loc: Locator,
+  insetX = CLIP_INSET_X,
+  insetY = CLIP_INSET_Y,
+): Promise<Uint8Array> {
+  const iframeBox = await page.locator('#fp-app-frame').boundingBox();
+  expect(iframeBox).not.toBeNull();
+  const rect = await loc.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+  });
+  expect(rect.left).toBeGreaterThanOrEqual(0);
+  expect(rect.top).toBeGreaterThanOrEqual(0);
+  expect(rect.right).toBeLessThanOrEqual(iframeBox!.width + 0.5);
+  expect(rect.bottom).toBeLessThanOrEqual(iframeBox!.height + 0.5);
+  const x = Math.ceil(iframeBox!.x + rect.left) + insetX;
+  const y = Math.ceil(iframeBox!.y + rect.top) + insetY;
+  const width = Math.floor(iframeBox!.x + rect.right) - x - insetX;
+  const height = Math.floor(iframeBox!.y + rect.bottom) - y - insetY;
+  expect(width).toBeGreaterThan(10);
+  expect(height).toBeGreaterThan(10);
+  return page.screenshot({ clip: { x, y, width, height }, animations: 'disabled' });
+}
 
 let guards: StrictGuardHandle;
 
@@ -66,7 +141,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
   test('2. Overview tab renders 7 KPIs, 2 Recharts SVGs, USD/EUR toggle, and Discuss in Chat spy', async ({
     page,
   }) => {
-    const { frame, getState, clearEvents } = await mountDashboard(page);
+    const { frame, getState, clearEvents, setTheme } = await mountDashboard(page);
     await assertTabHealthy(frame, 'overview');
 
     const panel = frame.locator('#fp-panel-overview');
@@ -91,6 +166,34 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(panel).toContainText('Deduplicated shadow accounts excluded:');
 
     await assertRechartsRendered(frame, 2);
+
+    // Verify OverviewHistoryTooltip (.fp-chart-tooltip) uses opaque layered surface under
+    // translucent dark host tokens and clears gradient background-image under forced-colors.
+    await withTranslucentDarkHostVars(frame, setTheme, async () => {
+      const historyChart = panel
+        .locator('.fp-card', { hasText: 'Net Worth History' })
+        .locator('.recharts-surface')
+        .first();
+      const chartBox = await historyChart.boundingBox();
+      expect(chartBox).not.toBeNull();
+      try {
+        await page.mouse.move(chartBox!.x + chartBox!.width * 0.5, chartBox!.y + chartBox!.height * 0.5);
+        const tooltip = panel.locator('.fp-chart-tooltip');
+        await expect(tooltip).toBeVisible();
+        const tipSurface = await tooltip.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          return { bgColor: cs.backgroundColor, bgImage: cs.backgroundImage };
+        });
+        expect(tipSurface.bgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+        expect(tipSurface.bgImage).toContain('linear-gradient');
+        expect(tipSurface.bgImage).toContain('rgba(7, 7, 8, 0.92)');
+        await page.emulateMedia({ forcedColors: 'active' });
+        expect(await tooltip.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe('none');
+      } finally {
+        await page.emulateMedia({ forcedColors: 'none' });
+        await page.mouse.move(0, 0);
+      }
+    });
 
     // Toggle USD -> EUR and confirm converted KPI & chart title
     await frame.getByRole('button', { name: 'EUR (€)' }).click();
@@ -262,7 +365,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     page,
     request,
   }) => {
-    const { frame, getState, clearEvents } = await mountDashboard(page);
+    const { frame, getState, clearEvents, setTheme } = await mountDashboard(page);
     await frame.locator('#fp-tab-connections').click();
     await assertTabHealthy(frame, 'connections');
 
@@ -365,6 +468,97 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(instCard.locator('tbody tr', { hasText: 'Demo Global Broker' })).toContainText(
       'vpn_mismatch',
     );
+
+    // Sticky bottom Sync Status Drawer (--danger) must remain 100% opaque over scrolled content
+    // even under translucent dark host CSS tokens, and reset background-image under forced-colors.
+    await withTranslucentDarkHostVars(frame, setTheme, async () => {
+      try {
+        const drawerOverlap = await frame.locator('html').evaluate((_el, insets) => {
+          window.scrollTo(0, 0);
+          const drawer = document.querySelector('[data-testid="sync-status-drawer"]')!;
+          const dRect = drawer.getBoundingClientRect();
+          const clipLeft = dRect.left + insets.x;
+          const clipRight = dRect.right - insets.x;
+          const clipTop = dRect.top + insets.y;
+          const clipBottom = dRect.bottom - insets.y;
+          // Confirm visible table/card content inside .fp-main overlaps the actual clipped drawer interior
+          const contentNodes = Array.from(document.querySelectorAll('.fp-main .fp-card, .fp-main tbody tr'));
+          const contentIntersects = contentNodes.some((node) => {
+            const r = node.getBoundingClientRect();
+            return r.right > clipLeft + 8 && r.left < clipRight - 8 && r.bottom > clipTop + 8 && r.top < clipBottom - 8;
+          });
+          const cs = getComputedStyle(drawer);
+          return {
+            contentIntersects,
+            bgColor: cs.backgroundColor,
+            bgImage: cs.backgroundImage,
+          };
+        }, { x: CLIP_INSET_X, y: 2 });
+        expect(drawerOverlap.contentIntersects).toBe(true);
+        expect(drawerOverlap.bgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+        expect(drawerOverlap.bgImage).toContain('linear-gradient');
+
+        const drawerWithMain = await shotElementInterior(page, syncDrawer, CLIP_INSET_X, 2);
+        await frame.locator('.fp-main').evaluate((el) => {
+          (el as HTMLElement).style.visibility = 'hidden';
+        });
+        const drawerWithoutMain = await shotElementInterior(page, syncDrawer, CLIP_INSET_X, 2);
+        await frame.locator('.fp-main').evaluate((el) => {
+          (el as HTMLElement).style.visibility = '';
+        });
+        expect(bytesEqual(drawerWithMain, drawerWithoutMain)).toBe(true);
+
+        // Verify base .fp-sync-drawer and --warn/--danger modifiers keep opaque rgb background-color
+        // and distinct layered linear-gradient stacks (2 layers on base, 3 layers on --warn/--danger)
+        const drawerVariants = await syncDrawer.evaluate((el) => {
+          const origClass = el.getAttribute('class') ?? '';
+          const read = () => {
+            const cs = getComputedStyle(el);
+            return { bgColor: cs.backgroundColor, bgImage: cs.backgroundImage };
+          };
+          try {
+            el.classList.remove('fp-sync-drawer--danger', 'fp-sync-drawer--warn');
+            const base = read();
+            el.classList.add('fp-sync-drawer--warn');
+            const warn = read();
+            return { base, warn };
+          } finally {
+            el.setAttribute('class', origClass);
+          }
+        });
+        const countGradients = (bg: string) => (bg.match(/linear-gradient\(/g) ?? []).length;
+        expect(drawerVariants.base.bgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+        expect(countGradients(drawerVariants.base.bgImage)).toBe(2);
+        expect(drawerVariants.warn.bgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+        expect(countGradients(drawerVariants.warn.bgImage)).toBe(3);
+        expect(countGradients(drawerOverlap.bgImage)).toBe(3);
+        expect(drawerOverlap.bgImage).not.toBe(drawerVariants.base.bgImage);
+        expect(drawerVariants.warn.bgImage).not.toBe(drawerVariants.base.bgImage);
+        expect(drawerVariants.warn.bgImage).not.toBe(drawerOverlap.bgImage);
+
+        // Verify forced-colors: active clears gradient background-image on base, --danger, and --warn
+        await page.emulateMedia({ forcedColors: 'active' });
+        const forcedBg = await syncDrawer.evaluate((el) => {
+          const origClass = el.getAttribute('class') ?? '';
+          try {
+            const dangerBgImage = getComputedStyle(el).backgroundImage;
+            el.classList.remove('fp-sync-drawer--danger', 'fp-sync-drawer--warn');
+            const baseBgImage = getComputedStyle(el).backgroundImage;
+            el.classList.add('fp-sync-drawer--warn');
+            const warnBgImage = getComputedStyle(el).backgroundImage;
+            return { baseBgImage, dangerBgImage, warnBgImage };
+          } finally {
+            el.setAttribute('class', origClass);
+          }
+        });
+        expect(forcedBg).toEqual({ baseBgImage: 'none', dangerBgImage: 'none', warnBgImage: 'none' });
+      } finally {
+        await page.emulateMedia({ forcedColors: 'none' });
+        await frame.locator('.fp-main').evaluate((el) => {
+          (el as HTMLElement).style.visibility = '';
+        });
+      }
+    });
 
     await setVpnCountry(request, 'US');
     await frame.getByRole('button', { name: /Sync US/i }).click();
@@ -949,7 +1143,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
   test('9. Planning tab verifies Accumulation recalc, Drawdown Monte Carlo charts/stress tests, recalc, and client-side validation', async ({
     page,
   }) => {
-    const { frame, getState, clearEvents } = await mountDashboard(page);
+    const { frame, getState, clearEvents, setTheme } = await mountDashboard(page);
     await frame.locator('#fp-tab-planning').click();
     await assertTabHealthy(frame, 'planning');
 
@@ -1004,6 +1198,70 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(panel).toContainText('Mortgage Payoff Cash-Flow Inflection Points:');
     await assertRechartsRendered(frame, 2);
 
+    // Default Recharts <Tooltip> (.recharts-default-tooltip) must override inline #fff/#ccc/#000 styles
+    // in dark fallback mode (no host --color-* tokens), under translucent dark host tokens, and in forced-colors.
+    const drawdownChartWrap = panel.locator('.recharts-wrapper').first();
+    await drawdownChartWrap.scrollIntoViewIfNeeded();
+    await withTranslucentDarkHostVars(frame, setTheme, async () => {
+      const html = frame.locator('html');
+      try {
+        // 1. Translucent dark host tokens
+        const chartSvg = drawdownChartWrap.locator('> svg.recharts-surface');
+        const chartBox = await chartSvg.boundingBox();
+        expect(chartBox).not.toBeNull();
+        await page.mouse.move(chartBox!.x + chartBox!.width * 0.5, chartBox!.y + chartBox!.height * 0.4);
+        const defaultTip = drawdownChartWrap.locator('.recharts-default-tooltip');
+        await expect(defaultTip).toBeVisible();
+        const translucentTip = await defaultTip.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          const labelEl = el.querySelector('.recharts-tooltip-label');
+          const itemEl = el.querySelector('.recharts-tooltip-item');
+          return {
+            bgColor: cs.backgroundColor,
+            bgImage: cs.backgroundImage,
+            labelColor: labelEl ? getComputedStyle(labelEl).color : null,
+            itemColor: itemEl ? getComputedStyle(itemEl).color : null,
+          };
+        });
+        expect(translucentTip.bgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+        expect(translucentTip.bgColor).not.toBe('rgb(255, 255, 255)');
+        expect(translucentTip.bgImage).toContain('rgba(7, 7, 8, 0.92)');
+        expect(translucentTip.labelColor).toBe('rgb(248, 250, 252)');
+        expect(translucentTip.itemColor).toBe('rgb(248, 250, 252)');
+
+        // 2. Dark fallback mode with all host --color-* variables removed (repro for light text on #fff box)
+        await html.evaluate((el) => {
+          for (const prop of Array.from(el.style)) {
+            if (prop.startsWith('--color-')) el.style.removeProperty(prop);
+          }
+        });
+        const fallbackTip = await defaultTip.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          const labelEl = el.querySelector('.recharts-tooltip-label');
+          const itemEl = el.querySelector('.recharts-tooltip-item');
+          return {
+            bgColor: cs.backgroundColor,
+            bgImage: cs.backgroundImage,
+            borderColor: cs.borderTopColor,
+            labelColor: labelEl ? getComputedStyle(labelEl).color : null,
+            itemColor: itemEl ? getComputedStyle(itemEl).color : null,
+          };
+        });
+        expect(fallbackTip.bgColor).toBe('rgb(15, 23, 42)');
+        expect(fallbackTip.bgImage).toContain('rgb(15, 23, 42)');
+        expect(fallbackTip.borderColor).toBe('rgb(71, 85, 105)');
+        expect(fallbackTip.labelColor).toBe('rgb(241, 245, 249)');
+        expect(fallbackTip.itemColor).toBe('rgb(241, 245, 249)');
+
+        // 3. forced-colors: active clears gradient background-image
+        await page.emulateMedia({ forcedColors: 'active' });
+        expect(await defaultTip.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe('none');
+      } finally {
+        await page.emulateMedia({ forcedColors: 'none' });
+        await page.mouse.move(0, 0);
+      }
+    });
+
     // Strategy Explainer & Safe Withdrawal Rate Guide render and 1-click Apply recalculates Annual Spend
     const strategyExplainer = panel.getByTestId('strategy-explainer');
     await expect(strategyExplainer).toContainText('Guardrails (Guyton-Klinger)');
@@ -1056,10 +1314,246 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(yearlyTable.locator('tfoot tr')).toContainText('Total (');
     const footerBefore = await yearlyTable.locator('tfoot tr').innerText();
 
+    // Sticky thead, tfoot, and Year column must stay 100% opaque (zero text bleed-through)
+    // even when a host injects translucent rgba surface/border CSS variables (e.g. Antigravity dark mode).
+    await withTranslucentDarkHostVars(frame, setTheme, async () => {
+      try {
+        await yearlyTable.scrollIntoViewIfNeeded();
+        const verticalOverlap = await yearlyTable.evaluate((wrap, insetX) => {
+          const maxTop = wrap.scrollHeight - wrap.clientHeight;
+          wrap.scrollTop = Math.floor(maxTop / 2);
+          const headCornerRect = wrap.querySelector('thead th')!.getBoundingClientRect();
+          const headNumRect = wrap.querySelectorAll('thead th')[1]!.getBoundingClientRect();
+          const footCornerRect = wrap.querySelector('tfoot th')!.getBoundingClientRect();
+          const footNumRect = wrap.querySelector('tfoot td')!.getBoundingClientRect();
+          const rows = Array.from(wrap.querySelectorAll('tbody tr'));
+          const overlaps = (a: DOMRect, b: DOMRect) =>
+            a.bottom > b.top + 2 && a.top < b.bottom - 2 && a.right > b.left + insetX && a.left < b.right - insetX;
+          const wrapCs = getComputedStyle(wrap);
+          return {
+            maxTop,
+            scrollTop: wrap.scrollTop,
+            wrapBgColor: wrapCs.backgroundColor,
+            wrapBgImage: wrapCs.backgroundImage,
+            behindHeadCorner: rows.some((r) => overlaps(r.querySelector('th')!.getBoundingClientRect(), headCornerRect)),
+            behindHeadNum: rows.some((r) => overlaps(r.querySelector('td')!.getBoundingClientRect(), headNumRect)),
+            behindFootCorner: rows.some((r) => overlaps(r.querySelector('th')!.getBoundingClientRect(), footCornerRect)),
+            behindFootNum: rows.some((r) => overlaps(r.querySelector('td')!.getBoundingClientRect(), footNumRect)),
+          };
+        }, CLIP_INSET_X);
+        expect(verticalOverlap.maxTop).toBeGreaterThan(100);
+        expect(verticalOverlap.wrapBgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+        expect(verticalOverlap.wrapBgImage).toContain('linear-gradient');
+        expect(verticalOverlap.wrapBgImage).toContain('rgba(7, 7, 8, 0.92)');
+        expect(verticalOverlap.behindHeadCorner).toBe(true);
+        expect(verticalOverlap.behindHeadNum).toBe(true);
+        expect(verticalOverlap.behindFootCorner).toBe(true);
+        expect(verticalOverlap.behindFootNum).toBe(true);
+
+        const shotInterior = (loc: Locator) => shotElementInterior(page, loc);
+
+        const stickyHeadCorner = yearlyTable.locator('thead th').first();
+        const stickyHeadNum = yearlyTable.locator('thead th').nth(1);
+        const stickyFootCorner = yearlyTable.locator('tfoot th');
+        const stickyFootNum = yearlyTable.locator('tfoot td').first();
+        const headCornerWithBody = await shotInterior(stickyHeadCorner);
+        const headNumWithBody = await shotInterior(stickyHeadNum);
+        const footCornerWithBody = await shotInterior(stickyFootCorner);
+        const footNumWithBody = await shotInterior(stickyFootNum);
+        expect(await yearlyTable.evaluate((w) => w.scrollTop)).toBe(verticalOverlap.scrollTop);
+        await yearlyTable.locator('tbody').evaluate((tb) => {
+          (tb as HTMLElement).style.visibility = 'hidden';
+        });
+        const headCornerWithoutBody = await shotInterior(stickyHeadCorner);
+        const headNumWithoutBody = await shotInterior(stickyHeadNum);
+        const footCornerWithoutBody = await shotInterior(stickyFootCorner);
+        const footNumWithoutBody = await shotInterior(stickyFootNum);
+        await yearlyTable.locator('tbody').evaluate((tb) => {
+          (tb as HTMLElement).style.visibility = '';
+        });
+        expect(bytesEqual(headCornerWithBody, headCornerWithoutBody)).toBe(true);
+        expect(bytesEqual(headNumWithBody, headNumWithoutBody)).toBe(true);
+        expect(bytesEqual(footCornerWithBody, footCornerWithoutBody)).toBe(true);
+        expect(bytesEqual(footNumWithBody, footNumWithoutBody)).toBe(true);
+
+        // Horizontal scroll + hover check on sticky first column (Year) in desktop layout (>= 600px)
+        const horizInfo = await yearlyTable.evaluate((wrap, insetX) => {
+          (wrap as HTMLElement).style.maxInlineSize = '680px';
+          wrap.scrollLeft = 180;
+          const wrapRect = wrap.getBoundingClientRect();
+          const headRect = wrap.querySelector('thead th')!.getBoundingClientRect();
+          const footRect = wrap.querySelector('tfoot th')!.getBoundingClientRect();
+          const rows = Array.from(wrap.querySelectorAll('tbody tr'));
+          const visibleRowIdx = rows.findIndex((r) => {
+            const rect = r.getBoundingClientRect();
+            return rect.top >= headRect.bottom + 4 && rect.bottom <= footRect.top - 4;
+          });
+          const thRect = visibleRowIdx >= 0 ? rows[visibleRowIdx].querySelector('th')!.getBoundingClientRect() : null;
+          const tdUnderTh =
+            visibleRowIdx >= 0 && thRect
+              ? Array.from(rows[visibleRowIdx].querySelectorAll('td')).some((td) => {
+                  const r = td.getBoundingClientRect();
+                  return r.left < thRect.right - insetX && r.right > thRect.left + insetX;
+                })
+              : false;
+          return {
+            width: wrapRect.width,
+            scrollLeft: wrap.scrollLeft,
+            visibleRowIdx,
+            tdUnderTh,
+          };
+        }, CLIP_INSET_X);
+        expect(horizInfo.width).toBeGreaterThanOrEqual(600);
+        expect(horizInfo.scrollLeft).toBeGreaterThan(0);
+        expect(horizInfo.visibleRowIdx).toBeGreaterThanOrEqual(0);
+        expect(horizInfo.tdUnderTh).toBe(true);
+
+        const visibleRow = yearlyTable.locator('tbody tr').nth(horizInfo.visibleRowIdx);
+        const stickyYearCell = visibleRow.locator('th');
+        const setRowTdsVisibility = async (visibility: string) => {
+          await visibleRow.evaluate((row, vis) => {
+            for (const td of row.querySelectorAll('td')) {
+              (td as HTMLElement).style.visibility = vis;
+            }
+          }, visibility);
+        };
+        const yearRestingWithTds = await shotInterior(stickyYearCell);
+        await setRowTdsVisibility('hidden');
+        const yearRestingWithoutTds = await shotInterior(stickyYearCell);
+        await setRowTdsVisibility('');
+        expect(bytesEqual(yearRestingWithTds, yearRestingWithoutTds)).toBe(true);
+
+        await stickyYearCell.hover();
+        expect(
+          await yearlyTable.evaluate((w) => ({ scrollLeft: w.scrollLeft, scrollTop: w.scrollTop })),
+        ).toEqual({ scrollLeft: horizInfo.scrollLeft, scrollTop: verticalOverlap.scrollTop });
+        const yearHoveredWithTds = await shotInterior(stickyYearCell);
+        // Confirm :hover actually engaged --fp-opaque-soft-image over resting --fp-opaque-bg-image
+        expect(bytesEqual(yearRestingWithTds, yearHoveredWithTds)).toBe(false);
+        await setRowTdsVisibility('hidden');
+        const yearHoveredWithoutTds = await shotInterior(stickyYearCell);
+        await setRowTdsVisibility('');
+        expect(bytesEqual(yearHoveredWithTds, yearHoveredWithoutTds)).toBe(true);
+        await page.mouse.move(0, 0);
+
+        // Verify forced-colors: active clears gradient background-image on wrapper and all sticky table cells
+        await page.emulateMedia({ forcedColors: 'active' });
+        const forcedTableBgs = await yearlyTable.evaluate((wrap) => ({
+          wrap: getComputedStyle(wrap).backgroundImage,
+          head: getComputedStyle(wrap.querySelector('thead th')!).backgroundImage,
+          bodyTh: getComputedStyle(wrap.querySelector('tbody th')!).backgroundImage,
+          footTh: getComputedStyle(wrap.querySelector('tfoot th')!).backgroundImage,
+          footTd: getComputedStyle(wrap.querySelector('tfoot td')!).backgroundImage,
+        }));
+        expect(forcedTableBgs).toEqual({ wrap: 'none', head: 'none', bodyTh: 'none', footTh: 'none', footTd: 'none' });
+        await page.emulateMedia({ forcedColors: 'none' });
+
+        // Narrow stacked-card layout (< 600px): sticky tbody th & tfoot th occlude scrolled td rows
+        const narrowInfo = await yearlyTable.evaluate((wrap) => {
+          (wrap as HTMLElement).style.maxInlineSize = '460px';
+          wrap.scrollLeft = 0;
+          wrap.scrollTop = 60;
+          const firstRow = wrap.querySelector('tbody tr')!;
+          const thRect = firstRow.querySelector('th')!.getBoundingClientRect();
+          const tdUnderCardHeader = Array.from(firstRow.querySelectorAll('td')).some((td) => {
+            const r = td.getBoundingClientRect();
+            return r.bottom > thRect.top + 2 && r.top < thRect.bottom - 2;
+          });
+          return { width: wrap.getBoundingClientRect().width, tdUnderCardHeader };
+        });
+        expect(narrowInfo.width).toBeLessThan(600);
+        expect(narrowInfo.tdUnderCardHeader).toBe(true);
+
+        const firstCardHeader = yearlyTable.locator('tbody tr').first().locator('th');
+        const setFirstCardTdsVisibility = async (visibility: string) => {
+          await yearlyTable.locator('tbody tr').first().evaluate((row, vis) => {
+            for (const td of row.querySelectorAll('td')) {
+              (td as HTMLElement).style.visibility = vis;
+            }
+          }, visibility);
+        };
+        const cardHeaderWithTds = await shotInterior(firstCardHeader);
+        await setFirstCardTdsVisibility('hidden');
+        const cardHeaderWithoutTds = await shotInterior(firstCardHeader);
+        await setFirstCardTdsVisibility('');
+        expect(bytesEqual(cardHeaderWithTds, cardHeaderWithoutTds)).toBe(true);
+
+        await firstCardHeader.hover();
+        expect(await yearlyTable.evaluate((w) => w.scrollTop)).toBe(60);
+        const cardHeaderHoverWithTds = await shotInterior(firstCardHeader);
+        expect(bytesEqual(cardHeaderWithTds, cardHeaderHoverWithTds)).toBe(true);
+        await setFirstCardTdsVisibility('hidden');
+        const cardHeaderHoverWithoutTds = await shotInterior(firstCardHeader);
+        await setFirstCardTdsVisibility('');
+        expect(bytesEqual(cardHeaderHoverWithTds, cardHeaderHoverWithoutTds)).toBe(true);
+        await page.mouse.move(0, 0);
+
+        // Narrow stacked-card footer header (tfoot th) sticks over scrolled tfoot td rows
+        // when the scroll viewport is shorter than the stacked footer card (~310px).
+        const narrowFootInfo = await yearlyTable.evaluate((wrap) => {
+          (wrap as HTMLElement).style.maxBlockSize = '180px';
+          const footRow = wrap.querySelector('tfoot tr')!;
+          wrap.scrollTop = wrap.scrollHeight - wrap.clientHeight;
+          const thRect = footRow.querySelector('th')!.getBoundingClientRect();
+          const tdUnderFootHeader = Array.from(footRow.querySelectorAll('td')).some((td) => {
+            const r = td.getBoundingClientRect();
+            return r.bottom > thRect.top + 2 && r.top < thRect.bottom - 2;
+          });
+          return { tdUnderFootHeader };
+        });
+        expect(narrowFootInfo.tdUnderFootHeader).toBe(true);
+
+        const footCardHeader = yearlyTable.locator('tfoot tr th');
+        const setFootTdsVisibility = async (visibility: string) => {
+          await yearlyTable.locator('tfoot tr').evaluate((row, vis) => {
+            for (const td of row.querySelectorAll('td')) {
+              (td as HTMLElement).style.visibility = vis;
+            }
+          }, visibility);
+        };
+        const footCardWithTds = await shotInterior(footCardHeader);
+        await setFootTdsVisibility('hidden');
+        const footCardWithoutTds = await shotInterior(footCardHeader);
+        await setFootTdsVisibility('');
+        expect(bytesEqual(footCardWithTds, footCardWithoutTds)).toBe(true);
+      } finally {
+        await page.emulateMedia({ forcedColors: 'none' });
+        await page.mouse.move(0, 0);
+        await yearlyTable.evaluate((wrap) => {
+          (wrap as HTMLElement).style.maxInlineSize = '';
+          (wrap as HTMLElement).style.maxBlockSize = '';
+          wrap.scrollTop = 0;
+          wrap.scrollLeft = 0;
+          const tb = wrap.querySelector('tbody') as HTMLElement | null;
+          if (tb) tb.style.visibility = '';
+          for (const td of wrap.querySelectorAll('tbody td, tfoot td')) {
+            (td as HTMLElement).style.visibility = '';
+          }
+        });
+      }
+    });
+
     // Edit Rental & Tax Assumptions from table opens Settings -> Planning, stays on Drawdown, & visibly recalculates totals
     await yearlyCard.getByTestId('drawdown-table-edit-assumptions-btn').click();
     const settingsDialog = frame.getByRole('dialog', { name: /Settings & Assumptions/i });
     await expect(settingsDialog).toBeVisible();
+    // Verify modal dialog uses opaque layered background under translucent dark host tokens
+    // and clears gradient background-image under forced-colors
+    await withTranslucentDarkHostVars(frame, setTheme, async () => {
+      const dialogSurface = await settingsDialog.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { bgColor: cs.backgroundColor, bgImage: cs.backgroundImage };
+      });
+      expect(dialogSurface.bgColor).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+      expect(dialogSurface.bgImage).toContain('linear-gradient');
+      expect(dialogSurface.bgImage).toContain('rgba(7, 7, 8, 0.92)');
+      await page.emulateMedia({ forcedColors: 'active' });
+      try {
+        expect(await settingsDialog.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe('none');
+      } finally {
+        await page.emulateMedia({ forcedColors: 'none' });
+      }
+    });
     await settingsDialog.getByLabel(/Rental Vacancy Rate/i).fill('15');
     await settingsDialog.getByLabel(/Maintenance & Repairs/i).fill('15');
     await settingsDialog.getByLabel(/Estimated Income Tax Rate/i).fill('30');

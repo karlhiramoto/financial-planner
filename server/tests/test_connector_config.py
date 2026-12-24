@@ -34,6 +34,11 @@ def test_modules_reexport_shared_objects(module: object, name: str) -> None:
     [
         pytest.param(institutions_tools, "ALLOWED_CONFIG_KEYS_BY_CONNECTOR", id="institutions-allowed-config-keys"),
         pytest.param(institutions_tools, "ALLOWED_CONNECTOR_TYPES", id="institutions-allowed-connector-types"),
+        pytest.param(
+            institutions_tools,
+            "CREDENTIAL_FREE_CONNECTOR_TYPES",
+            id="institutions-credential-free-connector-types",
+        ),
         pytest.param(institutions_tools, "RESERVED_SHARED_CREDENTIAL_SLUGS", id="institutions-reserved-slugs"),
         pytest.param(institutions_tools, "SLUG_RE", id="institutions-slug-re"),
         pytest.param(real_estate_tools, "ALLOWED_PORTAL_PARSER_HINTS", id="real-estate-portal-parser-hints"),
@@ -56,6 +61,10 @@ def test_modules_share_portal_url_validator(module: object) -> None:
 
 def test_backup_reexports_shared_gdrive_oauth_slug() -> None:
     assert backup.SHARED_GDRIVE_OAUTH_SLUG is connector_config.SHARED_GDRIVE_OAUTH_SLUG
+
+
+def test_credential_free_connector_types_are_subset_of_allowed() -> None:
+    assert connector_config.CREDENTIAL_FREE_CONNECTOR_TYPES <= connector_config.ALLOWED_CONNECTOR_TYPES
 
 
 def test_slug_and_country_group_regexes_reject_trailing_newline() -> None:
