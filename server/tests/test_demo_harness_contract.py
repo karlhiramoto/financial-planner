@@ -1144,6 +1144,14 @@ async def test_harness_asgi_health_shell_csp_and_503_guard(
             health_with_id = (await client.get("/api/harness/health")).json()
             assert health_with_id["instance_id"] == "worker-test-123"
 
+            monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "  worker-test-123\n")
+            health_trimmed_id = (await client.get("/api/harness/health")).json()
+            assert health_trimmed_id["instance_id"] == "worker-test-123"
+
+            monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "a" * 128)
+            health_max_len_id = (await client.get("/api/harness/health")).json()
+            assert health_max_len_id["instance_id"] == "a" * 128
+
             monkeypatch.setenv("FP_HARNESS_INSTANCE_ID", "bad value with spaces!")
             health_invalid_id = (await client.get("/api/harness/health")).json()
             assert "instance_id" not in health_invalid_id

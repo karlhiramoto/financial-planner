@@ -18,7 +18,7 @@ const GROUP_POLL_INTERVAL_MS = 50;
 const MAX_LOG_BUFFER_CHARS = 64 * 1024;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const BIND_COLLISION_RE =
-  /address already in use|eaddrinuse|errno (?:48|98)|winerror 10048|only one usage of each socket address/i;
+  /address already in use|eaddrinuse|errno (?:48|98|10048)|winerror 10048|only one usage of each socket address/i;
 
 interface WorkerFixtures {
   harnessUrl: string;
@@ -33,7 +33,12 @@ function appendBounded(buffer: string, chunk: string): string {
   if (combined.length <= MAX_LOG_BUFFER_CHARS) {
     return combined;
   }
-  return combined.slice(combined.length - MAX_LOG_BUFFER_CHARS);
+  let start = combined.length - MAX_LOG_BUFFER_CHARS;
+  const firstCodeUnit = combined.charCodeAt(start);
+  if (firstCodeUnit >= 0xdc00 && firstCodeUnit <= 0xdfff) {
+    start += 1;
+  }
+  return combined.slice(start);
 }
 
 async function raceWithTimeout<T>(
@@ -71,7 +76,9 @@ function validateExternalHarnessUrl(rawUrl: string): string {
       `FP_HARNESS_URL must point to a loopback host (127.0.0.1, localhost, or [::1]), got ${parsed.hostname}`,
     );
   }
-  if (parsed.username || parsed.password) {
+  const afterScheme = rawUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:[/\\]*/, '');
+  const authority = afterScheme.split(/[/?#]/, 1)[0] ?? '';
+  if (parsed.username || parsed.password || authority.includes('@')) {
     throw new Error('FP_HARNESS_URL must not contain embedded credentials.');
   }
   if (parsed.search || parsed.hash) {
@@ -162,43 +169,61 @@ function signalPosixProcess(child: ChildProcess, signal: NodeJS.Signals): void {
     }
   }
   if (child.exitCode === null && child.signalCode === null) {
-    child.kill(signal);
+    try {
+      child.kill(signal);
+    } catch {
+      // Best-effort signal delivery.
+    }
+  }
+}
+
+function terminateWindowsTree(child: ChildProcess): void {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  // Kill the entire process tree so uv.exe never orphans python.exe on Windows.
+  // Forceful termination bypasses uvicorn lifespan cleanup, so synthetic fp-demo-harness-* dirs may remain in %TEMP%.
+  const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+    stdio: 'ignore',
+    timeout: SHUTDOWN_GRACE_MS,
+  });
+  if (killed.error || killed.status !== 0) {
+    try {
+      child.kill();
+    } catch {
+      // Process already exited.
+    }
   }
 }
 
 async function stopHarnessProcess(
   child: ChildProcess,
   closePromise: Promise<void>,
+  removeExitListener: () => void,
 ): Promise<void> {
   if (child.pid === undefined) {
+    removeExitListener();
     return;
   }
 
   if (process.platform === 'win32') {
     if (child.exitCode !== null || child.signalCode !== null) {
       await raceWithTimeout(closePromise, PIPE_DRAIN_GRACE_MS, () => undefined);
+      removeExitListener();
       return;
     }
-    // Kill the entire process tree so uv.exe never orphans python.exe on Windows.
-    // Forceful termination bypasses uvicorn lifespan cleanup, so synthetic fp-demo-harness-* dirs may remain in %TEMP%.
-    const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-      stdio: 'ignore',
-      timeout: SHUTDOWN_GRACE_MS,
-    });
-    if (killed.error || killed.status !== 0) {
-      try {
-        child.kill();
-      } catch {
-        // Process already exited.
-      }
-    }
+    terminateWindowsTree(child);
     await raceWithTimeout(closePromise, SHUTDOWN_GRACE_MS, () => undefined);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      removeExitListener();
+    }
     return;
   }
 
   const pgid = child.pid;
   const directExited = child.exitCode !== null || child.signalCode !== null;
   if (directExited && !isPosixGroupAlive(pgid)) {
+    removeExitListener();
     await raceWithTimeout(closePromise, PIPE_DRAIN_GRACE_MS, () => undefined);
     return;
   }
@@ -207,9 +232,13 @@ async function stopHarnessProcess(
   signalPosixProcess(child, 'SIGTERM');
 
   const groupExitedGracefully = await waitForPosixGroupExit(pgid, SHUTDOWN_GRACE_MS);
-  if (!groupExitedGracefully) {
+  let groupAlive = !groupExitedGracefully;
+  if (groupAlive) {
     signalPosixProcess(child, 'SIGKILL');
-    await waitForPosixGroupExit(pgid, SHUTDOWN_GRACE_MS);
+    groupAlive = !(await waitForPosixGroupExit(pgid, SHUTDOWN_GRACE_MS));
+  }
+  if (!groupAlive) {
+    removeExitListener();
   }
   await raceWithTimeout(closePromise, PIPE_DRAIN_GRACE_MS, () => undefined);
 }
@@ -246,7 +275,8 @@ async function waitForHealth(
     }
 
     try {
-      const res = await fetch(healthUrl, { signal: AbortSignal.timeout(5_000) });
+      const pollTimeoutMs = Math.max(1, Math.min(5_000, deadline - Date.now()));
+      const res = await fetch(healthUrl, { signal: AbortSignal.timeout(pollTimeoutMs) });
       if (res.ok) {
         const body = (await res.json()) as Record<string, unknown>;
         const modeOk =
@@ -269,7 +299,10 @@ async function waitForHealth(
       lastError = err instanceof Error ? err.message : String(err);
     }
 
-    await new Promise((resolve) => setTimeout(resolve, HEALTH_POLL_INTERVAL_MS));
+    const sleepMs = Math.min(HEALTH_POLL_INTERVAL_MS, deadline - Date.now());
+    if (sleepMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+    }
   }
 
   throw new Error(
@@ -297,10 +330,17 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       const repoRoot = path.resolve(import.meta.dirname, '..', '..');
       const serverDir = path.join(repoRoot, 'server');
       const isPosix = process.platform !== 'win32';
+      const startupDeadline = Date.now() + HEALTH_TIMEOUT_MS;
 
       let lastErr: unknown;
       for (let attempt = 0; attempt < MAX_SPAWN_ATTEMPTS; attempt += 1) {
+        if (attempt > 0 && startupDeadline - Date.now() < HEALTH_POLL_INTERVAL_MS) {
+          break;
+        }
         const port = await pickWorkerPort(workerInfo.parallelIndex, attempt);
+        if (attempt > 0 && startupDeadline - Date.now() < HEALTH_POLL_INTERVAL_MS) {
+          break;
+        }
         const instanceId = randomUUID();
         const url = `http://${HOST}:${port}`;
         const stdoutDecoder = new StringDecoder('utf8');
@@ -335,16 +375,23 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
           },
         );
 
-        // Fixture teardown never runs if the worker exits while waitForHealth is pending (e.g. Ctrl-C),
-        // and the detached group does not receive the terminal's SIGINT, so signal it on exit.
-        const killOnExit = () => signalPosixProcess(child, 'SIGTERM');
-        if (isPosix) {
-          process.once('exit', killOnExit);
-        }
+        // Fixture teardown never runs if the worker exits while waitForHealth is pending
+        // (e.g. Ctrl-C / IPC __stop__), so terminate the harness tree synchronously on exit.
+        const killOnExit = () => {
+          if (isPosix) {
+            signalPosixProcess(child, 'SIGTERM');
+          } else {
+            terminateWindowsTree(child);
+          }
+        };
+        const removeExitListener = () => process.removeListener('exit', killOnExit);
+        process.once('exit', killOnExit);
 
         const closePromise = new Promise<void>((resolve) => {
           child.once('close', () => {
-            process.removeListener('exit', killOnExit);
+            if (!isPosix || child.pid === undefined || !isPosixGroupAlive(child.pid)) {
+              removeExitListener();
+            }
             logs = appendBounded(logs, stdoutDecoder.end() + stderrDecoder.end());
             resolve();
           });
@@ -362,6 +409,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
         });
 
         try {
+          const remainingMs = Math.max(0, startupDeadline - Date.now());
           await waitForHealth(
             url,
             child,
@@ -369,12 +417,16 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
             () => logs,
             () => spawnError,
             instanceId,
+            remainingMs,
           );
         } catch (err) {
-          await stopHarnessProcess(child, closePromise);
+          await stopHarnessProcess(child, closePromise, removeExitListener);
           lastErr = err;
           const isBindCollision =
-            !spawnError && attempt + 1 < MAX_SPAWN_ATTEMPTS && BIND_COLLISION_RE.test(logs);
+            !spawnError &&
+            attempt + 1 < MAX_SPAWN_ATTEMPTS &&
+            Date.now() < startupDeadline &&
+            BIND_COLLISION_RE.test(logs);
           if (isBindCollision) {
             continue;
           }
@@ -384,15 +436,18 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
         try {
           await use(url);
         } finally {
-          await stopHarnessProcess(child, closePromise);
+          await stopHarnessProcess(child, closePromise, removeExitListener);
         }
         return;
       }
 
       throw lastErr instanceof Error ? lastErr : new Error('Failed to start isolated harness server.');
     },
-    // Outlast HEALTH_TIMEOUT_MS so waitForHealth can report captured harness logs before Playwright gives up.
-    { scope: 'worker', timeout: HEALTH_TIMEOUT_MS + 30_000 },
+    // Cover the shared HEALTH_TIMEOUT_MS startup window plus worst-case per-attempt teardown/drain grace.
+    {
+      scope: 'worker',
+      timeout: HEALTH_TIMEOUT_MS + MAX_SPAWN_ATTEMPTS * (2 * SHUTDOWN_GRACE_MS + PIPE_DRAIN_GRACE_MS) + 15_000,
+    },
   ],
 
   baseURL: async ({ harnessUrl }, use) => {
