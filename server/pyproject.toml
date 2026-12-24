@@ -94,6 +94,7 @@ files = [
     "../rebuild.py",
     "../scripts/build_release_bundle.py",
     "../scripts/install_plugin.py",
+    "../scripts/launch_mcp.py",
 ]
 warn_unused_ignores = true
 warn_redundant_casts = true

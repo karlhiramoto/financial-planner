@@ -60,18 +60,22 @@ Strict allowlist of Antigravity manifest fields (unknown top-level keys are sile
 - `suggestedPrompts`: Exactly 3 non-empty strings.
 
 ### 2.2 `mcp_config.json`
-Antigravity expands `${PLUGIN_ROOT}` (read-only unpacked plugin directory) and `${PLUGIN_DATA}` (persistent per-plugin data directory outside git). Server keys are globally namespaced `<plugin>_<server>` by Antigravity (`financial-planner_planner`):
+Antigravity expands `${PLUGIN_ROOT}` (read-only unpacked plugin directory) and `${PLUGIN_DATA}` (persistent per-plugin data directory outside git for installed plugins; expands to `""` for checkouts loaded via `~/.gemini/config/plugins.json`). Server keys are globally namespaced `<plugin>_<server>` by Antigravity (`financial-planner_planner`):
 ```json
 {
   "mcpServers": {
     "planner": {
       "command": "uv",
       "args": [
-        "--directory",
-        "${PLUGIN_ROOT}/server",
         "run",
-        "--frozen",
-        "financial-planner-mcp",
+        "--no-project",
+        "--no-config",
+        "--quiet",
+        "python",
+        "-I",
+        "${PLUGIN_ROOT}/scripts/launch_mcp.py",
+        "--plugin-root",
+        "${PLUGIN_ROOT}",
         "--data-dir",
         "${PLUGIN_DATA}"
       ],
@@ -80,13 +84,13 @@ Antigravity expands `${PLUGIN_ROOT}` (read-only unpacked plugin directory) and `
         "PYTHONDONTWRITEBYTECODE": "1",
         "UV_COMPILE_BYTECODE": "1",
         "UV_NO_PROGRESS": "1",
-        "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv"
+        "VIRTUAL_ENV": ""
       }
     }
   }
 }
 ```
-Setting `UV_PROJECT_ENVIRONMENT` to `${PLUGIN_DATA}/venv` alongside `--frozen`, `UV_NO_PROGRESS=1`, and `PYTHONDONTWRITEBYTECODE=1` keeps `${PLUGIN_ROOT}` 100% read-only safe (required for Antigravity Marketplace and unpacked GitHub Release installs), prevents Windows `.exe` lock collisions against a developer's local `server/.venv`, trusts the SHA-256-verified `server/uv.lock` without re-resolving against custom/corporate `uv.toml` default indexes or failing offline (while GitHub Actions CI keeps `--locked` to catch lockfile drift), and keeps MCP stderr clean. On POSIX, `financial_planner.main:cli` installs a clean `SIGTERM` handler that exits `0` so host plugin toggles/reloads do not report `exit status 143`.
+Delegating startup to the stdlib-only [`scripts/launch_mcp.py`](../scripts/launch_mcp.py) avoids hardcoding `UV_PROJECT_ENVIRONMENT="${PLUGIN_DATA}/venv"` (which becomes `"/venv"` on read-only root filesystems when Antigravity expands `${PLUGIN_DATA}` to `""` under `plugins.json`), while setting `"VIRTUAL_ENV": ""` prevents the outer `uv run` from inspecting an inherited broken or untrusted `VIRTUAL_ENV`. The launcher strips inherited `VIRTUAL_ENV`, `UV_PROJECT`, `UV_LOCKED`, `UV_ACTIVE`, `UV_NO_SYNC`, `UV_NO_PROJECT`, `PYTHONPATH`, and `PYTHONHOME`, falls back safely (checking `FINANCIAL_PLANNER_DATA_DIR`, then `PLUGIN_DATA`, then `~/.local/share/financial-planner` or `%LOCALAPPDATA%\financial-planner`) whenever `--data-dir` is empty, unexpanded, relative, a control-char/loop path, a filesystem root, bare `$HOME`, or inside `${PLUGIN_ROOT}`, creates the data directory with mode `0700` on POSIX (using `O_NOFOLLOW` + `fchmod`, never chmodding symlinks), sets `UV_PROJECT_ENVIRONMENT=<data_dir>/venv` (keeping `${PLUGIN_ROOT}` 100% read-only safe and preventing Windows `.exe` lock collisions against `server/.venv`), and launches `uv --directory <plugin_root>/server run --frozen financial-planner-mcp --data-dir <data_dir>` (using `os.execve` on POSIX so no intermediate Python wrapper process remains; `subprocess.run` on Windows). On POSIX, `financial_planner.main:cli` installs a clean `SIGTERM` handler that exits `0` so host plugin toggles/reloads do not report `exit status 143`. Passing `--frozen` alongside `UV_NO_PROGRESS=1` and `PYTHONDONTWRITEBYTECODE=1` trusts the SHA-256-verified `server/uv.lock` without re-resolving against custom/corporate `uv.toml` default indexes or failing offline (while GitHub Actions CI keeps `--locked` to catch lockfile drift), and keeps MCP stderr clean.
 > **Design Choice — No Auto-Connecting Remote Broker MCPs in `mcp_config.json`:** Remote broker MCP endpoints (IBKR, Robinhood, Schwab) are **never** configured directly in `mcp_config.json`, because Antigravity connects to configured servers on every startup regardless of the user's current VPN/country. Instead, `financial-planner-mcp` invokes official remote MCP endpoints strictly on demand inside `connectors/mcp_readonly_client.py` (see `design/03-connectors-and-sync.md`).
 
 ### 2.3 `hooks.json`
@@ -113,7 +117,7 @@ The same checkout is also a Claude Code plugin. Each host reads only its own fil
 | :--- | :--- | :--- |
 | Manifest | root `plugin.json` | `.claude-plugin/plugin.json` (identity fields mirror the root manifest) |
 | Marketplace | `~/.gemini/config/plugins.json` registration | `.claude-plugin/marketplace.json` (`source: "./"`) |
-| MCP server | `mcp_config.json` (`${PLUGIN_ROOT}`, `--data-dir ${PLUGIN_DATA}`) | inline `mcpServers.planner` (`${CLAUDE_PLUGIN_ROOT}`, `--host-mode claude-code`, no `--data-dir`) |
+| MCP server | `mcp_config.json` (`scripts/launch_mcp.py`, `${PLUGIN_ROOT}`, `--data-dir ${PLUGIN_DATA}`) | inline `mcpServers.planner` (`${CLAUDE_PLUGIN_ROOT}`, `--host-mode claude-code`, no `--data-dir`) |
 | PreToolUse guard | root `hooks.json` → `python hooks/readonly_guard.py` | inline `hooks` → `uv run --quiet --no-config --offline --no-sync --directory "${CLAUDE_PLUGIN_ROOT}/server" python -I "${CLAUDE_PLUGIN_ROOT}/hooks/readonly_guard.py" --format claude` |
 | Runtime rules | `rules/AGENTS.md` (loaded by Antigravity) | `SessionStart` → `uv run --quiet --no-config --offline --no-sync --directory "${CLAUDE_PLUGIN_ROOT}/server" python -I "${CLAUDE_PLUGIN_ROOT}/hooks/session_rules.py"` emits `rules/AGENTS.md` |
 | Skills | `skills/<name>/SKILL.md` | same files |
@@ -139,7 +143,7 @@ ${PLUGIN_DATA}/
     ├── gdrive/                 # Incremental downloads from linked Google Drive folders
     └── manual/                 # User drop-folder or browser-assisted statement downloads
 ```
-If `--data-dir` is omitted, empty/blank (e.g., if a host expands `${PLUGIN_DATA}` to `""`), or resolves to the plugin repository root, `resolve_data_dir_arg()` automatically falls back to the platform user-data dir (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` on Linux/macOS) so personal state can never land inside git. If `--demo` is passed, seed an isolated `demo_ledger.db` (never touching real `ledger.db`).
+If `--data-dir` is omitted, empty/blank (e.g., if a host expands `${PLUGIN_DATA}` to `""`), unexpanded (e.g., `"${PLUGIN_DATA}"`, `"$PLUGIN_DATA/..."`, `"$PLUGIN_ROOT/..."`), relative, a control-char/symlink-loop/`..`-under-missing-segment path, a filesystem root, bare `$HOME`, or inside the plugin repository root, `resolve_data_dir_arg()` automatically falls back to the platform user-data dir (`%LOCALAPPDATA%\financial-planner` on Windows, `~/.local/share/financial-planner` on Linux/macOS) so personal state can never land inside git. If `--demo` is passed, seed an isolated `demo_ledger.db` (never touching real `ledger.db`).
 
 ## 3. MCP App Bundling & CSP Requirements
 
@@ -161,7 +165,7 @@ The repository root provides a stdlib-only Python 3.12+ script ([`rebuild.py`](.
 - **Offline Smoke, Verification & Registration:** Verifies `financial-planner-mcp --help` (`--no-sync`), `hooks/readonly_guard.py` with both Antigravity (`allow` + `deny`) and Claude Code (`--format claude`, enforcing empty stdout on allow + `permissionDecision: "deny"` on `mcp__ibkr__place_order`) `PreToolUse` JSON probes, and `hooks/session_rules.py` (`SessionStart` JSON containing `additionalContext`); optionally runs `--pull` (`git pull --ff-only` verified against `git rev-parse --show-toplevel`, self-re-executing if `rebuild.py` itself changed), `--fetch-ui` (downloads SHA-256-verified prebuilt `dashboard-vX.Y.Z.html` from GitHub Releases so git-checkout users without Node.js 22+ can refresh the UI), `--clean` (confined strictly inside repo build/venv dirs with read-only retry on Windows, never touching `${PLUGIN_DATA}` or OS Keyring), `--test` (`pytest` + `vitest`), `--install-browsers`, `--e2e` (offline `npm exec --no -- playwright test` with `UV_NO_SYNC=1`), `--check-only` (exiting non-zero on hard bundle/JSON/collision defects), `--dry-run`, and opt-in `--register` (atomic merge into `~/.gemini/config/plugins.json`, detecting duplicate plugin collisions, BOM-encoded files, and refusing temporary git worktrees or conflicting paths unless `--force-register`).
 
 ### 4.1.1 Zero-Build GitHub Releases, Installer & Built-In Updater
-- **Release Packaging (`scripts/build_release_bundle.py` & `.github/workflows/release.yml`):** On every semver tag `vX.Y.Z`, CI verifies manifest version parity (`plugin.json`, `.claude-plugin/plugin.json`, `server/pyproject.toml`, `server/src/financial_planner/__init__.py`), runs the full Python + UI test suites, builds & CSP-verifies `ui_dist/dashboard.html`, smoke-tests the unpacked bundle inside a strictly `chmod -R a-w` read-only `${PLUGIN_ROOT}` with `UV_PROJECT_ENVIRONMENT="${PLUGIN_DATA}/venv"` and `uv run --frozen` (including under a hostile `UV_CONFIG_FILE` declaring an unreachable default index and `exclude-newer`), and publishes `financial-planner-vX.Y.Z-plugin.zip` (embedding `RELEASE_METADATA.json` + `managed_files` and excluding dev/test files and root `AGENTS.md`), standalone `dashboard-vX.Y.Z.html`, `install_plugin.py`, and `SHA256SUMS.txt` to GitHub Releases.
+- **Release Packaging (`scripts/build_release_bundle.py` & `.github/workflows/release.yml`):** On every semver tag `vX.Y.Z`, CI verifies manifest version parity (`plugin.json`, `.claude-plugin/plugin.json`, `server/pyproject.toml`, `server/src/financial_planner/__init__.py`), runs the full Python + UI test suites, builds & CSP-verifies `ui_dist/dashboard.html`, smoke-tests the unpacked bundle inside a strictly `chmod -R a-w` read-only `${PLUGIN_ROOT}` via `scripts/launch_mcp.py` in both installed (`${PLUGIN_DATA}/venv`) and empty `${PLUGIN_DATA}` modes (including under a hostile `UV_CONFIG_FILE` declaring an unreachable default index and `exclude-newer`), and publishes `financial-planner-vX.Y.Z-plugin.zip` (embedding `RELEASE_METADATA.json` + `managed_files` + `scripts/launch_mcp.py`, excluding dev/test files and root `AGENTS.md`), standalone `dashboard-vX.Y.Z.html`, `install_plugin.py`, and `SHA256SUMS.txt` to GitHub Releases.
 - **Zero-Node First-Time Installer (`scripts/install_plugin.py`):** Stdlib-only Python 3.12+ installer (with automatic macOS `/etc/ssl/cert.pem` CA fallback when Homebrew Python has `cafile=None`) that downloads and SHA-256-verifies the latest GitHub Release zip directly into `~/.gemini/config/plugins/financial-planner/` (zero `git` and zero Node.js required), probes standard `uv` install locations with PATH warnings if needed, and proactively pre-warms `${PLUGIN_DATA}/venv` via `uv sync --frozen --no-dev` (with Windows locked-`.exe` `--inexact --no-install-project` fallback, `--skip-venv-sync`, and opt-in `--use-system-uv-index` for strictly firewalled enterprise mirrors that block `files.pythonhosted.org`, without touching `ledger.db`, `profile.yaml`, `imports/`, `backups/`, or OS Keyring).
 - **Deterministic In-Plugin Updater (`server/src/financial_planner/updater.py` & `tools/updates.py`):** Supports `release_managed` (SHA-256 + zip-slip + CSP verification, staging, rollback snapshot, and Windows-safe in-place atomic file sync), `git_checkout` (clean `main` fast-forward + local Vite build or prebuilt release `dashboard.html` fetch), and `marketplace_readonly` (strictly advisory). After updating `release_managed` or `git_checkout` files and persisting `update_state.json`, runs a best-effort `uv sync --frozen --no-dev --inexact --no-install-project` dependency pre-warm against an already-initialized runtime venv (preserving existing editable/dev packages and unlocked Windows launchers) so restarting the MCP server completes in milliseconds with zero downloads. Honors zero outbound network at MCP server startup and in Demo Mode; in Live Mode, new `profile.yaml` files default `auto_check_updates: true` (existing profiles with `auto_check_updates: false` are preserved; toggleable anytime in **Connections**) so the dashboard performs at most one silent 24h ETag-cached GitHub Releases check after initial render.
 

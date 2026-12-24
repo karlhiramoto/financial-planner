@@ -12,6 +12,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_DIR = REPO_ROOT / ".claude-plugin"
 UV_HOOK_PREFIX = [
@@ -95,18 +97,53 @@ def test_claude_marketplace_lists_this_plugin_at_repo_root() -> None:
     assert entries[claude["name"]]["source"] == "./"
 
 
-def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() -> None:
+def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     antigravity_server = _load(REPO_ROOT / "mcp_config.json")["mcpServers"]["planner"]
     antigravity_args = antigravity_server["args"]
     antigravity_env = antigravity_server["env"]
-    # Runtime launchers MUST use `--frozen` (never `--locked`) so custom/corporate uv.toml indexes and offline runs work.
-    assert "--frozen" in antigravity_args
-    assert "--locked" not in antigravity_args
+    # Antigravity routes through stdlib `scripts/launch_mcp.py` so empty `${PLUGIN_DATA}` never becomes `/venv`.
+    assert antigravity_server["command"] == "uv"
+    assert antigravity_args == [
+        "run",
+        "--no-project",
+        "--no-config",
+        "--quiet",
+        "python",
+        "-I",
+        "${PLUGIN_ROOT}/scripts/launch_mcp.py",
+        "--plugin-root",
+        "${PLUGIN_ROOT}",
+        "--data-dir",
+        "${PLUGIN_DATA}",
+    ]
+    assert (REPO_ROOT / "scripts" / "launch_mcp.py").is_file()
     assert antigravity_env["PYTHONUTF8"] == "1"
     assert antigravity_env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert antigravity_env["UV_COMPILE_BYTECODE"] == "1"
     assert antigravity_env["UV_NO_PROGRESS"] == "1"
-    assert antigravity_env["UV_PROJECT_ENVIRONMENT"] == "${PLUGIN_DATA}/venv"
+    assert antigravity_env["VIRTUAL_ENV"] == ""
+    assert "UV_PROJECT_ENVIRONMENT" not in antigravity_env
+
+    # Runtime launcher MUST use `--frozen` (never `--locked`) so custom/corporate uv.toml indexes and offline runs work.
+    launch_spec = importlib.util.spec_from_file_location("launch_mcp_manifest_check", REPO_ROOT / "scripts" / "launch_mcp.py")
+    assert launch_spec is not None and launch_spec.loader is not None
+    launch_mod = importlib.util.module_from_spec(launch_spec)
+    launch_spec.loader.exec_module(launch_mod)
+    monkeypatch.setattr(launch_mod, "find_uv_binary", lambda *_a, **_kw: "/fake/uv")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    _uv_bin, launched_cmd, launched_env, _data_dir = launch_mod.build_launch_spec(
+        ["--plugin-root", str(REPO_ROOT), "--data-dir", ""],
+        env={"PATH": "", "UV_PROJECT_ENVIRONMENT": "/venv"},
+        platform="linux",
+        home=fake_home,
+    )
+    assert "--frozen" in launched_cmd
+    assert "--offline" not in launched_cmd
+    assert "--locked" not in launched_cmd
+    assert launched_env["UV_PROJECT_ENVIRONMENT"] == str((fake_home / ".local" / "share" / "financial-planner" / "venv").resolve())
 
     claude = _load(CLAUDE_DIR / "plugin.json")
     claude_server = claude["mcpServers"]["planner"]
@@ -115,8 +152,15 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode() ->
     assert claude_server["command"] == "uv"
     assert "--frozen" in claude_args
     assert "--locked" not in claude_args
-    assert claude_args[:5] == [a.replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}") for a in antigravity_args[:5]]
-    assert claude_args[5:] == ["--host-mode", "claude-code"]
+    assert claude_args == [
+        "--directory",
+        "${CLAUDE_PLUGIN_ROOT}/server",
+        "run",
+        "--frozen",
+        "financial-planner-mcp",
+        "--host-mode",
+        "claude-code",
+    ]
     # ${CLAUDE_PLUGIN_DATA} is deleted on uninstall and --data-dir is omitted so default_data_dir() is used.
     assert "--data-dir" not in claude_args
     assert not any("CLAUDE_PLUGIN_DATA" in a for a in claude_args)

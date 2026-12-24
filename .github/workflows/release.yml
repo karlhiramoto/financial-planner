@@ -89,9 +89,11 @@ jobs:
           python3 -m zipfile -e release-dist/financial-planner-v*-plugin.zip "$PLUGIN_RO"
           chmod -R a-w "$PLUGIN_RO"
           trap 'chmod -R u+w "$PLUGIN_RO" 2>/dev/null || true; rm -rf "$TMP_ROOT"' EXIT
-          PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 UV_PROJECT_ENVIRONMENT="$PLUGIN_DATA/venv" \
-            uv --directory "$PLUGIN_RO/server" run --frozen financial-planner-mcp --help >/dev/null
+          PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 \
+            uv run --no-project --no-config --quiet python -I "$PLUGIN_RO/scripts/launch_mcp.py" \
+            --plugin-root "$PLUGIN_RO" --data-dir "$PLUGIN_DATA" --help >/dev/null
           test ! -e "$PLUGIN_RO/server/.venv"
+          test -d "$PLUGIN_DATA/venv"
           test -f "$PLUGIN_RO/server/src/financial_planner/ui_dist/dashboard.html"
           cat > "$TMP_ROOT/hostile_uv.toml" <<'EOF'
           exclude-newer = "2020-01-01T00:00:00Z"
@@ -101,9 +103,22 @@ jobs:
           url = "http://127.0.0.1:1/simple/"
           default = true
           EOF
-          UV_CONFIG_FILE="$TMP_ROOT/hostile_uv.toml" PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 UV_PROJECT_ENVIRONMENT="$PLUGIN_DATA/venv" \
-            uv --directory "$PLUGIN_RO/server" run --frozen --offline financial-planner-mcp --help >/dev/null
-          echo "Read-only PLUGIN_ROOT & hostile uv.toml smoke test passed."
+          UV_CONFIG_FILE="$TMP_ROOT/hostile_uv.toml" PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 \
+            uv run --no-project --no-config --quiet python -I "$PLUGIN_RO/scripts/launch_mcp.py" \
+            --plugin-root "$PLUGIN_RO" --data-dir "$PLUGIN_DATA" --uv-offline --help >/dev/null
+          EMPTY_HOME="$TMP_ROOT/empty_home"
+          mkdir -p "$EMPTY_HOME"
+          ORIG_UV_CACHE_DIR="$(uv cache dir)"
+          ORIG_UV_PYTHON_DIR="$(uv python dir)"
+          env -u FINANCIAL_PLANNER_DATA_DIR -u PLUGIN_DATA \
+            HOME="$EMPTY_HOME" UV_CACHE_DIR="$ORIG_UV_CACHE_DIR" UV_PYTHON_INSTALL_DIR="$ORIG_UV_PYTHON_DIR" \
+            UV_CONFIG_FILE="$TMP_ROOT/hostile_uv.toml" UV_PROJECT_ENVIRONMENT="/venv" \
+            PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 \
+            uv run --no-project --no-config --quiet python -I "$PLUGIN_RO/scripts/launch_mcp.py" \
+            --plugin-root "$PLUGIN_RO" --data-dir "" --uv-offline --help >/dev/null
+          test ! -e "$PLUGIN_RO/server/.venv"
+          test -d "$EMPTY_HOME/.local/share/financial-planner/venv"
+          echo "Read-only PLUGIN_ROOT, empty PLUGIN_DATA, & hostile uv.toml smoke test passed."
 
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -58,32 +59,111 @@ from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore, get_sec
 from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
 
 
+_INVALID_DATA_DIR_LITERALS = frozenset(
+    {".", "./", ".\\", "~", "~/", "${PLUGIN_DATA}", "$PLUGIN_DATA", "${PLUGIN_ROOT}", "$PLUGIN_ROOT"}
+)
+_UNEXPANDED_VAR_PREFIXES = ("$PLUGIN_DATA", "$PLUGIN_ROOT")
+_WIN_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+
+
+def _validate_data_dir_candidate(raw: str | Path | None, *, plugin_root: Path) -> Path | None:
+    """Return a safe resolved absolute data dir, or `None` if unsafe/unusable."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if (
+        not cleaned
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        or cleaned in _INVALID_DATA_DIR_LITERALS
+        or "${" in cleaned
+        or any(cleaned == p or cleaned.startswith((f"{p}/", f"{p}\\")) for p in _UNEXPANDED_VAR_PREFIXES)
+    ):
+        return None
+    try:
+        expanded = Path(cleaned).expanduser()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if _WIN_DRIVE_REL_RE.match(cleaned) or not expanded.is_absolute():
+        return None
+    try:
+        ancestor = expanded
+        missing_parts: list[str] = []
+        while not os.path.lexists(ancestor) and ancestor != ancestor.parent:
+            missing_parts.append(ancestor.name)
+            ancestor = ancestor.parent
+        if ".." in missing_parts:
+            return None
+        resolved_base = ancestor.resolve(strict=True)
+        resolved = resolved_base.joinpath(*reversed(missing_parts)) if missing_parts else resolved_base
+        resolved_root = plugin_root.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if resolved == resolved.parent:
+        return None
+    if resolved == resolved_root or resolved.is_relative_to(resolved_root):
+        return None
+    if os.path.exists(resolved_root):
+        for cur in (resolved, *resolved.parents):
+            try:
+                if os.path.exists(cur) and os.path.samefile(cur, resolved_root):
+                    return None
+            except OSError:
+                continue
+    try:
+        resolved_home = Path.home().resolve()
+    except (OSError, ValueError, RuntimeError):
+        resolved_home = None
+    if resolved_home is not None:
+        if resolved == resolved_home:
+            return None
+        try:
+            if os.path.exists(resolved) and os.path.exists(resolved_home) and os.path.samefile(resolved, resolved_home):
+                return None
+        except OSError:
+            pass
+    return resolved
+
+
 def default_data_dir() -> Path:
-    env_dir = (os.environ.get("FINANCIAL_PLANNER_DATA_DIR") or os.environ.get("PLUGIN_DATA") or "").strip()
-    if env_dir:
-        return Path(env_dir)
+    plugin_root = Path(__file__).resolve().parents[3]
+    for var in ("FINANCIAL_PLANNER_DATA_DIR", "PLUGIN_DATA"):
+        candidate = _validate_data_dir_candidate(os.environ.get(var), plugin_root=plugin_root)
+        if candidate is not None:
+            return candidate
     if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        return base / "financial-planner"
-    return Path.home() / ".local" / "share" / "financial-planner"
+        local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            valid_local = _validate_data_dir_candidate(local_app_data, plugin_root=plugin_root)
+            if valid_local is not None:
+                win_candidate = _validate_data_dir_candidate(
+                    valid_local / "financial-planner", plugin_root=plugin_root
+                )
+                if win_candidate is not None:
+                    return win_candidate
+        fallback = Path.home() / "AppData" / "Local" / "financial-planner"
+    else:
+        fallback = Path.home() / ".local" / "share" / "financial-planner"
+    validated = _validate_data_dir_candidate(fallback, plugin_root=plugin_root)
+    if validated is None:
+        raise ValueError(
+            f"Default data directory '{fallback}' resolves to an unsafe location "
+            "(root, bare home, symlink loop, or inside plugin root)."
+        )
+    return validated
 
 
 def resolve_data_dir_arg(raw: str | Path | None) -> Path:
-    """Resolve `--data-dir` safely, falling back to `default_data_dir()` if blank or inside the plugin repo.
+    """Resolve `--data-dir` safely, falling back to `default_data_dir()` if invalid or inside the plugin repo.
 
     Guards against host environments where `${PLUGIN_DATA}` expands to `""`, unexpanded
-    `"${PLUGIN_DATA}"`, or `"."` (which resolves to `plugin_root/server` via `uv --directory`).
+    `"${PLUGIN_DATA}"`, `"$PLUGIN_DATA/..."`, relative paths, filesystem roots, bare home,
+    control chars, symlink loops, or `"."` (which resolves to `plugin_root/server`).
     """
-    if raw is None:
-        return default_data_dir()
-    cleaned = str(raw).strip()
-    if cleaned in {"", ".", "./", ".\\", "${PLUGIN_DATA}", "$PLUGIN_DATA"}:
-        return default_data_dir()
-    candidate = Path(cleaned).resolve()
     plugin_root = Path(__file__).resolve().parents[3]
-    if candidate == plugin_root or candidate.is_relative_to(plugin_root):
-        return default_data_dir()
-    return candidate
+    candidate = _validate_data_dir_candidate(raw, plugin_root=plugin_root)
+    if candidate is not None:
+        return candidate
+    return default_data_dir()
 
 
 def _read_profile_bytes(data_dir: Path) -> bytes | None:

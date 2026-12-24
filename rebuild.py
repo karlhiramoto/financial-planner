@@ -2077,7 +2077,7 @@ def run_rebuild(
             venv_dir = root / "server" / ".venv"
             print(
                 f"  Server dev/test venv: {'present' if venv_dir.is_dir() else 'not created yet'} "
-                "(server/.venv; Antigravity runtime uses UV_PROJECT_ENVIRONMENT=${PLUGIN_DATA}/venv)"
+                "(server/.venv; Antigravity runtime uses UV_PROJECT_ENVIRONMENT=<data_dir>/venv via scripts/launch_mcp.py)"
             )
         report.registration = check_plugin_registration(
             root,

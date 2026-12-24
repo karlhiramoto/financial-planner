@@ -194,7 +194,7 @@ def _install_clean_shutdown_handlers() -> Any:
 
 
 def cli(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server")
+    parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server", allow_abbrev=False)
     parser.add_argument("--data-dir", type=str, default=None, help="Private data directory (${PLUGIN_DATA})")
     parser.add_argument("--demo", action="store_true", help="Launch with isolated anonymized demo ledger")
     parser.add_argument(
@@ -209,7 +209,7 @@ def cli(argv: list[str] | None = None) -> None:
     if "${" in uv_env:
         logging.getLogger(__name__).warning(
             "UV_PROJECT_ENVIRONMENT contains an unexpanded placeholder (%r); "
-            "verify your MCP host expands ${PLUGIN_DATA} in mcp_config.json env values.",
+            "launch via scripts/launch_mcp.py or fix any custom/legacy UV_PROJECT_ENVIRONMENT override.",
             uv_env,
         )
 

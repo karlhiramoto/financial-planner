@@ -220,7 +220,7 @@ Remove-Item install_plugin.py
 
 Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and **Node.js 22.12+** (or pass `--fetch-ui` to download the verified pre-built dashboard HTML without Node.js).
 
-> **Runtime virtualenv note:** Antigravity runs the MCP server in an isolated virtualenv at `${PLUGIN_DATA}/venv` (`UV_PROJECT_ENVIRONMENT`), keeping `${PLUGIN_ROOT}` read-only, while `rebuild.py` manages `server/.venv` for local tests and Claude Code. On first Antigravity launch after upgrading from an older checkout, `uv` will populate `${PLUGIN_DATA}/venv` once from its cache (or PyPI if uncached). Deleting `${PLUGIN_DATA}/venv` safely resets only the runtime virtualenv without touching `ledger.db` or `profile.yaml`.
+> **Runtime virtualenv note:** Antigravity launches the MCP server through the stdlib-only [`scripts/launch_mcp.py`](./scripts/launch_mcp.py), which points `UV_PROJECT_ENVIRONMENT` at `${PLUGIN_DATA}/venv` (keeping `${PLUGIN_ROOT}` read-only) for installed plugins and falls back safely to `~/.local/share/financial-planner/venv` (or `%LOCALAPPDATA%\financial-planner\venv`) when `${PLUGIN_DATA}` expands to `""` (e.g., checkouts loaded via `~/.gemini/config/plugins.json`, avoiding `/venv` errors), while `rebuild.py` manages `server/.venv` for local tests and Claude Code. On first Antigravity launch after upgrading from an older checkout, `uv` will populate `<data_dir>/venv` once from its cache (or PyPI if uncached). Deleting `<data_dir>/venv` safely resets only the runtime virtualenv without touching `ledger.db` or `profile.yaml`.
 
 #### 1. Clone &amp; Build
 
