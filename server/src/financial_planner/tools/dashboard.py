@@ -5,7 +5,8 @@ allocation-filter and ticker-category tools.
 These moved verbatim from `main` (Phase 5.12). The `ui://` dashboard resource stays in `main`
 because `_load_dashboard_html` reads `main.UI_DIST_HTML`; the connections payload builder shared
 with `tools/sync.py` and `tools/backup.py` lives in `connections_payload.py` and arrives via
-`ToolContext.build_connections_payload`.
+`ToolContext.build_connections_payload`. The per-tab payloads shared by `open_financial_dashboard`
+and `app_get_dashboard_state` live in `dashboard_tabs.py`.
 """
 
 from __future__ import annotations
@@ -40,26 +41,14 @@ from ..constants import (
     MAX_TICKER_CATEGORY_TEXT_BYTES,
     SERVER_API_VERSION,
 )
+from ..dashboard_tabs import build_dashboard_tab, parse_allocation_filters
 from ..engines.accounts import compute_accounts_overview
-from ..engines.accumulation import simulate_working_years_plan as compute_working_years_plan
-from ..engines.analyst import analyze_portfolio_performance as compute_portfolio_performance
-from ..engines.drawdown import parse_drawdown_spend_inputs, simulate_retirement_drawdown as compute_retirement_drawdown
 from ..engines.net_worth import compute_net_worth_summary
 from ..engines.net_worth_history import (
     maybe_refresh_reconstructed_history,
     rebuild_net_worth_history as compute_rebuild_net_worth_history,
 )
-from ..engines.real_estate import get_real_estate_summary as compute_real_estate_summary
 from ..engines.rebalancer import compute_rebalancing_plan
-from ..engines.spending import (
-    analyze_spending as compute_spending_analysis,
-)
-from ..engines.tax_planner import (
-    analyze_tax_loss_harvesting as compute_tax_loss_harvesting,
-)
-from ..engines.tax_planner import (
-    simulate_tax_plan as compute_tax_plan_simulation,
-)
 from ..profile import (
     AllocationTargetConfig,
     CountryGroupConfig,
@@ -68,10 +57,7 @@ from ..profile import (
 )
 from ..tool_args import parse_finite_float as _parse_finite_float
 from ..tool_args import parse_int_range as _parse_int_range
-from ..tool_args import parse_non_negative_float as _parse_non_negative_float
-from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
 from ..tool_args import parse_strict_bool as _parse_strict_bool
-from ..tool_args import resolve_spending_window as _resolve_spending_window
 from ..util.currency import (
     SUPPORTED_DISPLAY_CURRENCIES,
     format_fx_pair,
@@ -82,6 +68,10 @@ from . import ToolContext
 
 _COUNTRY_GROUP_CODE_RE = re.compile(r"^[A-Z0-9_-]{1,16}$")
 _ISO_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+
+
+# Tabs whose payload `open_financial_dashboard` adds to its base snapshot.
+SNAPSHOT_TABS = frozenset({"accounts", "analyst", "tax", "spending", "real_estate", "planning"})
 
 
 def register(ctx: ToolContext) -> None:
@@ -182,68 +172,21 @@ def register(ctx: ToolContext) -> None:
             "ticker_categories": runtime.repo.list_ticker_categories(),
             "available_categories": runtime.repo.list_available_investment_categories(),
         }
-        if tab == "accounts":
-            structured["accounts_overview"] = compute_accounts_overview(
-                runtime.repo,
-                currency=active_ccy,
-                include_holdings=True,
-                include_zero_balance=True,
-                holdings_limit_per_account=host.holdings_limit_per_account,
-            )
-        elif tab == "analyst":
-            structured["analyst"] = compute_portfolio_performance(
-                runtime.repo,
-                timeframe="1Y",
-                benchmarks=["^GSPC", "^NDX"],
-                currency=active_ccy,
-            )
-        elif tab == "tax":
-            structured["tlh"] = compute_tax_loss_harvesting(
-                runtime.repo,
-                runtime.profile,
-            )
-            structured["tax_plan"] = compute_tax_plan_simulation(
-                runtime.repo,
-                runtime.profile,
-            )
-        elif tab == "spending":
-            s_start, s_end = _resolve_spending_window("90D")
-            with runtime._lifecycle_lock, runtime.shared_ledger("open_financial_dashboard"):
-                structured["spending"] = compute_spending_analysis(
-                    runtime.repo,
-                    start_date=s_start,
-                    end_date=s_end,
-                    currency=active_ccy,
-                    include_pending=False,
-                    run_pipeline=True,
+        if tab in SNAPSHOT_TABS:
+            # The base snapshot already carries `net_worth`, `rebalancing` and `connections`. Lists are
+            # shorter than in `app_get_dashboard_state` because the model may read this result.
+            structured.update(
+                build_dashboard_tab(
+                    runtime,
+                    _build_connections_payload,
+                    tab,
+                    active_ccy,
+                    operation="open_financial_dashboard",
+                    filters=None,
+                    holdings_limit_per_account=host.holdings_limit_per_account,
                     transaction_limit=100,
                     uncategorized_group_limit=25,
                 )
-        elif tab == "real_estate":
-            structured["real_estate"] = compute_real_estate_summary(
-                runtime.repo,
-                currency=active_ccy,
-            )
-        elif tab == "planning":
-            pa = runtime.profile.planning_assumptions
-            structured["accumulation"] = compute_working_years_plan(
-                runtime.repo,
-                runtime.profile,
-                monthly_surplus_usd=3500.0,
-                horizon_years=10,
-                extra_mortgage_usd=0.0,
-            )
-            structured["drawdown"] = compute_retirement_drawdown(
-                runtime.repo,
-                runtime.profile,
-                retirement_age=None,
-                life_expectancy=int(pa.life_expectancy),
-                annual_spend=float(pa.annual_spend),
-                annual_spend_currency=pa.annual_spend_currency,
-                strategy=pa.withdrawal_strategy,
-                runs=2000,
-                seed=42,
-                fx_stress_pct=0.0,
             )
         return ToolResult(
             content=[TextContent(type="text", text=summary_text)],
@@ -254,40 +197,6 @@ def register(ctx: ToolContext) -> None:
 
     def _resolve_strict_currency(currency: str | None) -> str:
         return runtime.resolve_display_currency(currency, strict=True)
-
-    def _parse_allocation_filters(
-        allocation_filters: dict[str, Any] | None,
-    ) -> tuple[float, Literal["cash_only", "tax_advantaged_first", "full_tax_aware"], float | None]:
-        if allocation_filters is not None and not isinstance(allocation_filters, dict):
-            raise ValueError("allocation_filters must be a JSON object or null.")
-        af = allocation_filters or {}
-        raw_contrib = af.get("contribution_usd")
-        if raw_contrib is None or (isinstance(raw_contrib, str) and not raw_contrib.strip()):
-            contribution = 0.0
-        else:
-            contribution = _parse_finite_float(raw_contrib, field="contribution_usd", default=0.0)
-        raw_mode = af.get("mode")
-        if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
-            mode_val: Literal["cash_only", "tax_advantaged_first", "full_tax_aware"] = "cash_only"
-        elif isinstance(raw_mode, str) and raw_mode.strip() in {
-            "cash_only",
-            "tax_advantaged_first",
-            "full_tax_aware",
-        }:
-            mode_val = raw_mode.strip()  # type: ignore[assignment]
-        else:
-            raise ValueError(
-                f"Unsupported rebalancing mode '{raw_mode}'. "
-                "Expected one of ['cash_only', 'full_tax_aware', 'tax_advantaged_first']."
-            )
-        raw_max_drift = af.get("max_drift_pct")
-        if raw_max_drift is None or (isinstance(raw_max_drift, str) and not raw_max_drift.strip()):
-            max_drift: float | None = None
-        else:
-            max_drift = _parse_non_negative_float(
-                raw_max_drift, field="max_drift_pct", default=2.0, max_value=100.0
-            )
-        return contribution, mode_val, max_drift
 
     def _validate_ticker_input(raw: Any) -> str:
         if not isinstance(raw, str):
@@ -338,7 +247,6 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Return full interactive payload for the requested MCP App tab."""
         runtime.reload_live_profile_if_changed()
-        f = filters or {}
         req_ccy = (currency or "").strip().upper() or (runtime.profile.base_currency or "USD").strip().upper()
         active_ccy = req_ccy if req_ccy in SUPPORTED_DISPLAY_CURRENCIES else "USD"
         base_info: dict[str, Any] = {
@@ -352,263 +260,19 @@ def register(ctx: ToolContext) -> None:
         }
         if runtime.last_profile_reload_warning:
             base_info["profile_reload_warning"] = runtime.last_profile_reload_warning
-        if tab == "overview":
-            base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
-            base_info["holdings_count"] = len(runtime.repo.list_latest_holdings())
-            base_info["properties"] = runtime.repo.list_properties_with_mortgages()
-        elif tab == "accounts":
-            raw_group = f.get("group")
-            if raw_group is None:
-                group_val: Literal["all", "brokers", "retirement", "banks", "debt"] = "all"
-            elif isinstance(raw_group, str) and raw_group.strip().lower() in {
-                "all",
-                "brokers",
-                "retirement",
-                "banks",
-                "debt",
-            }:
-                group_val = raw_group.strip().lower()  # type: ignore[assignment]
-            else:
-                raise ValueError(
-                    f"Unsupported group '{raw_group}'. Expected one of ['all', 'brokers', 'retirement', 'banks', 'debt']."
-                )
-            raw_inst = f.get("institution_id")
-            if raw_inst is not None and not isinstance(raw_inst, str):
-                raise ValueError("institution_id must be a string.")
-            inst_filter = raw_inst.strip() if isinstance(raw_inst, str) and raw_inst.strip() else None
-            raw_inc_h = f.get("include_holdings")
-            include_holdings = True if raw_inc_h is None else _parse_strict_bool(raw_inc_h, field="include_holdings")
-            raw_inc_z = f.get("include_zero_balance")
-            include_zero_balance = (
-                True if raw_inc_z is None else _parse_strict_bool(raw_inc_z, field="include_zero_balance")
-            )
-            base_info["accounts_overview"] = compute_accounts_overview(
-                runtime.repo,
-                currency=active_ccy,
-                group=group_val,
-                institution_id=inst_filter,
-                include_holdings=include_holdings,
-                include_zero_balance=include_zero_balance,
+        base_info.update(
+            build_dashboard_tab(
+                runtime,
+                _build_connections_payload,
+                tab,
+                active_ccy,
+                operation="app_get_dashboard_state",
+                filters=filters,
                 holdings_limit_per_account=None,
+                transaction_limit=250,
+                uncategorized_group_limit=50,
             )
-            base_info["ticker_categories"] = runtime.repo.list_ticker_categories()
-            base_info["available_categories"] = runtime.repo.list_available_investment_categories()
-        elif tab == "allocation":
-            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(f)
-            base_info["rebalancing"] = compute_rebalancing_plan(
-                runtime.repo,
-                contribution_usd=alloc_contrib,
-                mode=alloc_mode,
-                max_drift_pct=alloc_max_drift,
-            )
-            base_info["holdings"] = runtime.repo.list_latest_holdings()
-            base_info["ticker_categories"] = runtime.repo.list_ticker_categories()
-            base_info["available_categories"] = runtime.repo.list_available_investment_categories()
-        elif tab == "analyst":
-            raw_tf = str(f.get("timeframe") or "1Y").upper()
-            tf: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = (
-                raw_tf if raw_tf in {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"} else "1Y"  # type: ignore[assignment]
-            )
-            raw_bench = f.get("benchmarks")
-            bench_list = (
-                [str(b) for b in raw_bench]
-                if isinstance(raw_bench, list) and raw_bench
-                else ["^GSPC", "^NDX"]
-            )
-            base_info["analyst"] = compute_portfolio_performance(
-                runtime.repo,
-                timeframe=tf,
-                benchmarks=bench_list,
-                currency=active_ccy,
-            )
-        elif tab == "tax":
-            min_loss_usd = _parse_non_negative_float(f.get("min_loss_usd"), field="min_loss_usd", default=500.0)
-            min_loss_pct = _parse_non_negative_float(
-                f.get("min_loss_pct"), field="min_loss_pct", default=5.0, max_value=100.0
-            )
-            raw_pack = f.get("tax_residency_pack")
-            if raw_pack is None:
-                pack = None
-            elif isinstance(raw_pack, str):
-                pack = raw_pack.strip().upper() or None
-            else:
-                raise ValueError("tax_residency_pack must be a string.")
-            roth_conversion_usd = _parse_non_negative_float(
-                f.get("roth_conversion_usd"), field="roth_conversion_usd", default=0.0
-            )
-            gain_harvest_target_usd = _parse_non_negative_float(
-                f.get("gain_harvest_target_usd"), field="gain_harvest_target_usd", default=0.0
-            )
-            tax_year = _parse_optional_tax_year(f.get("tax_year"))
-            base_info["tlh"] = compute_tax_loss_harvesting(
-                runtime.repo,
-                runtime.profile,
-                min_loss_usd=min_loss_usd,
-                min_loss_pct=min_loss_pct,
-                tax_residency_pack=pack,
-            )
-            base_info["tax_plan"] = compute_tax_plan_simulation(
-                runtime.repo,
-                runtime.profile,
-                tax_year=tax_year,
-                roth_conversion_usd=roth_conversion_usd,
-                gain_harvest_target_usd=gain_harvest_target_usd,
-                tax_residency_pack=pack,
-            )
-        elif tab == "spending":
-            raw_pending = f.get("include_pending")
-            if raw_pending is None:
-                include_pending = False
-            elif isinstance(raw_pending, bool):
-                include_pending = raw_pending
-            else:
-                raise ValueError("include_pending must be a boolean.")
-            raw_start = f.get("start_date")
-            raw_end = f.get("end_date")
-            if raw_start is not None and not isinstance(raw_start, str):
-                raise ValueError("start_date must be a YYYY-MM-DD string.")
-            if raw_end is not None and not isinstance(raw_end, str):
-                raise ValueError("end_date must be a YYYY-MM-DD string.")
-            raw_window = f.get("window")
-            if raw_window is not None and not isinstance(raw_window, str):
-                raise ValueError("window must be a string.")
-            raw_category = f.get("category")
-            if raw_category is not None and not isinstance(raw_category, str):
-                raise ValueError("category must be a string.")
-            category_filter = raw_category.strip() if isinstance(raw_category, str) and raw_category.strip() else None
-            if category_filter is not None and len(category_filter) > 80:
-                raise ValueError("category must be <= 80 characters.")
-            s_start, s_end = _resolve_spending_window(
-                raw_window,
-                start_date=raw_start,
-                end_date=raw_end,
-            )
-            with runtime._lifecycle_lock, runtime.shared_ledger("app_get_dashboard_state"):
-                base_info["spending"] = compute_spending_analysis(
-                    runtime.repo,
-                    start_date=s_start,
-                    end_date=s_end,
-                    currency=active_ccy,
-                    include_pending=include_pending,
-                    run_pipeline=True,
-                    transaction_limit=250,
-                    category_filter=category_filter,
-                    uncategorized_group_limit=50,
-                )
-        elif tab == "real_estate":
-            raw_prop_id = f.get("property_id")
-            if raw_prop_id is not None and not isinstance(raw_prop_id, str):
-                raise ValueError("property_id must be a string.")
-            prop_id = raw_prop_id.strip() if isinstance(raw_prop_id, str) and raw_prop_id.strip() else None
-            raw_period = f.get("period")
-            if raw_period is not None and not isinstance(raw_period, str):
-                raise ValueError("period must be a string ('TTM', 'YTD', 'ALL', or 'YYYY').")
-            period_val = raw_period.strip() if isinstance(raw_period, str) and raw_period.strip() else "TTM"
-            base_info["real_estate"] = compute_real_estate_summary(
-                runtime.repo,
-                property_id=prop_id,
-                currency=active_ccy,
-                period=period_val,
-            )
-        elif tab == "planning":
-            pa = runtime.profile.planning_assumptions
-            monthly_surplus = _parse_non_negative_float(
-                f.get("monthly_surplus_usd"), field="monthly_surplus_usd", default=3500.0
-            )
-            horizon_years = _parse_int_range(
-                f.get("horizon_years"), field="horizon_years", default=10, min_val=1, max_val=50
-            )
-            extra_mortgage = _parse_non_negative_float(
-                f.get("extra_mortgage_usd"), field="extra_mortgage_usd", default=0.0
-            )
-            raw_ret_age = f.get("retirement_age")
-            retirement_age: int | None = (
-                None
-                if raw_ret_age is None or (isinstance(raw_ret_age, str) and not raw_ret_age.strip())
-                else _parse_int_range(
-                    raw_ret_age,
-                    field="retirement_age",
-                    default=int(pa.retirement_age),
-                    min_val=18,
-                    max_val=119,
-                )
-            )
-            life_expectancy = _parse_int_range(
-                f.get("life_expectancy"),
-                field="life_expectancy",
-                default=int(pa.life_expectancy),
-                min_val=19,
-                max_val=120,
-            )
-            has_legacy_spend, parsed_spend, parsed_spend_ccy, legacy_usd, legacy_eur = parse_drawdown_spend_inputs(
-                annual_spend=f.get("annual_spend"),
-                annual_spend_currency=f.get("annual_spend_currency"),
-                annual_spend_usd=f.get("annual_spend_usd"),
-                annual_spend_eur=f.get("annual_spend_eur"),
-                default_annual_spend=float(pa.annual_spend),
-                default_annual_spend_currency=pa.annual_spend_currency,
-                allow_numeric_strings=True,
-            )
-            drawdown_spend_kwargs: dict[str, Any]
-            if has_legacy_spend:
-                drawdown_spend_kwargs = {
-                    "annual_spend_usd": legacy_usd,
-                    "annual_spend_eur": legacy_eur,
-                }
-            else:
-                drawdown_spend_kwargs = {
-                    "annual_spend": parsed_spend if f.get("annual_spend") is not None else None,
-                    "annual_spend_currency": parsed_spend_ccy,
-                }
-            raw_strat = f.get("strategy")
-            if raw_strat is None:
-                strat_val: Literal["fixed_real", "guardrails", "vpw"] = pa.withdrawal_strategy
-            elif isinstance(raw_strat, str) and raw_strat.strip().lower() in {"fixed_real", "guardrails", "vpw"}:
-                strat_val = raw_strat.strip().lower()  # type: ignore[assignment]
-            else:
-                raise ValueError(
-                    f"Unsupported strategy '{raw_strat}'. Expected one of ['fixed_real', 'guardrails', 'vpw']."
-                )
-            runs = _parse_int_range(f.get("runs"), field="runs", default=2000, min_val=100, max_val=10000)
-            seed = _parse_int_range(f.get("seed"), field="seed", default=42, min_val=0, max_val=2**31 - 1)
-            fx_stress_pct = _parse_finite_float(
-                f.get("fx_stress_pct"), field="fx_stress_pct", default=0.0, min_val=-50.0, max_val=50.0
-            )
-            base_info["accumulation"] = compute_working_years_plan(
-                runtime.repo,
-                runtime.profile,
-                monthly_surplus_usd=monthly_surplus,
-                horizon_years=horizon_years,
-                extra_mortgage_usd=extra_mortgage,
-            )
-            base_info["drawdown"] = compute_retirement_drawdown(
-                runtime.repo,
-                runtime.profile,
-                retirement_age=retirement_age,
-                life_expectancy=life_expectancy,
-                **drawdown_spend_kwargs,
-                strategy=strat_val,
-                runs=runs,
-                seed=seed,
-                fx_stress_pct=fx_stress_pct,
-            )
-        elif tab == "connections":
-            if f.get("recheck_keyring") is True:
-                clear_fn = getattr(runtime.secrets, "clear_cache", None)
-                if callable(clear_fn):
-                    clear_fn()
-                else:
-                    reset_fn = getattr(runtime.secrets, "reset_lock_state", None)
-                    if callable(reset_fn):
-                        reset_fn()
-            conns = _build_connections_payload(include_ui_config=True)
-            base_info["connections"] = conns
-            base_info["plugin_update"] = conns.get("plugin_update")
-        else:
-            base_info["net_worth"] = compute_net_worth_summary(runtime.repo, currency=active_ccy)
-            base_info["properties"] = runtime.repo.list_properties_with_mortgages()
-            base_info["benchmarks_available"] = ["^GSPC", "^NDX", "VT", "VGK", "AGG"]
-            base_info["tax_lots_count"] = len(runtime.repo.list_open_tax_lots())
+        )
         if "plugin_update" not in base_info:
             base_info["plugin_update"] = read_local_plugin_update(runtime)
         return base_info
@@ -691,7 +355,7 @@ def register(ctx: ToolContext) -> None:
                 )
 
         if section == "allocation_targets":
-            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(payload.get("allocation_filters"))
+            alloc_contrib, alloc_mode, alloc_max_drift = parse_allocation_filters(payload.get("allocation_filters"))
             raw_targets = payload.get("targets")
             if not isinstance(raw_targets, list):
                 raise ValueError("payload.targets must be a list of allocation target objects.")
@@ -979,7 +643,7 @@ def register(ctx: ToolContext) -> None:
             if not isinstance(reset_to_auto, bool):
                 raise ValueError("reset_to_auto must be a boolean.")
             req_ccy = _resolve_strict_currency(currency)
-            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+            alloc_contrib, alloc_mode, alloc_max_drift = parse_allocation_filters(allocation_filters)
 
             if reset_to_auto:
                 res = runtime.repo.delete_ticker_category(clean_ticker, reclassify=True)
@@ -1009,7 +673,7 @@ def register(ctx: ToolContext) -> None:
             if not isinstance(apply_auto_reclassify, bool):
                 raise ValueError("apply_auto_reclassify must be a boolean.")
             req_ccy = _resolve_strict_currency(currency)
-            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+            alloc_contrib, alloc_mode, alloc_max_drift = parse_allocation_filters(allocation_filters)
 
             if raw_text is not None:
                 if not isinstance(raw_text, str):
@@ -1127,7 +791,7 @@ def register(ctx: ToolContext) -> None:
         with runtime._lifecycle_lock, runtime.shared_ledger("app_reclassify_holdings"):
             runtime.reload_live_profile_if_changed()
             req_ccy = _resolve_strict_currency(currency)
-            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+            alloc_contrib, alloc_mode, alloc_max_drift = parse_allocation_filters(allocation_filters)
 
             res = runtime.repo.reclassify_unlocked_holdings()
             refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)

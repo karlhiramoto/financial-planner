@@ -8,8 +8,9 @@ third-party packages or other `financial_planner` modules, or the split reintrod
 `runtime.py` (`AppRuntime` and the data-dir helpers) may import connectors and storage layers but never
 `main`, `tools` or `harness`; `main.py` re-exports its public names. `pending_auth.py` (the generic
 `PendingAuthStore` behind `runtime.py`'s Enable Banking/Robinhood/Plaid sessions) is stdlib-only.
-`connections_payload.py` (the connections status builder shared via `ToolContext`) sits at the
-same layer as `runtime.py`: importing it never loads `main`, `tools` or `harness`.
+`connections_payload.py` (the connections status builder shared via `ToolContext`) and
+`dashboard_tabs.py` (the per-tab dashboard payloads) sit at the same layer as `runtime.py`: importing
+them never loads `main`, `tools` or `harness`.
 """
 
 from __future__ import annotations
@@ -276,7 +277,7 @@ def _forbidden_runtime_imports(source: str) -> list[str]:
     return violations
 
 
-@pytest.mark.parametrize("module_name", ["runtime", "connections_payload"])
+@pytest.mark.parametrize("module_name", ["runtime", "connections_payload", "dashboard_tabs"])
 def test_runtime_never_imports_main_tools_or_harness(module_name: str) -> None:
     assert _forbidden_runtime_imports((PKG_DIR / f"{module_name}.py").read_text(encoding="utf-8")) == []
 
@@ -300,9 +301,9 @@ def test_runtime_import_guard_catches_forbidden_imports(bad_source: str) -> None
     assert _forbidden_runtime_imports(bad_source), f"Guard missed forbidden import: {bad_source!r}"
 
 
-@pytest.mark.parametrize("module_name", ["runtime", "connections_payload"])
+@pytest.mark.parametrize("module_name", ["runtime", "connections_payload", "dashboard_tabs"])
 def test_runtime_has_no_transitive_main_tools_or_harness_import(module_name: str) -> None:
-    """Fresh isolated interpreter check: importing `runtime` / `connections_payload` never loads `main`, `tools`, or `harness`."""
+    """Fresh isolated interpreter check: importing `runtime` / `connections_payload` / `dashboard_tabs` never loads `main`, `tools`, or `harness`."""
     probe = (
         "import json, sys; "
         "sys.path.insert(0, sys.argv[1]); "
