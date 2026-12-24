@@ -142,6 +142,7 @@ def _top_level_public_functions(path: Path) -> set[str]:
         pytest.param("_data_dir.py", frozenset(), id="data-dir-stdlib-only"),
         pytest.param("_release_common.py", frozenset(), id="release-common-stdlib-only"),
         pytest.param("util/atomic.py", frozenset(), id="util-atomic-stdlib-only"),
+        pytest.param("util/ledger_lock.py", frozenset(), id="util-ledger-lock-stdlib-only"),
     ],
 )
 def test_leaf_modules_only_import_allowed_dependencies(

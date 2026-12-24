@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
 from typing import Any, Literal
@@ -529,8 +530,10 @@ def register(ctx: ToolContext) -> None:
         """Switch to an isolated anonymized demo ledger (`demo_ledger.db`) without touching live data."""
         with runtime._lifecycle_lock:
             runtime.assert_no_active_sync("load_demo_data")
-            counts = runtime.activate_demo_mode(reset=reset)
-            nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            demo_db = runtime.data_dir / "demo_ledger.db"
+            with runtime.exclusive_ledger("load_demo_data", demo_db) if reset else nullcontext():
+                counts = runtime.activate_demo_mode(reset=reset)
+                nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
         return {
             "status": "seeded",
             "data_mode": "demo",

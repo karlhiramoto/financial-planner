@@ -164,6 +164,7 @@
 - **Arguments:** `backup_path: str`, `import_mode: Literal["full","connections_only"] = "full"`, `confirm_replace: StrictBool = False`, `allow_demo_into_live: StrictBool = False`
 - **Output (`structuredContent`):**
   - Gated by `force_ask` in `hooks/readonly_guard.py`; strictly secret-free (never accepts passphrases or decrypts `credentials.enc` via chat).
+  - Refused while a sync runs in this or any other server process on the same ledger; a sync is likewise refused during a restore.
   - Returns a dry-run preview when `import_mode="full"` and `confirm_replace=False`; otherwise stages, validates SSRF/portal URLs & `property_portals` rows, auto-upgrades older schemas (`v0`..`v6` → `v7`), saves an automatic `pre-import-*.zip` safety backup, restores `ledger.db` + `profile.yaml` (or non-destructively merges connections & config), and returns fresh `keyring_status` plus the live `credential_setup_checklist`.
 
 #### `check_plugin_updates`

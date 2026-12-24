@@ -5,7 +5,7 @@
   <p>
     Unify all your US &amp; EU brokers, banks, credit cards, real estate, and tax lots in one local SQLite ledger —
     paired with a <strong>9-tab interactive dashboard</strong> and <strong>deterministic Python analytics</strong>
-    inside <strong>Google Antigravity</strong> and <strong>Claude Code</strong>.
+    inside <strong>Google Antigravity</strong>, <strong>Claude Desktop</strong>, and <strong>Claude Code</strong>.
   </p>
   <p>
     <em>Zero cloud uploads. Zero trade permissions. 100% open-source.</em>
@@ -15,7 +15,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-0D9488?style=flat-square" alt="Apache 2.0 License" /></a>
     <img src="https://img.shields.io/badge/Posture-Strictly_Read--Only_(4--Layer)-0F766E?style=flat-square" alt="Strictly Read-Only" />
     <img src="https://img.shields.io/badge/Privacy-100%25_Local_SQLite_+_OS_Keyring-1E293B?style=flat-square" alt="100% Local Privacy" />
-    <img src="https://img.shields.io/badge/Works_With-Antigravity_%7C_Claude_Code-334155?style=flat-square" alt="Works with Antigravity and Claude Code" />
+    <img src="https://img.shields.io/badge/Works_With-Antigravity_%7C_Claude_Desktop_%7C_Claude_Code-334155?style=flat-square" alt="Works with Antigravity, Claude Desktop, and Claude Code" />
     <img src="https://img.shields.io/badge/Try_Now-Zero--Account_Demo_Mode-D97706?style=flat-square" alt="Zero-Account Demo Mode" />
   </p>
 
@@ -289,21 +289,42 @@ In Claude Code you get all MCP tools, all 10 namespaced skills (`/financial-plan
 
 ### Option D: Install in Claude Desktop (With the Dashboard)
 
-Requires [`uv`](https://docs.astral.sh/uv/). This extension shows the full dashboard beside your chat, in both the Chat and Code tabs:
+See the full 9-tab dashboard beside your conversation, in both the **Chat** and **Code** tabs of the Claude Desktop app. Requires [`uv`](https://docs.astral.sh/uv/); no Git or Node.js needed.
+
+#### 1. Install
 
 1. Download `financial-planner-vX.Y.Z.mcpb` from the [latest release](https://github.com/karlhiramoto/financial-planner/releases/latest).
 2. In Claude Desktop, open **Settings → Extensions** and drag the file in.
-3. Optional: set **Private data folder** to use an existing ledger. Choose your Antigravity data folder here to share it; leave it empty to share with the Claude Code plugin.
-4. Start a chat, say hello, then ask *"Open my Financial Planner dashboard"*. If you only get text, ask again: Claude can miss the dashboard on the first message of a new chat.
+3. Leave **Private data folder** empty to use the default folder, which the Claude Code plugin also uses. To see the data you already have in Antigravity, choose its data folder instead.
 
-Good to know:
+The first start downloads Python packages, so it can take a minute.
 
-- **Safety:** the server itself has no trading, transfer, or payment code. The extra `PreToolUse` safety hook and the advisor skills come only with the Claude Code plugin (Option C), and the hook never runs in the Chat tab.
-- **Using both C and D** works on the same data, but the Code tab lists the tools twice.
-- **Demo data** is switched on separately in the Chat and Code tabs. The dashboard shows a *Demo Mode* badge when it is on.
-- **Restoring a backup:** wait until no sync is running in the other tab. Each tab only knows about its own syncs.
-- **Updating:** download and install the new `.mcpb`.
-- The terminal and VS Code versions of Claude Code cannot show the dashboard.
+#### 2. Try it with demo data
+
+In a new chat, send these one at a time:
+
+1. *"Load the Financial Planner demo data"*
+2. *"Open my Financial Planner dashboard"*
+
+The dashboard opens beside the chat. If you see a small net worth card instead, click **Open dashboard**. If you only get text, ask again: Claude can miss the dashboard on the first request of a new chat.
+
+Check for the **Demo Mode** badge at the top. Demo data is turned on separately in the Chat and Code tabs, and turns off when you restart Claude Desktop.
+
+#### 3. Use your own data
+
+1. Ask *"Switch Financial Planner to live data"*.
+2. Open the dashboard's **Connections** tab to add banks, brokers, or a Google Drive folder. Enter credentials there, **never in the chat**; they go to your OS Keyring.
+3. Ask questions such as *"How far am I from my target allocation?"*, or use the buttons in the dashboard to send a question to the chat.
+
+Your ledger and credentials stay on your computer. The figures Claude reads to answer you, including the totals when it opens the dashboard, are sent to Claude as part of the conversation.
+
+#### Good to know
+
+- **Safety:** the server has no trading, transfer, or payment code. The extra `PreToolUse` safety hook and the advisor skills come only with the Claude Code plugin (Option C), and the hook never runs in the Chat tab.
+- **Using Options C and D together** works on the same data, but the Code tab lists the tools twice.
+- **Updating:** download the new `.mcpb` and install it the same way. Your data is kept.
+- **Restoring a backup** is refused while another Financial Planner window is syncing. Wait for the sync to finish and try again.
+- **Not supported:** the terminal and VS Code versions of Claude Code cannot show the dashboard. Use Option C there for text answers.
 
 ---
 

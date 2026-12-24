@@ -134,7 +134,7 @@ Claude Desktop renders MCP Apps from extensions but not from plugins, so release
 - **Same files, different wrapper:** It holds exactly the plugin zip's files plus `manifest.json`. `scripts/build_release_bundle.py` writes both archives with one function and generates the manifest from `plugin.json`, so there is no committed manifest and no extra version to bump.
 - **Launch:** `server.type: "uv"` runs `uv --directory ${__dirname}/server run --frozen --no-config financial-planner-mcp --host-mode claude-desktop`. It does not use `scripts/launch_mcp.py`: the virtualenv stays inside the extension folder, so it is removed on uninstall and never shared with another install of a different version. The manifest blanks inherited `UV_PROJECT_ENVIRONMENT`, `VIRTUAL_ENV`, `PYTHONPATH`, and `PYTHONHOME` to keep it that way (not `UV_PROJECT`: uv refuses to start when it is empty).
 - **Data folder:** The optional `data_dir` setting fills `FINANCIAL_PLANNER_DATA_DIR`. Blank or unexpanded values use the platform default, which the Claude Code plugin also uses. Antigravity's `${PLUGIN_DATA}` is a different folder, so its users must select it to see the same ledger.
-- **Two processes:** Claude Desktop starts two server processes per extension. Both use the same SQLite ledger (WAL, 15 s busy timeout), but Live/Demo mode is held in each process's memory, so switching it in Chat does not switch it in the Code tab. The check that blocks a restore during a sync is also per process: do not restore a backup in one tab while the other is syncing.
+- **Two processes:** Claude Desktop starts two server processes per extension. Both use the same SQLite ledger (WAL, 15 s busy timeout), but Live/Demo mode is held in each process's memory, so switching it in Chat does not switch it in the Code tab. Syncs and restores in different processes are kept apart by `util/ledger_lock.py` (§2.6).
 - **Updates:** `detect_install_mode()` reports `marketplace_readonly`, so the self-updater never writes to the extension folder. Users install the new `.mcpb`.
 - **Not included:** Skills, the `PreToolUse` guard, and the `SessionStart` rules come only from the plugin (see `design/01` Layer 2).
 
@@ -144,6 +144,7 @@ Created lazily on first server run (mode `0700` on Unix; standard user-profile A
 ${PLUGIN_DATA}/
 ├── profile.yaml                # User-private institutions, country groups, Drive folders, targets, properties
 ├── ledger.db                   # SQLite database (WAL mode)
+├── ledger.db.lock              # Empty cross-process lock file (also demo_ledger.db.lock)
 ├── venv/                       # Isolated uv runtime virtualenv (keeps ${PLUGIN_ROOT} read-only)
 ├── update_state.json           # Cached GitHub Releases check metadata & ETag (mode 0600 on POSIX)
 ├── update_cache/               # Ephemeral staging & rollback temp directories during verified updates
@@ -188,6 +189,7 @@ To rebuild the entire application from zero using only `AGENTS.md` and `design/0
      - `util/dates.py`: `utc_today` (the UTC calendar day that ledger snapshots are dated on), `add_months`, `month_shift`, `parse_iso_date_lenient`, `parse_iso_date_strict`, `ISO_DATE_RE`.
      - `util/text.py`: `CONTROL_CHAR_RE`, `LONG_DIGITS_RE`, `SSN_RE`, `EIN_RE`, `PII_LONG_DIGITS_RE`, `mask_digits`, `sha256_file` (positive `chunk_size`), `stable_id` (non-empty parts, integer `length` 1..64; reproduces existing `sha256(...)[:24]` ledger IDs).
      - `util/currency.py`: `SUPPORTED_DISPLAY_CURRENCIES`, `norm_currency`, `resolve_display_currency`, `DEFAULT_FX_USD_PER_EUR`.
+     - `util/ledger_lock.py` (stdlib-only leaf module): `acquire_ledger_lock(db_path, exclusive, busy_message)` locks an empty SQLite file, `<db>.lock`, beside the ledger. `AppRuntime.sync_lease()` holds it shared, so syncs in several processes still overlap. `AppRuntime.exclusive_ledger()` holds it exclusively around backup imports (except `credentials_only`) and `load_demo_data(reset=True)`. Neither waits: a conflict raises `LedgerBusyError`. The OS releases the lock if a process dies.
      - New code uses these instead of private copies; existing modules move over one area per PR and keep their old private names as re-exports.
 4. Implement read-only connectors and statement parsers (`connectors/`) per `design/03-connectors-and-sync.md`.
    - `connector_config.py` is the single source of truth for `ALLOWED_CONNECTOR_TYPES`, `ALLOWED_CONFIG_KEYS_BY_CONNECTOR`, `SLUG_RE`, `RESERVED_SHARED_CREDENTIAL_SLUGS`, the property-portal parser hints and country-group pattern, and `validate_portal_url`. `tools/institutions.py` (institution slugs, config-key allowlist, reserved shared slugs, portal URL), `tools/real_estate.py` (property-portal validation), and `backup.py` (import/export) import these instead of keeping private copies, while `main.py` keeps re-exporting them for existing importers.

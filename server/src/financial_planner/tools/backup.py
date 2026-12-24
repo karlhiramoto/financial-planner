@@ -7,6 +7,7 @@ and the `app_*` backup tools moved verbatim from `main.create_server` (Phase 5.6
 from __future__ import annotations
 
 import base64
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal
 
 from pydantic import StrictBool
@@ -88,36 +89,40 @@ def register(ctx: ToolContext) -> None:
         allow_demo_into_live: bool,
         credentials_only: bool,
     ) -> dict[str, Any]:
-        if not credentials_only:
+        if credentials_only:
+            ledger_guard: AbstractContextManager[None] = nullcontext()
+        else:
             runtime.assert_no_active_sync(tool_name)
-        runtime.reload_live_profile_if_changed()
-        if (not credentials_only) and import_mode == "connections_only" and not runtime.demo:
-            runtime.validate_live_profile_on_disk()
-        res = import_backup_source(
-            target_repo=runtime.repo,
-            current_profile=runtime.profile,
-            replace_profile_fn=runtime.replace_active_profile,
-            target_secrets=runtime.secrets,
-            backups_dir=runtime.backups_dir,
-            imports_dir=runtime.imports_dir,
-            active_data_mode=runtime.data_mode,
-            ensure_default_global_fn=runtime.ensure_default_global_sources,
-            backup_path=backup_path,
-            archive_bytes=archive_bytes,
-            filename=filename,
-            import_mode=import_mode,
-            passphrase=passphrase,
-            overwrite_existing_credentials=overwrite_existing_credentials,
-            allow_demo_into_live=allow_demo_into_live,
-            credentials_only=credentials_only,
-            demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
-        )
-        if not credentials_only:
-            runtime._restore_epoch[runtime.demo] += 1
-        runtime.clear_all_pending_auth(demo=runtime.demo)
-        if (not credentials_only) and import_mode == "full":
-            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
-        return res
+            ledger_guard = runtime.exclusive_ledger(tool_name, runtime.repo.db_path)
+        with ledger_guard:
+            runtime.reload_live_profile_if_changed()
+            if (not credentials_only) and import_mode == "connections_only" and not runtime.demo:
+                runtime.validate_live_profile_on_disk()
+            res = import_backup_source(
+                target_repo=runtime.repo,
+                current_profile=runtime.profile,
+                replace_profile_fn=runtime.replace_active_profile,
+                target_secrets=runtime.secrets,
+                backups_dir=runtime.backups_dir,
+                imports_dir=runtime.imports_dir,
+                active_data_mode=runtime.data_mode,
+                ensure_default_global_fn=runtime.ensure_default_global_sources,
+                backup_path=backup_path,
+                archive_bytes=archive_bytes,
+                filename=filename,
+                import_mode=import_mode,
+                passphrase=passphrase,
+                overwrite_existing_credentials=overwrite_existing_credentials,
+                allow_demo_into_live=allow_demo_into_live,
+                credentials_only=credentials_only,
+                demo_seed_version=DEMO_SEED_VERSION if runtime.demo else None,
+            )
+            if not credentials_only:
+                runtime._restore_epoch[runtime.demo] += 1
+            runtime.clear_all_pending_auth(demo=runtime.demo)
+            if (not credentials_only) and import_mode == "full":
+                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            return res
 
     @mcp.tool(name="export_database_backup", title="Export Database & Connections Backup (Secret-Free)")
     def export_database_backup(

@@ -57,6 +57,7 @@ from .profile import (
 )
 from .secrets import KeyringSecretStore, MemorySecretStore, SecretStore, get_secret_store_status
 from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
+from .util.ledger_lock import acquire_ledger_lock
 
 
 def default_data_dir() -> Path:
@@ -517,16 +518,30 @@ class AppRuntime:
                     "Cannot run a sync while a plugin update is in progress. "
                     "Wait for the update to finish and try again."
                 )
-            if reload_profile:
-                self.reload_live_profile_if_changed()
             mode_demo = self.demo
-            lease = SyncLease(
-                runtime=self,
-                demo=mode_demo,
-                start_epoch=self._restore_epoch[mode_demo],
-                repo=self.repo,
-                orchestrator=self.orchestrator,
+            repo = self.repo
+            # Also visible to other server processes on this ledger; entered before anything is read.
+            ledger = acquire_ledger_lock(
+                repo.db_path,
+                exclusive=False,
+                busy_message=(
+                    "Cannot run a sync or write operation while a backup restore or demo reset is running in "
+                    "another Financial Planner window. Wait for it to finish and try again."
+                ),
             )
+            try:
+                if reload_profile:
+                    self.reload_live_profile_if_changed()
+                lease = SyncLease(
+                    runtime=self,
+                    demo=mode_demo,
+                    start_epoch=self._restore_epoch[mode_demo],
+                    repo=repo,
+                    orchestrator=self.orchestrator,
+                )
+            except BaseException:
+                ledger.close()
+                raise
             # Count the sync only once the lease is fully built, so a failure above leaks no count.
             self._active_sync_count += 1
         try:
@@ -535,6 +550,26 @@ class AppRuntime:
             with self._lifecycle_lock:
                 object.__setattr__(lease, "_released", True)
                 self._active_sync_count = max(0, self._active_sync_count - 1)
+                ledger.close()
+
+    @contextmanager
+    def exclusive_ledger(self, operation: str, db_path: Path) -> Iterator[None]:
+        """Keep syncs in every process off `db_path` while its contents are replaced.
+
+        Callers hold `_lifecycle_lock` and check `assert_no_active_sync` first for this process.
+        """
+        held = acquire_ledger_lock(
+            db_path,
+            exclusive=True,
+            busy_message=(
+                f"Cannot run {operation} while a sync or restore is in progress in another Financial Planner "
+                "window. Wait for it to finish and try again."
+            ),
+        )
+        try:
+            yield
+        finally:
+            held.close()
 
     @property
     def data_mode(self) -> Literal["live", "demo"]:
