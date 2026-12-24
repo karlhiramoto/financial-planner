@@ -95,6 +95,43 @@ function documentsCard(): HTMLElement {
 }
 
 describe('Linked Google Drive Statement Folders card', () => {
+  it('renders an OS Keyring lock warning alert when keyring_locked is true and hides it when false', () => {
+    const { rerender } = render(
+      <ConnectionsTab
+        connections={makeConnections({
+          keyring_locked: true,
+          keyring_lock_message: 'OS Keyring access was denied or locked; retry after granting Always Allow.',
+        })}
+        bridge={makeBridge()}
+        canSync={true}
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+        onLoadDemo={vi.fn(async () => {})}
+        onSwitchToLive={vi.fn(async () => {})}
+      />,
+    );
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('OS Keyring Locked / Access Denied');
+    expect(alert.textContent).toContain('retry after granting Always Allow');
+
+    rerender(
+      <ConnectionsTab
+        connections={makeConnections({ keyring_locked: false, keyring_lock_message: null })}
+        bridge={makeBridge()}
+        canSync={true}
+        syncPending={false}
+        syncingCountry={null}
+        onSyncCountry={vi.fn(async () => {})}
+        onRefresh={vi.fn(async () => {})}
+        onLoadDemo={vi.fn(async () => {})}
+        onSwitchToLive={vi.fn(async () => {})}
+      />,
+    );
+    expect(screen.queryByText(/OS Keyring Locked \/ Access Denied/i)).toBeNull();
+  });
+
   it('shows the private-storage empty state and no table when no folders are linked', () => {
     renderTab(makeConnections());
     const card = driveCard();

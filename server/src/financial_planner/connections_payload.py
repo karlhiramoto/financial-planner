@@ -262,6 +262,8 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             payload["credential_setup_checklist"] = checklist
             payload["credential_setup_summary"] = summarize_credential_checklist(checklist)
             payload["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+        payload["keyring_locked"] = bool(getattr(runtime.secrets, "is_locked", False))
+        payload["keyring_lock_message"] = getattr(runtime.secrets, "lock_error", None)
         return payload
 
     return _build_connections_payload

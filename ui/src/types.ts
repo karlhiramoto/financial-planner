@@ -714,6 +714,8 @@ export interface ConnectionsPayload {
   backups_dir?: string;
   current_schema_version?: number;
   ip_preflight_enabled: boolean;
+  keyring_locked?: boolean;
+  keyring_lock_message?: string | null;
   plugin_update?: PluginUpdateStatus | null;
   country_groups: Record<string, { label: string; expected_ip_countries: string[] }>;
   institutions: InstitutionItem[];

@@ -716,9 +716,13 @@ def build_credential_setup_checklist(
             cfg = inst.get("config") or {}
             inst_enabled = bool(inst.get("enabled", True))
             has_cfg_app = bool(str(cfg.get("application_id") or cfg.get("app_id") or "").strip())
-            has_own_secret_app = iid != SHARED_ENABLE_BANKING_SECRET_ID and target_secrets.has_secret(iid, "app_id")
+            raw_own_app = (
+                str(target_secrets.get_secret(iid, "app_id") or "").strip()
+                if iid != SHARED_ENABLE_BANKING_SECRET_ID
+                else ""
+            )
+            has_own_secret_app = bool(raw_own_app)
             if has_own_secret_app and not has_cfg_app:
-                raw_own_app = str(target_secrets.get_secret(iid, "app_id") or "").strip()
                 try:
                     validate_enable_banking_app_id(raw_own_app)
                 except ValueError:
@@ -845,11 +849,16 @@ def build_credential_setup_checklist(
                 env = validate_plaid_environment(cfg.get("environment"))
             except ValueError:
                 env = DEFAULT_PLAID_ENVIRONMENT
-            if iid == SHARED_PLAID_SECRET_ID or not target_secrets.has_secret(iid, "client_id"):
+            raw_own_cid = (
+                str(target_secrets.get_secret(iid, "client_id") or "").strip()
+                if iid != SHARED_PLAID_SECRET_ID
+                else ""
+            )
+            if not raw_own_cid:
                 plaid_needing_cid.append(iid)
             else:
                 try:
-                    validate_plaid_client_id(str(target_secrets.get_secret(iid, "client_id") or ""))
+                    validate_plaid_client_id(raw_own_cid)
                 except ValueError:
                     items.append(
                         _make_checklist_item(
@@ -870,14 +879,23 @@ def build_credential_setup_checklist(
                         )
                     )
             if env == "sandbox":
-                has_own_sbox = iid != SHARED_PLAID_SECRET_ID and target_secrets.has_secret(iid, "sandbox_secret")
-                has_own_sec = iid != SHARED_PLAID_SECRET_ID and target_secrets.has_secret(iid, "secret")
-                if not (has_own_sbox or has_own_sec):
+                raw_own_sbox = (
+                    str(target_secrets.get_secret(iid, "sandbox_secret") or "").strip()
+                    if iid != SHARED_PLAID_SECRET_ID
+                    else ""
+                )
+                raw_own_sec = (
+                    str(target_secrets.get_secret(iid, "secret") or "").strip()
+                    if (iid != SHARED_PLAID_SECRET_ID and not raw_own_sbox)
+                    else ""
+                )
+                if not (raw_own_sbox or raw_own_sec):
                     plaid_needing_sbox_sec.append(iid)
                 else:
-                    own_fld = "sandbox_secret" if has_own_sbox else "secret"
+                    own_fld = "sandbox_secret" if raw_own_sbox else "secret"
+                    own_val = raw_own_sbox if raw_own_sbox else raw_own_sec
                     try:
-                        validate_plaid_secret(str(target_secrets.get_secret(iid, own_fld) or ""))
+                        validate_plaid_secret(own_val)
                     except ValueError:
                         items.append(
                             _make_checklist_item(
@@ -898,11 +916,16 @@ def build_credential_setup_checklist(
                             )
                         )
             else:
-                if iid == SHARED_PLAID_SECRET_ID or not target_secrets.has_secret(iid, "secret"):
+                raw_own_prod_sec = (
+                    str(target_secrets.get_secret(iid, "secret") or "").strip()
+                    if iid != SHARED_PLAID_SECRET_ID
+                    else ""
+                )
+                if not raw_own_prod_sec:
                     plaid_needing_prod_sec.append(iid)
                 else:
                     try:
-                        validate_plaid_secret(str(target_secrets.get_secret(iid, "secret") or ""))
+                        validate_plaid_secret(raw_own_prod_sec)
                     except ValueError:
                         items.append(
                             _make_checklist_item(

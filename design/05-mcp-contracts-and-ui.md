@@ -239,7 +239,7 @@ Hidden from the LLM; invoked exclusively by the React MCP App via `app.callServe
   - Per-tab payloads:
     - `accounts`: accepts optional `group` in `all`/`brokers`/`retirement`/`banks`/`debt` (default `all`), `institution_id`, strict-boolean `include_holdings` (default `True`), and strict-boolean `include_zero_balance` (default `True`); returns `accounts_overview` with `holdings_limit_per_account=None` (unlimited holdings for the UI) plus `ticker_categories` and `available_categories`.
     - `allocation`: returns `rebalancing` plus `ticker_categories` and `available_categories`.
-    - `connections`: includes `backups_dir`, `current_schema_version`, `plugin_update`, `backups`, `credential_setup_checklist`, and `credential_setup_summary`.
+    - `connections`: includes `backups_dir`, `current_schema_version`, `plugin_update`, `keyring_locked`, `keyring_lock_message`, `backups`, `credential_setup_checklist`, and `credential_setup_summary` (when `keyring_locked` is `True`, the Connections tab renders a prominent warning alert explaining that OS Keyring reads are temporarily paused to prevent repeated prompts).
     - `tax`: accepts `min_loss_usd`, `min_loss_pct`, `tax_residency_pack`, `roth_conversion_usd`, `gain_harvest_target_usd`, `tax_year`; returns `tlh` + `tax_plan`.
     - `spending`: accepts `window` in `30D`/`90D`/`6M`/`12M`/`ALL` or explicit `start_date`/`end_date`, `include_pending`, and optional server-side `category` filter; returns `spending` with `transaction_limit=250`, full-window `uncategorized_summary`, `uncategorized_groups`, `available_categories`, `available_properties`, and `sold_properties`.
     - `real_estate`: accepts `period` in `TTM`/`YTD`/`YYYY`/`ALL`; returns `real_estate`.

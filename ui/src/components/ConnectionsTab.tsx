@@ -723,6 +723,13 @@ export const ConnectionsTab: React.FC<Props> = ({
       />
 
       <div className="fp-card">
+        {connections.keyring_locked && (
+          <div className="fp-alert fp-alert--warn" role="alert" style={{ marginBottom: 12 }}>
+            <strong>OS Keyring Locked / Access Denied:</strong>{' '}
+            {connections.keyring_lock_message ||
+              "Credential reads are paused temporarily to prevent repeated keychain prompts. Grant 'Always Allow' in Keychain Access (or unlock your keyring) and retry."}
+          </div>
+        )}
         <div className="fp-card-header">
           <h3 className="fp-card-title">Linked Financial Institutions ({connections.institutions.length})</h3>
           <div className="fp-form-row">

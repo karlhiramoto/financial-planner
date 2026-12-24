@@ -71,6 +71,10 @@ def register(ctx: ToolContext) -> None:
         with runtime.sync_lease(reload_profile=True) as lease:
             target_repo = lease.repo
             orch = lease.orchestrator
+            if force:
+                reset_fn = getattr(runtime.secrets, "reset_lock_state", None)
+                if callable(reset_fn):
+                    reset_fn()
             result = await orch.run_sync(
                 country=country,
                 institution_ids=institution_ids,
