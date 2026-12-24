@@ -380,6 +380,53 @@ def _extract_plugin_zip_stream(zf: zipfile.ZipFile, staging_root: Path, *, expec
     if missing:
         raise InstallError(f"Staged release bundle is missing required files: {', '.join(missing)}")
 
+    # Conditional check keeps legacy releases (e.g. v1.2.1) valid while requiring
+    # `scripts/launch_mcp.py` whenever staged `mcp_config.json` references it.
+    try:
+        mcp_cfg = json.loads((staging_root / "mcp_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise InstallError("Staged mcp_config.json is invalid JSON.") from exc
+    if not isinstance(mcp_cfg, dict):
+        raise InstallError("Staged mcp_config.json must be a JSON object.")
+    if "mcpServers" in mcp_cfg:
+        servers = mcp_cfg["mcpServers"]
+        if not isinstance(servers, dict):
+            raise InstallError("Staged mcp_config.json 'mcpServers' must be a JSON object.")
+        references_launcher = False
+        for srv_name, srv in servers.items():
+            if not isinstance(srv, dict):
+                raise InstallError(f"Staged mcp_config.json server '{srv_name}' must be a JSON object.")
+            candidates: list[str] = []
+            if "command" in srv:
+                if not isinstance(srv["command"], str):
+                    raise InstallError(f"Staged mcp_config.json server '{srv_name}' command must be a string.")
+                candidates.append(srv["command"])
+            if "args" in srv:
+                srv_args = srv["args"]
+                if not isinstance(srv_args, list) or not all(isinstance(arg, str) for arg in srv_args):
+                    raise InstallError(f"Staged mcp_config.json server '{srv_name}' args must be a list of strings.")
+                candidates.extend(srv_args)
+            if any(
+                "scripts/launch_mcp.py" in posixpath.normpath(val.replace("\\", "/")).casefold()
+                for val in candidates
+            ):
+                references_launcher = True
+                break
+        if references_launcher:
+            launcher_path = _confined_target_path(staging_root, "scripts/launch_mcp.py")
+            if not launcher_path.is_file():
+                raise InstallError(
+                    "Staged release bundle references scripts/launch_mcp.py in mcp_config.json, "
+                    "but scripts/launch_mcp.py is missing or not a regular file."
+                )
+            if "_data_dir.py" in launcher_path.read_text(encoding="utf-8", errors="ignore"):
+                data_dir_mod_path = _confined_target_path(staging_root, "server/src/financial_planner/_data_dir.py")
+                if not data_dir_mod_path.is_file():
+                    raise InstallError(
+                        "Staged scripts/launch_mcp.py requires server/src/financial_planner/_data_dir.py, "
+                        "but it is missing or not a regular file."
+                    )
+
     try:
         manifest = json.loads((staging_root / "plugin.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:

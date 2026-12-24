@@ -87,6 +87,7 @@ INCLUDED_STATIC_FILES: tuple[str, ...] = (
     "rules/AGENTS.md",
     "hooks/readonly_guard.py",
     "hooks/session_rules.py",
+    "scripts/launch_mcp.py",
     "server/pyproject.toml",
     "server/uv.lock",
 )

@@ -11,8 +11,7 @@ from __future__ import annotations
 
 import hmac
 import json
-import os
-import sys
+import logging
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -20,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+from ._data_dir import default_data_dir as _shared_default_data_dir
+from ._data_dir import resolve_data_dir as _shared_resolve_data_dir
 from .connectors.base import BaseConnector, IpCountryChecker, SyncOrchestrator, redact_secrets
 from .connectors.enable_banking import EnableBankingConnector
 from .connectors.ibkr import IbkrFlexConnector, IbkrMcpConnector
@@ -59,31 +60,26 @@ from .util.currency import SUPPORTED_DISPLAY_CURRENCIES
 
 
 def default_data_dir() -> Path:
-    env_dir = (os.environ.get("FINANCIAL_PLANNER_DATA_DIR") or os.environ.get("PLUGIN_DATA") or "").strip()
-    if env_dir:
-        return Path(env_dir)
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        return base / "financial-planner"
-    return Path.home() / ".local" / "share" / "financial-planner"
+    plugin_root = Path(__file__).resolve().parents[3]
+    return _shared_default_data_dir(plugin_root=plugin_root)
 
 
 def resolve_data_dir_arg(raw: str | Path | None) -> Path:
-    """Resolve `--data-dir` safely, falling back to `default_data_dir()` if blank or inside the plugin repo.
+    """Resolve `--data-dir` safely, falling back to `default_data_dir()` only for absent/placeholder/in-repo inputs.
 
-    Guards against host environments where `${PLUGIN_DATA}` expands to `""`, unexpanded
-    `"${PLUGIN_DATA}"`, or `"."` (which resolves to `plugin_root/server` via `uv --directory`).
+    Explicit non-placeholder invalid paths (relative paths, dangling/unmounted symlinks,
+    symlink loops, `..` under missing segments, control chars, filesystem roots, or bare
+    `$HOME`) raise `ValueError` instead of silently switching to the user's real default ledger.
     """
-    if raw is None:
-        return default_data_dir()
-    cleaned = str(raw).strip()
-    if cleaned in {"", ".", "./", ".\\", "${PLUGIN_DATA}", "$PLUGIN_DATA"}:
-        return default_data_dir()
-    candidate = Path(cleaned).resolve()
     plugin_root = Path(__file__).resolve().parents[3]
-    if candidate == plugin_root or candidate.is_relative_to(plugin_root):
-        return default_data_dir()
-    return candidate
+    resolved, fallback_reason = _shared_resolve_data_dir(raw, plugin_root=plugin_root)
+    if fallback_reason == "inside plugin directory":
+        logging.getLogger(__name__).warning(
+            "Ignoring --data-dir inside plugin directory (%r); using %s",
+            str(raw),
+            resolved,
+        )
+    return resolved
 
 
 def _read_profile_bytes(data_dir: Path) -> bytes | None:

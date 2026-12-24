@@ -138,6 +138,7 @@ def _top_level_public_functions(path: Path) -> set[str]:
         pytest.param("constants.py", frozenset(), id="constants-stdlib-only"),
         pytest.param("tool_args.py", frozenset({"constants"}), id="tool-args-stdlib-and-constants"),
         pytest.param("pending_auth.py", frozenset(), id="pending-auth-stdlib-only"),
+        pytest.param("_data_dir.py", frozenset(), id="data-dir-stdlib-only"),
         pytest.param("_release_common.py", frozenset(), id="release-common-stdlib-only"),
         pytest.param("util/atomic.py", frozenset(), id="util-atomic-stdlib-only"),
     ],
@@ -190,7 +191,7 @@ def test_leaf_modules_have_no_transitive_non_leaf_imports() -> None:
     probe = (
         "import json, sys; "
         "sys.path.insert(0, sys.argv[1]); "
-        "import financial_planner.constants, financial_planner.pending_auth, financial_planner.tool_args; "
+        "import financial_planner._data_dir, financial_planner.constants, financial_planner.pending_auth, financial_planner.tool_args; "
         "fp = sorted(m for m in sys.modules if m == 'financial_planner' or m.startswith('financial_planner.')); "
         "heavy = sorted(m for m in ('fastmcp', 'pydantic', 'cryptography', 'yaml', 'httpx', 'keyring', 'numpy') if m in sys.modules); "
         "print(json.dumps({'fp': fp, 'heavy': heavy}))"
@@ -206,6 +207,7 @@ def test_leaf_modules_have_no_transitive_non_leaf_imports() -> None:
     payload = json.loads(res.stdout)
     assert payload["fp"] == [
         "financial_planner",
+        "financial_planner._data_dir",
         "financial_planner.constants",
         "financial_planner.pending_auth",
         "financial_planner.tool_args",

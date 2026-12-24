@@ -16,6 +16,7 @@ import argparse
 import logging
 import os
 import signal
+import sys
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -194,7 +195,7 @@ def _install_clean_shutdown_handlers() -> Any:
 
 
 def cli(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server")
+    parser = argparse.ArgumentParser(description="Financial Planner strictly read-only MCP Server", allow_abbrev=False)
     parser.add_argument("--data-dir", type=str, default=None, help="Private data directory (${PLUGIN_DATA})")
     parser.add_argument("--demo", action="store_true", help="Launch with isolated anonymized demo ledger")
     parser.add_argument(
@@ -209,14 +210,20 @@ def cli(argv: list[str] | None = None) -> None:
     if "${" in uv_env:
         logging.getLogger(__name__).warning(
             "UV_PROJECT_ENVIRONMENT contains an unexpanded placeholder (%r); "
-            "verify your MCP host expands ${PLUGIN_DATA} in mcp_config.json env values.",
+            "launch via scripts/launch_mcp.py or fix any custom/legacy UV_PROJECT_ENVIRONMENT override.",
             uv_env,
         )
+
+    try:
+        resolved_data_dir = resolve_data_dir_arg(args.data_dir)
+    except (ValueError, RuntimeError) as exc:
+        print("financial-planner-mcp: " + str(exc), file=sys.stderr)
+        raise SystemExit(2) from None
 
     prev_sigterm = _install_clean_shutdown_handlers()
     try:
         mcp, _ = create_server(
-            data_dir=resolve_data_dir_arg(args.data_dir),
+            data_dir=resolved_data_dir,
             demo=args.demo,
             host_mode=args.host_mode,
         )

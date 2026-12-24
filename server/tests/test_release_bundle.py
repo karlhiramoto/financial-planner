@@ -38,12 +38,24 @@ def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
                 "mcpServers": {
                     "planner": {
                         "command": "uv",
-                        "args": ["--directory", "${PLUGIN_ROOT}/server", "run", "--frozen", "financial-planner-mcp"],
+                        "args": [
+                            "run",
+                            "--no-project",
+                            "--no-config",
+                            "--quiet",
+                            "python",
+                            "-I",
+                            "${PLUGIN_ROOT}/scripts/launch_mcp.py",
+                            "--plugin-root",
+                            "${PLUGIN_ROOT}",
+                            "--data-dir",
+                            "${PLUGIN_DATA}",
+                        ],
                         "env": {
                             "PYTHONUTF8": "1",
                             "PYTHONDONTWRITEBYTECODE": "1",
+                            "UV_COMPILE_BYTECODE": "1",
                             "UV_NO_PROGRESS": "1",
-                            "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv",
                         },
                     }
                 }
@@ -64,6 +76,7 @@ def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
         "server/src/financial_planner/constants.py": "SERVER_API_VERSION = 14\n",
         "server/src/financial_planner/ui_dist/dashboard.html": "<!doctype html><html><body><p>Built UI</p></body></html>",
         "server/tests/test_dummy.py": "def test_ok(): assert True\n",
+        "scripts/launch_mcp.py": "print('launcher')\n",
         "scripts/install_plugin.py": "print('installer')\n",
         "ui/package.json": '{"name": "ui"}\n',
     }
@@ -101,6 +114,8 @@ def test_build_release_bundle_and_roundtrip_install(tmp_path: Path) -> None:
         assert "RELEASE_METADATA.json" in names
         assert json.loads(zf.read("RELEASE_METADATA.json").decode("utf-8"))["install_source"] == "release_archive"
         assert "server/src/financial_planner/ui_dist/dashboard.html" in names
+        assert "scripts/launch_mcp.py" in names
+        assert "scripts/install_plugin.py" not in names
         assert "AGENTS.md" not in names
         assert "ui/package.json" not in names
         assert "server/tests/test_dummy.py" not in names
@@ -436,7 +451,7 @@ def test_rebuild_fetch_ui_verifies_sha256_and_writes_bundle(tmp_path: Path) -> N
 
 
 def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp_path: Path) -> None:
-    """Verify mcp_config.json's `--frozen` + `UV_PROJECT_ENVIRONMENT` keep PLUGIN_ROOT read-only and survive hostile uv.toml."""
+    """Verify scripts/launch_mcp.py's `--frozen` launcher keeps PLUGIN_ROOT read-only, survives empty PLUGIN_DATA & hostile uv.toml."""
     uv_bin = shutil.which("uv")
     if not uv_bin:
         pytest.skip("uv executable not available on PATH")
@@ -450,6 +465,8 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
     )
     shutil.copyfile(REPO_ROOT / "server" / "pyproject.toml", server_dst / "pyproject.toml")
     shutil.copyfile(REPO_ROOT / "server" / "uv.lock", server_dst / "uv.lock")
+    (ro_plugin / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO_ROOT / "scripts" / "launch_mcp.py", ro_plugin / "scripts" / "launch_mcp.py")
 
     # Hostile uv.toml simulating a corporate default index + strict exclude-newer/resolution overrides:
     # `--locked` would unconditionally fail here, while `--frozen` must succeed cleanly offline.
@@ -481,25 +498,35 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
                 except OSError:
                     pass
 
-    plugin_data_venv = tmp_path / "plugin_data" / "venv"
+    plugin_data = tmp_path / "plugin_data"
+    plugin_data_venv = plugin_data / "venv"
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
     _set_readonly(ro_plugin, True)
     try:
         env = dict(os.environ)
         env.pop("VIRTUAL_ENV", None)
+        env.pop("FINANCIAL_PLANNER_DATA_DIR", None)
+        env.pop("PLUGIN_DATA", None)
         env["PYTHONUTF8"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["UV_COMPILE_BYTECODE"] = "1"
         env["UV_NO_PROGRESS"] = "1"
-        env["UV_PROJECT_ENVIRONMENT"] = str(plugin_data_venv)
         res = subprocess.run(
             [
                 uv_bin,
-                "--directory",
-                str(server_dst),
                 "run",
-                "--frozen",
-                "--offline",
-                "financial-planner-mcp",
+                "--no-project",
+                "--no-config",
+                "--quiet",
+                "python",
+                "-I",
+                str(ro_plugin / "scripts" / "launch_mcp.py"),
+                "--plugin-root",
+                str(ro_plugin),
+                "--data-dir",
+                str(plugin_data),
+                "--uv-offline",
                 "--help",
             ],
             env=env,
@@ -511,10 +538,10 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
         )
         if res.returncode != 0 and any(
             hint in (res.stderr or "").lower()
-            for hint in ("offline", "cache", "no solution found", "failed to fetch")
+            for hint in ("network connectivity is disabled", "wasn't found in the cache", "no solution found when resolving")
         ):
             pytest.skip(f"uv offline cache missing locked wheels on this host: {res.stderr.strip()[:200]}")
-        assert res.returncode == 0, f"uv run failed: stdout={res.stdout}\nstderr={res.stderr}"
+        assert res.returncode == 0, f"launcher run failed: stdout={res.stdout}\nstderr={res.stderr}"
         assert "Financial Planner" in res.stdout
         assert not (server_dst / ".venv").exists()
         assert plugin_data_venv.is_dir()
@@ -525,12 +552,18 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
         res_hostile = subprocess.run(
             [
                 uv_bin,
-                "--directory",
-                str(server_dst),
                 "run",
-                "--frozen",
-                "--offline",
-                "financial-planner-mcp",
+                "--no-project",
+                "--no-config",
+                "--quiet",
+                "python",
+                "-I",
+                str(ro_plugin / "scripts" / "launch_mcp.py"),
+                "--plugin-root",
+                str(ro_plugin),
+                "--data-dir",
+                str(plugin_data),
+                "--uv-offline",
                 "--help",
             ],
             env=env_hostile,
@@ -543,6 +576,52 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
         assert res_hostile.returncode == 0, f"--frozen failed under hostile uv.toml: {res_hostile.stderr}"
         assert "Financial Planner" in res_hostile.stdout
 
+        # Empty PLUGIN_DATA mode (plugins.json) with poisoned UV_PROJECT_ENVIRONMENT=/venv succeeds cleanly.
+        env_empty = dict(env_hostile)
+        for var, subcmd in (("UV_CACHE_DIR", "cache"), ("UV_PYTHON_INSTALL_DIR", "python")):
+            probe = subprocess.run([uv_bin, subcmd, "dir"], capture_output=True, text=True, check=False, timeout=15)
+            if probe.returncode == 0 and probe.stdout.strip():
+                env_empty.setdefault(var, probe.stdout.strip())
+        env_empty["HOME"] = str(empty_home)
+        if sys.platform == "win32":
+            env_empty["LOCALAPPDATA"] = str(tmp_path / "LocalAppData")
+        env_empty["UV_PROJECT_ENVIRONMENT"] = "/venv"
+        res_empty = subprocess.run(
+            [
+                uv_bin,
+                "run",
+                "--no-project",
+                "--no-config",
+                "--quiet",
+                "python",
+                "-I",
+                str(ro_plugin / "scripts" / "launch_mcp.py"),
+                "--plugin-root",
+                str(ro_plugin),
+                "--data-dir",
+                "",
+                "--uv-offline",
+                "--help",
+            ],
+            env=env_empty,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=120,
+        )
+        assert res_empty.returncode == 0, f"empty PLUGIN_DATA launch failed: {res_empty.stderr}"
+        assert "Financial Planner" in res_empty.stdout
+        assert not (server_dst / ".venv").exists()
+        expected_fallback_venv = (
+            (tmp_path / "LocalAppData" / "financial-planner" / "venv")
+            if sys.platform == "win32"
+            else (empty_home / ".local" / "share" / "financial-planner" / "venv")
+        )
+        assert expected_fallback_venv.is_dir()
+
+        env_locked = dict(env_hostile)
+        env_locked["UV_PROJECT_ENVIRONMENT"] = str(plugin_data_venv)
         res_locked = subprocess.run(
             [
                 uv_bin,
@@ -554,7 +633,7 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
                 "financial-planner-mcp",
                 "--help",
             ],
-            env=env_hostile,
+            env=env_locked,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -564,6 +643,179 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
         assert res_locked.returncode != 0, "Anti-tautology: --locked should reject hostile uv.toml overrides"
     finally:
         _set_readonly(ro_plugin, False)
+
+
+def test_release_zip_validation_requires_launch_mcp_only_when_referenced(tmp_path: Path) -> None:
+    """Staged zip checks reject missing/malformed scripts/launch_mcp.py refs yet accept legacy v1.2.1 zips."""
+    from financial_planner._release_common import ReleaseError, extract_and_verify_plugin_zip
+
+    installer = _load_script("scripts/install_plugin.py", "fp_install_launch_req_test")
+
+    def _make_zip(
+        path: Path,
+        *,
+        mcp_raw: bytes,
+        include_launcher: bool = False,
+        launcher_bytes: bytes = b"print('ok')\n",
+        include_data_dir_mod: bool = False,
+        launcher_as_dir: bool = False,
+        launcher_as_symlink: bool = False,
+    ) -> None:
+        files: dict[str, bytes] = {
+            "plugin.json": json.dumps({"name": "financial-planner", "version": "1.2.1"}).encode("utf-8"),
+            "mcp_config.json": mcp_raw,
+            "hooks.json": json.dumps({"financial-readonly-guard": {"PreToolUse": []}}).encode("utf-8"),
+            "hooks/readonly_guard.py": b"print('{}')\n",
+            "RELEASE_METADATA.json": json.dumps({"version": "1.2.1"}).encode("utf-8"),
+            "server/src/financial_planner/ui_dist/dashboard.html": b"<!doctype html><html><body>ok</body></html>",
+        }
+        if include_launcher:
+            files["scripts/launch_mcp.py"] = launcher_bytes
+        if include_data_dir_mod:
+            files["server/src/financial_planner/_data_dir.py"] = b"# stub\n"
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, raw in files.items():
+                zf.writestr(name, raw)
+            if launcher_as_dir:
+                zf.writestr("scripts/launch_mcp.py/nested.py", b"print('dir')\n")
+            if launcher_as_symlink:
+                zi = zipfile.ZipInfo("scripts/launch_mcp.py")
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, b"../hooks/readonly_guard.py")
+
+    def _assert_both_reject(zip_path: Path, label: str, match: str) -> None:
+        with pytest.raises(ReleaseError, match=match):
+            extract_and_verify_plugin_zip(zip_path, tmp_path / f"rc_{label}", expected_version="1.2.1")
+        with pytest.raises(installer.InstallError, match=match):
+            installer.extract_and_verify_plugin_zip(zip_path, tmp_path / f"inst_{label}", expected_version="1.2.1")
+
+    # 1. Referenced variants without launcher -> rejected by BOTH _release_common and install_plugin.py
+    ref_variants: list[tuple[str, dict[str, Any]]] = [
+        ("posix", {"mcpServers": {"planner": {"command": "uv", "args": ["${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}),
+        ("backslash", {"mcpServers": {"planner": {"command": "uv", "args": ["${PLUGIN_ROOT}\\scripts\\launch_mcp.py"]}}}),
+        ("dot_segment", {"mcpServers": {"planner": {"command": "uv", "args": ["${PLUGIN_ROOT}/scripts/./launch_mcp.py"]}}}),
+        ("upper_case", {"mcpServers": {"planner": {"command": "uv", "args": ["${PLUGIN_ROOT}/SCRIPTS/LAUNCH_MCP.PY"]}}}),
+        ("command_ref", {"mcpServers": {"planner": {"command": "${PLUGIN_ROOT}/scripts/launch_mcp.py", "args": []}}}),
+        (
+            "second_server",
+            {
+                "mcpServers": {
+                    "other": {"command": "uv", "args": ["run", "other"]},
+                    "planner": {"command": "uv", "args": ["${PLUGIN_ROOT}/scripts/launch_mcp.py"]},
+                }
+            },
+        ),
+    ]
+    for label, cfg in ref_variants:
+        zp = tmp_path / f"miss_{label}.zip"
+        _make_zip(zp, mcp_raw=json.dumps(cfg).encode("utf-8"), include_launcher=False)
+        _assert_both_reject(zp, f"miss_{label}", "launch_mcp.py")
+
+    # 2. Malformed mcp_config.json JSON & types -> rejected fail-closed by both
+    malformed_variants: list[tuple[str, bytes]] = [
+        ("bad_json", b"{not json"),
+        ("list_root", b"[]"),
+        ("bad_servers", json.dumps({"mcpServers": "bad"}).encode("utf-8")),
+        ("bad_entry", json.dumps({"mcpServers": {"planner": []}}).encode("utf-8")),
+        ("bad_command", json.dumps({"mcpServers": {"planner": {"command": 123}}}).encode("utf-8")),
+        ("bad_args", json.dumps({"mcpServers": {"planner": {"args": "not-a-list"}}}).encode("utf-8")),
+        ("bad_arg_item", json.dumps({"mcpServers": {"planner": {"args": [123]}}}).encode("utf-8")),
+    ]
+    for label, raw_cfg in malformed_variants:
+        zp = tmp_path / f"malformed_{label}.zip"
+        _make_zip(zp, mcp_raw=raw_cfg, include_launcher=False)
+        _assert_both_reject(zp, f"malformed_{label}", "mcp_config.json")
+
+    # 3. Directory or symlink at scripts/launch_mcp.py -> rejected by both
+    dir_zip = tmp_path / "dir_launcher.zip"
+    _make_zip(
+        dir_zip,
+        mcp_raw=json.dumps({"mcpServers": {"planner": {"args": ["${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}).encode("utf-8"),
+        launcher_as_dir=True,
+    )
+    _assert_both_reject(dir_zip, "dir_launcher", "launch_mcp.py")
+
+    # sym_zip exercises the extraction-layer S_ISLNK guard before staged-file checks.
+    sym_zip = tmp_path / "sym_launcher.zip"
+    _make_zip(
+        sym_zip,
+        mcp_raw=json.dumps({"mcpServers": {"planner": {"args": ["${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}).encode("utf-8"),
+        launcher_as_symlink=True,
+    )
+    _assert_both_reject(sym_zip, "sym_launcher", "(?i)symlink")
+
+    # Pre-existing symlink at staging_dir/scripts/launch_mcp.py with zip omitting the file
+    # exercises `confined_target_path`'s leaf symlink guard directly.
+    if sys.platform != "win32":
+        omitted_zip = tmp_path / "omitted_launcher.zip"
+        _make_zip(
+            omitted_zip,
+            mcp_raw=json.dumps({"mcpServers": {"planner": {"args": ["${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}).encode("utf-8"),
+            include_launcher=False,
+        )
+        for prefix, fn, err_cls in (
+            ("rc_pre_sym", extract_and_verify_plugin_zip, ReleaseError),
+            ("inst_pre_sym", installer.extract_and_verify_plugin_zip, installer.InstallError),
+        ):
+            stage_dir = tmp_path / prefix
+            (stage_dir / "scripts").mkdir(parents=True)
+            (stage_dir / "scripts" / "launch_mcp.py").symlink_to(tmp_path / "target_dummy.py")
+            (tmp_path / "target_dummy.py").write_text("print('dummy')\n", encoding="utf-8")
+            with pytest.raises(err_cls, match="(?i)symlink"):
+                fn(omitted_zip, stage_dir, expected_version="1.2.1")
+
+        # Pre-existing symlinked parent directory `staging_dir/scripts` must also be rejected.
+        outside_scripts = tmp_path / "outside_scripts"
+        outside_scripts.mkdir()
+        (outside_scripts / "launch_mcp.py").write_text("print('outside')\n", encoding="utf-8")
+        for prefix, fn, err_cls in (
+            ("rc_parent_sym", extract_and_verify_plugin_zip, ReleaseError),
+            ("inst_parent_sym", installer.extract_and_verify_plugin_zip, installer.InstallError),
+        ):
+            stage_dir = tmp_path / prefix
+            stage_dir.mkdir(parents=True)
+            (stage_dir / "scripts").symlink_to(outside_scripts)
+            with pytest.raises(err_cls, match="(?i)symlink"):
+                fn(omitted_zip, stage_dir, expected_version="1.2.1")
+
+    # 4. Legacy zip (does not reference launch_mcp.py) -> still accepted by both
+    legacy_zip = tmp_path / "legacy.zip"
+    _make_zip(
+        legacy_zip,
+        mcp_raw=json.dumps(
+            {"mcpServers": {"planner": {"command": "uv", "args": ["--directory", "${PLUGIN_ROOT}/server", "run", "--frozen", "financial-planner-mcp"]}}}
+        ).encode("utf-8"),
+        include_launcher=False,
+    )
+    extract_and_verify_plugin_zip(legacy_zip, tmp_path / "stage_rc_legacy", expected_version="1.2.1")
+    installer.extract_and_verify_plugin_zip(legacy_zip, tmp_path / "stage_inst_legacy", expected_version="1.2.1")
+
+    # 5. Referenced launcher importing _data_dir.py without _data_dir.py -> rejected by both
+    no_data_dir_zip = tmp_path / "no_data_dir.zip"
+    _make_zip(
+        no_data_dir_zip,
+        mcp_raw=json.dumps(
+            {"mcpServers": {"planner": {"command": "uv", "args": ["run", "--no-project", "python", "-I", "${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}
+        ).encode("utf-8"),
+        include_launcher=True,
+        launcher_bytes=b"path = 'server/src/financial_planner/_data_dir.py'\n",
+        include_data_dir_mod=False,
+    )
+    _assert_both_reject(no_data_dir_zip, "no_data_dir", "_data_dir.py")
+
+    # 6. Referenced and present as regular files -> accepted by both
+    good_zip = tmp_path / "good.zip"
+    _make_zip(
+        good_zip,
+        mcp_raw=json.dumps(
+            {"mcpServers": {"planner": {"command": "uv", "args": ["run", "--no-project", "python", "-I", "${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}
+        ).encode("utf-8"),
+        include_launcher=True,
+        launcher_bytes=b"path = 'server/src/financial_planner/_data_dir.py'\n",
+        include_data_dir_mod=True,
+    )
+    extract_and_verify_plugin_zip(good_zip, tmp_path / "stage_rc_good", expected_version="1.2.1")
+    installer.extract_and_verify_plugin_zip(good_zip, tmp_path / "stage_inst_good", expected_version="1.2.1")
 
 
 def test_install_plugin_refuses_unowned_git_or_marketplace_directory_without_force(tmp_path: Path) -> None:
