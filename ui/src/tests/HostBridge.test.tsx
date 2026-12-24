@@ -14,17 +14,21 @@ interface MockMcpAppInstance {
   sendMessage: ReturnType<typeof vi.fn>;
   updateModelContext: ReturnType<typeof vi.fn>;
   openLink: ReturnType<typeof vi.fn>;
+  requestDisplayMode: ReturnType<typeof vi.fn>;
+  appCapabilities: unknown;
 }
 
 const mockState: {
   lastInstance: MockMcpAppInstance | null;
   connectImpl: () => Promise<void>;
   capabilities: Record<string, unknown>;
+  hostContext: Record<string, unknown>;
   callServerToolImpl: (req: { name: string; arguments?: Record<string, unknown> }) => Promise<unknown>;
 } = {
   lastInstance: null,
   connectImpl: async () => {},
   capabilities: { message: true, updateModelContext: true, openLinks: true, serverTools: true },
+  hostContext: { theme: 'light' },
   callServerToolImpl: async () => ({ structuredContent: {} }),
 };
 
@@ -35,7 +39,7 @@ vi.mock('@modelcontextprotocol/ext-apps', () => {
     onhostcontextchanged?: (ctx: unknown) => void;
     connect = vi.fn(() => mockState.connectImpl());
     close = vi.fn(async () => {});
-    getHostContext = vi.fn(() => ({ theme: 'light' }));
+    getHostContext = vi.fn(() => mockState.hostContext);
     getHostCapabilities = vi.fn(() => mockState.capabilities);
     callServerTool = vi.fn((req: { name: string; arguments?: Record<string, unknown> }) =>
       mockState.callServerToolImpl(req),
@@ -43,8 +47,12 @@ vi.mock('@modelcontextprotocol/ext-apps', () => {
     sendMessage = vi.fn(async () => ({}));
     updateModelContext = vi.fn(async () => ({}));
     openLink = vi.fn(async () => ({}));
+    requestDisplayMode = vi.fn(async (req: { mode: string }) => ({ mode: req.mode }));
 
-    constructor() {
+    constructor(
+      _info: unknown,
+      readonly appCapabilities: unknown,
+    ) {
       mockState.lastInstance = this;
     }
   }
@@ -127,6 +135,7 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
     mockState.lastInstance = null;
     mockState.connectImpl = async () => {};
     mockState.capabilities = { message: true, updateModelContext: true, openLinks: true, serverTools: true };
+    mockState.hostContext = { theme: 'light' };
     mockState.callServerToolImpl = async () => ({ structuredContent: { net_worth: SAMPLE_NW } });
   });
 
@@ -1378,5 +1387,133 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
       });
     });
     expect(screen.queryByText(/\$64,000\/yr/)).not.toBeInTheDocument();
+  });
+
+  it('loads the requested tab in the requested currency after a lean result, without an error', async () => {
+    mockState.callServerToolImpl = async (req) => ({
+      structuredContent: {
+        tab: req.arguments?.tab,
+        currency: req.arguments?.currency,
+        ...(req.arguments?.tab === 'analyst' ? { analyst: SAMPLE_ANALYST } : { net_worth: SAMPLE_NW }),
+      },
+    });
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    await waitFor(() => expect(inst.callServerTool).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      inst.ontoolresult?.({
+        structuredContent: { lean: true, active_tab: 'analyst', currency: 'EUR', data_mode: 'live', totals: {} },
+      });
+    });
+
+    await waitFor(() =>
+      expect(inst.callServerTool).toHaveBeenLastCalledWith({
+        name: 'app_get_dashboard_state',
+        arguments: expect.objectContaining({ tab: 'analyst', currency: 'EUR' }),
+      }),
+    );
+    expect(screen.getByRole('tab', { name: 'Analyst' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps the tab and currency of a lean result that arrives before connect() resolves', async () => {
+    let resolveConnect!: () => void;
+    mockState.connectImpl = () =>
+      new Promise<void>((res) => {
+        resolveConnect = res;
+      });
+    mockState.callServerToolImpl = async () => ({ structuredContent: { analyst: SAMPLE_ANALYST } });
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    act(() => {
+      inst.ontoolresult?.({ structuredContent: { lean: true, active_tab: 'analyst', currency: 'EUR' } });
+    });
+    await act(async () => resolveConnect());
+    await waitFor(() =>
+      expect(inst.callServerTool).toHaveBeenCalledWith({
+        name: 'app_get_dashboard_state',
+        arguments: { tab: 'analyst', filters: {}, currency: 'EUR' },
+      }),
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  const CLIPPED_INLINE = {
+    theme: 'light',
+    displayMode: 'inline',
+    availableDisplayModes: ['inline', 'fullscreen'],
+    containerDimensions: { width: 700, maxHeight: 500 },
+  };
+
+  it('shows a summary card when clipped inline and the full dashboard once the host expands it', async () => {
+    mockState.hostContext = CLIPPED_INLINE;
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    expect(await screen.findByTestId('inline-summary-card')).toHaveTextContent('$1,140,000');
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+
+    // Hosts may refuse a mode the view never declared.
+    expect(inst.appCapabilities).toEqual({ availableDisplayModes: ['inline', 'fullscreen'] });
+    fireEvent.click(screen.getByRole('button', { name: 'Open dashboard' }));
+    expect(inst.requestDisplayMode).toHaveBeenCalledWith({ mode: 'fullscreen' });
+
+    const change = { displayMode: 'fullscreen', containerDimensions: { width: 480, height: 900 } };
+    mockState.hostContext = { ...CLIPPED_INLINE, ...change };
+    await act(async () => inst.onhostcontextchanged?.(change));
+    expect(screen.getByRole('tablist')).toBeInTheDocument();
+    expect(screen.queryByTestId('inline-summary-card')).not.toBeInTheDocument();
+  });
+
+  it('shows the lean totals on the card when the opened tab carries no net worth', async () => {
+    mockState.hostContext = CLIPPED_INLINE;
+    mockState.callServerToolImpl = async () => ({ structuredContent: { analyst: SAMPLE_ANALYST } });
+    render(<App />);
+    await screen.findByTestId('inline-summary-card');
+    await act(async () =>
+      mockState.lastInstance!.ontoolresult?.({
+        structuredContent: {
+          lean: true, active_tab: 'analyst', currency: 'USD', data_mode: 'live',
+          totals: SAMPLE_NW.totals, fx_usd_per_eur: 1.14,
+        },
+      }),
+    );
+    expect(screen.getByTestId('inline-summary-card')).toHaveTextContent('$1,140,000');
+  });
+
+  it('keeps tab state mounted while the host collapses the view to the card', async () => {
+    const wide = { ...CLIPPED_INLINE, displayMode: 'fullscreen', containerDimensions: { width: 480, height: 900 } };
+    mockState.hostContext = wide;
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    await waitFor(() => expect(inst.callServerTool).toHaveBeenCalled());
+    const panel = screen.getByRole('tabpanel');
+    for (const ctx of [CLIPPED_INLINE, wide]) {
+      mockState.hostContext = ctx;
+      await act(async () => inst.onhostcontextchanged?.(ctx));
+      expect(screen.queryAllByTestId('inline-summary-card')).toHaveLength(ctx === wide ? 0 : 1);
+    }
+    expect(screen.getByRole('tabpanel')).toBe(panel);
+  });
+
+  it('falls back to the full inline dashboard when the host refuses to expand', async () => {
+    mockState.hostContext = CLIPPED_INLINE;
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    await screen.findByTestId('inline-summary-card');
+    inst.requestDisplayMode.mockRejectedValueOnce(new Error('denied'));
+    fireEvent.click(screen.getByRole('button', { name: 'Open dashboard' }));
+    expect(await screen.findByRole('tablist')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['inline without maxHeight (Antigravity pane)', { ...CLIPPED_INLINE, containerDimensions: undefined }],
+    ['no expandable mode', { ...CLIPPED_INLINE, availableDisplayModes: ['inline'] }],
+  ])('always shows the full dashboard: %s', async (_name, ctx) => {
+    mockState.hostContext = ctx;
+    render(<App />);
+    await waitFor(() => expect(mockState.lastInstance!.callServerTool).toHaveBeenCalled());
+    expect(screen.getByRole('tablist')).toBeInTheDocument();
+    expect(screen.queryByTestId('inline-summary-card')).not.toBeInTheDocument();
   });
 });

@@ -57,6 +57,8 @@ def register(ctx: ToolContext) -> None:
                 )
             except PluginUpdateError as exc:
                 raise ValueError(str(exc)) from exc
+            if result.get("status") == "managed_by_marketplace":
+                result = {**result, "message": f"No update was installed. {ctx.host.managed_update_hint}"}
             if result.get("restart_required"):
                 runtime.mark_restart_required(str(result.get("new_version") or "updated"))
 
@@ -77,14 +79,12 @@ def register(ctx: ToolContext) -> None:
         if status.get("pending_restart_version"):
             summary = (
                 f"Financial Planner v{status['pending_restart_version']} is installed on disk "
-                f"(running v{status['running_version']}). Restart 'financial-planner_planner' in "
-                "Antigravity MCP Servers settings to activate it."
+                f"(running v{status['running_version']}). {ctx.host.restart_hint}"
             )
         elif status["update_available"] and latest:
             if mode == "marketplace_readonly":
                 summary = (
-                    f"Update available: v{latest} (installed v{cur}). This installation is managed by "
-                    "Antigravity Marketplace, which updates automatically."
+                    f"Update available: v{latest} (installed v{cur}). {ctx.host.managed_update_hint}"
                 )
             else:
                 summary = (

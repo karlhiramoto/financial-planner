@@ -99,6 +99,27 @@ textarea:focus-visible {
   min-height: 100vh;
 }
 
+/* The host sizes an inline view to its content, so a viewport-based height would feed back on itself. */
+.fp-shell--inline {
+  min-height: 0;
+}
+
+.fp-shell[hidden] {
+  display: none;
+}
+
+.fp-inline-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--fp-border);
+  border-radius: 8px;
+  background: var(--fp-bg-soft);
+}
+
 .fp-header {
   display: flex;
   flex-wrap: wrap;

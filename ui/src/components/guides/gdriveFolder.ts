@@ -12,7 +12,7 @@ export function buildGdriveFolderGuide(base: GuideBase): InstitutionLinkingGuide
     title: 'Google Drive Statement Folder',
     postureBadge: 'GLOBAL · Read-Only Drive',
     summary:
-      'Managed through the Linked Google Drive Statement Folders panel above (uses Antigravity’s gdrive plugin or optional standalone Drive OAuth).',
+      'Managed through the Linked Google Drive Statement Folders panel above (uses your agent app’s Google Drive access or optional standalone Drive OAuth).',
     steps: [
       [
         'Link your statement folders in the ',
@@ -27,7 +27,7 @@ export function buildGdriveFolderGuide(base: GuideBase): InstitutionLinkingGuide
             { code: 'gdrive_oauth:token_json' },
             ') cannot be verified while your OS Keyring is ',
             { strong: ctx.keyringUnavailableState === 'locked' ? 'locked' : 'unavailable' },
-            '; Antigravity’s ',
+            '; your agent app’s ',
             { code: 'gdrive' },
             ' plugin sync above remains available without OS Keyring access.',
           ]

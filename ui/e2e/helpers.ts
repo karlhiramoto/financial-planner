@@ -34,7 +34,7 @@ export interface HarnessSizeChangeEvent {
 
 export interface HarnessState {
   initialized: boolean;
-  surface: 'aux_pane' | 'global';
+  surface: 'aux_pane' | 'global' | 'claude_inline';
   theme: 'light' | 'dark';
   launch: 'push' | 'pull';
   toolCalls: HarnessToolCallEvent[];
@@ -68,7 +68,7 @@ export interface ResetHarnessOptions {
 }
 
 export interface MountDashboardOptions {
-  surface?: 'aux_pane' | 'global';
+  surface?: 'aux_pane' | 'global' | 'claude_inline';
   theme?: 'light' | 'dark';
   launch?: 'push' | 'pull';
   tab?: TabId;
@@ -172,7 +172,9 @@ export async function mountDashboard(
   );
 
   const frame = page.frameLocator('#fp-app-frame');
-  await expect(frame.locator('.fp-shell')).toBeVisible();
+  await expect(
+    frame.locator(opts.surface === 'claude_inline' ? '.fp-inline-card' : '.fp-shell'),
+  ).toBeVisible();
 
   return {
     frame,

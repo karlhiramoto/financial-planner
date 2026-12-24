@@ -91,6 +91,11 @@ Configured inline in `.claude-plugin/plugin.json` (never `hooks/hooks.json`, whi
   - A missing/blank `tool_name`, Unicode control/format/line-separator characters (`Cc`/`Cf`/`Zl`/`Zp`), non-dict `tool_input`, or literal `call_mcp_tool` normalizes to `{}`, which fails closed (`force_ask` → `"ask"`); non-`mcp__*` Antigravity local prefixes are routed with `external__` (`is_local=False`). Whitespace is normalized in `_camel_to_snake`, and `_local_tool_name` strips only our own local Antigravity prefix (never foreign broker prefixes or `:`/`__` segments).
 - **Stdout output (`to_claude_output`):** `allow` → **no output at all** (exit 0); `deny` → `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}`; `force_ask` (including malformed JSON) or any unexpected/missing decision → fail closed with `permissionDecision: "ask"`. An explicit Claude Code `allow` would skip the user's normal permission prompt, so the guard must never emit it; `rebuild.py`'s smoke probes and `tests/test_rebuild.py` fail if it does.
 
+#### Claude Desktop Extension Coverage
+- **Chat tab:** Layers 2 and 4 do not run, because extensions cannot ship hooks or rules. Read-only behaviour rests on Layer 1 (upstream read-only allowlists) and Layer 3 (no order, transfer, or payment code in `server/`). Other connectors the user adds to Claude are not guarded.
+- **Code tab:** The guard and rules apply only if the Claude Code plugin is also installed.
+- **App-only tools:** Credential and edit tools need a client that declared MCP Apps support (`design/05` host modes). The host must also hide them from the model.
+
 ### Layer 3 — Local MCP Server Read-Only Implementation
 - `server/src/financial_planner/` contains zero HTTP `POST`/`PUT`/`DELETE` calls to trading or payment endpoints (only OAuth 2.0/2.1 token exchange & RFC 7591 Dynamic Client Registration, IBKR Flex read-only report request, Enable Banking AIS consent creation, and allowlisted Plaid Link / read-only data sync endpoints).
 - `connectors/mcp_readonly_client.py` enforces a **positive allowlist** per upstream broker MCP server AND applies the mirrored denylist regexes (`UNAMBIGUOUS_WRITE_RE` / `START_WRITE_VERB_RE` including `update`, plus `FORBIDDEN_ACTION_PREFIXES` including `update_`) as a second check before calling any remote MCP tool.

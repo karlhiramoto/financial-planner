@@ -16,6 +16,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from ..connections_payload import ConnectionsPayloadBuilder as ConnectionsPayloadBuilder
+from ..constants import HostProfile
 from ..runtime import AppRuntime
 
 
@@ -25,9 +26,9 @@ class ToolContext:
 
     mcp: FastMCP
     runtime: AppRuntime
-    # Decorator factory for MCP App-only `app_*` tools (a no-op when `register_app_tools` is False).
+    # Decorator factory for MCP App-only `app_*` tools (a no-op when `host.app_tools` is False).
     app_tool: Callable[[str], Any]
-    register_app_tools: bool
+    host: HostProfile
     build_connections_payload: ConnectionsPayloadBuilder
     # Live, read-only view of the `app_*` tool names `app_tool` has registered so far. It keeps growing
     # while later groups register, so read it at call time (as `app_get_dashboard_state` does).

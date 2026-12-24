@@ -86,29 +86,17 @@ def register(ctx: ToolContext) -> None:
     mcp = ctx.mcp
     runtime = ctx.runtime
     _app_tool = ctx.app_tool
-    register_app_tools = ctx.register_app_tools
+    host = ctx.host
     _build_connections_payload = ctx.build_connections_payload
     registered_app_tools = ctx.registered_app_tools
 
     # ── Model + App Tools (Phase 1) ───────────────────────────────────────
 
-    dashboard_tool_description = (
-        "Open or update the interactive Financial Planner side-pane / sidebar dashboard. "
-        "All arguments are optional so Antigravity entrypoint launches work with `{}`. "
-        "Returns a concise text summary for the LLM (`content`) and structured data for the UI."
-        if register_app_tools
-        else (
-            "Return a Financial Planner dashboard summary (net worth, rebalancing drift, connections, "
-            "and optional tab snapshot). Interactive dashboard UI rendering is Antigravity-only; "
-            "in Claude Code this tool returns text and structured summary data only."
-        )
-    )
-
     @mcp.tool(
         name="open_financial_dashboard",
         title="Financial Planner",
-        description=dashboard_tool_description,
-        meta=DASHBOARD_META if register_app_tools else None,
+        description=host.dashboard_description,
+        meta=DASHBOARD_META if host.app_tools else None,
     )
     def open_financial_dashboard(
         tab: str = "overview",
@@ -121,10 +109,54 @@ def register(ctx: ToolContext) -> None:
         nw = compute_net_worth_summary(runtime.repo, currency=active_ccy)
         rebal = compute_rebalancing_plan(runtime.repo, contribution_usd=0.0, mode="cash_only")
         conns = _build_connections_payload()
+        data_mode = "demo" if runtime.demo else "live"
+        totals = nw["totals"]
+        headline = host.dashboard_headline.format(mode=data_mode, tab=tab, currency=active_ccy)
+        fx_rates = nw.get("fx_rates_usd") or {}
+        fx_label = (
+            format_fx_pair(active_ccy, float(fx_rates.get(active_ccy, 1.0)))
+            if active_ccy != "USD"
+            else f"EUR/USD {nw['fx_usd_per_eur']:.4f}"
+        )
+        summary_text = (
+            f"{headline} "
+            f"Net Worth: ${totals['total_usd']:,.0f} / €{totals['total_eur']:,.0f} "
+            f"({active_ccy} {totals['display_total']:,.0f}, FX {fx_label}); "
+            f"Drift alerts: {len(rebal['drift_alerts'])}; "
+            f"Linked institutions: {len(conns['institutions'])}, Drive folders: {len(conns['gdrive_folders'])}."
+        )
+        kr_status = conns.get("keyring_status")
+        if isinstance(kr_status, dict) and not kr_status.get("available", True):
+            kr_state = str(kr_status.get("state") or "locked")
+            kr_backend = str(kr_status.get("backend") or "OS Keyring")
+            kr_hint = str(kr_status.get("unlock_hint") or "").strip()
+            summary_text += (
+                f" Notice: OS Keyring ({kr_backend}) is {kr_state} — local analytics and Demo Mode remain available"
+                + (f"; {kr_hint}" if kr_hint else ".")
+            )
+        if host.lean_dashboard:
+            # Claude passes `structuredContent` (not the text block) to the model and truncates large
+            # results, so return the summary only; the UI loads tabs via `app_get_dashboard_state`.
+            return ToolResult(
+                content=[TextContent(type="text", text=summary_text)],
+                structured_content={
+                    "lean": True,
+                    "active_tab": tab,
+                    "currency": active_ccy,
+                    "data_mode": data_mode,
+                    "server_api_version": SERVER_API_VERSION,
+                    "plugin_version": PACKAGE_VERSION,
+                    "summary": summary_text,
+                    "totals": totals,
+                    # Lets the inline card convert `totals` before any tab has loaded.
+                    "fx_usd_per_eur": nw["fx_usd_per_eur"],
+                    "fx_rates_usd": fx_rates,
+                },
+            )
         structured: dict[str, Any] = {
             "active_tab": tab,
             "currency": active_ccy,
-            "data_mode": "demo" if runtime.demo else "live",
+            "data_mode": data_mode,
             "server_api_version": SERVER_API_VERSION,
             "plugin_version": PACKAGE_VERSION,
             "plugin_update": conns.get("plugin_update"),
@@ -141,7 +173,7 @@ def register(ctx: ToolContext) -> None:
                 currency=active_ccy,
                 include_holdings=True,
                 include_zero_balance=True,
-                holdings_limit_per_account=None if register_app_tools else 25,
+                holdings_limit_per_account=host.holdings_limit_per_account,
             )
         elif tab == "analyst":
             structured["analyst"] = compute_portfolio_performance(
@@ -196,37 +228,6 @@ def register(ctx: ToolContext) -> None:
                 runs=2000,
                 seed=42,
                 fx_stress_pct=0.0,
-            )
-        totals = nw["totals"]
-        headline = (
-            f"Financial Planner ({structured['data_mode']} mode) opened on tab '{tab}' in {active_ccy}."
-            if register_app_tools
-            else (
-                f"Financial Planner ({structured['data_mode']} mode) summary for '{tab}' in {active_ccy} "
-                "(interactive dashboard UI is Antigravity-only)."
-            )
-        )
-        fx_rates = nw.get("fx_rates_usd") or {}
-        fx_label = (
-            format_fx_pair(active_ccy, float(fx_rates.get(active_ccy, 1.0)))
-            if active_ccy != "USD"
-            else f"EUR/USD {nw['fx_usd_per_eur']:.4f}"
-        )
-        summary_text = (
-            f"{headline} "
-            f"Net Worth: ${totals['total_usd']:,.0f} / €{totals['total_eur']:,.0f} "
-            f"({active_ccy} {totals['display_total']:,.0f}, FX {fx_label}); "
-            f"Drift alerts: {len(rebal['drift_alerts'])}; "
-            f"Linked institutions: {len(conns['institutions'])}, Drive folders: {len(conns['gdrive_folders'])}."
-        )
-        kr_status = conns.get("keyring_status")
-        if isinstance(kr_status, dict) and not kr_status.get("available", True):
-            kr_state = str(kr_status.get("state") or "locked")
-            kr_backend = str(kr_status.get("backend") or "OS Keyring")
-            kr_hint = str(kr_status.get("unlock_hint") or "").strip()
-            summary_text += (
-                f" Notice: OS Keyring ({kr_backend}) is {kr_state} — local analytics and Demo Mode remain available"
-                + (f"; {kr_hint}" if kr_hint else ".")
             )
         return ToolResult(
             content=[TextContent(type="text", text=summary_text)],

@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from financial_planner.constants import HOST_MODES
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -162,6 +164,35 @@ def test_build_release_bundle_and_roundtrip_install(tmp_path: Path) -> None:
     assert install_res["collision_warning"] is not None
     assert (install_target / "RELEASE_METADATA.json").is_file()
     assert (install_target / "server/src/financial_planner/ui_dist/dashboard.html").is_file()
+
+
+def test_desktop_extension_wraps_the_same_files_with_a_generated_manifest(tmp_path: Path) -> None:
+    """The `.mcpb` is the plugin zip plus `manifest.json`: no second copy of the server or dashboard."""
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_mcpb")
+    mini_repo = tmp_path / "repo"
+    _make_mini_repo(mini_repo, version="0.2.0")
+    res = bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", commit_sha="a" * 40)
+    assert res.mcpb_path.name == "financial-planner-v0.2.0.mcpb"
+    with zipfile.ZipFile(res.zip_path) as plugin, zipfile.ZipFile(res.mcpb_path) as mcpb:
+        plugin_files = {n: plugin.read(n) for n in plugin.namelist()}
+        mcpb_files = {n: mcpb.read(n) for n in mcpb.namelist()}
+    manifest = json.loads(mcpb_files.pop("manifest.json"))
+    assert mcpb_files == plugin_files
+    assert not (mini_repo / "manifest.json").exists()
+
+    plugin_json = json.loads((mini_repo / "plugin.json").read_text(encoding="utf-8"))
+    assert (manifest["name"], manifest["version"]) == (plugin_json["name"], "0.2.0")
+    args = manifest["server"]["mcp_config"]["args"]
+    assert args[args.index("--host-mode") + 1] in HOST_MODES
+    assert args[args.index("--host-mode") + 1] == "claude-desktop"
+    assert manifest["server"]["entry_point"].startswith("server/")
+    assert manifest["user_config"]["data_dir"]["required"] is False
+    env = manifest["server"]["mcp_config"]["env"]
+    for inherited in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME"):
+        assert env[inherited] == "", f"{inherited} must not leak into the extension's own virtualenv"
+    assert "UV_PROJECT" not in env, "uv refuses to start when UV_PROJECT is empty"
+    sums = res.checksums_path.read_text(encoding="utf-8")
+    assert f"{hashlib.sha256(res.mcpb_path.read_bytes()).hexdigest()}  {res.mcpb_path.name}\n" in sums
 
 
 def test_build_release_bundle_packages_readme_screenshots_and_rejects_broken_asset_refs(tmp_path: Path) -> None:

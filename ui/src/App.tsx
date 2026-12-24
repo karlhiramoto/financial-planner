@@ -23,6 +23,7 @@ import { AccountsTab } from './components/AccountsTab';
 import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
+import { HeadlineTotals, InlineSummaryCard } from './components/InlineSummaryCard';
 import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
@@ -46,6 +47,7 @@ import {
 } from './lib/dashboardContract';
 import { useSyncSession } from './hooks/useSyncSession';
 import { errMsg } from './lib/format';
+import { DEFAULT_HOST_LAYOUT, HostLayout, resolveHostLayout } from './lib/hostLayout';
 import {
   AccountUpdateRequest,
   AccountsGroupFilter,
@@ -317,6 +319,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [canOpenLinks, setCanOpenLinks] = useState<boolean>(testBridge?.canOpenLinks ?? false);
   const [canCallServerTools, setCanCallServerTools] = useState<boolean>(Boolean(testBridge));
   const [connected, setConnected] = useState<boolean>(Boolean(testBridge));
+  const [hostLayout, setHostLayout] = useState<HostLayout>(DEFAULT_HOST_LAYOUT);
+  const [expandDeclined, setExpandDeclined] = useState<boolean>(false);
+  const [leanHeadline, setLeanHeadline] = useState<{ mode: unknown; headline: HeadlineTotals } | null>(null);
   const [errorBanner, setErrorBanner] = useState<ErrorBannerState | null>(null);
   const [staleServerNotice, setStaleServerNotice] = useState<StaleServerNoticeState | null>(null);
   const [profileReloadWarning, setProfileReloadWarning] = useState<string | null>(null);
@@ -904,7 +909,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     if (testBridge) return;
     let disposed = false;
     let emptyToolResultBeforeConnect = false;
-    const mcpApp = new McpApp({ name: 'Financial Planner', version: __APP_VERSION__ }, {});
+    const mcpApp = new McpApp(
+      { name: 'Financial Planner', version: __APP_VERSION__ },
+      { availableDisplayModes: ['inline', 'fullscreen'] },
+    );
     appRef.current = mcpApp;
 
     // Register handlers BEFORE connecting so no host notifications are missed.
@@ -915,8 +923,18 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (disposed) return;
       try {
         const parsed = extractStructured(result);
-        const hasPayloadKeys = Object.keys(parsed).length > 0;
-        if (!hasPayloadKeys) {
+        const isLean = parsed.lean === true;
+        if (isLean) {
+          applyPayload(parsed, 'tool_result');
+          const totals = parsed.totals;
+          setLeanHeadline(
+            isPlainObject(totals) && typeof totals.total_usd === 'number'
+              ? { mode: parsed.data_mode, headline: parsed as unknown as HeadlineTotals }
+              : null,
+          );
+        }
+        // A lean result only says which tab to open, so load it exactly like a text-only result.
+        if (isLean || Object.keys(parsed).length === 0) {
           if (!connectedRef.current) {
             emptyToolResultBeforeConnect = true;
             return;
@@ -974,6 +992,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (disposed) return;
       if (ctx?.theme) applyDocumentTheme(ctx.theme);
       if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+      // `ctx` holds only the changed fields; the SDK merges them into getHostContext().
+      setHostLayout(resolveHostLayout(mcpApp.getHostContext()));
     };
 
     mcpApp
@@ -985,6 +1005,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         const ctx = mcpApp.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+        setHostLayout(resolveHostLayout(ctx));
 
         const caps = mcpApp.getHostCapabilities() as Record<string, unknown> | undefined;
         const serverToolsAvailable = caps?.serverTools !== false;
@@ -1002,7 +1023,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             try {
               const initial = await mcpApp.callServerTool({
                 name: 'app_get_dashboard_state',
-                arguments: { tab: targetTab, filters: {} },
+                arguments: {
+                  tab: targetTab,
+                  filters: {},
+                  ...(currencyInitializedRef.current ? { currency: currencyRef.current } : {}),
+                },
               });
               if (!disposed && !receivedToolResultRef.current && reqId === requestSeqRef.current) {
                 const parsed = extractStructured(initial);
@@ -1072,6 +1097,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       }
     };
   }, [testBridge, applyPayload, clearManualRefresh, evaluateServerStatus, markTabLoaded, reportMissingToolIfDetected]);
+
+  const handleExpand = async () => {
+    try {
+      const res = await appRef.current?.requestDisplayMode({ mode: 'fullscreen' });
+      // Never strand the user on the card: show the full dashboard inline if the host says no.
+      setExpandDeclined(res?.mode !== 'fullscreen');
+    } catch {
+      setExpandDeclined(true);
+    }
+  };
 
   const handleRefresh = async () => {
     if (!connectedRef.current || !serverToolsAvailableRef.current || isRefreshingRef.current) return;
@@ -1689,8 +1724,22 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       ? configuredSecCcy
       : configuredBaseCcy;
 
+  const showInlineCard = hostLayout.clippedInline && hostLayout.canExpand && !expandDeclined;
+
   return (
-    <div className="fp-shell">
+    <>
+    {showInlineCard && (
+      <InlineSummaryCard
+        netWorth={netWorth ?? (leanHeadline?.mode === dataMode ? leanHeadline.headline : null)}
+        currency={currency}
+        tabLabel={TAB_LABELS[activeTab]}
+        isDemo={dataMode === 'demo'}
+        error={showErrorBanner && errorBanner ? errorBanner.message : null}
+        onExpand={() => void handleExpand()}
+      />
+    )}
+    {/* Hidden rather than unmounted, so half-filled forms survive collapsing to the card. */}
+    <div className={`fp-shell${hostLayout.clippedInline ? ' fp-shell--inline' : ''}`} hidden={showInlineCard}>
       <header className="fp-header">
         <div className="fp-brand">
           <span>Financial Planner</span>
@@ -2266,5 +2315,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }}
       />
     </div>
+    </>
   );
 };

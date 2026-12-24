@@ -412,8 +412,8 @@ export const PluginUpdatesCard: React.FC<Props> = ({
 
       {status.install_mode === 'marketplace_readonly' && (
         <p className="fp-kpi-sub" style={{ margin: '8px 0 0' }} data-testid="marketplace-advisory-note">
-          This installation is read-only / managed by Antigravity Marketplace. Antigravity automatically
-          updates Marketplace plugins when new versions are published.
+          This installation is managed by its host app. Antigravity Marketplace plugins update automatically;
+          in Claude Desktop, install the new extension file from the release page.
         </p>
       )}
 

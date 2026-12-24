@@ -153,11 +153,13 @@ jobs:
         run: |
           set -euo pipefail
           ZIP_FILE="financial-planner-${TAG}-plugin.zip"
+          MCPB_FILE="financial-planner-${TAG}.mcpb"
           HTML_FILE="dashboard-${TAG}.html"
           INSTALLER_FILE="install_plugin.py"
           SUMS_FILE="SHA256SUMS.txt"
           (cd release-dist && sha256sum -c "$SUMS_FILE")
           test -f "release-dist/$ZIP_FILE"
+          test -f "release-dist/$MCPB_FILE"
           test -f "release-dist/$HTML_FILE"
           test -f "release-dist/$INSTALLER_FILE"
           test -f "release-dist/$SUMS_FILE"
@@ -167,6 +169,7 @@ jobs:
           fi
           gh release create "$TAG" \
             "release-dist/$ZIP_FILE" \
+            "release-dist/$MCPB_FILE" \
             "release-dist/$HTML_FILE" \
             "release-dist/$INSTALLER_FILE" \
             "release-dist/$SUMS_FILE" \

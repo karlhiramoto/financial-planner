@@ -273,7 +273,7 @@ cd ../ui && npm ci && npm run build
 
 ### Option C: Install in Claude Code
 
-Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and `git` (no Node.js required; Claude Code uses chat tools without the Antigravity UI pane). Clone the repository, sync the Python environment for the offline safety hooks (skip `uv sync` if you already ran `python3 rebuild.py` in Option B), and register its native Claude Code plugin (`.claude-plugin/`):
+Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and `git` (no Node.js required; the Claude Code plugin uses chat tools without the dashboard). Clone the repository, sync the Python environment for the offline safety hooks (skip `uv sync` if you already ran `python3 rebuild.py` in Option B), and register its native Claude Code plugin (`.claude-plugin/`):
 
 ```bash
 git clone https://github.com/karlhiramoto/financial-planner.git
@@ -285,7 +285,25 @@ claude plugin install financial-planner@financial-planner
 claude --plugin-dir ./financial-planner
 ```
 
-In Claude Code you get all MCP tools, all 10 namespaced skills (`/financial-planner:<skill>`), runtime guardrails (injected via `SessionStart`), and the exact same deterministic `PreToolUse` read-only safety gate. Interactive dashboard UI views are Antigravity-only for now; in Claude Code, start with `load_demo_data`, ingest statements (`ingest_documents`, `import_sheets_bootstrap`, `manage_real_estate_asset`), or point `FINANCIAL_PLANNER_DATA_DIR` at an existing private data directory.
+In Claude Code you get all MCP tools, all 10 namespaced skills (`/financial-planner:<skill>`), runtime guardrails (injected via `SessionStart`), and the exact same deterministic `PreToolUse` read-only safety gate. The interactive dashboard does not appear from the plugin; use Option D for it. In Claude Code, start with `load_demo_data`, ingest statements (`ingest_documents`, `import_sheets_bootstrap`, `manage_real_estate_asset`), or point `FINANCIAL_PLANNER_DATA_DIR` at an existing private data directory.
+
+### Option D: Install in Claude Desktop (With the Dashboard)
+
+Requires [`uv`](https://docs.astral.sh/uv/). This extension shows the full dashboard beside your chat, in both the Chat and Code tabs:
+
+1. Download `financial-planner-vX.Y.Z.mcpb` from the [latest release](https://github.com/karlhiramoto/financial-planner/releases/latest).
+2. In Claude Desktop, open **Settings → Extensions** and drag the file in.
+3. Optional: set **Private data folder** to use an existing ledger. Choose your Antigravity data folder here to share it; leave it empty to share with the Claude Code plugin.
+4. Start a chat, say hello, then ask *"Open my Financial Planner dashboard"*. If you only get text, ask again: Claude can miss the dashboard on the first message of a new chat.
+
+Good to know:
+
+- **Safety:** the server itself has no trading, transfer, or payment code. The extra `PreToolUse` safety hook and the advisor skills come only with the Claude Code plugin (Option C), and the hook never runs in the Chat tab.
+- **Using both C and D** works on the same data, but the Code tab lists the tools twice.
+- **Demo data** is switched on separately in the Chat and Code tabs. The dashboard shows a *Demo Mode* badge when it is on.
+- **Restoring a backup:** wait until no sync is running in the other tab. Each tab only knows about its own syncs.
+- **Updating:** download and install the new `.mcpb`.
+- The terminal and VS Code versions of Claude Code cannot show the dashboard.
 
 ---
 

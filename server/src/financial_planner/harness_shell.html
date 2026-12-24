@@ -155,6 +155,7 @@
           <select id="h-surface" class="h-select">
             <option value="aux_pane">aux_pane (Chat + Tools)</option>
             <option value="global">global (Sidebar Only)</option>
+            <option value="claude_inline">claude_inline (Clipped Chat Card)</option>
           </select>
         </label>
         <button id="h-theme-btn" type="button" class="h-btn">Theme: Light</button>
@@ -228,13 +229,15 @@
     };
 
     const params = new URLSearchParams(window.location.search);
-    const normalizeSurface = (v) => (v === "global" ? "global" : "aux_pane");
+    // `claude_inline` mimics Claude Desktop: clipped inside the conversation until expanded.
+    const normalizeSurface = (v) => (v === "global" || v === "claude_inline" ? v : "aux_pane");
     const normalizeTheme = (v) => (v === "dark" ? "dark" : "light");
     const normalizeLaunch = (v) => (v === "pull" ? "pull" : "push");
 
     const state = {
       initialized: false,
       surface: normalizeSurface(params.get("surface")),
+      displayMode: "inline",
       theme: normalizeTheme(params.get("theme")),
       launch: normalizeLaunch(params.get("launch")),
       tab: params.get("tab") || null,
@@ -309,18 +312,30 @@
         serverTools: { listChanged: false },
         openLinks: {}
       };
-      if (state.surface === "aux_pane") {
+      if (state.surface !== "global") {
         caps.message = { text: {} };
         caps.updateModelContext = { text: {} };
       }
       return caps;
     }
 
+    function buildContainerDimensions() {
+      if (state.surface !== "claude_inline") return {};
+      const width = frame ? frame.clientWidth : 700;
+      return {
+        containerDimensions:
+          state.displayMode === "inline"
+            ? { width, maxHeight: 500 }
+            : { width, height: frame ? frame.clientHeight : 900 }
+      };
+    }
+
     function buildHostContext() {
       return {
         theme: state.theme,
         styles: { variables: PALETTES[state.theme] },
-        displayMode: "inline",
+        displayMode: state.displayMode,
+        ...buildContainerDimensions(),
         availableDisplayModes: ["inline", "fullscreen"],
         platform: "desktop",
         locale: "en-US"
@@ -572,6 +587,14 @@
             result: { mode: reqParams.mode === "fullscreen" ? "fullscreen" : "inline" }
           });
         }
+        if (state.surface === "claude_inline") {
+          state.displayMode = reqParams.mode === "fullscreen" ? "fullscreen" : "inline";
+          postToFrame({
+            jsonrpc: "2.0",
+            method: "ui/notifications/host-context-changed",
+            params: { displayMode: state.displayMode, ...buildContainerDimensions() }
+          });
+        }
         return;
       }
 
@@ -620,6 +643,7 @@
     function reloadFrame(opts) {
       if (opts && typeof opts === "object") {
         if (opts.surface !== undefined) state.surface = normalizeSurface(opts.surface);
+        state.displayMode = "inline";
         if (opts.theme !== undefined) state.theme = normalizeTheme(opts.theme);
         if (opts.launch !== undefined) state.launch = normalizeLaunch(opts.launch);
         if (opts.tab !== undefined) state.tab = opts.tab || null;
