@@ -16,6 +16,7 @@ import argparse
 import logging
 import os
 import signal
+import sys
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -213,10 +214,16 @@ def cli(argv: list[str] | None = None) -> None:
             uv_env,
         )
 
+    try:
+        resolved_data_dir = resolve_data_dir_arg(args.data_dir)
+    except (ValueError, RuntimeError) as exc:
+        print("financial-planner-mcp: " + str(exc), file=sys.stderr)
+        raise SystemExit(2) from None
+
     prev_sigterm = _install_clean_shutdown_handlers()
     try:
         mcp, _ = create_server(
-            data_dir=resolve_data_dir_arg(args.data_dir),
+            data_dir=resolved_data_dir,
             demo=args.demo,
             host_mode=args.host_mode,
         )

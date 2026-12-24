@@ -134,12 +134,13 @@ def test_claude_mcp_server_matches_antigravity_launcher_in_claude_host_mode(
     monkeypatch.setattr(launch_mod, "find_uv_binary", lambda *_a, **_kw: "/fake/uv")
     fake_home = tmp_path / "home"
     fake_home.mkdir()
-    _uv_bin, launched_cmd, launched_env, _data_dir = launch_mod.build_launch_spec(
+    _uv_bin, launched_cmd, launched_env, _data_dir, fallback_reason = launch_mod.build_launch_spec(
         ["--plugin-root", str(REPO_ROOT), "--data-dir", ""],
         env={"PATH": "", "UV_PROJECT_ENVIRONMENT": "/venv"},
         platform="linux",
         home=fake_home,
     )
+    assert fallback_reason == "empty or unexpanded placeholder"
     assert "--frozen" in launched_cmd
     assert "--offline" not in launched_cmd
     assert "--locked" not in launched_cmd

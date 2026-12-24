@@ -419,6 +419,13 @@ def _extract_plugin_zip_stream(zf: zipfile.ZipFile, staging_root: Path, *, expec
                     "Staged release bundle references scripts/launch_mcp.py in mcp_config.json, "
                     "but scripts/launch_mcp.py is missing or not a regular file."
                 )
+            if "_data_dir.py" in launcher_path.read_text(encoding="utf-8", errors="ignore"):
+                data_dir_mod_path = _confined_target_path(staging_root, "server/src/financial_planner/_data_dir.py")
+                if not data_dir_mod_path.is_file():
+                    raise InstallError(
+                        "Staged scripts/launch_mcp.py requires server/src/financial_planner/_data_dir.py, "
+                        "but it is missing or not a regular file."
+                    )
 
     try:
         manifest = json.loads((staging_root / "plugin.json").read_text(encoding="utf-8"))

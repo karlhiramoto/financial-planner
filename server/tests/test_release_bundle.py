@@ -656,6 +656,8 @@ def test_release_zip_validation_requires_launch_mcp_only_when_referenced(tmp_pat
         *,
         mcp_raw: bytes,
         include_launcher: bool = False,
+        launcher_bytes: bytes = b"print('ok')\n",
+        include_data_dir_mod: bool = False,
         launcher_as_dir: bool = False,
         launcher_as_symlink: bool = False,
     ) -> None:
@@ -668,7 +670,9 @@ def test_release_zip_validation_requires_launch_mcp_only_when_referenced(tmp_pat
             "server/src/financial_planner/ui_dist/dashboard.html": b"<!doctype html><html><body>ok</body></html>",
         }
         if include_launcher:
-            files["scripts/launch_mcp.py"] = b"print('ok')\n"
+            files["scripts/launch_mcp.py"] = launcher_bytes
+        if include_data_dir_mod:
+            files["server/src/financial_planner/_data_dir.py"] = b"# stub\n"
         with zipfile.ZipFile(path, "w") as zf:
             for name, raw in files.items():
                 zf.writestr(name, raw)
@@ -786,7 +790,20 @@ def test_release_zip_validation_requires_launch_mcp_only_when_referenced(tmp_pat
     extract_and_verify_plugin_zip(legacy_zip, tmp_path / "stage_rc_legacy", expected_version="1.2.1")
     installer.extract_and_verify_plugin_zip(legacy_zip, tmp_path / "stage_inst_legacy", expected_version="1.2.1")
 
-    # 5. Referenced and present as regular file -> accepted by both
+    # 5. Referenced launcher importing _data_dir.py without _data_dir.py -> rejected by both
+    no_data_dir_zip = tmp_path / "no_data_dir.zip"
+    _make_zip(
+        no_data_dir_zip,
+        mcp_raw=json.dumps(
+            {"mcpServers": {"planner": {"command": "uv", "args": ["run", "--no-project", "python", "-I", "${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}
+        ).encode("utf-8"),
+        include_launcher=True,
+        launcher_bytes=b"path = 'server/src/financial_planner/_data_dir.py'\n",
+        include_data_dir_mod=False,
+    )
+    _assert_both_reject(no_data_dir_zip, "no_data_dir", "_data_dir.py")
+
+    # 6. Referenced and present as regular files -> accepted by both
     good_zip = tmp_path / "good.zip"
     _make_zip(
         good_zip,
@@ -794,6 +811,8 @@ def test_release_zip_validation_requires_launch_mcp_only_when_referenced(tmp_pat
             {"mcpServers": {"planner": {"command": "uv", "args": ["run", "--no-project", "python", "-I", "${PLUGIN_ROOT}/scripts/launch_mcp.py"]}}}
         ).encode("utf-8"),
         include_launcher=True,
+        launcher_bytes=b"path = 'server/src/financial_planner/_data_dir.py'\n",
+        include_data_dir_mod=True,
     )
     extract_and_verify_plugin_zip(good_zip, tmp_path / "stage_rc_good", expected_version="1.2.1")
     installer.extract_and_verify_plugin_zip(good_zip, tmp_path / "stage_inst_good", expected_version="1.2.1")
