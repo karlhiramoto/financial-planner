@@ -2038,7 +2038,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             onStartBrowserSync={bridge.canMessage ? handleStartBrowserSync : undefined}
             onSyncCountry={handleRunCountrySync}
             onSyncInstitution={handleRunInstitutionSync}
-            onRefresh={() => fetchTabState('connections', currency)}
+            onRefresh={(options) =>
+              fetchTabState(
+                'connections',
+                currency,
+                options?.recheckKeyring ? { recheck_keyring: true } : undefined,
+              )
+            }
             onBackupImported={handleBackupImported}
             onPluginUpdateChange={handlePluginUpdateChange}
             onLoadDemo={handleLoadDemo}

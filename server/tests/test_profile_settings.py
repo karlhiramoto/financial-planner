@@ -15,6 +15,7 @@ from financial_planner.engines.drawdown import simulate_retirement_drawdown
 from financial_planner.engines.tax_planner import simulate_tax_plan
 from financial_planner.main import create_server
 from financial_planner.profile import PlanningAssumptions, UserProfile
+from financial_planner.secrets import MemorySecretStore
 
 
 def test_birth_date_validation_and_effective_current_age() -> None:
@@ -101,7 +102,7 @@ def test_engines_use_effective_current_age_from_birth_date(tmp_path: Path) -> No
 @pytest.mark.asyncio
 async def test_app_save_profile_settings_all_sections_and_validation(tmp_path: Path) -> None:
     """app_save_profile_settings validates and persists general, planning_assumptions, swap_pairs, and country_groups."""
-    mcp, _runtime = create_server(data_dir=tmp_path, demo=False)
+    mcp, _runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
 
     # 0. open_financial_dashboard includes profile in structured_content
     dash = await mcp.call_tool("open_financial_dashboard", {"tab": "planning"})
@@ -477,7 +478,7 @@ async def test_rental_and_tax_planning_assumptions_validation_persistence_and_le
 
     # 5. End-to-end save via app_save_profile_settings persists to profile.yaml and flows into drawdown
     live_dir = tmp_path / "live_rt"
-    mcp, runtime = create_server(data_dir=live_dir, demo=False)
+    mcp, runtime = create_server(data_dir=live_dir, demo=False, secret_store=MemorySecretStore())
     seed_demo_data(runtime.live_repo)
 
     save_res = await mcp.call_tool(

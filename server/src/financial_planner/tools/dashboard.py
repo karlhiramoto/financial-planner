@@ -575,6 +575,14 @@ def register(ctx: ToolContext) -> None:
                 fx_stress_pct=fx_stress_pct,
             )
         elif tab == "connections":
+            if f.get("recheck_keyring") is True:
+                clear_fn = getattr(runtime.secrets, "clear_cache", None)
+                if callable(clear_fn):
+                    clear_fn()
+                else:
+                    reset_fn = getattr(runtime.secrets, "reset_lock_state", None)
+                    if callable(reset_fn):
+                        reset_fn()
             conns = _build_connections_payload(include_ui_config=True)
             base_info["connections"] = conns
             base_info["plugin_update"] = conns.get("plugin_update")

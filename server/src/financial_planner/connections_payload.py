@@ -33,7 +33,7 @@ from .connectors.plaid import (
 from .constants import MODEL_PUBLIC_CONFIG_KEYS, UI_EDITABLE_CONFIG_KEYS
 from .db.migrations import CURRENT_SCHEMA_VERSION
 from .runtime import AppRuntime
-from .secrets import SecretStore, non_blocking_read_view
+from .secrets import SecretStore, get_secret_store_status, non_blocking_read_view
 from .updater import get_cached_update_status
 
 
@@ -268,6 +268,15 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             "recent_sync_runs": target_repo.list_recent_sync_runs(limit=10),
         }
         payload["plugin_update"] = read_local_plugin_update(runtime)
+        if keyring_status["available"] and (
+            bool(getattr(target_secrets, "is_locked", False))
+            or bool(getattr(target_secrets, "has_corrupt_vault", False))
+            or bool(getattr(target_secrets, "is_legacy_paused", False))
+        ):
+            refreshed_secrets, refreshed_status = non_blocking_read_view(target_secrets)
+            if not refreshed_status["available"]:
+                read_secrets, keyring_status = refreshed_secrets, refreshed_status
+                payload["keyring_status"] = keyring_status
         if include_ui_config:
             gdrive_dump = [f.model_dump(mode="json") for f in runtime.profile.gdrive_folders]
             checklist = build_credential_setup_checklist(
@@ -279,6 +288,14 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             payload["credential_setup_checklist"] = checklist
             payload["credential_setup_summary"] = summarize_credential_checklist(checklist)
             payload["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
+        if keyring_status["available"] and (
+            bool(getattr(target_secrets, "is_locked", False))
+            or bool(getattr(target_secrets, "has_corrupt_vault", False))
+            or bool(getattr(target_secrets, "is_legacy_paused", False))
+        ):
+            refreshed_status = get_secret_store_status(target_secrets)
+            if not refreshed_status["available"]:
+                payload["keyring_status"] = refreshed_status
         return payload
 
     return _build_connections_payload

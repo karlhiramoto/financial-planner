@@ -93,7 +93,7 @@ interface Props {
     force: boolean,
     triggerEl?: HTMLButtonElement | null,
   ) => Promise<void>;
-  onRefresh: () => Promise<boolean | void>;
+  onRefresh: (options?: { recheckKeyring?: boolean }) => Promise<boolean | void>;
   onBackupImported?: (mode: 'full' | 'connections_only' | 'credentials_only') => Promise<void>;
   onPluginUpdateChange?: (next: PluginUpdateStatus) => void;
   onLoadDemo: () => Promise<void>;
@@ -385,7 +385,7 @@ export const ConnectionsTab: React.FC<Props> = ({
     setRecheckingKeyring(true);
     setFeedback(null);
     try {
-      const refreshed = await onRefresh();
+      const refreshed = await onRefresh({ recheckKeyring: true });
       if (
         refreshed !== false &&
         mountedRef.current &&
