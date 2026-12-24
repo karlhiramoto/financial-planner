@@ -33,6 +33,7 @@ from financial_planner.secrets import (
     VAULT_SLOTS,
     KeyringSecretStore,
     MemorySecretStore,
+    _parse_vault_blob,
 )
 
 
@@ -989,8 +990,9 @@ def test_pr165_round2_vault_snapshot_concurrency_gen_cache_and_delete_hardening(
     for slot in VAULT_SLOTS:
         raw_slot = scrub_be.entries.get(("test-svc", slot))
         assert raw_slot is not None
-        assert "secret-to-delete" not in raw_slot
-        assert "keep-me" in raw_slot
+        parsed_slot = _parse_vault_blob(raw_slot)
+        assert parsed_slot is not None
+        assert parsed_slot[1] == {"plaid:client_id": "keep-me"}
 
     # 5. Overlapping read must NOT overwrite cache with a token just replaced by set_secret
     race_be = _CountingKeyringBackend()

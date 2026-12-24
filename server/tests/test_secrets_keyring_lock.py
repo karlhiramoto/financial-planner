@@ -2150,3 +2150,931 @@ def test_mid_operation_keyring_lock_in_backup_export_import_and_plaid_commit(
     assert "OS Keyring" in (sync_res.error or "")
     assert "locked" in (sync_res.error or "")
     assert "re-linked" not in (sync_res.error or "")
+
+
+# ── macOS /usr/bin/security CLI Backend & Compressed/Chunked Vault ───────────
+
+
+class _FakeSubprocessProc:
+    def __init__(self, returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_macos_security_cli_backend_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify stdin-only secret handling, escaping, -g decoding, and exit-code mapping."""
+    import subprocess
+
+    calls: list[tuple[list[str], bytes | None]] = []
+    next_procs: list[_FakeSubprocessProc | Exception] = []
+
+    def _fake_run(cmd: list[str], *, input: bytes | None = None, **kwargs: Any) -> _FakeSubprocessProc:
+        calls.append((list(cmd), input))
+        item = next_procs.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    cli = secrets_mod._MacOSSecurityCliBackend("/usr/bin/security", timeout_seconds=5.0)
+
+    # 1. Safe token uses -w strictly in stdin (never argv), -U when replace_acl=False
+    secret_tok = "fpv1:eJzLSM3JyQcAAwgBKg==/+_="
+    next_procs.append(_FakeSubprocessProc(0))
+    cli.set_password("antigravity-financial-planner", "acct:1", secret_tok)
+    cmd, stdin_bytes = calls.pop()
+    assert cmd == ["/usr/bin/security", "-i"]
+    assert secret_tok not in " ".join(cmd)
+    assert stdin_bytes is not None
+    assert stdin_bytes.decode("utf-8") == (
+        'add-generic-password -s "antigravity-financial-planner" -a "acct:1" -U '
+        f'-w "{secret_tok}"\n'
+    )
+
+    # 2. Non-safe token (quotes, newlines, unicode) uses -X <hex>; replace_acl=True deletes first
+    pem_val = '-----BEGIN KEY-----\n"café"\n-----END KEY-----\n'
+    next_procs.extend([_FakeSubprocessProc(44), _FakeSubprocessProc(0)])
+    cli.set_password("svc", "conn:pem", pem_val, replace_acl=True)
+    del_cmd, del_in = calls.pop(0)
+    add_cmd, add_in = calls.pop(0)
+    assert del_cmd == ["/usr/bin/security", "delete-generic-password", "-s", "svc", "-a", "conn:pem"]
+    assert del_in is None
+    assert add_cmd == ["/usr/bin/security", "-i"]
+    assert pem_val not in " ".join(add_cmd)
+    assert add_in is not None
+    assert f"-X {pem_val.encode('utf-8').hex()}" in add_in.decode("utf-8")
+    assert " -U " not in add_in.decode("utf-8")
+
+    # 3. replace_acl=True stops immediately if delete returns locked error OR non-44 PasswordDeleteError
+    next_procs.append(_FakeSubprocessProc(36, stderr=b"User interaction is not allowed."))
+    with pytest.raises(KeyringLocked):
+        cli.set_password("svc", "conn:pem", "tok-1", replace_acl=True)
+    assert len(calls) == 1
+    calls.clear()
+
+    next_procs.append(_FakeSubprocessProc(50, stderr=b"Read-only keychain"))
+    with pytest.raises(PasswordDeleteError, match="exit 50"):
+        cli.set_password("svc", "conn:pem", "tok-1", replace_acl=True)
+    assert len(calls) == 1
+    calls.clear()
+
+    # 3b. Escaping (\ and ") in service/account, leading-`-` keychain normalization, returned 0, and exact 3800/3801 boundary
+    next_procs.append(_FakeSubprocessProc(0, stderr=b"add-generic-password: returned 0\n"))
+    cli.set_password('svc"\\a', 'acct"\\b', "tok-ok", keychain="-g")
+    esc_cmd, esc_in = calls.pop()
+    assert esc_cmd == ["/usr/bin/security", "-i"]
+    assert esc_in is not None
+    assert esc_in.decode("utf-8") == (
+        'add-generic-password -s "svc\\"\\\\a" -a "acct\\"\\\\b" -U -w "tok-ok" "./-g"\n'
+    )
+    prefix_budget = secrets_mod._macos_cli_chunk_budget("svc", "acct", None, hex_mode=False)
+    next_procs.append(_FakeSubprocessProc(0))
+    cli.set_password("svc", "acct", "x" * prefix_budget)
+    assert calls.pop()[1] is not None
+    with pytest.raises(PasswordSetError, match="interactive line limit"):
+        cli.set_password("svc", "acct", "x" * (prefix_budget + 1))
+    assert calls == []
+
+    # 3c. OSError -> InitError and >300-char stderr prefix before returned -25293 still triggers KeyringLocked
+    next_procs.append(OSError("exec failed"))
+    with pytest.raises(InitError, match="OSError"):
+        cli.get_password("svc", "acct")
+    long_err = ("x" * 350) + "\nreturned -25293\n"
+    next_procs.append(_FakeSubprocessProc(1, stderr=long_err.encode("utf-8")))
+    with pytest.raises(KeyringLocked):
+        cli.get_password("svc", "acct")
+    next_procs.append(_FakeSubprocessProc(1, stderr=long_err.encode("utf-8")))
+    with pytest.raises(KeyringLocked):
+        cli.delete_password("svc", "acct")
+    # 3d. rc == 0 with stderr lock or security:/usage: error (no `returned` line) still fails properly
+    next_procs.append(_FakeSubprocessProc(0, stderr=b"security: User interaction is not allowed.\n"))
+    with pytest.raises(KeyringLocked):
+        cli.set_password("svc", "acct", "tok-lock")
+    next_procs.append(_FakeSubprocessProc(0, stderr=b"security: SecKeychainItemCreateFromContent failed\n"))
+    with pytest.raises(PasswordSetError):
+        cli.set_password("svc", "acct", "tok-err")
+    # 3e. Non-UTF-8 bytes in trailing quoted preview of 0x... line do not break hex decoding
+    next_procs.append(_FakeSubprocessProc(0, stderr=b'password: 0x6869  "\xff"\n'))
+    assert cli.get_password("svc", "hex_bad_preview") == "hi"
+    # 3f. Metadata exceeding 3800-byte line limit raises PasswordSetError immediately
+    with pytest.raises(PasswordSetError, match="exceeds interactive line limit"):
+        secrets_mod._macos_cli_chunk_budget("svc", "a" * 3800, None, hex_mode=True)
+    calls.clear()
+
+    # 4. Control chars and oversized lines are rejected before subprocess invocation
+    with pytest.raises(ValueError, match="control characters"):
+        cli.set_password("svc\nbad", "acct", "tok")
+    with pytest.raises(ValueError, match="control characters"):
+        cli.get_password("svc", "acct\x00bad")
+    with pytest.raises(ValueError, match="control characters"):
+        cli.delete_password("svc", "acct", keychain="/tmp/kc\nbad")
+    with pytest.raises(PasswordSetError, match="interactive line limit"):
+        cli.set_password("svc", "acct", "x" * 4000)
+    assert calls == []
+
+    # 5. stderr `returned -25293` even with exit 0 raises KeyringLocked and scrubs payload
+    secret_sensitive = "super_secret_token_value_12345"
+    next_procs.append(
+        _FakeSubprocessProc(
+            0,
+            stderr=f"security: echo {secret_sensitive}\nadd-generic-password: returned -25293\n".encode(),
+        )
+    )
+    with pytest.raises(KeyringLocked) as exc_info:
+        cli.set_password("svc", "acct", secret_sensitive)
+    assert secret_sensitive not in str(exc_info.value)
+    calls.clear()
+
+    # 6. Non-lock add failure scrubs secret and its hex form
+    raw_err = f"boom {secret_sensitive} {secret_sensitive.encode('utf-8').hex()}"
+    next_procs.append(_FakeSubprocessProc(45, stderr=raw_err.encode()))
+    with pytest.raises(PasswordSetError) as set_err:
+        cli.set_password("svc", "acct", secret_sensitive)
+    assert secret_sensitive not in str(set_err.value)
+    assert secret_sensitive.encode("utf-8").hex() not in str(set_err.value)
+    calls.clear()
+
+    # 7. get_password parses quoted literals (including literal 0x and quotes), hex+preview, and long hex+space
+    next_procs.append(_FakeSubprocessProc(0, stderr=b'password: "0xdeadbeef"\n'))
+    assert cli.get_password("svc", "a") == "0xdeadbeef"
+    next_procs.append(_FakeSubprocessProc(0, stderr=b'password: "foo"bar"\n'))
+    assert cli.get_password("svc", "a") == 'foo"bar'
+    next_procs.append(
+        _FakeSubprocessProc(
+            0, stderr=b'password: 0x636166C3A90A  "caf\\303\\251\\012"\n'
+        )
+    )
+    assert cli.get_password("svc", "a") == "café\n"
+    next_procs.append(_FakeSubprocessProc(0, stderr=b'password: 0x6869\t"hi"\n'))
+    assert cli.get_password("svc", "a") == "hi"
+    next_procs.append(_FakeSubprocessProc(0, stderr=b'password: "hi\xffbye"\n'))
+    with pytest.raises(KeyringError, match="Invalid UTF-8"):
+        cli.get_password("svc", "badutf8")
+    next_procs.append(_FakeSubprocessProc(0, stderr=b"password: 0x6869 \n"))
+    assert cli.get_password("svc", "a") == "hi"
+    next_procs.append(_FakeSubprocessProc(44))
+    assert cli.get_password("svc", "missing") is None
+    next_procs.append(_FakeSubprocessProc(36))
+    with pytest.raises(KeyringLocked):
+        cli.get_password("svc", "interaction")
+    next_procs.append(_FakeSubprocessProc(128))
+    with pytest.raises(KeyringLocked):
+        cli.get_password("svc", "denied")
+    next_procs.append(subprocess.TimeoutExpired(cmd=["/usr/bin/security"], timeout=5.0))
+    with pytest.raises(KeyringLocked, match="timed out") as timeout_exc:
+        cli.get_password("svc", "slow")
+    assert secrets_mod._is_uncertain_write_timeout(timeout_exc.value) is True
+    assert not isinstance(timeout_exc.value.__cause__, subprocess.TimeoutExpired)
+    next_procs.append(subprocess.TimeoutExpired(cmd=["/usr/bin/security"], timeout=5.0))
+    with pytest.raises(KeyringLocked, match="timed out") as set_to_exc:
+        cli.set_password("svc", "slow", "tok")
+    assert secrets_mod._is_uncertain_write_timeout(set_to_exc.value) is True
+    assert not isinstance(set_to_exc.value.__cause__, subprocess.TimeoutExpired)
+    next_procs.append(subprocess.TimeoutExpired(cmd=["/usr/bin/security"], timeout=5.0))
+    with pytest.raises(KeyringLocked, match="timed out") as del_to_exc:
+        cli.delete_password("svc", "slow")
+    assert secrets_mod._is_uncertain_write_timeout(del_to_exc.value) is True
+    assert not isinstance(del_to_exc.value.__cause__, subprocess.TimeoutExpired)
+    # _scrub_secret_from_error redacts password: lines, mixed-case hex, and truncated add-generic-password echo
+    mixed_hex = "6162636465663031"
+    scrubbed_msg = secrets_mod._scrub_secret_from_error(
+        f'  password: "leaked"\nadd-generic-password -s svc -a acct -w "partial_tok\n{mixed_hex.upper()}',
+        bytes.fromhex(mixed_hex).decode("utf-8"),
+    )
+    assert "leaked" not in scrubbed_msg
+    assert "partial_tok" not in scrubbed_msg
+    assert mixed_hex.upper() not in scrubbed_msg
+    next_procs.append(_FakeSubprocessProc(0, stderr=b"no password line here\n"))
+    with pytest.raises(KeyringError, match="Unexpected output format"):
+        cli.get_password("svc", "weird")
+
+    # 8. delete_password exit codes
+    next_procs.append(_FakeSubprocessProc(0))
+    cli.delete_password("svc", "a")
+    next_procs.append(_FakeSubprocessProc(44))
+    with pytest.raises(PasswordDeleteError, match="Item not found"):
+        cli.delete_password("svc", "missing")
+    next_procs.append(_FakeSubprocessProc(51))
+    with pytest.raises(KeyringLocked):
+        cli.delete_password("svc", "auth")
+
+
+def test_vault_fpv1_compression_backward_compat_and_bomb_guard(tmp_path: Path) -> None:
+    """Verify fpv1: compression, plain JSON v1 backward compatibility, and decompression-bomb rejection."""
+    import base64
+    import zlib
+
+    # Compress + parse round-trip
+    blob = secrets_mod._encode_vault_blob(7, {"plaid:client_id": "abc", "ibkr:token": "xyz"})
+    assert blob.startswith(secrets_mod.VAULT_ENCODED_PREFIX)
+    assert secrets_mod._parse_vault_blob(blob) == (7, {"plaid:client_id": "abc", "ibkr:token": "xyz"})
+
+    # Backward-compatible plain JSON v1 read
+    legacy_json = json.dumps({"v": 1, "seq": 3, "entries": {"k:v": "legacy-val"}})
+    assert secrets_mod._parse_vault_blob(legacy_json) == (3, {"k:v": "legacy-val"})
+
+    # Decompression bomb exceeding MAX_VAULT_UTF8_BYTES is rejected cleanly
+    huge_json = json.dumps({"v": 1, "seq": 1, "entries": {"a:b": "A" * (secrets_mod.MAX_VAULT_UTF8_BYTES + 4096)}})
+    bomb = secrets_mod.VAULT_ENCODED_PREFIX + base64.b64encode(zlib.compress(huge_json.encode("utf-8"), 9)).decode("ascii")
+    assert len(bomb) < 5000
+    assert secrets_mod._parse_vault_blob(bomb) is None
+
+    # Invalid base64, non-canonical pad bits, trailing zlib garbage, and truncated zlib rejected cleanly
+    assert secrets_mod._parse_vault_blob("fpv1:!!!not-base64!!!") is None
+    assert secrets_mod._parse_vault_blob("fpv1:" + base64.b64encode(b"not-zlib").decode("ascii")) is None
+    small_json = json.dumps({"v": 1, "seq": 1, "entries": {"a:b": "v"}}).encode("utf-8")
+    trailing_garbage = secrets_mod.VAULT_ENCODED_PREFIX + base64.b64encode(
+        zlib.compress(small_json, 6) + b"TRAILING"
+    ).decode("ascii")
+    assert secrets_mod._parse_vault_blob(trailing_garbage) is None
+    # Non-canonical base64 padding bits rejected
+    raw_c = zlib.compress(b'{"entries":{"a:b":"x"},"seq":1,"v":1}', 6)
+    while len(raw_c) % 3 == 0:
+        raw_c = zlib.compress(b'{"entries":{"a:b":"xx"},"seq":1,"v":1}', 6)
+    good_b64 = base64.b64encode(raw_c).decode("ascii")
+    eq_idx = good_b64.find("=")
+    assert eq_idx > 0
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    bad_char = alphabet[alphabet.index(good_b64[eq_idx - 1]) ^ 1]
+    bad_b64 = good_b64[: eq_idx - 1] + bad_char + good_b64[eq_idx:]
+    assert secrets_mod._parse_vault_blob("fpv1:" + bad_b64) is None
+
+    # Plain-JSON vault containing `"chunked"` as value or key is NOT misclassified as a chunk manifest
+    class _PjBackend:
+        def __init__(self, data: dict[tuple[str, str], str]) -> None:
+            self._data = data
+
+        def get_password(self, svc: str, acct: str) -> str | None:
+            return self._data.get((svc, acct))
+
+        def set_password(self, svc: str, acct: str, pw: str) -> None:
+            self._data[(svc, acct)] = pw
+
+        def delete_password(self, svc: str, acct: str) -> None:
+            self._data.pop((svc, acct), None)
+
+    for weird_entries in ({"app:mode": "chunked"}, {"chunked": "val"}):
+        pj = json.dumps({"v": 1, "seq": 2, "entries": weird_entries})
+        pj_be: dict[tuple[str, str], str] = {("test-svc", secrets_mod.VAULT_SLOT_A): pj}
+
+        pj_store = KeyringSecretStore(
+            service_name="test-svc",
+            backend=_PjBackend(pj_be),
+            use_single_vault=True,
+            vault_lock_path=tmp_path / "pj.lock",
+            vault_gen_path=tmp_path / "pj.gen",
+        )
+        k, v = next(iter(weird_entries.items()))
+        conn_id, fld = k.split(":", 1) if ":" in k else (k, "x")
+        if ":" in k:
+            assert pj_store.get_secret(conn_id, fld) == v
+        else:
+            snap = pj_store._load_vault(propagate_errors=True)
+            assert snap is not None and snap.entries == weird_entries
+
+    # Strict chunk manifest validation
+    good_sha = "a" * 64
+    assert secrets_mod._parse_vault_chunk_manifest(
+        json.dumps({"v": 1, "seq": 1, "chunked": True, "count": 2, "sha256": good_sha})
+    ) == (1, 2, good_sha)
+    for bad_manifest in (
+        '{"v":1,"seq":1,"chunked":false,"count":2,"sha256":"' + good_sha + '"}',
+        '{"v":1,"seq":1,"chunked":true,"count":0,"sha256":"' + good_sha + '"}',
+        '{"v":1,"seq":1,"chunked":true,"count":257,"sha256":"' + good_sha + '"}',
+        '{"v":1,"seq":1,"chunked":true,"count":2,"sha256":"' + ("Z" * 64) + '"}',
+        '{"v":1,"seq":1,"chunked":true,"count":2,"sha256":"' + good_sha + '","extra":1}',
+    ):
+        assert secrets_mod._parse_vault_chunk_manifest(bad_manifest) is None
+
+
+def test_chunked_vault_slots_roundtrip_rotation_cleanup_and_corrupt_reset(tmp_path: Path) -> None:
+    """Incompressible multi-KB secrets chunk cleanly across A/B slots with SHA-256 verification and cleanup."""
+    import base64
+    import os
+
+    entries: dict[tuple[str, str], str] = {}
+
+    class _MemBackend:
+        def get_password(self, service: str, username: str) -> str | None:
+            return entries.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            entries[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            if (service, username) not in entries:
+                raise PasswordDeleteError("Item not found")
+            del entries[(service, username)]
+
+    backend = _MemBackend()
+    lock_file = tmp_path / "vault.lock"
+    gen_file = tmp_path / "vault.gen"
+    store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        vault_lock_path=lock_file,
+        vault_gen_path=gen_file,
+    )
+
+    # Random incompressible secrets force fpv1: payload well past VAULT_MAX_SLOT_ASCII_CHARS (3400)
+    big_1 = base64.b64encode(os.urandom(3200)).decode("ascii")
+    big_2 = base64.b64encode(os.urandom(3200)).decode("ascii")
+    store.set_secret("eb", "k1", big_1)
+    store.set_secret("eb", "k2", big_2)
+
+    slot_a_chunks = [k for (_, k) in entries if k.startswith(f"{secrets_mod.VAULT_SLOT_A}{secrets_mod.VAULT_CHUNK_PREFIX}")]
+    slot_b_chunks = [k for (_, k) in entries if k.startswith(f"{secrets_mod.VAULT_SLOT_B}{secrets_mod.VAULT_CHUNK_PREFIX}")]
+    assert slot_a_chunks or slot_b_chunks
+    for (_, k), val in entries.items():
+        if k in secrets_mod.VAULT_SLOTS or secrets_mod.VAULT_CHUNK_PREFIX in k:
+            assert len(val) <= secrets_mod.VAULT_MAX_SLOT_ASCII_CHARS
+
+    # Reopen cleanly from backend
+    reopened = KeyringSecretStore(
+        service_name="test-svc",
+        backend=backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        vault_lock_path=lock_file,
+        vault_gen_path=gen_file,
+    )
+    assert reopened.get_secret("eb", "k1") == big_1
+    assert reopened.get_secret("eb", "k2") == big_2
+
+    # Rotate again -> superseded chunks for the overwritten slot are cleaned up (assert seq 1 existed first)
+    seqs_a_before = {
+        int(k.split(secrets_mod.VAULT_CHUNK_PREFIX, 1)[1].split(":", 1)[0])
+        for (_, k) in entries
+        if k.startswith(f"{secrets_mod.VAULT_SLOT_A}{secrets_mod.VAULT_CHUNK_PREFIX}")
+    }
+    assert seqs_a_before == {1}
+    big_3 = base64.b64encode(os.urandom(3200)).decode("ascii")
+    reopened.set_secret("eb", "k3", big_3)
+    seqs_a_after = {
+        int(k.split(secrets_mod.VAULT_CHUNK_PREFIX, 1)[1].split(":", 1)[0])
+        for (_, k) in entries
+        if k.startswith(f"{secrets_mod.VAULT_SLOT_A}{secrets_mod.VAULT_CHUNK_PREFIX}")
+    }
+    assert seqs_a_after == {3}
+
+    # Verify manifest timeout (subprocess.TimeoutExpired) preserves newly written chunks (no rollback)
+    import subprocess as _sp
+
+    timeout_entries: dict[tuple[str, str], str] = {}
+    del_calls: list[str] = []
+
+    class _TimeoutManifestBackend:
+        def get_password(self, service: str, username: str) -> str | None:
+            return timeout_entries.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            if username == secrets_mod.VAULT_SLOT_A:
+                raise KeyringLocked("timed out") from _sp.TimeoutExpired(["/usr/bin/security"], 60.0)
+            timeout_entries[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            del_calls.append(username)
+            timeout_entries.pop((service, username), None)
+
+    to_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=_TimeoutManifestBackend(),
+        cache_enabled=True,
+        use_single_vault=True,
+        vault_lock_path=tmp_path / "to.lock",
+        vault_gen_path=tmp_path / "to.gen",
+    )
+    with pytest.raises(KeyringLocked):
+        to_store.set_secret("eb", "k_to", base64.b64encode(os.urandom(3200)).decode("ascii"))
+    assert any(secrets_mod.VAULT_CHUNK_PREFIX in k for (_, k) in timeout_entries)
+    assert del_calls == []
+
+    # Verify SHA-256 mismatch marks chunked slot corrupt
+    tamper_entries = dict(entries)
+    first_chunk_key = next(
+        k for (_, k) in tamper_entries if k.startswith(f"{secrets_mod.VAULT_SLOT_A}{secrets_mod.VAULT_CHUNK_PREFIX}3:")
+    )
+    orig_c = tamper_entries[("test-svc", first_chunk_key)]
+    tamper_entries[("test-svc", first_chunk_key)] = ("A" if orig_c[0] != "A" else "B") + orig_c[1:]
+    tamper_entries.pop(("test-svc", secrets_mod.VAULT_SLOT_B), None)
+    for (_, k) in list(tamper_entries.keys()):
+        if k.startswith(f"{secrets_mod.VAULT_SLOT_B}{secrets_mod.VAULT_CHUNK_PREFIX}"):
+            del tamper_entries[("test-svc", k)]
+
+    class _TamperBe:
+        def get_password(self, service: str, username: str) -> str | None:
+            return tamper_entries.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            tamper_entries[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            tamper_entries.pop((service, username), None)
+
+    tamper_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=_TamperBe(),
+        use_single_vault=True,
+        vault_lock_path=tmp_path / "tamper.lock",
+        vault_gen_path=tmp_path / "tamper.gen",
+    )
+    assert tamper_store.get_secret("eb", "k1") is None
+    assert tamper_store.has_corrupt_vault is True
+
+    # Delete scrubs both slots down cleanly (replacing chunked slots with small single-slot blobs and deleting old chunks)
+    reopened.delete_secret("eb", "k1")
+    reopened.delete_secret("eb", "k2")
+    reopened.delete_secret("eb", "k3")
+    remaining_chunks = [k for (_, k) in entries if secrets_mod.VAULT_CHUNK_PREFIX in k]
+    assert remaining_chunks == []
+
+    # Corrupt chunked slot: remove losing slot and drop the winning slot's first chunk
+    big_4 = base64.b64encode(os.urandom(3200)).decode("ascii")
+    reopened.set_secret("eb", "k4", big_4)
+    winning_slot = max(
+        (s for s in secrets_mod.VAULT_SLOTS if ("test-svc", s) in entries),
+        key=lambda s: (
+            (secrets_mod._parse_vault_chunk_manifest(entries[("test-svc", s)]) or (0, 0, ""))[0]
+            if '"chunked"' in entries[("test-svc", s)]
+            else (secrets_mod._parse_vault_blob(entries[("test-svc", s)]) or (0, {}))[0]
+        ),
+    )
+    losing_slot = (
+        secrets_mod.VAULT_SLOT_B
+        if winning_slot == secrets_mod.VAULT_SLOT_A
+        else secrets_mod.VAULT_SLOT_A
+    )
+    for (_, k) in list(entries.keys()):
+        if k == losing_slot or k.startswith(f"{losing_slot}{secrets_mod.VAULT_CHUNK_PREFIX}"):
+            del entries[("test-svc", k)]
+        elif k.startswith(f"{winning_slot}{secrets_mod.VAULT_CHUNK_PREFIX}") and k.endswith(":0"):
+            del entries[("test-svc", k)]
+    corrupt_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        vault_lock_path=lock_file,
+        vault_gen_path=gen_file,
+    )
+    assert corrupt_store.get_secret("eb", "k4") is None
+    assert corrupt_store.has_corrupt_vault is True
+    corrupt_store.reset_corrupt_vault()
+    assert [k for (_, k) in entries if secrets_mod.VAULT_CHUNK_PREFIX in k] == []
+    assert ("test-svc", secrets_mod.VAULT_SLOT_A) not in entries
+    assert ("test-svc", secrets_mod.VAULT_SLOT_B) not in entries
+
+
+def test_legacy_migration_no_double_read_contended_reread_and_concurrent_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uncontended legacy migration reads once; contention re-reads; concurrent denial prompts once."""
+    entries: dict[tuple[str, str], str] = {("test-svc", "ibkr:token"): "legacy-tok-1"}
+    get_counts: dict[str, int] = {}
+    lock_file = tmp_path / "vault.lock"
+    gen_file = tmp_path / "vault.gen"
+
+    class _CountingBackend:
+        def __init__(self) -> None:
+            self.on_get: Any = None
+
+        def get_password(self, service: str, username: str) -> str | None:
+            get_counts[username] = get_counts.get(username, 0) + 1
+            if self.on_get is not None:
+                self.on_get(service, username)
+            return entries.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            entries[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            if (service, username) not in entries:
+                raise PasswordDeleteError("Item not found")
+            del entries[(service, username)]
+
+    backend = _CountingBackend()
+    store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        vault_lock_path=lock_file,
+        vault_gen_path=gen_file,
+    )
+    # 1. Uncontended migration calls get_password("ibkr:token") EXACTLY ONCE!
+    assert store.get_secret("ibkr", "token") == "legacy-tok-1"
+    assert get_counts.get("ibkr:token") == 1
+
+    # 2. Contended migration (external gen file bumped mid-read) MUST re-read to catch concurrent deletes/rotations
+    entries[("test-svc", "plaid:client_id")] = "old-cid"
+    get_counts.clear()
+    bumped = [False]
+
+    def _bump_mid_read(service: str, username: str) -> None:
+        if username == "plaid:client_id" and not bumped[0]:
+            bumped[0] = True
+            entries[("test-svc", "plaid:client_id")] = "rotated-cid"
+            secrets_mod._write_gen_file(gen_file)
+
+    backend.on_get = _bump_mid_read
+    assert store.get_secret("plaid", "client_id") == "rotated-cid"
+    assert get_counts.get("plaid:client_id") == 2
+
+    # 3. Two concurrent threads hitting unmigrated legacy keys when Thread 1 is denied trigger ONLY 1 prompt total
+    c_entries: dict[tuple[str, str], str] = {
+        ("test-svc", secrets_mod.VAULT_SLOT_A): secrets_mod._encode_vault_blob(1, {"ok:k": "v"}),
+    }
+    legacy_attempts: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _ConcurrentDenyBackend:
+        def get_password(self, service: str, username: str) -> str | None:
+            if username in secrets_mod.VAULT_SLOTS or username == secrets_mod.VAULT_KEY:
+                return c_entries.get((service, username))
+            legacy_attempts.append(username)
+            if len(legacy_attempts) == 1:
+                entered.set()
+                release.wait(timeout=5.0)
+            raise KeyringLocked("Keychain Access Denied (-128)")
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            c_entries[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            c_entries.pop((service, username), None)
+
+    c_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=_ConcurrentDenyBackend(),
+        cache_enabled=True,
+        use_single_vault=True,
+        lock_cooldown_seconds=60.0,
+        vault_lock_path=tmp_path / "c.lock",
+        vault_gen_path=tmp_path / "c.gen",
+    )
+    assert c_store.get_secret("ok", "k") == "v"
+    results: list[str | None] = []
+    t2_started = threading.Event()
+
+    def _run_t1() -> None:
+        results.append(c_store.get_secret("legacy1", "tok"))
+
+    def _run_t2() -> None:
+        t2_started.set()
+        results.append(c_store.get_secret("legacy2", "tok"))
+
+    t1 = threading.Thread(target=_run_t1)
+    t2 = threading.Thread(target=_run_t2)
+    t1.start()
+    assert entered.wait(timeout=5.0)
+    t2.start()
+    assert t2_started.wait(timeout=5.0)
+    # Give t2 a moment to block on _legacy_read_lock before releasing t1
+    import time as _time
+
+    _time.sleep(0.05)
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert results == [None, None]
+    assert len(legacy_attempts) == 1
+    assert c_store.is_legacy_paused is True
+
+    # 4. Failing _write_gen_file marks gen unreliable and forces re-read even when in-process
+    #    mutation_gen and gen_token stay unchanged (isolated out-of-band delete during migration).
+    gf_entries: dict[tuple[str, str], str] = {("test-svc", "del_me:tok"): "old-legacy"}
+    gf_lock = tmp_path / "gf.lock"
+    gf_gen = tmp_path / "gf.gen"
+    gf_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=_CountingBackend(),
+        cache_enabled=True,
+        use_single_vault=True,
+        vault_lock_path=gf_lock,
+        vault_gen_path=gf_gen,
+    )
+    gf_deleted_once = [False]
+
+    class _GfBackend:
+        def get_password(self, service: str, username: str) -> str | None:
+            val = gf_entries.get((service, username))
+            if username == "del_me:tok" and not gf_deleted_once[0]:
+                gf_deleted_once[0] = True
+                # Out-of-band deletion (does NOT bump _mutation_gen or vault seq or gen file)
+                gf_entries.pop((service, username), None)
+            return val
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            gf_entries[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            if (service, username) not in gf_entries:
+                raise PasswordDeleteError("Item not found")
+            del gf_entries[(service, username)]
+
+    gf_store._backend = _GfBackend()
+    monkeypatch.setattr(secrets_mod, "_write_gen_file", lambda _p: None)
+    # Trigger a failed _write_gen_file so _gen_file_unreliable becomes True
+    gf_store.set_secret("init", "k", "v")
+    assert gf_store._gen_file_unreliable is True
+    assert gf_store.get_secret("del_me", "tok") is None
+    assert gf_deleted_once[0] is True
+    assert "del_me:tok" not in (gf_store._load_vault(propagate_errors=True) or secrets_mod._VaultSnapshot({}, None, 0)).entries
+
+
+def test_non_vault_macos_cli_cjk_dynamic_chunk_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dynamic budget accounts for long keychain paths on non-vault macOS CLI CJK (3-byte UTF-8) secrets."""
+    cjk_secret = "漢" * 900  # 1,800 UTF-16LE bytes (<= 2048), 2,700 UTF-8 bytes (> 1700)
+    assert len(cjk_secret.encode("utf-16-le")) == 1800
+    assert len(cjk_secret.encode("utf-8")) == 2700
+    cli_calls: list[tuple[str, str]] = []
+    nv_entries: dict[tuple[str, str], str] = {}
+
+    class _FakeMacCls:
+        keychain = "/tmp/" + ("longdir/" * 40) + "test.keychain-db"
+
+    fake_mac = _FakeMacCls()
+    monkeypatch.setattr(secrets_mod, "_should_use_macos_security_cli", lambda obj: obj is fake_mac)
+    monkeypatch.setattr(
+        secrets_mod,
+        "_single_backend_get_password",
+        lambda b, s, u, skip_probe=False: nv_entries.get((s, u)),
+    )
+
+    def _fake_nv_set(b: Any, s: str, u: str, p: str, skip_probe: bool = False, replace_acl: bool = False) -> None:
+        cli_calls.append((u, p))
+        nv_entries[(s, u)] = p
+
+    monkeypatch.setattr(secrets_mod, "_single_backend_set_password", _fake_nv_set)
+    monkeypatch.setattr(
+        secrets_mod,
+        "_single_backend_delete_password",
+        lambda b, s, u, skip_probe=False: nv_entries.pop((s, u), None),
+    )
+    nv_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=fake_mac,  # type: ignore[arg-type]
+        use_single_vault=False,
+        cache_enabled=False,
+    )
+    nv_store.set_secret("eb", "cjk", cjk_secret)
+    assert len(cli_calls) >= 3  # >= 2 chunks + manifest
+    max_hex_budget = secrets_mod._macos_cli_chunk_budget(
+        "test-svc", "eb:cjk::chunk:ffffffff:511", fake_mac.keychain, hex_mode=True
+    )
+    for key, val in cli_calls:
+        if secrets_mod.CHUNK_KEY_PREFIX in key:
+            assert len(val.encode("utf-8")) <= max_hex_budget
+    assert nv_store.get_secret("eb", "cjk") == cjk_secret
+
+    # Oversized safe-ASCII token (> cli_safe_budget, <= custom max_chunk_utf16_bytes) also chunks cleanly
+    cli_calls.clear()
+    safe_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=fake_mac,  # type: ignore[arg-type]
+        max_chunk_utf16_bytes=8192,
+        use_single_vault=False,
+        cache_enabled=False,
+    )
+    big_safe = "A" * 3900
+    safe_store.set_secret("eb", "safe_big", big_safe)
+    assert len(cli_calls) >= 3
+    assert safe_store.get_secret("eb", "safe_big") == big_safe
+
+
+def test_corrupt_chunk_seq_advance_cli_lock_skip_and_legacy_vault_chunk_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify corrupt slot seq collision cleanup, CLI lock rollback skip, early delete break, and chunked legacy scrub."""
+    import base64
+    import hashlib
+    import os
+
+    # 1. Corrupt chunked VAULT_SLOT_A at seq=5 while VAULT_SLOT_B is valid at seq=4 -> overwrite advances past 5 and removes 5:*
+    entries: dict[tuple[str, str], str] = {
+        ("test-svc", secrets_mod.VAULT_SLOT_B): secrets_mod._encode_vault_blob(4, {"k:ok": "v4"}),
+        ("test-svc", secrets_mod.VAULT_SLOT_A): json.dumps(
+            {"v": 1, "seq": 5, "chunked": True, "count": 2, "sha256": hashlib.sha256(b"missing").hexdigest()}
+        ),
+        ("test-svc", secrets_mod._vault_chunk_key(secrets_mod.VAULT_SLOT_A, 5, 0)): "stale-0",
+        # chunk 5:1 intentionally missing -> slot A corrupt
+    }
+
+    class _MemBe:
+        def get_password(self, s: str, u: str) -> str | None:
+            return entries.get((s, u))
+
+        def set_password(self, s: str, u: str, p: str) -> None:
+            entries[(s, u)] = p
+
+        def delete_password(self, s: str, u: str) -> None:
+            if (s, u) not in entries:
+                raise PasswordDeleteError("Item not found")
+            del entries[(s, u)]
+
+    st = KeyringSecretStore(
+        service_name="test-svc",
+        backend=_MemBe(),
+        use_single_vault=True,
+        vault_lock_path=tmp_path / "adv.lock",
+        vault_gen_path=tmp_path / "adv.gen",
+    )
+    st.set_secret("k", "new", "v6")
+    assert st._active_vault_seq == 6
+    assert not any(":vchunk:5:" in k for (_, k) in entries)
+
+    # 2. macOS CLI KeyringLocked during chunked vault write skips rollback completely
+    cli_del_calls: list[str] = []
+
+    class _CliLockBe:
+        keychain = None
+
+        def get_password(self, s: str, u: str) -> str | None:
+            return None
+
+        def set_password(self, s: str, u: str, p: str) -> None:
+            raise KeyringLocked("denied")
+
+        def delete_password(self, s: str, u: str) -> None:
+            cli_del_calls.append(u)
+            raise KeyringLocked("denied")
+
+    cli_be = _CliLockBe()
+    written_n = [0]
+
+    def _fake_cli_set(b: Any, s: str, u: str, p: str, skip_probe: bool = False, replace_acl: bool = False) -> None:
+        if u in secrets_mod.VAULT_SLOTS:
+            raise KeyringLocked("denied")
+        written_n[0] += 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(secrets_mod, "_should_use_macos_security_cli", lambda obj: obj is cli_be)
+        mp.setattr(secrets_mod, "_single_backend_set_password", _fake_cli_set)
+        mp.setattr(
+            secrets_mod,
+            "_single_backend_delete_password",
+            lambda b, s, u, skip_probe=False: cli_del_calls.append(u),
+        )
+        cli_st = KeyringSecretStore(
+            service_name="test-svc",
+            backend=cli_be,
+            use_single_vault=True,
+            vault_lock_path=tmp_path / "clilock.lock",
+            vault_gen_path=tmp_path / "clilock.gen",
+        )
+        with pytest.raises(KeyringLocked):
+            cli_st.set_secret("eb", "big", base64.b64encode(os.urandom(3200)).decode("ascii"))
+    assert written_n[0] >= 2
+    assert cli_del_calls == []
+
+    # 3. _best_effort_delete_vault_chunks / _best_effort_delete_generation break immediately on first lock error
+    lock_del_calls: list[str] = []
+
+    class _LockDelBe:
+        def get_password(self, s: str, u: str) -> str | None:
+            return None
+
+        def set_password(self, s: str, u: str, p: str) -> None:
+            pass
+
+        def delete_password(self, s: str, u: str) -> None:
+            lock_del_calls.append(u)
+            raise KeyringLocked("denied")
+
+    ld_st = KeyringSecretStore(service_name="test-svc", backend=_LockDelBe(), use_single_vault=True)
+    ld_st._best_effort_delete_vault_chunks(secrets_mod.VAULT_SLOT_A, 1, 5)
+    assert len(lock_del_calls) == 1
+    lock_del_calls.clear()
+    ld_st._best_effort_delete_generation("eb:pem", "abcd1234", 5)
+    assert len(lock_del_calls) == 1
+
+    # 3b. reset_corrupt_vault propagates KeyringLocked during chunk delete without deleting the slot manifest
+    rc_del_calls: list[str] = []
+
+    class _RcLockBe:
+        def get_password(self, s: str, u: str) -> str | None:
+            if u == secrets_mod.VAULT_SLOT_A:
+                return json.dumps(
+                    {"v": 1, "seq": 1, "chunked": True, "count": 2, "sha256": hashlib.sha256(b"x").hexdigest()}
+                )
+            return None
+
+        def set_password(self, s: str, u: str, p: str) -> None:
+            pass
+
+        def delete_password(self, s: str, u: str) -> None:
+            rc_del_calls.append(u)
+            raise KeyringLocked("denied")
+
+    rc_st = KeyringSecretStore(
+        service_name="test-svc",
+        backend=_RcLockBe(),
+        use_single_vault=True,
+        vault_lock_path=tmp_path / "rclock.lock",
+        vault_gen_path=tmp_path / "rclock.gen",
+    )
+    with pytest.raises(KeyringLocked):
+        rc_st.reset_corrupt_vault()
+    assert rc_del_calls == [secrets_mod._vault_chunk_key(secrets_mod.VAULT_SLOT_A, 1, 0)]
+
+    # 4. Chunked legacy VAULT_KEY cleaned up cleanly on _legacy_vault_scrub_pending retry
+    leg_blob = secrets_mod._encode_vault_blob(1, {"rm:k": "del-me", "keep:k": "v"})
+    leg_entries: dict[tuple[str, str], str] = {
+        ("test-svc", secrets_mod.VAULT_SLOT_A): secrets_mod._encode_vault_blob(2, {"keep:k": "v"}),
+        ("test-svc", secrets_mod.VAULT_SLOT_B): secrets_mod._encode_vault_blob(3, {"keep:k": "v"}),
+        ("test-svc", secrets_mod.VAULT_KEY): json.dumps(
+            {"v": 1, "seq": 1, "chunked": True, "count": 2, "sha256": hashlib.sha256(leg_blob.encode("utf-8")).hexdigest()}
+        ),
+        ("test-svc", secrets_mod._vault_chunk_key(secrets_mod.VAULT_KEY, 1, 0)): leg_blob[:10],
+        ("test-svc", secrets_mod._vault_chunk_key(secrets_mod.VAULT_KEY, 1, 1)): leg_blob[10:],
+    }
+
+    class _LegBe:
+        def get_password(self, s: str, u: str) -> str | None:
+            return leg_entries.get((s, u))
+
+        def set_password(self, s: str, u: str, p: str) -> None:
+            leg_entries[(s, u)] = p
+
+        def delete_password(self, s: str, u: str) -> None:
+            if (s, u) not in leg_entries:
+                raise PasswordDeleteError("Item not found")
+            del leg_entries[(s, u)]
+
+    leg_st = KeyringSecretStore(
+        service_name="test-svc",
+        backend=_LegBe(),
+        use_single_vault=True,
+        vault_lock_path=tmp_path / "leg.lock",
+        vault_gen_path=tmp_path / "leg.gen",
+    )
+    leg_st._legacy_vault_scrub_pending = True
+    leg_st.delete_secret("rm", "k")
+    assert ("test-svc", secrets_mod.VAULT_KEY) not in leg_entries
+    assert not any(secrets_mod.VAULT_KEY + secrets_mod.VAULT_CHUNK_PREFIX in k for (_, k) in leg_entries)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS-only live /usr/bin/security integration test")
+def test_macos_live_temp_keychain_roundtrip(tmp_path: Path) -> None:
+    """Exercise real Apple-signed /usr/bin/security against an isolated temporary keychain."""
+    import base64
+    import os
+    import subprocess
+
+    kc_path = str(tmp_path / "fp_isolated_test.keychain-db")
+    kc_pw = "isolated-test-pw-999"
+    subprocess.run(["/usr/bin/security", "create-keychain", "-p", kc_pw, kc_path], check=True)
+    try:
+        subprocess.run(["/usr/bin/security", "unlock-keychain", "-p", kc_pw, kc_path], check=True)
+        backend = keyring_macos.Keyring().with_properties(keychain=kc_path)
+        store = KeyringSecretStore(
+            service_name="antigravity-fp-unit-test",
+            backend=backend,
+            cache_enabled=True,
+            use_single_vault=True,
+            vault_lock_path=tmp_path / "vault.lock",
+            vault_gen_path=tmp_path / "vault.gen",
+        )
+        # Round-trip tricky payloads: JSON w/ quotes/backslashes, 64-char hex, PEM, Unicode, and chunked >10 KB vault
+        json_val = '{"k":"v\\"1\\\\2"}'
+        hex64 = "a" * 64
+        pem = (
+            "-----BEGIN " + "PRIVATE KEY-----\nline1\nline2\n"
+            "-----END " + "PRIVATE KEY-----\n"
+        )
+        uni = "café € 🔑"
+        big_a = base64.b64encode(os.urandom(4096)).decode("ascii")
+        big_b = base64.b64encode(os.urandom(4096)).decode("ascii")
+
+        store.set_secret("t", "json", json_val)
+        store.set_secret("t", "hex64", hex64)
+        store.set_secret("t", "pem", pem)
+        store.set_secret("t", "uni", uni)
+        store.set_secret("t", "big_a", big_a)
+        store.set_secret("t", "big_b", big_b)
+
+        reopened = KeyringSecretStore(
+            service_name="antigravity-fp-unit-test",
+            backend=backend,
+            cache_enabled=True,
+            use_single_vault=True,
+            vault_lock_path=tmp_path / "vault.lock",
+            vault_gen_path=tmp_path / "vault.gen",
+        )
+        assert reopened.get_secret("t", "json") == json_val
+        assert reopened.get_secret("t", "hex64") == hex64
+        assert reopened.get_secret("t", "pem") == pem
+        assert reopened.get_secret("t", "uni") == uni
+        assert reopened.get_secret("t", "big_a") == big_a
+        assert reopened.get_secret("t", "big_b") == big_b
+
+        for fld in ("json", "hex64", "pem", "uni", "big_a", "big_b"):
+            reopened.delete_secret("t", fld)
+        assert reopened.get_secret("t", "json") is None
+        assert reopened.get_secret("t", "big_a") is None
+    finally:
+        subprocess.run(["/usr/bin/security", "delete-keychain", kc_path], check=False)

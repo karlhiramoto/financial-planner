@@ -19,6 +19,7 @@ Supports:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import ctypes.util
@@ -29,9 +30,11 @@ import math
 import os
 import re
 import secrets as py_secrets
+import subprocess
 import sys
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,7 +56,19 @@ VAULT_SLOT_A = "__fp_vault_v1__a"
 VAULT_SLOT_B = "__fp_vault_v1__b"
 VAULT_SLOTS = (VAULT_SLOT_A, VAULT_SLOT_B)
 VAULT_VERSION = 1
+VAULT_ENCODED_PREFIX = "fpv1:"
+VAULT_CHUNK_PREFIX = "::vchunk:"
+VAULT_MAX_SLOT_ASCII_CHARS = 3400
+VAULT_MAX_CHUNKS = 256
 MAX_VAULT_UTF8_BYTES = 524_288
+_MACOS_SECURITY_BIN = "/usr/bin/security"
+_MACOS_SECURITY_CLI_TIMEOUT_SECONDS = 60.0
+_MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES = 3800
+_MACOS_SECURITY_MAX_CHUNK_UTF8_BYTES = 1700
+_MACOS_SECURITY_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=:._-]+\Z")
+_MACOS_SECURITY_EXIT_NOT_FOUND = 44
+_MACOS_SECURITY_EXIT_LOCKED_CODES = frozenset({36, 51, 128})
+_MACOS_SECURITY_RETURNED_RC_RE = re.compile(r"returned (-?\d+)")
 DEFAULT_CACHE_TTL_SECONDS = 30.0
 DEFAULT_LOCK_COOLDOWN_SECONDS = 300.0
 TRANSIENT_INIT_COOLDOWN_SECONDS = 10.0
@@ -78,6 +93,7 @@ _LOCK_ERROR_MARKERS = (
     "secauthfailure",
     "security auth failure",
     "interaction not allowed",
+    "user interaction is not allowed",
     "keyring locked",
     "user canceled",
     "user cancelled",
@@ -113,8 +129,9 @@ def _safe_lock_error_summary(exc: BaseException) -> str:
         msg = str(cur).lower()
         if "auth failure" in msg or "codesign" in msg or _AUTH_FAILURE_OSSTATUS_RE.search(msg):
             return (
-                "macOS Keychain rejected the Python binary signature. "
-                "Grant 'Always Allow' in Keychain Access or re-save credentials, then retry."
+                "macOS Keychain authentication failed (-25293; legacy binary signature mismatch). "
+                "Credentials saved by legacy Python binaries may need one-time authorization or "
+                "re-saving so `/usr/bin/security` can manage them cleanly, then retry."
             )
         if isinstance(cur, KeyringLocked) or "denied" in msg or "cancel" in msg or _DENIED_OSSTATUS_RE.search(msg):
             has_denied = True
@@ -138,12 +155,7 @@ _CORRUPT_VAULT_HINT = (
 )
 
 
-def _parse_vault_blob(raw: str) -> tuple[int, dict[str, str]] | None:
-    """Parse a `__fp_vault_v1__*` JSON blob, returning `(seq, {base_key: secret})` or None if invalid."""
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+def _validate_vault_entries(parsed: Any) -> tuple[int, dict[str, str]] | None:
     if not isinstance(parsed, dict) or type(parsed.get("v")) is not int or parsed.get("v") != VAULT_VERSION:
         return None
     raw_seq = parsed.get("seq", 0)
@@ -160,6 +172,117 @@ def _parse_vault_blob(raw: str) -> tuple[int, dict[str, str]] | None:
     return raw_seq, validated
 
 
+def _encode_vault_blob(seq: int, entries: dict[str, str]) -> str:
+    """Serialize, enforce size cap, compress, and base64-encode a vault slot payload."""
+    raw_bytes = json.dumps(
+        {"v": VAULT_VERSION, "seq": seq, "entries": entries},
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    if len(raw_bytes) > MAX_VAULT_UTF8_BYTES:
+        raise ValueError(
+            f"Keyring vault exceeds maximum supported size ({MAX_VAULT_UTF8_BYTES // 1024} KB)."
+        )
+    compressed = zlib.compress(raw_bytes, level=6)
+    return VAULT_ENCODED_PREFIX + base64.b64encode(compressed).decode("ascii")
+
+
+def _parse_vault_blob(raw: str) -> tuple[int, dict[str, str]] | None:
+    """Parse an `fpv1:` compressed or legacy plain-JSON `__fp_vault_v1__*` blob."""
+    if raw.startswith(VAULT_ENCODED_PREFIX):
+        b64_part = raw[len(VAULT_ENCODED_PREFIX) :]
+        try:
+            compressed = base64.b64decode(b64_part.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            return None
+        if base64.b64encode(compressed).decode("ascii") != b64_part:
+            return None
+        try:
+            decomp = zlib.decompressobj()
+            raw_bytes = decomp.decompress(compressed, MAX_VAULT_UTF8_BYTES + 1)
+            if len(raw_bytes) > MAX_VAULT_UTF8_BYTES or decomp.unconsumed_tail:
+                return None
+            raw_bytes += decomp.flush(MAX_VAULT_UTF8_BYTES + 1 - len(raw_bytes))
+            if len(raw_bytes) > MAX_VAULT_UTF8_BYTES or not decomp.eof or decomp.unused_data:
+                return None
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (zlib.error, UnicodeDecodeError, TypeError, ValueError):
+            return None
+        return _validate_vault_entries(parsed)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return _validate_vault_entries(parsed)
+
+
+_VAULT_CHUNK_MANIFEST_KEYS = frozenset({"v", "seq", "chunked", "count", "sha256"})
+
+
+def _parse_vault_chunk_manifest(raw: str) -> tuple[int, int, str] | None:
+    """Parse a chunked vault-slot manifest, returning `(seq, count, sha256)` or None."""
+    if not raw.startswith("{") or '"chunked"' not in raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not isinstance(parsed, dict)
+        or set(parsed.keys()) != _VAULT_CHUNK_MANIFEST_KEYS
+        or type(parsed.get("v")) is not int
+        or parsed.get("v") != VAULT_VERSION
+        or parsed.get("chunked") is not True
+    ):
+        return None
+    seq = parsed.get("seq")
+    count = parsed.get("count")
+    digest = parsed.get("sha256")
+    if (
+        type(seq) is not int
+        or seq < 0
+        or type(count) is not int
+        or count < 1
+        or count > VAULT_MAX_CHUNKS
+        or not isinstance(digest, str)
+        or SHA256_HEX_RE.fullmatch(digest) is None
+    ):
+        return None
+    return seq, count, digest
+
+
+def _vault_chunk_key(slot: str, seq: int, idx: int) -> str:
+    return f"{slot}{VAULT_CHUNK_PREFIX}{seq}:{idx}"
+
+
+def _split_ascii_chunks(value: str, max_chars: int) -> list[str]:
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
+    return [value[i : i + max_chars] for i in range(0, len(value), max_chars)]
+
+
+def _split_utf8_chunks(value: str, max_utf8_bytes: int) -> list[str]:
+    """Split a string on code-point boundaries so each chunk fits max_utf8_bytes."""
+    if max_utf8_bytes < 4:
+        raise ValueError("max_utf8_bytes must be at least 4")
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_bytes = 0
+    for ch in value:
+        ch_bytes = len(ch.encode("utf-8"))
+        if buf and buf_bytes + ch_bytes > max_utf8_bytes:
+            chunks.append("".join(buf))
+            buf = [ch]
+            buf_bytes = ch_bytes
+        else:
+            buf.append(ch)
+            buf_bytes += ch_bytes
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
+
+
 @dataclass(frozen=True)
 class _VaultSnapshot:
     """Immutable snapshot returned by `_load_vault()` so mutations never read shared mutable state."""
@@ -169,6 +292,7 @@ class _VaultSnapshot:
     seq: int
     secondary_keys: frozenset[str] = frozenset()
     mutation_gen: int = 0
+    slot_manifests: tuple[tuple[str, int, int], ...] = ()
 
 
 class _VaultLockTimeoutError(TimeoutError):
@@ -571,7 +695,7 @@ def _is_uncertain_write_timeout(exc: BaseException) -> bool:
         if id(cur) in seen:
             continue
         seen.add(id(cur))
-        if isinstance(cur, (_UncertainWriteTimeoutError, TimeoutError)):
+        if isinstance(cur, (_UncertainWriteTimeoutError, TimeoutError, subprocess.TimeoutExpired)):
             return True
         get_dbus_name = getattr(cur, "get_dbus_name", None)
         if callable(get_dbus_name):
@@ -1147,6 +1271,330 @@ def _raise_for_unavailable_status(status: KeyringStatus) -> None:
     raise InitError(format_keyring_unavailable_message(status))
 
 
+def _has_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _quote_security_arg(value: str) -> str:
+    if _has_ascii_control_chars(value):
+        raise ValueError("macOS security CLI argument cannot contain ASCII control characters.")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+_SECURITY_ECHO_SECRET_ARG_RE = re.compile(r"(?:^|\s)(-[wX])\s+(?:\"[^\"]*\"?|\S+)")
+
+
+def _scrub_secret_from_error(text: str, secret: str | None) -> str:
+    if not text:
+        return ""
+    scrubbed = text
+    if secret:
+        scrubbed = scrubbed.replace(secret, "[REDACTED]")
+        escaped_secret = secret.replace("\\", "\\\\").replace('"', '\\"')
+        if escaped_secret != secret:
+            scrubbed = scrubbed.replace(escaped_secret, "[REDACTED]")
+        hex_form = secret.encode("utf-8").hex()
+        if len(hex_form) >= 8:
+            scrubbed = re.sub(re.escape(hex_form), "[REDACTED]", scrubbed, flags=re.IGNORECASE)
+    redacted_lines: list[str] = []
+    for line in scrubbed.split("\n"):
+        stripped = line.lstrip().lower()
+        if stripped.startswith("password: "):
+            redacted_lines.append("[REDACTED password line]")
+        elif "add-generic-password" in stripped or _SECURITY_ECHO_SECRET_ARG_RE.search(line):
+            redacted_lines.append(_SECURITY_ECHO_SECRET_ARG_RE.sub(r" \1 [REDACTED]", line))
+        else:
+            redacted_lines.append(line)
+    return "\n".join(redacted_lines).strip()[:300]
+
+
+def _security_error_indicates_lock(rc: int, stderr_text: str) -> bool:
+    if rc in _MACOS_SECURITY_EXIT_LOCKED_CODES:
+        return True
+    for m in _MACOS_SECURITY_RETURNED_RC_RE.finditer(stderr_text):
+        code = int(m.group(1))
+        if code in (-128, -25293, -25308, 36, 51, 128):
+            return True
+    lowered = stderr_text.lower()
+    return any(marker in lowered for marker in _LOCK_ERROR_MARKERS) or bool(
+        _LOCK_OSSTATUS_RE.search(lowered)
+    )
+
+
+_SECURITY_HEX_VALUE_BYTES_RE = re.compile(rb"^0x([0-9A-Fa-f]+)(?:\s|$)")
+
+
+def _parse_security_find_g_output(stderr_bytes: bytes) -> str:
+    """Parse exact secret bytes from `security find-generic-password -g` stderr output."""
+    body_bytes: bytes | None = None
+    for raw_line in stderr_bytes.split(b"\n"):
+        line = raw_line.rstrip(b"\r")
+        if line.startswith(b"password: "):
+            body_bytes = line[len(b"password: ") :]
+            break
+    if body_bytes is None:
+        raise KeyringError("Unexpected output format from macOS security tool.")
+    if body_bytes.startswith(b"0x"):
+        m = _SECURITY_HEX_VALUE_BYTES_RE.match(body_bytes)
+        if m is None:
+            raise KeyringError("Failed to decode hex secret from macOS security tool.")
+        try:
+            return bytes.fromhex(m.group(1).decode("ascii")).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise KeyringError("Failed to decode hex secret from macOS security tool.") from exc
+    try:
+        body = body_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise KeyringError("Invalid UTF-8 secret output from macOS security tool.") from exc
+    if body.startswith('"') and body.endswith('"') and len(body) >= 2:
+        return body[1:-1]
+    raise KeyringError("Unexpected password encoding from macOS security tool.")
+
+
+def _macos_cli_chunk_budget(
+    service: str,
+    account: str,
+    keychain: str | None,
+    *,
+    hex_mode: bool,
+    replace_acl: bool = False,
+) -> int:
+    """Compute the maximum raw ASCII/UTF-8 secret byte budget fitting `security -i`'s line limit."""
+    q_svc = _quote_security_arg(service)
+    q_acct = _quote_security_arg(account)
+    update_flag = "" if replace_acl else "-U "
+    kc_suffix = f" {_quote_security_arg(keychain)}" if keychain is not None else ""
+    flag_part = "-X " if hex_mode else '-w ""'
+    template = f"add-generic-password -s {q_svc} -a {q_acct} {update_flag}{flag_part}{kc_suffix}\n"
+    remaining = _MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES - len(template.encode("utf-8"))
+    if hex_mode:
+        if remaining < 8:
+            raise PasswordSetError(
+                "macOS security command metadata exceeds interactive line limit; "
+                "shorten service, account, or KEYCHAIN_PATH."
+            )
+        return remaining // 2
+    if remaining < 4:
+        raise PasswordSetError(
+            "macOS security command metadata exceeds interactive line limit; "
+            "shorten service, account, or KEYCHAIN_PATH."
+        )
+    return remaining
+
+
+def _macos_cli_build_add_line(
+    service: str,
+    account: str,
+    password: str,
+    keychain: str | None,
+    *,
+    replace_acl: bool = False,
+) -> str:
+    q_svc = _quote_security_arg(service)
+    q_acct = _quote_security_arg(account)
+    if _MACOS_SECURITY_SAFE_TOKEN_RE.fullmatch(password):
+        secret_arg = f"-w {_quote_security_arg(password)}"
+    else:
+        secret_arg = f"-X {password.encode('utf-8').hex()}"
+    update_flag = "" if replace_acl else "-U "
+    kc_suffix = f" {_quote_security_arg(keychain)}" if keychain is not None else ""
+    return f"add-generic-password -s {q_svc} -a {q_acct} {update_flag}{secret_arg}{kc_suffix}\n"
+
+
+class _MacOSSecurityCliBackend:
+    """Apple platform-signed `/usr/bin/security` CLI backend for macOS Keychain.
+
+    Unlike ad-hoc or linker-signed Python binaries (whose `SecItem*` ACL entries break
+    on every uv/Homebrew patch upgrade or fail `CSSMERR_CSP_VERIFY_FAILED`),
+    `/usr/bin/security` carries Apple's stable `com.apple.security` platform signature.
+    Secrets are passed strictly via stdin (`security -i`), never in `argv` or `env`.
+    """
+
+    def __init__(
+        self,
+        binary: str = _MACOS_SECURITY_BIN,
+        *,
+        timeout_seconds: float = _MACOS_SECURITY_CLI_TIMEOUT_SECONDS,
+    ) -> None:
+        self._binary = binary
+        self._timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _clean_keychain(keychain: str | None) -> str | None:
+        if isinstance(keychain, str) and keychain.strip():
+            cleaned = keychain.strip()
+            if _has_ascii_control_chars(cleaned):
+                raise ValueError("macOS keychain path cannot contain ASCII control characters.")
+            if cleaned.startswith("-"):
+                cleaned = "./" + cleaned
+            return cleaned
+        return None
+
+    def get_password(self, service: str, account: str, *, keychain: str | None = None) -> str | None:
+        if _has_ascii_control_chars(service) or _has_ascii_control_chars(account):
+            raise ValueError("macOS security CLI argument cannot contain ASCII control characters.")
+        kc = self._clean_keychain(keychain)
+        cmd = [self._binary, "find-generic-password", "-s", service, "-a", account, "-g"]
+        if kc is not None:
+            cmd.append(kc)
+        try:
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                timeout=self._timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise KeyringLocked(
+                "macOS Keychain prompt timed out; credential reads are paused temporarily. "
+                + _MACOS_KEYCHAIN_UNLOCK_HINT
+            ) from _UncertainWriteTimeoutError("macOS security CLI timed out.")
+        except OSError as exc:
+            raise InitError(f"Could not invoke macOS security tool ({type(exc).__name__}).") from exc
+
+        if proc.returncode == 0:
+            return _parse_security_find_g_output(proc.stderr)
+        if proc.returncode == _MACOS_SECURITY_EXIT_NOT_FOUND:
+            return None
+        raw_stderr = proc.stderr.decode("utf-8", errors="replace")
+        if _security_error_indicates_lock(proc.returncode, raw_stderr):
+            raise KeyringLocked(
+                "macOS Keychain access was denied or locked. " + _MACOS_KEYCHAIN_UNLOCK_HINT
+            )
+        err_text = _scrub_secret_from_error(raw_stderr, None)
+        raise KeyringError(
+            f"macOS security find-generic-password failed (exit {proc.returncode}): {err_text}"
+        )
+
+    def delete_password(
+        self,
+        service: str,
+        account: str,
+        *,
+        keychain: str | None = None,
+        allow_missing: bool = False,
+    ) -> None:
+        if _has_ascii_control_chars(service) or _has_ascii_control_chars(account):
+            raise ValueError("macOS security CLI argument cannot contain ASCII control characters.")
+        kc = self._clean_keychain(keychain)
+        cmd = [self._binary, "delete-generic-password", "-s", service, "-a", account]
+        if kc is not None:
+            cmd.append(kc)
+        try:
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                timeout=self._timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise KeyringLocked(
+                "macOS Keychain prompt timed out while deleting credential. "
+                + _MACOS_KEYCHAIN_UNLOCK_HINT
+            ) from _UncertainWriteTimeoutError("macOS security CLI timed out.")
+        except OSError as exc:
+            raise InitError(f"Could not invoke macOS security tool ({type(exc).__name__}).") from exc
+
+        if proc.returncode == 0:
+            return
+        if proc.returncode == _MACOS_SECURITY_EXIT_NOT_FOUND:
+            if allow_missing:
+                return
+            raise PasswordDeleteError("Item not found")
+        raw_stderr = proc.stderr.decode("utf-8", errors="replace")
+        if _security_error_indicates_lock(proc.returncode, raw_stderr):
+            raise KeyringLocked(
+                "macOS Keychain access was denied or locked. " + _MACOS_KEYCHAIN_UNLOCK_HINT
+            )
+        err_text = _scrub_secret_from_error(raw_stderr, None)
+        raise PasswordDeleteError(
+            f"macOS security delete-generic-password failed (exit {proc.returncode}): {err_text}"
+        )
+
+    def set_password(
+        self,
+        service: str,
+        account: str,
+        password: str,
+        *,
+        keychain: str | None = None,
+        replace_acl: bool = False,
+    ) -> None:
+        """Save a password via `security -i` stdin (never argv/env).
+
+        Note: `replace_acl=True` deletes the existing item before re-adding so the item is
+        recreated under Apple's `com.apple.security` ACL; it is non-atomic and intended strictly
+        for inactive dual-slot vault targets and versioned chunk keys.
+        """
+        if not password:
+            raise ValueError("Secret value cannot be empty")
+        kc = self._clean_keychain(keychain)
+        cmd_line = _macos_cli_build_add_line(
+            service, account, password, kc, replace_acl=replace_acl
+        )
+        if len(cmd_line.encode("utf-8")) > _MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES:
+            raise PasswordSetError(
+                "Secret exceeds macOS security interactive line limit; must be chunked."
+            )
+
+        if replace_acl:
+            self.delete_password(service, account, keychain=kc, allow_missing=True)
+
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [self._binary, "-i"],
+                input=cmd_line.encode("utf-8"),
+                capture_output=True,
+                timeout=self._timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise KeyringLocked(
+                "macOS Keychain prompt timed out while saving credential. "
+                + _MACOS_KEYCHAIN_UNLOCK_HINT
+            ) from _UncertainWriteTimeoutError("macOS security CLI timed out.")
+        except OSError as exc:
+            raise InitError(f"Could not invoke macOS security tool ({type(exc).__name__}).") from exc
+
+        raw_stderr = proc.stderr.decode("utf-8", errors="replace")
+        has_returned_error = any(
+            int(m.group(1)) != 0 for m in _MACOS_SECURITY_RETURNED_RC_RE.finditer(raw_stderr)
+        )
+        has_stderr_error = (
+            has_returned_error
+            or _security_error_indicates_lock(proc.returncode, raw_stderr)
+            or any(
+                ln.lstrip().lower().startswith(("security:", "usage:"))
+                for ln in raw_stderr.splitlines()
+            )
+        )
+        if proc.returncode == 0 and not has_stderr_error:
+            return
+        err_text = _scrub_secret_from_error(raw_stderr, password)
+        if _security_error_indicates_lock(proc.returncode, raw_stderr):
+            raise KeyringLocked(
+                "macOS Keychain access was denied or locked. " + _MACOS_KEYCHAIN_UNLOCK_HINT
+            )
+        raise PasswordSetError(
+            f"macOS security add-generic-password failed (exit {proc.returncode}): {err_text}"
+        )
+
+
+_MACOS_SECURITY_CLI = _MacOSSecurityCliBackend()
+
+
+def _should_use_macos_security_cli(backend: Any) -> bool:
+    # Match the concrete `keyring.backends.macOS.Keyring` class (including `.with_properties(...)`)
+    # so test fakes subclassing it still exercise the direct-backend fallback paths.
+    return (
+        sys.platform == "darwin"
+        and type(backend).__module__ == "keyring.backends.macOS"
+        and type(backend).__name__ == "Keyring"
+        and os.path.isfile(_MACOS_SECURITY_BIN)
+    )
+
+
 def _single_backend_get_password(
     backend: Any, service: str, username: str, *, skip_probe: bool = False
 ) -> str | None:
@@ -1161,6 +1609,10 @@ def _single_backend_get_password(
             status = _probe_macos_backend(backend)
             if not status["available"]:
                 _raise_for_unavailable_status(status)
+        if _should_use_macos_security_cli(backend):
+            return _MACOS_SECURITY_CLI.get_password(
+                service, username, keychain=getattr(backend, "keychain", None)
+            )
         try:
             return backend.get_password(service, username)
         except KeyringLocked as exc:
@@ -1178,7 +1630,13 @@ def _single_backend_get_password(
 
 
 def _single_backend_set_password(
-    backend: Any, service: str, username: str, password: str, *, skip_probe: bool = False
+    backend: Any,
+    service: str,
+    username: str,
+    password: str,
+    *,
+    skip_probe: bool = False,
+    replace_acl: bool = False,
 ) -> None:
     if _is_non_persistent_backend(backend):
         _raise_for_unavailable_status(_probe_single_backend(backend))
@@ -1193,6 +1651,15 @@ def _single_backend_set_password(
             status = _probe_macos_backend(backend)
             if not status["available"]:
                 _raise_for_unavailable_status(status)
+        if _should_use_macos_security_cli(backend):
+            _MACOS_SECURITY_CLI.set_password(
+                service,
+                username,
+                password,
+                keychain=getattr(backend, "keychain", None),
+                replace_acl=replace_acl,
+            )
+            return
         try:
             backend.set_password(service, username, password)
             return
@@ -1226,6 +1693,11 @@ def _single_backend_delete_password(
             status = _probe_macos_backend(backend)
             if not status["available"]:
                 _raise_for_unavailable_status(status)
+        if _should_use_macos_security_cli(backend):
+            _MACOS_SECURITY_CLI.delete_password(
+                service, username, keychain=getattr(backend, "keychain", None)
+            )
+            return
         try:
             backend.delete_password(service, username)
             return
@@ -1410,6 +1882,7 @@ class KeyringSecretStore:
         # or cached reads. `_io_lock` serializes mutating backend writes/deletes in-process.
         self._state_lock = threading.RLock()
         self._io_lock = threading.RLock()
+        self._legacy_read_lock = threading.Lock()
         self._mutation_gen: int = 0
         self._cache: dict[str, tuple[str | None, float | None]] = {}
         self._cached_gen_token: str | None = None
@@ -1420,6 +1893,7 @@ class KeyringSecretStore:
         self._active_vault_seq: int = 0
         self._had_non_empty_vault: bool = False
         self._legacy_vault_scrub_pending: bool = False
+        self._gen_file_unreliable: bool = False
         self._corrupt_vault_error: str | None = None
         self._legacy_reads_paused_until: float = 0.0
         self._legacy_denial_error: str | None = None
@@ -1474,13 +1948,16 @@ class KeyringSecretStore:
             self._mutation_gen += 1
             if new_token is not None:
                 self._cached_gen_token = new_token
-            elif self._cache_ttl_seconds is None:
-                # Fall back to a bounded TTL if the gen file could not be updated and clear any
-                # existing `expires_at=None` entries so they cannot stay pinned indefinitely.
-                self._cache_ttl_seconds = DEFAULT_CACHE_TTL_SECONDS
-                self._cache.clear()
-                self._vault_loaded = False
-                self._vault_loaded_at = 0.0
+                self._gen_file_unreliable = False
+            else:
+                self._gen_file_unreliable = True
+                if self._cache_ttl_seconds is None:
+                    # Fall back to a bounded TTL if the gen file could not be updated and clear any
+                    # existing `expires_at=None` entries so they cannot stay pinned indefinitely.
+                    self._cache_ttl_seconds = DEFAULT_CACHE_TTL_SECONDS
+                    self._cache.clear()
+                    self._vault_loaded = False
+                    self._vault_loaded_at = 0.0
 
     @property
     def is_locked(self) -> bool:
@@ -1766,10 +2243,17 @@ class KeyringSecretStore:
 
         return None
 
-    def _dispatch_set_password(self, service: str, username: str, password: str) -> None:
+    def _dispatch_set_password(
+        self,
+        service: str,
+        username: str,
+        password: str,
+        *,
+        replace_acl: bool = False,
+    ) -> None:
         active, children = self._resolve_active_and_children()
         if children is None:
-            _single_backend_set_password(active, service, username, password)
+            _single_backend_set_password(active, service, username, password, replace_acl=replace_acl)
             return
 
         usable = [c for c in children if not _is_non_persistent_backend(c)]
@@ -1802,7 +2286,9 @@ class KeyringSecretStore:
                 # usable backend is locked or unavailable.
                 _raise_for_unavailable_status(status)
             try:
-                _single_backend_set_password(child, service, username, password, skip_probe=True)
+                _single_backend_set_password(
+                    child, service, username, password, skip_probe=True, replace_acl=replace_acl
+                )
                 return
             except NotImplementedError:
                 continue
@@ -1884,7 +2370,79 @@ class KeyringSecretStore:
 
     def _best_effort_delete_generation(self, base_key: str, gen: str, count: int) -> None:
         for idx in range(count):
-            self._best_effort_delete_raw(_chunk_key(base_key, gen, idx))
+            try:
+                self._dispatch_delete_password(self.service_name, _chunk_key(base_key, gen, idx))
+            except Exception as exc:  # noqa: BLE001
+                if _is_keyring_lock_or_denied_error(exc):
+                    break
+
+    def _best_effort_delete_vault_chunks(
+        self,
+        slot: str,
+        seq: int,
+        count: int,
+        *,
+        propagate_lock: bool = False,
+    ) -> None:
+        for idx in range(count):
+            try:
+                self._dispatch_delete_password(self.service_name, _vault_chunk_key(slot, seq, idx))
+            except Exception as exc:  # noqa: BLE001
+                if _is_keyring_lock_or_denied_error(exc):
+                    if propagate_lock:
+                        raise
+                    break
+
+    def _active_macos_security_cli_keychain(self) -> tuple[bool, str | None]:
+        """Return `(uses_cli, cleaned_keychain_or_None)` for the primary usable backend.
+
+        Stops at the first non-macOS usable child (standard macOS chains do not place a
+        read-only backend ahead of `macOS.Keyring`).
+        """
+        try:
+            active, children = self._resolve_active_and_children()
+        except Exception:  # noqa: BLE001
+            return False, None
+        candidates = [active] if children is None else [c for c in children if not _is_non_persistent_backend(c)]
+        for child in candidates:
+            if _is_backend_subclass(child, "keyring.backends.SecretService", "Keyring"):
+                return False, None
+            if _is_backend_subclass(child, "keyring.backends.kwallet", "DBusKeyring"):
+                return False, None
+            if _should_use_macos_security_cli(child):
+                return True, _MacOSSecurityCliBackend._clean_keychain(getattr(child, "keychain", None))
+            return False, None
+        return False, None
+
+    def _read_vault_slot(self, slot: str) -> tuple[str | None, tuple[int, int] | None, bool]:
+        """Read a vault slot (single blob or chunked manifest), returning `(payload, manifest_meta, is_corrupt)`."""
+        raw = self._read_raw(slot)
+        if raw is None:
+            return None, None, False
+        if not (raw.startswith("{") and '"chunked"' in raw):
+            return raw, None, False
+        try:
+            probe_json = json.loads(raw)
+        except (TypeError, ValueError):
+            return raw, None, False
+        # Only treat as a chunked manifest when `"chunked"` is present WITHOUT `"entries"` so
+        # legacy plain-JSON vaults containing a key or value equal to `"chunked"` load cleanly.
+        if not isinstance(probe_json, dict) or "entries" in probe_json:
+            return raw, None, False
+        manifest = _parse_vault_chunk_manifest(raw)
+        if manifest is None:
+            return None, None, True
+        seq, count, expected_sha256 = manifest
+        parts: list[str] = []
+        for idx in range(count):
+            part = self._read_raw(_vault_chunk_key(slot, seq, idx))
+            if part is None:
+                return None, (seq, count), True
+            parts.append(part)
+        assembled = "".join(parts)
+        if hashlib.sha256(assembled.encode("utf-8")).hexdigest() != expected_sha256:
+            return None, (seq, count), True
+        return assembled, (seq, count), False
 
     def _read_raw(self, key: str) -> str | None:
         return self._dispatch_get_password(self.service_name, key)
@@ -1995,13 +2553,14 @@ class KeyringSecretStore:
         best_seq = -1
         best_entries: dict[str, str] | None = None
         all_slot_keys: set[str] = set()
+        slot_manifests: dict[str, tuple[int, int]] = {}
         saw_corrupt = False
         first_lock_exc: Exception | None = None
         first_read_exc: Exception | None = None
 
         for slot in VAULT_SLOTS:
             try:
-                raw = self._read_raw(slot)
+                raw, manifest_meta, slot_corrupt = self._read_vault_slot(slot)
             except Exception as exc:  # noqa: BLE001
                 if _is_keyring_lock_or_denied_error(exc):
                     first_lock_exc = exc
@@ -2010,6 +2569,11 @@ class KeyringSecretStore:
                 # Stop immediately on the first slot error to avoid a wasted second Keychain prompt;
                 # we fail closed whenever any slot cannot be read cleanly.
                 break
+            if manifest_meta is not None:
+                slot_manifests[slot] = manifest_meta
+            if slot_corrupt:
+                saw_corrupt = True
+                continue
             if raw is None:
                 continue
             parsed = _parse_vault_blob(raw)
@@ -2041,13 +2605,15 @@ class KeyringSecretStore:
         if best_entries is None:
             # Backward-compatible read of legacy single-slot `__fp_vault_v1__`
             try:
-                legacy_raw = self._read_raw(VAULT_KEY)
+                legacy_raw, legacy_meta, legacy_corrupt = self._read_vault_slot(VAULT_KEY)
             except Exception as exc:  # noqa: BLE001
                 if _is_keyring_lock_or_denied_error(exc):
                     first_lock_exc = exc
                 else:
                     first_read_exc = exc
                 legacy_raw = None
+                legacy_meta = None
+                legacy_corrupt = False
             if first_lock_exc is not None:
                 self._trip_lock(first_lock_exc)
                 if propagate_errors:
@@ -2059,7 +2625,11 @@ class KeyringSecretStore:
                 if propagate_errors:
                     raise first_read_exc
                 return None
-            if legacy_raw is not None:
+            if legacy_meta is not None:
+                slot_manifests[VAULT_KEY] = legacy_meta
+            if legacy_corrupt:
+                saw_corrupt = True
+            elif legacy_raw is not None:
                 parsed_legacy = _parse_vault_blob(legacy_raw)
                 if parsed_legacy is None:
                     saw_corrupt = True
@@ -2067,6 +2637,8 @@ class KeyringSecretStore:
                     best_seq, best_entries = parsed_legacy
                     best_slot = VAULT_KEY
                     all_slot_keys.update(best_entries.keys())
+
+        manifests_tuple = tuple((s, meta[0], meta[1]) for s, meta in sorted(slot_manifests.items()))
 
         if best_entries is not None:
             secondary_only = frozenset(all_slot_keys - set(best_entries.keys()))
@@ -2093,6 +2665,7 @@ class KeyringSecretStore:
                 seq=best_seq,
                 secondary_keys=secondary_only,
                 mutation_gen=snap_gen,
+                slot_manifests=manifests_tuple,
             )
 
         if saw_corrupt:
@@ -2121,24 +2694,96 @@ class KeyringSecretStore:
                     self._corrupt_vault_error = None
                     if force_reload and self._cache_enabled_now():
                         self._cache.clear()
-                return _VaultSnapshot(entries={}, active_slot=None, seq=0, mutation_gen=self._mutation_gen)
+                return _VaultSnapshot(
+                    entries={},
+                    active_slot=None,
+                    seq=0,
+                    mutation_gen=self._mutation_gen,
+                    slot_manifests=manifests_tuple,
+                )
         return None
 
-    def _write_and_verify_vault_slot(self, target_slot: str, seq: int, entries: dict[str, str]) -> None:
-        blob = json.dumps(
-            {"v": VAULT_VERSION, "seq": seq, "entries": entries},
+    def _write_and_verify_vault_slot(
+        self,
+        target_slot: str,
+        seq: int,
+        entries: dict[str, str],
+        *,
+        old_manifest: tuple[int, int] | None = None,
+    ) -> tuple[int, int] | None:
+        encoded = _encode_vault_blob(seq, entries)
+        use_cli, cli_kc = self._active_macos_security_cli_keychain()
+        slot_chunk_limit = VAULT_MAX_SLOT_ASCII_CHARS
+        if use_cli:
+            max_acct = _vault_chunk_key(target_slot, seq, VAULT_MAX_CHUNKS - 1)
+            dynamic_limit = _macos_cli_chunk_budget(
+                self.service_name, max_acct, cli_kc, hex_mode=False, replace_acl=True
+            )
+            slot_chunk_limit = min(slot_chunk_limit, dynamic_limit)
+        if len(encoded) <= slot_chunk_limit:
+            self._dispatch_set_password(self.service_name, target_slot, encoded, replace_acl=True)
+            verify_payload, _, verify_corrupt = self._read_vault_slot(target_slot)
+            verified = _parse_vault_blob(verify_payload) if (verify_payload is not None and not verify_corrupt) else None
+            if verified is None or verified[0] != seq or verified[1] != entries:
+                raise KeyringError("OS Keyring vault write verification failed; previous vault slot remains intact.")
+            if old_manifest is not None:
+                self._best_effort_delete_vault_chunks(target_slot, old_manifest[0], old_manifest[1])
+            return None
+
+        chunks = _split_ascii_chunks(encoded, slot_chunk_limit)
+        if len(chunks) > VAULT_MAX_CHUNKS:
+            raise ValueError(
+                f"Keyring vault requires too many chunks ({len(chunks)} > {VAULT_MAX_CHUNKS})."
+            )
+        manifest_json = json.dumps(
+            {
+                "v": VAULT_VERSION,
+                "seq": seq,
+                "chunked": True,
+                "count": len(chunks),
+                "sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+            },
+            ensure_ascii=True,
             separators=(",", ":"),
             sort_keys=True,
         )
-        if len(blob.encode("utf-8")) > MAX_VAULT_UTF8_BYTES:
-            raise ValueError(
-                f"Keyring vault exceeds maximum supported size ({MAX_VAULT_UTF8_BYTES // 1024} KB)."
+        if use_cli:
+            manifest_line = _macos_cli_build_add_line(
+                self.service_name, target_slot, manifest_json, cli_kc, replace_acl=True
             )
-        self._dispatch_set_password(self.service_name, target_slot, blob)
-        verify_raw = self._read_raw(target_slot)
-        verified = _parse_vault_blob(verify_raw) if verify_raw is not None else None
+            if len(manifest_line.encode("utf-8")) > _MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES:
+                raise PasswordSetError(
+                    "macOS security vault manifest exceeds interactive line limit; "
+                    "shorten service or KEYCHAIN_PATH."
+                )
+        written = 0
+        manifest_started = False
+        try:
+            for idx, chunk in enumerate(chunks):
+                self._dispatch_set_password(
+                    self.service_name,
+                    _vault_chunk_key(target_slot, seq, idx),
+                    chunk,
+                    replace_acl=True,
+                )
+                written = idx + 1
+            manifest_started = True
+            self._dispatch_set_password(self.service_name, target_slot, manifest_json, replace_acl=True)
+        except Exception as exc:
+            skip_rollback = (manifest_started and _is_uncertain_write_timeout(exc)) or (
+                use_cli and _is_keyring_lock_or_denied_error(exc)
+            )
+            if not skip_rollback:
+                self._best_effort_delete_vault_chunks(target_slot, seq, written)
+            raise
+
+        verify_payload, _, verify_corrupt = self._read_vault_slot(target_slot)
+        verified = _parse_vault_blob(verify_payload) if (verify_payload is not None and not verify_corrupt) else None
         if verified is None or verified[0] != seq or verified[1] != entries:
             raise KeyringError("OS Keyring vault write verification failed; previous vault slot remains intact.")
+        if old_manifest is not None and old_manifest[0] != seq:
+            self._best_effort_delete_vault_chunks(target_slot, old_manifest[0], old_manifest[1])
+        return seq, len(chunks)
 
     def _save_vault_under_mutation_guard(
         self,
@@ -2149,29 +2794,64 @@ class KeyringSecretStore:
         scrub_both_slots: bool = False,
         cache_key: str | None = None,
         cache_value: str | None = None,
+        slot_manifests: tuple[tuple[str, int, int], ...] = (),
     ) -> _VaultSnapshot:
         """Write to the inactive alternating vault slot, verify read-back, and optionally scrub the old slot."""
+        manifests_map: dict[str, tuple[int, int]] = {s: (mseq, cnt) for s, mseq, cnt in slot_manifests}
         target_slot = VAULT_SLOT_B if prev_slot == VAULT_SLOT_A else VAULT_SLOT_A
-        next_seq = prev_seq + 1
-        self._write_and_verify_vault_slot(target_slot, next_seq, entries)
+        # Advance past any known corrupt slot manifest sequence too so old chunks never collide.
+        max_known_seq = max((prev_seq, *(mseq for mseq, _ in manifests_map.values())))
+        next_seq = max_known_seq + 1
+        new_meta = self._write_and_verify_vault_slot(
+            target_slot, next_seq, entries, old_manifest=manifests_map.get(target_slot)
+        )
+        if new_meta is not None:
+            manifests_map[target_slot] = new_meta
+        else:
+            manifests_map.pop(target_slot, None)
         final_slot = target_slot
         final_seq = next_seq
         try:
             if scrub_both_slots and prev_slot in VAULT_SLOTS:
                 second_slot = prev_slot
                 second_seq = next_seq + 1
-                self._write_and_verify_vault_slot(second_slot, second_seq, entries)
+                second_meta = self._write_and_verify_vault_slot(
+                    second_slot, second_seq, entries, old_manifest=manifests_map.get(second_slot)
+                )
+                if second_meta is not None:
+                    manifests_map[second_slot] = second_meta
+                else:
+                    manifests_map.pop(second_slot, None)
                 final_slot = second_slot
                 final_seq = second_seq
             elif scrub_both_slots and prev_slot == VAULT_KEY:
                 other_slot = VAULT_SLOT_B if target_slot == VAULT_SLOT_A else VAULT_SLOT_A
                 second_seq = next_seq + 1
-                self._write_and_verify_vault_slot(other_slot, second_seq, entries)
+                other_meta = self._write_and_verify_vault_slot(
+                    other_slot, second_seq, entries, old_manifest=manifests_map.get(other_slot)
+                )
+                if other_meta is not None:
+                    manifests_map[other_slot] = other_meta
+                else:
+                    manifests_map.pop(other_slot, None)
                 final_slot = other_slot
                 final_seq = second_seq
             if scrub_both_slots:
                 try:
+                    legacy_meta = manifests_map.get(VAULT_KEY)
+                    if legacy_meta is None:
+                        with self._state_lock:
+                            need_legacy_manifest_read = self._legacy_vault_scrub_pending
+                        if need_legacy_manifest_read:
+                            raw_legacy_key = self._read_raw(VAULT_KEY)
+                            if raw_legacy_key is not None:
+                                parsed_lmeta = _parse_vault_chunk_manifest(raw_legacy_key)
+                                if parsed_lmeta is not None:
+                                    legacy_meta = (parsed_lmeta[0], parsed_lmeta[1])
                     self._verified_delete_raw(VAULT_KEY)
+                    if legacy_meta is not None:
+                        self._best_effort_delete_vault_chunks(VAULT_KEY, legacy_meta[0], legacy_meta[1])
+                        manifests_map.pop(VAULT_KEY, None)
                 except Exception:
                     with self._state_lock:
                         self._legacy_vault_scrub_pending = True
@@ -2215,6 +2895,7 @@ class KeyringSecretStore:
             active_slot=final_slot,
             seq=final_seq,
             mutation_gen=snap_gen,
+            slot_manifests=tuple((s, meta[0], meta[1]) for s, meta in sorted(manifests_map.items())),
         )
 
     def _handle_password_delete_error(self, key: str, exc: PasswordDeleteError) -> None:
@@ -2237,10 +2918,16 @@ class KeyringSecretStore:
             self._handle_password_delete_error(key, exc)
 
     def reset_corrupt_vault(self) -> None:
-        """Explicit recovery helper: delete corrupt vault slots so credentials can be re-saved."""
+        """Explicit recovery helper: delete corrupt vault slots (and any chunks) so credentials can be re-saved."""
         try:
             with self._vault_mutation_guard():
                 for slot in (*VAULT_SLOTS, VAULT_KEY):
+                    raw_slot = self._read_raw(slot)
+                    manifest = _parse_vault_chunk_manifest(raw_slot) if raw_slot is not None else None
+                    if manifest is not None:
+                        self._best_effort_delete_vault_chunks(
+                            slot, manifest[0], manifest[1], propagate_lock=True
+                        )
                     self._verified_delete_raw(slot)
                 self._bump_external_gen()
                 with self._state_lock:
@@ -2334,6 +3021,7 @@ class KeyringSecretStore:
                         prev_seq=snapshot.seq,
                         cache_key=base_key,
                         cache_value=value,
+                        slot_manifests=snapshot.slot_manifests,
                     )
                     return
             except _VaultLockTimeoutError as exc:
@@ -2353,9 +3041,28 @@ class KeyringSecretStore:
             previous_raw = self._read_raw(base_key)
             previous_manifest = _parse_chunk_manifest(previous_raw) if previous_raw is not None else None
 
+            use_cli, cli_kc = self._active_macos_security_cli_keychain()
+            cli_hex_budget = _MACOS_SECURITY_MAX_CHUNK_UTF8_BYTES
+            cli_safe_budget = _MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES
+            if use_cli:
+                sample_chunk_acct = _chunk_key(base_key, "ffffffff", MAX_CHUNK_COUNT - 1)
+                cli_hex_budget = min(
+                    cli_hex_budget,
+                    _macos_cli_chunk_budget(self.service_name, sample_chunk_acct, cli_kc, hex_mode=True),
+                )
+                cli_safe_budget = _macos_cli_chunk_budget(
+                    self.service_name, sample_chunk_acct, cli_kc, hex_mode=False
+                )
+                value_safe = _MACOS_SECURITY_SAFE_TOKEN_RE.fullmatch(value) is not None
+                needs_macos_cli_chunking = len(utf8_bytes) > (
+                    cli_safe_budget if value_safe else cli_hex_budget
+                )
+            else:
+                needs_macos_cli_chunking = False
             needs_chunking = (
                 len(value.encode("utf-16-le")) > self._max_chunk_utf16_bytes
                 or _looks_like_chunk_manifest(value)
+                or needs_macos_cli_chunking
             )
 
             if not needs_chunking:
@@ -2375,6 +3082,16 @@ class KeyringSecretStore:
                 return
 
             chunks = _split_utf16_chunks(value, self._max_chunk_utf16_bytes)
+            if use_cli:
+                cli_chunks: list[str] = []
+                for chunk in chunks:
+                    is_safe = _MACOS_SECURITY_SAFE_TOKEN_RE.fullmatch(chunk) is not None
+                    limit = cli_safe_budget if is_safe else cli_hex_budget
+                    if len(chunk.encode("utf-8")) > limit:
+                        cli_chunks.extend(_split_utf8_chunks(chunk, limit))
+                    else:
+                        cli_chunks.append(chunk)
+                chunks = cli_chunks
             if len(chunks) > MAX_CHUNK_COUNT:
                 raise ValueError("Secret requires too many keyring chunks.")
 
@@ -2391,6 +3108,15 @@ class KeyringSecretStore:
                 },
                 separators=(",", ":"),
             )
+            if use_cli:
+                manifest_line = _macos_cli_build_add_line(
+                    self.service_name, base_key, manifest, cli_kc, replace_acl=False
+                )
+                if len(manifest_line.encode("utf-8")) > _MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES:
+                    raise PasswordSetError(
+                        "macOS security secret manifest exceeds interactive line limit; "
+                        "shorten service, account, or KEYCHAIN_PATH."
+                    )
 
             written = 0
             manifest_started = False
@@ -2409,7 +3135,7 @@ class KeyringSecretStore:
                     with self._state_lock:
                         self._mutation_gen += 1
                         self._cache.clear()
-                else:
+                elif not (use_cli and _is_keyring_lock_or_denied_error(exc)):
                     self._best_effort_delete_generation(base_key, new_gen, written)
                 raise
 
@@ -2461,89 +3187,124 @@ class KeyringSecretStore:
                         return val
                 self._cache_set(base_key, val, expected_gen=start_gen)
                 return val
-            with self._state_lock:
-                if self._is_legacy_paused_now():
-                    if raise_on_locked:
-                        raise KeyringLocked(
-                            self._legacy_denial_error or "OS Keyring access to legacy credentials is paused."
-                        )
-                    return None
-            # Vault itself is loaded and accessible: any denial on an unmigrated legacy key
-            # pauses further legacy reads (preventing prompt storms) while keeping vault entries active.
-            ok, legacy_val = self._read_per_key_entry(
-                base_key,
-                raise_on_locked=raise_on_locked,
-                per_key_denial_only=True,
-            )
-            if not ok:
-                return None
-            if legacy_val is None:
+            with self._legacy_read_lock:
+                # Re-check cache, vault, lock breaker, and legacy pause after acquiring the
+                # serialization lock so concurrent callers queued behind a denied or freshly
+                # migrated read return immediately without triggering duplicate Keychain prompts.
+                self._sync_external_gen_if_changed()
+                hit_after, cached_after = self._cache_get(base_key)
+                if hit_after:
+                    return cached_after
                 with self._state_lock:
-                    if self._mutation_gen != start_gen:
-                        hit_now, cur_val = self._cache_get(base_key)
-                        if hit_now:
-                            return cur_val
+                    now_after = self._clock()
+                    start_gen = self._mutation_gen
+                    if self._vault_fresh_locked(now_after) and base_key in self._vault_entries:
+                        val = self._vault_entries[base_key]
+                        self._cache_set(base_key, val, expected_gen=start_gen)
+                        return val
+                    if self._is_locked_now():
+                        if raise_on_locked:
+                            raise KeyringLocked(self._lock_error or "OS Keyring is locked.")
                         return None
-                self._cache_set(base_key, None, expected_gen=start_gen)
-                return None
-            # Lazily copy legacy per-key item into the dual-slot macOS Keychain vault under
-            # a short-timeout cross-process lock, re-reading inside the guard so a concurrent
-            # delete/rotation is never resurrected, and keeping legacy items intact for older hosts.
-            resolved_val: str | None = legacy_val
-            should_cache = True
-            cache_expected_gen: int | None = start_gen
-            try:
-                with self._vault_mutation_guard(timeout_seconds=self._migration_lock_timeout_seconds):
-                    fresh_snap = self._load_vault(propagate_errors=True, force_reload=True, for_mutation=True)
-                    if fresh_snap is not None:
-                        if base_key in fresh_snap.entries:
-                            resolved_val = fresh_snap.entries[base_key]
-                            cache_expected_gen = fresh_snap.mutation_gen
-                        else:
-                            ok_re, re_val = self._read_per_key_entry(
-                                base_key,
-                                raise_on_locked=raise_on_locked,
-                                per_key_denial_only=True,
+                    if self._is_legacy_paused_now():
+                        if raise_on_locked:
+                            raise KeyringLocked(
+                                self._legacy_denial_error
+                                or "OS Keyring access to legacy credentials is paused."
                             )
-                            if not ok_re:
-                                # Do not cache unverified `legacy_val` if the re-read failed.
-                                should_cache = False
-                                resolved_val = None
-                            elif re_val is None:
-                                resolved_val = None
+                        return None
+                    pre_seq = self._active_vault_seq if self._vault_loaded else snapshot.seq
+                pre_gen_token = _read_gen_file(self._vault_gen_path)
+                # Vault itself is loaded and accessible: any denial on an unmigrated legacy key
+                # pauses further legacy reads (preventing prompt storms) while keeping vault entries active.
+                ok, legacy_val = self._read_per_key_entry(
+                    base_key,
+                    raise_on_locked=raise_on_locked,
+                    per_key_denial_only=True,
+                )
+                if not ok:
+                    return None
+                if legacy_val is None:
+                    with self._state_lock:
+                        if self._mutation_gen != start_gen:
+                            hit_now, cur_val = self._cache_get(base_key)
+                            if hit_now:
+                                return cur_val
+                            return None
+                    self._cache_set(base_key, None, expected_gen=start_gen)
+                    return None
+                # Lazily copy legacy per-key item into the dual-slot macOS Keychain vault under
+                # a short-timeout cross-process lock. Re-read the legacy item ONLY if another
+                # process/thread changed the vault seq or generation file during our read so
+                # uncontended migrations never trigger a second Keychain prompt.
+                resolved_val: str | None = legacy_val
+                should_cache = True
+                cache_expected_gen: int | None = start_gen
+                try:
+                    with self._vault_mutation_guard(timeout_seconds=self._migration_lock_timeout_seconds):
+                        fresh_snap = self._load_vault(propagate_errors=True, force_reload=True, for_mutation=True)
+                        if fresh_snap is not None:
+                            if base_key in fresh_snap.entries:
+                                resolved_val = fresh_snap.entries[base_key]
                                 cache_expected_gen = fresh_snap.mutation_gen
                             else:
-                                # Copy whichever current value (`legacy_val` or concurrently rotated `re_val`)
-                                # is present inside the locked guard so rotations are never dropped.
-                                updated = dict(fresh_snap.entries)
-                                updated[base_key] = re_val
-                                saved_snap = self._save_vault_under_mutation_guard(
-                                    updated,
-                                    prev_slot=fresh_snap.active_slot,
-                                    prev_seq=fresh_snap.seq,
-                                    cache_key=base_key,
-                                    cache_value=re_val,
+                                post_gen_token = _read_gen_file(self._vault_gen_path)
+                                with self._state_lock:
+                                    gen_unreliable = self._gen_file_unreliable
+                                vault_changed = (
+                                    self._vault_gen_path is None
+                                    or gen_unreliable
+                                    or (pre_seq > 0 and pre_gen_token is None and post_gen_token is None)
+                                    or fresh_snap.mutation_gen != start_gen
+                                    or fresh_snap.seq != pre_seq
+                                    or post_gen_token != pre_gen_token
                                 )
-                                resolved_val = re_val
-                                should_cache = False
-                                cache_expected_gen = saved_snap.mutation_gen
-            except _VaultLockTimeoutError:
-                # Another process holds the vault lock (possibly showing a Keychain dialog):
-                # skip migration cleanly instead of freezing this server.
-                return legacy_val
-            except (KeyringLocked, InitError, NoKeyringError):
-                if raise_on_locked:
-                    raise
-                should_cache = False
-            except Exception as exc:  # noqa: BLE001
-                if _is_keyring_lock_or_denied_error(exc):
-                    self._trip_lock(exc)
+                                if vault_changed:
+                                    ok_re, re_val = self._read_per_key_entry(
+                                        base_key,
+                                        raise_on_locked=raise_on_locked,
+                                        per_key_denial_only=True,
+                                    )
+                                else:
+                                    ok_re, re_val = True, legacy_val
+                                if not ok_re:
+                                    # Do not cache unverified `legacy_val` if the re-read failed.
+                                    should_cache = False
+                                    resolved_val = None
+                                elif re_val is None:
+                                    resolved_val = None
+                                    cache_expected_gen = fresh_snap.mutation_gen
+                                else:
+                                    updated = dict(fresh_snap.entries)
+                                    updated[base_key] = re_val
+                                    saved_snap = self._save_vault_under_mutation_guard(
+                                        updated,
+                                        prev_slot=fresh_snap.active_slot,
+                                        prev_seq=fresh_snap.seq,
+                                        cache_key=base_key,
+                                        cache_value=re_val,
+                                        slot_manifests=fresh_snap.slot_manifests,
+                                    )
+                                    resolved_val = re_val
+                                    should_cache = False
+                                    cache_expected_gen = saved_snap.mutation_gen
+                except _VaultLockTimeoutError:
+                    # Another process holds the vault lock (possibly showing a Keychain dialog):
+                    # skip migration cleanly instead of freezing this server.
+                    return legacy_val
+                except (KeyringLocked, InitError, NoKeyringError):
                     if raise_on_locked:
-                        raise KeyringLocked(str(exc)) from exc
-                should_cache = False
-            if should_cache:
-                self._cache_set(base_key, resolved_val, expected_gen=cache_expected_gen)
-            return resolved_val
+                        raise
+                    should_cache = False
+                except Exception as exc:  # noqa: BLE001
+                    if _is_keyring_lock_or_denied_error(exc):
+                        self._trip_lock(exc)
+                        if raise_on_locked:
+                            raise KeyringLocked(str(exc)) from exc
+                    should_cache = False
+                if should_cache:
+                    self._cache_set(base_key, resolved_val, expected_gen=cache_expected_gen)
+                return resolved_val
 
         ok, per_key_val = self._read_per_key_entry(base_key, raise_on_locked=raise_on_locked)
         if ok:
@@ -2585,6 +3346,7 @@ class KeyringSecretStore:
                             scrub_both_slots=True,
                             cache_key=base_key,
                             cache_value=None,
+                            slot_manifests=snapshot.slot_manifests,
                         )
                     elif base_key in snapshot.secondary_keys or legacy_scrub_pending:
                         # Retry safety: a prior delete committed the winning slot and failed before
@@ -2596,6 +3358,7 @@ class KeyringSecretStore:
                             scrub_both_slots=True,
                             cache_key=base_key,
                             cache_value=None,
+                            slot_manifests=snapshot.slot_manifests,
                         )
                     else:
                         self._bump_external_gen()
