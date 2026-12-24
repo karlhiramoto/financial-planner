@@ -545,23 +545,12 @@ def to_claude_output(result: dict[str, str]) -> dict[str, Any] | None:
     }
 
 
-def _write_json(obj: dict[str, Any]) -> None:
-    sys.stdout.buffer.write((json.dumps(obj) + "\n").encode("utf-8"))
-    sys.stdout.buffer.flush()
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Financial Planner read-only PreToolUse guard")
-    parser.add_argument(
-        "--format",
-        choices=("antigravity", "claude"),
-        default="antigravity",
-        help="Hook payload/response format of the host (default: antigravity)",
-    )
-    fmt = parser.parse_args(argv).format
-
+def process_stdin_bytes(raw_bytes: bytes, *, fmt: str = "antigravity") -> bytes:
+    """Decode raw stdin bytes, evaluate the hook decision, and return serialized UTF-8 stdout bytes."""
+    if fmt not in ("antigravity", "claude"):
+        raise ValueError(f"Unsupported hook format: {fmt!r}")
     # Read raw UTF-8 bytes directly so Windows cp1252 console locales never crash on Unicode tool args.
-    raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    raw = raw_bytes.decode("utf-8", errors="replace")
     try:
         payload = json.loads(raw)
         if not isinstance(payload, dict):
@@ -578,11 +567,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if fmt == "claude":
         claude_out = to_claude_output(result)
-        if claude_out is not None:
-            _write_json(claude_out)
-        return 0
+        if claude_out is None:
+            return b""
+        return (json.dumps(claude_out) + "\n").encode("utf-8")
 
-    _write_json(result)
+    return (json.dumps(result) + "\n").encode("utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Financial Planner read-only PreToolUse guard")
+    parser.add_argument(
+        "--format",
+        choices=("antigravity", "claude"),
+        default="antigravity",
+        help="Hook payload/response format of the host (default: antigravity)",
+    )
+    fmt = parser.parse_args(argv).format
+
+    out_bytes = process_stdin_bytes(sys.stdin.buffer.read(), fmt=fmt)
+    if out_bytes:
+        sys.stdout.buffer.write(out_bytes)
+        sys.stdout.buffer.flush()
     return 0
 
 

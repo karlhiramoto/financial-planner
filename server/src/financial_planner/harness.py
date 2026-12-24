@@ -16,6 +16,8 @@ import argparse
 import asyncio
 import atexit
 import json
+import os
+import re
 import shutil
 import tempfile
 import threading
@@ -586,15 +588,17 @@ def create_harness_app(
         html = await _read_dashboard_html_from_mcp(state.mcp)
         tools = await state.mcp.list_tools()
         ui_built = FALLBACK_SENTINEL not in html
-        return JSONResponse(
-            {
-                "status": "ok",
-                "data_mode": "demo" if state.runtime.demo else "live",
-                "ui_built": ui_built,
-                "ui_bytes": len(html.encode("utf-8")),
-                "tools_count": len(tools),
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "data_mode": "demo" if state.runtime.demo else "live",
+            "ui_built": ui_built,
+            "ui_bytes": len(html.encode("utf-8")),
+            "tools_count": len(tools),
+        }
+        instance_id = os.environ.get("FP_HARNESS_INSTANCE_ID", "").strip()
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", instance_id):
+            payload["instance_id"] = instance_id
+        return JSONResponse(payload)
 
     async def dashboard_html(_request: Request) -> Response:
         html = await _read_dashboard_html_from_mcp(state.mcp)

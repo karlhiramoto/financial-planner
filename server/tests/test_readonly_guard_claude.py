@@ -29,21 +29,32 @@ def _load_guard_module() -> Any:
     return mod
 
 
-def run_claude_guard(payload: dict[str, Any] | str | bytes) -> str:
+_GUARD_MOD = _load_guard_module()
+
+
+def _encode_claude_stdin(payload: dict[str, Any] | str | bytes) -> bytes:
     if isinstance(payload, bytes):
-        stdin_bytes = payload
-    elif isinstance(payload, str):
-        stdin_bytes = payload.encode("utf-8")
-    else:
-        # Emit raw UTF-8 (ensure_ascii=False) so Windows cp1252 regression checks actually exercise non-ASCII bytes.
-        stdin_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return payload
+    if isinstance(payload, str):
+        return payload.encode("utf-8")
+    # Emit raw UTF-8 (ensure_ascii=False) so Windows cp1252 regression checks actually exercise non-ASCII bytes.
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def run_claude_guard(payload: dict[str, Any] | str | bytes) -> str:
+    out_bytes = _GUARD_MOD.process_stdin_bytes(_encode_claude_stdin(payload), fmt="claude")
+    return out_bytes.decode("utf-8").strip()
+
+
+def run_claude_guard_cli(payload: dict[str, Any] | str | bytes) -> bytes:
     proc = subprocess.run(
         [sys.executable, str(GUARD_SCRIPT), "--format", "claude"],
-        input=stdin_bytes,
+        input=_encode_claude_stdin(payload),
         capture_output=True,
         check=True,
     )
-    return proc.stdout.decode("utf-8").strip()
+    assert proc.stderr == b""
+    return proc.stdout
 
 
 def claude_payload(tool_name: str, tool_input: Any = None) -> dict[str, Any]:
@@ -299,10 +310,31 @@ def test_claude_handles_invalid_utf8_bytes_without_crashing() -> None:
 
 @pytest.mark.parametrize("unexpected_decision", ["", "block", "unknown"])
 def test_to_claude_output_fails_closed_on_unexpected_decisions(unexpected_decision: str) -> None:
-    guard = _load_guard_module()
-    out = guard.to_claude_output({"decision": unexpected_decision, "reason": "unexpected"})
+    out = _GUARD_MOD.to_claude_output({"decision": unexpected_decision, "reason": "unexpected"})
     assert out is not None
     assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+@pytest.mark.parametrize(
+    ("raw_payload", "expected_decision"),
+    [
+        (claude_payload("mcp__ibkr__place_order"), "deny"),
+        (claude_payload("Bash", {"command": "gdrive mutate trash FILE_ID"}), "ask"),
+        ("{not-valid-json", "ask"),
+        (claude_payload("Edit", {"new_string": "Total: €1,000,000 → +14.5% • Símbolo"}), None),
+        (b'{"tool_name":"Bash","tool_input":{"command":"echo \xff"}}', None),
+    ],
+)
+def test_claude_cli_subprocess_smoke(
+    raw_payload: dict[str, Any] | str | bytes,
+    expected_decision: str | None,
+) -> None:
+    raw_out = run_claude_guard_cli(raw_payload)
+    if expected_decision is None:
+        assert raw_out == b""
+    else:
+        decision, _ = decision_of(raw_out.decode("utf-8").strip())
+        assert decision == expected_decision
 
 
 @pytest.mark.parametrize("extra_args", [[], ["--format", "antigravity"]])

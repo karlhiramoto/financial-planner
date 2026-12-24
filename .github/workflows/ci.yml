@@ -104,7 +104,7 @@ jobs:
         working-directory: server
         run: |
           test -f src/financial_planner/ui_dist/dashboard.html
-          uv run --no-sync pytest tests/test_mcp_protocol.py -k test_singlefile_ui_bundle_is_csp_compliant_when_built -v
+          uv run --no-sync pytest -n 0 tests/test_mcp_protocol.py -k test_singlefile_ui_bundle_is_csp_compliant_when_built -v
           uv run --no-sync python ../scripts/build_release_bundle.py --verify-only
 
       - name: Install Playwright Chromium
