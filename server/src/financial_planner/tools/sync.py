@@ -70,9 +70,13 @@ def register(ctx: ToolContext) -> None:
         """Run VPN-safe, daily-cached read-only sync for a country group or specific institutions."""
         with runtime.sync_lease(reload_profile=True) as lease:
             if force:
-                reset_fn = getattr(runtime.secrets, "reset_lock_state", None)
-                if callable(reset_fn):
-                    reset_fn()
+                clear_fn = getattr(runtime.secrets, "clear_cache", None)
+                if callable(clear_fn):
+                    clear_fn()
+                else:
+                    reset_fn = getattr(runtime.secrets, "reset_lock_state", None)
+                    if callable(reset_fn):
+                        reset_fn()
             if not lease.demo:
                 runtime.retry_pending_live_session_migration()
             target_repo = lease.repo

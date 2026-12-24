@@ -28,7 +28,9 @@ from financial_planner.secrets import (
     CHUNK_MANIFEST_FLAG,
     MAX_SECRET_UTF8_BYTES,
     MAX_VAULT_UTF8_BYTES,
-    VAULT_KEY,
+    VAULT_SLOT_A,
+    VAULT_SLOT_B,
+    VAULT_SLOTS,
     KeyringSecretStore,
     MemorySecretStore,
 )
@@ -443,15 +445,40 @@ def test_keyring_read_cache_and_lock_circuit_breaker() -> None:
     assert store.is_locked is False
     assert store.get_secret("plaid", "secret") == "sec-456"
 
-    # 6. Invalid lock_cooldown_seconds rejected
+    # 6. Invalid lock_cooldown_seconds / cache_ttl_seconds rejected
     with pytest.raises(ValueError, match="lock_cooldown_seconds"):
         KeyringSecretStore(service_name="test-svc", backend=backend, lock_cooldown_seconds=-1.0)
     with pytest.raises(ValueError, match="lock_cooldown_seconds"):
         KeyringSecretStore(service_name="test-svc", backend=backend, lock_cooldown_seconds=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cache_ttl_seconds"):
+        KeyringSecretStore(service_name="test-svc", backend=backend, cache_ttl_seconds=-1.0)
+
+    # 7. Cache TTL expiry picks up cross-process rotated tokens automatically
+    ttl_backend = _CountingKeyringBackend()
+    ttl_backend.entries[("test-svc", "schwab:oauth_token_json")] = '{"refresh_token":"v1"}'
+    ttl_now = [500.0]
+    ttl_store = KeyringSecretStore(
+        service_name="test-svc",
+        backend=ttl_backend,
+        cache_enabled=True,
+        cache_ttl_seconds=30.0,
+        use_single_vault=False,
+        clock=lambda: ttl_now[0],
+    )
+    assert ttl_store.get_secret("schwab", "oauth_token_json") == '{"refresh_token":"v1"}'
+    # Another process rotates the token in the backend
+    ttl_backend.entries[("test-svc", "schwab:oauth_token_json")] = '{"refresh_token":"v2"}'
+    # Within TTL: serves cached value
+    ttl_now[0] += 10.0
+    assert ttl_store.get_secret("schwab", "oauth_token_json") == '{"refresh_token":"v1"}'
+    # After TTL: reloads fresh rotated token
+    ttl_now[0] += 25.0
+    assert ttl_store.get_secret("schwab", "oauth_token_json") == '{"refresh_token":"v2"}'
 
 
-def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries() -> None:
+def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries(tmp_path: Path) -> None:
     backend = _CountingKeyringBackend()
+    lock_file = tmp_path / "vault.lock"
     # Seed legacy per-key secrets (including a legacy chunked PEM key!)
     legacy_store = KeyringSecretStore(
         service_name="test-svc",
@@ -468,46 +495,108 @@ def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries() -
     legacy_store.set_secret("enable_banking", "private_key_pem", large_pem)
     assert any("::chunk:" in k for _, k in backend.entries)
 
-    # Open single-vault store (macOS mode) and read both legacy secrets -> migrated into __fp_vault_v1__
+    # Open dual-slot vault store (macOS mode) and read both legacy secrets -> copied into vault
+    # WITHOUT deleting legacy entries (preserves older plugin versions & avoids delete prompt storms)
     vault_store = KeyringSecretStore(
         service_name="test-svc",
         backend=backend,
         cache_enabled=True,
         use_single_vault=True,
+        vault_lock_path=lock_file,
     )
     assert vault_store.get_secret("enable_banking", "app_id") == "eb-uuid-1"
     assert vault_store.get_secret("enable_banking", "private_key_pem") == large_pem
     vault_store.set_secret("plaid", "client_id", "plaid-cid-1")
+    assert ("test-svc", VAULT_SLOT_A) in backend.entries
+    assert ("test-svc", VAULT_SLOT_B) in backend.entries
+    # Older plugin version reading legacy per-key items still sees its credentials!
+    assert legacy_store.get_secret("enable_banking", "app_id") == "eb-uuid-1"
 
-    # Only the single __fp_vault_v1__ entry remains in the backend (all legacy keys & chunks cleaned up)
-    assert list(backend.entries.keys()) == [("test-svc", VAULT_KEY)]
-
-    # A fresh server session loads ALL secrets with just ONE backend get_password call!
+    # A fresh server session loads ALL secrets from the dual-slot vault without touching legacy items!
     backend.get_calls.clear()
     reopened = KeyringSecretStore(
         service_name="test-svc",
         backend=backend,
         cache_enabled=True,
         use_single_vault=True,
+        vault_lock_path=lock_file,
     )
     assert reopened.get_secret("enable_banking", "app_id") == "eb-uuid-1"
     assert reopened.get_secret("enable_banking", "private_key_pem") == large_pem
     assert reopened.get_secret("plaid", "client_id") == "plaid-cid-1"
-    assert backend.get_calls == [VAULT_KEY]
+    assert backend.get_calls == [VAULT_SLOT_A, VAULT_SLOT_B]
 
-    # Delete removes entry from vault
-    reopened.delete_secret("plaid", "client_id")
-    assert reopened.get_secret("plaid", "client_id") is None
-    assert reopened.get_secret("enable_banking", "app_id") == "eb-uuid-1"
+    # Interrupted vault write (macOS delete-then-add crashes mid-write) recovers 100% from the other slot!
+    orig_set_pw = backend.set_password
 
-    # Corrupt vault (non-JSON, boolean version, or float version) fails closed on read and refuses to overwrite
+    def _delete_then_fail(service: str, username: str, password: str) -> None:
+        if username in VAULT_SLOTS:
+            backend.entries.pop((service, username), None)
+            raise KeyringError("Simulated mid-write crash after delete")
+        orig_set_pw(service, username, password)
+
+    backend.set_password = _delete_then_fail  # type: ignore[method-assign]
+    with pytest.raises(KeyringError, match="Simulated mid-write crash"):
+        reopened.set_secret("plaid", "secret", "sec-new")
+    backend.set_password = orig_set_pw  # type: ignore[method-assign]
+    recovered = KeyringSecretStore(
+        service_name="test-svc",
+        backend=backend,
+        cache_enabled=True,
+        use_single_vault=True,
+        vault_lock_path=lock_file,
+    )
+    assert recovered.get_secret("enable_banking", "app_id") == "eb-uuid-1"
+    assert recovered.get_secret("enable_banking", "private_key_pem") == large_pem
+    assert recovered.get_secret("plaid", "client_id") == "plaid-cid-1"
+
+    # Delete removes legacy item FIRST, then vault entry (failed legacy delete never resurrects old secret!)
+    del_fail_backend = _CountingKeyringBackend()
+    del_fail_backend.entries[("test-svc", "plaid:access_token")] = "old-legacy-tok"
+    del_fail_store = KeyringSecretStore(
+        service_name="test-svc", backend=del_fail_backend, cache_enabled=True, use_single_vault=True
+    )
+    assert del_fail_store.get_secret("plaid", "access_token") == "old-legacy-tok"
+    del_fail_store.set_secret("plaid", "access_token", "rotated-vault-tok")
+    orig_del = del_fail_backend.delete_password
+
+    def _deny_legacy_del(service: str, username: str) -> None:
+        if username == "plaid:access_token":
+            raise KeyringLocked("Keychain Access Denied (-128)")
+        orig_del(service, username)
+
+    del_fail_backend.delete_password = _deny_legacy_del  # type: ignore[method-assign]
+    with pytest.raises(KeyringLocked):
+        del_fail_store.delete_secret("plaid", "access_token")
+    # Vault STILL holds the rotated token (did NOT fall back to old-legacy-tok!)
+    fresh_after_failed_del = KeyringSecretStore(
+        service_name="test-svc", backend=del_fail_backend, cache_enabled=True, use_single_vault=True
+    )
+    assert fresh_after_failed_del.get_secret("plaid", "access_token") == "rotated-vault-tok"
+    # Once legacy delete succeeds, both legacy and vault entries are removed cleanly
+    del_fail_backend.delete_password = orig_del  # type: ignore[method-assign]
+    del_fail_store.delete_secret("plaid", "access_token")
+    assert del_fail_store.get_secret("plaid", "access_token") is None
+
+    # set_secret refuses to shadow an unreadable/denied legacy credential
+    shadow_backend = _CountingKeyringBackend()
+    shadow_backend.entries[("test-svc", "plaid:access_token")] = "existing-legacy"
+    shadow_backend.read_error = KeyringLocked("Keychain Access Denied (-128)")
+    shadow_backend.read_error_on_key = "plaid:access_token"
+    shadow_store = KeyringSecretStore(
+        service_name="test-svc", backend=shadow_backend, cache_enabled=True, use_single_vault=True
+    )
+    with pytest.raises(KeyringLocked):
+        shadow_store.set_secret("plaid", "access_token", "imported-tok")
+
+    # Corrupt vault surfaces unavailable in get_status(), refuses overwrite, and reset_corrupt_vault() recovers
     for bad_blob in (
         "not-json",
         '{"v":true,"entries":{"plaid:client_id":"cid"}}',
         '{"v":1.0,"entries":{"plaid:client_id":"cid"}}',
     ):
         corrupt_backend = _CountingKeyringBackend()
-        corrupt_backend.entries[("test-svc", VAULT_KEY)] = bad_blob
+        corrupt_backend.entries[("test-svc", VAULT_SLOT_A)] = bad_blob
         corrupt_store = KeyringSecretStore(
             service_name="test-svc",
             backend=corrupt_backend,
@@ -515,15 +604,27 @@ def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries() -
             use_single_vault=True,
         )
         assert corrupt_store.get_secret("plaid", "client_id") is None
-        with pytest.raises(ValueError, match="Corrupt OS Keyring vault"):
+        corrupt_status = corrupt_store.get_status()
+        assert corrupt_status["available"] is False
+        assert corrupt_status["state"] == "unavailable"
+        assert corrupt_status["reason"] and "corrupt" in corrupt_status["reason"].lower()
+        with pytest.raises(ValueError, match="Corrupt or unsupported OS Keyring vault"):
             corrupt_store.set_secret("plaid", "client_id", "new-cid")
-        with pytest.raises(ValueError, match="Corrupt OS Keyring vault"):
+        with pytest.raises(ValueError, match="Corrupt or unsupported OS Keyring vault"):
             corrupt_store.delete_secret("plaid", "client_id")
+        corrupt_store.reset_corrupt_vault()
+        assert corrupt_store.get_status()["available"] is True
+        corrupt_store.set_secret("plaid", "client_id", "new-cid")
+        assert corrupt_store.get_secret("plaid", "client_id") == "new-cid"
 
     # Cross-process reload on set_secret / delete_secret preserves another process's writes
     shared_backend = _CountingKeyringBackend()
-    proc_a = KeyringSecretStore(service_name="test-svc", backend=shared_backend, cache_enabled=True, use_single_vault=True)
-    proc_b = KeyringSecretStore(service_name="test-svc", backend=shared_backend, cache_enabled=True, use_single_vault=True)
+    proc_a = KeyringSecretStore(
+        service_name="test-svc", backend=shared_backend, cache_enabled=True, use_single_vault=True, vault_lock_path=lock_file
+    )
+    proc_b = KeyringSecretStore(
+        service_name="test-svc", backend=shared_backend, cache_enabled=True, use_single_vault=True, vault_lock_path=lock_file
+    )
     proc_a.set_secret("plaid", "client_id", "cid-a")
     assert proc_b.get_secret("plaid", "client_id") == "cid-a"
     proc_b.set_secret("schwab", "oauth_token_json", '{"access_token":"tok-b"}')
@@ -533,59 +634,14 @@ def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries() -
     # Process B deletes its own key without clobbering Process A's key (reloads vault before delete)
     proc_b.delete_secret("schwab", "oauth_token_json")
     assert proc_b.get_secret("enable_banking", "app_id") == "eb-a"
-    proc_c = KeyringSecretStore(service_name="test-svc", backend=shared_backend, cache_enabled=True, use_single_vault=True)
+    proc_c = KeyringSecretStore(
+        service_name="test-svc", backend=shared_backend, cache_enabled=True, use_single_vault=True, vault_lock_path=lock_file
+    )
     assert proc_c.get_secret("plaid", "client_id") == "cid-a"
     assert proc_c.get_secret("enable_banking", "app_id") == "eb-a"
     assert proc_c.get_secret("schwab", "oauth_token_json") is None
 
-    # Failed lazy migration does NOT permanently hide intact legacy secret
-    fail_mig_backend = _CountingKeyringBackend()
-    fail_mig_backend.entries[("test-svc", "ibkr:token")] = "legacy-tok"
-    orig_set = fail_mig_backend.set_password
-
-    def _fail_vault_write(service: str, username: str, password: str) -> None:
-        if username == VAULT_KEY:
-            raise KeyringError("Transient write failure")
-        orig_set(service, username, password)
-
-    fail_mig_backend.set_password = _fail_vault_write  # type: ignore[method-assign]
-    fail_mig_store = KeyringSecretStore(
-        service_name="test-svc", backend=fail_mig_backend, cache_enabled=False, use_single_vault=True
-    )
-    assert fail_mig_store.get_secret("ibkr", "token") == "legacy-tok"
-    # Legacy entry still intact and still readable on retry even with cache disabled
-    assert fail_mig_store.get_secret("ibkr", "token") == "legacy-tok"
-    # Once vault write recovers, migration completes and legacy entry is cleaned up
-    fail_mig_backend.set_password = orig_set  # type: ignore[method-assign]
-    assert fail_mig_store.get_secret("ibkr", "token") == "legacy-tok"
-    assert list(fail_mig_backend.entries.keys()) == [("test-svc", VAULT_KEY)]
-
-    # KeyringLocked on vault write during lazy migration trips the lock circuit breaker
-    lock_mig_backend = _CountingKeyringBackend()
-    lock_mig_backend.entries[("test-svc", "ibkr:token")] = "legacy-tok-2"
-    lock_mig_backend.entries[("test-svc", "plaid:secret")] = "legacy-sec-2"
-
-    def _deny_vault_write(service: str, username: str, password: str) -> None:
-        if username == VAULT_KEY:
-            raise KeyringLocked("Keychain Access Denied (-128)")
-        lock_mig_backend.entries[(service, username)] = password
-
-    lock_mig_backend.set_password = _deny_vault_write  # type: ignore[method-assign]
-    lock_mig_store = KeyringSecretStore(
-        service_name="test-svc",
-        backend=lock_mig_backend,
-        cache_enabled=True,
-        use_single_vault=True,
-        lock_cooldown_seconds=60.0,
-    )
-    assert lock_mig_store.get_secret("ibkr", "token") == "legacy-tok-2"
-    assert lock_mig_store.is_locked is True
-    # Subsequent unmigrated legacy key is short-circuited without prompting Keychain again
-    lock_mig_backend.get_calls.clear()
-    assert lock_mig_store.get_secret("plaid", "secret") is None
-    assert lock_mig_backend.get_calls == []
-
-    # Unrelated legacy-key lock does NOT black out already-loaded vault secrets
+    # One denied legacy item does NOT mark get_status() unavailable when vault is loaded!
     iso_backend = _CountingKeyringBackend()
     iso_writer = KeyringSecretStore(service_name="test-svc", backend=iso_backend, cache_enabled=True, use_single_vault=True)
     iso_writer.set_secret("plaid", "client_id", "cid-1")
@@ -600,13 +656,68 @@ def test_macos_single_vault_consolidates_secrets_and_migrates_legacy_entries() -
         use_single_vault=True,
         lock_cooldown_seconds=60.0,
     )
-    # Load vault via first secret
     assert iso_reader.get_secret("plaid", "client_id") == "cid-1"
-    # Unmigrated legacy key trips lock circuit breaker
     assert iso_reader.get_secret("legacy_bank", "session_id") is None
-    assert iso_reader.is_locked is True
-    # Already-loaded vault secret `plaid:secret` (not yet in `_cache`) is STILL served!
+    # Store-wide status stays available=True and vault secrets keep working!
+    assert iso_reader.is_locked is False
+    assert iso_reader.get_status()["available"] is True
     assert iso_reader.get_secret("plaid", "secret") == "sec-1"
+    # Second read of the denied legacy key is short-circuited without re-prompting
+    iso_backend.get_calls.clear()
+    assert iso_reader.get_secret("legacy_bank", "session_id") is None
+    assert iso_backend.get_calls == []
+
+    # Open Keychain prompt in one thread does NOT block get_status() or cached reads in another thread
+    entered_io = threading.Event()
+    release_io = threading.Event()
+
+    class _SlowKeyringBackend(_CountingKeyringBackend):
+        def get_password(self, service: str, username: str) -> str | None:
+            if username == "slow_bank:token":
+                entered_io.set()
+                release_io.wait(timeout=5.0)
+            return super().get_password(service, username)
+
+    slow_backend = _SlowKeyringBackend()
+    slow_backend.entries[("test-svc", "fast_bank:token")] = "fast-val"
+    slow_store = KeyringSecretStore(
+        service_name="test-svc", backend=slow_backend, cache_enabled=True, use_single_vault=False
+    )
+    assert slow_store.get_secret("fast_bank", "token") == "fast-val"
+    t = threading.Thread(target=slow_store.get_secret, args=("slow_bank", "token"))
+    t.start()
+    assert entered_io.wait(timeout=2.0)
+    # While thread `t` is blocked inside OS Keyring I/O, get_status() and cached reads return immediately
+    assert slow_store.get_status()["available"] is True
+    assert slow_store.get_secret("fast_bank", "token") == "fast-val"
+    release_io.set()
+    t.join(timeout=2.0)
+
+    # Non-lock read error or partial slot read error on mutation MUST NOT wipe or clobber vault!
+    err_backend = _CountingKeyringBackend()
+    err_writer = KeyringSecretStore(service_name="test-svc", backend=err_backend, cache_enabled=True, use_single_vault=True)
+    err_writer.set_secret("plaid", "client_id", "cid-keep")
+    err_writer.set_secret("plaid", "secret", "sec-keep")  # now slot A has seq=1, slot B has seq=2
+    err_backend.read_error = KeyringError("Transient I/O error")
+    err_fresh = KeyringSecretStore(service_name="test-svc", backend=err_backend, cache_enabled=True, use_single_vault=True)
+    with pytest.raises(KeyringError, match="Transient I/O error"):
+        err_fresh.set_secret("ibkr", "token", "new-tok")
+    # Partial slot error on slot B (seq=2) must NOT let mutation overwrite slot B from stale slot A (seq=1)
+    err_backend.read_error_on_key = VAULT_SLOT_B
+    with pytest.raises(KeyringError, match="Transient I/O error"):
+        err_fresh.set_secret("ibkr", "token", "new-tok")
+    err_backend.read_error = None
+    err_backend.read_error_on_key = None
+    assert err_fresh.get_secret("plaid", "secret") == "sec-keep"
+
+    # Uncached vault mode (cache_enabled=False or cache_ttl_seconds=0.0) reloads cross-process updates immediately
+    uncached_backend = _CountingKeyringBackend()
+    u_writer = KeyringSecretStore(service_name="test-svc", backend=uncached_backend, cache_enabled=True, use_single_vault=True)
+    u_reader = KeyringSecretStore(service_name="test-svc", backend=uncached_backend, cache_enabled=False, use_single_vault=True)
+    u_writer.set_secret("schwab", "oauth_token_json", "v1")
+    assert u_reader.get_secret("schwab", "oauth_token_json") == "v1"
+    u_writer.set_secret("schwab", "oauth_token_json", "v2")
+    assert u_reader.get_secret("schwab", "oauth_token_json") == "v2"
 
     # Vault total size cap enforced
     cap_backend = _CountingKeyringBackend()
@@ -629,12 +740,14 @@ async def test_connections_payload_surfaces_keyring_lock_status_and_force_sync_r
 
     backend = _CountingKeyringBackend()
     backend.read_error = KeyringLocked("Keychain Access Denied (-128)")
+    now = [1000.0]
     store = KeyringSecretStore(
         service_name="test-svc",
         backend=backend,
         cache_enabled=True,
         use_single_vault=True,
         lock_cooldown_seconds=60.0,
+        clock=lambda: now[0],
     )
     mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=store)
     build_payload = make_connections_payload_builder(runtime)
@@ -644,10 +757,23 @@ async def test_connections_payload_surfaces_keyring_lock_status_and_force_sync_r
     assert payload["keyring_status"]["state"] == "locked"
     assert isinstance(payload["keyring_status"]["reason"], str)
     assert "denied or locked" in payload["keyring_status"]["reason"].lower()
-    # Circuit breaker stopped the prompt storm after the very first vault read!
-    assert backend.get_calls == [VAULT_KEY]
+    # Circuit breaker stopped the prompt storm after probing the vault slots once!
+    assert backend.get_calls == [VAULT_SLOT_A, VAULT_SLOT_B]
 
-    # Explicit force=True sync resets the lock circuit breaker so unlocked keyring can be retried
+    # Explicit Re-check Keyring via app_get_dashboard_state(filters={"recheck_keyring": True}) resets cooldown immediately
+    backend.read_error = None
+    rechecked = await mcp.call_tool(
+        "app_get_dashboard_state",
+        {"tab": "connections", "currency": "USD", "filters": {"recheck_keyring": True}},
+    )
+    assert store.is_locked is False
+    assert rechecked.structured_content["connections"]["keyring_status"]["available"] is True
+
+    # Explicit force=True sync also resets the lock circuit breaker
+    backend.read_error = KeyringLocked("Keychain Access Denied (-128)")
+    store.clear_cache()
+    assert store.get_secret("plaid", "client_id") is None
+    assert store.is_locked is True
     backend.read_error = None
     await mcp.call_tool("sync_sources", {"institution_ids": ["nonexistent_inst"], "force": True, "skip_vpn_check": True})
     assert store.is_locked is False
@@ -674,25 +800,50 @@ async def test_connections_payload_surfaces_keyring_lock_status_and_force_sync_r
         strict_store.get_secret("plaid", "secret", raise_on_locked=True)
     assert strict_backend.get_calls == []
 
-    # InitError cooldown surfaces state="unavailable" (not "locked") in get_status()
+    # Transient InitError uses short 10s cooldown (not 300s) and surfaces state="unavailable"
     unavail_backend = _CountingKeyringBackend()
     unavail_backend.read_error = InitError("D-Bus session unavailable")
+    init_now = [200.0]
     unavail_store = KeyringSecretStore(
         service_name="test-svc",
         backend=unavail_backend,
         cache_enabled=True,
         use_single_vault=True,
-        lock_cooldown_seconds=60.0,
+        lock_cooldown_seconds=300.0,
+        clock=lambda: init_now[0],
     )
     assert unavail_store.get_secret("plaid", "client_id") is None
     st_unavail = unavail_store.get_status()
     assert st_unavail["available"] is False
     assert st_unavail["state"] == "unavailable"
+    init_now[0] += 11.0
+    assert unavail_store.is_locked is False
 
     # Autouse _isolate_os_keyring isolates KeyringSecretStore() with backend=None from host OS Keyring
     default_store = KeyringSecretStore(service_name="test-autouse-isolation")
     default_store.set_secret("demo_iso", "token", "ephemeral-val")
     assert default_store.get_secret("demo_iso", "token") == "ephemeral-val"
+
+    # Corrupt vault is surfaced on initial connections payload & short-circuits repeated vault reads
+    corrupt_be = _CountingKeyringBackend()
+    corrupt_be.entries[("test-svc", VAULT_SLOT_A)] = "corrupt-blob"
+    corrupt_store = KeyringSecretStore(
+        service_name="test-svc", backend=corrupt_be, cache_enabled=True, use_single_vault=True
+    )
+    corrupt_mcp, corrupt_rt = create_server(data_dir=tmp_path / "corrupt_vault", demo=False, secret_store=corrupt_store)
+    corrupt_payload = make_connections_payload_builder(corrupt_rt)(include_ui_config=True)
+    assert corrupt_payload["keyring_status"]["available"] is False
+    assert corrupt_payload["keyring_status"]["state"] == "unavailable"
+    assert corrupt_store.has_corrupt_vault is True
+    # Subsequent reads in the same payload short-circuited after the initial vault probe
+    assert len(corrupt_be.get_calls) <= 3
+    # Explicit recheck_keyring still surfaces corrupt status cleanly
+    rechecked_corrupt = await corrupt_mcp.call_tool(
+        "app_get_dashboard_state",
+        {"tab": "connections", "currency": "USD", "filters": {"recheck_keyring": True}},
+    )
+    assert rechecked_corrupt.structured_content["connections"]["keyring_status"]["available"] is False
+    assert rechecked_corrupt.structured_content["connections"]["keyring_status"]["state"] == "unavailable"
 
 
 def test_demo_seed_populates_expected_entities(tmp_path: Path) -> None:

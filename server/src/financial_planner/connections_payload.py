@@ -268,7 +268,10 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             "recent_sync_runs": target_repo.list_recent_sync_runs(limit=10),
         }
         payload["plugin_update"] = read_local_plugin_update(runtime)
-        if keyring_status["available"] and bool(getattr(target_secrets, "is_locked", False)):
+        if keyring_status["available"] and (
+            bool(getattr(target_secrets, "is_locked", False))
+            or bool(getattr(target_secrets, "has_corrupt_vault", False))
+        ):
             read_secrets, keyring_status = non_blocking_read_view(target_secrets)
             payload["keyring_status"] = keyring_status
         if include_ui_config:
@@ -282,7 +285,10 @@ def make_connections_payload_builder(runtime: AppRuntime) -> ConnectionsPayloadB
             payload["credential_setup_checklist"] = checklist
             payload["credential_setup_summary"] = summarize_credential_checklist(checklist)
             payload["backups"] = list_available_backups(runtime.backups_dir, runtime.imports_dir)
-        if keyring_status["available"] and bool(getattr(target_secrets, "is_locked", False)):
+        if keyring_status["available"] and (
+            bool(getattr(target_secrets, "is_locked", False))
+            or bool(getattr(target_secrets, "has_corrupt_vault", False))
+        ):
             payload["keyring_status"] = get_secret_store_status(target_secrets)
         return payload
 
