@@ -3185,6 +3185,108 @@ def test_mcp_server_cli_exits_zero_on_sigterm(tmp_path: Path) -> None:
                 pipe.close()
 
 
+def test_mcp_server_cli_exits_zero_on_sigterm_after_stdin_eof(tmp_path: Path) -> None:
+    """Closing stdin (EOF) followed by SIGTERM during Python teardown must exit 0, not -15/143."""
+    import select
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    if not hasattr(signal, "SIGTERM") or sys.platform == "win32":
+        pytest.skip("POSIX SIGTERM clean-exit test only applies on Unix")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "financial_planner.main", "--data-dir", str(tmp_path / "sigterm_eof_data")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        init_req = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "sigterm-eof-test", "version": "1.0"},
+                },
+            }
+        )
+        proc.stdin.write((init_req + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stdout], [], [], 15.0)
+        assert ready, "Timed out waiting for MCP initialize response over stdio"
+        response_line = proc.stdout.readline().decode("utf-8", errors="replace")
+        assert '"result"' in response_line, f"Expected MCP initialize response, got: {response_line!r}"
+
+        # Mirror MCP host shutdown: close stdin so mcp.run() returns cleanly, then send SIGTERM
+        # repeatedly during Py_FinalizeEx teardown to verify SIG_IGN prevents -15 / 143.
+        proc.stdin.close()
+        deadline = time.monotonic() + 10.0
+        time.sleep(0.02)
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                proc.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        rc = proc.wait(timeout=10)
+        assert rc == 0, f"Expected exit code 0 on SIGTERM after stdin EOF (not -15/143), got {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
+def test_cli_sigterm_disposition_standalone_vs_in_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone `cli()` (argv=None) leaves SIG_IGN on clean exit; in-process/error calls restore prior handler."""
+    import signal
+    import sys
+
+    from financial_planner import main as fp_main
+
+    if not hasattr(signal, "SIGTERM") or sys.platform == "win32":
+        pytest.skip("POSIX SIGTERM disposition test only applies on Unix")
+
+    class _FakeMcp:
+        def __init__(self, *, fail: bool = False) -> None:
+            self._fail = fail
+
+        def run(self) -> None:
+            if self._fail:
+                raise RuntimeError("boom")
+
+    orig = signal.getsignal(signal.SIGTERM)
+    try:
+        # 1. Explicit argv (in-process caller): restores prior handler on clean exit
+        monkeypatch.setattr(fp_main, "create_server", lambda **_kw: (_FakeMcp(), None))
+        fp_main.cli(["--data-dir", str(tmp_path / "inproc")])
+        assert signal.getsignal(signal.SIGTERM) == orig
+
+        # 2. Standalone process (argv=None) on clean exit: leaves SIG_IGN for Py_FinalizeEx
+        monkeypatch.setattr(sys, "argv", ["financial-planner-mcp", "--data-dir", str(tmp_path / "standalone")])
+        fp_main.cli()
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+
+        # Reset and verify unhandled exception restores prior handler even when argv=None
+        signal.signal(signal.SIGTERM, orig)
+        monkeypatch.setattr(fp_main, "create_server", lambda **_kw: (_FakeMcp(fail=True), None))
+        with pytest.raises(RuntimeError, match="boom"):
+            fp_main.cli()
+        assert signal.getsignal(signal.SIGTERM) == orig
+    finally:
+        signal.signal(signal.SIGTERM, orig)
+
+
 async def test_analyst_dashboard_state_filters_and_validation(tmp_path: Path) -> None:
     """`app_get_dashboard_state(tab='analyst')` honors risk_free_rate, primary_benchmark & custom_benchmark and rejects malformed filters."""
     mcp, _ = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
