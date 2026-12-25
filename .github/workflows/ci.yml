@@ -117,6 +117,14 @@ jobs:
           UV_NO_SYNC: "1"
         run: npx playwright test
 
+      - name: Collect visual diffs and failure screenshots
+        if: failure()
+        working-directory: ui
+        run: |
+          python3 ../scripts/ci_visual_diffs.py collect \
+            --results-dir test-results \
+            --output-dir visual-diffs-out
+
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -125,3 +133,145 @@ jobs:
           path: ui/playwright-report/
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Upload Playwright visual diff images on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-visual-diffs
+          path: ui/visual-diffs-out/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Write downloadable report summary on failure
+        if: failure()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 scripts/ci_visual_diffs.py render-markdown \
+            --manifest ui/visual-diffs-out/manifest.json \
+            --run-url "$RUN_URL" \
+            --inline-note "Inline image previews are posted by the \`publish-visual-diffs\` job for same-repository runs. Fork PRs can download the artifacts above." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+  publish-visual-diffs:
+    name: Publish UI diff images to Job Summary & PR comment
+    needs: ui-and-e2e
+    if: >-
+      failure() &&
+      needs.ui-and-e2e.result == 'failure' &&
+      (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: ci-visual-diffs-branch
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_visual_diffs.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download visual diff images artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        continue-on-error: true
+        with:
+          name: playwright-visual-diffs
+          path: visual-diffs-in
+
+      - name: Publish images to orphan visual-diffs branch
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          BRANCH="visual-diffs"
+          IMAGES_DIR="visual-diffs-in/images"
+          if [ ! -d "$IMAGES_DIR" ] || [ -z "$(ls -A "$IMAGES_DIR" 2>/dev/null || true)" ]; then
+            echo "base_raw_url=" >> "$GITHUB_OUTPUT"
+            echo "inline_note=No PNG screenshots were found in the test results artifact." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            PREFIX="pr-${PR_NUMBER}"
+          else
+            PREFIX="main"
+          fi
+
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          REMOTE_URL="https://github.com/${REPO}.git"
+
+          if git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" ls-remote --exit-code --heads "$REMOTE_URL" "$BRANCH" >/dev/null 2>&1; then
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 --branch "$BRANCH" "$REMOTE_URL" "$WORKDIR/repo"
+          else
+            mkdir -p "$WORKDIR/repo"
+            git -C "$WORKDIR/repo" init -b "$BRANCH"
+            git -C "$WORKDIR/repo" remote add origin "$REMOTE_URL"
+          fi
+
+          rm -rf "$WORKDIR/repo/${PREFIX}"
+          mkdir -p "$WORKDIR/repo/${PREFIX}"
+          cp -r "$IMAGES_DIR/." "$WORKDIR/repo/${PREFIX}/"
+
+          git -C "$WORKDIR/repo" config user.name "github-actions[bot]"
+          git -C "$WORKDIR/repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WORKDIR/repo" add -A "$PREFIX"
+
+          if git -C "$WORKDIR/repo" diff --cached --quiet; then
+            COMMIT_SHA="$(git -C "$WORKDIR/repo" rev-parse HEAD)"
+          else
+            git -C "$WORKDIR/repo" commit -m "chore(ci): update UI diff images for ${PREFIX} (run ${RUN_ID})"
+            git -C "$WORKDIR/repo" -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:refs/heads/${BRANCH}"
+            COMMIT_SHA="$(git -C "$WORKDIR/repo" rev-parse HEAD)"
+          fi
+
+          echo "base_raw_url=https://raw.githubusercontent.com/${REPO}/${COMMIT_SHA}/${PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "inline_note=Images are pinned to branch \`${BRANCH}\` commit \`${COMMIT_SHA:0:7}\`." >> "$GITHUB_OUTPUT"
+
+      - name: Render inline report to Job Summary
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BASE_RAW_URL: ${{ steps.publish.outputs.base_raw_url }}
+          INLINE_NOTE: ${{ steps.publish.outputs.inline_note }}
+        run: |
+          python3 scripts/ci_visual_diffs.py render-markdown \
+            --manifest visual-diffs-in/manifest.json \
+            --run-url "$RUN_URL" \
+            --base-raw-url "$BASE_RAW_URL" \
+            --inline-note "$INLINE_NOTE" \
+            --out visual-diff-report.md
+          cat visual-diff-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update sticky PR comment
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MARKER: "<!-- fp-visual-diffs -->"
+        run: |
+          set -euo pipefail
+          EXISTING_ID="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | head -n1 || true)"
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+              -F body=@visual-diff-report.md >/dev/null
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F body=@visual-diff-report.md >/dev/null
+          fi
