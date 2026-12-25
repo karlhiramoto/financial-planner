@@ -64,12 +64,17 @@ from ..profile import (
     PlanningAssumptions,
     UserProfile,
 )
-from ..tool_args import parse_finite_float as _parse_finite_float
-from ..tool_args import parse_int_range as _parse_int_range
-from ..tool_args import parse_non_negative_float as _parse_non_negative_float
-from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
-from ..tool_args import parse_strict_bool as _parse_strict_bool
-from ..tool_args import resolve_spending_window as _resolve_spending_window
+from ..tool_args import (
+    parse_analyst_benchmarks as _parse_analyst_benchmarks,
+    parse_analyst_custom_benchmark as _parse_analyst_custom_benchmark,
+    parse_analyst_primary_benchmark as _parse_analyst_primary_benchmark,
+    parse_finite_float as _parse_finite_float,
+    parse_int_range as _parse_int_range,
+    parse_non_negative_float as _parse_non_negative_float,
+    parse_optional_tax_year as _parse_optional_tax_year,
+    parse_strict_bool as _parse_strict_bool,
+    resolve_spending_window as _resolve_spending_window,
+)
 from ..util.currency import (
     SUPPORTED_DISPLAY_CURRENCIES,
     format_fx_pair,
@@ -392,17 +397,25 @@ def register(ctx: ToolContext) -> None:
             tf: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = (
                 raw_tf if raw_tf in {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"} else "1Y"  # type: ignore[assignment]
             )
-            raw_bench = f.get("benchmarks")
-            bench_list = (
-                [str(b) for b in raw_bench]
-                if isinstance(raw_bench, list) and raw_bench
-                else ["^GSPC", "^NDX"]
-            )
+            bench_list = _parse_analyst_benchmarks(f.get("benchmarks"))
+            raw_rf = f.get("risk_free_rate")
+            if raw_rf is None or (isinstance(raw_rf, str) and not raw_rf.strip()):
+                rf_rate = 0.04
+            else:
+                rf_rate = _parse_finite_float(
+                    raw_rf, field="risk_free_rate", default=0.04, min_val=-0.5, max_val=1.0
+                )
+            primary_bm = _parse_analyst_primary_benchmark(f.get("primary_benchmark"))
+            custom_bm = _parse_analyst_custom_benchmark(f.get("custom_benchmark"))
+
             base_info["analyst"] = compute_portfolio_performance(
                 runtime.repo,
                 timeframe=tf,
                 benchmarks=bench_list,
                 currency=active_ccy,
+                risk_free_rate=rf_rate,
+                custom_benchmark=custom_bm,
+                primary_benchmark=primary_bm,
             )
         elif tab == "tax":
             min_loss_usd = _parse_non_negative_float(f.get("min_loss_usd"), field="min_loss_usd", default=500.0)

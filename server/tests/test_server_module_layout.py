@@ -55,6 +55,10 @@ SHARED_CONSTANTS: tuple[str, ...] = (
     "KNOWN_INSTITUTION_SECRET_FIELDS",
     "SPENDING_WINDOW_DAYS",
     "SQLITE_MAX_INT64",
+    "RESERVED_ANALYST_SERIES_KEYS",
+    "MAX_ANALYST_BENCHMARKS",
+    "MAX_ANALYST_CUSTOM_COMPONENTS",
+    "MAX_ANALYST_SYMBOL_LEN",
 )
 
 TOOL_ARG_ALIASES: tuple[tuple[str, str], ...] = (
@@ -65,6 +69,9 @@ TOOL_ARG_ALIASES: tuple[tuple[str, str], ...] = (
     ("_parse_int_range", "parse_int_range"),
     ("_parse_strict_bool", "parse_strict_bool"),
     ("_resolve_spending_window", "resolve_spending_window"),
+    ("_parse_analyst_benchmarks", "parse_analyst_benchmarks"),
+    ("_parse_analyst_primary_benchmark", "parse_analyst_primary_benchmark"),
+    ("_parse_analyst_custom_benchmark", "parse_analyst_custom_benchmark"),
 )
 
 

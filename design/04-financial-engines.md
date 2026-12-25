@@ -40,22 +40,46 @@ All financial calculations MUST run deterministically in Python (`server/src/fin
   - **Real Estate & Mortgage History:** Uses explicit `acquired_date`/`purchase_price_local` + optional `property_valuations` with constant-CAGR geometric interpolation (holding `estimated_value` flat back to inferred ownership start when `purchase_price_local` is unset), paired with exact reverse mortgage amortization $B_{t-1} = (B_t + \text{PI}) / (1 + r_m)$ anchored on observed `property_ledger_entries.ending_balance` and capped at `original_principal` (`0.0` before `origination_date` or inferred `maturity_date - 30y` within ±24 months of earliest observed property activity; a positive observed ledger balance older than that start moves the start back to its month).
   - **Same-Store Sub-Period Returns (`engines/analyst.py`):** When `coverage_json` records `broker_values_by_account_usd`, Portfolio Analyst computes Modified Dietz sub-period returns strictly across broker accounts present at *both* endpoints (filtering external cashflows to those common accounts) so newly covered brokers never create artificial TWR/Sharpe spikes. XIRR books an account entering coverage as a contribution of its first value and one leaving as a withdrawal of its last value, in place of that account's own cashflows for the period.
 
-## 2. Portfolio Analyst & Benchmarks (`engines/analyst.py`)
+## 2. Portfolio Analyst & Benchmarks (`engines/analyst.py` + `engines/_analyst_metrics.py`)
 
 - **Time-Weighted Return (TWR):** Chain-linked sub-period returns using Modified Dietz cashflow weighting $R_i = \frac{V_i^{\text{end}} - V_i^{\text{start}} - CF_i}{V_i^{\text{start}} + w_i CF_i}$ (reduces to $(V_i^{\text{end}} - CF_i)/V_i^{\text{start}} - 1$ for end-of-period cashflows $w_i = 0$ and $V_i^{\text{end}}/(V_i^{\text{start}} + CF_i) - 1$ for start-of-period cashflows $w_i = 1$):
   $$\text{TWR} = \prod_{i=1}^{n} (1 + R_i) - 1$$
-- **Money-Weighted Return (XIRR):** Annualized internal rate of return $r$ solving:
+- **Money-Weighted Return (XIRR) & Cashflow Timing Gap:** Annualized internal rate of return $r$ solving:
   $$\sum_{k=0}^{m} \frac{CF_k}{(1 + r)^{(d_k - d_0)/365.0}} = 0$$
-  Solved via Brent's method / Newton-Raphson with guardrails for non-convergence (`[-0.9999, 10.0]` bracket).
+  Solved via Illinois-modified regula falsi with safeguarded bisection (`[-0.9999, 10.0]` bracket). Exposes `timing_gap_pct = round(xirr_pct - cagr_pct, 2)` when both `xirr_pct` and `cagr_pct` are defined.
+- **Uniform-Frequency Normalization for Mixed-Cadence Histories (`_resample_for_statistics`):**
+  - Full-resolution same-store Modified Dietz chains always drive TWR, XIRR, CAGR, Growth-of-10,000, Max Drawdown, Underwater series, and Calendar-Year returns.
+  - When a window spans `>= 180` days and mixes both short intervals (`>= 2` gaps `<= 7` days, e.g., recent daily snapshots) and monthly/longer intervals (`>= 2` gaps `>= 20` days), statistical return and drawdown-pain series used for Volatility, Sharpe, Sortino, Ulcer Index / UPI, Omega, Return Distribution, OLS Regression, Capture Ratios, Rolling Analytics, and Correlation Matrix are resampled to **month-end (latest observation per `YYYY-MM`)** chained returns (dropping a trailing partial-month stub `< 15` days when `>= 2` full months remain) and benchmarks are evaluated on those exact `stat_dates`. Reports `stats_frequency`, `stats_observations`, and `resampled_for_stats` transparently.
 - **CAGR:** $(1 + \text{TWR})^{365.25 / \text{days}} - 1$ (only defined for `days >= 30`; return `null` otherwise).
-- **Annualized Volatility:** $\sigma_{\text{ann}} = \text{std}(r_p, \text{ddof}=1) \cdot \sqrt{P}$ where $P$ is periods/year (`252` daily, `12` monthly, `4` quarterly).
-- **Sharpe Ratio:** $\frac{\bar{r}_p \cdot P - r_f}{\sigma_{\text{ann}}}$ (default risk-free $r_f = 0.04$, configurable).
-- **Sortino Ratio:** $\frac{\bar{r}_p \cdot P - r_f}{\sigma_{\text{down,ann}}}$, where downside deviation uses $\min(r_p - r_f/P, 0)$.
-- **Max Drawdown & Underwater Series:** At each date $t$, running peak $M_t = \max_{s \le t} W_s$ and drawdown $DD_t = (W_t - M_t) / M_t \le 0$; $\text{MaxDD} = \min_t DD_t$.
-- **Beta & Jensen's Alpha vs. Benchmark $b$ (S&P 500, Nasdaq-100, etc.):**
-  $$\beta = \frac{\text{Cov}(r_p, r_b)}{\text{Var}(r_b)}, \qquad \alpha_{\text{ann}} = (\bar{r}_p - r_f/P - \beta(\bar{r}_b - r_f/P)) \cdot P$$
-- **Normalized Growth of 10,000:** $G_t = 10000 \cdot \prod_{s \le t} (1 + r_s)$ aligned to common start date across portfolio and selected benchmarks (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`, 60/40, custom).
-- **Portfolio X-Ray:** Weighted expense ratio $\sum w_i \cdot \text{MER}_i$, weighted dividend yield, currency breakdown, geography/sector weights, single-stock concentration flag (warn if any individual stock `> 10%` of investable portfolio or `> 2%` above its target).
+- **Annualized Volatility:** $\sigma_{\text{ann}} = \text{std}(r_p, \text{ddof}=1) \cdot \sqrt{P}$ where $P$ is statistical periods/year (`252` daily, `52` weekly, `12` monthly, `4` quarterly).
+- **Standalone Risk-Adjusted & Drawdown Pain Ratios:**
+  - **Sharpe Ratio:** $\frac{\bar{r}_p \cdot P - r_f}{\sigma_{\text{ann}}}$ (default risk-free $r_f = 0.04$, configurable in `[-0.5, 1.0]`).
+  - **Sortino Ratio:** $\frac{\bar{r}_p \cdot P - r_f}{\sigma_{\text{down,ann}}}$, where downside deviation uses $\min(r_p - r_f/P, 0)$.
+  - **Max Drawdown & Underwater Series (with Benchmark Overlays):** At each date $t$, running peak $M_t = \max_{s \le t} W_s$ and drawdown $DD_t = (W_t - M_t) / M_t \le 0$; $\text{MaxDD} = \min_t DD_t$. Each `underwater_series` point preserves `drawdown_pct` and attaches each available benchmark's drawdown % under its symbol key.
+  - **Calmar Ratio:** $\text{CAGR} / |\text{MaxDD}|$ (requires defined CAGR and $\text{MaxDD} < -10^{-6}$).
+  - **Ulcer Index & Ulcer Performance Index (UPI / Martin Ratio):** $\text{UI} = \sqrt{\frac{1}{T}\sum_{t=1}^{T} DD_t^2}$, $\text{UPI} = (\text{CAGR} - r_f) / \text{UI}$ (requires defined CAGR and $\text{UI} > 10^{-6}$).
+  - **Omega Ratio:** $\Omega(\theta) = \frac{\sum \max(r_{p,i} - \theta, 0)}{\sum \max(\theta - r_{p,i}, 0)}$ at $\theta = r_f / P$ (returns `null` when downside sum is `<= 1e-12`).
+- **Period Return Distribution & Sample-Gated Tail Risk (`return_distribution`):**
+  - Positive-period Win Rate %, Best/Worst Period (with dates), Avg Up / Avg Down Period, Gain/Loss Ratio, adjusted Fisher-Pearson sample Skewness (`n >= 6`), and empirical linear-interpolated **Historical VaR (95%)** & **CVaR / Expected Shortfall (95%)** strictly gated on `n >= 20` statistical observations (`var_eligible: false` otherwise).
+- **FX Return Attribution (`fx_attribution`):**
+  - When `display_ccy != "USD"`, chains a parallel same-store USD TWR (`local_usd_twr_pct`) over the exact same sub-periods and cashflows, reporting `display_twr_pct`, pure currency move `fx_return_pct = (FX_start / FX_end - 1) * 100`, and `fx_impact_pct = round(display_twr_pct - local_usd_twr_pct, 2)` so `local_usd_twr_pct + fx_impact_pct == display_twr_pct`.
+- **Full Benchmark Regression & Active Risk (`compute_benchmark_regression`, per benchmark $b$):**
+  - **Beta, Jensen's Alpha, Correlation & R²:**
+    $$\beta = \frac{\text{Cov}(r_p, r_b)}{\text{Var}(r_b)}, \qquad \alpha_{\text{ann}} = (\bar{r}_p - r_f/P - \beta(\bar{r}_b - r_f/P)) \cdot P, \qquad R^2 = r^2 \times 100$$
+    Flags `low_r_squared = True` when `r_squared_pct < 50.0` so noisy fits (e.g., equity portfolio vs. `AGG`) are clearly signaled.
+  - **Alpha t-statistic (`alpha_t_stat`):** OLS intercept $t$-stat $t_\alpha = \hat{\alpha}_P / \text{SE}(\hat{\alpha}_P)$ strictly when `n >= 4` (`df = n - 2 >= 2`) and residual variance exceeds floating-point collinearity noise (`s_e2 > 1e-18 * max(1, var_p)`).
+  - **Tracking Error & Information Ratio:** $\text{TE}_{\text{ann}} = \text{std}(r_p - r_b, \text{ddof}=1) \cdot \sqrt{P}$, $\text{IR} = (\overline{r_p - r_b} \cdot P) / \text{TE}_{\text{ann}}$.
+  - **Treynor Ratio:** $(\bar{r}_p \cdot P - r_f) / \beta$ strictly when $\beta > 0.05$ (avoids sign flips / blowups against bond or inverse benchmarks).
+  - **Geometric Up-Capture, Down-Capture, Capture Ratio & Batting Average:** Uses Morningstar/CFA log-space per-period geometric compounding (`expm1(fsum(log1p(r)) / k)`) over benchmark-up ($r_b > 0$) and benchmark-down ($r_b < 0$) periods (`capture_ratio = up_capture / down_capture` strictly when `down_capture > 0`), plus `batting_average_pct` (`%` periods where $r_p > r_b$), `observations`, `up_periods`, and `down_periods`.
+- **Normalized Growth of 10,000 & Tear-Sheet Series:**
+  - `growth_series` & `underwater_series`: $G_t = 10000 \cdot \prod_{s \le t} (1 + r_s)$ and drawdown overlays aligned across portfolio and selected benchmarks (`^GSPC`, `^NDX`, `VT`, `VGK`, `AGG`, `60/40`, `CUSTOM`), capped to `<= 400` chart points on multi-year daily ledgers (after computing exact full-res TWR/CAGR/MaxDD, preserving start, end, and MaxDD peak/trough anchors) to stay well within the 1 MiB MCP payload budget.
+  - `calendar_returns` & `monthly_returns`: calendar-year Portfolio vs. benchmark comparison (`is_partial` vs. non-partial `is_ytd`) and monthly return cells (capped at last `120` months when cadence is monthly/weekly/daily).
+  - `rolling_series`: adaptive rolling window (`12M`, `4Q (1Y)`, `26W`, `63D`/`252D`, downsampled to `<= 120` points) computing rolling Volatility, Sharpe, Beta, Alpha, and R² vs. `primary_benchmark` when `>= 3` rolling points exist.
+  - `correlation_matrix` & `correlation_labels`: pairwise Pearson correlations across overlapping statistical dates (`>= 3` common periods per pair).
+- **Portfolio X-Ray, Concentration & Current-Mix Holdings Risk:**
+  - Weighted expense ratio $\sum w_i \cdot \text{MER}_i$, weighted dividend yield, currency/geography/sector/asset-category breakdowns, and single-stock concentration alerts (`>= 10%`).
+  - **Concentration (`xray.concentration`):** $\text{HHI} = \sum w_i^2$ (`hhi_score = round(10000 * HHI)` with `< 1500` Diversified / `< 2500` Moderate / `>= 2500` Concentrated tiers), Effective Number of Holdings $N_{\text{eff}} = 1 / \sum w_i^2$, and `top_5_weight_pct` / `top_10_weight_pct`.
+  - **Current-Mix Holdings Risk (`xray.holdings_risk` + per-holding `trailing_beta`/`trailing_volatility_pct`/`trailing_r_squared_pct`):** Computed offline in a single batch read of cached `security_prices` (with `benchmark_prices` fallback for directly held ETFs) resampled to trailing 36M month-end returns in display currency; greedy weight-descending overlap reports portfolio-level Current-Mix Volatility, Beta, R², Weighted Avg Holding Volatility, and Diversification Benefit (`weighted_avg_vol - mix_vol >= 0`) strictly when `>= 50%` of investable portfolio weight is covered across `>= 6` common months (`available: False` with actionable guidance otherwise).
 
 ## 3. Asset Allocation & Tax-Aware Rebalancing (`engines/rebalancer.py`)
 

@@ -8,7 +8,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { SpendingAnalysisReport } from '../components/SpendingTab';
-import type { ConnectionsPayload } from '../types';
+import type { ConnectionsPayload, PortfolioPerformance } from '../types';
 import { BACKUP_FILE, INSPECTION, currentServerFields, makeBridge, makeConnections, makeInstitution } from './fixtures';
 
 function makeRealEstate(period: string) {
@@ -119,6 +119,95 @@ function makeSpending(): SpendingAnalysisReport {
   };
 }
 
+function makeAnalyst(filters?: Record<string, unknown>): PortfolioPerformance {
+  const tf = (typeof filters?.timeframe === 'string' ? filters.timeframe : '1Y') as PortfolioPerformance['timeframe'];
+  const requested = Array.isArray(filters?.benchmarks) ? (filters.benchmarks as string[]) : ['^GSPC', '^NDX'];
+  const hasCustom = Boolean(filters?.custom_benchmark && typeof filters.custom_benchmark === 'object');
+  const rfPct = typeof filters?.risk_free_rate === 'number' ? Number((filters.risk_free_rate * 100).toFixed(2)) : 4.0;
+  const benches = requested.map((sym) => ({
+    symbol: sym,
+    label: sym === '^NDX' ? 'Nasdaq-100' : sym === '60/40' ? '60/40 Blend' : 'S&P 500',
+    available: true,
+    total_return_pct: 12.0,
+    cagr_pct: 12.0,
+    volatility_pct: 14.0,
+    sharpe_ratio: 0.6,
+    max_drawdown_pct: -8.0,
+    beta: 0.85,
+    alpha_ann_pct: 1.5,
+    correlation: 0.9,
+    excess_return_pct: 1.0,
+    note: null,
+  }));
+  if (hasCustom) {
+    benches.push({
+      symbol: 'CUSTOM',
+      label: 'Custom Blend',
+      available: true,
+      total_return_pct: 10.0,
+      cagr_pct: 10.0,
+      volatility_pct: 10.0,
+      sharpe_ratio: 0.6,
+      max_drawdown_pct: -5.0,
+      beta: 0.9,
+      alpha_ann_pct: 2.0,
+      correlation: 0.92,
+      excess_return_pct: 3.0,
+      note: null,
+    });
+  }
+  return {
+    timeframe: tf,
+    currency: 'USD',
+    fx_usd_per_eur: 1.1,
+    fx_as_of: '2026-11-27',
+    start_date: '2025-11-27',
+    end_date: '2026-11-27',
+    data_points: 5,
+    series_frequency: 'quarterly',
+    primary_benchmark: typeof filters?.primary_benchmark === 'string' ? filters.primary_benchmark : benches[0]?.symbol ?? null,
+    risk_free_rate_pct: rfPct,
+    metrics: {
+      twr_pct: 13.0,
+      xirr_pct: 12.8,
+      cagr_pct: 13.0,
+      volatility_pct: 11.0,
+      sharpe_ratio: 0.82,
+      sortino_ratio: 1.2,
+      max_drawdown_pct: -5.0,
+      drawdown_detail: { max_drawdown_pct: -5.0, peak_date: '2026-03-31', trough_date: '2026-06-30', recovery_date: '2026-09-30', recovery_days: 183 },
+    },
+    benchmarks: benches,
+    available_benchmarks: ['^GSPC', '^NDX', 'VT', 'VGK', 'AGG', '60/40'],
+    growth_series: [
+      { date: '2025-11-27', portfolio: 10000, '^GSPC': 10000 },
+      { date: '2026-11-27', portfolio: 11300, '^GSPC': 11200 },
+    ],
+    underwater_series: [
+      { date: '2025-11-27', drawdown_pct: 0 },
+      { date: '2026-11-27', drawdown_pct: 0 },
+    ],
+    correlation_matrix: { Portfolio: { Portfolio: 1, '^GSPC': 0.9 } },
+    xray: {
+      total_investable_usd: 100000,
+      total_investable_eur: 90909,
+      holdings_count: 1,
+      weighted_expense_ratio_bps: 3,
+      estimated_annual_fee_usd: 30,
+      weighted_dividend_yield_pct: 1.5,
+      estimated_annual_dividends_usd: 1500,
+      currency_breakdown: [{ name: 'USD', value_usd: 100000, weight_pct: 100 }],
+      geography_breakdown: [{ name: 'US', value_usd: 100000, weight_pct: 100 }],
+      sector_breakdown: [{ name: 'Broad', value_usd: 100000, weight_pct: 100 }],
+      asset_category_breakdown: [{ name: 'S&P 500', value_usd: 100000, weight_pct: 100 }],
+      concentration_alerts: [],
+      top_holdings: [],
+    },
+    warnings: [],
+    advisory_disclaimer: 'Disclaimer',
+  };
+}
+
 interface SpendingFetch {
   window?: string;
   category?: string;
@@ -128,12 +217,14 @@ interface Harness {
   callServerTool: ReturnType<typeof vi.fn>;
   realEstatePeriods: Array<string | undefined>;
   spendingFetches: SpendingFetch[];
+  analystFetches: Array<Record<string, unknown> | undefined>;
   failSwitchToLive: { remaining: number };
 }
 
 function renderOnRealEstate(dataMode: 'demo' | 'live'): Harness {
   const realEstatePeriods: Array<string | undefined> = [];
   const spendingFetches: SpendingFetch[] = [];
+  const analystFetches: Array<Record<string, unknown> | undefined> = [];
   const failSwitchToLive = { remaining: 0 };
   let connectionsMode: 'demo' | 'live' = dataMode;
   const connections = (): ConnectionsPayload =>
@@ -196,6 +287,16 @@ function renderOnRealEstate(dataMode: 'demo' | 'live'): Harness {
           spending: makeSpending(),
         };
       }
+      if (args.tab === 'analyst') {
+        const rawFilters = args.filters as Record<string, unknown> | undefined;
+        analystFetches.push(rawFilters);
+        return {
+          tab: 'analyst',
+          currency: 'USD',
+          ...currentServerFields(),
+          analyst: makeAnalyst(rawFilters),
+        };
+      }
       return { tab: args.tab, ...currentServerFields() };
     }
     return {};
@@ -213,7 +314,37 @@ function renderOnRealEstate(dataMode: 'demo' | 'live'): Harness {
       }}
     />,
   );
-  return { callServerTool, realEstatePeriods, spendingFetches, failSwitchToLive };
+  return { callServerTool, realEstatePeriods, spendingFetches, analystFetches, failSwitchToLive };
+}
+
+async function customizeAnalystFilters(h: Harness): Promise<void> {
+  fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+  const btn3Y = await screen.findByRole('button', { name: '3Y' });
+  fireEvent.click(btn3Y);
+  await waitFor(() => {
+    expect(h.analystFetches[h.analystFetches.length - 1]?.timeframe).toBe('3Y');
+  });
+  const rfInput = screen.getByLabelText('Risk-Free (%):');
+  fireEvent.change(rfInput, { target: { value: '3.5' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+  await waitFor(() => {
+    expect(h.analystFetches[h.analystFetches.length - 1]?.risk_free_rate).toBe(0.035);
+  });
+  fireEvent.click(screen.getByRole('button', { name: /Custom Blend/i }));
+  fireEvent.click(screen.getByRole('button', { name: '70/30 Global (VT/AGG)' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Apply Blend' }));
+  await waitFor(() => {
+    expect(h.analystFetches[h.analystFetches.length - 1]?.custom_benchmark).toEqual({ VT: 0.7, AGG: 0.3 });
+  });
+}
+
+async function expectNextAnalystFetch(h: Harness, expected: Record<string, unknown>): Promise<void> {
+  const before = h.analystFetches.length;
+  fireEvent.click(screen.getByRole('tab', { name: /Analyst/i }));
+  await waitFor(() => {
+    expect(h.analystFetches.length).toBeGreaterThan(before);
+  });
+  expect(h.analystFetches[h.analystFetches.length - 1]).toEqual(expected);
 }
 
 async function selectPeriod2025(): Promise<void> {
@@ -374,6 +505,63 @@ describe('App data-mode reset paths', () => {
 
     await expectNextRealEstateFetch(h, '2025');
     await expectNextSpendingFetch(h, { window: '12M', category: 'Dining' });
+  });
+
+  it('resets Analyst filters on Load Demo, Switch to Live, and full backup restore while preserving them on connections-only import and failed switch', async () => {
+    const defaultAnalystFilters = {
+      timeframe: '1Y',
+      benchmarks: ['^GSPC', '^NDX'],
+      risk_free_rate: 0.04,
+    };
+
+    // 1. Load Demo resets custom Analyst filters
+    const hDemo = renderOnRealEstate('live');
+    await customizeAnalystFilters(hDemo);
+    await openConnections();
+    fireEvent.click(screen.getByRole('button', { name: /Load Isolated Demo Data/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Demo Mode (Isolated)')).toBeInTheDocument();
+    });
+    await expectNextAnalystFetch(hDemo, defaultAnalystFilters);
+
+    // 2. Failed Switch to Live keeps custom Analyst filters; Retry resets them
+    hDemo.failSwitchToLive.remaining = 1;
+    await customizeAnalystFilters(hDemo);
+    await openConnections();
+    fireEvent.click(screen.getByRole('button', { name: /Switch to Live Ledger/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Ledger locked/i);
+    });
+    await expectNextAnalystFetch(hDemo, {
+      timeframe: '3Y',
+      benchmarks: ['^GSPC', '^NDX'],
+      risk_free_rate: 0.035,
+      primary_benchmark: '^GSPC',
+      custom_benchmark: { VT: 0.7, AGG: 0.3 },
+    });
+    const fetchesBeforeRetry = hDemo.analystFetches.length;
+    fireEvent.click(screen.getByRole('button', { name: /Retry switching to live ledger/i }));
+    await waitFor(() => {
+      expect(screen.queryByText('Demo Mode (Isolated)')).not.toBeInTheDocument();
+      expect(hDemo.analystFetches.length).toBeGreaterThan(fetchesBeforeRetry);
+    });
+    expect(hDemo.analystFetches[hDemo.analystFetches.length - 1]).toEqual(defaultAnalystFilters);
+
+    // 3. Connections-only restore preserves Analyst filters; full restore resets them
+    await customizeAnalystFilters(hDemo);
+    await openConnections();
+    await restoreBackup('connections_only');
+    await expectNextAnalystFetch(hDemo, {
+      timeframe: '3Y',
+      benchmarks: ['^GSPC', '^NDX'],
+      risk_free_rate: 0.035,
+      primary_benchmark: '^GSPC',
+      custom_benchmark: { VT: 0.7, AGG: 0.3 },
+    });
+
+    await openConnections();
+    await restoreBackup('full');
+    await expectNextAnalystFetch(hDemo, defaultAnalystFilters);
   });
 
   it('preserves InstitutionForm edits on failed demo-to-demo reload, resets on Retry, and still resets when post-switch refresh fails', async () => {

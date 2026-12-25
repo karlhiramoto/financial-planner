@@ -493,13 +493,24 @@ def _assert_tab_payload_contract(
                 "end_date",
                 "data_points",
                 "series_frequency",
+                "stats_frequency",
+                "stats_observations",
+                "resampled_for_stats",
+                "primary_benchmark",
                 "risk_free_rate_pct",
                 "metrics",
+                "fx_attribution",
                 "benchmarks",
                 "available_benchmarks",
                 "growth_series",
                 "underwater_series",
+                "calendar_returns",
+                "monthly_returns",
+                "rolling_window_label",
+                "rolling_benchmark",
+                "rolling_series",
                 "correlation_matrix",
+                "correlation_labels",
                 "xray",
                 "warnings",
                 "advisory_disclaimer",
@@ -514,18 +525,116 @@ def _assert_tab_payload_contract(
                 "twr_pct",
                 "xirr_pct",
                 "cagr_pct",
+                "timing_gap_pct",
                 "volatility_pct",
                 "sharpe_ratio",
                 "sortino_ratio",
+                "calmar_ratio",
+                "ulcer_index_pct",
+                "ulcer_performance_index",
+                "omega_ratio",
                 "max_drawdown_pct",
                 "drawdown_detail",
+                "return_distribution",
             },
             "analyst.metrics",
         )
         assert perf["metrics"]["twr_pct"] is not None
         assert len(perf["benchmarks"]) >= 2
+        for bm in perf["benchmarks"]:
+            _assert_keys(
+                bm,
+                {
+                    "symbol",
+                    "label",
+                    "available",
+                    "observations",
+                    "beta",
+                    "alpha_ann_pct",
+                    "alpha_t_stat",
+                    "correlation",
+                    "r_squared_pct",
+                    "low_r_squared",
+                    "tracking_error_pct",
+                    "information_ratio",
+                    "treynor_ratio",
+                    "up_capture_pct",
+                    "down_capture_pct",
+                    "capture_ratio",
+                    "batting_average_pct",
+                    "excess_return_pct",
+                },
+                f"analyst.benchmarks[{bm.get('symbol')}]",
+            )
         assert len(perf["growth_series"]) >= 2
         assert len(perf["underwater_series"]) >= 2
+        _assert_keys(
+            perf["metrics"]["return_distribution"],
+            {
+                "observations",
+                "positive_periods_pct",
+                "best_period_pct",
+                "best_period_date",
+                "worst_period_pct",
+                "worst_period_date",
+                "avg_up_period_pct",
+                "avg_down_period_pct",
+                "gain_loss_ratio",
+                "skewness",
+                "var_95_pct",
+                "cvar_95_pct",
+                "var_eligible",
+                "min_var_samples",
+            },
+            "analyst.metrics.return_distribution",
+        )
+        _assert_keys(
+            perf["xray"]["concentration"],
+            {
+                "herfindahl_index",
+                "hhi_score",
+                "effective_holdings_count",
+                "top_5_weight_pct",
+                "top_10_weight_pct",
+                "tier",
+            },
+            "analyst.xray.concentration",
+        )
+        _assert_keys(
+            perf["xray"]["holdings_risk"],
+            {
+                "available",
+                "benchmark_symbol",
+                "benchmark_label",
+                "coverage_pct",
+                "covered_holdings_count",
+                "total_holdings_count",
+                "observations",
+                "lookback_start",
+                "lookback_end",
+                "volatility_pct",
+                "weighted_avg_holding_vol_pct",
+                "diversification_benefit_pct",
+                "beta",
+                "r_squared_pct",
+                "correlation",
+                "note",
+            },
+            "analyst.xray.holdings_risk",
+        )
+        assert perf["xray"]["holdings_risk"]["available"] is True
+        if perf["calendar_returns"]:
+            _assert_keys(
+                perf["calendar_returns"][0],
+                {"year", "is_partial", "is_ytd", "portfolio_pct", "benchmarks"},
+                "analyst.calendar_returns[0]",
+            )
+        if perf["xray"]["top_holdings"]:
+            _assert_keys(
+                perf["xray"]["top_holdings"][0],
+                {"trailing_beta", "trailing_volatility_pct", "trailing_r_squared_pct"},
+                "analyst.xray.top_holdings[0]",
+            )
         _assert_keys(
             perf["xray"],
             {

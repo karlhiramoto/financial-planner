@@ -6,6 +6,7 @@ import {
   REQUIRED_APP_TOOLS,
   RESTART_SERVER_GUIDANCE,
   TAB_LABELS,
+  buildAnalystFiltersArg,
   buildIncompletePayloadMessage,
   buildSpendingFiltersArg,
   buildStaleServerMessage,
@@ -74,6 +75,37 @@ describe('tab metadata', () => {
 });
 
 describe('filter argument builders', () => {
+  it('builds analyst filter payloads preserving risk_free_rate and optional primary/custom benchmarks', () => {
+    expect(
+      buildAnalystFiltersArg({
+        timeframe: '3Y',
+        benchmarks: ['^GSPC', '60/40'],
+        risk_free_rate: 0.035,
+        primary_benchmark: '  ',
+        custom_benchmark: null,
+      }),
+    ).toEqual({
+      timeframe: '3Y',
+      benchmarks: ['^GSPC', '60/40'],
+      risk_free_rate: 0.035,
+    });
+    expect(
+      buildAnalystFiltersArg({
+        timeframe: 'ALL',
+        benchmarks: ['^GSPC'],
+        risk_free_rate: 0.04,
+        primary_benchmark: ' CUSTOM ',
+        custom_benchmark: { VT: 0.7, AGG: 0.3 },
+      }),
+    ).toEqual({
+      timeframe: 'ALL',
+      benchmarks: ['^GSPC'],
+      risk_free_rate: 0.04,
+      primary_benchmark: 'CUSTOM',
+      custom_benchmark: { VT: 0.7, AGG: 0.3 },
+    });
+  });
+
   it('omits an empty tax residency pack and keeps the numeric filters', () => {
     const base = {
       min_loss_usd: 500,

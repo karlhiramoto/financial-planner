@@ -5,7 +5,22 @@
  * `REQUIRED_APP_TOOLS` and `KNOWN_LOCAL_TOOL_RE` from this file's source text, so
  * keep their declaration shapes unchanged.
  */
-import type { SpendingTabFilters, TabId, TaxTabFilters } from '../types';
+import type { AnalystTabFilters, SpendingTabFilters, TabId, TaxTabFilters } from '../types';
+
+export function buildAnalystFiltersArg(f: AnalystTabFilters): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    timeframe: f.timeframe,
+    benchmarks: f.benchmarks,
+    risk_free_rate: f.risk_free_rate,
+  };
+  if (f.primary_benchmark && f.primary_benchmark.trim()) {
+    out.primary_benchmark = f.primary_benchmark.trim();
+  }
+  if (f.custom_benchmark && Object.keys(f.custom_benchmark).length > 0) {
+    out.custom_benchmark = f.custom_benchmark;
+  }
+  return out;
+}
 
 export function buildTaxFiltersArg(f: TaxTabFilters): Record<string, unknown> {
   const out: Record<string, unknown> = {
@@ -111,7 +126,7 @@ export function extractStructured(result: unknown): Record<string, unknown> {
   return r;
 }
 
-export const EXPECTED_SERVER_API_VERSION = 17;
+export const EXPECTED_SERVER_API_VERSION = 18;
 
 export const REQUIRED_APP_TOOLS: readonly string[] = [
   'app_get_dashboard_state',

@@ -11,6 +11,16 @@ export {
 
 export type TimeframeId = '1M' | '3M' | 'YTD' | '1Y' | '3Y' | '5Y' | 'ALL';
 
+export type AnalystSubViewId = 'overview' | 'benchmarks' | 'tearsheet' | 'xray';
+
+export interface AnalystTabFilters {
+  timeframe: TimeframeId;
+  benchmarks: string[];
+  risk_free_rate: number;
+  primary_benchmark?: string | null;
+  custom_benchmark?: Record<string, number> | null;
+}
+
 export type TabId =
   | 'overview'
   | 'accounts'
@@ -827,12 +837,16 @@ export interface TopHoldingItem {
   dividend_yield_pct: number | null;
   geography: string;
   sector: string;
+  trailing_beta?: number | null;
+  trailing_volatility_pct?: number | null;
+  trailing_r_squared_pct?: number | null;
 }
 
 export interface BenchmarkComparison {
   symbol: string;
   label: string;
   available: boolean;
+  observations?: number;
   total_return_pct: number | null;
   cagr_pct: number | null;
   volatility_pct: number | null;
@@ -840,8 +854,96 @@ export interface BenchmarkComparison {
   max_drawdown_pct: number | null;
   beta: number | null;
   alpha_ann_pct: number | null;
+  alpha_t_stat?: number | null;
   correlation: number | null;
+  r_squared_pct?: number | null;
+  low_r_squared?: boolean;
+  tracking_error_pct?: number | null;
+  information_ratio?: number | null;
+  treynor_ratio?: number | null;
+  up_capture_pct?: number | null;
+  down_capture_pct?: number | null;
+  capture_ratio?: number | null;
+  up_periods?: number;
+  down_periods?: number;
+  batting_average_pct?: number | null;
   excess_return_pct: number | null;
+  note: string | null;
+}
+
+export interface ReturnDistributionStats {
+  observations: number;
+  positive_periods_pct: number | null;
+  best_period_pct: number | null;
+  best_period_date: string | null;
+  worst_period_pct: number | null;
+  worst_period_date: string | null;
+  avg_up_period_pct: number | null;
+  avg_down_period_pct: number | null;
+  gain_loss_ratio: number | null;
+  skewness: number | null;
+  var_95_pct: number | null;
+  cvar_95_pct: number | null;
+  var_eligible: boolean;
+  min_var_samples: number;
+}
+
+export interface AnalystFxAttribution {
+  display_currency: CurrencyCode;
+  local_usd_twr_pct: number;
+  display_twr_pct: number;
+  fx_return_pct: number;
+  fx_impact_pct: number;
+}
+
+export interface CalendarYearReturnRow {
+  year: number;
+  is_partial: boolean;
+  is_ytd: boolean;
+  portfolio_pct: number | null;
+  benchmarks: Record<string, number | null>;
+}
+
+export interface MonthlyReturnCell {
+  year: number;
+  month: number;
+  return_pct: number;
+}
+
+export interface RollingMetricPoint {
+  date: string;
+  volatility_pct: number | null;
+  sharpe_ratio: number | null;
+  beta: number | null;
+  alpha_ann_pct: number | null;
+  r_squared_pct: number | null;
+}
+
+export interface ConcentrationMetrics {
+  herfindahl_index: number;
+  hhi_score: number;
+  effective_holdings_count: number;
+  top_5_weight_pct: number;
+  top_10_weight_pct: number;
+  tier: string;
+}
+
+export interface HoldingsRiskSummary {
+  available: boolean;
+  benchmark_symbol: string;
+  benchmark_label: string;
+  coverage_pct: number;
+  covered_holdings_count: number;
+  total_holdings_count: number;
+  observations: number;
+  lookback_start: string | null;
+  lookback_end: string | null;
+  volatility_pct: number | null;
+  weighted_avg_holding_vol_pct: number | null;
+  diversification_benefit_pct: number | null;
+  beta: number | null;
+  r_squared_pct: number | null;
+  correlation: number | null;
   note: string | null;
 }
 
@@ -855,14 +957,23 @@ export interface PortfolioPerformance {
   end_date: string | null;
   data_points: number;
   series_frequency: string;
+  stats_frequency?: string;
+  stats_observations?: number;
+  resampled_for_stats?: boolean;
+  primary_benchmark?: string | null;
   risk_free_rate_pct: number;
   metrics: {
     twr_pct: number | null;
     xirr_pct: number | null;
     cagr_pct: number | null;
+    timing_gap_pct?: number | null;
     volatility_pct: number | null;
     sharpe_ratio: number | null;
     sortino_ratio: number | null;
+    calmar_ratio?: number | null;
+    ulcer_index_pct?: number | null;
+    ulcer_performance_index?: number | null;
+    omega_ratio?: number | null;
     max_drawdown_pct: number | null;
     drawdown_detail: {
       max_drawdown_pct: number;
@@ -871,12 +982,20 @@ export interface PortfolioPerformance {
       recovery_date: string | null;
       recovery_days: number | null;
     } | null;
+    return_distribution?: ReturnDistributionStats | null;
   };
+  fx_attribution?: AnalystFxAttribution | null;
   benchmarks: BenchmarkComparison[];
   available_benchmarks: string[];
   growth_series: Array<Record<string, string | number | null>>;
-  underwater_series: Array<{ date: string; drawdown_pct: number }>;
+  underwater_series: Array<{ date: string; drawdown_pct: number; [symbol: string]: string | number | null }>;
+  calendar_returns?: CalendarYearReturnRow[];
+  monthly_returns?: MonthlyReturnCell[];
+  rolling_window_label?: string | null;
+  rolling_benchmark?: string | null;
+  rolling_series?: RollingMetricPoint[];
   correlation_matrix: Record<string, Record<string, number | null>>;
+  correlation_labels?: Record<string, string>;
   xray: {
     total_investable_usd: number;
     total_investable_eur: number;
@@ -887,6 +1006,8 @@ export interface PortfolioPerformance {
     weighted_dividend_yield_pct: number;
     yield_coverage_pct?: number;
     estimated_annual_dividends_usd: number;
+    concentration?: ConcentrationMetrics;
+    holdings_risk?: HoldingsRiskSummary;
     currency_breakdown: XRaySlice[];
     geography_breakdown: XRaySlice[];
     sector_breakdown: XRaySlice[];

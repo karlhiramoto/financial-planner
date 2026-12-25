@@ -31,6 +31,7 @@ import { SpendingTab } from './components/SpendingTab';
 import { SyncStatusDrawer } from './components/SyncStatusDrawer';
 import { TaxTab } from './components/TaxTab';
 import {
+  buildAnalystFiltersArg,
   buildTaxFiltersArg,
   buildSpendingFiltersArg,
   EXPECTED_TAB_KEYS,
@@ -52,6 +53,7 @@ import {
   AccountsOverviewReport,
   AccumulationPlanReport,
   AllocationTargetInput,
+  AnalystTabFilters,
   CURRENCY_META,
   ConnectionsPayload,
   CurrencyCode,
@@ -76,7 +78,6 @@ import {
   TaxPlanSimulation,
   TaxTabFilters,
   TickerCategoryMapping,
-  TimeframeId,
   UserProfileConfig,
   isCurrencyCode,
   isSafeHttpUrl,
@@ -171,6 +172,14 @@ interface MutationToken {
  */
 type MutationOutcome = 'dropped' | 'stale' | 'current';
 
+const DEFAULT_ANALYST_FILTERS: AnalystTabFilters = {
+  timeframe: '1Y',
+  benchmarks: ['^GSPC', '^NDX'],
+  risk_free_rate: 0.04,
+  primary_benchmark: null,
+  custom_benchmark: null,
+};
+
 const DEFAULT_PLANNING_FILTERS: PlanningTabFilters = {
   mode: 'accumulation',
   monthly_surplus_usd: 3500,
@@ -239,14 +248,25 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     contribution_usd: initialState?.rebalancing?.contribution_usd ?? 0,
     mode: initialState?.rebalancing?.mode ?? 'cash_only',
   });
-  const [analystFilters, setAnalystFilters] = useState<{
-    timeframe: TimeframeId;
-    benchmarks: string[];
-  }>({
-    timeframe: initialState?.analyst?.timeframe ?? '1Y',
-    benchmarks:
-      initialState?.analyst?.benchmarks.map((b) => b.symbol) ?? ['^GSPC', '^NDX'],
+  const [analystFilters, setAnalystFilters] = useState<AnalystTabFilters>(() => {
+    const initBench = initialState?.analyst?.benchmarks
+      .filter((b) => b.symbol !== 'CUSTOM')
+      .map((b) => b.symbol);
+    const initRf =
+      typeof initialState?.analyst?.risk_free_rate_pct === 'number' &&
+      Number.isFinite(initialState.analyst.risk_free_rate_pct)
+        ? initialState.analyst.risk_free_rate_pct / 100
+        : 0.04;
+    return {
+      timeframe: initialState?.analyst?.timeframe ?? '1Y',
+      benchmarks: initBench && initBench.length > 0 ? initBench : ['^GSPC', '^NDX'],
+      risk_free_rate: initRf,
+      primary_benchmark: initialState?.analyst?.primary_benchmark ?? null,
+      custom_benchmark: null,
+    };
   });
+  const analystFiltersRef = useRef<AnalystTabFilters>(analystFilters);
+  const analystFilterSeqRef = useRef(0);
   const [taxFilters, setTaxFilters] = useState<TaxTabFilters>({
     min_loss_usd: initialState?.tlh?.min_loss_usd ?? 500,
     min_loss_pct: initialState?.tlh?.min_loss_pct ?? 5,
@@ -419,6 +439,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     };
     allocationFiltersRef.current = clearedAllocation;
     setAllocationFilters(clearedAllocation);
+  }, []);
+
+  /** Resets Portfolio Analyst filters to defaults and invalidates any in-flight analyst filter request. */
+  const resetAnalystFilters = useCallback(() => {
+    analystFilterSeqRef.current += 1;
+    analystFiltersRef.current = DEFAULT_ANALYST_FILTERS;
+    setAnalystFilters(DEFAULT_ANALYST_FILTERS);
   }, []);
 
   const clearManualRefresh = useCallback(() => {
@@ -629,9 +656,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setAccumulation(null);
       setDrawdown(null);
       setPlanningFilters(DEFAULT_PLANNING_FILTERS);
+      setAnalyst(null);
+      resetAnalystFilters();
       resetAllocationFilters();
     },
-    [clearSyncSession, resetAllocationFilters],
+    [clearSyncSession, resetAllocationFilters, resetAnalystFilters],
   );
 
   const applyPayload = useCallback(
@@ -701,10 +730,34 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (isPlainObject(data.analyst)) {
         const perf = data.analyst as unknown as PortfolioPerformance;
         setAnalyst(perf);
-        setAnalystFilters((prev) => ({
-          timeframe: perf.timeframe,
-          benchmarks: perf.benchmarks.length > 0 ? perf.benchmarks.map((b) => b.symbol) : prev.benchmarks,
-        }));
+        const prev = analystFiltersRef.current;
+        const stdBench = perf.benchmarks
+          .filter((b) => b.symbol !== 'CUSTOM')
+          .map((b) => b.symbol);
+        const hasCustom = perf.benchmarks.some((b) => b.symbol === 'CUSTOM');
+        const nextRf =
+          typeof perf.risk_free_rate_pct === 'number' && Number.isFinite(perf.risk_free_rate_pct)
+            ? perf.risk_free_rate_pct / 100
+            : prev.risk_free_rate;
+        const nextAnalystFilters: AnalystTabFilters =
+          perf.benchmarks.length === 0
+            ? {
+                timeframe: perf.timeframe,
+                benchmarks: source === 'tool_result' ? DEFAULT_ANALYST_FILTERS.benchmarks : prev.benchmarks,
+                risk_free_rate: nextRf,
+                primary_benchmark: source === 'tool_result' ? null : prev.primary_benchmark ?? null,
+                custom_benchmark: source === 'tool_result' ? null : prev.custom_benchmark ?? null,
+              }
+            : {
+                timeframe: perf.timeframe,
+                benchmarks: stdBench.length > 0 ? stdBench : prev.benchmarks,
+                risk_free_rate: nextRf,
+                primary_benchmark:
+                  perf.primary_benchmark !== undefined ? perf.primary_benchmark : prev.primary_benchmark ?? null,
+                custom_benchmark: hasCustom ? prev.custom_benchmark ?? null : null,
+              };
+        analystFiltersRef.current = nextAnalystFilters;
+        setAnalystFilters(nextAnalystFilters);
       }
       if (isPlainObject(data.tlh)) {
         const report = data.tlh as unknown as TaxLossHarvestingReport;
@@ -825,7 +878,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           (tab === 'allocation'
             ? { ...allocationFiltersRef.current }
             : tab === 'analyst'
-              ? { ...analystFilters }
+              ? buildAnalystFiltersArg(analystFiltersRef.current)
               : tab === 'tax'
                 ? buildTaxFiltersArg(taxFilters)
                 : tab === 'spending'
@@ -893,7 +946,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearManualRefresh,
       evaluateServerStatus,
       markTabLoaded,
-      analystFilters,
       taxFilters,
       planningFilters,
     ],
@@ -1566,6 +1618,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearSyncSession();
       setNetWorth(null);
       setAnalyst(null);
+      resetAnalystFilters();
       setSpending(null);
       resetRealEstate();
       setTickerCategories([]);
@@ -2054,14 +2107,62 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
         {!suppressEmptyLoading && activeTab === 'analyst' && (
           <AnalystTab
+            key={dataMode}
             performance={analyst}
             currency={currency}
             timeframe={analystFilters.timeframe}
             selectedBenchmarks={analystFilters.benchmarks}
+            riskFreeRate={analystFilters.risk_free_rate}
+            primaryBenchmark={analystFilters.primary_benchmark ?? null}
+            customBenchmark={analystFilters.custom_benchmark ?? null}
             bridge={bridge}
-            onChangeFilters={async (timeframe, benchmarks) => {
-              setAnalystFilters({ timeframe, benchmarks });
-              await fetchTabState('analyst', currency, { timeframe, benchmarks });
+            onChangeFilters={async (timeframe, benchmarks, extras) => {
+              const applyAnalystFilters = async (target: AnalystTabFilters): Promise<void> => {
+                const prev = analystFiltersRef.current;
+                const startMode = dataModeRef.current;
+                const seq = ++analystFilterSeqRef.current;
+                analystFiltersRef.current = target;
+                setAnalystFilters(target);
+                try {
+                  await fetchTabStateRef.current(
+                    'analyst',
+                    currencyRef.current,
+                    buildAnalystFiltersArg(target),
+                    {
+                      rethrowOnError: true,
+                      onRetry: async () => {
+                        try {
+                          await applyAnalystFilters(target);
+                        } catch {
+                          // Error banner is already updated by fetchTabStateRef.current
+                        }
+                      },
+                    },
+                  );
+                } catch (err) {
+                  if (
+                    mountedRef.current &&
+                    dataModeRef.current === startMode &&
+                    analystFilterSeqRef.current === seq
+                  ) {
+                    analystFiltersRef.current = prev;
+                    setAnalystFilters(prev);
+                  }
+                  throw err;
+                }
+              };
+              const prev = analystFiltersRef.current;
+              const next: AnalystTabFilters = {
+                timeframe,
+                benchmarks,
+                risk_free_rate:
+                  extras && extras.risk_free_rate !== undefined ? extras.risk_free_rate : prev.risk_free_rate,
+                primary_benchmark:
+                  extras && 'primary_benchmark' in extras ? extras.primary_benchmark : prev.primary_benchmark ?? null,
+                custom_benchmark:
+                  extras && 'custom_benchmark' in extras ? extras.custom_benchmark : prev.custom_benchmark ?? null,
+              };
+              await applyAnalystFilters(next);
             }}
           />
         )}

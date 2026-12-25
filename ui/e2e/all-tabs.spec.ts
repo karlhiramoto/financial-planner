@@ -741,7 +741,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await assertTabHealthy(frame, 'overview');
   });
 
-  test('5. Analyst tab verifies 6 KPIs, ACME alert, 2 charts, timeframes, benchmarks, USD/EUR, and chat handoff', async ({
+  test('5. Analyst tab verifies 4 sub-views, 8 KPIs, ACME alert, charts, timeframes, custom blend, risk-free rate, USD/EUR FX attribution, and chat handoff', async ({
     page,
   }) => {
     const { frame, getState, clearEvents } = await mountDashboard(page);
@@ -754,6 +754,8 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
       'Money-Weighted (XIRR)',
       'CAGR (Annualized)',
       'Sharpe / Sortino',
+      'Alpha / Beta / R²',
+      'Up / Down Capture',
       'Max Drawdown',
       'Weighted MER / Yield',
     ]) {
@@ -763,11 +765,33 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(panel).toContainText('Single-Stock Concentration Alert');
     await expect(panel).toContainText('ACME');
     await assertRechartsRendered(frame, 2);
-    await expect(panel).toContainText('Risk & Benchmark Comparison Table');
-    await expect(panel).toContainText('Currency Exposure');
-    await expect(panel).toContainText('Geography X-Ray');
-    await expect(panel).toContainText('Sector X-Ray');
-    await expect(panel).toContainText('Top Holdings X-Ray');
+
+    // Toggle benchmark drawdown overlay on Underwater Drawdown chart and verify legend appears
+    const underwaterCard = panel.locator('.fp-card', { hasText: 'Underwater Drawdown' });
+    const overlayToggle = panel.getByRole('checkbox', { name: /Overlay benchmarks/i });
+    await expect(underwaterCard.locator('.recharts-legend-item-text')).toHaveCount(0);
+    await overlayToggle.check();
+    await expect(overlayToggle).toBeChecked();
+    await expect(underwaterCard.locator('.recharts-legend-item-text').first()).toBeVisible();
+
+    // Verify native MetricHelpTip popover opens on click, toggles closed on second click, and dismisses on Escape
+    const capmHelpBtn = panel.getByRole('button', { name: /About CAPM Regression/i });
+    const capmTipId = await capmHelpBtn.getAttribute('aria-controls');
+    expect(capmTipId).toBeTruthy();
+    const capmTip = frame.locator(`#${capmTipId}`);
+    await expect(capmHelpBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(capmTip).toBeHidden();
+    await capmHelpBtn.click();
+    await expect(capmHelpBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(capmTip).toBeVisible();
+    await capmHelpBtn.click();
+    await expect(capmHelpBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(capmTip).toBeHidden();
+    await capmHelpBtn.click();
+    await expect(capmHelpBtn).toHaveAttribute('aria-expanded', 'true');
+    await page.keyboard.press('Escape');
+    await expect(capmHelpBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(capmTip).toBeHidden();
 
     // Timeframe switch: 1Y -> 3Y -> ALL
     const tfGroup = panel.getByRole('group', { name: 'Timeframe Selector' });
@@ -782,7 +806,7 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(panel).toContainText('ALL annualized');
     await assertTabHealthy(frame, 'analyst');
 
-    // Toggle 60/40 and MSCI World benchmarks
+    // Toggle 60/40 and MSCI World benchmarks + apply Custom Blend preset
     const benchGroup = panel.getByRole('group', { name: 'Benchmark Toggles' });
     await benchGroup.getByRole('button', { name: '60/40' }).click();
     await expect(benchGroup.getByRole('button', { name: '60/40' })).toHaveAttribute('aria-pressed', 'true');
@@ -790,15 +814,61 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await benchGroup.getByRole('button', { name: 'MSCI World' }).click();
     await expect(benchGroup.getByRole('button', { name: 'MSCI World' })).toHaveAttribute('aria-pressed', 'true');
 
+    await benchGroup.getByRole('button', { name: /Custom Blend/i }).click();
+    await panel.getByRole('button', { name: '70/30 Global (VT/AGG)' }).click();
+    await panel.getByRole('button', { name: 'Apply Blend' }).click();
+    await expect(benchGroup.getByRole('button', { name: /Custom Blend \(Active\)/i })).toBeVisible();
+
+    // Update Risk-Free Rate with 2-decimal precision via Enter key
+    const rfInput = panel.getByLabel('Risk-Free (%):');
+    await rfInput.fill('3.25');
+    await rfInput.press('Enter');
+    await expect(panel).toContainText('Risk-free 3.25%');
+    await expect(rfInput).toHaveValue('3.25');
+
+    // Sub-view 2: Benchmarks & Risk
+    await panel.getByRole('tab', { name: 'Benchmarks & Risk' }).click();
     const benchTable = panel.locator('.fp-card', { hasText: 'Risk & Benchmark Comparison Table' });
     await expect(benchTable).toContainText('60/40');
     await expect(benchTable).toContainText('MSCI / Total World (VT)');
+    await expect(benchTable).toContainText('Custom Blend');
+    await expect(benchTable).toContainText('R²');
+    await expect(benchTable).toContainText('Track. Err');
+    await expect(panel).toContainText('Standalone Risk & Drawdown Pain');
+    await expect(panel).toContainText('Period Return Distribution & Tail Risk');
 
-    // USD -> EUR chart & display sync
+    // Sub-view 3: Charts & Tear Sheet
+    await panel.getByRole('tab', { name: 'Charts & Tear Sheet' }).click();
+    await expect(panel).toContainText('Risk vs. Return');
+    await expect(panel).toContainText('Rolling Analytics (4Q (1Y))');
+    await expect(panel).toContainText('Calendar-Year Returns (%)');
+    await expect(panel).toContainText('Pairwise Correlation Matrix');
+    await assertRechartsRendered(frame, 3);
+
+    // Sub-view 4: X-Ray & Holdings
+    await panel.getByRole('tab', { name: 'X-Ray & Holdings' }).click();
+    await expect(panel).toContainText('Concentration & Diversification');
+    await expect(panel).toContainText('Current-Mix Holdings Risk');
+    await expect(panel).toContainText('100% covered');
+    await expect(panel).toContainText('Currency Exposure');
+    await expect(panel).toContainText('Geography X-Ray');
+    await expect(panel).toContainText('Sector X-Ray');
+    await expect(panel).toContainText('Top Holdings X-Ray');
+
+    // Clear Custom Blend and verify it resets cleanly
+    await benchGroup.getByRole('button', { name: /Custom Blend \(Active\)/i }).click();
+    await panel.getByRole('button', { name: 'Clear Blend' }).click();
+    await expect(benchGroup.getByRole('button', { name: /Custom Blend…/i })).toBeVisible();
+
+    // USD -> EUR chart & FX attribution sync
+    await panel.getByRole('tab', { name: 'Summary' }).click();
     await frame.getByRole('button', { name: 'EUR (€)' }).click();
     await expect(panel).toContainText('Growth of 10,000 (EUR)');
     await expect(panel).toContainText('Display EUR');
     await assertRechartsRendered(frame, 2);
+
+    await panel.getByRole('tab', { name: 'Benchmarks & Risk' }).click();
+    await expect(panel).toContainText('FX Return Attribution (EUR)');
 
     // Discuss Analysis in Chat
     await clearEvents();

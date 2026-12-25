@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import StrictBool, StrictInt
+from pydantic import StrictBool, StrictFloat, StrictInt
 
 from ..connectors.base import redact_secrets
 from ..connectors.ibkr import IbkrFlexConnector
@@ -28,8 +28,14 @@ from ..engines.tax_planner import (
 )
 from ..profile import resolve_expected_ip_countries
 from ..secrets import format_keyring_unavailable_message, get_secret_store_status
-from ..tool_args import parse_non_negative_float as _parse_non_negative_float
-from ..tool_args import parse_optional_tax_year as _parse_optional_tax_year
+from ..tool_args import (
+    parse_analyst_benchmarks as _parse_analyst_benchmarks,
+    parse_analyst_custom_benchmark as _parse_analyst_custom_benchmark,
+    parse_analyst_primary_benchmark as _parse_analyst_primary_benchmark,
+    parse_finite_float as _parse_finite_float,
+    parse_non_negative_float as _parse_non_negative_float,
+    parse_optional_tax_year as _parse_optional_tax_year,
+)
 from ..util.currency import (
     DisplayCurrency,
     resolve_display_currency,
@@ -251,17 +257,25 @@ def register(ctx: ToolContext) -> None:
         timeframe: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = "1Y",
         benchmarks: list[str] | None = None,
         currency: str = "USD",
-        risk_free_rate: float = 0.04,
-        custom_benchmark: dict[str, float] | None = None,
+        risk_free_rate: StrictFloat | StrictInt = 0.04,
+        custom_benchmark: dict[str, StrictFloat | StrictInt] | None = None,
+        primary_benchmark: str | None = None,
     ) -> dict[str, Any]:
-        """Compute deterministic TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Max Drawdown, Alpha/Beta, and X-Ray."""
+        """Compute deterministic TWR, XIRR, CAGR, Volatility, Sharpe, Sortino, Calmar, Ulcer, Omega, Alpha/Beta/R², Tracking Error, IR, Treynor, Capture, Tear Sheet, and X-Ray."""
+        validated_benchmarks = _parse_analyst_benchmarks(benchmarks)
+        validated_rf = _parse_finite_float(
+            risk_free_rate, field="risk_free_rate", default=0.04, min_val=-0.5, max_val=1.0
+        )
+        validated_custom = _parse_analyst_custom_benchmark(custom_benchmark)
+        validated_primary = _parse_analyst_primary_benchmark(primary_benchmark)
         return compute_portfolio_performance(
             runtime.repo,
             timeframe=timeframe,
-            benchmarks=benchmarks if benchmarks is not None else ["^GSPC", "^NDX"],
+            benchmarks=validated_benchmarks,
             currency=currency,
-            risk_free_rate=risk_free_rate,
-            custom_benchmark=custom_benchmark,
+            risk_free_rate=validated_rf,
+            custom_benchmark=validated_custom,
+            primary_benchmark=validated_primary,
         )
 
     @mcp.tool(name="analyze_tax_loss_harvesting", title="Analyze Tax-Loss Harvesting & Wash Sales")

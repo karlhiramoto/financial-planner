@@ -29,9 +29,11 @@ DEMO_FX_USD_PER_JPY = round(1.0 / 150.0, 8)
 # richer spending/category-rules, consistent real-estate cashflows/ledger entries, and sync_runs,
 # v7 multi-currency FX history & spot rates for GBP, CHF, and JPY alongside EUR,
 # v8 parsed 1099-DIV/1098 tax forms in ingested_documents, rental-linked bank reconciliation transactions for
-# demo_us_rental_1, a pending credit-card transaction, and 6-month Spending history) so
+# demo_us_rental_1, a pending credit-card transaction, and 6-month Spending history,
+# v9 37-month synthetic monthly `security_prices` for the 10 demo holdings tickers anchored to exact current
+# holding prices to power Current-Mix Holdings Risk & per-holding Beta/Vol in Analyst) so
 # `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 8
+DEMO_SEED_VERSION = 9
 
 
 def _demo_allocation_targets() -> list[AllocationTargetConfig]:
@@ -998,6 +1000,38 @@ def _seed_demo_data_locked(
             monthly_ret = bench_monthly_drift[sym] + bench_beta_macro[sym] * macro_ret + idio
             bench_prices[sym] = round(bench_prices[sym] * (1.0 + monthly_ret), 2)
             repo.upsert_benchmark_price(sym, d_str, bench_prices[sym], "USD", "demo")
+
+    # 10b. Synthetic 37-Month Security Prices for Demo Holdings (anchored backwards from exact current prices)
+    # Powers Current-Mix Holdings Risk & per-holding trailing Beta/Volatility/R² without altering current valuations.
+    demo_sec_specs: dict[str, tuple[float, str, float, float, float, list[float]]] = {
+        "VOO": (560.0, "USD", 0.0018, 1.00, 0.005, [0.2, -0.1, 0.3, -0.2, 0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.2, -0.2]),
+        "VEA": (54.0, "USD", 0.0010, 0.86, 0.011, [-0.4, 0.5, 0.2, -0.5, 0.4, 0.6, -0.3, 0.2, 0.4, -0.4, -0.2, 0.3]),
+        "VGK": (74.0, "USD", 0.0009, 0.84, 0.014, [-0.6, 0.8, 0.4, -0.7, 0.8, 0.3, -0.7, -0.3, 0.6, -0.5, 0.5, -0.2]),
+        "VNQ": (88.0, "USD", 0.0005, 0.72, 0.020, [0.7, -0.8, 0.5, 0.3, -0.9, 0.6, -0.4, 0.8, -0.7, 0.4, -0.5, 0.6]),
+        "BND": (72.0, "USD", 0.0016, -0.08, 0.011, [0.4, -0.5, 0.3, 0.6, -0.4, -0.7, 0.5, 0.3, -0.6, 0.7, -0.3, 0.2]),
+        "SCHG": (29.0, "USD", 0.0028, 1.24, 0.014, [0.7, 0.4, -0.6, 0.5, -0.7, 0.3, -0.4, 0.8, -0.5, 0.6, -0.3, 0.2]),
+        "ACME": (215.0, "USD", 0.0035, 1.52, 0.032, [0.9, -0.6, 0.8, -0.9, 0.7, 0.5, -0.8, 0.9, -0.7, 0.6, -0.5, 0.4]),
+        "QQQ": (520.0, "USD", 0.0031, 1.30, 0.015, [0.8, 0.5, -0.7, 0.6, -0.8, 0.4, -0.5, 0.9, -0.6, 0.7, -0.4, 0.3]),
+        "IEUR": (64.0, "EUR", 0.0010, 0.82, 0.013, [-0.5, 0.7, 0.4, -0.6, 0.7, 0.2, -0.6, -0.4, 0.5, -0.4, 0.5, -0.1]),
+        "AGGH": (49.0, "EUR", 0.0014, -0.05, 0.009, [0.3, -0.4, 0.2, 0.5, -0.3, -0.6, 0.4, 0.2, -0.5, 0.6, -0.2, 0.1]),
+    }
+    sec_dates: list[str] = []
+    for m in range(36, 73):
+        yr = start_year + (start_month - 1 + m) // 12
+        mo = (start_month - 1 + m) % 12 + 1
+        sec_dates.append(as_of_str if m == 72 else f"{yr:04d}-{mo:02d}-01")
+
+    sec_price_rows: list[tuple[str, str, float, float | None, str, str]] = []
+    for sym, (end_px, ccy, drift, beta_m, idio_s, pattern) in demo_sec_specs.items():
+        path: list[float] = [0.0] * len(sec_dates)
+        path[-1] = end_px
+        for idx in range(len(sec_dates) - 2, -1, -1):
+            m = 36 + idx + 1
+            monthly_ret = drift + beta_m * macro_base[m] + pattern[m % 12] * idio_s
+            path[idx] = round(path[idx + 1] / (1.0 + monthly_ret), 4)
+        for dt_s, px_val in zip(sec_dates, path, strict=True):
+            sec_price_rows.append((sym, dt_s, px_val, px_val, ccy, "demo"))
+    repo.upsert_security_prices_bulk(sec_price_rows)
 
     # 11. Sample Sync Run record so Connections operational history is non-empty
     repo.record_sync_run(

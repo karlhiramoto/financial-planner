@@ -12,7 +12,7 @@ from typing import Any
 
 APP_URI = "ui://financial-planner/dashboard.html"
 # Increment whenever app-only tool contracts or required dashboard payload fields change.
-SERVER_API_VERSION = 17
+SERVER_API_VERSION = 18
 MAX_UPLOAD_ARCHIVE_BYTES = 5 * 1024 * 1024  # 5 MiB raw (~6.7 MiB base64) for MCP App IPC upload
 MAX_UPLOAD_ARCHIVE_B64_CHARS = ((MAX_UPLOAD_ARCHIVE_BYTES + 2) // 3) * 4 + 64
 MAX_TICKER_CATEGORY_IMPORT_ROWS = 1000
@@ -78,6 +78,12 @@ SPENDING_WINDOW_DAYS: dict[str, int | None] = {
     "12M": 365,
     "ALL": None,
 }
+
+# Series keys reserved by Analyst chart/matrix payloads (benchmark symbols cannot collide with these).
+RESERVED_ANALYST_SERIES_KEYS = frozenset({"date", "portfolio", "drawdown_pct", "year"})
+MAX_ANALYST_BENCHMARKS = 12
+MAX_ANALYST_CUSTOM_COMPONENTS = 10
+MAX_ANALYST_SYMBOL_LEN = 24
 
 # Largest SQLite INTEGER (signed 64-bit); MCP tools reject row ids outside 1..SQLITE_MAX_INT64.
 SQLITE_MAX_INT64 = (1 << 63) - 1

@@ -2,12 +2,18 @@
 
 Implements exact mathematical formulas from `design/04-financial-engines.md#2`:
 - Chain-linked Time-Weighted Return (TWR) with Modified Dietz cashflow weighting
-- Money-Weighted Return (XIRR) via bracketed Brent/secant-bisection solver
-- CAGR (undefined for < 30 days), Annualized Volatility, Sharpe, Sortino
-- Max Drawdown, Recovery Duration, and Underwater Drawdown series
-- Beta, Jensen's Alpha, and Correlation vs. benchmarks (^GSPC, ^NDX, VT, VGK, AGG, 60/40, custom)
-- Normalized Growth-of-10,000 comparison series in USD or EUR
-- Portfolio X-Ray (weighted MER, dividend yield, currency, geography, sector, concentration)
+- Money-Weighted Return (XIRR) via bracketed Illinois regula-falsi / bisection solver
+- Uniform-frequency month-end resampling for mixed daily/monthly windows (>= 180d)
+- CAGR, Volatility, Sharpe, Sortino, Calmar, Ulcer Index / UPI, Omega Ratio
+- Period Return Distribution, Skewness, and sample-gated Historical VaR/CVaR (95%)
+- Max Drawdown, Recovery Duration, Underwater Drawdown series with benchmark overlays
+- Full OLS Regression & Active Risk vs. benchmarks (^GSPC, ^NDX, VT, VGK, AGG, 60/40, custom):
+  Beta, Jensen's Alpha, R², Alpha t-stat, Tracking Error, Information Ratio, Treynor,
+  Geometric Up/Down Capture, Capture Ratio, Batting Average, Excess Return
+- Tear Sheet series: Growth-of-10k, Calendar-Year & Monthly Returns, Rolling Analytics,
+  Pairwise Correlation Matrix, FX Return Attribution, and XIRR-vs-CAGR Timing Gap
+- Portfolio X-Ray: Weighted MER, yield, currency/geo/sector, HHI & Effective Holdings (N_eff),
+  single-stock concentration, and Current-Mix Holdings-Weighted Risk from cached security prices
 """
 
 from __future__ import annotations
@@ -15,10 +21,11 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import Any, Literal
 
+from ..connectors.market_data import normalize_ticker_for_yahoo
+from ..constants import RESERVED_ANALYST_SERIES_KEYS
 from ..db.enums import AccountGroup, classify_account_group
 from ..db.repository import LedgerRepository
 from ..util.currency import (
@@ -26,11 +33,55 @@ from ..util.currency import (
     SUPPORTED_DISPLAY_CURRENCIES,
     resolve_display_currency,
 )
+from ..util.dates import utc_today
 from ..util.numbers import validate_finite
+from ._analyst_metrics import (
+    _round_clean,
+    _to_date,
+    compute_alpha_beta,
+    compute_benchmark_regression,
+    compute_cagr,
+    compute_calmar,
+    compute_capture_ratios,
+    compute_concentration_metrics,
+    compute_drawdown_series,
+    compute_omega_ratio,
+    compute_percentile_linear,
+    compute_return_distribution,
+    compute_sharpe,
+    compute_sortino,
+    compute_twr,
+    compute_ulcer_metrics,
+    compute_volatility,
+    compute_xirr,
+)
 from ._fx import lookup_nearest_fx as _lookup_nearest_fx_shared
 from ._fx import lookup_prior as _lookup_prior
 from ._valuation import is_single_stock_holding
 from .net_worth import compute_net_worth_summary
+
+__all__ = [
+    "BENCHMARK_LABELS",
+    "VALID_CURRENCIES",
+    "VALID_TIMEFRAMES",
+    "analyze_portfolio_performance",
+    "compute_alpha_beta",
+    "compute_benchmark_regression",
+    "compute_cagr",
+    "compute_calmar",
+    "compute_capture_ratios",
+    "compute_concentration_metrics",
+    "compute_drawdown_series",
+    "compute_omega_ratio",
+    "compute_percentile_linear",
+    "compute_return_distribution",
+    "compute_sharpe",
+    "compute_sortino",
+    "compute_twr",
+    "compute_ulcer_metrics",
+    "compute_volatility",
+    "compute_xirr",
+]
 
 VALID_TIMEFRAMES = {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"}
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
@@ -44,277 +95,38 @@ BENCHMARK_LABELS: dict[str, str] = {
     "60/40": "60/40 Balanced (S&P 500 / AGG)",
 }
 
-
-def _to_date(val: date | str) -> date:
-    if isinstance(val, date):
-        return val
-    return date.fromisoformat(str(val)[:10])
-
-
-# ── Pure Deterministic Financial Math Functions ───────────────────────────
+MAX_MONTHLY_RETURN_ROWS = 120
+MAX_ROLLING_SERIES_POINTS = 120
+MAX_CHART_SERIES_POINTS = 400
+HOLDINGS_RISK_MIN_MONTHS = 6
+HOLDINGS_RISK_MIN_COVERAGE_PCT = 50.0
 
 
-def compute_twr(
-    subperiods: list[tuple[float, float, float]],
+def _downsample_chart_series(
+    rows: list[dict[str, Any]],
     *,
-    cf_timing: Literal["end", "start"] = "end",
-    weights: list[float] | None = None,
-) -> float | None:
-    """Compute chain-linked Time-Weighted Return (TWR) across sub-periods.
-
-    Each sub-period tuple is `(start_value, end_value, net_external_cashflow)`:
-    - `cf_timing="end"` (weight=0.0): `R_i = (V_end - CF) / V_start - 1`
-    - `cf_timing="start"` (weight=1.0): `R_i = V_end / (V_start + CF) - 1`
-    - Explicit `weights` list (Modified Dietz `w_i in [0, 1]`):
-      `R_i = (V_end - V_start - CF) / (V_start + w_i * CF)`
-    """
-    if not subperiods:
-        return None
-    if weights is not None and len(weights) != len(subperiods):
-        raise ValueError("weights length must match subperiods length")
-
-    growth = 1.0
-    valid_periods = 0
-    for idx, (v_start, v_end, cf) in enumerate(subperiods):
-        w = weights[idx] if weights is not None else (1.0 if cf_timing == "start" else 0.0)
-        denom = v_start + w * cf
-        if denom <= 0.0:
-            continue
-        r_i = (v_end - v_start - cf) / denom
-        if 1.0 + r_i <= 0.0:
-            return -1.0
-        growth *= 1.0 + r_i
-        valid_periods += 1
-
-    if valid_periods == 0:
-        return None
-    return growth - 1.0
-
-
-def compute_xirr(
-    cashflows: Sequence[tuple[date | str, float]],
-    *,
-    lower_bound: float = -0.9999,
-    upper_bound: float = 10.0,
-    tol: float = 1e-10,
-    max_iter: int = 200,
-) -> float | None:
-    """Compute annualized Money-Weighted Return (XIRR) via bracketed root finding.
-
-    Solves `sum_k CF_k / (1 + r)^((d_k - d_0)/365.0) = 0` inside `[lower_bound, upper_bound]`.
-    Cashflows follow investor sign convention: deposits/initial outlay < 0, ending value/withdrawals > 0.
-    Returns `None` if cashflows lack both positive and negative flows or do not span > 0 days.
-    """
-    if len(cashflows) < 2:
-        return None
-
-    parsed = sorted(((_to_date(d), float(cf)) for d, cf in cashflows if abs(float(cf)) > 1e-12), key=lambda x: x[0])
-    if len(parsed) < 2:
-        return None
-
-    has_pos = any(cf > 0 for _, cf in parsed)
-    has_neg = any(cf < 0 for _, cf in parsed)
-    if not (has_pos and has_neg):
-        return None
-
-    d0 = parsed[0][0]
-    total_days = (parsed[-1][0] - d0).days
-    if total_days <= 0:
-        return None
-
-    exponents = [((d - d0).days / 365.0, cf) for d, cf in parsed]
-
-    def npv(rate: float) -> float:
-        base = 1.0 + rate
-        if base <= 0.0:
-            return math.inf
-        total = 0.0
-        for t_yr, cf in exponents:
-            total += cf / (base**t_yr)
-        return total
-
-    # Scan ordered grid points to locate a bracket closest to realistic returns (near 0%)
-    grid = [
-        lower_bound, -0.99, -0.95, -0.8, -0.5, -0.25, -0.1,
-        0.0, 0.05, 0.1, 0.2, 0.4, 0.75, 1.5, 3.0, 6.0, upper_bound,
-    ]
-    grid = sorted({r for r in grid if lower_bound <= r <= upper_bound})
-
-    brackets: list[tuple[float, float, float, float]] = []
-    prev_r = grid[0]
-    prev_v = npv(prev_r)
-    if abs(prev_v) < tol:
-        return prev_r
-    for r in grid[1:]:
-        val = npv(r)
-        if abs(val) < tol:
-            return r
-        if math.isfinite(prev_v) and math.isfinite(val) and prev_v * val < 0.0:
-            brackets.append((prev_r, r, prev_v, val))
-        prev_r, prev_v = r, val
-
-    if not brackets:
-        return None
-
-    # Prefer the bracket whose midpoint is closest to 0.0
-    a, b, fa, fb = min(brackets, key=lambda br: abs(0.5 * (br[0] + br[1])))
-    scale = max(1.0, max(abs(cf) for _, cf in parsed))
-    npv_tol = tol * scale
-
-    # Illinois-modified regula falsi with safeguarded bisection fallback (immune to convex endpoint stalls)
-    last_side = 0
-    for step in range(max_iter):
-        if abs(fb) < npv_tol or abs(b - a) < tol:
-            return b if abs(fb) <= abs(fa) else a
-        # Force bisection every 4th step or when secant denominator is ill-conditioned
-        if step % 4 == 3 or abs(fb - fa) <= 1e-18:
-            s = 0.5 * (a + b)
-        else:
-            s = b - fb * (b - a) / (fb - fa)
-            lo, hi = (a, b) if a < b else (b, a)
-            if not (lo < s < hi):
-                s = 0.5 * (a + b)
-        fs = npv(s)
-        if abs(fs) < npv_tol:
-            return s
-        if fa * fs < 0.0:
-            b, fb = s, fs
-            if last_side == -1:
-                fa *= 0.5
-            last_side = -1
-        else:
-            a, fa = s, fs
-            if last_side == 1:
-                fb *= 0.5
-            last_side = 1
-
-    return a if abs(npv(a)) <= abs(npv(b)) else b
-
-
-def compute_cagr(twr: float | None, days: int) -> float | None:
-    """Compute Compound Annual Growth Rate; returns `None` when `days < 30`."""
-    if twr is None or days < 30 or (1.0 + twr) <= 0.0:
-        return None
-    return (1.0 + twr) ** (365.25 / float(days)) - 1.0
-
-
-def compute_volatility(returns: list[float], periods_per_year: float) -> float | None:
-    """Annualized sample volatility (`ddof=1`)."""
-    if len(returns) < 2 or periods_per_year <= 0.0:
-        return None
-    return statistics.stdev(returns) * math.sqrt(periods_per_year)
-
-
-def compute_sharpe(
-    returns: list[float],
-    periods_per_year: float,
-    risk_free_rate: float = 0.04,
-) -> float | None:
-    """Annualized Sharpe ratio `(mean(r) * P - r_f) / sigma_ann`."""
-    vol = compute_volatility(returns, periods_per_year)
-    if vol is None or vol <= 1e-12:
-        return None
-    ann_return = statistics.fmean(returns) * periods_per_year
-    return (ann_return - risk_free_rate) / vol
-
-
-def compute_sortino(
-    returns: list[float],
-    periods_per_year: float,
-    risk_free_rate: float = 0.04,
-) -> float | None:
-    """Annualized Sortino ratio using downside deviation below `r_f / P`."""
-    if len(returns) < 2 or periods_per_year <= 0.0:
-        return None
-    rf_period = risk_free_rate / periods_per_year
-    downside_sq = [min(r - rf_period, 0.0) ** 2 for r in returns]
-    mean_downside_sq = sum(downside_sq) / len(returns)
-    downside_ann = math.sqrt(mean_downside_sq) * math.sqrt(periods_per_year)
-    if downside_ann <= 1e-12:
-        return None
-    ann_return = statistics.fmean(returns) * periods_per_year
-    return (ann_return - risk_free_rate) / downside_ann
-
-
-def compute_drawdown_series(
-    dates: list[str],
-    wealth_values: list[float],
-) -> tuple[list[dict[str, Any]], float, dict[str, Any] | None]:
-    """Compute underwater drawdown series, Max Drawdown (<= 0), and peak/trough/recovery info."""
-    if not dates or len(dates) != len(wealth_values):
-        return [], 0.0, None
-
-    series: list[dict[str, Any]] = []
-    running_peak = -math.inf
-    running_peak_date = dates[0]
-
-    max_dd = 0.0
-    max_peak_date: str | None = None
-    max_trough_date: str | None = None
-    max_trough_idx = -1
-    max_peak_val = 0.0
-
-    for idx, (dt, val) in enumerate(zip(dates, wealth_values, strict=True)):
-        if val > running_peak:
-            running_peak = val
-            running_peak_date = dt
-        dd = ((val - running_peak) / running_peak) if running_peak > 0.0 else 0.0
-        dd = min(0.0, dd)
-        series.append({"date": dt, "drawdown_pct": round(dd * 100.0, 2)})
-        if dd < max_dd:
-            max_dd = dd
-            max_peak_date = running_peak_date
-            max_trough_date = dt
-            max_trough_idx = idx
-            max_peak_val = running_peak
-
-    detail: dict[str, Any] | None = None
-    if max_trough_idx >= 0 and max_peak_date and max_trough_date:
-        recovery_date: str | None = None
-        recovery_days: int | None = None
-        for dt, val in zip(dates[max_trough_idx + 1 :], wealth_values[max_trough_idx + 1 :], strict=True):
-            if val >= max_peak_val - 1e-9:
-                recovery_date = dt
-                recovery_days = (_to_date(dt) - _to_date(max_peak_date)).days
-                break
-        detail = {
-            "max_drawdown_pct": round(max_dd * 100.0, 2),
-            "peak_date": max_peak_date,
-            "trough_date": max_trough_date,
-            "recovery_date": recovery_date,
-            "recovery_days": recovery_days,
-        }
-
-    return series, max_dd, detail
-
-
-def compute_alpha_beta(
-    port_returns: list[float],
-    bench_returns: list[float],
-    periods_per_year: float,
-    risk_free_rate: float = 0.04,
-) -> tuple[float | None, float | None, float | None]:
-    """Compute annualized Jensen's Alpha, Beta, and Pearson correlation vs. a benchmark."""
-    n = min(len(port_returns), len(bench_returns))
-    if n < 2 or periods_per_year <= 0.0:
-        return None, None, None
-    rp = port_returns[:n]
-    rb = bench_returns[:n]
-    mean_p = statistics.fmean(rp)
-    mean_b = statistics.fmean(rb)
-
-    cov = sum((p - mean_p) * (b - mean_b) for p, b in zip(rp, rb, strict=True)) / (n - 1)
-    var_b = sum((b - mean_b) ** 2 for b in rb) / (n - 1)
-    var_p = sum((p - mean_p) ** 2 for p in rp) / (n - 1)
-
-    if var_b <= 1e-15:
-        return None, None, None
-
-    beta = cov / var_b
-    rf_p = risk_free_rate / periods_per_year
-    alpha_ann = ((mean_p - rf_p) - beta * (mean_b - rf_p)) * periods_per_year
-    corr = (cov / math.sqrt(var_p * var_b)) if var_p > 1e-15 else None
-    return alpha_ann, beta, corr
+    max_points: int = MAX_CHART_SERIES_POINTS,
+    anchor_indices: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Bound emitted chart series length while preserving start, end, and key peak/trough indices."""
+    n = len(rows)
+    if n <= max_points or max_points < 2:
+        return rows
+    anchors = {idx for idx in (anchor_indices or set()) if 0 <= idx < n}
+    anchors.add(0)
+    anchors.add(n - 1)
+    step = (n - 1) / float(max_points - 1)
+    picked = {round(i * step) for i in range(max_points)} | anchors
+    ordered = sorted(picked)
+    if len(ordered) > max_points:
+        # Drop non-anchor points evenly if anchors pushed count slightly over max_points
+        removable = [idx for idx in ordered if idx not in anchors]
+        excess = len(ordered) - max_points
+        if excess > 0 and removable:
+            drop_step = len(removable) / float(excess)
+            to_drop = {removable[int(i * drop_step)] for i in range(excess)}
+            ordered = [idx for idx in ordered if idx not in to_drop]
+    return [rows[idx] for idx in ordered]
 
 
 # ── Internal Series Alignment & Repository Integration ────────────────────
@@ -361,6 +173,65 @@ def _lookup_nearest_fx(fx_dates: list[str], fx_vals: list[float], target_date: s
     return _lookup_nearest_fx_shared(
         fx_dates, fx_vals, target_date, fallback, default_fallback=DEFAULT_FX_USD_PER_EUR
     )
+
+
+def _resample_for_statistics(
+    dates: list[str],
+    port_wealth: list[float],
+    aligned_port_returns: list[float | None],
+    *,
+    raw_periods_per_year: float,
+    raw_freq_label: str,
+) -> tuple[list[int], list[str], list[float | None], float, str, bool]:
+    """Normalize mixed daily + monthly/quarterly histories (>= 180d) to month-end intervals.
+
+    Keeps short windows (< 180d) and uniform-cadence histories untouched so annualized
+    volatility, Sharpe, Sortino, Beta, Alpha, and R² are not skewed by mixed spacing.
+    """
+    n = len(dates)
+    native_indices = list(range(n))
+    if n < 3:
+        return native_indices, list(dates), list(aligned_port_returns), raw_periods_per_year, raw_freq_label, False
+
+    total_days = (_to_date(dates[-1]) - _to_date(dates[0])).days
+    gaps = [(_to_date(dates[i]) - _to_date(dates[i - 1])).days for i in range(1, n)]
+    short_gaps = sum(1 for g in gaps if 0 < g <= 7)
+    long_gaps = sum(1 for g in gaps if g >= 20)
+
+    if total_days < 180 or short_gaps < 2 or long_gaps < 2:
+        return native_indices, list(dates), list(aligned_port_returns), raw_periods_per_year, raw_freq_label, False
+
+    # Collapse to the latest observation within each YYYY-MM calendar month
+    month_indices: list[int] = []
+    for idx, dt_s in enumerate(dates):
+        ym = dt_s[:7]
+        if month_indices and dates[month_indices[-1]][:7] == ym:
+            month_indices[-1] = idx
+        else:
+            month_indices.append(idx)
+
+    # Drop a tiny trailing partial-month stub (< 15 days) from the statistical sample when >= 2 full months remain
+    if len(month_indices) >= 4:
+        tail_gap = (_to_date(dates[month_indices[-1]]) - _to_date(dates[month_indices[-2]])).days
+        if tail_gap < 15:
+            month_indices.pop()
+
+    if len(month_indices) < 3:
+        return native_indices, list(dates), list(aligned_port_returns), raw_periods_per_year, raw_freq_label, False
+
+    stat_dates = [dates[idx] for idx in month_indices]
+    stat_returns: list[float | None] = []
+    for k in range(1, len(month_indices)):
+        prev_idx = month_indices[k - 1]
+        curr_idx = month_indices[k]
+        sub_slice = aligned_port_returns[prev_idx:curr_idx]
+        if any(r is not None for r in sub_slice) and port_wealth[prev_idx] > 0.0:
+            stat_returns.append(max(-1.0, (port_wealth[curr_idx] / port_wealth[prev_idx]) - 1.0))
+        else:
+            stat_returns.append(None)
+
+    stat_ppy, stat_freq = _infer_periods_per_year(stat_dates)
+    return month_indices, stat_dates, stat_returns, stat_ppy, stat_freq, True
 
 
 def _load_benchmark_series_on_dates(
@@ -438,7 +309,11 @@ def _load_benchmark_series_on_dates(
         )
         return composite, note
 
-    rows = repo.list_benchmark_prices(symbol)
+    rows = [
+        r
+        for r in repo.list_benchmark_prices(symbol)
+        if math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 0.0
+    ]
     if len(rows) < 2:
         return None, f"No cached historical prices for '{symbol}'. Run GLOBAL market sync first."
 
@@ -461,7 +336,7 @@ def _load_benchmark_series_on_dates(
     first_valid_idx: int | None = None
     for idx, dt in enumerate(target_dates):
         px = _lookup_prior(b_dates, b_prices, dt)
-        if px is None or px <= 0:
+        if px is None or not math.isfinite(px) or px <= 0:
             aligned.append(None)
             continue
         if b_ccy != display_currency:
@@ -491,13 +366,501 @@ def _load_benchmark_series_on_dates(
     return aligned, note
 
 
+def _ym_diff(ym_a: str, ym_b: str) -> int:
+    """Return signed month difference `ym_b - ym_a` for `YYYY-MM` strings."""
+    ya, ma = int(ym_a[:4]), int(ym_a[5:7])
+    yb, mb = int(ym_b[:4]), int(ym_b[5:7])
+    return (yb - ya) * 12 + (mb - ma)
+
+
+def _build_calendar_and_monthly_returns(
+    dates: list[str],
+    port_wealth: list[float],
+    aligned_port_returns: list[float | None],
+    benchmark_aligned_vals: dict[str, list[float | None]],
+    *,
+    stats_frequency: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build Calendar-Year comparison rows and (for monthly+ series) Monthly Heatmap cells."""
+    if len(dates) < 2:
+        return [], []
+
+    # 1. Calendar-year returns (chained from prior year's final observation when present)
+    year_bounds: dict[int, tuple[int, int]] = {}
+    for idx, dt_s in enumerate(dates):
+        yr = int(dt_s[:4])
+        if yr not in year_bounds:
+            year_bounds[yr] = (idx, idx)
+        else:
+            year_bounds[yr] = (year_bounds[yr][0], idx)
+
+    last_dt = _to_date(dates[-1])
+    calendar_rows: list[dict[str, Any]] = []
+    sorted_years = sorted(year_bounds.keys())
+    for yr in sorted_years:
+        first_idx, end_idx = year_bounds[yr]
+        prev_year_bounds = year_bounds.get(yr - 1)
+        if prev_year_bounds is not None:
+            anchor_idx = prev_year_bounds[1]
+            is_partial = False
+        else:
+            anchor_idx = first_idx
+            start_dt = _to_date(dates[anchor_idx])
+            is_partial = start_dt > date(yr, 1, 15)
+
+        if anchor_idx >= end_idx:
+            continue
+
+        is_ytd = (not is_partial) and yr == last_dt.year and last_dt < date(yr, 12, 28)
+        sub_slice = aligned_port_returns[anchor_idx:end_idx]
+        if any(r is not None for r in sub_slice) and port_wealth[anchor_idx] > 0.0:
+            port_ret_pct: float | None = _round_clean(
+                ((port_wealth[end_idx] / port_wealth[anchor_idx]) - 1.0) * 100.0, 2
+            )
+        else:
+            port_ret_pct = None
+
+        bm_map: dict[str, float | None] = {}
+        for sym, b_vals in benchmark_aligned_vals.items():
+            v0 = b_vals[anchor_idx]
+            v1 = b_vals[end_idx]
+            if v0 is not None and v1 is not None and v0 > 0.0:
+                bm_map[sym] = _round_clean(((v1 / v0) - 1.0) * 100.0, 2)
+            else:
+                bm_map[sym] = None
+
+        calendar_rows.append(
+            {
+                "year": yr,
+                "is_partial": is_partial,
+                "is_ytd": is_ytd,
+                "portfolio_pct": port_ret_pct,
+                "benchmarks": bm_map,
+            }
+        )
+
+    # 2. Monthly returns grid (only meaningful when snapshot resolution is monthly or finer)
+    monthly_rows: list[dict[str, Any]] = []
+    if stats_frequency in {"monthly", "weekly", "daily"}:
+        month_last_idx: list[tuple[str, int]] = []
+        for idx, dt_s in enumerate(dates):
+            ym = dt_s[:7]
+            if month_last_idx and month_last_idx[-1][0] == ym:
+                month_last_idx[-1] = (ym, idx)
+            else:
+                month_last_idx.append((ym, idx))
+
+        for k in range(1, len(month_last_idx)):
+            prev_ym, prev_idx = month_last_idx[k - 1]
+            curr_ym, curr_idx = month_last_idx[k]
+            if _ym_diff(prev_ym, curr_ym) != 1:
+                continue
+            sub_slice = aligned_port_returns[prev_idx:curr_idx]
+            if any(r is not None for r in sub_slice) and port_wealth[prev_idx] > 0.0:
+                ret_pct = _round_clean(((port_wealth[curr_idx] / port_wealth[prev_idx]) - 1.0) * 100.0, 2)
+                monthly_rows.append(
+                    {
+                        "year": int(curr_ym[:4]),
+                        "month": int(curr_ym[5:7]),
+                        "return_pct": ret_pct,
+                    }
+                )
+        if len(monthly_rows) > MAX_MONTHLY_RETURN_ROWS:
+            monthly_rows = monthly_rows[-MAX_MONTHLY_RETURN_ROWS:]
+
+    return calendar_rows, monthly_rows
+
+
+def _build_rolling_series(
+    stat_dates: list[str],
+    stat_aligned_returns: list[float | None],
+    primary_bench_returns: dict[str, float] | None,
+    *,
+    stat_periods_per_year: float,
+    stats_frequency: str,
+    risk_free_rate: float,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Compute rolling Volatility, Sharpe, Beta, Alpha, and R² over an adaptive cadence window."""
+    valid_entries: list[tuple[str, float, float | None]] = []
+    for dt_s, r_p in zip(stat_dates[1:], stat_aligned_returns, strict=True):
+        if r_p is None:
+            continue
+        r_b = primary_bench_returns.get(dt_s) if primary_bench_returns is not None else None
+        valid_entries.append((dt_s, r_p, r_b))
+
+    n = len(valid_entries)
+    if stats_frequency == "monthly":
+        roll_w, label = 12, "12M"
+    elif stats_frequency == "quarterly":
+        roll_w, label = 4, "4Q (1Y)"
+    elif stats_frequency == "weekly":
+        roll_w, label = 26, "26W"
+    elif stats_frequency == "daily":
+        roll_w, label = (252, "252D (1Y)") if n >= 300 else (63, "63D (3M)")
+    else:
+        return [], None
+
+    if n < roll_w + 2:
+        return [], label
+
+    rows: list[dict[str, Any]] = []
+    for end_i in range(roll_w, n + 1):
+        window = valid_entries[end_i - roll_w : end_i]
+        win_p = [e[1] for e in window]
+        vol = compute_volatility(win_p, stat_periods_per_year)
+        sharpe = compute_sharpe(win_p, stat_periods_per_year, risk_free_rate=risk_free_rate)
+
+        beta_val: float | None = None
+        alpha_pct: float | None = None
+        r2_pct: float | None = None
+        if all(e[2] is not None for e in window):
+            win_b = [float(e[2]) for e in window if e[2] is not None]
+            reg = compute_benchmark_regression(win_p, win_b, stat_periods_per_year, risk_free_rate=risk_free_rate)
+            beta_val = _round_clean(reg["beta"], 2) if reg["beta"] is not None else None
+            alpha_pct = _round_clean(reg["alpha_ann"] * 100.0, 2) if reg["alpha_ann"] is not None else None
+            r2_pct = _round_clean(reg["r_squared"] * 100.0, 1) if reg["r_squared"] is not None else None
+
+        rows.append(
+            {
+                "date": window[-1][0],
+                "volatility_pct": _round_clean(vol * 100.0, 2) if vol is not None else None,
+                "sharpe_ratio": _round_clean(sharpe, 2) if sharpe is not None else None,
+                "beta": beta_val,
+                "alpha_ann_pct": alpha_pct,
+                "r_squared_pct": r2_pct,
+            }
+        )
+
+    if len(rows) > MAX_ROLLING_SERIES_POINTS:
+        step = (len(rows) - 1) / float(MAX_ROLLING_SERIES_POINTS - 1)
+        picked_indices = sorted({round(i * step) for i in range(MAX_ROLLING_SERIES_POINTS)})
+        rows = [rows[idx] for idx in picked_indices]
+
+    return rows, label
+
+
+def _build_fx_lookup_maps(repo: LedgerRepository) -> tuple[dict[str, tuple[list[str], list[float]]], dict[str, float]]:
+    """Preload all historical FX curves to USD once for batch security-price conversion.
+
+    Deduplicates per `(ccy, as_of_date)` giving direct `(ccy, USD)` rows precedence over
+    inverted `(USD, ccy)` rows, matching `LedgerRepository.list_fx_rates_to_usd()`.
+    """
+    direct_by_ccy: dict[str, dict[str, float]] = {}
+    inverse_by_ccy: dict[str, dict[str, float]] = {}
+    for row in repo.list_all_fx_rates():
+        base = str(row["base_currency"]).upper()
+        quote = str(row["quote_currency"]).upper()
+        if base == "USD" and quote == "USD":
+            continue
+        rate = float(row["rate"])
+        if not math.isfinite(rate) or rate <= 1e-9:
+            continue
+        dt_s = str(row["as_of_date"])[:10]
+        if quote == "USD":
+            direct_by_ccy.setdefault(base, {})[dt_s] = rate
+        elif base == "USD":
+            inverse_by_ccy.setdefault(quote, {})[dt_s] = 1.0 / rate
+
+    series_map: dict[str, tuple[list[str], list[float]]] = {}
+    latest_map: dict[str, float] = {"USD": 1.0}
+    for ccy in set(direct_by_ccy) | set(inverse_by_ccy):
+        merged = dict(inverse_by_ccy.get(ccy, {}))
+        merged.update(direct_by_ccy.get(ccy, {}))
+        pts = sorted(merged.items(), key=lambda x: x[0])
+        if pts:
+            series_map[ccy] = ([p[0] for p in pts], [p[1] for p in pts])
+            latest_map[ccy] = pts[-1][1]
+    return series_map, latest_map
+
+
+def _compute_holdings_risk(
+    repo: LedgerRepository,
+    aggregated: dict[str, dict[str, Any]],
+    *,
+    total_usd: float,
+    display_currency: str,
+    fx_dates: list[str],
+    fx_vals: list[float],
+    disp_fx_latest: float,
+    risk_bench_symbol: str,
+    risk_bench_label: str,
+    custom_benchmark: dict[str, float] | None,
+    risk_free_rate: float,
+    as_of_date: str | None,
+) -> tuple[dict[str, Any], dict[str, dict[str, float | None]]]:
+    """Compute Current-Mix Holdings-Weighted Risk & per-holding Beta/Vol/R² from cached prices."""
+    empty_risk: dict[str, Any] = {
+        "available": False,
+        "benchmark_symbol": risk_bench_symbol,
+        "benchmark_label": risk_bench_label,
+        "coverage_pct": 0.0,
+        "covered_holdings_count": 0,
+        "total_holdings_count": len(aggregated),
+        "observations": 0,
+        "lookback_start": None,
+        "lookback_end": None,
+        "volatility_pct": None,
+        "weighted_avg_holding_vol_pct": None,
+        "diversification_benefit_pct": None,
+        "beta": None,
+        "r_squared_pct": None,
+        "correlation": None,
+        "note": (
+            "Cached security price history covers fewer than 50% of investable holdings. "
+            "Run Rebuild History or a GLOBAL market sync to enable current-mix holdings risk."
+        ),
+    }
+    if not aggregated or total_usd <= 1e-9:
+        return empty_risk, {}
+
+    ref_dt = _to_date(as_of_date) if as_of_date else utc_today()
+    lookback_start = (ref_dt - timedelta(days=366 * 3 + 45)).isoformat()
+
+    # Single batch read of cached security_prices (zero N+1 queries, zero network)
+    sec_rows = repo.list_security_prices(start_date=lookback_start)
+    prices_by_sym: dict[str, list[tuple[str, float, str]]] = {}
+    for row in sec_rows:
+        sym = str(row["symbol"]).strip().upper()
+        adj = row.get("adj_close")
+        px = float(adj) if (adj is not None and math.isfinite(float(adj)) and float(adj) > 1e-9) else float(row["close_price"])
+        if not math.isfinite(px) or px <= 1e-9:
+            continue
+        prices_by_sym.setdefault(sym, []).append(
+            (str(row["as_of_date"])[:10], px, str(row.get("currency") or "USD").upper())
+        )
+
+    fx_series_map, fx_latest_map = _build_fx_lookup_maps(repo)
+
+    def _convert_price_to_display(px: float, px_ccy: str, dt_s: str) -> float:
+        if px_ccy == display_currency:
+            return px
+        if px_ccy == "USD":
+            disp_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, disp_fx_latest)
+            return px / disp_fx
+        src_pair = fx_series_map.get(px_ccy)
+        src_fx = (
+            _lookup_nearest_fx(src_pair[0], src_pair[1], dt_s, fx_latest_map.get(px_ccy, 1.0))
+            if src_pair is not None
+            else fx_latest_map.get(px_ccy, 1.0)
+        )
+        usd_px = px * src_fx
+        if display_currency == "USD":
+            return usd_px
+        disp_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, disp_fx_latest)
+        return usd_px / disp_fx
+
+    def _distinct_months(series: list[tuple[str, float, str]] | None) -> int:
+        if not series:
+            return 0
+        return len({p[0][:7] for p in series})
+
+    # Extract month-end returns per holding
+    holding_monthly_rets: dict[str, dict[str, float]] = {}
+    holding_month_dates: dict[str, str] = {}
+    for ticker in aggregated:
+        raw_upper = ticker.strip().upper()
+        yahoo_sym = (normalize_ticker_for_yahoo(raw_upper) or raw_upper).upper()
+        raw_pts = prices_by_sym.get(raw_upper)
+        yahoo_pts = prices_by_sym.get(yahoo_sym) if yahoo_sym != raw_upper else None
+        pts = yahoo_pts if _distinct_months(yahoo_pts) > _distinct_months(raw_pts) else raw_pts
+        if _distinct_months(pts) < HOLDINGS_RISK_MIN_MONTHS + 1:
+            # Fallback to cached benchmark_prices for directly held ETFs (e.g., VT, VGK, AGG) when security_prices lacks monthly depth
+            bm_candidates = [repo.list_benchmark_prices(raw_upper, start_date=lookback_start)]
+            if yahoo_sym != raw_upper:
+                bm_candidates.append(repo.list_benchmark_prices(yahoo_sym, start_date=lookback_start))
+            for bm_fallback in bm_candidates:
+                if not bm_fallback:
+                    continue
+                bm_pts = [
+                    (str(r["as_of_date"])[:10], float(r["adj_close"]), str(r.get("currency") or "USD").upper())
+                    for r in bm_fallback
+                    if math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 1e-9
+                ]
+                if _distinct_months(bm_pts) > _distinct_months(pts):
+                    pts = bm_pts
+        if not pts or len(pts) < 2:
+            continue
+
+        # Collapse to month-end prices in display currency
+        month_end: dict[str, tuple[str, float]] = {}
+        for dt_s, px, px_ccy in pts:
+            ym = dt_s[:7]
+            prev = month_end.get(ym)
+            if prev is None or dt_s >= prev[0]:
+                month_end[ym] = (dt_s, _convert_price_to_display(px, px_ccy, dt_s))
+
+        sorted_yms = sorted(month_end.keys())
+        rets: dict[str, float] = {}
+        for k in range(1, len(sorted_yms)):
+            prev_ym = sorted_yms[k - 1]
+            curr_ym = sorted_yms[k]
+            if _ym_diff(prev_ym, curr_ym) != 1:
+                continue
+            p0 = month_end[prev_ym][1]
+            p1 = month_end[curr_ym][1]
+            if p0 > 1e-9 and p1 > 1e-9:
+                rets[curr_ym] = (p1 / p0) - 1.0
+                if curr_ym not in holding_month_dates or month_end[curr_ym][0] > holding_month_dates[curr_ym]:
+                    holding_month_dates[curr_ym] = month_end[curr_ym][0]
+            if prev_ym not in holding_month_dates or month_end[prev_ym][0] > holding_month_dates[prev_ym]:
+                holding_month_dates[prev_ym] = month_end[prev_ym][0]
+
+        if len(rets) >= HOLDINGS_RISK_MIN_MONTHS:
+            holding_monthly_rets[ticker] = rets
+
+    # Build aligned benchmark monthly return map across all observed holding months
+    bench_monthly_rets: dict[str, float] = {}
+    if holding_month_dates:
+        all_yms = sorted(holding_month_dates.keys())
+        bm_target_dates = [holding_month_dates[ym] for ym in all_yms]
+        bm_vals, _ = _load_benchmark_series_on_dates(
+            repo,
+            risk_bench_symbol,
+            bm_target_dates,
+            display_currency=display_currency,
+            fx_dates=fx_dates,
+            fx_vals=fx_vals,
+            fallback_fx=disp_fx_latest,
+            custom_weights=custom_benchmark if risk_bench_symbol == "CUSTOM" else None,
+        )
+        if bm_vals is not None:
+            for k in range(1, len(all_yms)):
+                if _ym_diff(all_yms[k - 1], all_yms[k]) != 1:
+                    continue
+                v0 = bm_vals[k - 1]
+                v1 = bm_vals[k]
+                if v0 is not None and v1 is not None and v0 > 1e-9 and v1 > 1e-9:
+                    bench_monthly_rets[all_yms[k]] = (v1 / v0) - 1.0
+
+    # Per-holding trailing volatility, beta, and R²
+    per_holding_stats: dict[str, dict[str, float | None]] = {}
+    for ticker, rets in holding_monthly_rets.items():
+        ordered_yms = sorted(rets.keys())
+        h_series = [rets[ym] for ym in ordered_yms]
+        h_vol = compute_volatility(h_series, 12.0)
+
+        h_beta: float | None = None
+        h_r2_pct: float | None = None
+        common_bm_yms = [ym for ym in ordered_yms if ym in bench_monthly_rets]
+        if len(common_bm_yms) >= HOLDINGS_RISK_MIN_MONTHS:
+            reg = compute_benchmark_regression(
+                [rets[ym] for ym in common_bm_yms],
+                [bench_monthly_rets[ym] for ym in common_bm_yms],
+                12.0,
+                risk_free_rate=risk_free_rate,
+            )
+            h_beta = _round_clean(reg["beta"], 2) if reg["beta"] is not None else None
+            h_r2_pct = _round_clean(reg["r_squared"] * 100.0, 1) if reg["r_squared"] is not None else None
+
+        per_holding_stats[ticker] = {
+            "trailing_volatility_pct": _round_clean(h_vol * 100.0, 2) if h_vol is not None else None,
+            "trailing_beta": h_beta,
+            "trailing_r_squared_pct": h_r2_pct,
+        }
+
+    # Greedy weight-descending intersection so a tiny newly-listed position never collapses history
+    candidates = sorted(
+        holding_monthly_rets.keys(),
+        key=lambda t: aggregated[t]["value_usd"],
+        reverse=True,
+    )
+    selected_tickers: list[str] = []
+    common_yms_set: set[str] | None = None
+    for ticker in candidates:
+        t_yms = set(holding_monthly_rets[ticker].keys())
+        if common_yms_set is None:
+            common_yms_set = t_yms
+            selected_tickers.append(ticker)
+        else:
+            inter = common_yms_set & t_yms
+            if len(inter) >= HOLDINGS_RISK_MIN_MONTHS:
+                common_yms_set = inter
+                selected_tickers.append(ticker)
+
+    covered_usd = sum(aggregated[t]["value_usd"] for t in selected_tickers)
+    coverage_pct = (covered_usd / total_usd) * 100.0 if total_usd > 0 else 0.0
+    common_yms = sorted(common_yms_set) if common_yms_set else []
+
+    if coverage_pct < HOLDINGS_RISK_MIN_COVERAGE_PCT or len(common_yms) < HOLDINGS_RISK_MIN_MONTHS or covered_usd <= 1e-9:
+        empty_risk["coverage_pct"] = round(coverage_pct, 1)
+        empty_risk["covered_holdings_count"] = len(selected_tickers)
+        empty_risk["observations"] = len(common_yms)
+        return empty_risk, per_holding_stats
+
+    norm_weights = {t: aggregated[t]["value_usd"] / covered_usd for t in selected_tickers}
+    mix_returns = [
+        sum(norm_weights[t] * holding_monthly_rets[t][ym] for t in selected_tickers)
+        for ym in common_yms
+    ]
+    mix_vol = compute_volatility(mix_returns, 12.0)
+
+    weighted_avg_vol = 0.0
+    vol_weight_sum = 0.0
+    for t in selected_tickers:
+        t_vol = compute_volatility([holding_monthly_rets[t][ym] for ym in common_yms], 12.0)
+        if t_vol is not None:
+            weighted_avg_vol += norm_weights[t] * t_vol
+            vol_weight_sum += norm_weights[t]
+    weighted_avg_vol_val = (weighted_avg_vol / vol_weight_sum) if vol_weight_sum > 1e-9 else None
+    div_benefit = (
+        max(0.0, weighted_avg_vol_val - mix_vol)
+        if (weighted_avg_vol_val is not None and mix_vol is not None)
+        else None
+    )
+
+    mix_beta: float | None = None
+    mix_r2_pct: float | None = None
+    mix_corr: float | None = None
+    bm_common = [ym for ym in common_yms if ym in bench_monthly_rets]
+    if len(bm_common) >= HOLDINGS_RISK_MIN_MONTHS:
+        ym_to_mix = dict(zip(common_yms, mix_returns, strict=True))
+        mix_reg = compute_benchmark_regression(
+            [ym_to_mix[ym] for ym in bm_common],
+            [bench_monthly_rets[ym] for ym in bm_common],
+            12.0,
+            risk_free_rate=risk_free_rate,
+        )
+        mix_beta = _round_clean(mix_reg["beta"], 2) if mix_reg["beta"] is not None else None
+        mix_r2_pct = _round_clean(mix_reg["r_squared"] * 100.0, 1) if mix_reg["r_squared"] is not None else None
+        mix_corr = _round_clean(mix_reg["correlation"], 3) if mix_reg["correlation"] is not None else None
+
+    holdings_risk: dict[str, Any] = {
+        "available": True,
+        "benchmark_symbol": risk_bench_symbol,
+        "benchmark_label": risk_bench_label,
+        "coverage_pct": _round_clean(coverage_pct, 1),
+        "covered_holdings_count": len(selected_tickers),
+        "total_holdings_count": len(aggregated),
+        "observations": len(common_yms),
+        "lookback_start": holding_month_dates.get(common_yms[0], common_yms[0]),
+        "lookback_end": holding_month_dates.get(common_yms[-1], common_yms[-1]),
+        "volatility_pct": _round_clean(mix_vol * 100.0, 2) if mix_vol is not None else None,
+        "weighted_avg_holding_vol_pct": _round_clean(weighted_avg_vol_val * 100.0, 2) if weighted_avg_vol_val is not None else None,
+        "diversification_benefit_pct": _round_clean(div_benefit * 100.0, 2) if div_benefit is not None else None,
+        "beta": mix_beta,
+        "r_squared_pct": mix_r2_pct,
+        "correlation": mix_corr,
+        "note": None,
+    }
+    return holdings_risk, per_holding_stats
+
+
 def _compute_portfolio_xray(
     repo: LedgerRepository,
     *,
     fx_usd_per_eur: float,
     single_stock_limit_pct: float = 10.0,
+    display_currency: str = "USD",
+    fx_dates: list[str] | None = None,
+    fx_vals: list[float] | None = None,
+    disp_fx_latest: float = 1.0,
+    risk_bench_symbol: str = "^GSPC",
+    risk_bench_label: str = "S&P 500",
+    custom_benchmark: dict[str, float] | None = None,
+    risk_free_rate: float = 0.04,
+    as_of_date: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Compute weighted MER, yield, currency/geo/sector breakdown, concentration & top holdings."""
+    """Compute weighted MER, yield, currency/geo/sector breakdown, concentration & holdings risk."""
     holdings = repo.list_latest_holdings(primary_only=True)
     fx_warnings: set[str] = set()
 
@@ -586,6 +949,22 @@ def _compute_portfolio_xray(
     yield_coverage_pct = (yield_covered_usd / total_usd * 100.0) if total_usd > 0 else 0.0
     est_annual_div_usd = yield_num / 100.0
 
+    concentration = compute_concentration_metrics([item["value_usd"] for item in aggregated.values()])
+    holdings_risk, per_holding_stats = _compute_holdings_risk(
+        repo,
+        aggregated,
+        total_usd=total_usd,
+        display_currency=display_currency,
+        fx_dates=fx_dates or [],
+        fx_vals=fx_vals or [],
+        disp_fx_latest=disp_fx_latest,
+        risk_bench_symbol=risk_bench_symbol,
+        risk_bench_label=risk_bench_label,
+        custom_benchmark=custom_benchmark,
+        risk_free_rate=risk_free_rate,
+        as_of_date=as_of_date,
+    )
+
     def _to_breakdown(mapping: dict[str, float]) -> list[dict[str, Any]]:
         return [
             {
@@ -603,6 +982,7 @@ def _compute_portfolio_xray(
         basis = item["cost_basis_usd"]
         unrl_usd = (item["value_usd"] - basis) if (basis > 0 and not item["has_missing_basis"]) else None
         unrl_pct = ((unrl_usd / basis) * 100.0) if (unrl_usd is not None and basis > 0) else None
+        h_stats = per_holding_stats.get(item["ticker"], {})
         top_holdings.append(
             {
                 "ticker": item["ticker"],
@@ -612,12 +992,15 @@ def _compute_portfolio_xray(
                 "quantity": round(item["quantity"], 4),
                 "value_usd": round(item["value_usd"], 2),
                 "weight_pct": round(w_pct, 2),
-                "unrealized_gain_usd": round(unrl_usd, 2) if unrl_usd is not None else None,
-                "unrealized_gain_pct": round(unrl_pct, 2) if unrl_pct is not None else None,
+                "unrealized_gain_usd": _round_clean(unrl_usd, 2) if unrl_usd is not None else None,
+                "unrealized_gain_pct": _round_clean(unrl_pct, 2) if unrl_pct is not None else None,
                 "expense_ratio_bps": item["expense_ratio_bps"],
                 "dividend_yield_pct": item["dividend_yield_pct"],
                 "geography": item["geography"],
                 "sector": item["sector"],
+                "trailing_beta": h_stats.get("trailing_beta"),
+                "trailing_volatility_pct": h_stats.get("trailing_volatility_pct"),
+                "trailing_r_squared_pct": h_stats.get("trailing_r_squared_pct"),
             }
         )
 
@@ -643,6 +1026,8 @@ def _compute_portfolio_xray(
         "weighted_dividend_yield_pct": round(weighted_yield_pct, 2),
         "yield_coverage_pct": round(yield_coverage_pct, 1),
         "estimated_annual_dividends_usd": round(est_annual_div_usd, 2),
+        "concentration": concentration,
+        "holdings_risk": holdings_risk,
         "currency_breakdown": _to_breakdown(by_currency),
         "geography_breakdown": _to_breakdown(by_geography),
         "sector_breakdown": _to_breakdown(by_sector),
@@ -661,15 +1046,22 @@ def analyze_portfolio_performance(
     currency: str = "USD",
     risk_free_rate: float = 0.04,
     custom_benchmark: dict[str, float] | None = None,
+    primary_benchmark: str | None = None,
 ) -> dict[str, Any]:
-    """Compute portfolio TWR, XIRR, risk/return metrics, benchmark comparisons, and X-Ray."""
+    """Compute portfolio TWR, XIRR, risk/return metrics, benchmark comparisons, Tear Sheet, and X-Ray."""
     tf = timeframe.upper()
     if tf not in VALID_TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Expected one of {sorted(VALID_TIMEFRAMES)}.")
     risk_free_rate = validate_finite("risk_free_rate", risk_free_rate, min_val=-0.5, max_val=1.0)
     if custom_benchmark is not None:
         for bm_k, bm_w in custom_benchmark.items():
+            if str(bm_k).strip().lower() in RESERVED_ANALYST_SERIES_KEYS:
+                raise ValueError(f"custom_benchmark symbol '{bm_k}' collides with a reserved series key.")
             validate_finite(f"custom_benchmark[{bm_k!r}]", bm_w)
+
+    clean_primary = primary_benchmark.strip() if isinstance(primary_benchmark, str) and primary_benchmark.strip() else None
+    if clean_primary and clean_primary.lower() in RESERVED_ANALYST_SERIES_KEYS:
+        raise ValueError(f"primary_benchmark symbol '{clean_primary}' collides with a reserved series key.")
 
     display_ccy = resolve_display_currency(currency)
     fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
@@ -684,6 +1076,9 @@ def analyze_portfolio_performance(
     eur_fx_vals = [float(r["rate"]) for r in eur_fx_rows]
 
     req_benchmarks = list(dict.fromkeys(benchmarks if benchmarks is not None else ["^GSPC", "^NDX"]))
+    for sym in req_benchmarks:
+        if str(sym).strip().lower() in RESERVED_ANALYST_SERIES_KEYS:
+            raise ValueError(f"Benchmark symbol '{sym}' collides with a reserved series key.")
     if custom_benchmark and "CUSTOM" not in req_benchmarks:
         req_benchmarks.append("CUSTOM")
 
@@ -696,14 +1091,34 @@ def analyze_portfolio_performance(
     ]
 
     warnings: list[str] = list(nw.get("fx_warnings") or [])
-    xray, xray_fx_warns = _compute_portfolio_xray(repo, fx_usd_per_eur=fx_rate)
-    for w in xray_fx_warns:
-        if w not in warnings:
-            warnings.append(w)
-
     available_benchmarks = sorted(set(repo.list_available_benchmarks()) | {"60/40"})
 
+    # Provisional primary benchmark symbol for X-Ray holdings risk before snapshot alignment
+    provisional_primary = clean_primary if (clean_primary and clean_primary in req_benchmarks) else (
+        req_benchmarks[0] if req_benchmarks else "^GSPC"
+    )
+    provisional_primary_label = BENCHMARK_LABELS.get(
+        provisional_primary,
+        "Custom Blend" if provisional_primary == "CUSTOM" else provisional_primary,
+    )
+
     if len(raw_snaps) < 2:
+        xray, xray_fx_warns = _compute_portfolio_xray(
+            repo,
+            fx_usd_per_eur=fx_rate,
+            display_currency=display_ccy,
+            fx_dates=fx_dates,
+            fx_vals=fx_vals,
+            disp_fx_latest=disp_fx_latest,
+            risk_bench_symbol=provisional_primary,
+            risk_bench_label=provisional_primary_label,
+            custom_benchmark=custom_benchmark,
+            risk_free_rate=risk_free_rate,
+            as_of_date=raw_snaps[-1]["as_of_date"] if raw_snaps else nw.get("as_of_date"),
+        )
+        for w in xray_fx_warns:
+            if w not in warnings:
+                warnings.append(w)
         warnings.append(
             "Fewer than 2 historical broker snapshots exist in the local ledger; "
             "performance ratios require at least 2 dated valuation points."
@@ -718,22 +1133,39 @@ def analyze_portfolio_performance(
             "end_date": raw_snaps[-1]["as_of_date"] if raw_snaps else None,
             "data_points": len(raw_snaps),
             "series_frequency": "insufficient",
-            "risk_free_rate_pct": round(risk_free_rate * 100.0, 2),
+            "stats_frequency": "insufficient",
+            "stats_observations": 0,
+            "resampled_for_stats": False,
+            "primary_benchmark": None,
+            "risk_free_rate_pct": _round_clean(risk_free_rate * 100.0, 2),
             "metrics": {
                 "twr_pct": None,
                 "xirr_pct": None,
                 "cagr_pct": None,
+                "timing_gap_pct": None,
                 "volatility_pct": None,
                 "sharpe_ratio": None,
                 "sortino_ratio": None,
+                "calmar_ratio": None,
+                "ulcer_index_pct": None,
+                "ulcer_performance_index": None,
+                "omega_ratio": None,
                 "max_drawdown_pct": None,
                 "drawdown_detail": None,
+                "return_distribution": compute_return_distribution([]),
             },
+            "fx_attribution": None,
             "benchmarks": [],
             "available_benchmarks": available_benchmarks,
             "growth_series": [],
             "underwater_series": [],
+            "calendar_returns": [],
+            "monthly_returns": [],
+            "rolling_window_label": None,
+            "rolling_benchmark": None,
+            "rolling_series": [],
             "correlation_matrix": {},
+            "correlation_labels": {},
             "xray": xray,
             "warnings": warnings,
             "advisory_disclaimer": (
@@ -786,6 +1218,7 @@ def analyze_portfolio_performance(
     acct_maps_by_idx: list[dict[str, float] | None] = []
     snap_fx_by_idx: list[float] = []
     port_values: list[float] = []
+    port_values_usd: list[float] = []
     for s in window_snaps:
         dt_s = str(s["as_of_date"])
         v_usd = float(s.get("brokers_usd") or 0.0) + float(s.get("retirement_usd") or 0.0)
@@ -801,6 +1234,7 @@ def analyze_portfolio_performance(
                 s_fx = _lookup_nearest_fx(fx_dates, fx_vals, dt_s, disp_fx_latest)
         snap_fx_by_idx.append(s_fx)
         port_values.append(v_usd / s_fx)
+        port_values_usd.append(v_usd)
 
         acct_map: dict[str, float] | None = None
         db_row = raw_db_snaps_by_date.get(dt_s)
@@ -841,46 +1275,58 @@ def analyze_portfolio_performance(
         else []
     )
 
-    # Convert external cashflows into display_currency (+ = contribution into portfolio, - = withdrawal)
-    # Use native local amount when transaction currency already matches display_currency, else historical FX!
-    dated_cfs: list[tuple[date, float, str]] = []
+    # Convert external cashflows into both display_currency and USD (+ = contribution, - = withdrawal)
+    dated_cfs: list[tuple[date, float, float, str]] = []
     for tx in ext_txs:
         tx_dt = _to_date(tx["booking_date"])
         if tx_dt <= _to_date(dates[0]) or tx_dt > _to_date(dates[-1]):
             continue
         tx_ccy = str(tx.get("currency") or "USD").upper()
         amt_local = float(tx["amount_local"])
+
+        # USD equivalent for FX attribution chain
+        if tx_ccy == "USD":
+            amt_usd_val = amt_local
+        elif tx.get("amount_usd") is not None:
+            amt_usd_val = float(tx["amount_usd"])
+        elif tx_ccy == "EUR":
+            tx_fx = _lookup_nearest_fx(eur_fx_dates, eur_fx_vals, tx["booking_date"], fx_rate)
+            amt_usd_val = amt_local * tx_fx
+        else:
+            amt_usd_val, _ = repo.convert_to_usd(amt_local, tx_ccy)
+
+        # Display currency equivalent
         if tx_ccy == display_ccy:
             amt_val = amt_local
-        elif tx_ccy == "EUR" and display_ccy == "USD":
-            tx_fx = _lookup_nearest_fx(eur_fx_dates, eur_fx_vals, tx["booking_date"], fx_rate)
-            amt_val = float(tx["amount_usd"]) if tx.get("amount_usd") is not None else (amt_local * tx_fx)
+        elif display_ccy == "USD":
+            amt_val = amt_usd_val
         elif tx_ccy == "USD" and display_ccy == "EUR":
             tx_fx = _lookup_nearest_fx(eur_fx_dates, eur_fx_vals, tx["booking_date"], fx_rate)
             amt_val = float(tx["amount_eur"]) if tx.get("amount_eur") is not None else (amt_local / tx_fx)
         else:
-            amt_usd = tx.get("amount_usd")
-            if amt_usd is None:
-                amt_usd, _ = repo.convert_to_usd(amt_local, tx_ccy)
-            if display_ccy == "USD":
-                amt_val = float(amt_usd)
-            else:
-                tx_disp_fx = _lookup_nearest_fx(fx_dates, fx_vals, tx["booking_date"], disp_fx_latest)
-                amt_val = float(amt_usd) / tx_disp_fx
+            tx_disp_fx = _lookup_nearest_fx(fx_dates, fx_vals, tx["booking_date"], disp_fx_latest)
+            amt_val = amt_usd_val / tx_disp_fx
 
-        if tx["tx_type"] == "withdrawal" and amt_val > 0:
-            amt_val = -amt_val
-        elif tx["tx_type"] == "deposit" and amt_val < 0:
-            amt_val = abs(amt_val)
-        dated_cfs.append((tx_dt, amt_val, str(tx["account_id"])))
+        if tx["tx_type"] == "withdrawal":
+            if amt_val > 0:
+                amt_val = -amt_val
+            if amt_usd_val > 0:
+                amt_usd_val = -amt_usd_val
+        elif tx["tx_type"] == "deposit":
+            if amt_val < 0:
+                amt_val = abs(amt_val)
+            if amt_usd_val < 0:
+                amt_usd_val = abs(amt_usd_val)
+        dated_cfs.append((tx_dt, amt_val, amt_usd_val, str(tx["account_id"])))
 
-    # 4. Build Modified Dietz sub-period returns & consistent TWR wealth index (single source of truth)
+    # 4. Build Modified Dietz sub-period returns & consistent TWR wealth index (display + USD)
     aligned_port_returns: list[float | None] = []
     port_wealth: list[float] = [10000.0]
     twr_growth = 1.0
+    twr_growth_usd = 1.0
     valid_return_periods = 0
+    valid_usd_periods = 0
     used_same_store = False
-    # Contributions (+) and withdrawals (-) as the investor sees them, including accounts entering/leaving coverage
     investor_cfs: list[tuple[date, float]] = []
 
     for i in range(1, len(dates)):
@@ -899,7 +1345,6 @@ def analyze_portfolio_performance(
             investor_cfs.append((d_curr, entered_usd / snap_fx_by_idx[i]))
             investor_cfs.append((d_prev, -(left_usd / snap_fx_by_idx[i - 1])))
             if not shared:
-                # Zero overlapping broker accounts across this coverage transition -> skip sub-period cleanly
                 aligned_port_returns.append(None)
                 port_wealth.append(port_wealth[-1])
                 continue
@@ -910,15 +1355,17 @@ def analyze_portfolio_performance(
             v_end_usd = sum(curr_map[a] for a in common_accts)
             v_start = v_start_usd / snap_fx_by_idx[i - 1]
             v_end = v_end_usd / snap_fx_by_idx[i]
-            period_cfs = [(d, cf) for d, cf, aid in dated_cfs if d_prev < d <= d_curr and aid in common_accts]
+            period_cfs = [(d, cf, cf_u) for d, cf, cf_u, aid in dated_cfs if d_prev < d <= d_curr and aid in common_accts]
         else:
             v_start = port_values[i - 1]
             v_end = port_values[i]
-            period_cfs = [(d, cf) for d, cf, _ in dated_cfs if d_prev < d <= d_curr]
+            v_start_usd = port_values_usd[i - 1]
+            v_end_usd = port_values_usd[i]
+            period_cfs = [(d, cf, cf_u) for d, cf, cf_u, _ in dated_cfs if d_prev < d <= d_curr]
 
-        investor_cfs.extend(period_cfs)
-        net_cf = sum(cf for _, cf in period_cfs)
-        weighted_cf = sum(((d_curr - d).days / float(span)) * cf for d, cf in period_cfs)
+        investor_cfs.extend((d, cf) for d, cf, _ in period_cfs)
+        net_cf = sum(cf for _, cf, _ in period_cfs)
+        weighted_cf = sum(((d_curr - d).days / float(span)) * cf for d, cf, _ in period_cfs)
 
         denom = v_start + weighted_cf
         if denom > 0.0:
@@ -928,9 +1375,16 @@ def analyze_portfolio_performance(
             valid_return_periods += 1
             port_wealth.append(max(0.0, port_wealth[-1] * (1.0 + r_i)))
         else:
-            # Preserve 1:1 index alignment with `dates[1:]` while excluding invalid period from ratios
             aligned_port_returns.append(None)
             port_wealth.append(port_wealth[-1])
+
+        net_cf_usd = sum(cf_u for _, _, cf_u in period_cfs)
+        weighted_cf_usd = sum(((d_curr - d).days / float(span)) * cf_u for d, _, cf_u in period_cfs)
+        denom_usd = v_start_usd + weighted_cf_usd
+        if denom_usd > 0.0:
+            r_usd = max(-1.0, (v_end_usd - v_start_usd - net_cf_usd) / denom_usd)
+            twr_growth_usd *= 1.0 + r_usd
+            valid_usd_periods += 1
 
     if used_same_store:
         warnings.append(
@@ -938,18 +1392,51 @@ def analyze_portfolio_performance(
             "so newly entering broker accounts do not distort TWR or risk metrics."
         )
 
-    port_returns: list[float] = [r for r in aligned_port_returns if r is not None]
+    # 5. Infer raw cadence & apply uniform month-end resampling on mixed daily+monthly windows (>= 180d)
+    raw_ppy, freq_label = _infer_periods_per_year(dates)
+    (
+        stat_indices,
+        stat_dates,
+        stat_aligned_returns,
+        stat_ppy,
+        stats_freq_label,
+        resampled_for_stats,
+    ) = _resample_for_statistics(
+        dates,
+        port_wealth,
+        aligned_port_returns,
+        raw_periods_per_year=raw_ppy,
+        raw_freq_label=freq_label,
+    )
+    if resampled_for_stats:
+        warnings.append(
+            f"Mixed-cadence snapshots ({len(dates)} points) were normalized to {len(stat_dates) - 1} uniform "
+            f"{stats_freq_label} intervals for unbiased annualized Volatility, Sharpe, Sortino, Ulcer Index, Alpha, Beta, and R²."
+        )
 
-    # 5. Compute core portfolio return & risk metrics
-    periods_per_year, freq_label = _infer_periods_per_year(dates)
+    stat_valid_pairs = [
+        (dt_s, r)
+        for dt_s, r in zip(stat_dates[1:], stat_aligned_returns, strict=True)
+        if r is not None
+    ]
+    stat_port_returns = [r for _, r in stat_valid_pairs]
+    stat_port_dates = [dt_s for dt_s, _ in stat_valid_pairs]
+    stat_port_map = dict(stat_valid_pairs)
+
+    # 6. Compute core & advanced standalone portfolio metrics
     total_days = (_to_date(dates[-1]) - _to_date(dates[0])).days
-
     twr = (twr_growth - 1.0) if valid_return_periods > 0 else None
+    twr_usd = (twr_growth_usd - 1.0) if valid_usd_periods > 0 else None
     cagr = compute_cagr(twr, total_days)
-    vol = compute_volatility(port_returns, periods_per_year)
-    sharpe = compute_sharpe(port_returns, periods_per_year, risk_free_rate=risk_free_rate)
-    sortino = compute_sortino(port_returns, periods_per_year, risk_free_rate=risk_free_rate)
+    vol = compute_volatility(stat_port_returns, stat_ppy)
+    sharpe = compute_sharpe(stat_port_returns, stat_ppy, risk_free_rate=risk_free_rate)
+    sortino = compute_sortino(stat_port_returns, stat_ppy, risk_free_rate=risk_free_rate)
+    omega = compute_omega_ratio(stat_port_returns, stat_ppy, risk_free_rate=risk_free_rate)
     underwater_series, max_dd, dd_detail = compute_drawdown_series(dates, port_wealth)
+    calmar = compute_calmar(cagr, max_dd)
+    stat_port_wealth = [port_wealth[idx] for idx in stat_indices]
+    ulcer_idx, upi = compute_ulcer_metrics(stat_port_wealth, cagr, risk_free_rate=risk_free_rate)
+    return_dist = compute_return_distribution(stat_port_returns, stat_port_dates)
 
     # XIRR investor cashflows: initial value as outflow (-V0), deposits as outflow (-cf), ending value as inflow (+Vn)
     xirr_cfs: list[tuple[date, float]] = [(_to_date(dates[0]), -port_values[0])]
@@ -959,12 +1446,39 @@ def analyze_portfolio_performance(
     xirr_cfs.append((_to_date(dates[-1]), port_values[-1]))
     xirr = compute_xirr(xirr_cfs)
 
-    # 6. Align Benchmarks & Compute Relative Risk Metrics
+    twr_pct = _round_clean(twr * 100.0, 2) if twr is not None else None
+    xirr_pct = _round_clean(xirr * 100.0, 2) if xirr is not None else None
+    cagr_pct = _round_clean(cagr * 100.0, 2) if cagr is not None else None
+    timing_gap_pct = (
+        _round_clean(xirr_pct - cagr_pct, 2)
+        if (xirr_pct is not None and cagr_pct is not None)
+        else None
+    )
+
+    fx_attribution: dict[str, Any] | None = None
+    if display_ccy != "USD" and twr_pct is not None and twr_usd is not None:
+        usd_pct = _round_clean(twr_usd * 100.0, 2)
+        fx_ret_pct = (
+            _round_clean(((snap_fx_by_idx[0] / snap_fx_by_idx[-1]) - 1.0) * 100.0, 2)
+            if snap_fx_by_idx[-1] > 1e-9
+            else 0.0
+        )
+        fx_attribution = {
+            "display_currency": display_ccy,
+            "local_usd_twr_pct": usd_pct,
+            "display_twr_pct": twr_pct,
+            "fx_return_pct": fx_ret_pct,
+            "fx_impact_pct": _round_clean(twr_pct - usd_pct, 2),
+        }
+
+    # 7. Align Benchmarks & Compute Full Regression / Active Risk / Drawdown Overlays
     growth_rows: list[dict[str, Any]] = [
         {"date": dt, "portfolio": round(w, 2)} for dt, w in zip(dates, port_wealth, strict=True)
     ]
     benchmark_results: list[dict[str, Any]] = []
-    returns_map: dict[str, list[float]] = {"Portfolio": port_returns}
+    benchmark_aligned_vals: dict[str, list[float | None]] = {}
+    stat_returns_by_series: dict[str, dict[str, float]] = {"Portfolio": stat_port_map}
+    correlation_labels: dict[str, str] = {"Portfolio": "Portfolio"}
 
     for sym in req_benchmarks:
         label = BENCHMARK_LABELS.get(sym, "Custom Blend" if sym == "CUSTOM" else sym)
@@ -986,6 +1500,7 @@ def analyze_portfolio_performance(
                     "symbol": sym,
                     "label": label,
                     "available": False,
+                    "observations": 0,
                     "total_return_pct": None,
                     "cagr_pct": None,
                     "volatility_pct": None,
@@ -993,80 +1508,206 @@ def analyze_portfolio_performance(
                     "max_drawdown_pct": None,
                     "beta": None,
                     "alpha_ann_pct": None,
+                    "alpha_t_stat": None,
                     "correlation": None,
+                    "r_squared_pct": None,
+                    "low_r_squared": False,
+                    "tracking_error_pct": None,
+                    "information_ratio": None,
+                    "treynor_ratio": None,
+                    "up_capture_pct": None,
+                    "down_capture_pct": None,
+                    "capture_ratio": None,
+                    "up_periods": 0,
+                    "down_periods": 0,
+                    "batting_average_pct": None,
                     "excess_return_pct": None,
                     "note": b_warn,
                 }
             )
             continue
 
-        first_idx = next(idx for idx, v in enumerate(aligned_vals) if v is not None)
-        overlap_vals = [float(v) for v in aligned_vals[first_idx:] if v is not None]
-        overlap_dates = dates[first_idx:]
-        overlap_port_aligned = aligned_port_returns[first_idx:]
+        benchmark_aligned_vals[sym] = aligned_vals
+        overlap_pairs = [(idx, float(v)) for idx, v in enumerate(aligned_vals) if v is not None]
+        first_idx = overlap_pairs[0][0]
+        overlap_indices = [idx for idx, _ in overlap_pairs]
+        overlap_vals = [val for _, val in overlap_pairs]
+        overlap_dates = [dates[idx] for idx in overlap_indices]
         overlap_days = (_to_date(overlap_dates[-1]) - _to_date(overlap_dates[0])).days
 
         # Anchor benchmark to portfolio wealth at first_idx (10,000 when aligned from start)
         anchor_wealth = port_wealth[first_idx]
         base = overlap_vals[0]
         b_wealth = [anchor_wealth * (v / base) for v in overlap_vals]
-        b_returns = [(overlap_vals[i] / overlap_vals[i - 1]) - 1.0 for i in range(1, len(overlap_vals))]
-        paired = [
-            (pr, br)
-            for pr, br in zip(overlap_port_aligned, b_returns, strict=True)
-            if pr is not None
-        ]
-        paired_p = [p for p, _ in paired]
-        paired_b = [b for _, b in paired]
-        if first_idx == 0 and len(paired_b) == len(port_returns):
-            returns_map[sym] = paired_b
+        for idx, bw in zip(overlap_indices, b_wealth, strict=True):
+            growth_rows[idx][sym] = round(bw, 2)
 
-        for offset, bw in enumerate(b_wealth):
-            growth_rows[first_idx + offset][sym] = round(bw, 2)
+        # Underwater drawdown overlay on full-res dates (use scale-invariant raw benchmark values)
+        b_underwater, b_max_dd, _ = compute_drawdown_series(overlap_dates, overlap_vals)
+        for idx, pt in zip(overlap_indices, b_underwater, strict=True):
+            underwater_series[idx][sym] = pt["drawdown_pct"]
+
+        # Evaluate benchmark returns on the exact same statistical cadence `stat_dates`
+        stat_b_vals = [aligned_vals[idx] for idx in stat_indices]
+        b_stat_map: dict[str, float] = {}
+        b_stat_returns: list[float] = []
+        paired_p: list[float] = []
+        paired_b: list[float] = []
+        for k in range(1, len(stat_dates)):
+            v0 = stat_b_vals[k - 1]
+            v1 = stat_b_vals[k]
+            if v0 is None or v1 is None or v0 <= 0.0:
+                continue
+            br = (v1 / v0) - 1.0
+            dt_k = stat_dates[k]
+            b_stat_map[dt_k] = br
+            b_stat_returns.append(br)
+            pr = stat_aligned_returns[k - 1]
+            if pr is not None:
+                paired_p.append(pr)
+                paired_b.append(br)
+
+        stat_returns_by_series[sym] = b_stat_map
+        correlation_labels[sym] = label
 
         b_twr = (overlap_vals[-1] / overlap_vals[0]) - 1.0
         b_cagr = compute_cagr(b_twr, overlap_days)
-        b_vol = compute_volatility(b_returns, periods_per_year)
-        b_sharpe = compute_sharpe(b_returns, periods_per_year, risk_free_rate=risk_free_rate)
-        _, b_max_dd, _ = compute_drawdown_series(overlap_dates, b_wealth)
-        alpha_ann, beta, corr = compute_alpha_beta(
-            paired_p, paired_b, periods_per_year, risk_free_rate=risk_free_rate
+        b_vol = compute_volatility(b_stat_returns, stat_ppy)
+        b_sharpe = compute_sharpe(b_stat_returns, stat_ppy, risk_free_rate=risk_free_rate)
+        reg = compute_benchmark_regression(paired_p, paired_b, stat_ppy, risk_free_rate=risk_free_rate)
+        has_valid_overlap = any(r is not None for r in aligned_port_returns[first_idx:])
+        overlap_port_twr = (
+            (port_wealth[-1] / port_wealth[first_idx]) - 1.0
+            if (has_valid_overlap and port_wealth[first_idx] > 0.0)
+            else None
         )
-        overlap_port_twr = (port_wealth[-1] / port_wealth[first_idx]) - 1.0 if port_wealth[first_idx] > 0 else None
         excess = ((overlap_port_twr - b_twr) * 100.0) if overlap_port_twr is not None else None
 
         if b_warn:
             warnings.append(f"{label}: {b_warn}")
 
+        r2_pct_val = _round_clean(reg["r_squared"] * 100.0, 1) if reg["r_squared"] is not None else None
         benchmark_results.append(
             {
                 "symbol": sym,
                 "label": label,
                 "available": True,
-                "total_return_pct": round(b_twr * 100.0, 2),
-                "cagr_pct": round(b_cagr * 100.0, 2) if b_cagr is not None else None,
-                "volatility_pct": round(b_vol * 100.0, 2) if b_vol is not None else None,
-                "sharpe_ratio": round(b_sharpe, 2) if b_sharpe is not None else None,
-                "max_drawdown_pct": round(b_max_dd * 100.0, 2),
-                "beta": round(beta, 2) if beta is not None else None,
-                "alpha_ann_pct": round(alpha_ann * 100.0, 2) if alpha_ann is not None else None,
-                "correlation": round(corr, 3) if corr is not None else None,
-                "excess_return_pct": round(excess, 2) if excess is not None else None,
+                "observations": reg["observations"],
+                "total_return_pct": _round_clean(b_twr * 100.0, 2),
+                "cagr_pct": _round_clean(b_cagr * 100.0, 2) if b_cagr is not None else None,
+                "volatility_pct": _round_clean(b_vol * 100.0, 2) if b_vol is not None else None,
+                "sharpe_ratio": _round_clean(b_sharpe, 2) if b_sharpe is not None else None,
+                "max_drawdown_pct": _round_clean(b_max_dd * 100.0, 2),
+                "beta": _round_clean(reg["beta"], 2) if reg["beta"] is not None else None,
+                "alpha_ann_pct": _round_clean(reg["alpha_ann"] * 100.0, 2) if reg["alpha_ann"] is not None else None,
+                "alpha_t_stat": _round_clean(reg["alpha_t_stat"], 2) if reg["alpha_t_stat"] is not None else None,
+                "correlation": _round_clean(reg["correlation"], 3) if reg["correlation"] is not None else None,
+                "r_squared_pct": r2_pct_val,
+                "low_r_squared": (r2_pct_val < 50.0) if r2_pct_val is not None else False,
+                "tracking_error_pct": (
+                    _round_clean(reg["tracking_error_ann"] * 100.0, 2) if reg["tracking_error_ann"] is not None else None
+                ),
+                "information_ratio": (
+                    _round_clean(reg["information_ratio"], 2) if reg["information_ratio"] is not None else None
+                ),
+                "treynor_ratio": _round_clean(reg["treynor_ratio"], 3) if reg["treynor_ratio"] is not None else None,
+                "up_capture_pct": _round_clean(reg["up_capture"] * 100.0, 1) if reg["up_capture"] is not None else None,
+                "down_capture_pct": (
+                    _round_clean(reg["down_capture"] * 100.0, 1) if reg["down_capture"] is not None else None
+                ),
+                "capture_ratio": _round_clean(reg["capture_ratio"], 2) if reg["capture_ratio"] is not None else None,
+                "up_periods": int(reg["up_periods"]),
+                "down_periods": int(reg["down_periods"]),
+                "batting_average_pct": (
+                    _round_clean(reg["batting_average"] * 100.0, 1) if reg["batting_average"] is not None else None
+                ),
+                "excess_return_pct": _round_clean(excess, 2) if excess is not None else None,
                 "note": b_warn,
             }
         )
 
-    # 7. Pairwise Correlation Matrix across Portfolio + available benchmarks
+    # Resolve effective primary benchmark (requested if available, else first available)
+    avail_by_sym = {b["symbol"]: b for b in benchmark_results if b["available"]}
+    if clean_primary and clean_primary in avail_by_sym:
+        resolved_primary: str | None = clean_primary
+    elif benchmark_results:
+        resolved_primary = next((b["symbol"] for b in benchmark_results if b["available"]), None)
+    else:
+        resolved_primary = None
+
+    resolved_primary_label = (
+        avail_by_sym[resolved_primary]["label"]
+        if resolved_primary and resolved_primary in avail_by_sym
+        else provisional_primary_label
+    )
+
+    # 8. Tear Sheet Series: Calendar/Monthly Returns, Rolling Analytics, Pairwise Correlation Matrix
+    calendar_returns, monthly_returns = _build_calendar_and_monthly_returns(
+        dates,
+        port_wealth,
+        aligned_port_returns,
+        benchmark_aligned_vals,
+        stats_frequency=stats_freq_label,
+    )
+    rolling_series, rolling_window_label = _build_rolling_series(
+        stat_dates,
+        stat_aligned_returns,
+        stat_returns_by_series.get(resolved_primary) if resolved_primary else None,
+        stat_periods_per_year=stat_ppy,
+        stats_frequency=stats_freq_label,
+        risk_free_rate=risk_free_rate,
+    )
+
     corr_matrix: dict[str, dict[str, float | None]] = {}
-    keys = list(returns_map.keys())
-    for k1 in keys:
+    series_keys = list(stat_returns_by_series.keys())
+    for k1 in series_keys:
         corr_matrix[k1] = {}
-        for k2 in keys:
+        m1 = stat_returns_by_series[k1]
+        for k2 in series_keys:
             if k1 == k2:
                 corr_matrix[k1][k2] = 1.0
             else:
-                _, _, c_val = compute_alpha_beta(returns_map[k1], returns_map[k2], periods_per_year, risk_free_rate)
-                corr_matrix[k1][k2] = round(c_val, 3) if c_val is not None else None
+                m2 = stat_returns_by_series[k2]
+                common_dts = [d for d in m1 if d in m2]
+                if len(common_dts) >= 3:
+                    _, _, c_val = compute_alpha_beta(
+                        [m1[d] for d in common_dts],
+                        [m2[d] for d in common_dts],
+                        stat_ppy,
+                        risk_free_rate,
+                    )
+                    corr_matrix[k1][k2] = _round_clean(c_val, 3) if c_val is not None else None
+                else:
+                    corr_matrix[k1][k2] = None
+
+    # Bound chart arrays to stay well under the 1 MiB MCP payload cap on multi-year daily ledgers
+    dd_anchors: set[int] = set()
+    if dd_detail:
+        date_to_idx = {dt: idx for idx, dt in enumerate(dates)}
+        for dd_key in ("peak_date", "trough_date", "recovery_date"):
+            d_val = dd_detail.get(dd_key)
+            if isinstance(d_val, str) and d_val in date_to_idx:
+                dd_anchors.add(date_to_idx[d_val])
+    emitted_growth_rows = _downsample_chart_series(growth_rows, anchor_indices=dd_anchors)
+    emitted_underwater = _downsample_chart_series(underwater_series, anchor_indices=dd_anchors)
+
+    # 9. Portfolio X-Ray & Current-Mix Holdings-Weighted Risk
+    xray, xray_fx_warns = _compute_portfolio_xray(
+        repo,
+        fx_usd_per_eur=fx_rate,
+        display_currency=display_ccy,
+        fx_dates=fx_dates,
+        fx_vals=fx_vals,
+        disp_fx_latest=disp_fx_latest,
+        risk_bench_symbol=resolved_primary or provisional_primary,
+        risk_bench_label=resolved_primary_label,
+        custom_benchmark=custom_benchmark,
+        risk_free_rate=risk_free_rate,
+        as_of_date=dates[-1],
+    )
+    for w in xray_fx_warns:
+        if w not in warnings:
+            warnings.append(w)
 
     if total_days < 30:
         warnings.append(f"Selected window spans {total_days} days (< 30d); CAGR is omitted.")
@@ -1081,22 +1722,39 @@ def analyze_portfolio_performance(
         "end_date": dates[-1],
         "data_points": len(dates),
         "series_frequency": freq_label,
-        "risk_free_rate_pct": round(risk_free_rate * 100.0, 2),
+        "stats_frequency": stats_freq_label,
+        "stats_observations": len(stat_port_returns),
+        "resampled_for_stats": resampled_for_stats,
+        "primary_benchmark": resolved_primary,
+        "risk_free_rate_pct": _round_clean(risk_free_rate * 100.0, 2),
         "metrics": {
-            "twr_pct": round(twr * 100.0, 2) if twr is not None else None,
-            "xirr_pct": round(xirr * 100.0, 2) if xirr is not None else None,
-            "cagr_pct": round(cagr * 100.0, 2) if cagr is not None else None,
-            "volatility_pct": round(vol * 100.0, 2) if vol is not None else None,
-            "sharpe_ratio": round(sharpe, 2) if sharpe is not None else None,
-            "sortino_ratio": round(sortino, 2) if sortino is not None else None,
-            "max_drawdown_pct": round(max_dd * 100.0, 2),
+            "twr_pct": twr_pct,
+            "xirr_pct": xirr_pct,
+            "cagr_pct": cagr_pct,
+            "timing_gap_pct": timing_gap_pct,
+            "volatility_pct": _round_clean(vol * 100.0, 2) if vol is not None else None,
+            "sharpe_ratio": _round_clean(sharpe, 2) if sharpe is not None else None,
+            "sortino_ratio": _round_clean(sortino, 2) if sortino is not None else None,
+            "calmar_ratio": _round_clean(calmar, 2) if calmar is not None else None,
+            "ulcer_index_pct": _round_clean(ulcer_idx * 100.0, 2) if ulcer_idx is not None else None,
+            "ulcer_performance_index": _round_clean(upi, 2) if upi is not None else None,
+            "omega_ratio": _round_clean(omega, 2) if omega is not None else None,
+            "max_drawdown_pct": _round_clean(max_dd * 100.0, 2),
             "drawdown_detail": dd_detail,
+            "return_distribution": return_dist,
         },
+        "fx_attribution": fx_attribution,
         "benchmarks": benchmark_results,
         "available_benchmarks": available_benchmarks,
-        "growth_series": growth_rows,
-        "underwater_series": underwater_series,
+        "growth_series": emitted_growth_rows,
+        "underwater_series": emitted_underwater,
+        "calendar_returns": calendar_returns,
+        "monthly_returns": monthly_returns,
+        "rolling_window_label": rolling_window_label,
+        "rolling_benchmark": resolved_primary,
+        "rolling_series": rolling_series,
         "correlation_matrix": corr_matrix,
+        "correlation_labels": correlation_labels,
         "xray": xray,
         "warnings": warnings,
         "advisory_disclaimer": (

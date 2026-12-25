@@ -1317,3 +1317,120 @@ def test_absorb_bucket_deficits_conserves_net_worth_and_basis_ratios(
     if float(out[2]) > 1e-3 and float(pos_raw[2]) > 1e-3:
         assert math.isclose(ob1 / float(out[2]), expected_ob_ratio, rel_tol=1e-6, abs_tol=1e-6)
 
+
+# ── Portfolio Analyst Metric Invariants ───────────────────────────────────
+
+
+@BASE_SETTINGS
+@given(
+    pairs=st.lists(
+        st.tuples(
+            st.floats(min_value=-0.45, max_value=0.45, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=-0.45, max_value=0.45, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=2,
+        max_size=40,
+    ),
+    rf=st.floats(min_value=-0.05, max_value=0.15, allow_nan=False, allow_infinity=False),
+)
+def test_analyst_regression_and_distribution_invariants(
+    pairs: list[tuple[float, float]],
+    rf: float,
+) -> None:
+    """OLS regression, Ulcer Index, and Return Distribution outputs stay bounded and finite."""
+    from financial_planner.engines._analyst_metrics import (
+        compute_benchmark_regression,
+        compute_omega_ratio,
+        compute_return_distribution,
+        compute_ulcer_metrics,
+    )
+
+    rp = [p for p, _ in pairs]
+    rb = [b for _, b in pairs]
+    reg = compute_benchmark_regression(rp, rb, periods_per_year=12.0, risk_free_rate=rf)
+
+    for key in (
+        "beta",
+        "alpha_ann",
+        "alpha_t_stat",
+        "correlation",
+        "r_squared",
+        "tracking_error_ann",
+        "information_ratio",
+        "treynor_ratio",
+        "up_capture",
+        "down_capture",
+        "capture_ratio",
+        "batting_average",
+    ):
+        v = reg[key]
+        if v is not None:
+            assert math.isfinite(v), f"Non-finite {key}={v!r}"
+
+    if reg["correlation"] is not None:
+        assert -1.0 - 1e-12 <= reg["correlation"] <= 1.0 + 1e-12
+    if reg["r_squared"] is not None:
+        assert 0.0 <= reg["r_squared"] <= 1.0 + 1e-12
+        assert reg["low_r_squared"] == (reg["r_squared"] < 0.50)
+        if reg["correlation"] is not None:
+            assert math.isclose(reg["r_squared"], reg["correlation"] ** 2, abs_tol=1e-12)
+    if reg["beta"] is None or reg["beta"] <= 0.05:
+        assert reg["treynor_ratio"] is None
+    if reg["batting_average"] is not None:
+        assert 0.0 <= reg["batting_average"] <= 1.0
+    assert reg["up_periods"] + reg["down_periods"] <= reg["observations"]
+    if reg["down_capture"] is None or reg["down_capture"] <= 1e-12:
+        assert reg["capture_ratio"] is None
+    if reg["observations"] < 4:
+        assert reg["alpha_t_stat"] is None
+
+    omega = compute_omega_ratio(rp, periods_per_year=12.0, risk_free_rate=rf)
+    if omega is not None:
+        assert math.isfinite(omega) and omega >= 0.0
+
+    wealth = [10000.0]
+    for r in rp:
+        wealth.append(max(1.0, wealth[-1] * (1.0 + r)))
+    ui, upi = compute_ulcer_metrics(wealth, cagr=0.08, risk_free_rate=rf)
+    assert ui is not None and math.isfinite(ui) and ui >= 0.0
+    if upi is not None:
+        assert math.isfinite(upi)
+
+    dist = compute_return_distribution(rp)
+    if dist["var_eligible"]:
+        assert dist["var_95_pct"] is not None and dist["cvar_95_pct"] is not None
+        assert dist["cvar_95_pct"] <= dist["var_95_pct"] + 1e-9
+    else:
+        assert dist["var_95_pct"] is None and dist["cvar_95_pct"] is None
+
+
+@BASE_SETTINGS
+@given(
+    weights=st.lists(
+        st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False),
+        min_size=1,
+        max_size=30,
+    ),
+    scale=st.floats(min_value=0.01, max_value=1000.0, allow_nan=False, allow_infinity=False),
+)
+def test_analyst_concentration_metrics_bounds(weights: list[float], scale: float) -> None:
+    """HHI/N_eff satisfy bounds, scale invariance, and permutation invariance."""
+    from financial_planner.engines._analyst_metrics import compute_concentration_metrics
+
+    c = compute_concentration_metrics(weights)
+    n = len(weights)
+    assert 0.0 < c["herfindahl_index"] <= 1.0
+    assert 1.0 <= c["effective_holdings_count"] <= n + 0.1
+    assert 0.0 <= c["top_5_weight_pct"] <= c["top_10_weight_pct"] + 1e-9 <= 100.1
+
+    # Scale invariance: multiplying every holding by positive `scale` leaves concentration identical
+    c_scaled = compute_concentration_metrics([w * scale for w in weights])
+    assert c_scaled["herfindahl_index"] == c["herfindahl_index"]
+    assert c_scaled["effective_holdings_count"] == c["effective_holdings_count"]
+    assert c_scaled["top_5_weight_pct"] == c["top_5_weight_pct"]
+
+    # Permutation invariance: reversing order leaves concentration identical
+    c_rev = compute_concentration_metrics(list(reversed(weights)))
+    assert c_rev == c
+
+
