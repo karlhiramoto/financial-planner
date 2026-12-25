@@ -1332,7 +1332,7 @@ def parse_drawdown_spend_inputs(
     """Validate unified (`annual_spend`/`annual_spend_currency`) vs. legacy (`annual_spend_usd`/`annual_spend_eur`) inputs.
 
     Returns ``(has_legacy_arg, spend_amount, spend_ccy, legacy_spend_usd, legacy_spend_eur)``.
-    Shared by ``simulate_retirement_drawdown`` and ``tools/dashboard.py`` to prevent validation drift.
+    Shared by ``simulate_retirement_drawdown`` and ``dashboard_tabs.py`` to prevent validation drift.
     """
     has_unified_arg = annual_spend is not None or annual_spend_currency is not None
     has_legacy_arg = annual_spend_usd is not None or annual_spend_eur is not None
