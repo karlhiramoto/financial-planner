@@ -27,6 +27,8 @@ description: Run deterministic portfolio performance analysis (TWR, XIRR, CAGR, 
      - **Current-Mix Holdings Risk** (current-allocation Beta, Volatility, R², and Diversification Benefit from cached `security_prices`) when `available: true`.
      - Currency, Geography, and Sector breakdown, plus any **Single-Stock Concentration** alerts (`>= 10%` of investable portfolio).
 3. **Handle Missing Benchmarks or Price History Cleanly:**
-   - If a benchmark shows `available: false` or `xray.holdings_risk.available` is `false`, let the user know they can run a VPN-free `GLOBAL` market sync (`sync_sources(country="GLOBAL", force=True)`) or `rebuild_net_worth_history(fetch_market_history=True)` to refresh cached benchmark and security prices.
+   - If a benchmark shows `available: false`, let the user know they can run a VPN-free `GLOBAL` market sync (`sync_sources(country="GLOBAL", force=True)`) to refresh cached benchmark prices.
+   - If `xray.holdings_risk.available` is `false`, recommend `rebuild_net_worth_history(fetch_market_history=True)`; a `GLOBAL` sync does not cache the security price history this section needs.
+   - If a benchmark's `note` says its prices update less often than the snapshots, explain that its risk statistics use month-end returns, or suggest a window of 6 months or longer when they are omitted.
 4. **Advisory Disclaimer:**
    - Note that figures are analytical planning estimates from local snapshots and cached prices, not licensed investment advice.

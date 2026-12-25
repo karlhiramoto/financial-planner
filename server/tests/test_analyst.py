@@ -945,5 +945,185 @@ def test_analyst_loop2_regressions_zero_overlap_fx_precedence_distinct_months_wi
     assert [row["^GSPC"] for row in res_bad["underwater_series"]] == [0.0, 0.0, -20.0, -10.0]
 
 
+def _seed_daily_portfolio_tracking_monthly_benchmark(repo: LedgerRepository, *, start: date, end: date) -> None:
+    """Weekday snapshots equal to an index whose cached bars are monthly (stamped on the 1st, holding the month's close)."""
+    import random
+    from datetime import timedelta
 
+    rng = random.Random(7)  # noqa: S311
+    repo.upsert_fx_rate(end.isoformat(), "EUR", "USD", 1.10, "test")
+    level = 100_000.0
+    month_close: dict[str, float] = {}
+    cursor = start
+    while cursor <= end:
+        if cursor.weekday() < 5:
+            level = round(level * (1.0 + rng.gauss(0.0005, 0.01)), 2)
+            dt_s = cursor.isoformat()
+            repo.upsert_net_worth_snapshot(
+                {"as_of_date": dt_s, "fx_usd_per_eur": 1.10, "brokers_usd": level, "total_usd": level, "total_eur": level / 1.10}
+            )
+            month_close[f"{dt_s[:7]}-01"] = level
+        cursor += timedelta(days=1)
+    for sym in ("^GSPC", "AGG"):
+        for bar_dt, close in month_close.items():
+            repo.upsert_benchmark_price(sym, bar_dt, close, "USD", "yfinance")
+
+
+BENCHMARK_STAT_KEYS = (
+    "volatility_pct", "sharpe_ratio", "beta", "alpha_ann_pct", "alpha_t_stat", "correlation", "r_squared_pct",
+    "tracking_error_pct", "information_ratio", "treynor_ratio", "up_capture_pct", "down_capture_pct",
+    "capture_ratio", "batting_average_pct",
+)
+
+
+def test_monthly_benchmark_bars_never_drive_daily_benchmark_stats(tmp_path: Path) -> None:
+    """Short daily windows withhold regression stats when the benchmark only has monthly bars (carry-forward zeros)."""
+    repo = LedgerRepository(tmp_path / "coarse_short.db")
+    _seed_daily_portfolio_tracking_monthly_benchmark(repo, start=date(2026, 3, 2), end=date(2026, 5, 29))
+
+    res = analyze_portfolio_performance(repo, timeframe="ALL", benchmarks=["^GSPC", "AGG"])
+    assert res["stats_frequency"] == "daily"
+    bm = res["benchmarks"][0]
+    assert bm["available"] is True and bm["total_return_pct"] is not None
+    for key in BENCHMARK_STAT_KEYS:
+        assert bm[key] is None, key
+    assert bm["observations"] == 0 and bm["low_r_squared"] is False
+    assert "less often" in bm["note"]
+    assert sum("less often" in w for w in res["warnings"]) == 1  # one combined note, not one per benchmark
+    assert res["correlation_matrix"]["Portfolio"]["^GSPC"] is None
+    assert res["correlation_matrix"]["^GSPC"]["AGG"] is None
+    # The portfolio's own statistics do not depend on the benchmark cadence
+    assert res["metrics"]["volatility_pct"] is not None
+
+
+def test_monthly_benchmark_bars_use_month_end_stats_on_long_daily_ledgers(tmp_path: Path) -> None:
+    """A >= 6-month daily ledger is compared with a monthly benchmark on month-end returns, including blends."""
+    repo = LedgerRepository(tmp_path / "coarse_long.db")
+    _seed_daily_portfolio_tracking_monthly_benchmark(repo, start=date(2025, 6, 2), end=date(2026, 5, 29))
+
+    res = analyze_portfolio_performance(
+        repo, timeframe="ALL", benchmarks=["^GSPC", "60/40"], custom_benchmark={"^GSPC": 0.5, "AGG": 0.5}
+    )
+    assert res["stats_frequency"] == "daily" and res["resampled_for_stats"] is False
+    for bm in res["benchmarks"]:
+        assert bm["observations"] == 11, bm["symbol"]
+        assert bm["beta"] == pytest.approx(1.0, abs=0.01)
+        assert bm["r_squared_pct"] == pytest.approx(100.0, abs=0.1)
+        assert bm["tracking_error_pct"] == pytest.approx(0.0, abs=0.05)
+        assert "month-end" in bm["note"]
+    assert res["correlation_matrix"]["Portfolio"]["^GSPC"] == pytest.approx(1.0, abs=0.001)
+    assert res["correlation_matrix"]["^GSPC"]["Portfolio"] == res["correlation_matrix"]["Portfolio"]["^GSPC"]
+    # Daily rolling windows keep portfolio-only metrics but never regress against carried-forward monthly bars
+    assert res["rolling_series"]
+    assert all(pt["volatility_pct"] is not None and pt["beta"] is None for pt in res["rolling_series"])
+
+
+def test_daily_benchmark_bars_keep_daily_stats(tmp_path: Path) -> None:
+    """Weekday benchmark bars stay on the daily cadence even when snapshots also exist on weekends."""
+    from datetime import timedelta
+
+    repo = LedgerRepository(tmp_path / "fine.db")
+    repo.upsert_fx_rate("2026-05-31", "EUR", "USD", 1.10, "test")
+    level = 1000.0
+    for i in range(60):
+        dt = date(2026, 4, 2) + timedelta(days=i)
+        if dt.weekday() < 5:
+            level = round(level * (1.01 if i % 3 else 0.985), 4)
+            repo.upsert_benchmark_price("^GSPC", dt.isoformat(), level, "USD", "test")
+        repo.upsert_net_worth_snapshot(
+            {"as_of_date": dt.isoformat(), "fx_usd_per_eur": 1.10, "brokers_usd": level, "total_usd": level, "total_eur": level / 1.10}
+        )
+    bm = analyze_portfolio_performance(repo, timeframe="ALL", benchmarks=["^GSPC"])["benchmarks"][0]
+    assert bm["observations"] >= 59
+    assert bm["beta"] == pytest.approx(1.0, abs=0.01)
+    assert bm["note"] is None
+
+
+@pytest.mark.parametrize(
+    ("dates", "expected_partial"),
+    [
+        # Stale prior-year anchor: 2024 covers 18 months, and 2023 itself ends mid-year
+        (["2023-01-02", "2023-06-30", "2024-12-31", "2025-06-30"], {2023: True, 2024: True, 2025: False}),
+        # Complete years chained from year-end observations
+        (["2022-12-31", "2023-12-31", "2024-12-31", "2025-06-30"], {2023: False, 2024: False, 2025: False}),
+        # Month-start snapshots (Dec 1) stay full years
+        (["2022-12-01", "2023-12-01", "2024-12-01", "2025-06-01"], {2023: False, 2024: False, 2025: False}),
+        # A completed year whose data stops on Nov 30 is partial, and so is the year anchored on it
+        (["2022-12-31", "2023-11-30", "2024-12-31"], {2023: True, 2024: True}),
+        # A stale prior-year value is skipped when the year has its own early-January observation
+        (["2023-01-02", "2023-06-30", "2024-01-02", "2024-12-31"], {2023: True, 2024: False}),
+    ],
+)
+def test_calendar_returns_flag_rows_not_covering_one_year(dates: list[str], expected_partial: dict[int, bool]) -> None:
+    """`is_partial` is set whenever a row's first or last observation is not near its calendar-year boundary."""
+    from financial_planner.engines.analyst import _build_calendar_and_monthly_returns
+
+    wealth = [100.0 + 10.0 * i for i in range(len(dates))]
+    rows, _ = _build_calendar_and_monthly_returns(
+        dates, wealth, [0.1] * (len(dates) - 1), {}, stats_frequency="irregular"
+    )
+    assert {r["year"]: r["is_partial"] for r in rows} == expected_partial
+    assert all(not (r["is_partial"] and r["is_ytd"]) for r in rows)
+
+
+def test_primary_benchmark_is_added_to_benchmarks_and_warns_when_unavailable(tmp_path: Path) -> None:
+    """`primary_benchmark` alone selects that benchmark; an unavailable one falls back with a warning, never silently."""
+    repo = LedgerRepository(tmp_path / "primary.db")
+    seed_demo_data(repo, reference_date=date(2026, 11, 27))
+
+    res = analyze_portfolio_performance(repo, timeframe="ALL", primary_benchmark="VT")
+    assert [b["symbol"] for b in res["benchmarks"]] == ["^GSPC", "^NDX", "VT"]
+    assert res["primary_benchmark"] == "VT" and res["rolling_benchmark"] == "VT"
+    assert res["xray"]["holdings_risk"]["benchmark_symbol"] == "VT"
+    assert not any("primary benchmark" in w.lower() for w in res["warnings"])
+
+    for missing in ("NOPE", "CUSTOM"):
+        fallback = analyze_portfolio_performance(repo, timeframe="ALL", primary_benchmark=missing)
+        assert fallback["primary_benchmark"] == "^GSPC"
+        assert any(f"'{missing}'" in w and "S&P 500" in w for w in fallback["warnings"]), missing
+
+
+@pytest.mark.parametrize("stale_side", ["security", "benchmark"])
+def test_holdings_risk_ignores_latest_yahoo_month_with_unknown_cutoff(tmp_path: Path, stale_side: str) -> None:
+    """The newest cached Yahoo bar of either series may hold a stale mid-month price, so it never enters the regression."""
+    repo = LedgerRepository(tmp_path / "stale_month.db")
+    repo.upsert_fx_rate("2026-12-24", "EUR", "USD", 1.10, "test")
+    repo.upsert_institution({"id": "b1", "name": "Broker", "connector_type": "manual", "country_group": "US"})
+    repo.upsert_account({"id": "a1", "institution_id": "b1", "name": "Tax", "account_type": "taxable", "currency": "USD"})
+    repo.upsert_holding(
+        {
+            "account_id": "a1", "as_of_date": "2026-12-24", "ticker": "TRACK", "normalized_ticker": "TRACK",
+            "name": "Index Tracker", "asset_category": "US Equity", "currency": "USD", "quantity": 10.0,
+            "market_price_local": 100.0, "market_value_local": 1000.0, "market_value_usd": 1000.0,
+            "market_value_eur": 909.09, "source": "manual",
+        }
+    )
+    closes = [100.0]  # January; ten returns reach November
+    for ret in (0.02, -0.03, 0.04, -0.01, 0.03, -0.02, 0.01, 0.03, -0.02, 0.02):
+        closes.append(closes[-1] * (1.0 + ret))
+    for month, close in enumerate(closes, start=1):
+        repo.upsert_security_prices_bulk([("TRACK", f"2026-{month:02d}-01", close, close, "USD", "yfinance")])
+        repo.upsert_benchmark_price("^GSPC", f"2026-{month:02d}-01", close, "USD", "yfinance")
+    # Both newest December bars carry whatever price was current when that side was last fetched
+    repo.upsert_security_prices_bulk([("TRACK", "2026-12-01", closes[-1] * 1.005, closes[-1] * 1.005, "USD", "yfinance")])
+    if stale_side == "security":
+        repo.upsert_benchmark_price("^GSPC", "2026-12-01", closes[-1] * 0.92, "USD", "yfinance")
+    else:
+        # The benchmark was last refreshed in mid-November, so its November bar never reached the month's close
+        repo.upsert_benchmark_price("^GSPC", "2026-11-01", closes[-1] * 0.92, "USD", "yfinance")
+
+    xray = analyze_portfolio_performance(repo, timeframe="1Y", benchmarks=["^GSPC"])["xray"]
+    risk = xray["holdings_risk"]
+    assert risk["available"] is True
+    assert risk["lookback_end"] == "2026-11-01" and risk["observations"] == 10
+    assert risk["beta"] == 1.0 and risk["r_squared_pct"] == 100.0
+    assert xray["top_holdings"][0]["trailing_beta"] == 1.0
+
+
+def test_holdings_risk_note_recommends_only_the_rebuild_that_caches_security_prices(tmp_path: Path) -> None:
+    """A GLOBAL market sync never writes `security_prices`, so the note must not recommend it."""
+    repo = LedgerRepository(tmp_path / "note.db")
+    note = analyze_portfolio_performance(repo, timeframe="1Y")["xray"]["holdings_risk"]["note"]
+    assert "Rebuild History" in note
+    assert "GLOBAL" not in note
 

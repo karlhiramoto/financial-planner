@@ -46,6 +46,7 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Reload-before-read ordering, `_lifecycle_lock` → `_profile_lock` lock ordering in `sync_sources`, end-to-end external `profile.yaml` edits across tax/planning/connections/sync and `app_*` profile-reading tools (including the H6 `gdrive_oauth` guard), `demo`-mode isolation, and corrupt-YAML graceful fallback.
 - **`tests/test_analyst.py`**
   - Golden vector and integration tests for TWR, XIRR, CAGR, timing gap, mixed-cadence month-end resampling, Volatility, Sharpe, Sortino, Calmar, Ulcer Index/UPI, Omega, Period Return Distribution & sample-gated 95% VaR/CVaR, Max Drawdown & benchmark underwater overlays, OLS Benchmark Regression (Beta, Jensen's Alpha, Alpha t-stat, R² & low-fit cue, Correlation, Tracking Error, Information Ratio, Treynor, Geometric Up/Down Capture, Capture Ratio, Batting Average), Calendar/Monthly/Rolling Tear Sheet series, FX Return Attribution, blended `60/40` & custom benchmarks, HHI/`N_eff` concentration, and Current-Mix Holdings Risk from cached `security_prices`.
+  - Data-alignment guards: monthly benchmark bars vs. daily snapshots, partial calendar years, `primary_benchmark` selection and fallback, and unsettled newest price months.
 - **`tests/test_account_type_mapping.py`**
   - Cross-connector 401(k) / IRA / Roth account-type classification parity.
 - **`tests/test_broker_connectors.py`**

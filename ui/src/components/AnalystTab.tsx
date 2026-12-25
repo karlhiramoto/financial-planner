@@ -99,11 +99,16 @@ export const AnalystTab: React.FC<Props> = ({
 
   const [rfInput, setRfInput] = useState<string>(() => formatRfPct(effectiveRfPct));
   const [rfError, setRfError] = useState<string | null>(null);
+  /** True while the typed risk-free rate has not been applied yet. */
+  const rfDirtyRef = useRef(false);
+  /** True between pressing a filter control and the blur that press causes on the risk-free input. */
+  const filterPressRef = useRef(false);
   const subTabRefs = useRef<Partial<Record<AnalystSubViewId, HTMLButtonElement | null>>>({});
 
   useEffect(() => {
     setRfInput(formatRfPct(effectiveRfPct));
     setRfError(null);
+    rfDirtyRef.current = false;
   }, [effectiveRfPct]);
 
   if (!performance) {
@@ -135,6 +140,20 @@ export const AnalystTab: React.FC<Props> = ({
         ? performance.primary_benchmark
         : primarySelectOptions[0]) || '';
 
+  /** Validate the typed rate: `rate` is set only when it differs from the applied one. */
+  const readRiskFreeInput = (): { rate?: number; error?: string } => {
+    const trimmed = rfInput.trim();
+    if (!trimmed) return { error: 'Enter a risk-free rate between -50% and 100%.' };
+    const parsedPct = Number(trimmed);
+    if (!Number.isFinite(parsedPct) || parsedPct < -50 || parsedPct > 100) {
+      return { error: 'Risk-free rate must be between -50% and 100%.' };
+    }
+    const rawRounded = Number(parsedPct.toFixed(2));
+    const normalizedPct = Object.is(rawRounded, -0) ? 0 : rawRounded;
+    if (Math.abs(normalizedPct - effectiveRfPct) <= 0.005) return {};
+    return { rate: Number((normalizedPct / 100).toFixed(4)) };
+  };
+
   const applyFilterChange = async (
     nextTf: TimeframeId,
     nextBench: string[],
@@ -144,8 +163,16 @@ export const AnalystTab: React.FC<Props> = ({
     pendingFiltersCountRef.current += 1;
     setBusyFilters(true);
     setActionError(null);
+    // Carry an edited but not yet applied risk-free rate along, so one click never drops the other change
+    let nextExtras = extras;
+    if (rfDirtyRef.current && extras?.risk_free_rate === undefined) {
+      const { rate, error } = readRiskFreeInput();
+      setRfError(error ?? null);
+      if (rate !== undefined) nextExtras = { ...extras, risk_free_rate: rate };
+    }
     try {
-      await onChangeFilters(nextTf, nextBench, extras);
+      await onChangeFilters(nextTf, nextBench, nextExtras);
+      if (nextExtras?.risk_free_rate !== undefined) rfDirtyRef.current = false;
       return true;
     } catch (err) {
       if (mountedRef.current) {
@@ -162,7 +189,11 @@ export const AnalystTab: React.FC<Props> = ({
 
   const handleToggleBenchmark = async (sym: string) => {
     const exists = selectedBenchmarks.includes(sym);
-    if (exists && selectedBenchmarks.length <= 1) return;
+    if (exists && selectedBenchmarks.length <= 1) {
+      // The toggle itself is a no-op, but its press deferred any pending risk-free edit
+      if (rfDirtyRef.current) await handleCommitRiskFreeRate();
+      return;
+    }
     const next = exists ? selectedBenchmarks.filter((s) => s !== sym) : [...selectedBenchmarks, sym];
     const nextPrimary =
       effectivePrimaryValue && (effectivePrimaryValue === 'CUSTOM' || next.includes(effectivePrimaryValue))
@@ -173,26 +204,24 @@ export const AnalystTab: React.FC<Props> = ({
 
   const handleCommitRiskFreeRate = async () => {
     if (pendingFiltersCountRef.current > 0) return;
-    setRfError(null);
-    const trimmed = rfInput.trim();
-    if (!trimmed) {
-      setRfError('Enter a risk-free rate between -50% and 100%.');
-      return;
-    }
-    const parsedPct = Number(trimmed);
-    if (!Number.isFinite(parsedPct) || parsedPct < -50 || parsedPct > 100) {
-      setRfError('Risk-free rate must be between -50% and 100%.');
-      return;
-    }
-    const rawRounded = Number(parsedPct.toFixed(2));
-    const normalizedPct = Object.is(rawRounded, -0) ? 0 : rawRounded;
-    if (Math.abs(normalizedPct - effectiveRfPct) <= 0.005) {
+    const { rate, error } = readRiskFreeInput();
+    setRfError(error ?? null);
+    if (error) return;
+    if (rate === undefined) {
       setRfInput(formatRfPct(effectiveRfPct));
+      rfDirtyRef.current = false;
       return;
     }
-    await applyFilterChange(timeframe, selectedBenchmarks, {
-      risk_free_rate: Number((normalizedPct / 100).toFixed(4)),
-    });
+    await applyFilterChange(timeframe, selectedBenchmarks, { risk_free_rate: rate });
+  };
+
+  /**
+   * Pressing a filter control blurs the risk-free input before the click arrives. Committing on that blur would
+   * disable the control and lose the click, so the press defers the edit to the control's own request.
+   */
+  const handleFilterPointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    const control = (e.target as Element).closest('button, select, input');
+    filterPressRef.current = control !== null && control.id !== 'fp-analyst-rf-rate';
   };
 
   const handleSubTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
@@ -260,138 +289,146 @@ export const AnalystTab: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="fp-form-row" role="group" aria-label="Timeframe Selector">
-          <span className="fp-kpi-sub">Window:</span>
-          {TIMEFRAMES.map((tf) => (
-            <button
-              key={tf}
-              type="button"
-              disabled={busyFilters}
-              aria-pressed={timeframe === tf}
-              className={`fp-btn ${timeframe === tf ? 'fp-btn--primary' : ''}`}
-              onClick={() => applyFilterChange(tf, selectedBenchmarks)}
-            >
-              {tf}
-            </button>
-          ))}
-        </div>
-
-        <div className="fp-form-row" role="group" aria-label="Benchmark Toggles">
-          <span className="fp-kpi-sub">Benchmarks:</span>
-          {BENCHMARK_OPTIONS.map((b) => {
-            const active = selectedBenchmarks.includes(b.symbol);
-            return (
+        <div style={{ display: 'contents' }} onPointerDownCapture={handleFilterPointerDown}>
+          <div className="fp-form-row" role="group" aria-label="Timeframe Selector">
+            <span className="fp-kpi-sub">Window:</span>
+            {TIMEFRAMES.map((tf) => (
               <button
-                key={b.symbol}
+                key={tf}
                 type="button"
                 disabled={busyFilters}
-                aria-pressed={active}
-                className={`fp-btn ${active ? 'fp-btn--primary' : ''}`}
-                onClick={() => handleToggleBenchmark(b.symbol)}
+                aria-pressed={timeframe === tf}
+                className={`fp-btn ${timeframe === tf ? 'fp-btn--primary' : ''}`}
+                onClick={() => applyFilterChange(tf, selectedBenchmarks)}
               >
-                {b.label}
+                {tf}
               </button>
-            );
-          })}
-          <button
-            type="button"
-            disabled={busyFilters}
-            aria-expanded={showBlendBuilder}
-            className={`fp-btn ${customBenchmark ? 'fp-btn--primary' : ''}`}
-            onClick={() => setShowBlendBuilder((prev) => !prev)}
-          >
-            <SlidersHorizontal size={12} aria-hidden="true" />{' '}
-            {customBenchmark ? 'Custom Blend (Active)' : 'Custom Blend…'}
-          </button>
-        </div>
+            ))}
+          </div>
 
-        <div className="fp-form-row fp-analyst-controls-row">
-          <label className="fp-inline-field" htmlFor="fp-analyst-primary-bm">
-            <span className="fp-kpi-sub">Primary:</span>
-            <select
-              id="fp-analyst-primary-bm"
-              className="fp-select fp-select--compact"
-              value={effectivePrimaryValue}
-              disabled={busyFilters || primarySelectOptions.length === 0}
-              onChange={(e) => {
-                const nextPrimary = e.target.value || null;
-                void applyFilterChange(timeframe, selectedBenchmarks, { primary_benchmark: nextPrimary });
-              }}
-            >
-              {primarySelectOptions.map((sym) => (
-                <option key={sym} value={sym}>
-                  {benchmarkShortLabel(sym)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <form
-            className="fp-inline-field"
-            noValidate
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleCommitRiskFreeRate();
-            }}
-          >
-            <label htmlFor="fp-analyst-rf-rate" className="fp-kpi-sub">
-              Risk-Free (%):
-            </label>
-            <input
-              id="fp-analyst-rf-rate"
-              type="number"
-              min="-50"
-              max="100"
-              step="any"
-              className="fp-input fp-input--compact"
-              style={{ width: 68, minWidth: 0 }}
-              value={rfInput}
+          <div className="fp-form-row" role="group" aria-label="Benchmark Toggles">
+            <span className="fp-kpi-sub">Benchmarks:</span>
+            {BENCHMARK_OPTIONS.map((b) => {
+              const active = selectedBenchmarks.includes(b.symbol);
+              return (
+                <button
+                  key={b.symbol}
+                  type="button"
+                  disabled={busyFilters}
+                  aria-pressed={active}
+                  className={`fp-btn ${active ? 'fp-btn--primary' : ''}`}
+                  onClick={() => handleToggleBenchmark(b.symbol)}
+                >
+                  {b.label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
               disabled={busyFilters}
-              onChange={(e) => {
-                setRfInput(e.target.value);
-                setRfError(null);
-              }}
-              onBlur={() => {
+              aria-expanded={showBlendBuilder}
+              className={`fp-btn ${customBenchmark ? 'fp-btn--primary' : ''}`}
+              onClick={() => setShowBlendBuilder((prev) => !prev)}
+            >
+              <SlidersHorizontal size={12} aria-hidden="true" />{' '}
+              {customBenchmark ? 'Custom Blend (Active)' : 'Custom Blend…'}
+            </button>
+          </div>
+
+          <div className="fp-form-row fp-analyst-controls-row">
+            <label className="fp-inline-field" htmlFor="fp-analyst-primary-bm">
+              <span className="fp-kpi-sub">Primary:</span>
+              <select
+                id="fp-analyst-primary-bm"
+                className="fp-select fp-select--compact"
+                value={effectivePrimaryValue}
+                disabled={busyFilters || primarySelectOptions.length === 0}
+                onChange={(e) => {
+                  const nextPrimary = e.target.value || null;
+                  void applyFilterChange(timeframe, selectedBenchmarks, { primary_benchmark: nextPrimary });
+                }}
+              >
+                {primarySelectOptions.map((sym) => (
+                  <option key={sym} value={sym}>
+                    {benchmarkShortLabel(sym)}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <form
+              className="fp-inline-field"
+              noValidate
+              onSubmit={(e) => {
+                e.preventDefault();
                 void handleCommitRiskFreeRate();
               }}
-            />
-            <button type="submit" className="fp-btn fp-btn--xs" disabled={busyFilters}>
-              Apply
-            </button>
-          </form>
-        </div>
-
-        {rfError && (
-          <div role="alert" className="fp-alert fp-alert--danger" style={{ marginTop: 4 }}>
-            {rfError}
+            >
+              <label htmlFor="fp-analyst-rf-rate" className="fp-kpi-sub">
+                Risk-Free (%):
+              </label>
+              <input
+                id="fp-analyst-rf-rate"
+                type="number"
+                min="-50"
+                max="100"
+                step="any"
+                className="fp-input fp-input--compact"
+                style={{ width: 68, minWidth: 0 }}
+                value={rfInput}
+                disabled={busyFilters}
+                onChange={(e) => {
+                  setRfInput(e.target.value);
+                  setRfError(null);
+                  rfDirtyRef.current = true;
+                }}
+                onFocus={() => {
+                  filterPressRef.current = false;
+                }}
+                onBlur={() => {
+                  const deferred = filterPressRef.current;
+                  filterPressRef.current = false;
+                  if (!deferred) void handleCommitRiskFreeRate();
+                }}
+              />
+              <button type="submit" className="fp-btn fp-btn--xs" disabled={busyFilters}>
+                Apply
+              </button>
+            </form>
           </div>
-        )}
 
-        {showBlendBuilder && (
-          <CustomBenchmarkBuilder
-            availableBenchmarks={performance.available_benchmarks}
-            activeBlend={customBenchmark ?? null}
-            busy={busyFilters}
-            onApply={async (blend) => {
-              const ok = await applyFilterChange(timeframe, selectedBenchmarks, { custom_benchmark: blend });
-              if (ok && mountedRef.current) {
-                setShowBlendBuilder(false);
-              }
-            }}
-            onClear={async () => {
-              const nextPrimary =
-                effectivePrimaryValue === 'CUSTOM' ? selectedBenchmarks[0] ?? null : effectivePrimaryValue || null;
-              const ok = await applyFilterChange(timeframe, selectedBenchmarks, {
-                custom_benchmark: null,
-                primary_benchmark: nextPrimary,
-              });
-              if (ok && mountedRef.current) {
-                setShowBlendBuilder(false);
-              }
-            }}
-            onClose={() => setShowBlendBuilder(false)}
-          />
-        )}
+          {rfError && (
+            <div role="alert" className="fp-alert fp-alert--danger" style={{ marginTop: 4 }}>
+              {rfError}
+            </div>
+          )}
+
+          {showBlendBuilder && (
+            <CustomBenchmarkBuilder
+              availableBenchmarks={performance.available_benchmarks}
+              activeBlend={customBenchmark ?? null}
+              busy={busyFilters}
+              onApply={async (blend) => {
+                const ok = await applyFilterChange(timeframe, selectedBenchmarks, { custom_benchmark: blend });
+                if (ok && mountedRef.current) {
+                  setShowBlendBuilder(false);
+                }
+              }}
+              onClear={async () => {
+                const nextPrimary =
+                  effectivePrimaryValue === 'CUSTOM' ? selectedBenchmarks[0] ?? null : effectivePrimaryValue || null;
+                const ok = await applyFilterChange(timeframe, selectedBenchmarks, {
+                  custom_benchmark: null,
+                  primary_benchmark: nextPrimary,
+                });
+                if (ok && mountedRef.current) {
+                  setShowBlendBuilder(false);
+                }
+              }}
+              onClose={() => setShowBlendBuilder(false)}
+            />
+          )}
+        </div>
 
         {(actionError || chatError) && (
           <div role="alert" className="fp-alert fp-alert--danger">

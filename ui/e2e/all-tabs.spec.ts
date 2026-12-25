@@ -826,6 +826,16 @@ test.describe('Financial Planner — All-Tabs Demo E2E Suite', () => {
     await expect(panel).toContainText('Risk-free 3.25%');
     await expect(rfInput).toHaveValue('3.25');
 
+    // An edited rate followed directly by a timeframe click applies both with that single click
+    await rfInput.fill('3.5');
+    await tfGroup.getByRole('button', { name: '3Y' }).click();
+    await expect(panel).toContainText('Risk-free 3.5%');
+    await expect(tfGroup.getByRole('button', { name: '3Y' })).toHaveAttribute('aria-pressed', 'true');
+    await rfInput.fill('3.25');
+    await tfGroup.getByRole('button', { name: 'ALL' }).click();
+    await expect(panel).toContainText('Risk-free 3.25%');
+    await expect(tfGroup.getByRole('button', { name: 'ALL' })).toHaveAttribute('aria-pressed', 'true');
+
     // Sub-view 2: Benchmarks & Risk
     await panel.getByRole('tab', { name: 'Benchmarks & Risk' }).click();
     const benchTable = panel.locator('.fp-card', { hasText: 'Risk & Benchmark Comparison Table' });
