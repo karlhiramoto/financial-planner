@@ -42,10 +42,6 @@ updates:
       semver-major-days: 14
       semver-minor-days: 7
       semver-patch-days: 3
-    # Keep jsdom on 29.x until minimum supported Node moves to 22.22.2+ / 24.15.0+ (30+ drops older Node 22/24).
-    ignore:
-      - dependency-name: "jsdom"
-        versions: [">=30.0.0"]
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"

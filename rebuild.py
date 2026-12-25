@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     WhichFunc = Callable[[str], str | None]
 
 MIN_PYTHON = (3, 12)
-MIN_NODE = (22, 12)  # Vite 8 engines: ^20.19.0 || >=22.12.0
+MIN_NODE = (24, 15)  # jsdom 30+ engines: ^22.22.2 || ^24.15.0 || >=26.0.0
 
 UI_BUNDLE_REL = Path("server") / "src" / "financial_planner" / "ui_dist" / "dashboard.html"
 UI_BUNDLE_SOFT_LIMIT_BYTES = 2 * 1024 * 1024
@@ -297,14 +297,14 @@ def _install_hint(tool: str, platform_name: str) -> str:
             "linux": "curl -LsSf https://astral.sh/uv/install.sh | sh",
         },
         "node": {
-            "windows": "winget install OpenJS.NodeJS.LTS  (or download Node.js 22.12+ LTS from https://nodejs.org/)",
-            "macos": "brew install node@22  (or download Node.js 22.12+ LTS from https://nodejs.org/)",
-            "linux": "Install Node.js 22.12+ LTS via nvm, NodeSource, or your distro package manager (https://nodejs.org/)",
+            "windows": "winget install OpenJS.NodeJS.LTS  (or download Node.js 24.15+ LTS from https://nodejs.org/)",
+            "macos": "brew install node@24  (or download Node.js 24.15+ LTS from https://nodejs.org/)",
+            "linux": "Install Node.js 24.15+ LTS via nvm, NodeSource, or your distro package manager (https://nodejs.org/)",
         },
         "npm": {
-            "windows": "npm ships with Node.js -- reinstall Node.js 22.12+ LTS (winget install OpenJS.NodeJS.LTS)",
-            "macos": "npm ships with Node.js -- run `brew install node@22` or install from https://nodejs.org/",
-            "linux": "Install npm alongside Node.js 22.12+ LTS (e.g., `sudo apt install nodejs npm` or use nvm)",
+            "windows": "npm ships with Node.js -- reinstall Node.js 24.15+ LTS (winget install OpenJS.NodeJS.LTS)",
+            "macos": "npm ships with Node.js -- run `brew install node@24` or install from https://nodejs.org/",
+            "linux": "Install npm alongside Node.js 24.15+ LTS (e.g., `sudo apt install nodejs npm` or use nvm)",
         },
         "git": {
             "windows": "winget install Git.Git",
@@ -1726,7 +1726,7 @@ def _download_release_bytes(url: str, *, max_bytes: int) -> bytes:
     except urllib.error.HTTPError as exc:
         raise RebuildError(
             f"Could not download '{safe_url}' (HTTP {exc.code}). "
-            "If this version has not been published to GitHub Releases yet, build locally with Node.js 22+."
+            "If this version has not been published to GitHub Releases yet, build locally with Node.js 24.15+."
         ) from exc
     except (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, OSError) as exc:
         raise RebuildError(f"Network error downloading '{safe_url}': {exc}") from exc

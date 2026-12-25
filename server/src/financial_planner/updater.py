@@ -6,7 +6,7 @@ Supports three Antigravity install topologies:
      zip-bomb, zip-slip, symlink, and CSP checks, rollback backup, and Windows-safe
      in-place atomic file replacement.
   2. `git_checkout` — Local git clone (`.git` present). Updates only on a clean working
-     tree on `main` via `git pull --ff-only origin main`, then rebuilds UI with Node.js 22.12+
+     tree on `main` via `git pull --ff-only origin main`, then rebuilds UI with Node.js 24.15+
      if present or fetches the matching SHA-256-verified `dashboard-vX.Y.Z.html` release asset.
   3. `marketplace_readonly` — Read-only unpacked plugin (e.g., Antigravity Marketplace).
      Strictly check-only / advisory; never attempts to overwrite Marketplace-managed files.
@@ -154,7 +154,7 @@ from .util.dates import utc_now_iso as _utc_now_iso
 InstallMode = Literal["release_managed", "git_checkout", "marketplace_readonly", "unknown"]
 
 UPDATE_CHECK_TTL_HOURS = 24
-MIN_NODE_VERSION = (22, 12)
+MIN_NODE_VERSION = (24, 15)
 ALLOWED_GIT_REMOTE_PREFIXES: tuple[str, ...] = ("https://", "ssh://", "git@")
 NODE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)")
 URL_CREDENTIAL_RE = re.compile(r"(https?://)([^/\s?#]+)@", re.IGNORECASE)
@@ -1003,14 +1003,14 @@ def _update_git_checkout(
                     ui_method = "prebuilt_fetch_failed"
                     warnings.append(
                         f"Git checkout updated to v{clean_new_ver}, but fetching prebuilt dashboard.html failed ({fb_exc}). "
-                        "Run `python rebuild.py --ui-only` with Node.js 22.12+."
+                        "Run `python rebuild.py --ui-only` with Node.js 24.15+."
                     )
             else:
                 ui_method = "skipped_untagged_head"
                 warnings.append(
-                    "Node.js 22.12+ is not installed and HEAD is not at a published release tag; "
+                    "Node.js 24.15+ is not installed and HEAD is not at a published release tag; "
                     "kept existing dashboard.html to avoid UI/server version skew. "
-                    "Run `python rebuild.py --ui-only` with Node.js 22.12+ or wait for the next GitHub Release."
+                    "Run `python rebuild.py --ui-only` with Node.js 24.15+ or wait for the next GitHub Release."
                 )
 
     state = _load_update_state(data_dir)

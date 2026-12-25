@@ -68,7 +68,7 @@ financial-planner/
 
 ### Prerequisites
 - Python 3.12+ and `uv` (`uv --version`)
-- Node.js 22.12+ and `npm` (`node --version`)
+- Node.js 24.15+ and `npm` (`node --version`)
 
 ### One-Command Cross-Platform Setup & Post-Pull Rebuild
 ```bash
