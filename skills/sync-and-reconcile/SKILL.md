@@ -56,4 +56,4 @@ Use this **only** when the user wants to migrate existing Net Worth or TMOAP-sty
 
 1. Call `check_plugin_updates(force=True)` when the user asks whether a newer Financial Planner release is available (respects the 24h ETag cache when `force=False`).
 2. Only call `update_plugin(confirm=True)` after explicit user confirmation (`hooks/readonly_guard.py` enforces `force_ask`). The updater verifies SHA-256 checksums and CSP integrity on GitHub Release bundles (or fast-forwards a clean `main` git checkout and refreshes the dashboard UI) without ever touching `ledger.db`, `profile.yaml`, or OS Keyring.
-3. If `restart_required` is `true`, remind the user to restart `financial-planner_planner` in Antigravity MCP Servers settings (or reload Antigravity) to activate the new server code.
+3. If `restart_required` is `true`, follow the returned restart guidance (Antigravity: restart `financial-planner_planner` in MCP Servers settings; Claude Code: restart or reconnect with `/mcp`; Claude Desktop: quit and reopen the app) to activate the new server code.

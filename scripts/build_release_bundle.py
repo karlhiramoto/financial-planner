@@ -385,11 +385,12 @@ def _collect_release_files(repo_root: Path) -> list[tuple[str, Path]]:
         )
 
     # Enforce installer/updater zip safety caps upfront so `--verify-only` catches budget regressions before publish.
-    if len(collected) + 1 > MAX_ZIP_FILES:
+    # Reserve 2 slots for generated `RELEASE_METADATA.json` (both archives) and `manifest.json` (`.mcpb`).
+    if len(collected) + 2 > MAX_ZIP_FILES:
         raise ReleaseBundleError(
-            f"Release bundle has {len(collected) + 1} files, exceeding installer limit ({MAX_ZIP_FILES})."
+            f"Release bundle has {len(collected) + 2} files, exceeding installer limit ({MAX_ZIP_FILES})."
         )
-    seen_ci: set[str] = {"release_metadata.json"}
+    seen_ci: set[str] = {"release_metadata.json", "manifest.json"}
     total_bytes = 0
     for arcname, src in sorted(collected.items()):
         _safe_zip_member_path(arcname, error_cls=ReleaseBundleError)
@@ -433,8 +434,16 @@ def _collect_release_files(repo_root: Path) -> list[tuple[str, Path]]:
     return sorted(collected.items(), key=lambda pair: pair[0])
 
 
-# Not `UV_PROJECT`: uv rejects an empty value and refuses to start.
-DESKTOP_BLANKED_ENV = ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME")
+# Not `UV_PROJECT` (uv rejects empty; overridden via `--project`), nor `UV_NO_SYNC` / `UV_NO_PROJECT` /
+# `UV_LOCKED` / `UV_ACTIVE` (uv rejects empty boolish vars; explicitly set to `"0"` below).
+DESKTOP_BLANKED_ENV = (
+    "UV_PROJECT_ENVIRONMENT",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PLUGIN_ROOT",
+    "PLUGIN_DATA",
+)
 
 
 def _desktop_manifest_bytes(repo_root: Path) -> bytes:
@@ -460,6 +469,8 @@ def _desktop_manifest_bytes(repo_root: Path) -> bytes:
                 "args": [
                     "--directory",
                     "${__dirname}/server",
+                    "--project",
+                    "${__dirname}/server",
                     "run",
                     "--frozen",
                     "--no-config",
@@ -469,8 +480,14 @@ def _desktop_manifest_bytes(repo_root: Path) -> bytes:
                 ],
                 "env": {
                     "PYTHONUTF8": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "UV_COMPILE_BYTECODE": "1",
                     "UV_NO_PROGRESS": "1",
-                    # Never inherit another project's environment (`launch_mcp.py` strips these too).
+                    "UV_NO_SYNC": "0",
+                    "UV_NO_PROJECT": "0",
+                    "UV_LOCKED": "0",
+                    "UV_ACTIVE": "0",
+                    # Never inherit another project's environment or host paths (`launch_mcp.py` strips these too).
                     **dict.fromkeys(DESKTOP_BLANKED_ENV, ""),
                     # Blank or unexpanded values fall back to the default folder (see `_data_dir.py`).
                     "FINANCIAL_PLANNER_DATA_DIR": "${user_config.data_dir}",
@@ -548,6 +565,14 @@ def build_release_bundle(
         root / "server" / "src" / "financial_planner" / "constants.py"
     )
     entries = _collect_release_files(root)
+    entry_names = {arcname for arcname, _ in entries}
+    desktop_manifest_bytes = _desktop_manifest_bytes(root)
+    desktop_manifest = json.loads(desktop_manifest_bytes.decode("utf-8"))
+    entry_point = desktop_manifest.get("server", {}).get("entry_point")
+    if not isinstance(entry_point, str) or entry_point not in entry_names:
+        raise ReleaseBundleError(
+            f"Generated .mcpb manifest entry_point '{entry_point}' is not present in release files."
+        )
     managed_files = sorted([arcname for arcname, _ in entries] + ["RELEASE_METADATA.json"])
 
     resolved_sha = (commit_sha or _detect_git_commit(root)).strip()
@@ -600,7 +625,7 @@ def build_release_bundle(
 
     generated = {"RELEASE_METADATA.json": metadata_bytes}
     _write_deterministic_zip(zip_path, entries, generated)
-    _write_deterministic_zip(mcpb_path, entries, {**generated, "manifest.json": _desktop_manifest_bytes(root)})
+    _write_deterministic_zip(mcpb_path, entries, {**generated, "manifest.json": desktop_manifest_bytes})
 
     zip_sha = sha256_file(zip_path)
     checksum_lines = [

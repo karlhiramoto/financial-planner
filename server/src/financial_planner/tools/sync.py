@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
 from typing import Any, Literal
@@ -451,74 +450,75 @@ def register(ctx: ToolContext) -> None:
         if len(checkpoints) > 100:
             raise ValueError("checkpoints cannot exceed 100 entries per call.")
 
-        accounts_by_id = {str(a["id"]): a for a in runtime.repo.list_accounts(active_only=True)}
-        saved = 0
-        with runtime.repo.immediate_transaction() as conn:
-            for idx, cp in enumerate(checkpoints):
-                if not isinstance(cp, dict):
-                    raise ValueError(f"checkpoints[{idx}] must be an object.")
-                acct_id = str(cp.get("account_id") or "").strip()
-                if not acct_id or acct_id not in accounts_by_id:
-                    raise ValueError(f"checkpoints[{idx}]: active account '{acct_id}' not found.")
-                raw_date_val = cp.get("as_of_date")
-                raw_date = raw_date_val.strip() if isinstance(raw_date_val, str) else ""
-                if not ISO_DATE_RE.match(raw_date):
-                    raise ValueError(f"checkpoints[{idx}]: as_of_date must be a valid YYYY-MM-DD date.")
-                try:
-                    date.fromisoformat(raw_date)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"checkpoints[{idx}]: as_of_date must be a valid YYYY-MM-DD date."
-                    ) from exc
-                raw_total = cp.get("total_local")
-                if raw_total is None or isinstance(raw_total, bool):
-                    raise ValueError(f"checkpoints[{idx}]: total_local is required and must be numeric.")
-                try:
-                    total_local = float(raw_total)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"checkpoints[{idx}]: total_local must be numeric.") from exc
-                if not math.isfinite(total_local) or abs(total_local) > 1e12:
-                    raise ValueError(f"checkpoints[{idx}]: total_local must be finite and within ±1e12.")
-
-                def _opt_finite(key: str, _cp: dict[str, Any] = cp, _idx: int = idx) -> float | None:
-                    v = _cp.get(key)
-                    if v is None or v == "":
-                        return None
-                    if isinstance(v, bool):
-                        raise ValueError(f"checkpoints[{_idx}]: {key} must be numeric.")
+        with runtime.sync_lease() as lease:
+            accounts_by_id = {str(a["id"]): a for a in lease.repo.list_accounts(active_only=True)}
+            saved = 0
+            with lease.repo.immediate_transaction() as conn:
+                for idx, cp in enumerate(checkpoints):
+                    if not isinstance(cp, dict):
+                        raise ValueError(f"checkpoints[{idx}] must be an object.")
+                    acct_id = str(cp.get("account_id") or "").strip()
+                    if not acct_id or acct_id not in accounts_by_id:
+                        raise ValueError(f"checkpoints[{idx}]: active account '{acct_id}' not found.")
+                    raw_date_val = cp.get("as_of_date")
+                    raw_date = raw_date_val.strip() if isinstance(raw_date_val, str) else ""
+                    if not ISO_DATE_RE.match(raw_date):
+                        raise ValueError(f"checkpoints[{idx}]: as_of_date must be a valid YYYY-MM-DD date.")
                     try:
-                        fv = float(v)
+                        date.fromisoformat(raw_date)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"checkpoints[{idx}]: as_of_date must be a valid YYYY-MM-DD date."
+                        ) from exc
+                    raw_total = cp.get("total_local")
+                    if raw_total is None or isinstance(raw_total, bool):
+                        raise ValueError(f"checkpoints[{idx}]: total_local is required and must be numeric.")
+                    try:
+                        total_local = float(raw_total)
                     except (TypeError, ValueError) as exc:
-                        raise ValueError(f"checkpoints[{_idx}]: {key} must be numeric.") from exc
-                    if not math.isfinite(fv) or abs(fv) > 1e12:
-                        raise ValueError(f"checkpoints[{_idx}]: {key} must be finite and within ±1e12.")
-                    return fv
+                        raise ValueError(f"checkpoints[{idx}]: total_local must be numeric.") from exc
+                    if not math.isfinite(total_local) or abs(total_local) > 1e12:
+                        raise ValueError(f"checkpoints[{idx}]: total_local must be finite and within ±1e12.")
 
-                cash_local = _opt_finite("cash_local")
-                holdings_local = _opt_finite("holdings_local")
-                acct_ccy = str(accounts_by_id[acct_id].get("currency") or "USD").strip().upper()
-                ccy = str(cp.get("currency") or acct_ccy).strip().upper()
-                if len(ccy) != 3 or not (ccy.isascii() and ccy.isalpha()):
-                    raise ValueError(f"checkpoints[{idx}]: currency must be a 3-letter ASCII ISO-4217 code.")
-                raw_src = cp.get("source")
-                if raw_src is not None and (not isinstance(raw_src, str) or CONTROL_CHAR_RE.search(raw_src)):
-                    raise ValueError(f"checkpoints[{idx}]: source cannot contain control characters.")
-                src = (raw_src.strip()[:64] if isinstance(raw_src, str) else "") or "manual_checkpoint"
-                runtime.repo.upsert_account_balance_history(
-                    {
-                        "account_id": acct_id,
-                        "as_of_date": raw_date,
-                        "currency": ccy,
-                        "total_value_local": total_local,
-                        "cash_balance_local": cash_local,
-                        "holdings_value_local": holdings_local,
-                        "source": src,
-                    },
-                    conn=conn,
-                )
-                saved += 1
+                    def _opt_finite(key: str, _cp: dict[str, Any] = cp, _idx: int = idx) -> float | None:
+                        v = _cp.get(key)
+                        if v is None or v == "":
+                            return None
+                        if isinstance(v, bool):
+                            raise ValueError(f"checkpoints[{_idx}]: {key} must be numeric.")
+                        try:
+                            fv = float(v)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(f"checkpoints[{_idx}]: {key} must be numeric.") from exc
+                        if not math.isfinite(fv) or abs(fv) > 1e12:
+                            raise ValueError(f"checkpoints[{_idx}]: {key} must be finite and within ±1e12.")
+                        return fv
 
-        refreshed = maybe_refresh_reconstructed_history(runtime.repo)
+                    cash_local = _opt_finite("cash_local")
+                    holdings_local = _opt_finite("holdings_local")
+                    acct_ccy = str(accounts_by_id[acct_id].get("currency") or "USD").strip().upper()
+                    ccy = str(cp.get("currency") or acct_ccy).strip().upper()
+                    if len(ccy) != 3 or not (ccy.isascii() and ccy.isalpha()):
+                        raise ValueError(f"checkpoints[{idx}]: currency must be a 3-letter ASCII ISO-4217 code.")
+                    raw_src = cp.get("source")
+                    if raw_src is not None and (not isinstance(raw_src, str) or CONTROL_CHAR_RE.search(raw_src)):
+                        raise ValueError(f"checkpoints[{idx}]: source cannot contain control characters.")
+                    src = (raw_src.strip()[:64] if isinstance(raw_src, str) else "") or "manual_checkpoint"
+                    lease.repo.upsert_account_balance_history(
+                        {
+                            "account_id": acct_id,
+                            "as_of_date": raw_date,
+                            "currency": ccy,
+                            "total_value_local": total_local,
+                            "cash_balance_local": cash_local,
+                            "holdings_value_local": holdings_local,
+                            "source": src,
+                        },
+                        conn=conn,
+                    )
+                    saved += 1
+
+            refreshed = maybe_refresh_reconstructed_history(lease.repo)
         return {
             "status": "saved",
             "checkpoints_saved": saved,
@@ -530,10 +530,17 @@ def register(ctx: ToolContext) -> None:
         """Switch to an isolated anonymized demo ledger (`demo_ledger.db`) without touching live data."""
         with runtime._lifecycle_lock:
             runtime.assert_no_active_sync("load_demo_data")
-            demo_db = runtime.data_dir / "demo_ledger.db"
-            with runtime.exclusive_ledger("load_demo_data", demo_db) if reset else nullcontext():
-                counts = runtime.activate_demo_mode(reset=reset)
-                nw = compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+            nw_box: dict[str, Any] = {}
+
+            def _capture_snapshot(repo: Any, seeded_nw: dict[str, Any] | None) -> None:
+                nw_box["nw"] = (
+                    seeded_nw if seeded_nw is not None else compute_net_worth_summary(repo, persist_snapshot=True)
+                )
+
+            counts = runtime.activate_demo_mode(
+                reset=reset, operation="load_demo_data", after_ready=_capture_snapshot
+            )
+            nw = nw_box["nw"]
         return {
             "status": "seeded",
             "data_mode": "demo",
@@ -548,7 +555,7 @@ def register(ctx: ToolContext) -> None:
         with runtime._lifecycle_lock:
             runtime.assert_no_active_sync("switch_data_mode")
             if mode == "demo":
-                runtime.activate_demo_mode(reset=False)
+                runtime.activate_demo_mode(reset=False, operation="switch_data_mode")
             else:
                 runtime.activate_live_mode()
         return {"status": "switched", "data_mode": "demo" if runtime.demo else "live"}

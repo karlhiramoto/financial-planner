@@ -17,7 +17,8 @@ export function resolveHostLayout(ctx: McpUiHostContext | undefined): HostLayout
   const size = ctx?.containerDimensions;
   const maxHeight = size && 'maxHeight' in size ? size.maxHeight : undefined;
   return {
-    clippedInline: ctx?.displayMode === 'inline' && typeof maxHeight === 'number',
+    clippedInline:
+      ctx?.displayMode === 'inline' && typeof maxHeight === 'number' && Number.isFinite(maxHeight) && maxHeight > 0,
     canExpand: ctx?.availableDisplayModes?.includes('fullscreen') ?? false,
   };
 }

@@ -31,7 +31,7 @@ interface Props {
 const INSTALL_MODE_LABELS: Record<PluginUpdateStatus['install_mode'], string> = {
   release_managed: 'Managed Release',
   git_checkout: 'Git Checkout',
-  marketplace_readonly: 'Marketplace Managed',
+  marketplace_readonly: 'Host Managed',
   unknown: 'Custom Install',
 };
 

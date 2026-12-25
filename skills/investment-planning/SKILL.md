@@ -19,8 +19,8 @@ description: >-
 ## Procedure
 1. **Run Deterministic Accumulation Simulation:**
    - Call `simulate_working_years_plan(monthly_surplus_usd=<amount>, horizon_years=<years>, extra_mortgage_usd=<amount>)` using the user's monthly surplus, horizon, and optional extra mortgage principal payment.
-2. **Open Interactive Planning View (Antigravity only):**
-   - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="planning")` so the user can adjust sliders and inspect the waterfall, mortgage-vs-invest card, RSU diversification table, and FI trajectory chart side-by-side.
+2. **Open Interactive Planning View (MCP App Hosts):**
+   - When running with an interactive dashboard host (Antigravity, or Claude Desktop with the Financial Planner extension), call `open_financial_dashboard(tab="planning")` so the user can adjust sliders and inspect the waterfall, mortgage-vs-invest card, RSU diversification table, and FI trajectory chart side-by-side.
 
 ## Presenting Structured Findings
 - **FI & Coast-FI Summary:** Current investable portfolio, annual spending (in USD, EUR, GBP, CHF, or JPY converted at current FX), net rental cash-flow offset, FI target, Coast-FI target, projected years to FI, and FI age.

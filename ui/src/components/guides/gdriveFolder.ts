@@ -27,9 +27,7 @@ export function buildGdriveFolderGuide(base: GuideBase): InstitutionLinkingGuide
             { code: 'gdrive_oauth:token_json' },
             ') cannot be verified while your OS Keyring is ',
             { strong: ctx.keyringUnavailableState === 'locked' ? 'locked' : 'unavailable' },
-            '; your agent app’s ',
-            { code: 'gdrive' },
-            ' plugin sync above remains available without OS Keyring access.',
+            '; your agent app’s Google Drive integration above remains available without OS Keyring access.',
           ]
         : [
             'For direct sync outside chat (standalone mode), store ',

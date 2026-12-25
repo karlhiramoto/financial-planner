@@ -580,15 +580,17 @@
       }
 
       if (method === "ui/request-display-mode") {
+        const nextMode = reqParams.mode === "fullscreen" ? "fullscreen" : "inline";
+        recordTimeline("ui/request-display-mode", { requested: reqParams.mode, granted: nextMode });
         if (hasId) {
           postToFrame({
             jsonrpc: "2.0",
             id: msg.id,
-            result: { mode: reqParams.mode === "fullscreen" ? "fullscreen" : "inline" }
+            result: { mode: nextMode }
           });
         }
         if (state.surface === "claude_inline") {
-          state.displayMode = reqParams.mode === "fullscreen" ? "fullscreen" : "inline";
+          state.displayMode = nextMode;
           postToFrame({
             jsonrpc: "2.0",
             method: "ui/notifications/host-context-changed",
@@ -641,9 +643,9 @@
     }
 
     function reloadFrame(opts) {
+      state.displayMode = "inline";
       if (opts && typeof opts === "object") {
         if (opts.surface !== undefined) state.surface = normalizeSurface(opts.surface);
-        state.displayMode = "inline";
         if (opts.theme !== undefined) state.theme = normalizeTheme(opts.theme);
         if (opts.launch !== undefined) state.launch = normalizeLaunch(opts.launch);
         if (opts.tab !== undefined) state.tab = opts.tab || null;

@@ -38,10 +38,12 @@ class HostProfile:
 
     # Register the `ui://` dashboard and the app-only `app_*` tools.
     app_tools: bool
-    # Hide and reject app-only tools unless the client declared the MCP Apps extension.
+    # Hide and reject app-only tools and UI resource unless the client declared the MCP Apps extension.
     require_ui_capability: bool
     # `open_financial_dashboard` returns only headline totals; the UI fetches each tab itself.
     lean_dashboard: bool
+    # Allow in-place self-updates when install_mode permits (False for host-managed extensions like `.mcpb`).
+    allow_self_update: bool
     # Holdings per account in the `open_financial_dashboard(tab="accounts")` snapshot (None = all).
     holdings_limit_per_account: int | None
     # `_meta.ui` fields for the dashboard HTML content item.
@@ -49,17 +51,24 @@ class HostProfile:
     dashboard_description: str
     # Formatted with `mode`, `tab`, and `currency`.
     dashboard_headline: str
+    # Formatted with `mode`, `tab`, and `currency` when a live session does not declare MCP Apps support.
+    text_only_dashboard_headline: str
     restart_hint: str
     managed_update_hint: str
 
 
 _OPENED_HEADLINE = "Financial Planner ({mode} mode) opened on tab '{tab}' in {currency}."
+_TEXT_ONLY_HEADLINE = (
+    "Financial Planner ({mode} mode) summary for '{tab}' in {currency} "
+    "(text only: the interactive dashboard needs Antigravity or the Claude Desktop extension)."
+)
 
 HOST_PROFILES: dict[str, HostProfile] = {
     "antigravity": HostProfile(
         app_tools=True,
         require_ui_capability=False,
         lean_dashboard=False,
+        allow_self_update=True,
         holdings_limit_per_account=None,
         resource_ui_meta={"prefersBorder": False},
         dashboard_description=(
@@ -68,6 +77,7 @@ HOST_PROFILES: dict[str, HostProfile] = {
             "Returns a concise text summary for the LLM (`content`) and structured data for the UI."
         ),
         dashboard_headline=_OPENED_HEADLINE,
+        text_only_dashboard_headline=_TEXT_ONLY_HEADLINE,
         restart_hint="Restart 'financial-planner_planner' in Antigravity MCP Servers settings to activate it.",
         managed_update_hint="This installation is managed by Antigravity Marketplace, which updates automatically.",
     ),
@@ -76,6 +86,7 @@ HOST_PROFILES: dict[str, HostProfile] = {
         app_tools=False,
         require_ui_capability=False,
         lean_dashboard=False,
+        allow_self_update=True,
         holdings_limit_per_account=25,
         resource_ui_meta={},
         dashboard_description=(
@@ -84,10 +95,8 @@ HOST_PROFILES: dict[str, HostProfile] = {
             "(it needs Antigravity or the Claude Desktop extension); this tool returns text and structured "
             "summary data only."
         ),
-        dashboard_headline=(
-            "Financial Planner ({mode} mode) summary for '{tab}' in {currency} "
-            "(text only: the interactive dashboard needs Antigravity or the Claude Desktop extension)."
-        ),
+        dashboard_headline=_TEXT_ONLY_HEADLINE,
+        text_only_dashboard_headline=_TEXT_ONLY_HEADLINE,
         restart_hint="Restart Claude Code (or reconnect the planner server with /mcp) to activate it.",
         managed_update_hint="Update the plugin with `claude plugin update financial-planner@financial-planner`.",
     ),
@@ -95,6 +104,7 @@ HOST_PROFILES: dict[str, HostProfile] = {
         app_tools=True,
         require_ui_capability=True,
         lean_dashboard=True,
+        allow_self_update=False,
         holdings_limit_per_account=None,
         # `preferredDisplayMode` is a Claude extension to `_meta.ui`: open in the side panel.
         resource_ui_meta={"prefersBorder": False, "preferredDisplayMode": "fullscreen"},
@@ -103,6 +113,7 @@ HOST_PROFILES: dict[str, HostProfile] = {
             "optional. Returns headline totals only; use the other Financial Planner tools for details."
         ),
         dashboard_headline=_OPENED_HEADLINE,
+        text_only_dashboard_headline=_TEXT_ONLY_HEADLINE,
         restart_hint="Quit and reopen Claude Desktop to activate it.",
         managed_update_hint=(
             "Download the new `.mcpb` from the GitHub release and install it under Settings > Extensions."

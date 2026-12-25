@@ -7,7 +7,7 @@ and the `app_*` backup tools moved verbatim from `main.create_server` (Phase 5.6
 from __future__ import annotations
 
 import base64
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from typing import Any, Literal
 
 from pydantic import StrictBool
@@ -44,7 +44,7 @@ def register(ctx: ToolContext) -> None:
         passphrase: str | None,
         include_backup_list: bool,
     ) -> dict[str, Any]:
-        with runtime._lifecycle_lock:
+        with runtime._lifecycle_lock, runtime.shared_ledger("export_database_backup"):
             runtime.reload_live_profile_if_changed()
             res = create_backup_archive(
                 repo=runtime.repo,
@@ -90,7 +90,7 @@ def register(ctx: ToolContext) -> None:
         credentials_only: bool,
     ) -> dict[str, Any]:
         if credentials_only:
-            ledger_guard: AbstractContextManager[None] = nullcontext()
+            ledger_guard: AbstractContextManager[None] = runtime.shared_ledger(tool_name, runtime.repo.db_path)
         else:
             runtime.assert_no_active_sync(tool_name)
             ledger_guard = runtime.exclusive_ledger(tool_name, runtime.repo.db_path)

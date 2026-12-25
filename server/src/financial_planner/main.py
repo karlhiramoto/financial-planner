@@ -129,6 +129,7 @@ def create_server(
         secret_store=secret_store,
         ip_checker=ip_checker,
         connector_overrides=connector_overrides,
+        host=host,
     )
 
     mcp = FastMCP("financial-planner")
@@ -144,7 +145,7 @@ def create_server(
     # ── UI Resource ───────────────────────────────────────────────────────
 
     if host.require_ui_capability:
-        mcp.add_middleware(AppCapabilityGate(registered_app_tools))
+        mcp.add_middleware(AppCapabilityGate(registered_app_tools, app_resource_uris=(APP_URI,)))
 
     if host.app_tools:
 

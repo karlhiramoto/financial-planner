@@ -283,7 +283,7 @@ def _prewarm_runtime_venv(
     if not uv_bin:
         return (
             False,
-            "Could not locate `uv` to pre-warm Python dependencies; Antigravity will sync dependencies on restart.",
+            "Could not locate `uv` to pre-warm Python dependencies; the server will sync dependencies on restart.",
         )
 
     cmd = [
@@ -877,6 +877,7 @@ def _update_git_checkout(
     latest_assets: dict[str, str],
     runner: CommandRunner,
     http_client: httpx.Client | None,
+    restart_hint: str | None = None,
 ) -> dict[str, Any]:
     git_bin = shutil.which("git")
     if not git_bin:
@@ -1038,18 +1039,30 @@ def _update_git_checkout(
 
     restart_required = head_changed or new_version != PACKAGE_VERSION
     if restart_required:
+        effective_restart_ui = (
+            restart_hint
+            if restart_hint is not None
+            else (
+                "Restart 'financial-planner_planner' in Antigravity MCP Servers settings (or reload Antigravity) "
+                "to activate updated server code."
+            )
+        )
+        effective_restart_no_ui = (
+            restart_hint
+            if restart_hint is not None
+            else "Restart 'financial-planner_planner' in Antigravity MCP Servers settings to activate updated server code."
+        )
         if ui_updated:
             msg = (
                 f"Updated git checkout to v{new_version} (UI refreshed via {ui_method}). "
                 + (" ".join(warnings) + " " if warnings else "")
-                + "Restart 'financial-planner_planner' in Antigravity MCP Servers settings (or reload Antigravity) "
-                "to activate updated server code."
+                + effective_restart_ui
             )
         else:
             msg = (
                 f"Updated git checkout to v{new_version}, but the UI bundle was not rebuilt ({ui_method}). "
                 + (" ".join(warnings) + " " if warnings else "")
-                + "Restart 'financial-planner_planner' in Antigravity MCP Servers settings to activate updated server code."
+                + effective_restart_no_ui
             )
     elif warnings:
         msg = f"Git checkout is already up to date (v{new_version}), but: {' '.join(warnings)}"
@@ -1081,6 +1094,7 @@ def apply_plugin_update(
     target_version: str | None = None,
     http_client: httpx.Client | None = None,
     runner: CommandRunner = _default_command_runner,
+    restart_hint: str | None = None,
 ) -> dict[str, Any]:
     """Download, verify, and atomically apply a plugin update according to install mode."""
     if not _UPDATE_APPLY_LOCK.acquire(blocking=False):
@@ -1163,6 +1177,7 @@ def apply_plugin_update(
                 latest_assets=latest_assets,
                 runner=runner,
                 http_client=http_client,
+                restart_hint=restart_hint,
             )
             if metadata_warning:
                 git_res.setdefault("warnings", []).append(metadata_warning)
@@ -1233,10 +1248,17 @@ def apply_plugin_update(
         )
         warnings: list[str] = [venv_warn] if venv_warn else []
 
+        effective_restart = (
+            restart_hint
+            if restart_hint is not None
+            else (
+                "Restart 'financial-planner_planner' in Antigravity "
+                "MCP Servers settings (or reload Antigravity) to activate the new server version."
+            )
+        )
         msg = (
             f"Updated Financial Planner from v{previous_version} to v{resolved_target} "
-            f"({file_count} verified files). Restart 'financial-planner_planner' in Antigravity "
-            "MCP Servers settings (or reload Antigravity) to activate the new server version."
+            f"({file_count} verified files). {effective_restart}"
         )
         if warnings:
             msg = f"{msg} ({' '.join(warnings)})"

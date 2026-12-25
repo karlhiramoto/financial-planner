@@ -61,7 +61,7 @@ Cloud wealth trackers charge $100+/year, upload your entire financial life to th
 
 ## Visual Tour (9 Interactive Dashboard Tabs)
 
-Every tab below runs as a single-file, zero-external-request MCP App docked right beside your Antigravity chat window — or standalone in your browser via `npm run harness`. *(All screenshots use built-in synthetic Demo Mode data.)*
+Every tab below runs as a single-file, zero-external-request MCP App docked right beside your Antigravity or Claude Desktop chat window — or standalone in your browser via `npm run harness`. *(All screenshots use built-in synthetic Demo Mode data.)*
 
 <table>
   <tr>

@@ -15,6 +15,8 @@ import re
 from datetime import date
 from typing import Any, Literal
 
+from fastmcp.apps.config import UI_EXTENSION_ID
+from fastmcp.server.dependencies import get_context
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 from pydantic import StrictBool
@@ -111,7 +113,17 @@ def register(ctx: ToolContext) -> None:
         conns = _build_connections_payload()
         data_mode = "demo" if runtime.demo else "live"
         totals = nw["totals"]
-        headline = host.dashboard_headline.format(mode=data_mode, tab=tab, currency=active_ccy)
+        session_lacks_ui = False
+        if host.require_ui_capability:
+            try:
+                req_ctx = get_context()
+                _ = req_ctx.session  # raises RuntimeError outside an active client session
+            except RuntimeError:
+                session_lacks_ui = False
+            else:
+                session_lacks_ui = not req_ctx.client_supports_extension(UI_EXTENSION_ID)
+        headline_template = host.text_only_dashboard_headline if session_lacks_ui else host.dashboard_headline
+        headline = headline_template.format(mode=data_mode, tab=tab, currency=active_ccy)
         fx_rates = nw.get("fx_rates_usd") or {}
         fx_label = (
             format_fx_pair(active_ccy, float(fx_rates.get(active_ccy, 1.0)))
@@ -151,6 +163,9 @@ def register(ctx: ToolContext) -> None:
                     # Lets the inline card convert `totals` before any tab has loaded.
                     "fx_usd_per_eur": nw["fx_usd_per_eur"],
                     "fx_rates_usd": fx_rates,
+                    "fx_as_of": nw.get("fx_as_of"),
+                    "fx_warnings": nw.get("fx_warnings") or [],
+                    "stale_sources": nw.get("stale_sources") or [],
                 },
             )
         structured: dict[str, Any] = {
@@ -193,16 +208,17 @@ def register(ctx: ToolContext) -> None:
             )
         elif tab == "spending":
             s_start, s_end = _resolve_spending_window("90D")
-            structured["spending"] = compute_spending_analysis(
-                runtime.repo,
-                start_date=s_start,
-                end_date=s_end,
-                currency=active_ccy,
-                include_pending=False,
-                run_pipeline=True,
-                transaction_limit=100,
-                uncategorized_group_limit=25,
-            )
+            with runtime._lifecycle_lock, runtime.shared_ledger("open_financial_dashboard"):
+                structured["spending"] = compute_spending_analysis(
+                    runtime.repo,
+                    start_date=s_start,
+                    end_date=s_end,
+                    currency=active_ccy,
+                    include_pending=False,
+                    run_pipeline=True,
+                    transaction_limit=100,
+                    uncategorized_group_limit=25,
+                )
         elif tab == "real_estate":
             structured["real_estate"] = compute_real_estate_summary(
                 runtime.repo,
@@ -467,17 +483,18 @@ def register(ctx: ToolContext) -> None:
                 start_date=raw_start,
                 end_date=raw_end,
             )
-            base_info["spending"] = compute_spending_analysis(
-                runtime.repo,
-                start_date=s_start,
-                end_date=s_end,
-                currency=active_ccy,
-                include_pending=include_pending,
-                run_pipeline=True,
-                transaction_limit=250,
-                category_filter=category_filter,
-                uncategorized_group_limit=50,
-            )
+            with runtime._lifecycle_lock, runtime.shared_ledger("app_get_dashboard_state"):
+                base_info["spending"] = compute_spending_analysis(
+                    runtime.repo,
+                    start_date=s_start,
+                    end_date=s_end,
+                    currency=active_ccy,
+                    include_pending=include_pending,
+                    run_pipeline=True,
+                    transaction_limit=250,
+                    category_filter=category_filter,
+                    uncategorized_group_limit=50,
+                )
         elif tab == "real_estate":
             raw_prop_id = f.get("property_id")
             if raw_prop_id is not None and not isinstance(raw_prop_id, str):
@@ -956,26 +973,27 @@ def register(ctx: ToolContext) -> None:
         allocation_filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Set or reset a sync-safe ticker -> investment category override and refresh Accounts & Allocation."""
-        runtime.reload_live_profile_if_changed()
-        clean_ticker = _validate_ticker_input(ticker)
-        if not isinstance(reset_to_auto, bool):
-            raise ValueError("reset_to_auto must be a boolean.")
-        req_ccy = _resolve_strict_currency(currency)
-        alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_set_ticker_category"):
+            runtime.reload_live_profile_if_changed()
+            clean_ticker = _validate_ticker_input(ticker)
+            if not isinstance(reset_to_auto, bool):
+                raise ValueError("reset_to_auto must be a boolean.")
+            req_ccy = _resolve_strict_currency(currency)
+            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
 
-        if reset_to_auto:
-            res = runtime.repo.delete_ticker_category(clean_ticker, reclassify=True)
-        else:
-            if not isinstance(category, str) or not category.strip():
-                raise ValueError("category is required when reset_to_auto is false.")
-            res = runtime.repo.set_ticker_category(clean_ticker, category, source="user")
+            if reset_to_auto:
+                res = runtime.repo.delete_ticker_category(clean_ticker, reclassify=True)
+            else:
+                if not isinstance(category, str) or not category.strip():
+                    raise ValueError("category is required when reset_to_auto is false.")
+                res = runtime.repo.set_ticker_category(clean_ticker, category, source="user")
 
-        refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
-        return {
-            "status": "ok",
-            "mapping": res,
-            **refreshed,
-        }
+            refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
+            return {
+                "status": "ok",
+                "mapping": res,
+                **refreshed,
+            }
 
     @_app_tool("app_import_ticker_categories")
     def app_import_ticker_categories(
@@ -986,118 +1004,119 @@ def register(ctx: ToolContext) -> None:
         allocation_filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Bulk-import sync-safe ticker -> category overrides from structured rows or pasted CSV/TSV text."""
-        runtime.reload_live_profile_if_changed()
-        if not isinstance(apply_auto_reclassify, bool):
-            raise ValueError("apply_auto_reclassify must be a boolean.")
-        req_ccy = _resolve_strict_currency(currency)
-        alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_import_ticker_categories"):
+            runtime.reload_live_profile_if_changed()
+            if not isinstance(apply_auto_reclassify, bool):
+                raise ValueError("apply_auto_reclassify must be a boolean.")
+            req_ccy = _resolve_strict_currency(currency)
+            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
 
-        if raw_text is not None:
-            if not isinstance(raw_text, str):
-                raise ValueError("raw_text must be a string or null.")
-            if len(raw_text.encode("utf-8")) > MAX_TICKER_CATEGORY_TEXT_BYTES:
-                raise ValueError("raw_text exceeds maximum size of 256 KB.")
-        if mappings is not None:
-            if not isinstance(mappings, list):
-                raise ValueError("mappings must be a list of {ticker, category} objects or null.")
-            if len(mappings) > MAX_TICKER_CATEGORY_IMPORT_ROWS:
-                raise ValueError(f"mappings cannot exceed {MAX_TICKER_CATEGORY_IMPORT_ROWS} entries per call.")
+            if raw_text is not None:
+                if not isinstance(raw_text, str):
+                    raise ValueError("raw_text must be a string or null.")
+                if len(raw_text.encode("utf-8")) > MAX_TICKER_CATEGORY_TEXT_BYTES:
+                    raise ValueError("raw_text exceeds maximum size of 256 KB.")
+            if mappings is not None:
+                if not isinstance(mappings, list):
+                    raise ValueError("mappings must be a list of {ticker, category} objects or null.")
+                if len(mappings) > MAX_TICKER_CATEGORY_IMPORT_ROWS:
+                    raise ValueError(f"mappings cannot exceed {MAX_TICKER_CATEGORY_IMPORT_ROWS} entries per call.")
 
-        has_raw = isinstance(raw_text, str) and bool(raw_text.strip())
-        has_mappings = isinstance(mappings, list) and len(mappings) > 0
-        if not has_raw and not has_mappings:
-            raise ValueError("Provide either non-empty 'mappings' or non-empty 'raw_text' to import ticker categories.")
+            has_raw = isinstance(raw_text, str) and bool(raw_text.strip())
+            has_mappings = isinstance(mappings, list) and len(mappings) > 0
+            if not has_raw and not has_mappings:
+                raise ValueError("Provide either non-empty 'mappings' or non-empty 'raw_text' to import ticker categories.")
 
-        batch_known = list(runtime.repo.list_available_investment_categories())
-        batch_known_cf = {c.casefold() for c in batch_known}
-        combined_by_ticker: dict[str, dict[str, str]] = {}
-        skipped_rows = 0
-        warnings: list[str] = []
+            batch_known = list(runtime.repo.list_available_investment_categories())
+            batch_known_cf = {c.casefold() for c in batch_known}
+            combined_by_ticker: dict[str, dict[str, str]] = {}
+            skipped_rows = 0
+            warnings: list[str] = []
 
-        if has_raw and isinstance(raw_text, str):
-            parsed = parse_ticker_category_text(raw_text, known_categories=batch_known)
-            skipped_rows += int(parsed.get("skipped_rows", 0))
-            warnings.extend(str(w) for w in (parsed.get("warnings") or []))
-            for item in parsed.get("mappings") or []:
-                raw_t = item.get("normalized_ticker") or item.get("ticker")
-                clean_t = _validate_ticker_input(raw_t)
-                canon_t = normalize_ticker_for_yahoo(clean_t)
-                if not canon_t:
-                    continue
-                clean_c = validate_investment_category_label(
-                    item.get("category"),
-                    allow_uncategorized=False,
-                    known_categories=batch_known,
-                )
-                if clean_c.casefold() not in batch_known_cf:
-                    batch_known.append(clean_c)
-                    batch_known_cf.add(clean_c.casefold())
-                combined_by_ticker[canon_t] = {
-                    "ticker": str(item.get("ticker") or canon_t),
-                    "normalized_ticker": canon_t,
-                    "category": clean_c,
-                }
-
-        if has_mappings and isinstance(mappings, list):
-            for idx, item in enumerate(mappings):
-                if not isinstance(item, dict):
-                    raise ValueError(f"mappings[{idx}] must be an object with 'ticker' and 'category'.")
-                raw_t = item.get("ticker") if item.get("ticker") is not None else item.get("normalized_ticker")
-                clean_t = _validate_ticker_input(raw_t)
-                canon_t = normalize_ticker_for_yahoo(clean_t)
-                if not canon_t:
-                    raise ValueError(f"mappings[{idx}] contains an invalid ticker.")
-                clean_c = validate_investment_category_label(
-                    item.get("category"),
-                    allow_uncategorized=False,
-                    known_categories=batch_known,
-                )
-                if clean_c.casefold() not in batch_known_cf:
-                    batch_known.append(clean_c)
-                    batch_known_cf.add(clean_c.casefold())
-                prev = combined_by_ticker.get(canon_t)
-                if prev is not None and prev["category"].casefold() != clean_c.casefold():
-                    warnings.append(
-                        f"Conflicting categories for '{canon_t}' ('{prev['category']}' vs '{clean_c}'); "
-                        f"using '{clean_c}'."
+            if has_raw and isinstance(raw_text, str):
+                parsed = parse_ticker_category_text(raw_text, known_categories=batch_known)
+                skipped_rows += int(parsed.get("skipped_rows", 0))
+                warnings.extend(str(w) for w in (parsed.get("warnings") or []))
+                for item in parsed.get("mappings") or []:
+                    raw_t = item.get("normalized_ticker") or item.get("ticker")
+                    clean_t = _validate_ticker_input(raw_t)
+                    canon_t = normalize_ticker_for_yahoo(clean_t)
+                    if not canon_t:
+                        continue
+                    clean_c = validate_investment_category_label(
+                        item.get("category"),
+                        allow_uncategorized=False,
+                        known_categories=batch_known,
                     )
-                combined_by_ticker[canon_t] = {
-                    "ticker": clean_t,
-                    "normalized_ticker": canon_t,
-                    "category": clean_c,
-                }
+                    if clean_c.casefold() not in batch_known_cf:
+                        batch_known.append(clean_c)
+                        batch_known_cf.add(clean_c.casefold())
+                    combined_by_ticker[canon_t] = {
+                        "ticker": str(item.get("ticker") or canon_t),
+                        "normalized_ticker": canon_t,
+                        "category": clean_c,
+                    }
 
-        deduped_mappings = list(combined_by_ticker.values())
-        if not deduped_mappings:
-            detail = f": {'; '.join(warnings[:3])}" if warnings else "."
-            raise ValueError(f"No valid ticker-to-category mappings found{detail}")
-        if len(deduped_mappings) > MAX_TICKER_CATEGORY_IMPORT_ROWS:
-            raise ValueError(
-                f"Cannot import more than {MAX_TICKER_CATEGORY_IMPORT_ROWS} unique ticker mappings in a single call "
-                f"(received {len(deduped_mappings)})."
-            )
+            if has_mappings and isinstance(mappings, list):
+                for idx, item in enumerate(mappings):
+                    if not isinstance(item, dict):
+                        raise ValueError(f"mappings[{idx}] must be an object with 'ticker' and 'category'.")
+                    raw_t = item.get("ticker") if item.get("ticker") is not None else item.get("normalized_ticker")
+                    clean_t = _validate_ticker_input(raw_t)
+                    canon_t = normalize_ticker_for_yahoo(clean_t)
+                    if not canon_t:
+                        raise ValueError(f"mappings[{idx}] contains an invalid ticker.")
+                    clean_c = validate_investment_category_label(
+                        item.get("category"),
+                        allow_uncategorized=False,
+                        known_categories=batch_known,
+                    )
+                    if clean_c.casefold() not in batch_known_cf:
+                        batch_known.append(clean_c)
+                        batch_known_cf.add(clean_c.casefold())
+                    prev = combined_by_ticker.get(canon_t)
+                    if prev is not None and prev["category"].casefold() != clean_c.casefold():
+                        warnings.append(
+                            f"Conflicting categories for '{canon_t}' ('{prev['category']}' vs '{clean_c}'); "
+                            f"using '{clean_c}'."
+                        )
+                    combined_by_ticker[canon_t] = {
+                        "ticker": clean_t,
+                        "normalized_ticker": canon_t,
+                        "category": clean_c,
+                    }
 
-        reclassified_count = 0
-        with runtime.repo.immediate_transaction() as conn:
-            bulk_res = runtime.repo.bulk_upsert_ticker_categories(
-                deduped_mappings,
-                source="csv_import",
-                conn=conn,
-            )
-            if apply_auto_reclassify:
-                reclass_res = runtime.repo.reclassify_unlocked_holdings(conn=conn)
-                reclassified_count = int(reclass_res.get("updated_count", 0))
+            deduped_mappings = list(combined_by_ticker.values())
+            if not deduped_mappings:
+                detail = f": {'; '.join(warnings[:3])}" if warnings else "."
+                raise ValueError(f"No valid ticker-to-category mappings found{detail}")
+            if len(deduped_mappings) > MAX_TICKER_CATEGORY_IMPORT_ROWS:
+                raise ValueError(
+                    f"Cannot import more than {MAX_TICKER_CATEGORY_IMPORT_ROWS} unique ticker mappings in a single call "
+                    f"(received {len(deduped_mappings)})."
+                )
 
-        refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
-        return {
-            "status": "ok",
-            "imported_count": int(bulk_res["imported_count"]),
-            "holdings_updated": int(bulk_res["holdings_updated"]),
-            "skipped_rows": skipped_rows,
-            "warnings": warnings,
-            "reclassified_count": reclassified_count,
-            **refreshed,
-        }
+            reclassified_count = 0
+            with runtime.repo.immediate_transaction() as conn:
+                bulk_res = runtime.repo.bulk_upsert_ticker_categories(
+                    deduped_mappings,
+                    source="csv_import",
+                    conn=conn,
+                )
+                if apply_auto_reclassify:
+                    reclass_res = runtime.repo.reclassify_unlocked_holdings(conn=conn)
+                    reclassified_count = int(reclass_res.get("updated_count", 0))
+
+            refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
+            return {
+                "status": "ok",
+                "imported_count": int(bulk_res["imported_count"]),
+                "holdings_updated": int(bulk_res["holdings_updated"]),
+                "skipped_rows": skipped_rows,
+                "warnings": warnings,
+                "reclassified_count": reclassified_count,
+                **refreshed,
+            }
 
     @_app_tool("app_reclassify_holdings")
     def app_reclassify_holdings(
@@ -1105,20 +1124,21 @@ def register(ctx: ToolContext) -> None:
         allocation_filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Re-apply sync-safe overrides and built-in taxonomy classification across all latest active holdings."""
-        runtime.reload_live_profile_if_changed()
-        req_ccy = _resolve_strict_currency(currency)
-        alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_reclassify_holdings"):
+            runtime.reload_live_profile_if_changed()
+            req_ccy = _resolve_strict_currency(currency)
+            alloc_contrib, alloc_mode, alloc_max_drift = _parse_allocation_filters(allocation_filters)
 
-        res = runtime.repo.reclassify_unlocked_holdings()
-        refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
-        return {
-            "status": "ok",
-            "updated_count": int(res["updated_count"]),
-            "unchanged_count": int(res["unchanged_count"]),
-            "locked_count": int(res["locked_count"]),
-            "changes": list(res["changes"]),
-            **refreshed,
-        }
+            res = runtime.repo.reclassify_unlocked_holdings()
+            refreshed = _allocation_refresh_bundle(req_ccy, alloc_contrib, alloc_mode, alloc_max_drift)
+            return {
+                "status": "ok",
+                "updated_count": int(res["updated_count"]),
+                "unchanged_count": int(res["unchanged_count"]),
+                "locked_count": int(res["locked_count"]),
+                "changes": list(res["changes"]),
+                **refreshed,
+            }
 
     @_app_tool("app_rebuild_net_worth_history")
     async def app_rebuild_net_worth_history(
@@ -1199,41 +1219,41 @@ def register(ctx: ToolContext) -> None:
         source: str = "manual_checkpoint",
     ) -> dict[str, Any]:
         """Record a historical account balance checkpoint from the Overview tab and refresh reconstructed history."""
-        runtime.reload_live_profile_if_changed()
-        req_ccy = _resolve_strict_currency(display_currency)
-        acct_id = str(account_id or "").strip()
-        accounts_by_id = {str(a["id"]): a for a in runtime.repo.list_accounts(active_only=True)}
-        if not acct_id or acct_id not in accounts_by_id:
-            raise ValueError(f"Active account '{acct_id}' not found.")
-        if not isinstance(as_of_date, str):
-            raise ValueError("as_of_date must be a YYYY-MM-DD string.")
-        clean_date = as_of_date.strip()
-        if not ISO_DATE_RE.match(clean_date):
-            raise ValueError(f"as_of_date must be a valid YYYY-MM-DD date, got '{as_of_date}'.")
-        try:
-            date.fromisoformat(clean_date)
-        except ValueError as exc:
-            raise ValueError(f"as_of_date must be a valid YYYY-MM-DD date, got '{as_of_date}'.") from exc
-        if isinstance(total_local, bool) or not math.isfinite(float(total_local)) or abs(float(total_local)) > 1e12:
-            raise ValueError("total_local must be a finite number within ±1e12.")
-        acct_ccy = str(accounts_by_id[acct_id].get("currency") or "USD").strip().upper()
-        ccy = (str(currency).strip().upper() if currency else acct_ccy)
-        if len(ccy) != 3 or not (ccy.isascii() and ccy.isalpha()):
-            raise ValueError("currency must be a 3-letter ASCII ISO-4217 code.")
-        if not isinstance(source, str) or CONTROL_CHAR_RE.search(source):
-            raise ValueError("source cannot contain control characters.")
-        clean_src = source.strip()[:64] or "manual_checkpoint"
-        runtime.repo.upsert_account_balance_history(
-            {
-                "account_id": acct_id,
-                "as_of_date": clean_date,
-                "currency": ccy,
-                "total_value_local": float(total_local),
-                "source": clean_src,
+        with runtime.sync_lease(reload_profile=True) as lease:
+            req_ccy = _resolve_strict_currency(display_currency)
+            acct_id = str(account_id or "").strip()
+            accounts_by_id = {str(a["id"]): a for a in lease.repo.list_accounts(active_only=True)}
+            if not acct_id or acct_id not in accounts_by_id:
+                raise ValueError(f"Active account '{acct_id}' not found.")
+            if not isinstance(as_of_date, str):
+                raise ValueError("as_of_date must be a YYYY-MM-DD string.")
+            clean_date = as_of_date.strip()
+            if not ISO_DATE_RE.match(clean_date):
+                raise ValueError(f"as_of_date must be a valid YYYY-MM-DD date, got '{as_of_date}'.")
+            try:
+                date.fromisoformat(clean_date)
+            except ValueError as exc:
+                raise ValueError(f"as_of_date must be a valid YYYY-MM-DD date, got '{as_of_date}'.") from exc
+            if isinstance(total_local, bool) or not math.isfinite(float(total_local)) or abs(float(total_local)) > 1e12:
+                raise ValueError("total_local must be a finite number within ±1e12.")
+            acct_ccy = str(accounts_by_id[acct_id].get("currency") or "USD").strip().upper()
+            ccy = (str(currency).strip().upper() if currency else acct_ccy)
+            if len(ccy) != 3 or not (ccy.isascii() and ccy.isalpha()):
+                raise ValueError("currency must be a 3-letter ASCII ISO-4217 code.")
+            if not isinstance(source, str) or CONTROL_CHAR_RE.search(source):
+                raise ValueError("source cannot contain control characters.")
+            clean_src = source.strip()[:64] or "manual_checkpoint"
+            lease.repo.upsert_account_balance_history(
+                {
+                    "account_id": acct_id,
+                    "as_of_date": clean_date,
+                    "currency": ccy,
+                    "total_value_local": float(total_local),
+                    "source": clean_src,
+                }
+            )
+            maybe_refresh_reconstructed_history(lease.repo)
+            return {
+                "status": "saved",
+                "net_worth": compute_net_worth_summary(lease.repo, currency=req_ccy),
             }
-        )
-        maybe_refresh_reconstructed_history(runtime.repo)
-        return {
-            "status": "saved",
-            "net_worth": compute_net_worth_summary(runtime.repo, currency=req_ccy),
-        }
