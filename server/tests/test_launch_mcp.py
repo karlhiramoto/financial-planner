@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -766,7 +767,8 @@ def test_mcp_config_launcher_handles_empty_and_placeholder_plugin_data_end_to_en
             assert stat.S_IMODE(fallback_data_dir.stat().st_mode) == 0o700
 
 
-def test_mcp_config_launcher_exits_zero_on_sigterm(tmp_path: Path) -> None:
+@pytest.mark.parametrize("close_stdin_first", [False, True])
+def test_mcp_config_launcher_exits_zero_on_sigterm(tmp_path: Path, close_stdin_first: bool) -> None:
     if sys.platform == "win32":
         pytest.skip("POSIX SIGTERM test")
     uv_bin = shutil.which("uv")
@@ -807,6 +809,7 @@ def test_mcp_config_launcher_exits_zero_on_sigterm(tmp_path: Path) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
+        start_new_session=True,
     )
     try:
         assert proc.stdin is not None and proc.stdout is not None
@@ -833,16 +836,32 @@ def test_mcp_config_launcher_exits_zero_on_sigterm(tmp_path: Path) -> None:
         )
         assert json.loads(line)["id"] == 1
 
-        proc.send_signal(signal.SIGTERM)
+        if close_stdin_first:
+            proc.stdin.close()
+            time.sleep(0.02)
+            deadline = time.monotonic() + 10.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+        else:
+            proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=10)
         stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        assert rc == 0, f"Expected clean exit 0 on SIGTERM, got {rc}; stderr={stderr_out}"
+        assert rc == 0, f"Expected clean exit 0 on SIGTERM (close_stdin_first={close_stdin_first}), got {rc}; stderr={stderr_out}"
         assert "Traceback" not in stderr_out
         assert "error:" not in stderr_out.lower()
         assert "exit status" not in stderr_out.lower()
     finally:
         if proc.poll() is None:
-            proc.kill()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
             proc.wait(timeout=5)
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None:

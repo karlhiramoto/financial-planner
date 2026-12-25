@@ -246,6 +246,7 @@ def cli(argv: list[str] | None = None) -> None:
         print("financial-planner-mcp: " + str(exc), file=sys.stderr)
         raise SystemExit(2) from None
 
+    clean_exit = False
     prev_sigterm = _install_clean_shutdown_handlers()
     try:
         mcp, _ = create_server(
@@ -256,10 +257,17 @@ def cli(argv: list[str] | None = None) -> None:
         try:
             mcp.run()
         except KeyboardInterrupt:
-            return
+            pass
+        clean_exit = True
     finally:
         if prev_sigterm is not None and hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, prev_sigterm)
+            if clean_exit and argv is None:
+                # Keep SIGTERM ignored at the kernel level through Py_FinalizeEx so a host's
+                # close(stdin) -> SIGTERM shutdown sequence cannot kill interpreter teardown with
+                # -15 (translated by `uv` into exit status 143).
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            else:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":
