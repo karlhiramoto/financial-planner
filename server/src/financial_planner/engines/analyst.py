@@ -18,6 +18,7 @@ Implements exact mathematical formulas from `design/04-financial-engines.md#2`:
 
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import statistics
@@ -25,7 +26,7 @@ from datetime import date, timedelta
 from typing import Any, Literal
 
 from ..connectors.market_data import normalize_ticker_for_yahoo
-from ..constants import RESERVED_ANALYST_SERIES_KEYS
+from ..constants import MAX_ANALYST_BENCHMARKS, RESERVED_ANALYST_SERIES_KEYS
 from ..db.enums import AccountGroup, classify_account_group
 from ..db.repository import LedgerRepository
 from ..util.currency import (
@@ -201,6 +202,9 @@ def _month_end_sample(
 
     returns: list[float | None] = []
     for prev_idx, curr_idx in zip(month_indices, month_indices[1:], strict=False):
+        if _ym_diff(dates[prev_idx][:7], dates[curr_idx][:7]) != 1:
+            returns.append(None)
+            continue
         sub_slice = aligned_port_returns[prev_idx:curr_idx]
         if any(r is not None for r in sub_slice) and port_wealth[prev_idx] > 0.0:
             returns.append(max(-1.0, (port_wealth[curr_idx] / port_wealth[prev_idx]) - 1.0))
@@ -244,6 +248,73 @@ def _resample_for_statistics(
     return month_indices, stat_dates, stat_returns, stat_ppy, stat_freq, True
 
 
+def _last_day_of_month(ym: str) -> str:
+    """Return the ISO calendar month-end date (`YYYY-MM-DD`) for `YYYY-MM`."""
+    yr, mo = int(ym[:4]), int(ym[5:7])
+    last_day = calendar.monthrange(yr, mo)[1]
+    return date(yr, mo, last_day).isoformat()
+
+
+def _good_friday(year: int) -> date:
+    """Return Gregorian Good Friday for `year` (anonymous Meeus/Jones/Butcher Easter algorithm)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l_val = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l_val) // 451
+    month, day_rem = divmod(h + l_val - 7 * m + 114, 31)
+    return date(year, month, day_rem + 1) - timedelta(days=2)
+
+
+def _last_weekday_of_month(ym: str) -> str:
+    """Return the last non-Good-Friday/Memorial-Day weekday (`Mon`–`Fri`) of `YYYY-MM` as ISO `YYYY-MM-DD`."""
+    yr, mo = int(ym[:4]), int(ym[5:7])
+    dt = date(yr, mo, calendar.monthrange(yr, mo)[1])
+    while (
+        dt.weekday() >= 5
+        or (mo == 3 and dt == _good_friday(yr))
+        or (mo == 5 and dt.day == 31 and dt.weekday() == 0)
+    ):
+        dt -= timedelta(days=1)
+    return dt.isoformat()
+
+
+def _normalize_yfinance_monthly_bar_dates(rows: list[dict[str, Any]]) -> tuple[list[str], list[float]]:
+    """Map day-01 `yfinance` monthly bars onto month-end trading days to prevent mid-month lookahead.
+
+    Yahoo Finance `interval="1mo"` bars are stamped on `YYYY-MM-01` while holding the month-end close.
+    Determines whether each `yfinance` day-01 bar is monthly using local spacing (no other bar in the
+    same `YYYY-MM` and adjacent gaps `>= 20` days when neighbors exist) so mixed monthly+daily histories
+    still normalize their monthly segment. Returns `(sorted_dates, prices)` with any same-date collisions
+    deterministically deduplicated so `_lookup_prior` (`bisect_right`) always receives a strictly sorted axis.
+    """
+    raw_dates = [str(r["as_of_date"])[:10] for r in rows]
+    raw_prices = [float(r["adj_close"]) for r in rows]
+    if len(raw_dates) < 2:
+        return raw_dates, raw_prices
+    ym_counts: dict[str, int] = {}
+    for dt_s in raw_dates:
+        ym = dt_s[:7]
+        ym_counts[ym] = ym_counts.get(ym, 0) + 1
+    parsed_dts = [_to_date(d) for d in raw_dates]
+    by_date: dict[str, float] = {}
+    for idx, (row, dt_s, px) in enumerate(zip(rows, raw_dates, raw_prices, strict=True)):
+        is_yf_first = str(row.get("source") or "").startswith("yfinance") and dt_s[8:10] == "01"
+        if is_yf_first and ym_counts[dt_s[:7]] == 1:
+            prev_gap = (parsed_dts[idx] - parsed_dts[idx - 1]).days if idx > 0 else 30
+            next_gap = (parsed_dts[idx + 1] - parsed_dts[idx]).days if idx + 1 < len(parsed_dts) else 30
+            norm_dt = _last_weekday_of_month(dt_s[:7]) if (prev_gap >= 20 and next_gap >= 20) else dt_s
+        else:
+            norm_dt = dt_s
+        by_date[norm_dt] = px
+    sorted_items = sorted(by_date.items())
+    return [d for d, _ in sorted_items], [p for _, p in sorted_items]
+
+
 def _benchmark_component_symbols(symbol: str, custom_weights: dict[str, float] | None) -> list[str]:
     """Return the cached price symbols behind a single or blended benchmark."""
     if symbol == "60/40":
@@ -253,40 +324,107 @@ def _benchmark_component_symbols(symbol: str, custom_weights: dict[str, float] |
     return [symbol]
 
 
-def _benchmark_updates_slower_than_stats(
+def _benchmark_effective_ppy(
     repo: LedgerRepository,
     symbol: str,
     custom_weights: dict[str, float] | None,
     *,
     start: str,
     end: str,
-    stat_periods_per_year: float,
-) -> bool:
-    """True when daily/weekly statistics would mostly compare against carried-forward benchmark prices.
+) -> float:
+    """Estimate the effective update cadence (periods/year) of a benchmark across `[start, end]`.
 
-    Yahoo benchmark bars are cached monthly, so on a daily ledger all but one benchmark return per month would be 0%.
+    Filters invalid/non-positive prices identically to `_load_benchmark_series_on_dates` and
+    guards against bursty or trailing-stale bars (e.g., 21 daily bars in January + 1 bar in December,
+    or daily bars stopping mid-year) using both density and max-gap checks from effective inception
+    through `end` without penalizing late-starting benchmarks for pre-inception window length.
     """
-    if stat_periods_per_year <= 12.0:
-        return False
+    end_dt = _to_date(end)
+    min_ppy = 252.0
     for comp in _benchmark_component_symbols(symbol, custom_weights):
-        bar_dates = [str(r["as_of_date"])[:10] for r in repo.list_benchmark_prices(comp)]
+        valid_rows = [
+            r
+            for r in repo.list_benchmark_prices(comp)
+            if math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 0.0
+        ]
+        bar_dates, _ = _normalize_yfinance_monthly_bar_dates(valid_rows)
         prior = [d for d in bar_dates if d <= start][-1:]
-        bar_ppy, _ = _infer_periods_per_year(prior + [d for d in bar_dates if start < d <= end])
-        if bar_ppy < stat_periods_per_year:
-            return True
-    return False
+        window_dates = prior + [d for d in bar_dates if start < d <= end]
+        if len(window_dates) < 2:
+            return 0.0
+        bar_ppy, _ = _infer_periods_per_year(window_dates)
+        if len(window_dates) >= 2:
+            # Measure span from effective inception (avoid penalizing late-starting benchmarks)
+            start_dt = _to_date(start)
+            eff_start_dt = start_dt if prior else _to_date(window_dates[0])
+            eff_span_days = max(0, (end_dt - eff_start_dt).days)
+            interior_gaps = [
+                (_to_date(window_dates[i]) - max(_to_date(window_dates[i - 1]), eff_start_dt)).days
+                for i in range(1, len(window_dates))
+            ]
+            trailing_gap = max(0, (end_dt - _to_date(window_dates[-1])).days)
+            all_gaps = interior_gaps + ([trailing_gap] if trailing_gap > 0 else [])
+            max_gap = max(all_gaps) if all_gaps else 0
+            wide_interior_gaps = sum(1 for g in interior_gaps if g > 65)
+            max_interior_gap = max(interior_gaps) if interior_gaps else 0
+            if eff_span_days >= 60:
+                obs_intervals = len(window_dates) - 1
+                if (
+                    trailing_gap > 65
+                    or obs_intervals < eff_span_days / 45.0
+                    or wide_interior_gaps >= 2
+                    or max_interior_gap > 95
+                ):
+                    bar_ppy = min(bar_ppy, 4.0)
+                elif max_gap > 14 or obs_intervals < eff_span_days / 20.0:
+                    bar_ppy = min(bar_ppy, 12.0)
+        min_ppy = min(min_ppy, bar_ppy)
+    return min_ppy
+
+
+def _benchmark_last_settled_date(
+    repo: LedgerRepository,
+    symbol: str,
+    custom_weights: dict[str, float] | None,
+    *,
+    end: str,
+) -> str | None:
+    """Return the earliest last-settled normalized bar date `<= end` across all components of `symbol`."""
+    settled_dates: list[str] = []
+    for comp in _benchmark_component_symbols(symbol, custom_weights):
+        valid_rows = [
+            r
+            for r in repo.list_benchmark_prices(comp)
+            if math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 0.0
+        ]
+        bar_dates, _ = _normalize_yfinance_monthly_bar_dates(valid_rows)
+        in_range = [d for d in bar_dates if d <= end]
+        if not in_range:
+            return None
+        settled_dates.append(in_range[-1])
+    return min(settled_dates) if settled_dates else None
 
 
 def _paired_benchmark_returns(
     stat_dates: list[str],
     port_returns: list[float | None],
     bench_vals: list[float | None],
+    *,
+    require_consecutive_months: bool = False,
+    skip_multi_month_gaps: bool = False,
+    last_settled_date: str | None = None,
 ) -> tuple[dict[str, float], list[float], list[float]]:
     """Return benchmark returns by period-end date plus the paired portfolio/benchmark return lists."""
     by_date: dict[str, float] = {}
     paired_p: list[float] = []
     paired_b: list[float] = []
     for k in range(1, len(stat_dates)):
+        if last_settled_date is not None and stat_dates[k - 1] >= last_settled_date:
+            continue
+        if require_consecutive_months and _ym_diff(stat_dates[k - 1][:7], stat_dates[k][:7]) != 1:
+            continue
+        if skip_multi_month_gaps and _ym_diff(stat_dates[k - 1][:7], stat_dates[k][:7]) > 1:
+            continue
         v0 = bench_vals[k - 1]
         v1 = bench_vals[k]
         if v0 is None or v1 is None or v0 <= 0.0:
@@ -383,8 +521,7 @@ def _load_benchmark_series_on_dates(
     if len(rows) < 2:
         return None, f"No cached historical prices for '{symbol}'. Run GLOBAL market sync first."
 
-    b_dates = [str(r["as_of_date"]) for r in rows]
-    b_prices = [float(r["adj_close"]) for r in rows]
+    b_dates, b_prices = _normalize_yfinance_monthly_bar_dates(rows)
     b_ccy = str(rows[-1].get("currency") or "USD").upper()
 
     b_fx_dates: list[str] = []
@@ -466,15 +603,16 @@ def _build_calendar_and_monthly_returns(
     for yr in sorted_years:
         first_idx, end_idx = year_bounds[yr]
         # A row covers its year only when it starts near Jan 1 and, for past years, ends near Dec 31.
-        # A stale prior-year observation must not stretch it, so prefer this year's own early-January value.
+        # Never chain across a stale prior-year observation (< Dec 1); anchor on this year's first snapshot instead.
         prev_year_bounds = year_bounds.get(yr - 1)
         starts_in_january = _to_date(dates[first_idx]) <= date(yr, 1, 15)
-        if prev_year_bounds is not None:
+        has_fresh_prior = (
+            prev_year_bounds is not None
+            and _to_date(dates[prev_year_bounds[1]]) >= date(yr - 1, 12, 1)
+        )
+        if has_fresh_prior and prev_year_bounds is not None:
             anchor_idx = prev_year_bounds[1]
-            starts_near_boundary = _to_date(dates[anchor_idx]) >= date(yr - 1, 12, 1)
-            if not starts_near_boundary and starts_in_january and first_idx < end_idx:
-                anchor_idx = first_idx
-                starts_near_boundary = True
+            starts_near_boundary = True
         else:
             anchor_idx = first_idx
             starts_near_boundary = starts_in_january
@@ -652,9 +790,12 @@ def _unsettled_month(rows: list[dict[str, Any]]) -> str | None:
     A monthly bar is stamped on the 1st but holds the price from whenever it was fetched. Securities and benchmarks
     are refreshed by different actions, so their newest bars can cover different parts of the same month.
     """
-    if not rows or not str(rows[-1].get("source") or "").startswith("yfinance"):
+    if not rows:
         return None
-    return str(rows[-1]["as_of_date"])[:7]
+    newest = max(rows, key=lambda r: str(r.get("as_of_date") or ""))
+    if not str(newest.get("source") or "").startswith("yfinance"):
+        return None
+    return str(newest["as_of_date"])[:7]
 
 
 def _compute_holdings_risk(
@@ -702,22 +843,22 @@ def _compute_holdings_risk(
 
     # Single batch read of cached security_prices (zero N+1 queries, zero network)
     sec_rows = repo.list_security_prices(start_date=lookback_start)
-    prices_by_sym: dict[str, list[tuple[str, float, str]]] = {}
+    valid_sec_rows: list[tuple[str, str, float, str]] = []
     rows_by_sym: dict[str, list[dict[str, Any]]] = {}
     for row in sec_rows:
-        rows_by_sym.setdefault(str(row["symbol"]).strip().upper(), []).append(row)
-    unsettled_by_sym = {key: _unsettled_month(sym_rows) for key, sym_rows in rows_by_sym.items()}
-    for row in sec_rows:
-        sym = str(row["symbol"]).strip().upper()
-        if str(row["as_of_date"])[:7] == unsettled_by_sym[sym]:
-            continue
         adj = row.get("adj_close")
         px = float(adj) if (adj is not None and math.isfinite(float(adj)) and float(adj) > 1e-9) else float(row["close_price"])
         if not math.isfinite(px) or px <= 1e-9:
             continue
-        prices_by_sym.setdefault(sym, []).append(
-            (str(row["as_of_date"])[:10], px, str(row.get("currency") or "USD").upper())
-        )
+        sym = str(row["symbol"]).strip().upper()
+        rows_by_sym.setdefault(sym, []).append(row)
+        valid_sec_rows.append((sym, str(row["as_of_date"])[:10], px, str(row.get("currency") or "USD").upper()))
+    unsettled_by_sym = {key: _unsettled_month(sym_rows) for key, sym_rows in rows_by_sym.items()}
+    prices_by_sym: dict[str, list[tuple[str, float, str]]] = {}
+    for sym, dt_s, px, px_ccy in valid_sec_rows:
+        if dt_s[:7] == unsettled_by_sym[sym]:
+            continue
+        prices_by_sym.setdefault(sym, []).append((dt_s, px, px_ccy))
 
     fx_series_map, fx_latest_map = _build_fx_lookup_maps(repo)
 
@@ -761,12 +902,16 @@ def _compute_holdings_risk(
             for bm_fallback in bm_candidates:
                 if not bm_fallback:
                     continue
-                unsettled = _unsettled_month(bm_fallback)
+                valid_bm = [
+                    r
+                    for r in bm_fallback
+                    if math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 1e-9
+                ]
+                unsettled = _unsettled_month(valid_bm)
                 bm_pts = [
                     (str(r["as_of_date"])[:10], float(r["adj_close"]), str(r.get("currency") or "USD").upper())
-                    for r in bm_fallback
+                    for r in valid_bm
                     if str(r["as_of_date"])[:7] != unsettled
-                    and math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 1e-9
                 ]
                 if _distinct_months(bm_pts) > _distinct_months(pts):
                     pts = bm_pts
@@ -804,7 +949,7 @@ def _compute_holdings_risk(
     bench_monthly_rets: dict[str, float] = {}
     if holding_month_dates:
         all_yms = sorted(holding_month_dates.keys())
-        bm_target_dates = [holding_month_dates[ym] for ym in all_yms]
+        bm_target_dates = [_last_day_of_month(ym) for ym in all_yms]
         bm_vals, _ = _load_benchmark_series_on_dates(
             repo,
             risk_bench_symbol,
@@ -816,12 +961,17 @@ def _compute_holdings_risk(
             custom_weights=custom_benchmark if risk_bench_symbol == "CUSTOM" else None,
         )
         if bm_vals is not None:
-            # Skip months from the benchmark's own newest bar onward: that bar may be stale, and later ones are missing
-            bench_unsettled = [
-                newest
-                for comp in _benchmark_component_symbols(risk_bench_symbol, custom_benchmark)
-                if (newest := _unsettled_month(repo.list_benchmark_prices(comp, start_date=lookback_start))) is not None
-            ]
+            # Query full component history (without lookback_start), filtering valid prices, so frozen pre-lookback bars are caught
+            bench_unsettled = []
+            for comp in _benchmark_component_symbols(risk_bench_symbol, custom_benchmark):
+                comp_valid = [
+                    r
+                    for r in repo.list_benchmark_prices(comp)
+                    if math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 0.0
+                ]
+                newest = _unsettled_month(comp_valid)
+                if newest is not None:
+                    bench_unsettled.append(newest)
             first_unsettled = min(bench_unsettled) if bench_unsettled else None
             for k in range(1, len(all_yms)):
                 if first_unsettled is not None and all_yms[k] >= first_unsettled:
@@ -925,6 +1075,18 @@ def _compute_holdings_risk(
         mix_r2_pct = _round_clean(mix_reg["r_squared"] * 100.0, 1) if mix_reg["r_squared"] is not None else None
         mix_corr = _round_clean(mix_reg["correlation"], 3) if mix_reg["correlation"] is not None else None
 
+    hr_note: str | None = None
+    if mix_beta is not None and len(bm_common) < len(common_yms):
+        hr_note = (
+            f"Benchmark regression uses {len(bm_common)} of {len(common_yms)} months "
+            f"({bm_common[0]} to {bm_common[-1]}) due to shorter settled benchmark history."
+        )
+    elif mix_beta is None and len(bm_common) < HOLDINGS_RISK_MIN_MONTHS:
+        hr_note = (
+            f"Holdings beta unavailable vs. {risk_bench_label}: only {len(bm_common)} of {len(common_yms)} "
+            f"settled months overlap (requires ≥ {HOLDINGS_RISK_MIN_MONTHS})."
+        )
+
     holdings_risk: dict[str, Any] = {
         "available": True,
         "benchmark_symbol": risk_bench_symbol,
@@ -941,7 +1103,7 @@ def _compute_holdings_risk(
         "beta": mix_beta,
         "r_squared_pct": mix_r2_pct,
         "correlation": mix_corr,
-        "note": None,
+        "note": hr_note,
     }
     return holdings_risk, per_holding_stats
 
@@ -1155,12 +1317,23 @@ def analyze_portfolio_performance(
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Expected one of {sorted(VALID_TIMEFRAMES)}.")
     risk_free_rate = validate_finite("risk_free_rate", risk_free_rate, min_val=-0.5, max_val=1.0)
     if custom_benchmark is not None:
+        canonical_custom: dict[str, float] = {}
         for bm_k, bm_w in custom_benchmark.items():
-            if str(bm_k).strip().lower() in RESERVED_ANALYST_SERIES_KEYS:
+            clean_k = str(bm_k).strip().upper()
+            if clean_k.lower() in RESERVED_ANALYST_SERIES_KEYS:
                 raise ValueError(f"custom_benchmark symbol '{bm_k}' collides with a reserved series key.")
-            validate_finite(f"custom_benchmark[{bm_k!r}]", bm_w)
+            w_f = validate_finite(f"custom_benchmark[{bm_k!r}]", bm_w)
+            if w_f <= 0.0 or (clean_k in canonical_custom and canonical_custom[clean_k] <= 0.0):
+                canonical_custom[clean_k] = min(canonical_custom.get(clean_k, w_f), w_f)
+            else:
+                canonical_custom[clean_k] = canonical_custom.get(clean_k, 0.0) + w_f
+        custom_benchmark = canonical_custom
 
-    clean_primary = primary_benchmark.strip() if isinstance(primary_benchmark, str) and primary_benchmark.strip() else None
+    clean_primary = (
+        primary_benchmark.strip().upper()
+        if isinstance(primary_benchmark, str) and primary_benchmark.strip()
+        else None
+    )
     if clean_primary and clean_primary.lower() in RESERVED_ANALYST_SERIES_KEYS:
         raise ValueError(f"primary_benchmark symbol '{clean_primary}' collides with a reserved series key.")
 
@@ -1176,15 +1349,24 @@ def analyze_portfolio_performance(
     eur_fx_dates = [str(r["as_of_date"]) for r in eur_fx_rows]
     eur_fx_vals = [float(r["rate"]) for r in eur_fx_rows]
 
-    req_benchmarks = list(dict.fromkeys(benchmarks if benchmarks is not None else ["^GSPC", "^NDX"]))
-    for sym in req_benchmarks:
-        if str(sym).strip().lower() in RESERVED_ANALYST_SERIES_KEYS:
+    raw_req = benchmarks if benchmarks is not None else ["^GSPC", "^NDX"]
+    req_benchmarks: list[str] = []
+    for sym in raw_req:
+        clean_sym = str(sym).strip().upper()
+        if clean_sym.lower() in RESERVED_ANALYST_SERIES_KEYS:
             raise ValueError(f"Benchmark symbol '{sym}' collides with a reserved series key.")
+        if clean_sym and clean_sym not in req_benchmarks:
+            req_benchmarks.append(clean_sym)
+    # Naming a primary benchmark is enough to select it; keep non-CUSTOM symbols within MAX_ANALYST_BENCHMARKS
+    if clean_primary and clean_primary not in req_benchmarks and clean_primary != "CUSTOM":
+        non_custom = [s for s in req_benchmarks if s != "CUSTOM"]
+        if len(non_custom) >= MAX_ANALYST_BENCHMARKS:
+            # Evict the last non-CUSTOM entry so UI round-trips stay within the 12-symbol MCP boundary
+            evict_sym = non_custom[-1]
+            req_benchmarks = [s for s in req_benchmarks if s != evict_sym]
+        req_benchmarks.append(clean_primary)
     if custom_benchmark and "CUSTOM" not in req_benchmarks:
         req_benchmarks.append("CUSTOM")
-    # Naming a primary benchmark is enough to select it; "CUSTOM" still needs weights to mean anything
-    if clean_primary and clean_primary not in req_benchmarks and clean_primary != "CUSTOM":
-        req_benchmarks.append(clean_primary)
 
     # 1. Build investable portfolio valuation history from net_worth_snapshots + live computed today
     nw = compute_net_worth_summary(repo, currency=display_ccy)
@@ -1196,6 +1378,38 @@ def analyze_portfolio_performance(
 
     warnings: list[str] = list(nw.get("fx_warnings") or [])
     available_benchmarks = sorted(set(repo.list_available_benchmarks()) | {"60/40"})
+    cached_bm_set = set(repo.list_available_benchmarks())
+    _valid_bm_cache: dict[str, bool] = {}
+
+    def _has_usable_bars(sym: str) -> bool:
+        if sym not in cached_bm_set:
+            return False
+        if sym not in _valid_bm_cache:
+            valid_count = sum(
+                1
+                for r in repo.list_benchmark_prices(sym)
+                if math.isfinite(float(r["adj_close"])) and float(r["adj_close"]) > 0.0
+            )
+            _valid_bm_cache[sym] = valid_count >= 2
+        return _valid_bm_cache[sym]
+
+    def _is_cached_benchmark(sym: str) -> bool:
+        if sym == "60/40":
+            return _has_usable_bars("^GSPC") and _has_usable_bars("AGG")
+        if sym == "CUSTOM":
+            return (
+                custom_benchmark is not None
+                and bool(custom_benchmark)
+                and all(
+                    isinstance(w, (int, float))
+                    and not isinstance(w, bool)
+                    and math.isfinite(w)
+                    and w > 0.0
+                    and _has_usable_bars(c)
+                    for c, w in custom_benchmark.items()
+                )
+            )
+        return _has_usable_bars(sym)
 
     # Provisional primary benchmark symbol for X-Ray holdings risk before snapshot alignment
     provisional_primary = clean_primary if (clean_primary and clean_primary in req_benchmarks) else (
@@ -1207,6 +1421,24 @@ def analyze_portfolio_performance(
     )
 
     if len(raw_snaps) < 2:
+        early_primary = provisional_primary
+        if not _is_cached_benchmark(early_primary):
+            fallback_sym = next((s for s in req_benchmarks if _is_cached_benchmark(s)), None)
+            if fallback_sym is not None:
+                early_primary = fallback_sym
+                if clean_primary:
+                    fallback_label = BENCHMARK_LABELS.get(
+                        fallback_sym, "Custom Blend" if fallback_sym == "CUSTOM" else fallback_sym
+                    )
+                    warnings.append(
+                        f"Primary benchmark '{clean_primary}' is unavailable; using {fallback_label} instead."
+                    )
+            elif clean_primary:
+                warnings.append(f"Primary benchmark '{clean_primary}' is unavailable; none is available.")
+        early_primary_label = BENCHMARK_LABELS.get(
+            early_primary,
+            "Custom Blend" if early_primary == "CUSTOM" else early_primary,
+        )
         xray, xray_fx_warns = _compute_portfolio_xray(
             repo,
             fx_usd_per_eur=fx_rate,
@@ -1214,8 +1446,8 @@ def analyze_portfolio_performance(
             fx_dates=fx_dates,
             fx_vals=fx_vals,
             disp_fx_latest=disp_fx_latest,
-            risk_bench_symbol=provisional_primary,
-            risk_bench_label=provisional_primary_label,
+            risk_bench_symbol=early_primary,
+            risk_bench_label=early_primary_label,
             custom_benchmark=custom_benchmark,
             risk_free_rate=risk_free_rate,
             as_of_date=raw_snaps[-1]["as_of_date"] if raw_snaps else nw.get("as_of_date"),
@@ -1227,6 +1459,7 @@ def analyze_portfolio_performance(
             "Fewer than 2 historical broker snapshots exist in the local ledger; "
             "performance ratios require at least 2 dated valuation points."
         )
+        resolved_early_primary = early_primary if _is_cached_benchmark(early_primary) else None
         return {
             "timeframe": tf,
             "currency": display_ccy,
@@ -1240,7 +1473,7 @@ def analyze_portfolio_performance(
             "stats_frequency": "insufficient",
             "stats_observations": 0,
             "resampled_for_stats": False,
-            "primary_benchmark": None,
+            "primary_benchmark": resolved_early_primary,
             "risk_free_rate_pct": _round_clean(risk_free_rate * 100.0, 2),
             "metrics": {
                 "twr_pct": None,
@@ -1512,11 +1745,12 @@ def analyze_portfolio_performance(
         raw_periods_per_year=raw_ppy,
         raw_freq_label=freq_label,
     )
-    if resampled_for_stats:
-        warnings.append(
-            f"Mixed-cadence snapshots ({len(dates)} points) were normalized to {len(stat_dates) - 1} uniform "
-            f"{stats_freq_label} intervals for unbiased annualized Volatility, Sharpe, Sortino, Ulcer Index, Alpha, Beta, and R²."
-        )
+    if not resampled_for_stats and stats_freq_label == "monthly":
+        # Keep portfolio and benchmark period sets symmetric when a native monthly ledger has multi-month gaps
+        stat_aligned_returns = [
+            None if _ym_diff(stat_dates[i][:7], stat_dates[i + 1][:7]) > 1 else r
+            for i, r in enumerate(stat_aligned_returns)
+        ]
 
     stat_valid_pairs = [
         (dt_s, r)
@@ -1526,6 +1760,12 @@ def analyze_portfolio_performance(
     stat_port_returns = [r for _, r in stat_valid_pairs]
     stat_port_dates = [dt_s for dt_s, _ in stat_valid_pairs]
     stat_port_map = dict(stat_valid_pairs)
+
+    if resampled_for_stats:
+        warnings.append(
+            f"Mixed-cadence snapshots ({len(dates)} points) were normalized to {len(stat_port_returns)} uniform "
+            f"{stats_freq_label} intervals for unbiased annualized Volatility, Sharpe, Sortino, Ulcer Index, Alpha, Beta, and R²."
+        )
 
     # 6. Compute core & advanced standalone portfolio metrics
     total_days = (_to_date(dates[-1]) - _to_date(dates[0])).days
@@ -1596,6 +1836,8 @@ def analyze_portfolio_performance(
             dt_s: r for dt_s, r in zip(month_sample[1][1:], month_sample[2], strict=True) if r is not None
         }
     slow_benchmarks: list[str] = []
+    slow_month_benchmarks: list[str] = []
+    slow_omitted_benchmarks: list[str] = []
 
     for sym in req_benchmarks:
         label = BENCHMARK_LABELS.get(sym, "Custom Blend" if sym == "CUSTOM" else sym)
@@ -1665,32 +1907,53 @@ def analyze_portfolio_performance(
             underwater_series[idx][sym] = pt["drawdown_pct"]
 
         # Evaluate benchmark returns on the exact same statistical cadence `stat_dates`
+        last_settled_dt = _benchmark_last_settled_date(repo, sym, custom_benchmark, end=dates[-1])
         month_map: dict[str, float] = {}
         month_p: list[float] = []
         month_b: list[float] = []
         if month_sample is not None:
             m_indices, m_dates, m_returns = month_sample
             month_map, month_p, month_b = _paired_benchmark_returns(
-                m_dates, m_returns, [aligned_vals[idx] for idx in m_indices]
+                m_dates,
+                m_returns,
+                [aligned_vals[idx] for idx in m_indices],
+                require_consecutive_months=True,
+                last_settled_date=last_settled_dt,
             )
             month_returns_by_series[sym] = month_map
 
-        is_slow = _benchmark_updates_slower_than_stats(
-            repo, sym, custom_benchmark, start=dates[0], end=dates[-1], stat_periods_per_year=stat_ppy
+        bench_cadence_ppy = (
+            _benchmark_effective_ppy(repo, sym, custom_benchmark, start=dates[0], end=dates[-1])
+            if stat_ppy >= 12.0
+            else stat_ppy
         )
+        is_slow = stat_ppy >= 12.0 and bench_cadence_ppy < stat_ppy
         cadence_note: str | None = None
         if is_slow:
             slow_benchmarks.append(sym)
-            b_stat_map, paired_p, paired_b = month_map, month_p, month_b
-            bench_ppy = 12.0
-            cadence_note = (
-                "Cached prices update less often than portfolio snapshots; "
-                + ("statistics use month-end returns." if month_sample is not None else "statistics are omitted.")
+            use_month_fallback = (
+                stat_ppy > 12.0 and month_sample is not None and bench_cadence_ppy >= 12.0 and len(month_p) >= 2
             )
+            if use_month_fallback:
+                slow_month_benchmarks.append(sym)
+                b_stat_map, paired_p, paired_b = month_map, month_p, month_b
+                bench_ppy = 12.0
+                cadence_note = "Cached prices update less often than portfolio snapshots; statistics use month-end returns."
+            else:
+                slow_omitted_benchmarks.append(sym)
+                b_stat_map, paired_p, paired_b = {}, [], []
+                bench_ppy = 12.0
+                cadence_note = "Cached prices update less often than portfolio snapshots; statistics are omitted."
+                month_returns_by_series.pop(sym, None)
             stat_returns_by_series[sym] = {}
         else:
             b_stat_map, paired_p, paired_b = _paired_benchmark_returns(
-                stat_dates, stat_aligned_returns, [aligned_vals[idx] for idx in stat_indices]
+                stat_dates,
+                stat_aligned_returns,
+                [aligned_vals[idx] for idx in stat_indices],
+                require_consecutive_months=resampled_for_stats,
+                skip_multi_month_gaps=(not resampled_for_stats and stats_freq_label == "monthly"),
+                last_settled_date=last_settled_dt if stats_freq_label == "monthly" else None,
             )
             bench_ppy = stat_ppy
             stat_returns_by_series[sym] = b_stat_map
@@ -1753,15 +2016,22 @@ def analyze_portfolio_performance(
             }
         )
 
-    if slow_benchmarks:
-        slow_labels = ", ".join(correlation_labels[slow_sym] for slow_sym in slow_benchmarks)
+    if slow_month_benchmarks:
+        slow_labels = ", ".join(correlation_labels[slow_sym] for slow_sym in slow_month_benchmarks)
         warnings.append(
             f"Cached prices for {slow_labels} update less often than your {stats_freq_label} snapshots, so "
-            + (
-                "benchmark statistics and correlations use month-end returns and rolling Beta/Alpha/R² are omitted."
-                if month_sample is not None
-                else "benchmark risk statistics are omitted for this window. Try a window of 6 months or longer."
-            )
+            "benchmark statistics and correlations use month-end returns and rolling Beta/Alpha/R² are omitted."
+        )
+    if slow_omitted_benchmarks:
+        slow_labels = ", ".join(correlation_labels[slow_sym] for slow_sym in slow_omitted_benchmarks)
+        omitted_reason = (
+            "for this window. Try a window of 6 months or longer."
+            if total_days < MIN_MONTH_END_STATS_DAYS
+            else "because aligned consecutive monthly or matching-cadence observations are insufficient."
+        )
+        warnings.append(
+            f"Cached prices for {slow_labels} update less often than your {stats_freq_label} snapshots, so "
+            f"benchmark risk statistics are omitted {omitted_reason}"
         )
 
     # Resolve effective primary benchmark (requested if available, else first available)

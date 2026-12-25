@@ -155,7 +155,7 @@ def _has_control_chars(value: str) -> bool:
 def _validate_analyst_symbol(raw: Any, *, field: str) -> str:
     if not isinstance(raw, str) or _has_control_chars(raw):
         raise ValueError(f"{field} entries must be plain strings without control characters.")
-    sym = raw.strip()
+    sym = raw.strip().upper()
     if len(sym) > MAX_ANALYST_SYMBOL_LEN:
         raise ValueError(f"{field} symbol '{sym[:32]}' exceeds {MAX_ANALYST_SYMBOL_LEN} characters.")
     if sym and sym.lower() in RESERVED_ANALYST_SERIES_KEYS:
@@ -178,7 +178,7 @@ def parse_analyst_benchmarks(
     cleaned: list[str] = []
     for item in raw:
         sym = _validate_analyst_symbol(item, field="benchmarks")
-        if sym:
+        if sym and sym not in cleaned:
             cleaned.append(sym)
     return cleaned or list(default)
 
@@ -204,6 +204,8 @@ def parse_analyst_custom_benchmark(raw: Any) -> dict[str, float] | None:
         clean_k = _validate_analyst_symbol(k, field="custom_benchmark")
         if not clean_k:
             raise ValueError(f"custom_benchmark symbol must be 1..{MAX_ANALYST_SYMBOL_LEN} characters.")
+        if clean_k in parsed:
+            raise ValueError(f"Duplicate custom_benchmark symbol '{clean_k}'. Combine weights into one entry.")
         w_val = parse_finite_float(
             v, field=f"custom_benchmark[{clean_k!r}]", default=0.0, min_val=1e-9, max_val=1e6
         )

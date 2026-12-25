@@ -338,7 +338,7 @@ export const AnalystTearSheetView: React.FC<Props> = ({
             <h3 className="fp-card-title" style={{ margin: 0 }}>
               Calendar-Year Returns (%)
             </h3>
-            <span className="fp-kpi-sub">* Partial start year • YTD = current year to date</span>
+            <span className="fp-kpi-sub">*, (partial) = partial year (incomplete start/end coverage) • YTD = current year to date</span>
           </div>
 
           {calendarChartData.length >= 2 && (
@@ -413,7 +413,12 @@ export const AnalystTearSheetView: React.FC<Props> = ({
 
       {monthlyByYear.length > 0 ? (
         <div className="fp-card">
-          <h3 className="fp-card-title">Monthly Returns Heatmap (%)</h3>
+          <div className="fp-card-header">
+            <h3 className="fp-card-title" style={{ margin: 0 }}>
+              Monthly Returns Heatmap (%)
+            </h3>
+            <span className="fp-kpi-sub">* Partial year • YTD = current year to date</span>
+          </div>
           <div className="fp-table-wrap">
             <table className="fp-table fp-heatmap-table">
               <thead>
@@ -445,6 +450,15 @@ export const AnalystTearSheetView: React.FC<Props> = ({
                       })}
                       <td className={`num ${returnCellClass(calRow?.portfolio_pct)}`}>
                         <strong>{calRow ? fmtPct(calRow.portfolio_pct, true, 1) : '—'}</strong>
+                        {calRow?.is_ytd ? (
+                          <span style={{ color: 'inherit', marginLeft: 3, fontSize: 10 }}>
+                            YTD
+                          </span>
+                        ) : calRow?.is_partial ? (
+                          <span style={{ color: 'inherit', marginLeft: 2 }} title="Partial year">
+                            *<span className="fp-sr-only"> (partial year)</span>
+                          </span>
+                        ) : null}
                       </td>
                     </tr>
                   );

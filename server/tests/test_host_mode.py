@@ -258,7 +258,7 @@ async def test_antigravity_does_not_require_ui_capability(tmp_path: Path) -> Non
     assert "preferredDisplayMode" not in ui_meta
 
 
-@pytest.mark.parametrize("tab", ["overview", "accounts", "planning", "connections"])
+@pytest.mark.parametrize("tab", ["overview", "accounts", "analyst", "planning", "connections"])
 async def test_claude_desktop_dashboard_result_is_lean(tmp_path: Path, tab: str) -> None:
     result = await _desktop_server(tmp_path).call_tool("open_financial_dashboard", {"tab": tab})
     data = result.structured_content

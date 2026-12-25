@@ -4765,4 +4765,59 @@ describe('Financial Planner MCP App', () => {
     expect(callServerTool.mock.calls.filter(([n]) => n === 'load_demo_data')).toHaveLength(1);
     expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
   });
+
+  it('clamps Analyst benchmarks hydrated from initialState and applyPayload to MAX_ANALYST_BENCHMARKS (12)', async () => {
+    const thirteenBenchmarks = Array.from({ length: 13 }, (_, idx) => ({
+      ...SAMPLE_ANALYST.benchmarks[0],
+      symbol: idx === 0 ? '^GSPC' : `BM${idx}`,
+      label: idx === 0 ? 'S&P 500' : `Bench ${idx}`,
+    }));
+    const callServerTool = vi.fn(async (name: string, _args?: Record<string, unknown>) => {
+      if (name === 'app_get_dashboard_state') {
+        return {
+          tab: 'analyst',
+          currency: 'USD',
+          data_mode: 'live',
+          analyst: { ...SAMPLE_ANALYST, benchmarks: thirteenBenchmarks },
+        };
+      }
+      return {};
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'analyst',
+          data_mode: 'live',
+          currency: 'USD',
+          analyst: { ...SAMPLE_ANALYST, benchmarks: thirteenBenchmarks },
+        }}
+      />,
+    );
+
+    // First filter click from initialState (13 benchmarks) MUST send at most 12
+    fireEvent.click(screen.getByRole('button', { name: '5Y' }));
+    await waitFor(() => {
+      const analystCalls = callServerTool.mock.calls.filter(
+        ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'analyst',
+      );
+      expect(analystCalls.length).toBeGreaterThanOrEqual(1);
+      const firstFilters = (analystCalls[0][1] as { filters?: { benchmarks?: string[] } }).filters;
+      expect(firstFilters?.benchmarks).toHaveLength(12);
+    });
+
+    // Second click after applyPayload (also returning 13 benchmarks) MUST stay clamped at 12
+    await waitFor(() => expect(screen.getByRole('button', { name: '1Y' })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole('button', { name: '1Y' }));
+    await waitFor(() => {
+      const analystCalls = callServerTool.mock.calls.filter(
+        ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'analyst',
+      );
+      expect(analystCalls.length).toBeGreaterThanOrEqual(2);
+      const lastFilters = (analystCalls[analystCalls.length - 1][1] as { filters?: { benchmarks?: string[] } }).filters;
+      expect(lastFilters?.benchmarks).toHaveLength(12);
+    });
+  });
 });

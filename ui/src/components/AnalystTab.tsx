@@ -9,6 +9,7 @@ import {
   formatMoney,
 } from '../types';
 import { errMsg, formatFxPairLabel, resolveFxRates } from '../lib/format';
+import { MAX_ANALYST_BENCHMARKS } from '../lib/dashboardContract';
 import { useChatHandoff } from '../hooks/useChatHandoff';
 import { LoadingCard } from './LoadingCard';
 import {
@@ -43,7 +44,7 @@ interface Props {
     timeframe: TimeframeId,
     benchmarks: string[],
     extras?: AnalystFilterExtras,
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
 }
 
 const SUBVIEWS: ReadonlyArray<{ id: AnalystSubViewId; label: string }> = [
@@ -99,17 +100,49 @@ export const AnalystTab: React.FC<Props> = ({
 
   const [rfInput, setRfInput] = useState<string>(() => formatRfPct(effectiveRfPct));
   const [rfError, setRfError] = useState<string | null>(null);
+  const [rfDirty, setRfDirty] = useState(false);
+  const effectiveRfPctRef = useRef(effectiveRfPct);
+  effectiveRfPctRef.current = effectiveRfPct;
   /** True while the typed risk-free rate has not been applied yet. */
   const rfDirtyRef = useRef(false);
   /** True between pressing a filter control and the blur that press causes on the risk-free input. */
   const filterPressRef = useRef(false);
+  /** True when a blur was deferred by a filter control press and still needs flushing if no click fires. */
+  const deferredBlurRef = useRef(false);
+  const flushTimerRef = useRef<number | null>(null);
+  const pointerCleanupRef = useRef<(() => void) | null>(null);
+  const commitRiskFreeRef = useRef<() => Promise<void>>(async () => {});
   const subTabRefs = useRef<Partial<Record<AnalystSubViewId, HTMLButtonElement | null>>>({});
+
+  const clearPendingDeferredFlush = () => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    if (pointerCleanupRef.current) {
+      pointerCleanupRef.current();
+      pointerCleanupRef.current = null;
+    }
+    filterPressRef.current = false;
+    deferredBlurRef.current = false;
+  };
+
+  useEffect(() => {
+    return () => {
+      clearPendingDeferredFlush();
+    };
+  }, []);
 
   useEffect(() => {
     setRfInput(formatRfPct(effectiveRfPct));
     setRfError(null);
     rfDirtyRef.current = false;
+    setRfDirty(false);
   }, [effectiveRfPct]);
+
+  useEffect(() => {
+    setActionError(null);
+  }, [performance]);
 
   if (!performance) {
     return <LoadingCard message="Loading Portfolio Analyst & benchmark comparisons..." />;
@@ -159,20 +192,36 @@ export const AnalystTab: React.FC<Props> = ({
     nextBench: string[],
     extras?: AnalystFilterExtras,
   ): Promise<boolean> => {
+    clearPendingDeferredFlush();
     if (pendingFiltersCountRef.current > 0) return false;
     pendingFiltersCountRef.current += 1;
     setBusyFilters(true);
     setActionError(null);
     // Carry an edited but not yet applied risk-free rate along, so one click never drops the other change
     let nextExtras = extras;
+    let revertedWithinTolerance = false;
     if (rfDirtyRef.current && extras?.risk_free_rate === undefined) {
       const { rate, error } = readRiskFreeInput();
       setRfError(error ?? null);
-      if (rate !== undefined) nextExtras = { ...extras, risk_free_rate: rate };
+      if (rate !== undefined) {
+        nextExtras = { ...extras, risk_free_rate: rate };
+      } else if (!error) {
+        revertedWithinTolerance = true;
+      }
     }
     try {
-      await onChangeFilters(nextTf, nextBench, nextExtras);
-      if (nextExtras?.risk_free_rate !== undefined) rfDirtyRef.current = false;
+      const applied = await onChangeFilters(nextTf, nextBench, nextExtras);
+      if (applied === false) return false;
+      if (nextExtras?.risk_free_rate !== undefined || revertedWithinTolerance) {
+        const wasStillDirty = rfDirtyRef.current;
+        rfDirtyRef.current = false;
+        if (mountedRef.current) {
+          setRfDirty(false);
+          if (revertedWithinTolerance && wasStillDirty) {
+            setRfInput(formatRfPct(effectiveRfPctRef.current));
+          }
+        }
+      }
       return true;
     } catch (err) {
       if (mountedRef.current) {
@@ -191,7 +240,12 @@ export const AnalystTab: React.FC<Props> = ({
     const exists = selectedBenchmarks.includes(sym);
     if (exists && selectedBenchmarks.length <= 1) {
       // The toggle itself is a no-op, but its press deferred any pending risk-free edit
+      clearPendingDeferredFlush();
       if (rfDirtyRef.current) await handleCommitRiskFreeRate();
+      return;
+    }
+    if (!exists && selectedBenchmarks.length >= MAX_ANALYST_BENCHMARKS) {
+      clearPendingDeferredFlush();
       return;
     }
     const next = exists ? selectedBenchmarks.filter((s) => s !== sym) : [...selectedBenchmarks, sym];
@@ -203,6 +257,7 @@ export const AnalystTab: React.FC<Props> = ({
   };
 
   const handleCommitRiskFreeRate = async () => {
+    clearPendingDeferredFlush();
     if (pendingFiltersCountRef.current > 0) return;
     const { rate, error } = readRiskFreeInput();
     setRfError(error ?? null);
@@ -210,18 +265,103 @@ export const AnalystTab: React.FC<Props> = ({
     if (rate === undefined) {
       setRfInput(formatRfPct(effectiveRfPct));
       rfDirtyRef.current = false;
+      setRfDirty(false);
       return;
     }
     await applyFilterChange(timeframe, selectedBenchmarks, { risk_free_rate: rate });
   };
+  commitRiskFreeRef.current = handleCommitRiskFreeRate;
+
+  const isBlendPanelControl = (el: Element | null): boolean =>
+    Boolean(el?.closest?.('[data-analyst-blend-panel="true"]') && el.closest('button, input, select'));
 
   /**
    * Pressing a filter control blurs the risk-free input before the click arrives. Committing on that blur would
-   * disable the control and lose the click, so the press defers the edit to the control's own request.
+   * disable the control and lose the click, so the press defers the edit to the control's own request and cleans
+   * up on pointer release so Safari (non-focus-stealing buttons) and cancelled drags never drop or stall the edit.
    */
   const handleFilterPointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    const control = (e.target as Element).closest('button, select, input');
-    filterPressRef.current = control !== null && control.id !== 'fp-analyst-rf-rate';
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    clearPendingDeferredFlush();
+    const rawTarget = e.target as Element;
+    let control = rawTarget.closest('[data-analyst-filter-action="true"]');
+    let isInternalBlendControl = false;
+    if (!control) {
+      const label = rawTarget.closest('label');
+      if (label) {
+        const htmlFor = label.getAttribute('for');
+        const labeled = (label as HTMLLabelElement).control ?? (htmlFor ? document.getElementById(htmlFor) : null);
+        if (labeled?.matches?.('[data-analyst-filter-action="true"]')) {
+          control = labeled;
+        }
+      }
+    }
+    if (!control && isBlendPanelControl(rawTarget)) {
+      control = rawTarget.closest('button, input, select');
+      isInternalBlendControl = true;
+    }
+    if (!control || control.hasAttribute('disabled') || control.matches(':disabled')) return;
+    const trackedControl = control;
+    filterPressRef.current = true;
+    const onPointerEnd = () => {
+      if (pointerCleanupRef.current) {
+        pointerCleanupRef.current();
+        pointerCleanupRef.current = null;
+      }
+      flushTimerRef.current = window.setTimeout(() => {
+        flushTimerRef.current = null;
+        filterPressRef.current = false;
+        // Open <select> menus (even on non-focus-stealing Safari) and internal blend-builder controls
+        // stay deferred until Apply/Close/change or focus leaves the filter bar.
+        if (isInternalBlendControl || trackedControl.tagName === 'SELECT') {
+          deferredBlurRef.current = false;
+          return;
+        }
+        if (deferredBlurRef.current && rfDirtyRef.current && pendingFiltersCountRef.current === 0 && mountedRef.current) {
+          deferredBlurRef.current = false;
+          void commitRiskFreeRef.current();
+        } else {
+          deferredBlurRef.current = false;
+        }
+      }, 30);
+    };
+    window.addEventListener('pointerup', onPointerEnd, { once: true });
+    window.addEventListener('pointercancel', onPointerEnd, { once: true });
+    pointerCleanupRef.current = () => {
+      window.removeEventListener('pointerup', onPointerEnd);
+      window.removeEventListener('pointercancel', onPointerEnd);
+    };
+  };
+
+  /**
+   * Unified blur handler for the Risk-Free input, filter action controls, and internal blend-panel controls.
+   * Defers commit while focus moves between filter controls, back into the Risk-Free input,
+   * or inside the open Custom Blend panel; flushes once focus leaves the filter bar.
+   */
+  const handleFilterBlur = (e: React.FocusEvent<HTMLElement>) => {
+    const target = e.target as Element;
+    const isTrackedSource =
+      target.id === 'fp-analyst-rf-rate' ||
+      Boolean(target.closest('[data-analyst-filter-action="true"]')) ||
+      isBlendPanelControl(target);
+    if (!isTrackedSource) return;
+
+    const nextTarget = e.relatedTarget as Element | null;
+    if (filterPressRef.current) {
+      deferredBlurRef.current = true;
+      filterPressRef.current = false;
+      return;
+    }
+    if (
+      nextTarget?.id === 'fp-analyst-rf-rate' ||
+      Boolean(nextTarget?.closest?.('[data-analyst-filter-action="true"]')) ||
+      Boolean(nextTarget?.closest?.('[data-analyst-blend-panel="true"]'))
+    ) {
+      return;
+    }
+    if (rfDirtyRef.current && pendingFiltersCountRef.current === 0) {
+      void handleCommitRiskFreeRate();
+    }
   };
 
   const handleSubTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
@@ -289,13 +429,33 @@ export const AnalystTab: React.FC<Props> = ({
           )}
         </div>
 
-        <div style={{ display: 'contents' }} onPointerDownCapture={handleFilterPointerDown}>
+        <div
+          style={{ display: 'contents' }}
+          onPointerDownCapture={handleFilterPointerDown}
+          onClickCapture={(e) => {
+            const actionEl = (e.target as Element).closest('[data-analyst-filter-action="true"]');
+            if (actionEl && !actionEl.hasAttribute('disabled') && !actionEl.matches(':disabled')) {
+              if (flushTimerRef.current !== null) {
+                window.clearTimeout(flushTimerRef.current);
+                flushTimerRef.current = null;
+              }
+            }
+          }}
+          onChangeCapture={(e) => {
+            if ((e.target as Element).id === 'fp-analyst-primary-bm' && flushTimerRef.current !== null) {
+              window.clearTimeout(flushTimerRef.current);
+              flushTimerRef.current = null;
+            }
+          }}
+          onBlurCapture={handleFilterBlur}
+        >
           <div className="fp-form-row" role="group" aria-label="Timeframe Selector">
             <span className="fp-kpi-sub">Window:</span>
             {TIMEFRAMES.map((tf) => (
               <button
                 key={tf}
                 type="button"
+                data-analyst-filter-action="true"
                 disabled={busyFilters}
                 aria-pressed={timeframe === tf}
                 className={`fp-btn ${timeframe === tf ? 'fp-btn--primary' : ''}`}
@@ -310,11 +470,14 @@ export const AnalystTab: React.FC<Props> = ({
             <span className="fp-kpi-sub">Benchmarks:</span>
             {BENCHMARK_OPTIONS.map((b) => {
               const active = selectedBenchmarks.includes(b.symbol);
+              const atCap = !active && selectedBenchmarks.length >= MAX_ANALYST_BENCHMARKS;
               return (
                 <button
                   key={b.symbol}
                   type="button"
-                  disabled={busyFilters}
+                  data-analyst-filter-action="true"
+                  disabled={busyFilters || atCap}
+                  title={atCap ? `Maximum ${MAX_ANALYST_BENCHMARKS} benchmarks selected` : undefined}
                   aria-pressed={active}
                   className={`fp-btn ${active ? 'fp-btn--primary' : ''}`}
                   onClick={() => handleToggleBenchmark(b.symbol)}
@@ -325,10 +488,18 @@ export const AnalystTab: React.FC<Props> = ({
             })}
             <button
               type="button"
+              data-analyst-filter-action="true"
               disabled={busyFilters}
               aria-expanded={showBlendBuilder}
               className={`fp-btn ${customBenchmark ? 'fp-btn--primary' : ''}`}
-              onClick={() => setShowBlendBuilder((prev) => !prev)}
+              onClick={() => {
+                clearPendingDeferredFlush();
+                const willClose = showBlendBuilder;
+                setShowBlendBuilder(!willClose);
+                if (willClose && rfDirtyRef.current && pendingFiltersCountRef.current === 0) {
+                  void handleCommitRiskFreeRate();
+                }
+              }}
             >
               <SlidersHorizontal size={12} aria-hidden="true" />{' '}
               {customBenchmark ? 'Custom Blend (Active)' : 'Custom Blend…'}
@@ -340,6 +511,7 @@ export const AnalystTab: React.FC<Props> = ({
               <span className="fp-kpi-sub">Primary:</span>
               <select
                 id="fp-analyst-primary-bm"
+                data-analyst-filter-action="true"
                 className="fp-select fp-select--compact"
                 value={effectivePrimaryValue}
                 disabled={busyFilters || primarySelectOptions.length === 0}
@@ -381,17 +553,18 @@ export const AnalystTab: React.FC<Props> = ({
                   setRfInput(e.target.value);
                   setRfError(null);
                   rfDirtyRef.current = true;
+                  setRfDirty(true);
                 }}
                 onFocus={() => {
-                  filterPressRef.current = false;
-                }}
-                onBlur={() => {
-                  const deferred = filterPressRef.current;
-                  filterPressRef.current = false;
-                  if (!deferred) void handleCommitRiskFreeRate();
+                  clearPendingDeferredFlush();
                 }}
               />
-              <button type="submit" className="fp-btn fp-btn--xs" disabled={busyFilters}>
+              <button
+                type="submit"
+                data-analyst-filter-action="true"
+                className={`fp-btn fp-btn--xs ${rfDirty ? 'fp-btn--primary' : ''}`}
+                disabled={busyFilters}
+              >
                 Apply
               </button>
             </form>
@@ -425,7 +598,12 @@ export const AnalystTab: React.FC<Props> = ({
                   setShowBlendBuilder(false);
                 }
               }}
-              onClose={() => setShowBlendBuilder(false)}
+              onClose={() => {
+                setShowBlendBuilder(false);
+                if (rfDirtyRef.current && pendingFiltersCountRef.current === 0) {
+                  void handleCommitRiskFreeRate();
+                }
+              }}
             />
           )}
         </div>

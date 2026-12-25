@@ -7,6 +7,24 @@
  */
 import type { AnalystTabFilters, SpendingTabFilters, TabId, TaxTabFilters } from '../types';
 
+export const MAX_ANALYST_BENCHMARKS = 12;
+
+export function extractStandardBenchmarks(
+  benchmarks: ReadonlyArray<{ symbol: string }> | undefined,
+): string[] {
+  if (!benchmarks) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const b of benchmarks) {
+    const sym = b.symbol.trim().toUpperCase();
+    if (!sym || sym === 'CUSTOM' || seen.has(sym)) continue;
+    seen.add(sym);
+    out.push(sym);
+    if (out.length >= MAX_ANALYST_BENCHMARKS) break;
+  }
+  return out;
+}
+
 export function buildAnalystFiltersArg(f: AnalystTabFilters): Record<string, unknown> {
   const out: Record<string, unknown> = {
     timeframe: f.timeframe,

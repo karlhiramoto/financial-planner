@@ -383,6 +383,7 @@ textarea:focus-visible {
 
 .fp-card-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -2465,8 +2466,8 @@ dialog.fp-settings-dialog::backdrop {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -2501,6 +2502,7 @@ dialog.fp-settings-dialog::backdrop {
 .fp-help-popover--open {
   display: block;
   inline-size: max-content;
+  max-inline-size: min(280px, calc(100vw - 24px));
   position: absolute;
   inset-block-start: calc(100% + 4px);
   inset-inline-start: 0;
@@ -2665,6 +2667,12 @@ dialog.fp-settings-dialog::backdrop {
   gap: 4px;
 }
 
+.fp-analyst-bench-note {
+  font-weight: 400;
+  white-space: normal;
+  max-width: 260px;
+}
+
 @container (inline-size < 600px) {
   .fp-analyst-table,
   .fp-analyst-table tbody,
@@ -2702,6 +2710,10 @@ dialog.fp-settings-dialog::backdrop {
     background-color: var(--fp-surface-base);
     background-image: var(--fp-opaque-elevated-image);
     white-space: normal;
+  }
+
+  .fp-analyst-bench-note {
+    max-width: none;
   }
 
   .fp-analyst-table td {

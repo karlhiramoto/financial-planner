@@ -160,6 +160,11 @@ export const AnalystXRayView: React.FC<Props> = ({ performance, currency, fx }) 
                 'Run Rebuild History on the Overview tab to cache trailing security prices for current-mix risk.'}
             </p>
           )}
+          {hRisk && hRisk.available && hRisk.note && (
+            <p className="fp-kpi-sub" style={{ margin: '6px 0 0' }}>
+              {hRisk.note}
+            </p>
+          )}
         </div>
       </div>
 

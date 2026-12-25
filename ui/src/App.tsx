@@ -35,6 +35,7 @@ import {
   buildAnalystFiltersArg,
   buildTaxFiltersArg,
   buildSpendingFiltersArg,
+  extractStandardBenchmarks,
   EXPECTED_TAB_KEYS,
   TAB_LABELS,
   isPlainObject,
@@ -251,9 +252,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     mode: initialState?.rebalancing?.mode ?? 'cash_only',
   });
   const [analystFilters, setAnalystFilters] = useState<AnalystTabFilters>(() => {
-    const initBench = initialState?.analyst?.benchmarks
-      .filter((b) => b.symbol !== 'CUSTOM')
-      .map((b) => b.symbol);
+    const initBench = extractStandardBenchmarks(initialState?.analyst?.benchmarks);
     const initRf =
       typeof initialState?.analyst?.risk_free_rate_pct === 'number' &&
       Number.isFinite(initialState.analyst.risk_free_rate_pct)
@@ -261,9 +260,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         : 0.04;
     return {
       timeframe: initialState?.analyst?.timeframe ?? '1Y',
-      benchmarks: initBench && initBench.length > 0 ? initBench : ['^GSPC', '^NDX'],
+      benchmarks: initBench.length > 0 ? initBench : ['^GSPC', '^NDX'],
       risk_free_rate: initRf,
-      primary_benchmark: initialState?.analyst?.primary_benchmark ?? null,
+      primary_benchmark: initialState?.analyst?.primary_benchmark?.trim().toUpperCase() || null,
       custom_benchmark: null,
     };
   });
@@ -754,10 +753,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         const perf = data.analyst as unknown as PortfolioPerformance;
         setAnalyst(perf);
         const prev = analystFiltersRef.current;
-        const stdBench = perf.benchmarks
-          .filter((b) => b.symbol !== 'CUSTOM')
-          .map((b) => b.symbol);
-        const hasCustom = perf.benchmarks.some((b) => b.symbol === 'CUSTOM');
+        const stdBench = extractStandardBenchmarks(perf.benchmarks);
+        const hasCustom = perf.benchmarks.some((b) => b.symbol.trim().toUpperCase() === 'CUSTOM');
+        const normalizedPrimary =
+          typeof perf.primary_benchmark === 'string' && perf.primary_benchmark.trim()
+            ? perf.primary_benchmark.trim().toUpperCase()
+            : perf.primary_benchmark === null
+              ? null
+              : undefined;
         const nextRf =
           typeof perf.risk_free_rate_pct === 'number' && Number.isFinite(perf.risk_free_rate_pct)
             ? perf.risk_free_rate_pct / 100
@@ -776,7 +779,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                 benchmarks: stdBench.length > 0 ? stdBench : prev.benchmarks,
                 risk_free_rate: nextRf,
                 primary_benchmark:
-                  perf.primary_benchmark !== undefined ? perf.primary_benchmark : prev.primary_benchmark ?? null,
+                  normalizedPrimary !== undefined ? normalizedPrimary : prev.primary_benchmark ?? null,
                 custom_benchmark: hasCustom ? prev.custom_benchmark ?? null : null,
               };
         analystFiltersRef.current = nextAnalystFilters;
@@ -2275,14 +2278,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             customBenchmark={analystFilters.custom_benchmark ?? null}
             bridge={bridge}
             onChangeFilters={async (timeframe, benchmarks, extras) => {
-              const applyAnalystFilters = async (target: AnalystTabFilters): Promise<void> => {
+              const applyAnalystFilters = async (target: AnalystTabFilters): Promise<boolean> => {
                 const prev = analystFiltersRef.current;
                 const startMode = dataModeRef.current;
                 const seq = ++analystFilterSeqRef.current;
                 analystFiltersRef.current = target;
                 setAnalystFilters(target);
                 try {
-                  await fetchTabStateRef.current(
+                  const applied = await fetchTabStateRef.current(
                     'analyst',
                     currencyRef.current,
                     buildAnalystFiltersArg(target),
@@ -2297,11 +2300,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                       },
                     },
                   );
+                  if (
+                    !applied &&
+                    mountedRef.current &&
+                    dataModeRef.current === startMode &&
+                    analystFilterSeqRef.current === seq &&
+                    analystFiltersRef.current === target
+                  ) {
+                    analystFiltersRef.current = prev;
+                    setAnalystFilters(prev);
+                  }
+                  return applied;
                 } catch (err) {
                   if (
                     mountedRef.current &&
                     dataModeRef.current === startMode &&
-                    analystFilterSeqRef.current === seq
+                    analystFilterSeqRef.current === seq &&
+                    analystFiltersRef.current === target
                   ) {
                     analystFiltersRef.current = prev;
                     setAnalystFilters(prev);
@@ -2320,7 +2335,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                 custom_benchmark:
                   extras && 'custom_benchmark' in extras ? extras.custom_benchmark : prev.custom_benchmark ?? null,
               };
-              await applyAnalystFilters(next);
+              return await applyAnalystFilters(next);
             }}
           />
         )}

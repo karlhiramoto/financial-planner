@@ -892,108 +892,371 @@ describe('MetricHelpTip native Popover API paths', () => {
     expect(btn).toHaveAttribute('popovertarget', tip.id);
     expect(btn).toHaveAttribute('popovertargetaction', 'toggle');
   });
+});
 
-  describe('pending Risk-Free edit combined with another filter click', () => {
-    const setup = (onChangeFilters = vi.fn(async () => {})) => {
-      render(
-        <AnalystTab
-          performance={RICH_PERFORMANCE}
-          currency="USD"
-          timeframe="3Y"
-          selectedBenchmarks={['^GSPC', 'AGG']}
-          riskFreeRate={0.04}
-          primaryBenchmark="^GSPC"
-          bridge={makeBridge()}
-          onChangeFilters={onChangeFilters}
-        />,
-      );
-      const rfInput = screen.getByLabelText('Risk-Free (%):') as HTMLInputElement;
-      /** Real browsers fire pointerdown, then blur, then click; Safari leaves `relatedTarget` null for buttons. */
-      const pressAfterEditing = (target: HTMLElement) => {
-        fireEvent.pointerDown(target);
-        fireEvent.blur(rfInput, { relatedTarget: null });
-        expect(target).not.toBeDisabled();
-        fireEvent.click(target);
-      };
-      return { onChangeFilters, rfInput, pressAfterEditing };
-    };
-
-    it('sends one request carrying both the timeframe and the edited rate', async () => {
-      const { onChangeFilters, rfInput, pressAfterEditing } = setup();
-      fireEvent.change(rfInput, { target: { value: '3.25' } });
-      pressAfterEditing(screen.getByRole('button', { name: '5Y' }));
-      await waitFor(() => expect(onChangeFilters).toHaveBeenCalledTimes(1));
-      expect(onChangeFilters).toHaveBeenCalledWith('5Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 });
-
-      // The rate was applied, so the next filter change does not send it again
-      await waitFor(() => expect(screen.getByRole('button', { name: '1Y' })).not.toBeDisabled());
-      fireEvent.click(screen.getByRole('button', { name: '1Y' }));
-      await waitFor(() => expect(onChangeFilters).toHaveBeenCalledTimes(2));
-      expect(onChangeFilters).toHaveBeenLastCalledWith('1Y', ['^GSPC', 'AGG'], undefined);
-    });
-
-    it('merges the edited rate with benchmark toggles and opens the blend builder on the first click', async () => {
-      const { onChangeFilters, rfInput, pressAfterEditing } = setup();
-      fireEvent.change(rfInput, { target: { value: '3.25' } });
-      pressAfterEditing(screen.getByRole('button', { name: /Custom Blend/i }));
-      expect(screen.getByRole('form', { name: 'Custom Benchmark Blend Builder' })).toBeInTheDocument();
-      expect(onChangeFilters).not.toHaveBeenCalled();
-      expect(rfInput.value).toBe('3.25');
-
-      fireEvent.click(screen.getByRole('button', { name: 'Nasdaq-100' }));
-      await waitFor(() =>
-        expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG', '^NDX'], {
-          primary_benchmark: '^GSPC',
-          risk_free_rate: 0.0325,
-        }),
-      );
-    });
-
-    it('keeps the filter click but not the rate when the edited rate is invalid', async () => {
-      const { onChangeFilters, rfInput, pressAfterEditing } = setup();
-      fireEvent.change(rfInput, { target: { value: '101' } });
-      pressAfterEditing(screen.getByRole('button', { name: '5Y' }));
-      await waitFor(() => expect(onChangeFilters).toHaveBeenCalledWith('5Y', ['^GSPC', 'AGG'], undefined));
-      expect(screen.getByRole('alert')).toHaveTextContent(/between -50% and 100%/i);
-    });
-
-    it('re-sends the rate with the next change after a failed request', async () => {
-      const failing = vi.fn(async () => {});
-      failing.mockRejectedValueOnce(new Error('offline'));
-      const { onChangeFilters, rfInput, pressAfterEditing } = setup(failing);
-      fireEvent.change(rfInput, { target: { value: '3.25' } });
-      pressAfterEditing(screen.getByRole('button', { name: '5Y' }));
-      await screen.findByText('offline');
-      fireEvent.click(screen.getByRole('button', { name: '1Y' }));
-      await waitFor(() => expect(onChangeFilters).toHaveBeenCalledTimes(2));
-      expect(onChangeFilters).toHaveBeenLastCalledWith('1Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 });
-    });
-
-    it('still commits on blur when focus leaves for something that is not a filter control', async () => {
-      const { onChangeFilters, rfInput } = setup();
-      // A press on the input itself must not count as a press on another control
-      fireEvent.pointerDown(rfInput);
-      fireEvent.change(rfInput, { target: { value: '3.25' } });
-      fireEvent.pointerDown(screen.getByRole('tab', { name: 'X-Ray & Holdings' }));
+describe('pending Risk-Free edit combined with another filter click', () => {
+  const setup = (onChangeFilters = vi.fn(async (): Promise<boolean | void> => true)) => {
+    const utils = render(
+      <AnalystTab
+        performance={RICH_PERFORMANCE}
+        currency="USD"
+        timeframe="3Y"
+        selectedBenchmarks={['^GSPC', 'AGG']}
+        riskFreeRate={0.04}
+        primaryBenchmark="^GSPC"
+        bridge={makeBridge()}
+        onChangeFilters={onChangeFilters}
+      />,
+    );
+    const rfInput = screen.getByLabelText('Risk-Free (%):') as HTMLInputElement;
+    /** Real browsers fire pointerdown, then blur, then pointerup, then click; Safari leaves `relatedTarget` null for buttons. */
+    const pressAfterEditing = (target: HTMLElement) => {
+      fireEvent.pointerDown(target);
       fireEvent.blur(rfInput, { relatedTarget: null });
-      await waitFor(() =>
-        expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 }),
-      );
+      expect(target).not.toBeDisabled();
+      fireEvent.pointerUp(window);
+      fireEvent.click(target);
+    };
+    return { ...utils, onChangeFilters, rfInput, pressAfterEditing };
+  };
+
+  it('sends one request carrying both the timeframe and the edited rate', async () => {
+    const { onChangeFilters, rfInput, pressAfterEditing } = setup();
+    fireEvent.change(rfInput, { target: { value: '3.25' } });
+    pressAfterEditing(screen.getByRole('button', { name: '5Y' }));
+    await waitFor(() => expect(onChangeFilters).toHaveBeenCalledTimes(1));
+    expect(onChangeFilters).toHaveBeenCalledWith('5Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 });
+
+    // The rate was applied, so the next filter change does not send it again
+    await waitFor(() => expect(screen.getByRole('button', { name: '1Y' })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole('button', { name: '1Y' }));
+    await waitFor(() => expect(onChangeFilters).toHaveBeenCalledTimes(2));
+    expect(onChangeFilters).toHaveBeenLastCalledWith('1Y', ['^GSPC', 'AGG'], undefined);
+  });
+
+  it('merges the edited rate with benchmark toggles and opens the blend builder on the first click', async () => {
+    const { onChangeFilters, rfInput, pressAfterEditing } = setup();
+    fireEvent.change(rfInput, { target: { value: '3.25' } });
+    pressAfterEditing(screen.getByRole('button', { name: /Custom Blend/i }));
+    expect(screen.getByRole('form', { name: 'Custom Benchmark Blend Builder' })).toBeInTheDocument();
+    expect(onChangeFilters).not.toHaveBeenCalled();
+    expect(rfInput.value).toBe('3.25');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Nasdaq-100' }));
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG', '^NDX'], {
+        primary_benchmark: '^GSPC',
+        risk_free_rate: 0.0325,
+      }),
+    );
+  });
+
+  it('keeps the filter click but not the rate when the edited rate is invalid', async () => {
+    const { onChangeFilters, rfInput, pressAfterEditing } = setup();
+    fireEvent.change(rfInput, { target: { value: '101' } });
+    pressAfterEditing(screen.getByRole('button', { name: '5Y' }));
+    await waitFor(() => expect(onChangeFilters).toHaveBeenCalledWith('5Y', ['^GSPC', 'AGG'], undefined));
+    expect(screen.getByRole('alert')).toHaveTextContent(/between -50% and 100%/i);
+  });
+
+  it('re-sends the rate with the next change after a failed request and snaps back when reverted within tolerance', async () => {
+    const failing = vi.fn(async (): Promise<boolean | void> => true);
+    failing.mockRejectedValueOnce(new Error('offline'));
+    const { onChangeFilters, rfInput, pressAfterEditing } = setup(failing);
+    fireEvent.change(rfInput, { target: { value: '3.25' } });
+    pressAfterEditing(screen.getByRole('button', { name: '5Y' }));
+    await screen.findByText('offline');
+
+    // Re-sent on next click
+    fireEvent.click(screen.getByRole('button', { name: '1Y' }));
+    await waitFor(() => expect(onChangeFilters).toHaveBeenCalledTimes(2));
+    expect(onChangeFilters).toHaveBeenLastCalledWith('1Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 });
+
+    // Edit to 4.000 (within tolerance of 4.0) and click 5Y -> snaps input to 4.0 and clears dirty state
+    await waitFor(() => expect(screen.getByRole('button', { name: '5Y' })).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '4.000' } });
+    pressAfterEditing(screen.getByRole('button', { name: '5Y' }));
+    await waitFor(() => {
+      expect(onChangeFilters).toHaveBeenCalledTimes(3);
+      expect(rfInput.value).toBe('4.0');
     });
   });
 
-  it('recommends only Rebuild History when holdings risk is unavailable without a server note', () => {
+  it('still commits on blur when focus leaves for something that is not a filter control', async () => {
+    const { onChangeFilters, rfInput } = setup();
+    // A press on the input itself must not count as a press on another control
+    fireEvent.pointerDown(rfInput);
+    fireEvent.change(rfInput, { target: { value: '3.25' } });
+    fireEvent.pointerDown(screen.getByRole('tab', { name: 'X-Ray & Holdings' }));
+    fireEvent.blur(rfInput, { relatedTarget: null });
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 }),
+    );
+  });
+
+  it('flushes pending RF edit on cancelled drag, pointercancel, Primary select blur, and Blend Close/toggle-off without premature select flush', async () => {
+    const { onChangeFilters, rfInput, pressAfterEditing } = setup();
+
+    // 1. Cancelled drag off 5Y button onto non-action sibling (.fp-form-row common-ancestor click) still flushes
+    fireEvent.change(rfInput, { target: { value: '3.5' } });
+    fireEvent.pointerDown(screen.getByRole('button', { name: '5Y' }));
+    fireEvent.blur(rfInput, { relatedTarget: null });
+    fireEvent.pointerUp(window);
+    fireEvent.click(screen.getByText('Window:'));
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.035 }),
+    );
+
+    // 2. pointercancel also flushes cleanly
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '3.6' } });
+    fireEvent.pointerDown(screen.getByRole('button', { name: '5Y' }));
+    fireEvent.blur(rfInput, { relatedTarget: null });
+    fireEvent.pointerCancel(window);
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.036 }),
+    );
+
+    // 3. Primary <select> opened (pointerdown -> focus select -> blur rf -> pointerup) MUST NOT prematurely flush!
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '3.75' } });
+    const primarySel = screen.getByLabelText('Primary:') as HTMLSelectElement;
+    fireEvent.pointerDown(primarySel);
+    primarySel.focus();
+    fireEvent.blur(rfInput, { relatedTarget: primarySel });
+    fireEvent.pointerUp(window);
+    await new Promise((r) => setTimeout(r, 45));
+    expect(onChangeFilters).toHaveBeenCalledTimes(2);
+    expect(primarySel).not.toBeDisabled();
+    // Blurring Primary <select> without changing flushes the pending edit
+    fireEvent.blur(primarySel, { relatedTarget: null });
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0375 }),
+    );
+
+    // 4. Primary <select> blur onto 5Y button defers so 5Y click merges both in 1 request
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '3.85' } });
+    primarySel.focus();
+    fireEvent.blur(rfInput, { relatedTarget: primarySel });
+    const fiveYrBtn = screen.getByRole('button', { name: '5Y' });
+    fireEvent.pointerDown(fiveYrBtn);
+    fireEvent.blur(primarySel, { relatedTarget: null });
+    expect(fiveYrBtn).not.toBeDisabled();
+    fireEvent.pointerUp(window);
+    fireEvent.click(fiveYrBtn);
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('5Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0385 }),
+    );
+
+    // 5. Custom Blend… opened then closed via Close button -> flushes
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '4.25' } });
+    pressAfterEditing(screen.getByRole('button', { name: /Custom Blend/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0425 }),
+    );
+
+    // 6. Custom Blend… opened, RF edited while open, then toggled closed via Custom Blend… button -> flushes
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend/i }));
+    fireEvent.change(rfInput, { target: { value: '4.35' } });
+    pressAfterEditing(screen.getByRole('button', { name: /Custom Blend/i }));
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0435 }),
+    );
+
+    // 7. Editing RF while Custom Blend is open then clicking Apply Blend merges both in 1 request
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend/i }));
+    fireEvent.change(rfInput, { target: { value: '4.45' } });
+    const applyBlendBtn = screen.getByRole('button', { name: 'Apply Blend' });
+    pressAfterEditing(applyBlendBtn);
+    await waitFor(() =>
+      expect(onChangeFilters).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], {
+        custom_benchmark: { VT: 0.7, AGG: 0.3 },
+        risk_free_rate: 0.0445,
+      }),
+    );
+  });
+
+  it('handles Safari non-focus-stealing clicks, keyboard Tab away from Apply, superseded requests, and Retry error clearing', async () => {
+    const onChange = vi.fn(async (): Promise<boolean | void> => false);
+    const { rerender, rfInput } = setup(onChange);
+
+    // 1. Superseded request (returns false) keeps rfDirtyRef true for the next click
+    fireEvent.change(rfInput, { target: { value: '3.25' } });
+    fireEvent.click(screen.getByRole('button', { name: '5Y' }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(onChange).toHaveBeenLastCalledWith('5Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 });
+
+    onChange.mockResolvedValueOnce(true);
+    await waitFor(() => expect(screen.getByRole('button', { name: '1Y' })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole('button', { name: '1Y' }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledTimes(2));
+    expect(onChange).toHaveBeenLastCalledWith('1Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0325 });
+
+    // 2. Safari non-focus-stealing pointerdown + pointerup (NO click, NO blur) still clears filterPressRef via pointerup
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.pointerDown(screen.getByRole('button', { name: '5Y' }));
+    fireEvent.pointerUp(window);
+    await new Promise((r) => setTimeout(r, 45));
+    fireEvent.change(rfInput, { target: { value: '2.5' } });
+    fireEvent.blur(rfInput, { relatedTarget: null });
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.025 }),
+    );
+
+    // 2b. Non-primary mouse button (right-click) on 5Y does NOT absorb blur -> blur commits immediately
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '2.6' } });
+    fireEvent.pointerDown(screen.getByRole('button', { name: '5Y' }), { pointerType: 'mouse', button: 2 });
+    fireEvent.blur(rfInput, { relatedTarget: null });
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.026 }),
+    );
+
+    // 2c. Clicking Preset inside open Custom Blend panel does NOT commit RF mid-build; blurring out to a tab flushes it
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '2.65' } });
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend/i }));
+    const presetBtn = screen.getByRole('button', { name: /80\/20 US/i });
+    fireEvent.pointerDown(presetBtn);
+    fireEvent.blur(rfInput, { relatedTarget: presetBtn });
+    fireEvent.pointerUp(window);
+    fireEvent.click(presetBtn);
+    await new Promise((r) => setTimeout(r, 45));
+    expect(onChange).toHaveBeenCalledTimes(4);
+    fireEvent.blur(presetBtn, { relatedTarget: screen.getByRole('tab', { name: 'Summary' }) });
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0265 }),
+    );
+
+    // 3. Keyboard Tab from rfInput to Apply defers commit, and tabbing onward outside filter bar flushes it!
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    const applyBtn = screen.getByRole('button', { name: 'Apply' });
+    fireEvent.change(rfInput, { target: { value: '2.75' } });
+    fireEvent.blur(rfInput, { relatedTarget: applyBtn });
+    expect(applyBtn).not.toBeDisabled();
+    fireEvent.blur(applyBtn, { relatedTarget: screen.getByRole('tab', { name: 'X-Ray & Holdings' }) });
+    await waitFor(() =>
+      expect(onChange).toHaveBeenCalledWith('3Y', ['^GSPC', 'AGG'], { risk_free_rate: 0.0275 }),
+    );
+
+    // 4. actionError clears when performance prop refreshes (e.g. App Retry)
+    await waitFor(() => expect(rfInput).not.toBeDisabled());
+    fireEvent.change(rfInput, { target: { value: '2.85' } });
+    onChange.mockRejectedValueOnce(new Error('transient fail'));
+    fireEvent.click(applyBtn);
+    await screen.findByText('transient fail');
+    rerender(
+      <AnalystTab
+        performance={{ ...RICH_PERFORMANCE }}
+        currency="USD"
+        timeframe="3Y"
+        selectedBenchmarks={['^GSPC', 'AGG']}
+        riskFreeRate={0.04}
+        primaryBenchmark="^GSPC"
+        bridge={makeBridge()}
+        onChangeFilters={onChange}
+      />,
+    );
+    expect(screen.queryByText('transient fail')).not.toBeInTheDocument();
+  });
+
+  it('renders per-row benchmark notes, partial/YTD heatmap Annual markers, overflow-safe blend sum, and Rebuild History guidance', () => {
+    const perfWithNote: PortfolioPerformance = {
+      ...RICH_PERFORMANCE,
+      benchmarks: [
+        {
+          ...RICH_PERFORMANCE.benchmarks[0],
+          note: 'Compared on month-end returns because benchmark bars are monthly.',
+        },
+        ...RICH_PERFORMANCE.benchmarks.slice(1),
+      ],
+      calendar_returns: [
+        { year: 2024, portfolio_pct: 12.4, benchmarks: { '^GSPC': 11.0 }, is_partial: true, is_ytd: false },
+        { year: 2025, portfolio_pct: 5.2, benchmarks: { '^GSPC': 4.8 }, is_partial: false, is_ytd: true },
+      ],
+      monthly_returns: [
+        { year: 2024, month: 6, return_pct: 2.1 },
+        { year: 2025, month: 1, return_pct: 5.2 },
+      ],
+      xray: { ...RICH_PERFORMANCE.xray, holdings_risk: undefined },
+    };
     render(
       <AnalystTab
-        performance={{ ...RICH_PERFORMANCE, xray: { ...RICH_PERFORMANCE.xray, holdings_risk: undefined } }}
+        performance={perfWithNote}
         currency="USD"
         timeframe="3Y"
         selectedBenchmarks={['^GSPC']}
         bridge={makeBridge()}
-        onChangeFilters={vi.fn(async () => {})}
+        onChangeFilters={vi.fn(async () => true)}
       />,
     );
+
+    // Custom blend overflow guard
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend/i }));
+    const wt1 = screen.getByLabelText('Component 1 weight percent');
+    const wt2 = screen.getByLabelText('Component 2 weight percent');
+    fireEvent.change(wt1, { target: { value: '1e308' } });
+    fireEvent.change(wt2, { target: { value: '1e308' } });
+    expect(screen.getByText(/Sum: overflow/)).toBeInTheDocument();
+    expect(screen.queryByText(/Infinity%/)).not.toBeInTheDocument();
+
+    // Per-row benchmark note in Benchmarks & Risk
+    fireEvent.click(screen.getByRole('tab', { name: 'Benchmarks & Risk' }));
+    expect(
+      screen.getByText('Compared on month-end returns because benchmark bars are monthly.'),
+    ).toBeInTheDocument();
+
+    // Charts & Tear Sheet: updated partial legend & Annual partial (*) / YTD markers in heatmap
+    fireEvent.click(screen.getByRole('tab', { name: 'Charts & Tear Sheet' }));
+    expect(screen.getByText(/partial year \(incomplete start\/end coverage\)/i)).toBeInTheDocument();
+    const heatmapTable = screen
+      .getByRole('heading', { name: 'Monthly Returns Heatmap (%)' })
+      .closest('.fp-card')!
+      .querySelector('table')!;
+    const row2024 = within(heatmapTable).getByRole('row', { name: /^2024/ });
+    const row2025 = within(heatmapTable).getByRole('row', { name: /^2025/ });
+    expect(within(row2024).getByText(/\(partial year\)/)).toBeInTheDocument();
+    expect(within(row2025).getByText('YTD')).toBeInTheDocument();
+
+    // X-Ray & Holdings: Rebuild History guidance without GLOBAL
     fireEvent.click(screen.getByRole('tab', { name: 'X-Ray & Holdings' }));
     expect(screen.getByText(/Run Rebuild History/)).not.toHaveTextContent(/GLOBAL/);
+  });
+
+  it('renders available holdings_risk.note in X-Ray & disables extra benchmark toggles at MAX_ANALYST_BENCHMARKS (12)', () => {
+    const perfWithHrNote: PortfolioPerformance = {
+      ...RICH_PERFORMANCE,
+      xray: {
+        ...RICH_PERFORMANCE.xray,
+        holdings_risk: {
+          ...RICH_PERFORMANCE.xray.holdings_risk!,
+          available: true,
+          note: 'Benchmark regression uses 9 of 10 months (through 2026-10) due to shorter settled benchmark history.',
+        },
+      },
+    };
+    const twelveSelected = ['^GSPC', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S11'];
+    render(
+      <AnalystTab
+        performance={perfWithHrNote}
+        currency="USD"
+        timeframe="3Y"
+        selectedBenchmarks={twelveSelected}
+        bridge={makeBridge()}
+        onChangeFilters={vi.fn(async () => true)}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'S&P 500' })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Nasdaq-100' })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'X-Ray & Holdings' }));
+    expect(
+      screen.getByText(/Benchmark regression uses 9 of 10 months/),
+    ).toBeInTheDocument();
   });
 });

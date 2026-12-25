@@ -94,6 +94,11 @@ export const AnalystBenchmarksRiskView: React.FC<Props> = ({ performance }) => {
                             </span>
                           )}
                         </div>
+                        {b.note && (
+                          <div className="fp-kpi-sub fp-analyst-bench-note">
+                            {b.note}
+                          </div>
+                        )}
                       </th>
                       <td className="num" data-label="Return">{fmtPct(b.total_return_pct)}</td>
                       <td className="num" data-label="CAGR">{fmtPct(b.cagr_pct)}</td>

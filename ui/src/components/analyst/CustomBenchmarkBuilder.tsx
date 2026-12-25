@@ -98,7 +98,7 @@ export const CustomBenchmarkBuilder: React.FC<Props> = ({
     const seen = new Set<string>();
     const rawWeights: Array<[string, number]> = [];
     for (const row of rows) {
-      const sym = row.symbol.trim();
+      const sym = row.symbol.trim().toUpperCase();
       if (!sym) {
         setValidationError('Select a benchmark symbol for every component.');
         return;
@@ -135,7 +135,13 @@ export const CustomBenchmarkBuilder: React.FC<Props> = ({
   };
 
   return (
-    <form className="fp-analyst-blend-panel" noValidate onSubmit={handleApply} aria-label="Custom Benchmark Blend Builder">
+    <form
+      className="fp-analyst-blend-panel"
+      data-analyst-blend-panel="true"
+      noValidate
+      onSubmit={handleApply}
+      aria-label="Custom Benchmark Blend Builder"
+    >
       <div className="fp-card-header" style={{ marginBottom: 6 }}>
         <strong style={{ fontSize: 12 }}>Custom Blended Benchmark</strong>
         <div className="fp-form-row" style={{ margin: 0, gap: 4 }}>
@@ -226,13 +232,15 @@ export const CustomBenchmarkBuilder: React.FC<Props> = ({
             </button>
           )}
           <span className="fp-kpi-sub">
-            Sum: {parsedTotal.toFixed(1)}%{Math.abs(parsedTotal - 100) > 0.1 ? ' (auto-normalized to 100%)' : ''}
+            Sum: {Number.isFinite(parsedTotal) ? `${parsedTotal.toFixed(1)}%` : 'overflow'}
+            {Number.isFinite(parsedTotal) && Math.abs(parsedTotal - 100) > 0.1 ? ' (auto-normalized to 100%)' : ''}
           </span>
         </div>
         <div className="fp-form-row" style={{ margin: 0 }}>
           {activeBlend && (
             <button
               type="button"
+              data-analyst-filter-action="true"
               className="fp-btn fp-btn--xs"
               disabled={busy}
               onClick={async () => {
@@ -243,10 +251,20 @@ export const CustomBenchmarkBuilder: React.FC<Props> = ({
               Clear Blend
             </button>
           )}
-          <button type="button" className="fp-btn fp-btn--xs" disabled={busy} onClick={onClose}>
+          <button
+            type="button"
+            data-analyst-filter-action="true"
+            className="fp-btn fp-btn--xs"
+            disabled={busy}
+            onClick={onClose}
+          >
             Close
           </button>
-          <button type="submit" className="fp-btn fp-btn--xs fp-btn--primary" disabled={busy}>
+          <button
+            type="submit"
+            className="fp-btn fp-btn--xs fp-btn--primary"
+            disabled={busy}
+          >
             Apply Blend
           </button>
         </div>
