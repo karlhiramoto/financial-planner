@@ -1345,3 +1345,27 @@ def test_install_plugin_prewarm_venv_windows_lock_corporate_index_and_tls_fallba
     monkeypatch.setattr(installer.ssl, "get_default_verify_paths", lambda: _FakeVerifyPaths(None, None))
     monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
     assert installer._build_ssl_context() is None
+
+
+def test_release_bundle_passes_agy_plugin_validate_strict(tmp_path: Path) -> None:
+    """When `agy` is installed and the UI bundle is built, the release zip must pass strict validation."""
+    agy_bin = shutil.which("agy")
+    if agy_bin is None:
+        pytest.skip("agy CLI not installed on PATH")
+    dashboard_html = REPO_ROOT / "server" / "src" / "financial_planner" / "ui_dist" / "dashboard.html"
+    if not dashboard_html.is_file():
+        pytest.skip("server/src/financial_planner/ui_dist/dashboard.html not built")
+
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_agy_validate")
+    res = bundler.build_release_bundle(REPO_ROOT, output_dir=tmp_path / "dist", verify_only=False)
+    proc = subprocess.run(
+        [agy_bin, "plugin", "validate", "--strict", str(res.zip_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"`agy plugin validate --strict` failed (exit {proc.returncode}):\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
