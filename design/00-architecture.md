@@ -204,7 +204,8 @@ To rebuild the entire application from zero using only `AGENTS.md` and `design/0
    - `connections_payload.py` holds `ConnectionsPayloadBuilder` (protocol, re-exported by `tools/__init__.py`), `_credentials_present`, and `make_connections_payload_builder(runtime)`, which returns the `_build_connections_payload(country=None, *, include_ui_config=False)` closure that `create_server` passes to every group as `ToolContext.build_connections_payload` (used by `tools/dashboard.py`, `tools/sync.py` and `tools/backup.py`). It sits at the `runtime.py` layer and never imports `main`, `tools` or `harness`; `main.py` re-exports `_credentials_present`.
    - `dashboard_tabs.py` holds the per-tab dashboard payloads:
      - `build_dashboard_tab(...)` is the only definition of each tab's keys, filter validation and default engine arguments. Both `open_financial_dashboard` and `app_get_dashboard_state` call it.
-     - Intended differences between the two tools are explicit arguments: `filters`, `holdings_limit_per_account`, `transaction_limit` and `uncategorized_group_limit`.
+     - Intended differences between the two tools are explicit arguments: `filters`, `include_category_lists`, `holdings_limit_per_account`, `transaction_limit` and `uncategorized_group_limit`.
+     - `connections` returns UI-only config (`include_ui_config=True`). Only App-only tools pass the connections builder; `open_financial_dashboard` passes `None`, so that tab raises instead of exposing it to the model.
      - The `spending` tab runs its writing pipeline under `_lifecycle_lock` and `shared_ledger(operation)`; `operation` is the calling tool's name, used in the busy message.
      - `parse_allocation_filters` is also used by the allocation and ticker-category tools in `tools/dashboard.py`.
      - It sits at the `connections_payload.py` layer and never imports `main`, `tools` or `harness`.

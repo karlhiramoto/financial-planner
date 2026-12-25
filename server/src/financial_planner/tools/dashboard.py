@@ -70,7 +70,8 @@ _COUNTRY_GROUP_CODE_RE = re.compile(r"^[A-Z0-9_-]{1,16}$")
 _ISO_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 
 
-# Tabs whose payload `open_financial_dashboard` adds to its base snapshot.
+# Tabs whose payload `open_financial_dashboard` adds to its base snapshot. Never add `connections`: that
+# tab's payload includes UI-only config the model must not see.
 SNAPSHOT_TABS = frozenset({"accounts", "analyst", "tax", "spending", "real_estate", "planning"})
 
 
@@ -173,16 +174,18 @@ def register(ctx: ToolContext) -> None:
             "available_categories": runtime.repo.list_available_investment_categories(),
         }
         if tab in SNAPSHOT_TABS:
-            # The base snapshot already carries `net_worth`, `rebalancing` and `connections`. Lists are
-            # shorter than in `app_get_dashboard_state` because the model may read this result.
+            # The base snapshot already carries `net_worth`, `rebalancing`, `connections` and the category
+            # lists. The model may read this result, so lists are shorter than in `app_get_dashboard_state`
+            # and no connections builder is passed (it would return UI-only config).
             structured.update(
                 build_dashboard_tab(
                     runtime,
-                    _build_connections_payload,
+                    None,
                     tab,
                     active_ccy,
                     operation="open_financial_dashboard",
                     filters=None,
+                    include_category_lists=False,
                     holdings_limit_per_account=host.holdings_limit_per_account,
                     transaction_limit=100,
                     uncategorized_group_limit=25,
@@ -268,6 +271,7 @@ def register(ctx: ToolContext) -> None:
                 active_ccy,
                 operation="app_get_dashboard_state",
                 filters=filters,
+                include_category_lists=True,
                 holdings_limit_per_account=None,
                 transaction_limit=250,
                 uncategorized_group_limit=50,

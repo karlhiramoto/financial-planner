@@ -73,12 +73,13 @@ def parse_allocation_filters(
 
 def build_dashboard_tab(
     runtime: AppRuntime,
-    build_connections_payload: ConnectionsPayloadBuilder,
+    build_connections_payload: ConnectionsPayloadBuilder | None,
     tab: str,
     currency: str,
     *,
     operation: str,
     filters: dict[str, Any] | None,
+    include_category_lists: bool,
     holdings_limit_per_account: int | None,
     transaction_limit: int,
     uncategorized_group_limit: int,
@@ -87,7 +88,14 @@ def build_dashboard_tab(
 
     `currency` must already be a supported display currency. Unknown tabs return a small overview.
     `operation` is the calling tool's name, shown if another process blocks the ledger.
+    `include_category_lists=False` skips the ticker category lists when the caller already has them.
+
+    The `connections` tab calls `build_connections_payload(include_ui_config=True)`, whose editable config,
+    backups and credential checklist must never reach the model. Only App-only tools may pass the builder;
+    model-facing tools pass None, which makes that tab an error.
     """
+    if filters is not None and not isinstance(filters, dict):
+        raise ValueError("filters must be a JSON object or null.")
     f = filters or {}
     payload: dict[str, Any] = {}
     if tab == "overview":
@@ -129,8 +137,6 @@ def build_dashboard_tab(
             include_zero_balance=include_zero_balance,
             holdings_limit_per_account=holdings_limit_per_account,
         )
-        payload["ticker_categories"] = runtime.repo.list_ticker_categories()
-        payload["available_categories"] = runtime.repo.list_available_investment_categories()
     elif tab == "allocation":
         alloc_contrib, alloc_mode, alloc_max_drift = parse_allocation_filters(f)
         payload["rebalancing"] = compute_rebalancing_plan(
@@ -140,8 +146,6 @@ def build_dashboard_tab(
             max_drift_pct=alloc_max_drift,
         )
         payload["holdings"] = runtime.repo.list_latest_holdings()
-        payload["ticker_categories"] = runtime.repo.list_ticker_categories()
-        payload["available_categories"] = runtime.repo.list_available_investment_categories()
     elif tab == "analyst":
         raw_tf = str(f.get("timeframe") or "1Y").upper()
         tf: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = (
@@ -332,6 +336,8 @@ def build_dashboard_tab(
             fx_stress_pct=fx_stress_pct,
         )
     elif tab == "connections":
+        if build_connections_payload is None:
+            raise ValueError("The connections tab is only available to App-only tools.")
         if f.get("recheck_keyring") is True:
             clear_fn = getattr(runtime.secrets, "clear_cache", None)
             if callable(clear_fn):
@@ -348,4 +354,7 @@ def build_dashboard_tab(
         payload["properties"] = runtime.repo.list_properties_with_mortgages()
         payload["benchmarks_available"] = ["^GSPC", "^NDX", "VT", "VGK", "AGG"]
         payload["tax_lots_count"] = len(runtime.repo.list_open_tax_lots())
+    if include_category_lists and tab in {"accounts", "allocation"}:
+        payload["ticker_categories"] = runtime.repo.list_ticker_categories()
+        payload["available_categories"] = runtime.repo.list_available_investment_categories()
     return payload
