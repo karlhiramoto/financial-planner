@@ -47,9 +47,9 @@ financial-planner/
 ├── CLAUDE.md                   # Claude Code-only notes (imports this file)
 ├── REVIEW_CHECKLIST.md         # Living domain-specific code review checklist
 ├── .github/dependabot.yml      # Weekly Dependabot updates (uv, npm, github-actions)
-├── .github/workflows/          # GitHub Actions CI (`ci.yml`), Release bundler (`release.yml`), & Claude Code Review (`claude-code-review.yml`)
+├── .github/workflows/          # GitHub Actions CI (`ci.yml`), Visual-diffs cleanup (`visual-diffs-cleanup.yml`), Release (`release.yml`), & Claude Review (`claude-code-review.yml`)
 ├── rebuild.py                  # Cross-platform setup & post-pull rebuild script (Windows/macOS/Linux)
-├── scripts/                    # Stdlib MCP launcher (`launch_mcp.py`), zero-Node release packager (`build_release_bundle.py`) & installer (`install_plugin.py`)
+├── scripts/                    # Stdlib MCP launcher (`launch_mcp.py`), CI visual-diff helper (`ci_visual_diffs.py`), release packager (`build_release_bundle.py`) & installer (`install_plugin.py`)
 ├── design/                     # Complete clean-room rebuild specs (00..06)
 ├── .claude-plugin/             # Claude Code manifest + marketplace (inline MCP server & hooks; see design/00 §2.5)
 ├── plugin.json                 # Antigravity plugin manifest (name, logo, 3 suggestedPrompts)

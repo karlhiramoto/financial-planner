@@ -1,0 +1,86 @@
+name: Cleanup Visual Diffs Branch
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prune-closed-pr:
+    name: Remove closed PR images from visual-diffs
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_visual_diffs.py
+          sparse-checkout-cone-mode: false
+
+      - name: Remove pr-<number> directory from visual-diffs branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_visual_diffs.py prune-branch \
+            --remote-url "https://github.com/${REPO}.git" \
+            --branch visual-diffs \
+            --prefix "pr-${PR_NUMBER}" \
+            --commit-message "chore(ci): remove visual diff images for closed PR #${PR_NUMBER}"
+
+  squash-weekly:
+    name: Compact visual-diffs branch history
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_visual_diffs.py
+          sparse-checkout-cone-mode: false
+
+      - name: Squash visual-diffs branch keeping main and open PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            OPEN_PRS="$(gh api --paginate --slurp "repos/${REPO}/pulls?state=open&per_page=100" \
+              | python3 -c 'import json, sys; pages = json.load(sys.stdin); prs = [p["number"] for page in pages for p in page if isinstance(p, dict) and isinstance(p.get("number"), int)]; print(",".join(["main", *(f"pr-{n}" for n in prs)]))')"
+            if python3 scripts/ci_visual_diffs.py prune-branch \
+              --remote-url "https://github.com/${REPO}.git" \
+              --branch visual-diffs \
+              --squash \
+              --keep-prefixes "$OPEN_PRS" \
+              --max-retries 1 \
+              --commit-message "chore(ci): compact visual-diffs branch history"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              exit 1
+            fi
+            sleep 2
+          done

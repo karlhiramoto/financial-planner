@@ -95,6 +95,7 @@ files = [
     "../hooks/session_rules.py",
     "../rebuild.py",
     "../scripts/build_release_bundle.py",
+    "../scripts/ci_visual_diffs.py",
     "../scripts/install_plugin.py",
     "../scripts/launch_mcp.py",
 ]

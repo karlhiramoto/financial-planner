@@ -61,6 +61,8 @@ jobs:
     name: UI tests, CSP bundle & Playwright E2E
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      playwright_outcome: ${{ steps.playwright.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,16 +114,208 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run Playwright all-tabs E2E suite
+        id: playwright
         working-directory: ui
         env:
           UV_NO_SYNC: "1"
         run: npx playwright test
 
+      - name: Collect visual diffs and failure screenshots
+        if: failure() && steps.playwright.outcome == 'failure'
+        working-directory: ui
+        run: |
+          python3 ../scripts/ci_visual_diffs.py collect \
+            --results-dir test-results \
+            --output-dir visual-diffs-out
+
       - name: Upload Playwright report on failure
-        if: failure()
+        if: failure() && steps.playwright.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-report
           path: ui/playwright-report/
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Upload Playwright visual diff images on failure
+        if: failure() && steps.playwright.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-visual-diffs
+          path: ui/visual-diffs-out/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Write downloadable report summary on read-only/fork failure
+        if: >-
+          failure() &&
+          steps.playwright.outcome == 'failure' &&
+          (github.actor == 'dependabot[bot]' ||
+            (github.event_name == 'pull_request' &&
+              (github.event.pull_request.head.repo.full_name != github.repository ||
+                github.event.pull_request.user.login == 'dependabot[bot]')))
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 scripts/ci_visual_diffs.py render-markdown \
+            --manifest ui/visual-diffs-out/manifest.json \
+            --run-url "$RUN_URL" \
+            --inline-note "Inline image previews are skipped for fork and Dependabot PRs because their token is read-only. Download the artifacts above to inspect failures." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+  publish-visual-diffs:
+    name: Publish UI diff images to Job Summary & PR comment
+    needs: ui-and-e2e
+    if: >-
+      failure() &&
+      needs.ui-and-e2e.outputs.playwright_outcome == 'failure' &&
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_visual_diffs.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download visual diff images artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        continue-on-error: true
+        with:
+          name: playwright-visual-diffs
+          path: visual-diffs-in
+
+      - name: Check visual diff artifact availability
+        id: artifact_check
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -f visual-diffs-in/manifest.json ]; then
+            echo "has_manifest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_manifest=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::playwright-visual-diffs artifact (manifest.json) is missing; skipping image publish and sticky PR comment update."
+            {
+              echo "## Playwright E2E UI Failure Report"
+              echo ""
+              echo "> Warning: Could not locate the \`playwright-visual-diffs\` artifact (\`manifest.json\`). Open the [workflow run](${RUN_URL}) to inspect logs or download \`playwright-report\` if available."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publish images to orphan visual-diffs branch
+        id: publish
+        if: steps.artifact_check.outputs.has_manifest == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            PR_STATE="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state -q .state)"
+            if [ "$PR_STATE" != "OPEN" ]; then
+              echo "base_raw_url=" >> "$GITHUB_OUTPUT"
+              echo "inline_note=Skipped publishing visual-diffs images because PR #${PR_NUMBER} is ${PR_STATE}." >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            PREFIX="pr-${PR_NUMBER}"
+          else
+            PREFIX="main"
+          fi
+          python3 scripts/ci_visual_diffs.py publish-branch \
+            --remote-url "https://github.com/${REPO}.git" \
+            --branch visual-diffs \
+            --prefix "$PREFIX" \
+            --images-dir visual-diffs-in/images \
+            --commit-message "chore(ci): update UI diff images for ${PREFIX} (run ${RUN_ID})" \
+            --repo "$REPO" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Render inline report to Job Summary
+        if: steps.artifact_check.outputs.has_manifest == 'true'
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BASE_RAW_URL: ${{ steps.publish.outputs.base_raw_url }}
+          INLINE_NOTE: ${{ steps.publish.outputs.inline_note }}
+        run: |
+          python3 scripts/ci_visual_diffs.py render-markdown \
+            --manifest visual-diffs-in/manifest.json \
+            --run-url "$RUN_URL" \
+            --base-raw-url "$BASE_RAW_URL" \
+            --inline-note "$INLINE_NOTE" \
+            --out visual-diff-report.md
+          cat visual-diff-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update sticky PR comment
+        if: github.event_name == 'pull_request' && steps.artifact_check.outputs.has_manifest == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MARKER: "<!-- fp-visual-diffs -->"
+        run: |
+          set -euo pipefail
+          COMMENTS_JSON="$(gh api --paginate --slurp "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100")"
+          EXISTING_ID="$(printf '%s' "$COMMENTS_JSON" | python3 scripts/ci_visual_diffs.py find-bot-comment --marker "$MARKER")"
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+              -F body=@visual-diff-report.md >/dev/null
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F body=@visual-diff-report.md >/dev/null
+          fi
+
+  clear-visual-diffs-comment:
+    name: Mark sticky UI diff PR comment resolved on pass
+    needs: ui-and-e2e
+    if: >-
+      success() &&
+      needs.ui-and-e2e.outputs.playwright_outcome == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_visual_diffs.py
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve existing sticky UI diff comment if present
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MARKER: "<!-- fp-visual-diffs -->"
+        run: |
+          set -euo pipefail
+          COMMENTS_JSON="$(gh api --paginate --slurp "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100")"
+          EXISTING_ID="$(printf '%s' "$COMMENTS_JSON" | python3 scripts/ci_visual_diffs.py find-bot-comment --marker "$MARKER")"
+          if [ -n "$EXISTING_ID" ]; then
+            SHORT_SHA="${HEAD_SHA:0:7}"
+            printf '%s\n✅ Playwright E2E is now passing as of `%s` ([workflow run](%s)).\n' \
+              "$MARKER" "$SHORT_SHA" "$RUN_URL" > resolved-comment.md
+            gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+              -F body=@resolved-comment.md >/dev/null
+          fi
