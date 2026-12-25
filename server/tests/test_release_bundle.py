@@ -16,6 +16,10 @@ from typing import Any
 
 import pytest
 
+from financial_planner import updater
+from financial_planner._data_dir import resolve_data_dir
+from financial_planner.constants import HOST_MODES
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -31,7 +35,16 @@ def _load_script(rel_path: str, module_name: str) -> Any:
 
 def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
     files: dict[str, str] = {
-        "plugin.json": json.dumps({"name": "financial-planner", "version": version}),
+        "plugin.json": json.dumps(
+            {
+                "name": "financial-planner",
+                "displayName": "Financial Planner",
+                "version": version,
+                "description": "Local-first wealth planner",
+                "author": {"name": "Test Author"},
+                "repository": {"type": "git", "url": "https://github.com/karlhiramoto/financial-planner"},
+            }
+        ),
         ".claude-plugin/plugin.json": json.dumps({"name": "financial-planner", "version": version}),
         "mcp_config.json": json.dumps(
             {
@@ -74,6 +87,7 @@ def _make_mini_repo(root: Path, *, version: str = "0.2.0") -> None:
         "server/uv.lock": "version = 1\n",
         "server/src/financial_planner/__init__.py": f'__version__ = "{version}"\n',
         "server/src/financial_planner/constants.py": "SERVER_API_VERSION = 14\n",
+        "server/src/financial_planner/main.py": "def cli() -> None:\n    pass\n",
         "server/src/financial_planner/ui_dist/dashboard.html": "<!doctype html><html><body><p>Built UI</p></body></html>",
         "server/tests/test_dummy.py": "def test_ok(): assert True\n",
         "scripts/launch_mcp.py": "print('launcher')\n",
@@ -162,6 +176,90 @@ def test_build_release_bundle_and_roundtrip_install(tmp_path: Path) -> None:
     assert install_res["collision_warning"] is not None
     assert (install_target / "RELEASE_METADATA.json").is_file()
     assert (install_target / "server/src/financial_planner/ui_dist/dashboard.html").is_file()
+
+
+def test_desktop_extension_wraps_the_same_files_with_a_generated_manifest(tmp_path: Path) -> None:
+    """The `.mcpb` is the plugin zip plus `manifest.json`: no second copy of the server or dashboard."""
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_build_release_bundle_mcpb")
+    mini_repo = tmp_path / "repo"
+    _make_mini_repo(mini_repo, version="0.2.0")
+    res = bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out", commit_sha="a" * 40)
+    assert res.mcpb_path.name == "financial-planner-v0.2.0.mcpb"
+    with zipfile.ZipFile(res.zip_path) as plugin, zipfile.ZipFile(res.mcpb_path) as mcpb:
+        plugin_files = {n: plugin.read(n) for n in plugin.namelist()}
+        mcpb_files = {n: mcpb.read(n) for n in mcpb.namelist()}
+    manifest = json.loads(mcpb_files.pop("manifest.json"))
+    assert mcpb_files == plugin_files
+    assert not (mini_repo / "manifest.json").exists()
+
+    plugin_json = json.loads((mini_repo / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["manifest_version"] == "0.4"
+    assert (manifest["name"], manifest["display_name"], manifest["version"]) == (
+        plugin_json["name"],
+        plugin_json["displayName"],
+        "0.2.0",
+    )
+    assert manifest["license"] == "Apache-2.0"
+    assert manifest["repository"] == plugin_json["repository"]
+    assert manifest["compatibility"] == {
+        "platforms": ["darwin", "win32", "linux"],
+        "runtimes": {"python": ">=3.12"},
+    }
+    assert manifest["server"]["type"] == "uv"
+    assert manifest["server"]["entry_point"] in mcpb_files
+    mcp_cfg = manifest["server"]["mcp_config"]
+    assert mcp_cfg["command"] == "uv"
+    args = mcp_cfg["args"]
+    assert args == [
+        "--directory",
+        "${__dirname}/server",
+        "--project",
+        "${__dirname}/server",
+        "run",
+        "--frozen",
+        "--no-config",
+        "financial-planner-mcp",
+        "--host-mode",
+        "claude-desktop",
+    ]
+    assert args[args.index("--host-mode") + 1] in HOST_MODES
+    assert manifest["user_config"]["data_dir"]["type"] == "directory"
+    assert manifest["user_config"]["data_dir"]["required"] is False
+    env = mcp_cfg["env"]
+    assert env["PYTHONUTF8"] == "1"
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert env["UV_COMPILE_BYTECODE"] == "1"
+    assert env["UV_NO_PROGRESS"] == "1"
+    for zeroed in ("UV_NO_SYNC", "UV_NO_PROJECT", "UV_LOCKED", "UV_ACTIVE"):
+        assert env[zeroed] == "0", f"{zeroed} must override inherited shell flags"
+    for inherited in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME", "PLUGIN_ROOT", "PLUGIN_DATA"):
+        assert env[inherited] == "", f"{inherited} must not leak into the extension's own virtualenv"
+    assert "UV_PROJECT" not in env, "uv refuses to start when UV_PROJECT is empty"
+    assert env["FINANCIAL_PLANNER_DATA_DIR"] == "${user_config.data_dir}"
+    sums = res.checksums_path.read_text(encoding="utf-8")
+    assert f"{hashlib.sha256(res.mcpb_path.read_bytes()).hexdigest()}  {res.mcpb_path.name}\n" in sums
+
+    # Unpacked `.mcpb` classifies as marketplace_readonly and unexpanded `${user_config.data_dir}` falls back cleanly.
+    unpacked = tmp_path / "unpacked_mcpb"
+    with zipfile.ZipFile(res.mcpb_path) as zf:
+        zf.extractall(unpacked)
+    assert updater.detect_install_mode(unpacked) == "marketplace_readonly"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    resolved_dir, reason = resolve_data_dir(
+        None,
+        plugin_root=unpacked,
+        env={"FINANCIAL_PLANNER_DATA_DIR": env["FINANCIAL_PLANNER_DATA_DIR"]},
+        platform="linux",
+        home=fake_home,
+    )
+    assert reason == "not set"
+    assert resolved_dir == (fake_home / ".local" / "share" / "financial-planner").resolve()
+
+    # `--verify-only` validates the generated `.mcpb` manifest (including `entry_point` existence).
+    (mini_repo / "server" / "src" / "financial_planner" / "main.py").unlink()
+    with pytest.raises(bundler.ReleaseBundleError, match="entry_point"):
+        bundler.build_release_bundle(mini_repo, output_dir=tmp_path / "out_verify", verify_only=True)
 
 
 def test_build_release_bundle_packages_readme_screenshots_and_rejects_broken_asset_refs(tmp_path: Path) -> None:
@@ -643,6 +741,117 @@ def test_uv_runs_mcp_server_from_readonly_plugin_root_using_plugin_data_venv(tmp
         assert res_locked.returncode != 0, "Anti-tautology: --locked should reject hostile uv.toml overrides"
     finally:
         _set_readonly(ro_plugin, False)
+
+
+def test_uv_runs_unpacked_mcpb_extension_manifest_cold_and_warm_offline(tmp_path: Path) -> None:
+    """Verify the generated `.mcpb` manifest's uv command works cold under hostile XDG uv.toml and warm offline."""
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        pytest.skip("uv executable not available on PATH")
+
+    bundler = _load_script("scripts/build_release_bundle.py", "fp_mcpb_uv_launch_test")
+    mcpb_dir = tmp_path / "mcpb_ext"
+    server_dst = mcpb_dir / "server"
+    shutil.copytree(
+        REPO_ROOT / "server" / "src",
+        server_dst / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copyfile(REPO_ROOT / "server" / "pyproject.toml", server_dst / "pyproject.toml")
+    shutil.copyfile(REPO_ROOT / "server" / "uv.lock", server_dst / "uv.lock")
+
+    manifest = json.loads(bundler._desktop_manifest_bytes(REPO_ROOT).decode("utf-8"))
+    cfg = manifest["server"]["mcp_config"]
+    cmd = [uv_bin, *[a.replace("${__dirname}", str(mcpb_dir)) for a in cfg["args"]], "--help"]
+
+    mcpb_home = tmp_path / "mcpb_home"
+    xdg_uv_dir = mcpb_home / ".config" / "uv"
+    xdg_uv_dir.mkdir(parents=True, exist_ok=True)
+    hostile_uv_toml = xdg_uv_dir / "uv.toml"
+    hostile_uv_toml.write_text(
+        'exclude-newer = "2020-01-01T00:00:00Z"\n'
+        'resolution = "lowest-direct"\n'
+        "[[index]]\n"
+        'name = "unreachable_corp_mirror"\n'
+        'url = "http://127.0.0.1:1/simple/"\n'
+        "default = true\n",
+        encoding="utf-8",
+    )
+
+    uv_cache_dir = subprocess.check_output([uv_bin, "cache", "dir"], text=True, encoding="utf-8", timeout=30).strip()
+    uv_python_dir = subprocess.check_output([uv_bin, "python", "dir"], text=True, encoding="utf-8", timeout=30).strip()
+
+    base_env = {
+        **os.environ,
+        "HOME": str(mcpb_home),
+        "XDG_CONFIG_HOME": str(mcpb_home / ".config"),
+        "UV_CACHE_DIR": uv_cache_dir,
+        "UV_PYTHON_INSTALL_DIR": uv_python_dir,
+        "UV_PROJECT": str(tmp_path),
+        "UV_NO_SYNC": "1",
+        "UV_NO_PROJECT": "1",
+        "UV_LOCKED": "1",
+        "UV_ACTIVE": "1",
+        "UV_PROJECT_ENVIRONMENT": str(tmp_path / "wrong_venv"),
+        "VIRTUAL_ENV": str(tmp_path / "wrong_venv"),
+        "PYTHONPATH": str(tmp_path / "wrong_pythonpath"),
+        "PLUGIN_ROOT": str(tmp_path / "wrong_plugin_root"),
+        "PLUGIN_DATA": str(tmp_path / "wrong_plugin_data"),
+        "UV_OFFLINE": "1",
+    }
+    base_env.pop("UV_CONFIG_FILE", None)
+    base_env.update(cfg["env"])
+
+    cold = subprocess.run(
+        cmd,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=120,
+    )
+    if cold.returncode != 0 and any(
+        hint in (cold.stderr or "").lower()
+        for hint in ("network connectivity is disabled", "wasn't found in the cache", "no solution found when resolving")
+    ):
+        pytest.skip(f"uv offline cache missing locked wheels on this host: {cold.stderr.strip()[:200]}")
+    assert cold.returncode == 0, f"Cold .mcpb launch failed: stdout={cold.stdout}\nstderr={cold.stderr}"
+    assert "--host-mode" in cold.stdout
+    assert (server_dst / ".venv").is_dir()
+
+    warm_env = {**base_env, "UV_CONFIG_FILE": str(hostile_uv_toml)}
+    warm = subprocess.run(
+        cmd,
+        env=warm_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=60,
+    )
+    assert warm.returncode == 0, f"Warm offline .mcpb launch failed: stdout={warm.stdout}\nstderr={warm.stderr}"
+    assert "--host-mode" in warm.stdout
+
+    # Anti-tautology: removing `--no-config` on a fresh unpacked copy must fail against hostile XDG uv.toml.
+    if sys.platform != "win32":
+        no_cfg_dir = tmp_path / "mcpb_no_cfg"
+        shutil.copytree(server_dst, no_cfg_dir / "server", ignore=shutil.ignore_patterns(".venv", "__pycache__"))
+        bad_cmd = [
+            uv_bin,
+            *[a.replace("${__dirname}", str(no_cfg_dir)) for a in cfg["args"] if a != "--no-config"],
+            "--help",
+        ]
+        bad_res = subprocess.run(
+            bad_cmd,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=60,
+        )
+        assert bad_res.returncode != 0, "Anti-tautology: removing --no-config should trip hostile XDG uv.toml"
 
 
 def test_release_zip_validation_requires_launch_mcp_only_when_referenced(tmp_path: Path) -> None:

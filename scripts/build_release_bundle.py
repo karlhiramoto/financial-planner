@@ -9,9 +9,11 @@ Produces verified release artifacts inside `--output-dir` (default: `release-dis
   1. `financial-planner-vX.Y.Z-plugin.zip` — Self-contained Antigravity plugin zip
      including the pre-built single-file MCP App (`server/src/financial_planner/ui_dist/dashboard.html`)
      and `RELEASE_METADATA.json` (with `managed_files` manifest for clean future updates).
-  2. `dashboard-vX.Y.Z.html` — Standalone pre-built single-file MCP App HTML bundle.
-  3. `install_plugin.py` — Standalone zero-Node installer copied from `scripts/install_plugin.py`.
-  4. `SHA256SUMS.txt` — Standard SHA-256 manifest covering all published release artifacts.
+  2. `financial-planner-vX.Y.Z.mcpb` — Claude Desktop extension: the same files plus a generated
+     `manifest.json` that starts the server with `--host-mode claude-desktop`.
+  3. `dashboard-vX.Y.Z.html` — Standalone pre-built single-file MCP App HTML bundle.
+  4. `install_plugin.py` — Standalone zero-Node installer copied from `scripts/install_plugin.py`.
+  5. `SHA256SUMS.txt` — Standard SHA-256 manifest covering all published release artifacts.
 
 Uses Python 3.12+ standard library only so it runs anywhere without extra dependencies.
 """
@@ -154,6 +156,7 @@ class ReleaseBuildResult:
     version: str
     tag: str
     zip_path: Path
+    mcpb_path: Path
     dashboard_path: Path
     checksums_path: Path
     zip_sha256: str
@@ -382,11 +385,12 @@ def _collect_release_files(repo_root: Path) -> list[tuple[str, Path]]:
         )
 
     # Enforce installer/updater zip safety caps upfront so `--verify-only` catches budget regressions before publish.
-    if len(collected) + 1 > MAX_ZIP_FILES:
+    # Reserve 2 slots for generated `RELEASE_METADATA.json` (both archives) and `manifest.json` (`.mcpb`).
+    if len(collected) + 2 > MAX_ZIP_FILES:
         raise ReleaseBundleError(
-            f"Release bundle has {len(collected) + 1} files, exceeding installer limit ({MAX_ZIP_FILES})."
+            f"Release bundle has {len(collected) + 2} files, exceeding installer limit ({MAX_ZIP_FILES})."
         )
-    seen_ci: set[str] = {"release_metadata.json"}
+    seen_ci: set[str] = {"release_metadata.json", "manifest.json"}
     total_bytes = 0
     for arcname, src in sorted(collected.items()):
         _safe_zip_member_path(arcname, error_cls=ReleaseBundleError)
@@ -430,6 +434,117 @@ def _collect_release_files(repo_root: Path) -> list[tuple[str, Path]]:
     return sorted(collected.items(), key=lambda pair: pair[0])
 
 
+# Not `UV_PROJECT` (uv rejects empty; overridden via `--project`), nor `UV_NO_SYNC` / `UV_NO_PROJECT` /
+# `UV_LOCKED` / `UV_ACTIVE` (uv rejects empty boolish vars; explicitly set to `"0"` below).
+DESKTOP_BLANKED_ENV = (
+    "UV_PROJECT_ENVIRONMENT",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PLUGIN_ROOT",
+    "PLUGIN_DATA",
+)
+
+
+def _desktop_manifest_bytes(repo_root: Path) -> bytes:
+    """Generate the Claude Desktop extension manifest (MCPB 0.4) from `plugin.json`.
+
+    The server keeps its virtualenv inside the extension folder, so it never shares one with an
+    Antigravity or Claude Code install of a different version.
+    """
+    plugin = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+    manifest: dict[str, Any] = {
+        "manifest_version": "0.4",
+        "name": plugin["name"],
+        "display_name": plugin.get("displayName") or plugin["name"],
+        "version": plugin["version"],
+        "description": plugin.get("description") or plugin["name"],
+        "author": plugin.get("author") or {"name": plugin["name"]},
+        "license": "Apache-2.0",
+        "server": {
+            "type": "uv",
+            "entry_point": "server/src/financial_planner/main.py",
+            "mcp_config": {
+                "command": "uv",
+                "args": [
+                    "--directory",
+                    "${__dirname}/server",
+                    "--project",
+                    "${__dirname}/server",
+                    "run",
+                    "--frozen",
+                    "--no-config",
+                    "financial-planner-mcp",
+                    "--host-mode",
+                    "claude-desktop",
+                ],
+                "env": {
+                    "PYTHONUTF8": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "UV_COMPILE_BYTECODE": "1",
+                    "UV_NO_PROGRESS": "1",
+                    "UV_NO_SYNC": "0",
+                    "UV_NO_PROJECT": "0",
+                    "UV_LOCKED": "0",
+                    "UV_ACTIVE": "0",
+                    # Never inherit another project's environment or host paths (`launch_mcp.py` strips these too).
+                    **dict.fromkeys(DESKTOP_BLANKED_ENV, ""),
+                    # Blank or unexpanded values fall back to the default folder (see `_data_dir.py`).
+                    "FINANCIAL_PLANNER_DATA_DIR": "${user_config.data_dir}",
+                },
+            },
+        },
+        "user_config": {
+            "data_dir": {
+                "type": "directory",
+                "title": "Private data folder",
+                "description": (
+                    "Optional. Choose an existing Financial Planner data folder to share its ledger, "
+                    "or leave empty to use the default."
+                ),
+                "required": False,
+            }
+        },
+        "compatibility": {
+            "platforms": ["darwin", "win32", "linux"],
+            "runtimes": {"python": ">=3.12"},
+        },
+    }
+    if isinstance(plugin.get("repository"), dict):
+        manifest["repository"] = plugin["repository"]
+    return (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _write_deterministic_zip(
+    dest: Path, entries: list[tuple[str, Path]], generated: dict[str, bytes]
+) -> None:
+    """Atomically write `entries` plus `generated` files with fixed timestamps and modes."""
+
+    def add(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+        info = zipfile.ZipInfo(filename=arcname, date_time=FIXED_ZIP_TIMESTAMP)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        # Preserve executable bit for scripts/hooks on POSIX while keeping regular files 0644.
+        mode = 0o755 if arcname.startswith("hooks/") and arcname.endswith(".py") else 0o644
+        info.external_attr = (0o100000 | mode) << 16
+        zf.writestr(info, data)
+
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for arcname, src_path in entries:
+                add(zf, arcname, src_path.read_bytes())
+            for arcname, data in generated.items():
+                add(zf, arcname, data)
+        size = tmp.stat().st_size
+        if size > MAX_DOWNLOAD_BYTES:
+            raise ReleaseBundleError(
+                f"Release archive '{dest.name}' size ({size} bytes) exceeds installer download cap ({MAX_DOWNLOAD_BYTES})."
+            )
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def build_release_bundle(
     repo_root: Path,
     *,
@@ -450,6 +565,14 @@ def build_release_bundle(
         root / "server" / "src" / "financial_planner" / "constants.py"
     )
     entries = _collect_release_files(root)
+    entry_names = {arcname for arcname, _ in entries}
+    desktop_manifest_bytes = _desktop_manifest_bytes(root)
+    desktop_manifest = json.loads(desktop_manifest_bytes.decode("utf-8"))
+    entry_point = desktop_manifest.get("server", {}).get("entry_point")
+    if not isinstance(entry_point, str) or entry_point not in entry_names:
+        raise ReleaseBundleError(
+            f"Generated .mcpb manifest entry_point '{entry_point}' is not present in release files."
+        )
     managed_files = sorted([arcname for arcname, _ in entries] + ["RELEASE_METADATA.json"])
 
     resolved_sha = (commit_sha or _detect_git_commit(root)).strip()
@@ -474,8 +597,10 @@ def build_release_bundle(
 
     out_dir = output_dir.resolve()
     zip_name = f"financial-planner-{tag}-plugin.zip"
+    mcpb_name = f"financial-planner-{tag}.mcpb"
     dashboard_name = f"dashboard-{tag}.html"
     zip_path = out_dir / zip_name
+    mcpb_path = out_dir / mcpb_name
     dashboard_path = out_dir / dashboard_name
     checksums_path = out_dir / "SHA256SUMS.txt"
 
@@ -484,6 +609,7 @@ def build_release_bundle(
             version=version,
             tag=tag,
             zip_path=zip_path,
+            mcpb_path=mcpb_path,
             dashboard_path=dashboard_path,
             checksums_path=checksums_path,
             zip_sha256="",
@@ -497,35 +623,14 @@ def build_release_bundle(
     # Copy standalone dashboard HTML
     shutil.copyfile(root / UI_BUNDLE_REL, dashboard_path)
 
-    # Write deterministic release zip
-    tmp_zip = out_dir / f".{zip_name}.tmp"
-    try:
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            for arcname, src_path in entries:
-                info = zipfile.ZipInfo(filename=arcname, date_time=FIXED_ZIP_TIMESTAMP)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                # Preserve executable bit for scripts/hooks on POSIX while keeping regular files 0644.
-                mode = 0o755 if arcname.startswith("hooks/") and arcname.endswith(".py") else 0o644
-                info.external_attr = (0o100000 | mode) << 16
-                zf.writestr(info, src_path.read_bytes())
-
-            meta_info = zipfile.ZipInfo(filename="RELEASE_METADATA.json", date_time=FIXED_ZIP_TIMESTAMP)
-            meta_info.compress_type = zipfile.ZIP_DEFLATED
-            meta_info.external_attr = (0o100000 | 0o644) << 16
-            zf.writestr(meta_info, metadata_bytes)
-        zip_size = tmp_zip.stat().st_size
-        if zip_size > MAX_DOWNLOAD_BYTES:
-            raise ReleaseBundleError(
-                f"Release zip size ({zip_size} bytes) exceeds installer download cap ({MAX_DOWNLOAD_BYTES})."
-            )
-        tmp_zip.replace(zip_path)
-    finally:
-        if tmp_zip.exists():
-            tmp_zip.unlink()
+    generated = {"RELEASE_METADATA.json": metadata_bytes}
+    _write_deterministic_zip(zip_path, entries, generated)
+    _write_deterministic_zip(mcpb_path, entries, {**generated, "manifest.json": desktop_manifest_bytes})
 
     zip_sha = sha256_file(zip_path)
     checksum_lines = [
         f"{zip_sha}  {zip_name}\n",
+        f"{sha256_file(mcpb_path)}  {mcpb_name}\n",
         f"{dashboard_sha}  {dashboard_name}\n",
     ]
     installer_src = root / "scripts" / "install_plugin.py"
@@ -540,6 +645,7 @@ def build_release_bundle(
         version=version,
         tag=tag,
         zip_path=zip_path,
+        mcpb_path=mcpb_path,
         dashboard_path=dashboard_path,
         checksums_path=checksums_path,
         zip_sha256=zip_sha,
@@ -604,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"[OK] Built release artifacts for {res.tag} ({res.file_count} files):")
         print(f"  - {res.zip_path} ({res.zip_path.stat().st_size / 1024:.1f} KiB, sha256={res.zip_sha256})")
+        print(f"  - {res.mcpb_path} ({res.mcpb_path.stat().st_size / 1024:.1f} KiB)")
         print(f"  - {res.dashboard_path} ({res.dashboard_path.stat().st_size / 1024:.1f} KiB, sha256={res.dashboard_sha256})")
         print(f"  - {res.checksums_path}")
     return 0

@@ -113,43 +113,44 @@ def register(ctx: ToolContext) -> None:
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean.")
 
-        target_repo = runtime.repo
-        with target_repo.immediate_transaction() as conn:
-            saved_id, prev = target_repo.save_category_rule(
-                pattern=clean_pattern,
-                category=clean_category,
-                tx_type=clean_tx_type,
-                property_id=clean_prop_id,
-                property_id_supplied=prop_supplied,
-                priority=priority,
-                rule_id=rule_id,
-                enabled=enabled,
-                conn=conn,
-            )
-            eff_priority = (
-                int(prev["priority"])
-                if (prev is not None and priority is None)
-                else (priority if priority is not None else 100)
-            )
-            eff_property_id = (
-                (clean_prop_id if prop_supplied else (prev.get("property_id") if prev is not None else None))
-                if clean_tx_type in {"property_expense", "rent"}
-                else None
-            )
-            if prev is not None and bool(prev.get("enabled", 1)) and (
-                str(prev.get("pattern") or "") != clean_pattern
-                or str(prev.get("category") or "") != clean_category
-                or prev.get("tx_type") != clean_tx_type
-                or prev.get("property_id") != eff_property_id
-                or int(prev.get("priority") or 100) != eff_priority
-                or not enabled
-            ):
-                _reset_rule_row(target_repo, prev)
-            if prev is not None:
-                for dup in prev.get("_replaced_duplicates") or []:
-                    if bool(dup.get("enabled", 1)):
-                        _reset_rule_row(target_repo, dup)
-            stats = apply_categorization_and_dedup(target_repo)
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_update_category_rule"):
+            target_repo = runtime.repo
+            with target_repo.immediate_transaction() as conn:
+                saved_id, prev = target_repo.save_category_rule(
+                    pattern=clean_pattern,
+                    category=clean_category,
+                    tx_type=clean_tx_type,
+                    property_id=clean_prop_id,
+                    property_id_supplied=prop_supplied,
+                    priority=priority,
+                    rule_id=rule_id,
+                    enabled=enabled,
+                    conn=conn,
+                )
+                eff_priority = (
+                    int(prev["priority"])
+                    if (prev is not None and priority is None)
+                    else (priority if priority is not None else 100)
+                )
+                eff_property_id = (
+                    (clean_prop_id if prop_supplied else (prev.get("property_id") if prev is not None else None))
+                    if clean_tx_type in {"property_expense", "rent"}
+                    else None
+                )
+                if prev is not None and bool(prev.get("enabled", 1)) and (
+                    str(prev.get("pattern") or "") != clean_pattern
+                    or str(prev.get("category") or "") != clean_category
+                    or prev.get("tx_type") != clean_tx_type
+                    or prev.get("property_id") != eff_property_id
+                    or int(prev.get("priority") or 100) != eff_priority
+                    or not enabled
+                ):
+                    _reset_rule_row(target_repo, prev)
+                if prev is not None:
+                    for dup in prev.get("_replaced_duplicates") or []:
+                        if bool(dup.get("enabled", 1)):
+                            _reset_rule_row(target_repo, dup)
+                stats = apply_categorization_and_dedup(target_repo)
         return {
             "status": "saved",
             "rule_id": saved_id,
@@ -163,17 +164,18 @@ def register(ctx: ToolContext) -> None:
         if not isinstance(recategorize, bool):
             raise ValueError("recategorize must be a boolean.")
 
-        target_repo = runtime.repo
-        with target_repo.immediate_transaction() as conn:
-            deleted = target_repo.delete_category_rule(rule_id, conn=conn)
-            if deleted is None:
-                raise ValueError(f"Category rule {rule_id} not found.")
-            reset_count = 0
-            recategorized_count = 0
-            if recategorize and bool(deleted.get("enabled", 1)):
-                reset_count = _reset_rule_row(target_repo, deleted)
-                stats = apply_categorization_and_dedup(target_repo)
-                recategorized_count = stats["categorized"]
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_delete_category_rule"):
+            target_repo = runtime.repo
+            with target_repo.immediate_transaction() as conn:
+                deleted = target_repo.delete_category_rule(rule_id, conn=conn)
+                if deleted is None:
+                    raise ValueError(f"Category rule {rule_id} not found.")
+                reset_count = 0
+                recategorized_count = 0
+                if recategorize and bool(deleted.get("enabled", 1)):
+                    reset_count = _reset_rule_row(target_repo, deleted)
+                    stats = apply_categorization_and_dedup(target_repo)
+                    recategorized_count = stats["categorized"]
         return {
             "status": "deleted",
             "rule_id": rule_id,
@@ -209,23 +211,24 @@ def register(ctx: ToolContext) -> None:
                 "Cannot lock 'Uncategorized'; pass lock=False to unlock for automatic rules, or pick a category such as 'Other'."
             )
 
-        target_repo = runtime.repo
-        with target_repo.immediate_transaction() as conn:
-            res = target_repo.categorize_transactions(
-                validated_ids,
-                clean_category,
-                tx_type=clean_tx_type,
-                property_id=clean_prop_id,
-                property_id_supplied=prop_supplied,
-                lock=lock,
-                banking_account_types=BANKING_ACCOUNT_TYPES,
-                protected_tx_types=BROKERAGE_PROTECTED_TX_TYPES,
-                conn=conn,
-            )
-            recategorized_count = 0
-            if not lock and clean_category == "Uncategorized":
-                stats = apply_categorization_and_dedup(target_repo)
-                recategorized_count = stats["categorized"]
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_categorize_transactions"):
+            target_repo = runtime.repo
+            with target_repo.immediate_transaction() as conn:
+                res = target_repo.categorize_transactions(
+                    validated_ids,
+                    clean_category,
+                    tx_type=clean_tx_type,
+                    property_id=clean_prop_id,
+                    property_id_supplied=prop_supplied,
+                    lock=lock,
+                    banking_account_types=BANKING_ACCOUNT_TYPES,
+                    protected_tx_types=BROKERAGE_PROTECTED_TX_TYPES,
+                    conn=conn,
+                )
+                recategorized_count = 0
+                if not lock and clean_category == "Uncategorized":
+                    stats = apply_categorization_and_dedup(target_repo)
+                    recategorized_count = stats["categorized"]
         return {
             "status": "updated",
             "updated_count": res["updated_count"],

@@ -177,7 +177,12 @@ def register(ctx: ToolContext) -> None:
         )
 
         # Atomic read-merge-validate-write inside BEGIN IMMEDIATE (prevents concurrent clobber with start_auth/edits)
-        with runtime.repo.immediate_transaction() as conn:
+        with (
+            runtime._lifecycle_lock,
+            runtime.shared_ledger("app_add_institution"),
+            runtime.repo.immediate_transaction() as conn,
+        ):
+            mode_demo = runtime.demo
             existing = runtime.repo.get_institution(raw_id, conn=conn)
             if mode == "create" and existing is not None:
                 raise ValueError(f"Institution '{raw_id}' already exists. Use Edit to update it or pick a different slug.")
@@ -385,13 +390,14 @@ def register(ctx: ToolContext) -> None:
                     (raw_id,),
                 )
         if plaid_env_changed:
-            runtime.clear_pending_plaid_auth(raw_id, demo=runtime.demo)
+            runtime.clear_pending_plaid_auth(raw_id, demo=mode_demo)
         return {"status": "saved", "institution_id": raw_id}
 
     @_app_tool("app_toggle_institution")
     def app_toggle_institution(institution_id: str, enabled: bool) -> dict[str, Any]:
         """Enable or disable a configured institution."""
-        updated = runtime.repo.set_institution_enabled(institution_id, enabled)
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_toggle_institution"):
+            updated = runtime.repo.set_institution_enabled(institution_id, enabled)
         return {"status": "updated" if updated else "not_found", "institution_id": institution_id, "enabled": enabled}
 
     @_app_tool("app_delete_institution")
@@ -406,125 +412,126 @@ def register(ctx: ToolContext) -> None:
         if clean_id == "market_data_global":
             raise ValueError("Built-in 'market_data_global' cannot be deleted; disable it instead.")
 
-        existing = runtime.repo.get_institution(clean_id)
-        if existing is None:
-            return {
-                "status": "not_found",
-                "institution_id": clean_id,
-                "deleted_accounts": 0,
-                "session_cleared": False,
-                "credentials_deleted": False,
-                "custom_fields_not_enumerated": False,
-                "warnings": [],
-            }
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_delete_institution"):
+            existing = runtime.repo.get_institution(clean_id)
+            if existing is None:
+                return {
+                    "status": "not_found",
+                    "institution_id": clean_id,
+                    "deleted_accounts": 0,
+                    "session_cleared": False,
+                    "credentials_deleted": False,
+                    "custom_fields_not_enumerated": False,
+                    "warnings": [],
+                }
 
-        # H6: Refuse deleting shared OS Keyring credentials for reserved slugs while dependent rows exist.
-        if delete_credentials and clean_id == SHARED_ENABLE_BANKING_SECRET_ID:
-            other_eb = [
-                i["id"]
-                for i in runtime.repo.list_institutions(enabled_only=False)
-                if i["connector_type"] == "enable_banking" and i["id"] != clean_id
-            ]
-            if other_eb:
-                raise ValueError(
-                    "Cannot delete shared 'enable_banking' OS Keyring credentials while other Enable Banking "
-                    f"institutions still exist ({', '.join(other_eb[:5])}). Uncheck 'Also delete credentials' "
-                    "or remove those institutions first."
-                )
-        if delete_credentials and clean_id == SHARED_PLAID_SECRET_ID:
-            other_plaid = [
-                i["id"]
-                for i in runtime.repo.list_institutions(enabled_only=False)
-                if i["connector_type"] == "plaid" and i["id"] != clean_id
-            ]
-            if other_plaid:
-                raise ValueError(
-                    "Cannot delete shared 'plaid' OS Keyring credentials while other Plaid "
-                    f"institutions still exist ({', '.join(other_plaid[:5])}). Uncheck 'Also delete credentials' "
-                    "or remove those institutions first."
-                )
-        if delete_credentials and clean_id == "gdrive_oauth":
-            runtime.reload_live_profile_if_changed()
-            if runtime.profile.gdrive_folders:
-                raise ValueError(
-                    "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
-                )
-
-        # M7: Clear per-institution session_id (and requested credentials) BEFORE committing DB
-        # deletion so re-creating the slug never silently inherits an old session or token.
-        # Refuse deletion when the OS Keyring is locked/unavailable or cleanup fails for any
-        # institution that may hold keyring secrets (or when delete_credentials=True).
-        connector_type = str(existing.get("connector_type") or "")
-        may_have_keyring_secrets = (
-            delete_credentials
-            or connector_type not in CREDENTIAL_FREE_CONNECTOR_TYPES
-            or clean_id in RESERVED_SHARED_CREDENTIAL_SLUGS
-        )
-        warnings: list[str] = []
-        session_cleared = False
-        credentials_deleted = False
-        if may_have_keyring_secrets:
-            kr_status = get_secret_store_status(runtime.secrets)
-            if not kr_status["available"]:
-                raise ValueError(
-                    format_keyring_unavailable_message(
-                        kr_status,
-                        action=f"delete institution '{clean_id}' without orphaning stored credentials",
+            # H6: Refuse deleting shared OS Keyring credentials for reserved slugs while dependent rows exist.
+            if delete_credentials and clean_id == SHARED_ENABLE_BANKING_SECRET_ID:
+                other_eb = [
+                    i["id"]
+                    for i in runtime.repo.list_institutions(enabled_only=False)
+                    if i["connector_type"] == "enable_banking" and i["id"] != clean_id
+                ]
+                if other_eb:
+                    raise ValueError(
+                        "Cannot delete shared 'enable_banking' OS Keyring credentials while other Enable Banking "
+                        f"institutions still exist ({', '.join(other_eb[:5])}). Uncheck 'Also delete credentials' "
+                        "or remove those institutions first."
                     )
-                )
-            try:
-                runtime.secrets.delete_secret(clean_id, "session_id")
-            except PasswordDeleteError:
-                pass
-            except (KeyringLocked, InitError, NoKeyringError) as exc:
-                raise ValueError(
-                    f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
-                    f"'{clean_id}:session_id': {exc}"
-                ) from exc
-            except Exception as exc:  # noqa: BLE001
-                raise ValueError(
-                    f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
-                    f"'{clean_id}:session_id' ({type(exc).__name__})."
-                ) from exc
-            session_cleared = True
+            if delete_credentials and clean_id == SHARED_PLAID_SECRET_ID:
+                other_plaid = [
+                    i["id"]
+                    for i in runtime.repo.list_institutions(enabled_only=False)
+                    if i["connector_type"] == "plaid" and i["id"] != clean_id
+                ]
+                if other_plaid:
+                    raise ValueError(
+                        "Cannot delete shared 'plaid' OS Keyring credentials while other Plaid "
+                        f"institutions still exist ({', '.join(other_plaid[:5])}). Uncheck 'Also delete credentials' "
+                        "or remove those institutions first."
+                    )
+            if delete_credentials and clean_id == "gdrive_oauth":
+                runtime.reload_live_profile_if_changed()
+                if runtime.profile.gdrive_folders:
+                    raise ValueError(
+                        "Cannot delete shared 'gdrive_oauth' OS Keyring credentials while Google Drive folders are linked."
+                    )
 
-            if delete_credentials:
-                for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
-                    if field_name == "session_id":
-                        continue
-                    try:
-                        runtime.secrets.delete_secret(clean_id, field_name)
-                    except PasswordDeleteError:
-                        pass
-                    except (KeyringLocked, InitError, NoKeyringError) as exc:
-                        raise ValueError(
-                            f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
-                            f"'{clean_id}:{field_name}': {exc}"
-                        ) from exc
-                    except Exception as exc:  # noqa: BLE001
-                        raise ValueError(
-                            f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
-                            f"'{clean_id}:{field_name}' ({type(exc).__name__})."
-                        ) from exc
-                credentials_deleted = True
+            # M7: Clear per-institution session_id (and requested credentials) BEFORE committing DB
+            # deletion so re-creating the slug never silently inherits an old session or token.
+            # Refuse deletion when the OS Keyring is locked/unavailable or cleanup fails for any
+            # institution that may hold keyring secrets (or when delete_credentials=True).
+            connector_type = str(existing.get("connector_type") or "")
+            may_have_keyring_secrets = (
+                delete_credentials
+                or connector_type not in CREDENTIAL_FREE_CONNECTOR_TYPES
+                or clean_id in RESERVED_SHARED_CREDENTIAL_SLUGS
+            )
+            warnings: list[str] = []
+            session_cleared = False
+            credentials_deleted = False
+            if may_have_keyring_secrets:
+                kr_status = get_secret_store_status(runtime.secrets)
+                if not kr_status["available"]:
+                    raise ValueError(
+                        format_keyring_unavailable_message(
+                            kr_status,
+                            action=f"delete institution '{clean_id}' without orphaning stored credentials",
+                        )
+                    )
+                try:
+                    runtime.secrets.delete_secret(clean_id, "session_id")
+                except PasswordDeleteError:
+                    pass
+                except (KeyringLocked, InitError, NoKeyringError) as exc:
+                    raise ValueError(
+                        f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                        f"'{clean_id}:session_id': {exc}"
+                    ) from exc
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(
+                        f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                        f"'{clean_id}:session_id' ({type(exc).__name__})."
+                    ) from exc
+                session_cleared = True
 
-        deleted, deleted_accounts = runtime.repo.delete_institution(clean_id)
-        runtime.clear_pending_eb_auth(clean_id)
-        runtime.clear_pending_rh_auth(clean_id)
-        runtime.clear_pending_plaid_auth(clean_id)
+                if delete_credentials:
+                    for field_name in KNOWN_INSTITUTION_SECRET_FIELDS:
+                        if field_name == "session_id":
+                            continue
+                        try:
+                            runtime.secrets.delete_secret(clean_id, field_name)
+                        except PasswordDeleteError:
+                            pass
+                        except (KeyringLocked, InitError, NoKeyringError) as exc:
+                            raise ValueError(
+                                f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                                f"'{clean_id}:{field_name}': {exc}"
+                            ) from exc
+                        except Exception as exc:  # noqa: BLE001
+                            raise ValueError(
+                                f"Cannot delete institution '{clean_id}' because keyring cleanup failed for "
+                                f"'{clean_id}:{field_name}' ({type(exc).__name__})."
+                            ) from exc
+                    credentials_deleted = True
 
-        if deleted and deleted_accounts > 0:
-            compute_net_worth_summary(runtime.repo, persist_snapshot=True)
-            maybe_refresh_reconstructed_history(runtime.repo)
-        return {
-            "status": "deleted" if deleted else "not_found",
-            "institution_id": clean_id,
-            "deleted_accounts": deleted_accounts,
-            "session_cleared": bool(deleted and session_cleared),
-            "credentials_deleted": bool(deleted and credentials_deleted),
-            "custom_fields_not_enumerated": bool(deleted and delete_credentials),
-            "warnings": warnings,
-        }
+            deleted, deleted_accounts = runtime.repo.delete_institution(clean_id)
+            runtime.clear_pending_eb_auth(clean_id)
+            runtime.clear_pending_rh_auth(clean_id)
+            runtime.clear_pending_plaid_auth(clean_id)
+
+            if deleted and deleted_accounts > 0:
+                compute_net_worth_summary(runtime.repo, persist_snapshot=True)
+                maybe_refresh_reconstructed_history(runtime.repo)
+            return {
+                "status": "deleted" if deleted else "not_found",
+                "institution_id": clean_id,
+                "deleted_accounts": deleted_accounts,
+                "session_cleared": bool(deleted and session_cleared),
+                "credentials_deleted": bool(deleted and credentials_deleted),
+                "custom_fields_not_enumerated": bool(deleted and delete_credentials),
+                "warnings": warnings,
+            }
 
     @_app_tool("app_update_account")
     def app_update_account(
@@ -538,38 +545,39 @@ def register(ctx: ToolContext) -> None:
         currency: str | None = None,
     ) -> dict[str, Any]:
         """Update sync-safe account nickname, classification, institution, or net-worth inclusion from the UI."""
-        runtime.reload_live_profile_if_changed()
-        if include_in_net_worth is not None and not isinstance(include_in_net_worth, bool):
-            raise ValueError("include_in_net_worth must be a boolean.")
-        if not isinstance(reset_overrides, bool):
-            raise ValueError("reset_overrides must be a boolean.")
-        req_ccy = runtime.resolve_display_currency(currency, strict=True)
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_update_account"):
+            runtime.reload_live_profile_if_changed()
+            if include_in_net_worth is not None and not isinstance(include_in_net_worth, bool):
+                raise ValueError("include_in_net_worth must be a boolean.")
+            if not isinstance(reset_overrides, bool):
+                raise ValueError("reset_overrides must be a boolean.")
+            req_ccy = runtime.resolve_display_currency(currency, strict=True)
 
-        updated_account = runtime.repo.update_account_metadata(
-            account_id,
-            display_name=display_name,
-            account_type=account_type,
-            tax_bucket=tax_bucket,
-            institution_id=institution_id,
-            include_in_net_worth=include_in_net_worth,
-            reset_overrides=reset_overrides,
-        )
-        updated_account["external_id"] = _mask_external_id(updated_account.get("external_id"))
-        maybe_refresh_reconstructed_history(runtime.repo)
-        nw = compute_net_worth_summary(runtime.repo, currency=req_ccy, persist_snapshot=True)
-        overview = compute_accounts_overview(
-            runtime.repo,
-            currency=req_ccy,
-            include_holdings=True,
-            include_zero_balance=True,
-            holdings_limit_per_account=None,
-        )
-        return {
-            "status": "ok",
-            "account": updated_account,
-            "accounts_overview": overview,
-            "net_worth": nw,
-        }
+            updated_account = runtime.repo.update_account_metadata(
+                account_id,
+                display_name=display_name,
+                account_type=account_type,
+                tax_bucket=tax_bucket,
+                institution_id=institution_id,
+                include_in_net_worth=include_in_net_worth,
+                reset_overrides=reset_overrides,
+            )
+            updated_account["external_id"] = _mask_external_id(updated_account.get("external_id"))
+            maybe_refresh_reconstructed_history(runtime.repo)
+            nw = compute_net_worth_summary(runtime.repo, currency=req_ccy, persist_snapshot=True)
+            overview = compute_accounts_overview(
+                runtime.repo,
+                currency=req_ccy,
+                include_holdings=True,
+                include_zero_balance=True,
+                holdings_limit_per_account=None,
+            )
+            return {
+                "status": "ok",
+                "account": updated_account,
+                "accounts_overview": overview,
+                "net_worth": nw,
+            }
 
     @_app_tool("app_store_credential")
     def app_store_credential(connector_id: str, field: str, value: str) -> dict[str, Any]:

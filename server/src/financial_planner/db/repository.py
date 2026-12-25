@@ -197,11 +197,12 @@ _PROPERTY_SALE_REACHED_SQL = "(COALESCE(disposed_date, '') != '' AND disposed_da
 class LedgerRepository:
     """Local-only SQLite data access layer (WAL mode, FK enforced, busy timeout)."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, init_schema: bool = True) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._tx_local = threading.local()
-        self._init_schema()
+        if init_schema:
+            self._init_schema()
 
     @contextmanager
     def immediate_transaction(self) -> Iterator[sqlite3.Connection]:

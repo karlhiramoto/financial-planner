@@ -23,6 +23,9 @@ from pathlib import Path
 from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.resources import ResourceContent, ResourceResult
+
+from .app_capability_gate import AppCapabilityGate
 
 # Shared connector_config contract objects that `main` keeps re-exporting for existing importers.
 from .connector_config import ALLOWED_CONFIG_KEYS_BY_CONNECTOR as ALLOWED_CONFIG_KEYS_BY_CONNECTOR
@@ -40,6 +43,7 @@ from .constants import (
     APP_URI,
     FALLBACK_HTML,
     HOST_MODES,
+    HOST_PROFILES,
 )
 # Dashboard constants are used by `tools/dashboard.py`; read-only re-exports for existing importers.
 from .constants import DASHBOARD_META as DASHBOARD_META
@@ -114,25 +118,25 @@ def create_server(
 ) -> tuple[FastMCP, AppRuntime]:
     """Build and configure the FastMCP server and runtime state.
 
-    `host_mode="claude-code"` skips registering the MCP App-only `app_*` tools: Claude Code
-    does not render MCP Apps and would otherwise expose them to the model as ordinary tools.
+    Every host difference comes from `HOST_PROFILES[host_mode]` (see `constants.HostProfile`).
     """
     if host_mode not in HOST_MODES:
         raise ValueError(f"Unsupported host_mode '{host_mode}'. Expected one of {sorted(HOST_MODES)}.")
-    register_app_tools = host_mode == "antigravity"
+    host = HOST_PROFILES[host_mode]
     runtime = AppRuntime(
         data_dir=resolve_data_dir_arg(data_dir),
         demo=demo,
         secret_store=secret_store,
         ip_checker=ip_checker,
         connector_overrides=connector_overrides,
+        host=host,
     )
 
     mcp = FastMCP("financial-planner")
     registered_app_tools: list[str] = []
 
     def _app_tool(name: str) -> Any:
-        if not register_app_tools:
+        if not host.app_tools:
             return lambda fn: fn
         if name not in registered_app_tools:
             registered_app_tools.append(name)
@@ -140,7 +144,10 @@ def create_server(
 
     # ── UI Resource ───────────────────────────────────────────────────────
 
-    if register_app_tools:
+    if host.require_ui_capability:
+        mcp.add_middleware(AppCapabilityGate(registered_app_tools, app_resource_uris=(APP_URI,)))
+
+    if host.app_tools:
 
         @mcp.resource(
             APP_URI,
@@ -148,8 +155,16 @@ def create_server(
             mime_type="text/html;profile=mcp-app",
             meta={"ui": {"prefersBorder": False}},
         )
-        def dashboard_html() -> str:
-            return _load_dashboard_html()
+        def dashboard_html() -> ResourceResult:
+            return ResourceResult(
+                contents=[
+                    ResourceContent(
+                        _load_dashboard_html(),
+                        mime_type="text/html;profile=mcp-app",
+                        meta={"ui": host.resource_ui_meta},
+                    )
+                ]
+            )
 
     # ── Tool Groups (tools/*.py) ──────────────────────────────────────────
 
@@ -159,7 +174,7 @@ def create_server(
         mcp=mcp,
         runtime=runtime,
         app_tool=_app_tool,
-        register_app_tools=register_app_tools,
+        host=host,
         build_connections_payload=_build_connections_payload,
         registered_app_tools=registered_app_tools,
     )
@@ -202,7 +217,10 @@ def cli(argv: list[str] | None = None) -> None:
         "--host-mode",
         choices=sorted(HOST_MODES),
         default="antigravity",
-        help="Agent host: 'antigravity' (MCP App dashboard + app_* tools) or 'claude-code' (no app_* tools)",
+        help=(
+            "Agent host: 'antigravity' or 'claude-desktop' (MCP App dashboard + app_* tools), "
+            "or 'claude-code' (text only, no app_* tools)"
+        ),
     )
     args = parser.parse_args(argv)
 

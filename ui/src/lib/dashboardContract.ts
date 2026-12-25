@@ -159,7 +159,7 @@ export const REQUIRED_APP_TOOLS: readonly string[] = [
 ];
 
 export const RESTART_SERVER_GUIDANCE =
-  'Restart "financial-planner_planner" in Antigravity MCP Servers settings (or reload the Antigravity window), then reopen this pane.';
+  'Restart the "financial-planner_planner" MCP server (Antigravity: MCP Servers settings; Claude Desktop: quit and reopen the app), then reopen this pane.';
 
 const MISSING_TOOL_NAMED_RE =
   /(?:tool\s+["'`]?([a-z0-9_.-]+)["'`]?\s+not\s+found|unknown\s+tool(?:\s*:\s*|\s+)["'`]?([a-z0-9_.-]+)["'`]?|no\s+tool\s+named\s+["'`]?([a-z0-9_.-]+)["'`]?)/i;

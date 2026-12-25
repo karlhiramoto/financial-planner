@@ -315,16 +315,17 @@ def register(ctx: ToolContext) -> None:
         include_pending: bool = False,
     ) -> dict[str, Any]:
         """Categorize transactions, deduplicate internal/FX transfers, detect recurring charges, and compute burn/savings rates."""
-        return compute_spending_analysis(
-            runtime.repo,
-            start_date=start_date,
-            end_date=end_date,
-            currency=currency,
-            include_pending=include_pending,
-            run_pipeline=True,
-            transaction_limit=25,
-            uncategorized_group_limit=15,
-        )
+        with runtime._lifecycle_lock, runtime.shared_ledger("analyze_spending"):
+            return compute_spending_analysis(
+                runtime.repo,
+                start_date=start_date,
+                end_date=end_date,
+                currency=currency,
+                include_pending=include_pending,
+                run_pipeline=True,
+                transaction_limit=25,
+                uncategorized_group_limit=15,
+            )
 
     @mcp.tool(name="simulate_working_years_plan", title="Simulate Working-Years Accumulation Plan")
     def simulate_working_years_plan(

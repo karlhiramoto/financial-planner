@@ -120,6 +120,51 @@ jobs:
           test -d "$EMPTY_HOME/.local/share/financial-planner/venv"
           echo "Read-only PLUGIN_ROOT, empty PLUGIN_DATA, & hostile uv.toml smoke test passed."
 
+          MCPB_DIR="$TMP_ROOT/mcpb_ext"
+          MCPB_HOME="$TMP_ROOT/mcpb_home"
+          mkdir -p "$MCPB_DIR" "$MCPB_HOME/.config/uv"
+          cp "$TMP_ROOT/hostile_uv.toml" "$MCPB_HOME/.config/uv/uv.toml"
+          python3 -m zipfile -e release-dist/financial-planner-v*.mcpb "$MCPB_DIR"
+          test -f "$MCPB_DIR/manifest.json"
+          python3 - "$MCPB_DIR" "$MCPB_HOME" "$PLUGIN_RO" "$TMP_ROOT/hostile_uv.toml" "$ORIG_UV_CACHE_DIR" "$ORIG_UV_PYTHON_DIR" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          mcpb_dir, mcpb_home, plugin_ro, hostile_uv, uv_cache, uv_py = sys.argv[1:7]
+          manifest = json.loads((Path(mcpb_dir) / "manifest.json").read_text(encoding="utf-8"))
+          cfg = manifest["server"]["mcp_config"]
+          cmd = [cfg["command"], *[a.replace("${__dirname}", mcpb_dir) for a in cfg["args"]], "--help"]
+          base_env = {
+              **os.environ,
+              "HOME": mcpb_home,
+              "XDG_CONFIG_HOME": f"{mcpb_home}/.config",
+              "UV_CACHE_DIR": uv_cache,
+              "UV_PYTHON_INSTALL_DIR": uv_py,
+              "UV_PROJECT": "/tmp",
+              "UV_NO_SYNC": "1",
+              "UV_NO_PROJECT": "1",
+              "UV_LOCKED": "1",
+              "UV_ACTIVE": "1",
+              "UV_PROJECT_ENVIRONMENT": "/venv",
+              "VIRTUAL_ENV": "/nonexistent",
+              "PYTHONPATH": "/nonexistent",
+              "PLUGIN_ROOT": plugin_ro,
+              "PLUGIN_DATA": "/nonexistent_plugin_data",
+          }
+          base_env.pop("UV_CONFIG_FILE", None)
+          base_env.update(cfg["env"])
+          # Cold launch: --no-config must ignore the hostile XDG uv.toml and create an isolated venv.
+          res = subprocess.run(cmd, env=base_env, capture_output=True, text=True, check=False)
+          assert res.returncode == 0, f"Cold .mcpb launch failed ({res.returncode}): {res.stderr}"
+          assert "--host-mode" in res.stdout
+          assert (Path(mcpb_dir) / "server" / ".venv").is_dir()
+          # Warm offline launch: --frozen must also survive an explicit UV_CONFIG_FILE pointing to hostile_uv.toml.
+          warm_env = {**base_env, "UV_CONFIG_FILE": hostile_uv, "UV_OFFLINE": "1"}
+          warm = subprocess.run(cmd, env=warm_env, capture_output=True, text=True, check=False)
+          assert warm.returncode == 0, f"Warm offline .mcpb launch failed ({warm.returncode}): {warm.stderr}"
+          assert "--host-mode" in warm.stdout
+          PY
+          echo "Unpacked .mcpb manifest smoke test passed."
+
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -153,11 +198,13 @@ jobs:
         run: |
           set -euo pipefail
           ZIP_FILE="financial-planner-${TAG}-plugin.zip"
+          MCPB_FILE="financial-planner-${TAG}.mcpb"
           HTML_FILE="dashboard-${TAG}.html"
           INSTALLER_FILE="install_plugin.py"
           SUMS_FILE="SHA256SUMS.txt"
           (cd release-dist && sha256sum -c "$SUMS_FILE")
           test -f "release-dist/$ZIP_FILE"
+          test -f "release-dist/$MCPB_FILE"
           test -f "release-dist/$HTML_FILE"
           test -f "release-dist/$INSTALLER_FILE"
           test -f "release-dist/$SUMS_FILE"
@@ -167,6 +214,7 @@ jobs:
           fi
           gh release create "$TAG" \
             "release-dist/$ZIP_FILE" \
+            "release-dist/$MCPB_FILE" \
             "release-dist/$HTML_FILE" \
             "release-dist/$INSTALLER_FILE" \
             "release-dist/$SUMS_FILE" \
