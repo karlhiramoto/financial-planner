@@ -24,6 +24,9 @@ from .engines.tax_planner import analyze_tax_loss_harvesting as compute_tax_loss
 from .engines.tax_planner import simulate_tax_plan as compute_tax_plan_simulation
 from .runtime import AppRuntime
 from .tool_args import (
+    parse_analyst_benchmarks,
+    parse_analyst_custom_benchmark,
+    parse_analyst_primary_benchmark,
     parse_finite_float,
     parse_int_range,
     parse_non_negative_float,
@@ -151,17 +154,22 @@ def build_dashboard_tab(
         tf: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = (
             raw_tf if raw_tf in {"1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"} else "1Y"  # type: ignore[assignment]
         )
-        raw_bench = f.get("benchmarks")
-        bench_list = (
-            [str(b) for b in raw_bench]
-            if isinstance(raw_bench, list) and raw_bench
-            else ["^GSPC", "^NDX"]
-        )
+        bench_list = parse_analyst_benchmarks(f.get("benchmarks"))
+        raw_rf = f.get("risk_free_rate")
+        if raw_rf is None or (isinstance(raw_rf, str) and not raw_rf.strip()):
+            rf_rate = 0.04
+        else:
+            rf_rate = parse_finite_float(raw_rf, field="risk_free_rate", default=0.04, min_val=-0.5, max_val=1.0)
+        primary_bm = parse_analyst_primary_benchmark(f.get("primary_benchmark"))
+        custom_bm = parse_analyst_custom_benchmark(f.get("custom_benchmark"))
         payload["analyst"] = compute_portfolio_performance(
             runtime.repo,
             timeframe=tf,
             benchmarks=bench_list,
             currency=currency,
+            risk_free_rate=rf_rate,
+            custom_benchmark=custom_bm,
+            primary_benchmark=primary_bm,
         )
     elif tab == "tax":
         min_loss_usd = parse_non_negative_float(f.get("min_loss_usd"), field="min_loss_usd", default=500.0)

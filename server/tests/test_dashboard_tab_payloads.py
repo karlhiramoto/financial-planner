@@ -502,6 +502,20 @@ async def test_app_dashboard_state_passes_filters_to_the_engines(tmp_path: Path)
         {"timeframe": "3M", "benchmarks": ["VT"]},
         {"timeframe": "1Y", "benchmarks": ["^GSPC", "^NDX"]},
     )
+    analyst = await state(
+        "analyst",
+        {
+            "timeframe": "ALL",
+            "risk_free_rate": "0.02",
+            "primary_benchmark": " VT ",
+            "custom_benchmark": {"^GSPC": 0.7, "AGG": 0.3},
+        },
+    )
+    assert analyst["analyst"] == _engine_result(
+        lambda **kwargs: analyze_portfolio_performance(repo, currency="USD", timeframe="ALL", **kwargs),
+        {"risk_free_rate": 0.02, "primary_benchmark": "VT", "custom_benchmark": {"^GSPC": 0.7, "AGG": 0.3}},
+        {"risk_free_rate": 0.04, "primary_benchmark": None, "custom_benchmark": None},
+    )
 
     tax = await state(
         "tax",

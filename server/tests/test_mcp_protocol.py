@@ -105,10 +105,31 @@ async def test_phase2_analyst_tool_and_dashboard_state(tmp_path: Path) -> None:
     mcp, _ = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
     perf_res = await mcp.call_tool(
         "analyze_portfolio_performance",
-        {"timeframe": "1Y", "benchmarks": ["^GSPC", "60/40"], "currency": "USD"},
+        {"timeframe": "1Y", "benchmarks": ["^GSPC", "60/40"], "currency": "USD", "primary_benchmark": "60/40"},
     )
     assert perf_res.structured_content["timeframe"] == "1Y"
+    assert perf_res.structured_content["primary_benchmark"] == "60/40"
+    assert perf_res.structured_content["rolling_benchmark"] == "60/40"
     assert perf_res.structured_content["metrics"]["twr_pct"] is not None
+
+    # Direct MCP tool enforces the same adversarial bounds, strict numeric types, C1/BiDi control chars, and reserved-key checks
+    for bad_direct in (
+        {"risk_free_rate": True},
+        {"risk_free_rate": False},
+        {"benchmarks": ["^GSPC"] * 13},
+        {"benchmarks": ["date"]},
+        {"benchmarks": ["bad\x00sym"]},
+        {"benchmarks": ["csi\x9bsym"]},
+        {"benchmarks": ["bidi\u202esym"]},
+        {"primary_benchmark": "Portfolio"},
+        {"primary_benchmark": "line\u2028sep"},
+        {"custom_benchmark": {"VT": True}},
+        {"custom_benchmark": {"drawdown_pct": 1.0}},
+        {"custom_benchmark": {"bidi\u2066sym": 1.0}},
+        {"custom_benchmark": {f"S{i}": 1.0 for i in range(11)}},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool("analyze_portfolio_performance", bad_direct)
 
     state_res = await mcp.call_tool(
         "app_get_dashboard_state",
@@ -1968,7 +1989,7 @@ async def test_get_accounts_overview_profile_base_currency_and_holdings_limit_ca
 
 async def test_investment_category_app_tools_and_allocation_targets_hardening(tmp_path: Path) -> None:
     mcp, runtime = create_server(data_dir=tmp_path, demo=False, secret_store=MemorySecretStore())
-    assert main_mod.SERVER_API_VERSION == 17
+    assert main_mod.SERVER_API_VERSION == 18
 
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
@@ -2034,7 +2055,7 @@ async def test_investment_category_app_tools_and_allocation_targets_hardening(tm
     # 1. app_get_dashboard_state on accounts & allocation includes ticker_categories and available_categories
     for tab_name in ("accounts", "allocation"):
         st = (await mcp.call_tool("app_get_dashboard_state", {"tab": tab_name})).structured_content
-        assert st["server_api_version"] == 17
+        assert st["server_api_version"] == 18
         assert st["ticker_categories"] == []
         assert "Tech" in st["available_categories"]
         dash = (await mcp.call_tool("open_financial_dashboard", {"tab": tab_name})).structured_content
@@ -3162,5 +3183,81 @@ def test_mcp_server_cli_exits_zero_on_sigterm(tmp_path: Path) -> None:
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None:
                 pipe.close()
+
+
+async def test_analyst_dashboard_state_filters_and_validation(tmp_path: Path) -> None:
+    """`app_get_dashboard_state(tab='analyst')` honors risk_free_rate, primary_benchmark & custom_benchmark and rejects malformed filters."""
+    mcp, _ = create_server(data_dir=tmp_path, demo=True, secret_store=MemorySecretStore())
+
+    res = await mcp.call_tool(
+        "app_get_dashboard_state",
+        {
+            "tab": "analyst",
+            "currency": "USD",
+            "filters": {
+                "timeframe": "3Y",
+                "benchmarks": ["^GSPC", "60/40"],
+                "risk_free_rate": 0.035,
+                "primary_benchmark": "CUSTOM",
+                "custom_benchmark": {"VT": 0.7, "AGG": 0.3},
+            },
+        },
+    )
+    analyst = res.structured_content["analyst"]
+    assert analyst["timeframe"] == "3Y"
+    assert analyst["risk_free_rate_pct"] == 3.5
+    assert analyst["primary_benchmark"] == "CUSTOM"
+    assert analyst["xray"]["holdings_risk"]["benchmark_symbol"] == "CUSTOM"
+    by_sym = {b["symbol"]: b for b in analyst["benchmarks"]}
+    assert "CUSTOM" in by_sym and by_sym["CUSTOM"]["available"] is True
+    assert by_sym["CUSTOM"]["r_squared_pct"] is not None
+
+    # Empty custom_benchmark / blank risk_free_rate / empty benchmarks fall back cleanly
+    norm_res = await mcp.call_tool(
+        "app_get_dashboard_state",
+        {
+            "tab": "analyst",
+            "currency": "USD",
+            "filters": {"benchmarks": [], "risk_free_rate": "", "custom_benchmark": {}},
+        },
+    )
+    assert norm_res.structured_content["analyst"]["risk_free_rate_pct"] == 4.0
+    assert len(norm_res.structured_content["analyst"]["benchmarks"]) == 2
+
+    for bad_filters in (
+        {"risk_free_rate": True},
+        {"risk_free_rate": False},
+        {"risk_free_rate": 2.5},
+        {"risk_free_rate": "nan"},
+        {"primary_benchmark": "bad\x00sym"},
+        {"primary_benchmark": "csi\x9bsym"},
+        {"primary_benchmark": "bidi\u202esym"},
+        {"primary_benchmark": "line\u2028sep"},
+        {"primary_benchmark": "A" * 25},
+        {"primary_benchmark": "Portfolio"},
+        {"primary_benchmark": 123},
+        {"benchmarks": "not-a-list"},
+        {"benchmarks": ["^GSPC"] * 13},
+        {"benchmarks": ["bad\x00sym"]},
+        {"benchmarks": ["A" * 25]},
+        {"benchmarks": ["date"]},
+        {"benchmarks": [123]},
+        {"custom_benchmark": "not-a-dict"},
+        {"custom_benchmark": {"": 1.0}},
+        {"custom_benchmark": {"bad\x00": 1.0}},
+        {"custom_benchmark": {"A" * 25: 1.0}},
+        {"custom_benchmark": {"year": 1.0}},
+        {"custom_benchmark": {"VT": 0.0}},
+        {"custom_benchmark": {"VT": -0.5}},
+        {"custom_benchmark": {"VT": 2e6}},
+        {"custom_benchmark": {"VT": True}},
+        {"custom_benchmark": {f"S{i}": 1.0 for i in range(11)}},
+    ):
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "app_get_dashboard_state",
+                {"tab": "analyst", "currency": "USD", "filters": bad_filters},
+            )
+
 
 

@@ -50,6 +50,11 @@ from .constants import DASHBOARD_META as DASHBOARD_META
 from .constants import MAX_TICKER_CATEGORY_IMPORT_ROWS as MAX_TICKER_CATEGORY_IMPORT_ROWS
 from .constants import MAX_TICKER_CATEGORY_TEXT_BYTES as MAX_TICKER_CATEGORY_TEXT_BYTES
 from .constants import SERVER_API_VERSION as SERVER_API_VERSION
+# Analyst input-validation constants are used by `tool_args.py` and `engines/analyst.py`.
+from .constants import MAX_ANALYST_BENCHMARKS as MAX_ANALYST_BENCHMARKS
+from .constants import MAX_ANALYST_CUSTOM_COMPONENTS as MAX_ANALYST_CUSTOM_COMPONENTS
+from .constants import MAX_ANALYST_SYMBOL_LEN as MAX_ANALYST_SYMBOL_LEN
+from .constants import RESERVED_ANALYST_SERIES_KEYS as RESERVED_ANALYST_SERIES_KEYS
 # Connections-payload allowlists are used by `connections_payload.py`; read-only re-exports for existing importers.
 from .constants import MODEL_PUBLIC_CONFIG_KEYS as MODEL_PUBLIC_CONFIG_KEYS
 from .constants import UI_EDITABLE_CONFIG_KEYS as UI_EDITABLE_CONFIG_KEYS
@@ -77,6 +82,9 @@ from .runtime import default_data_dir as default_data_dir
 from .runtime import resolve_data_dir_arg as resolve_data_dir_arg
 from .secrets import SecretStore
 # Former private `main` names for the shared tool-argument parsers; compat aliases (all callers moved to `tools/`).
+from .tool_args import parse_analyst_benchmarks as _parse_analyst_benchmarks  # noqa: F401
+from .tool_args import parse_analyst_custom_benchmark as _parse_analyst_custom_benchmark  # noqa: F401
+from .tool_args import parse_analyst_primary_benchmark as _parse_analyst_primary_benchmark  # noqa: F401
 from .tool_args import parse_finite_float as _parse_finite_float  # noqa: F401
 from .tool_args import parse_int_range as _parse_int_range  # noqa: F401
 from .tool_args import parse_non_negative_float as _parse_non_negative_float  # noqa: F401

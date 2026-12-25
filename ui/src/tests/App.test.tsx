@@ -912,8 +912,56 @@ describe('Financial Planner MCP App', () => {
     expect((input as HTMLInputElement).value).toBe('bad-id!');
   });
 
-  it('renders AnalystTab metrics, benchmarks, X-Ray, filter changes, and chat handoff', async () => {
-    const bridge = makeBridge();
+  it('renders AnalystTab metrics, benchmarks, X-Ray, custom blend/filter lifecycle, rollback on error, and chat handoff', async () => {
+    let failNextAnalystFetch = false;
+    const buildAnalystPayload = (filters: Record<string, unknown> = {}, ccy: 'USD' | 'EUR' = 'USD'): PortfolioPerformance => {
+      const tf = (typeof filters.timeframe === 'string' ? filters.timeframe : '1Y') as PortfolioPerformance['timeframe'];
+      const requested = Array.isArray(filters.benchmarks) ? (filters.benchmarks as string[]) : ['^GSPC', '^NDX'];
+      const hasCustom = Boolean(filters.custom_benchmark && typeof filters.custom_benchmark === 'object');
+      const rfPct = typeof filters.risk_free_rate === 'number' ? Number((filters.risk_free_rate * 100).toFixed(2)) : 4.0;
+      const baseBench = requested.map((sym) => ({
+        ...ANALYST_TWO_BENCHMARKS.benchmarks[0],
+        symbol: sym,
+        label: sym === '^NDX' ? 'Nasdaq-100' : sym === '60/40' ? '60/40 Blend' : 'S&P 500',
+      }));
+      const benches = hasCustom
+        ? [...baseBench, { ...ANALYST_TWO_BENCHMARKS.benchmarks[0], symbol: 'CUSTOM', label: 'Custom Blend' }]
+        : baseBench;
+      const primary =
+        typeof filters.primary_benchmark === 'string' && filters.primary_benchmark
+          ? filters.primary_benchmark
+          : benches[0]?.symbol ?? null;
+      return {
+        ...ANALYST_TWO_BENCHMARKS,
+        timeframe: tf,
+        currency: ccy,
+        risk_free_rate_pct: rfPct,
+        primary_benchmark: primary,
+        benchmarks: benches,
+      };
+    };
+
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async (name, args) => {
+        if (name === 'app_get_dashboard_state' && args?.tab === 'analyst') {
+          if (failNextAnalystFetch) {
+            failNextAnalystFetch = false;
+            throw new Error('Analyst fetch failed');
+          }
+          const filters = (args.filters as Record<string, unknown> | undefined) ?? {};
+          const ccy = (args.currency === 'EUR' ? 'EUR' : 'USD') as 'USD' | 'EUR';
+          return {
+            tab: 'analyst',
+            currency: ccy,
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            analyst: buildAnalystPayload(filters, ccy),
+          };
+        }
+        return {};
+      }),
+    });
+
     const { container } = render(
       <App
         testBridge={bridge}
@@ -926,8 +974,17 @@ describe('Financial Planner MCP App', () => {
     expect(legendLabels(container)).toEqual(['Portfolio', 'S&P 500', 'Nasdaq-100']);
     expect(screen.getByText('6.4 bps / 2.15%')).toBeInTheDocument();
     expect(screen.getByText(/Single-Stock Concentration Alert/i)).toBeInTheDocument();
+
+    // Benchmarks & Risk sub-view shows Port. Beta
+    fireEvent.click(screen.getByRole('tab', { name: 'Benchmarks & Risk' }));
     expect(screen.getByText('Port. Beta')).toBeInTheDocument();
+
+    // X-Ray & Holdings sub-view shows Top Holdings table
+    fireEvent.click(screen.getByRole('tab', { name: 'X-Ray & Holdings' }));
     expect(screen.getByRole('cell', { name: 'Vanguard S&P 500 ETF' })).toBeInTheDocument();
+
+    // Switch back to Summary
+    fireEvent.click(screen.getByRole('tab', { name: 'Summary' }));
 
     // Switch timeframe to 3Y
     fireEvent.click(screen.getByRole('button', { name: '3Y' }));
@@ -953,11 +1010,171 @@ describe('Financial Planner MCP App', () => {
       );
     });
 
+    // Apply Custom Blend -> verify CUSTOM is never leaked into `benchmarks`, survives currency toggle, and clears cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend/i }));
+    fireEvent.click(screen.getByRole('button', { name: '70/30 Global (VT/AGG)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Blend' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Custom Blend \(Active\)/i })).toBeInTheDocument();
+    });
+
+    // Select CUSTOM as primary, then switch currency to EUR -> CUSTOM must survive and stay out of `benchmarks`
+    fireEvent.change(screen.getByLabelText('Primary:'), { target: { value: 'CUSTOM' } });
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenLastCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'analyst',
+          filters: expect.objectContaining({
+            primary_benchmark: 'CUSTOM',
+            custom_benchmark: { VT: 0.7, AGG: 0.3 },
+          }),
+        }),
+      );
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'EUR (€)' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenLastCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'analyst',
+          currency: 'EUR',
+          filters: expect.objectContaining({
+            primary_benchmark: 'CUSTOM',
+            custom_benchmark: { VT: 0.7, AGG: 0.3 },
+          }),
+        }),
+      );
+    });
+    const eurCallArgs = (bridge.callServerTool as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1] as {
+      filters?: { benchmarks?: string[] };
+    };
+    expect(eurCallArgs.filters?.benchmarks).not.toContain('CUSTOM');
+
+    // Clear Blend -> omits custom_benchmark, strips CUSTOM, and falls back primary_benchmark
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend \(Active\)/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Blend' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Custom Blend…/i })).toBeInTheDocument();
+    });
+    const afterClearArgs = (bridge.callServerTool as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1] as {
+      filters?: Record<string, unknown>;
+    };
+    expect(afterClearArgs.filters?.custom_benchmark).toBeUndefined();
+    expect(afterClearArgs.filters?.benchmarks).not.toContain('CUSTOM');
+    expect(afterClearArgs.filters?.primary_benchmark).toBe('^GSPC');
+
+    // Failed Apply Blend rolls back filter state WITHOUT remounting/wiping user's draft Custom Blend edits
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend…/i }));
+    const blendForm = screen.getByRole('form', { name: 'Custom Benchmark Blend Builder' });
+    const draftWt1 = within(blendForm).getByLabelText('Component 1 weight percent') as HTMLInputElement;
+    const draftWt2 = within(blendForm).getByLabelText('Component 2 weight percent') as HTMLInputElement;
+    fireEvent.change(draftWt1, { target: { value: '55' } });
+    fireEvent.change(draftWt2, { target: { value: '45' } });
+    failNextAnalystFetch = true;
+    fireEvent.click(within(blendForm).getByRole('button', { name: 'Apply Blend' }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').some((el) => /Analyst fetch failed/i.test(el.textContent || ''))).toBe(true);
+    });
+    // Draft values MUST still be intact so the user can retry immediately
+    expect((within(screen.getByRole('form', { name: 'Custom Benchmark Blend Builder' })).getByLabelText('Component 1 weight percent') as HTMLInputElement).value).toBe('55');
+    expect((within(screen.getByRole('form', { name: 'Custom Benchmark Blend Builder' })).getByLabelText('Component 2 weight percent') as HTMLInputElement).value).toBe('45');
+    fireEvent.click(within(screen.getByRole('form', { name: 'Custom Benchmark Blend Builder' })).getByRole('button', { name: 'Apply Blend' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenLastCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'analyst',
+          filters: expect.objectContaining({ custom_benchmark: { VT: 0.55, AGG: 0.45 } }),
+        }),
+      );
+    });
+
+    // Failed filter change rolls back optimistic timeframe state back to 3Y
+    failNextAnalystFetch = true;
+    fireEvent.click(screen.getByRole('button', { name: '5Y' }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').some((el) => /Analyst fetch failed/i.test(el.textContent || ''))).toBe(true);
+    });
+    expect(screen.getByRole('button', { name: '3Y' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '5Y' })).toHaveAttribute('aria-pressed', 'false');
+
     // Chat handoff button
     fireEvent.click(screen.getByRole('button', { name: /Discuss Analysis in Chat/i }));
     await waitFor(() => {
       expect(bridge.updateModelContext).toHaveBeenCalledTimes(1);
       expect(bridge.sendMessage).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('preserves Custom Blend and Primary Benchmark on <2 snapshot ledgers where benchmarks array is empty', async () => {
+    const emptyHistoryAnalyst: PortfolioPerformance = {
+      ...SAMPLE_ANALYST,
+      data_points: 1,
+      series_frequency: 'insufficient',
+      primary_benchmark: null,
+      benchmarks: [],
+      growth_series: [],
+      underwater_series: [],
+      correlation_matrix: {},
+    };
+    const bridge = makeBridge({
+      callServerTool: vi.fn(async (name, args) => {
+        if (name === 'app_get_dashboard_state' && args?.tab === 'analyst') {
+          return {
+            tab: 'analyst',
+            currency: args.currency ?? 'USD',
+            server_api_version: EXPECTED_SERVER_API_VERSION,
+            server_app_tools: [...REQUIRED_APP_TOOLS],
+            analyst: emptyHistoryAnalyst,
+          };
+        }
+        return {};
+      }),
+    });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{ active_tab: 'analyst', currency: 'USD', analyst: emptyHistoryAnalyst }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Custom Blend…/i }));
+    fireEvent.click(screen.getByRole('button', { name: '70/30 Global (VT/AGG)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Blend' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Custom Blend \(Active\)/i })).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText('Primary:'), { target: { value: 'CUSTOM' } });
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenLastCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'analyst',
+          filters: expect.objectContaining({
+            primary_benchmark: 'CUSTOM',
+            custom_benchmark: { VT: 0.7, AGG: 0.3 },
+          }),
+        }),
+      );
+    });
+
+    // Subsequent currency toggle still carries custom_benchmark and primary_benchmark even though server returns benchmarks: []
+    fireEvent.click(screen.getByRole('button', { name: 'EUR (€)' }));
+    await waitFor(() => {
+      expect(bridge.callServerTool).toHaveBeenLastCalledWith(
+        'app_get_dashboard_state',
+        expect.objectContaining({
+          tab: 'analyst',
+          currency: 'EUR',
+          filters: expect.objectContaining({
+            primary_benchmark: 'CUSTOM',
+            custom_benchmark: { VT: 0.7, AGG: 0.3 },
+          }),
+        }),
+      );
     });
   });
 
@@ -2761,8 +2978,8 @@ describe('Financial Planner MCP App', () => {
     });
   });
 
-  it('validates API v17 expectations, flags API v16 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
-    expect(EXPECTED_SERVER_API_VERSION).toBe(17);
+  it('validates API v18 expectations, flags API v17 stale servers, supports Overview->Accounts institution jump and app_update_account', async () => {
+    expect(EXPECTED_SERVER_API_VERSION).toBe(18);
     expect(REQUIRED_APP_TOOLS).toContain('app_check_plugin_updates');
     expect(REQUIRED_APP_TOOLS).toContain('app_install_plugin_update');
     expect(REQUIRED_APP_TOOLS).toContain('app_list_ingested_documents');
@@ -2795,10 +3012,10 @@ describe('Financial Planner MCP App', () => {
     );
     expect(
       detectStaleServerPayload(
-        { server_api_version: 16, server_app_tools: [...REQUIRED_APP_TOOLS] },
+        { server_api_version: 17, server_app_tools: [...REQUIRED_APP_TOOLS] },
         'dashboard_state',
       ),
-    ).toMatch(/older than this dashboard UI.*requires v17/i);
+    ).toMatch(/older than this dashboard UI.*requires v18/i);
     expect(
       detectStaleServerPayload(
         {
@@ -4547,5 +4764,60 @@ describe('Financial Planner MCP App', () => {
     });
     expect(callServerTool.mock.calls.filter(([n]) => n === 'load_demo_data')).toHaveLength(1);
     expect(screen.queryByTestId('planning-load-demo-btn')).not.toBeInTheDocument();
+  });
+
+  it('clamps Analyst benchmarks hydrated from initialState and applyPayload to MAX_ANALYST_BENCHMARKS (12)', async () => {
+    const thirteenBenchmarks = Array.from({ length: 13 }, (_, idx) => ({
+      ...SAMPLE_ANALYST.benchmarks[0],
+      symbol: idx === 0 ? '^GSPC' : `BM${idx}`,
+      label: idx === 0 ? 'S&P 500' : `Bench ${idx}`,
+    }));
+    const callServerTool = vi.fn(async (name: string, _args?: Record<string, unknown>) => {
+      if (name === 'app_get_dashboard_state') {
+        return {
+          tab: 'analyst',
+          currency: 'USD',
+          data_mode: 'live',
+          analyst: { ...SAMPLE_ANALYST, benchmarks: thirteenBenchmarks },
+        };
+      }
+      return {};
+    });
+    const bridge = makeBridge({ callServerTool });
+
+    render(
+      <App
+        testBridge={bridge}
+        initialState={{
+          active_tab: 'analyst',
+          data_mode: 'live',
+          currency: 'USD',
+          analyst: { ...SAMPLE_ANALYST, benchmarks: thirteenBenchmarks },
+        }}
+      />,
+    );
+
+    // First filter click from initialState (13 benchmarks) MUST send at most 12
+    fireEvent.click(screen.getByRole('button', { name: '5Y' }));
+    await waitFor(() => {
+      const analystCalls = callServerTool.mock.calls.filter(
+        ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'analyst',
+      );
+      expect(analystCalls.length).toBeGreaterThanOrEqual(1);
+      const firstFilters = (analystCalls[0][1] as { filters?: { benchmarks?: string[] } }).filters;
+      expect(firstFilters?.benchmarks).toHaveLength(12);
+    });
+
+    // Second click after applyPayload (also returning 13 benchmarks) MUST stay clamped at 12
+    await waitFor(() => expect(screen.getByRole('button', { name: '1Y' })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole('button', { name: '1Y' }));
+    await waitFor(() => {
+      const analystCalls = callServerTool.mock.calls.filter(
+        ([n, a]) => n === 'app_get_dashboard_state' && a?.tab === 'analyst',
+      );
+      expect(analystCalls.length).toBeGreaterThanOrEqual(2);
+      const lastFilters = (analystCalls[analystCalls.length - 1][1] as { filters?: { benchmarks?: string[] } }).filters;
+      expect(lastFilters?.benchmarks).toHaveLength(12);
+    });
   });
 });
