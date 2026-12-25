@@ -26,6 +26,12 @@ def register(ctx: ToolContext) -> None:
     runtime = ctx.runtime
     _app_tool = ctx.app_tool
 
+    def _apply_host_update_policy(status: dict[str, Any]) -> dict[str, Any]:
+        if not ctx.host.allow_self_update:
+            status["install_mode"] = "marketplace_readonly"
+            status["can_self_update"] = False
+        return status
+
     def _do_check_updates(*, force: bool, suppress_demo_auto_check: bool = False) -> dict[str, Any]:
         if not isinstance(force, bool):
             raise ValueError("force must be a boolean.")
@@ -38,6 +44,7 @@ def register(ctx: ToolContext) -> None:
             )
         except PluginUpdateError as exc:
             raise ValueError(str(exc)) from exc
+        _apply_host_update_policy(status)
         if suppress_demo_auto_check and runtime.demo:
             status["should_auto_check"] = False
         return status
@@ -47,22 +54,48 @@ def register(ctx: ToolContext) -> None:
             raise ValueError("target_version must be a semver string or null.")
         return target_version.strip() if isinstance(target_version, str) and target_version.strip() else None
 
+    def _managed_readonly_result(cached: dict[str, Any]) -> dict[str, Any]:
+        cur = cached["current_version"]
+        return {
+            "status": "managed_by_marketplace",
+            "install_mode": "marketplace_readonly",
+            "previous_version": cur,
+            "new_version": cur,
+            "ui_updated": False,
+            "venv_prewarmed": False,
+            "restart_required": False,
+            "message": f"No update was installed. {ctx.host.managed_update_hint}",
+        }
+
     def _do_install_update(clean_target: str | None) -> dict[str, Any]:
         with runtime.plugin_update_lease():
+            if not ctx.host.allow_self_update:
+                cached = _apply_host_update_policy(
+                    get_cached_update_status(
+                        runtime.data_dir,
+                        auto_check_updates=runtime.live_profile.auto_check_updates,
+                    )
+                )
+                return {**_managed_readonly_result(cached), "plugin_update": cached}
             try:
                 result = apply_plugin_update(
                     runtime.data_dir,
                     auto_check_updates=runtime.live_profile.auto_check_updates,
                     target_version=clean_target,
+                    restart_hint=ctx.host.restart_hint,
                 )
             except PluginUpdateError as exc:
                 raise ValueError(str(exc)) from exc
+            if result.get("status") == "managed_by_marketplace":
+                result = {**result, "message": f"No update was installed. {ctx.host.managed_update_hint}"}
             if result.get("restart_required"):
                 runtime.mark_restart_required(str(result.get("new_version") or "updated"))
 
-        updated_status = get_cached_update_status(
-            runtime.data_dir,
-            auto_check_updates=runtime.live_profile.auto_check_updates,
+        updated_status = _apply_host_update_policy(
+            get_cached_update_status(
+                runtime.data_dir,
+                auto_check_updates=runtime.live_profile.auto_check_updates,
+            )
         )
         return {**result, "plugin_update": updated_status}
 
@@ -77,14 +110,12 @@ def register(ctx: ToolContext) -> None:
         if status.get("pending_restart_version"):
             summary = (
                 f"Financial Planner v{status['pending_restart_version']} is installed on disk "
-                f"(running v{status['running_version']}). Restart 'financial-planner_planner' in "
-                "Antigravity MCP Servers settings to activate it."
+                f"(running v{status['running_version']}). {ctx.host.restart_hint}"
             )
         elif status["update_available"] and latest:
             if mode == "marketplace_readonly":
                 summary = (
-                    f"Update available: v{latest} (installed v{cur}). This installation is managed by "
-                    "Antigravity Marketplace, which updates automatically."
+                    f"Update available: v{latest} (installed v{cur}). {ctx.host.managed_update_hint}"
                 )
             else:
                 summary = (
@@ -118,10 +149,18 @@ def register(ctx: ToolContext) -> None:
                 "Switch to Live Mode first."
             )
         if not confirm:
-            cached = get_cached_update_status(
-                runtime.data_dir,
-                auto_check_updates=runtime.live_profile.auto_check_updates,
+            cached = _apply_host_update_policy(
+                get_cached_update_status(
+                    runtime.data_dir,
+                    auto_check_updates=runtime.live_profile.auto_check_updates,
+                )
             )
+            if cached["install_mode"] == "marketplace_readonly":
+                payload = {**_managed_readonly_result(cached), "plugin_update": cached}
+                return ToolResult(
+                    content=[TextContent(type="text", text=str(payload["message"]))],
+                    structured_content=payload,
+                )
             msg = (
                 "Plugin update dry-check: pass confirm=True after explicit user confirmation to "
                 f"download and install updates (current v{cached['current_version']}, mode={cached['install_mode']})."

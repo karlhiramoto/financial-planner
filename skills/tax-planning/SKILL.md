@@ -23,8 +23,8 @@ description: >-
    - Call `analyze_tax_loss_harvesting(min_loss_usd=500.0, min_loss_pct=5.0, tax_residency_pack=<pack_or_none>)` (adjust thresholds or `tax_residency_pack` across `US`, `ES`, `US_ES`, or `EU_GENERIC` to match the user's question).
 2. **Run Comprehensive Tax Plan Simulation:**
    - Call `simulate_tax_plan(tax_year=<year>, roth_conversion_usd=<amount>, gain_harvest_target_usd=<amount>, tax_residency_pack=<pack_or_none>)` using the requested tax year, residency pack, and optional Roth conversion / gain-harvesting targets.
-3. **Open Interactive Tax & TLH View (Antigravity only):**
-   - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="tax")` so the user can inspect wash-sale badges, swap-pair ETFs, Roth ladder schedules, asset location flags, and ingested 1099/1098 source PDFs side-by-side.
+3. **Open Interactive Tax & TLH View (MCP App Hosts):**
+   - When running with an interactive dashboard host (Antigravity, or Claude Desktop with the Financial Planner extension), call `open_financial_dashboard(tab="tax")` so the user can inspect wash-sale badges, swap-pair ETFs, Roth ladder schedules, asset location flags, and ingested 1099/1098 source PDFs side-by-side.
 
 ## Presenting Structured Findings
 - **Tax-Loss Harvesting Checklist:**

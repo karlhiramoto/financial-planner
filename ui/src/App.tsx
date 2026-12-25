@@ -23,6 +23,7 @@ import { AccountsTab } from './components/AccountsTab';
 import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
+import { HeadlineTotals, InlineSummaryCard } from './components/InlineSummaryCard';
 import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
 import { RealEstateTab } from './components/RealEstateTab';
@@ -47,6 +48,7 @@ import {
 } from './lib/dashboardContract';
 import { useSyncSession } from './hooks/useSyncSession';
 import { errMsg } from './lib/format';
+import { DEFAULT_HOST_LAYOUT, HostLayout, resolveHostLayout } from './lib/hostLayout';
 import {
   AccountUpdateRequest,
   AccountsGroupFilter,
@@ -337,6 +339,18 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   const [canOpenLinks, setCanOpenLinks] = useState<boolean>(testBridge?.canOpenLinks ?? false);
   const [canCallServerTools, setCanCallServerTools] = useState<boolean>(Boolean(testBridge));
   const [connected, setConnected] = useState<boolean>(Boolean(testBridge));
+  const [hostLayout, setHostLayout] = useState<HostLayout>(DEFAULT_HOST_LAYOUT);
+  const hostLayoutRef = useRef<HostLayout>(DEFAULT_HOST_LAYOUT);
+  const layoutSeqRef = useRef<number>(0);
+  const grantedDisplayModeRef = useRef<'fullscreen' | null>(null);
+  const [expandDeclined, setExpandDeclined] = useState<boolean>(false);
+  const [isExpanding, setIsExpanding] = useState<boolean>(false);
+  const expandingRef = useRef<boolean>(false);
+  const applyHostLayout = useCallback((next: HostLayout) => {
+    hostLayoutRef.current = next;
+    setHostLayout(next);
+  }, []);
+  const [leanHeadline, setLeanHeadline] = useState<{ mode: 'demo' | 'live'; headline: HeadlineTotals } | null>(null);
   const [errorBanner, setErrorBanner] = useState<ErrorBannerState | null>(null);
   const [staleServerNotice, setStaleServerNotice] = useState<StaleServerNoticeState | null>(null);
   const [profileReloadWarning, setProfileReloadWarning] = useState<string | null>(null);
@@ -638,7 +652,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     setErrorBanner,
   });
 
-  /** Drops state tied to the previous data mode: sync drawer, accounts, categories, allocation, planning. */
+  /** Drops state tied to the previous data mode so stale figures never leak across Demo <-> Live switches. */
   const clearModeScopedState = useCallback(
     (nextMode: 'demo' | 'live') => {
       dataModeRef.current = nextMode;
@@ -647,18 +661,24 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearSyncSession();
       setSettingsOpen(false);
       setProfile(null);
+      setNetWorth(null);
+      setLeanHeadline(null);
       setAccountsOverview(null);
       setAccountsFocusInstitutionId(null);
       setAccountsFocusGroup('all');
       setRebalancing(null);
       setTickerCategories([]);
       setAvailableCategories([]);
+      setAnalyst(null);
+      setTlh(null);
+      setTaxPlan(null);
+      setSpending(null);
       setAccumulation(null);
       setDrawdown(null);
       setPlanningFilters(DEFAULT_PLANNING_FILTERS);
-      setAnalyst(null);
       resetAnalystFilters();
       resetAllocationFilters();
+      setDataModeResetSeq((n) => n + 1);
     },
     [clearSyncSession, resetAllocationFilters, resetAnalystFilters],
   );
@@ -693,7 +713,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (isPlainObject(data.plugin_update)) {
         setPluginUpdate(data.plugin_update as unknown as PluginUpdateStatus);
       }
-      if (isPlainObject(data.net_worth)) setNetWorth(data.net_worth as unknown as NetWorthSummary);
+      if (isPlainObject(data.net_worth)) {
+        setNetWorth(data.net_worth as unknown as NetWorthSummary);
+        setLeanHeadline(null);
+      }
       if (isPlainObject(data.accounts_overview)) {
         const acctOv = data.accounts_overview as unknown as AccountsOverviewReport;
         setAccountsOverview(acctOv);
@@ -956,7 +979,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     if (testBridge) return;
     let disposed = false;
     let emptyToolResultBeforeConnect = false;
-    const mcpApp = new McpApp({ name: 'Financial Planner', version: __APP_VERSION__ }, {});
+    const mcpApp = new McpApp(
+      { name: 'Financial Planner', version: __APP_VERSION__ },
+      { availableDisplayModes: ['inline', 'fullscreen'] },
+    );
     appRef.current = mcpApp;
 
     // Register handlers BEFORE connecting so no host notifications are missed.
@@ -967,8 +993,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (disposed) return;
       try {
         const parsed = extractStructured(result);
-        const hasPayloadKeys = Object.keys(parsed).length > 0;
-        if (!hasPayloadKeys) {
+        const isLean = parsed.lean === true;
+        if (isLean) {
+          applyPayload(parsed, 'tool_result');
+          evaluateServerStatus(parsed, 'tool_result');
+          const totals = parsed.totals;
+          const headlineMode: 'demo' | 'live' =
+            parsed.data_mode === 'demo' || parsed.data_mode === 'live' ? parsed.data_mode : dataModeRef.current;
+          // Clear any older netWorth snapshot so fresh lean totals (or fallback ready text) take precedence until Overview reloads.
+          setNetWorth(null);
+          if (isPlainObject(totals) && typeof totals.total_usd === 'number' && Number.isFinite(totals.total_usd)) {
+            setLeanHeadline({ mode: headlineMode, headline: parsed as unknown as HeadlineTotals });
+          } else {
+            setLeanHeadline(null);
+          }
+        }
+        // A lean result only says which tab to open, so load it exactly like a text-only result.
+        if (isLean || Object.keys(parsed).length === 0) {
           if (!connectedRef.current) {
             emptyToolResultBeforeConnect = true;
             return;
@@ -1026,6 +1067,33 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       if (disposed) return;
       if (ctx?.theme) applyDocumentTheme(ctx.theme);
       if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+      // Only recompute layout when a layout-affecting field actually changed; theme-only updates
+      // and partial container/capability notifications without `displayMode` must not overwrite
+      // a display mode granted via requestDisplayMode() (which does not update getHostContext()).
+      if (
+        ctx &&
+        ('displayMode' in ctx || 'containerDimensions' in ctx || 'availableDisplayModes' in ctx)
+      ) {
+        if ('displayMode' in ctx) {
+          grantedDisplayModeRef.current = null;
+        }
+        const prevLayout = hostLayoutRef.current;
+        const rawCtx = mcpApp.getHostContext();
+        const effectiveCtx = grantedDisplayModeRef.current
+          ? { ...(rawCtx ?? {}), displayMode: grantedDisplayModeRef.current }
+          : rawCtx;
+        const nextLayout = resolveHostLayout(effectiveCtx);
+        if (
+          nextLayout.clippedInline !== prevLayout.clippedInline ||
+          nextLayout.canExpand !== prevLayout.canExpand
+        ) {
+          layoutSeqRef.current += 1;
+        }
+        applyHostLayout(nextLayout);
+        if (!nextLayout.clippedInline) {
+          setExpandDeclined(false);
+        }
+      }
     };
 
     mcpApp
@@ -1037,6 +1105,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         const ctx = mcpApp.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+        grantedDisplayModeRef.current = null;
+        layoutSeqRef.current += 1;
+        applyHostLayout(resolveHostLayout(ctx));
 
         const caps = mcpApp.getHostCapabilities() as Record<string, unknown> | undefined;
         const serverToolsAvailable = caps?.serverTools !== false;
@@ -1054,7 +1125,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             try {
               const initial = await mcpApp.callServerTool({
                 name: 'app_get_dashboard_state',
-                arguments: { tab: targetTab, filters: {} },
+                arguments: {
+                  tab: targetTab,
+                  filters: {},
+                  ...(currencyInitializedRef.current ? { currency: currencyRef.current } : {}),
+                },
               });
               if (!disposed && !receivedToolResultRef.current && reqId === requestSeqRef.current) {
                 const parsed = extractStructured(initial);
@@ -1118,12 +1193,50 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       disposed = true;
       connectedRef.current = false;
       serverToolsAvailableRef.current = false;
+      grantedDisplayModeRef.current = null;
       appRef.current = null;
       if (typeof mcpApp.close === 'function') {
         void mcpApp.close().catch(() => {});
       }
     };
-  }, [testBridge, applyPayload, clearManualRefresh, evaluateServerStatus, markTabLoaded, reportMissingToolIfDetected]);
+  }, [
+    testBridge,
+    applyHostLayout,
+    applyPayload,
+    clearManualRefresh,
+    evaluateServerStatus,
+    markTabLoaded,
+    reportMissingToolIfDetected,
+  ]);
+
+  const handleExpand = async () => {
+    if (expandingRef.current) return;
+    expandingRef.current = true;
+    setIsExpanding(true);
+    const startLayoutSeq = layoutSeqRef.current;
+    try {
+      const res = await appRef.current?.requestDisplayMode({ mode: 'fullscreen' });
+      if (!mountedRef.current) return;
+      if (res?.mode === 'fullscreen') {
+        if (layoutSeqRef.current === startLayoutSeq) {
+          grantedDisplayModeRef.current = 'fullscreen';
+          setExpandDeclined(false);
+          applyHostLayout({ ...hostLayoutRef.current, clippedInline: false });
+        }
+      } else if (layoutSeqRef.current === startLayoutSeq && hostLayoutRef.current.clippedInline) {
+        // Never strand the user on the card: show the full dashboard inline if the host says no.
+        setExpandDeclined(true);
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      if (layoutSeqRef.current === startLayoutSeq && hostLayoutRef.current.clippedInline) {
+        setExpandDeclined(true);
+      }
+    } finally {
+      expandingRef.current = false;
+      if (mountedRef.current) setIsExpanding(false);
+    }
+  };
 
   const handleRefresh = async () => {
     if (!connectedRef.current || !serverToolsAvailableRef.current || isRefreshingRef.current) return;
@@ -1570,7 +1683,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       resetRealEstate();
       clearModeScopedState(target);
       setDataMode(target);
-      setDataModeResetSeq((n) => n + 1);
       await fetchTabStateRef.current(
         activeTabRef.current,
         currencyRef.current,
@@ -1617,6 +1729,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       resetSpendingFilters();
       clearSyncSession();
       setNetWorth(null);
+      setLeanHeadline(null);
       setAnalyst(null);
       resetAnalystFilters();
       setSpending(null);
@@ -1742,8 +1855,53 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       ? configuredSecCcy
       : configuredBaseCcy;
 
+  const showInlineCard = hostLayout.clippedInline && hostLayout.canExpand && !expandDeclined;
+  const prevShowInlineCardRef = useRef<boolean>(showInlineCard);
+
+  // Close the top-layer modal <dialog> when collapsing into InlineSummaryCard so the hidden modal
+  // inside `.fp-shell[hidden]` never keeps the inline card inert.
+  useEffect(() => {
+    if (showInlineCard) {
+      setSettingsOpen(false);
+    }
+  }, [showInlineCard]);
+
+  useEffect(() => {
+    const wasShowingCard = prevShowInlineCardRef.current;
+    prevShowInlineCardRef.current = showInlineCard;
+    if (wasShowingCard && !showInlineCard && typeof document !== 'undefined') {
+      const activeEl = document.activeElement;
+      if (!activeEl || activeEl === document.body || activeEl === document.documentElement) {
+        const target =
+          document.getElementById(`fp-tab-${activeTabRef.current}`) ?? refreshButtonRef.current;
+        target?.focus();
+      }
+    }
+  }, [showInlineCard]);
+
   return (
-    <div className="fp-shell">
+    <>
+    {showInlineCard && (
+      <InlineSummaryCard
+        netWorth={netWorth ?? (leanHeadline?.mode === dataMode ? leanHeadline.headline : null)}
+        currency={currency}
+        tabLabel={TAB_LABELS[activeTab]}
+        isDemo={dataMode === 'demo'}
+        expanding={isExpanding}
+        error={showErrorBanner && errorBanner ? errorBanner.message : null}
+        onRetry={
+          connected && canCallServerTools && showErrorBanner && errorBanner?.retryAction
+            ? () => void errorBanner.retryAction?.()
+            : undefined
+        }
+        retryLabel={
+          connected && canCallServerTools && showErrorBanner ? errorBanner?.retryLabel : undefined
+        }
+        onExpand={() => void handleExpand()}
+      />
+    )}
+    {/* Hidden rather than unmounted, so half-filled forms survive collapsing to the card. */}
+    <div className={`fp-shell${hostLayout.clippedInline ? ' fp-shell--inline' : ''}`} hidden={showInlineCard}>
       <header className="fp-header">
         <div className="fp-brand">
           <span>Financial Planner</span>
@@ -2354,7 +2512,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       )}
 
       <SettingsDialog
-        open={settingsOpen}
+        open={settingsOpen && !showInlineCard}
         initialSection={settingsSection}
         profile={profile}
         dataMode={dataMode}
@@ -2367,5 +2525,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         }}
       />
     </div>
+    </>
   );
 };

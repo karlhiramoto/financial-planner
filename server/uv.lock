@@ -725,7 +725,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=43.0.0" },
-    { name = "fastmcp", specifier = ">=2.12.0" },
+    { name = "fastmcp", specifier = ">=4.2.9" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.112.0" },
     { name = "keyring", specifier = ">=25.0.0" },

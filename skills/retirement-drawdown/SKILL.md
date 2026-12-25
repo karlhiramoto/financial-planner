@@ -20,8 +20,8 @@ description: >-
 ## Procedure
 1. **Run Seeded Retirement Drawdown Simulation:**
    - Call `simulate_retirement_drawdown(retirement_age=<age>, life_expectancy=<age>, annual_spend=<amount>, annual_spend_currency=<USD|EUR|GBP|CHF|JPY>, strategy=<guardrails|fixed_real|vpw>, runs=2000, seed=42, fx_stress_pct=<pct>)`.
-2. **Open Interactive Planning & Drawdown View (Antigravity only):**
-   - When running with an interactive dashboard host (Antigravity), call `open_financial_dashboard(tab="planning")` so the user can inspect the Monte Carlo percentile fan chart, yearly cash-flow bridge (with stabilized rental mortgage payoff step-ups and RMDs), historical stress table, and the 10-column **Yearly Drawdown & Tax Schedule** table side-by-side (and tune rental vacancy/maintenance/CapEx/management/growth and retirement tax assumptions via **Settings & Assumptions → Planning & Retirement**).
+2. **Open Interactive Planning & Drawdown View (MCP App Hosts):**
+   - When running with an interactive dashboard host (Antigravity, or Claude Desktop with the Financial Planner extension), call `open_financial_dashboard(tab="planning")` so the user can inspect the Monte Carlo percentile fan chart, yearly cash-flow bridge (with stabilized rental mortgage payoff step-ups and RMDs), historical stress table, and the 10-column **Yearly Drawdown & Tax Schedule** table side-by-side (and tune rental vacancy/maintenance/CapEx/management/growth and retirement tax assumptions via **Settings & Assumptions → Planning & Retirement**).
 
 ## Presenting Structured Findings
 - **Headline Readiness Metrics:** Success Probability %, starting portfolio at retirement, initial withdrawal rate %, `safe_withdrawal_guide` sustainable spend & safe initial withdrawal rate tiers (95% Conservative / 90% Balanced / 85% Flexible for `guardrails`/`fixed_real`, or Year-1 VPW rate & projected Year-1 spend for `vpw`), and p10 / Median (p50) / p90 ending balances at life expectancy.

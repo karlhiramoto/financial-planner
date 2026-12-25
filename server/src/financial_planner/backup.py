@@ -1356,7 +1356,7 @@ def build_credential_setup_checklist(
                 portability="plugin_signin",
                 used_by_institutions=gdrive_refs,
                 institution_enabled=gdrive_any_enabled,
-                hint="Primary mode: sign in to the Google Drive plugin in Antigravity Plugins Manager (`gdrive readonly`).",
+                hint="Primary mode: connect Google Drive in your agent app (e.g., Antigravity Plugins Manager `gdrive readonly`).",
                 source_configured_map=source_map,
                 encrypted_keys_set=enc_set,
             )
@@ -1376,7 +1376,7 @@ def build_credential_setup_checklist(
                 portability="session_or_rotating",
                 used_by_institutions=gdrive_refs,
                 institution_enabled=gdrive_any_enabled,
-                hint="Optional standalone Google Drive API OAuth token JSON (only needed if not using the Antigravity gdrive plugin).",
+                hint="Optional standalone Google Drive API OAuth token JSON (only needed if not using your agent app's Google Drive access).",
                 source_configured_map=source_map,
                 encrypted_keys_set=enc_set,
             )

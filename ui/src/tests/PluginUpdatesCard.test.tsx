@@ -165,7 +165,9 @@ describe('PluginUpdatesCard', () => {
       />,
     );
 
+    expect(screen.getByTestId('plugin-install-mode-badge')).toHaveTextContent('Host Managed');
     expect(screen.getByTestId('marketplace-advisory-note')).toHaveTextContent(/Marketplace/i);
+    expect(screen.getByTestId('marketplace-advisory-note')).toHaveTextContent(/Claude Desktop/i);
     expect(screen.queryByRole('button', { name: /Install Update/i })).not.toBeInTheDocument();
   });
 

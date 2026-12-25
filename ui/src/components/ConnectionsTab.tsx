@@ -696,7 +696,7 @@ export const ConnectionsTab: React.FC<Props> = ({
         if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
           await navigator.clipboard.writeText(promptText);
           if (!mountedRef.current || syncHelperCopySeqRef.current !== seq || dataModeRef.current !== startMode) return;
-          setSyncHelperCopyNotice(`Copied ${label} to clipboard. Paste it into any Antigravity chat to run.`);
+          setSyncHelperCopyNotice(`Copied ${label} to clipboard. Paste it into any agent chat to run.`);
           return;
         }
       } catch {
@@ -713,7 +713,7 @@ export const ConnectionsTab: React.FC<Props> = ({
         ta.select();
         if (document.execCommand('copy')) {
           if (!mountedRef.current || syncHelperCopySeqRef.current !== seq || dataModeRef.current !== startMode) return;
-          setSyncHelperCopyNotice(`Copied ${label} to clipboard. Paste it into any Antigravity chat to run.`);
+          setSyncHelperCopyNotice(`Copied ${label} to clipboard. Paste it into any agent chat to run.`);
           return;
         }
       }
@@ -1400,7 +1400,7 @@ export const ConnectionsTab: React.FC<Props> = ({
                 </button>
               </div>
               <p className="fp-kpi-sub" style={{ margin: 0 }}>
-                Full-screen view has no attached chat conversation. Copy this command into any Antigravity chat (or
+                Full-screen view has no attached chat conversation. Copy this command into any agent chat (or
                 open Financial Planner in the chat side pane for 1-click launch).
               </p>
               {activeSyncHelperInst.require_vpn_match && (

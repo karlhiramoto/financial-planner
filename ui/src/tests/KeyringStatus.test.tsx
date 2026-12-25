@@ -708,7 +708,7 @@ describe('OS Keyring locked / unavailable UI diagnostics', () => {
       gdriveStandaloneOauthConfigured: false,
       keyringUnavailableState: 'locked',
     });
-    expect(JSON.stringify(gdriveGuideLocked.steps)).toContain('plugin sync above remains available');
+    expect(JSON.stringify(gdriveGuideLocked.steps)).toContain('Google Drive integration above remains available');
   });
 
   it('hides banner and checklist warning when unlocked or in Demo Mode (even with stale connections.data_mode=live)', () => {

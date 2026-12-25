@@ -2813,7 +2813,7 @@ describe('Financial Planner MCP App', () => {
       expect(staleBanner).toHaveAttribute('aria-atomic', 'true');
       expect(staleBanner).toHaveTextContent(/MCP Server Restart Required/i);
       expect(staleBanner).toHaveTextContent(/app_delete_institution/i);
-      expect(staleBanner).toHaveTextContent(/Restart "financial-planner_planner"/i);
+      expect(staleBanner).toHaveTextContent(/Restart the "financial-planner_planner"/i);
     });
 
     // Dismiss hides banner and restores focus cleanly to the top-header Refresh button

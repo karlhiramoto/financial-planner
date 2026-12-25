@@ -674,20 +674,21 @@ def register(ctx: ToolContext) -> None:
 
         For `upsert_property`, `{"id": ..., "active": false}` marks a property as sold and `true` reactivates it.
         """
-        if action == "upsert_portal":
-            portal = _validate_portal_upsert(payload)
-            return {"status": "saved", "action": action, "portal": portal}
-        if action == "upsert_property":
-            prop = _validate_property_upsert(payload)
-            return {"status": "saved", "action": action, "property": prop}
-        if action == "upsert_mortgage":
-            mtg = _validate_mortgage_upsert(payload)
-            return {"status": "saved", "action": action, "mortgage": mtg}
-        if action == "record_ledger_entries":
-            ids = _validate_ledger_entries_upsert(payload)
-            maybe_refresh_reconstructed_history(runtime.repo)
-            return {"status": "saved", "action": action, "recorded_count": len(ids), "entry_ids": ids}
-        raise ValueError(f"Unsupported action '{action}'.")
+        with runtime._lifecycle_lock, runtime.shared_ledger("manage_real_estate_asset"):
+            if action == "upsert_portal":
+                portal = _validate_portal_upsert(payload)
+                return {"status": "saved", "action": action, "portal": portal}
+            if action == "upsert_property":
+                prop = _validate_property_upsert(payload)
+                return {"status": "saved", "action": action, "property": prop}
+            if action == "upsert_mortgage":
+                mtg = _validate_mortgage_upsert(payload)
+                return {"status": "saved", "action": action, "mortgage": mtg}
+            if action == "record_ledger_entries":
+                ids = _validate_ledger_entries_upsert(payload)
+                maybe_refresh_reconstructed_history(runtime.repo)
+                return {"status": "saved", "action": action, "recorded_count": len(ids), "entry_ids": ids}
+            raise ValueError(f"Unsupported action '{action}'.")
 
     def _real_estate_refresh_bundle(
         currency: str | None,
@@ -714,12 +715,13 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Create or update a property (`active=false` marks it sold) and return refreshed real_estate + net_worth."""
         period = normalize_real_estate_period(period)  # validate before mutating
-        prop = _validate_property_upsert(payload, persist_net_worth=False)
-        return {
-            "status": "saved",
-            "property": prop,
-            **_real_estate_refresh_bundle(currency, period, persist_snapshot=True, refresh_history=True),
-        }
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_upsert_property"):
+            prop = _validate_property_upsert(payload, persist_net_worth=False)
+            return {
+                "status": "saved",
+                "property": prop,
+                **_real_estate_refresh_bundle(currency, period, persist_snapshot=True, refresh_history=True),
+            }
 
     def _delete_re_entity(
         entity_id: str,
@@ -734,17 +736,18 @@ def register(ctx: ToolContext) -> None:
         clean_id = str(entity_id or "").strip()
         if not clean_id:
             raise ValueError(f"{id_key} is required.")
-        deleted = bool(delete_fn(clean_id))
-        return {
-            "status": "deleted" if deleted else "not_found",
-            id_key: clean_id,
-            **_real_estate_refresh_bundle(
-                currency,
-                norm_period,
-                persist_snapshot=deleted and refresh_snapshot_and_history,
-                refresh_history=deleted and refresh_snapshot_and_history,
-            ),
-        }
+        with runtime._lifecycle_lock, runtime.shared_ledger(f"delete_{id_key}"):
+            deleted = bool(delete_fn(clean_id))
+            return {
+                "status": "deleted" if deleted else "not_found",
+                id_key: clean_id,
+                **_real_estate_refresh_bundle(
+                    currency,
+                    norm_period,
+                    persist_snapshot=deleted and refresh_snapshot_and_history,
+                    refresh_history=deleted and refresh_snapshot_and_history,
+                ),
+            }
 
     @_app_tool("app_delete_property")
     def app_delete_property(
@@ -756,7 +759,7 @@ def register(ctx: ToolContext) -> None:
         return _delete_re_entity(
             property_id,
             id_key="property_id",
-            delete_fn=runtime.repo.delete_property,
+            delete_fn=lambda pid: runtime.repo.delete_property(pid),
             currency=currency,
             period=period,
             refresh_snapshot_and_history=True,
@@ -770,12 +773,13 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Create or update a mortgage linked to a property and return refreshed real_estate + net_worth."""
         period = normalize_real_estate_period(period)  # validate before mutating
-        mtg = _validate_mortgage_upsert(payload, persist_net_worth=False)
-        return {
-            "status": "saved",
-            "mortgage": mtg,
-            **_real_estate_refresh_bundle(currency, period, persist_snapshot=True, refresh_history=True),
-        }
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_upsert_mortgage"):
+            mtg = _validate_mortgage_upsert(payload, persist_net_worth=False)
+            return {
+                "status": "saved",
+                "mortgage": mtg,
+                **_real_estate_refresh_bundle(currency, period, persist_snapshot=True, refresh_history=True),
+            }
 
     @_app_tool("app_delete_mortgage")
     def app_delete_mortgage(
@@ -787,7 +791,7 @@ def register(ctx: ToolContext) -> None:
         return _delete_re_entity(
             mortgage_id,
             id_key="mortgage_id",
-            delete_fn=runtime.repo.delete_mortgage,
+            delete_fn=lambda mid: runtime.repo.delete_mortgage(mid),
             currency=currency,
             period=period,
             refresh_snapshot_and_history=True,
@@ -801,8 +805,9 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Create or update a real estate portal (PM, Mortgage Servicer, or HOA) with optional multi-property links."""
         period = normalize_real_estate_period(period)  # validate before mutating
-        portal = _validate_portal_upsert(payload)
-        return {"status": "saved", "portal": portal, **_real_estate_refresh_bundle(currency, period)}
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_upsert_property_portal"):
+            portal = _validate_portal_upsert(payload)
+            return {"status": "saved", "portal": portal, **_real_estate_refresh_bundle(currency, period)}
 
     @_app_tool("app_delete_property_portal")
     def app_delete_property_portal(
@@ -814,7 +819,7 @@ def register(ctx: ToolContext) -> None:
         return _delete_re_entity(
             portal_id,
             id_key="portal_id",
-            delete_fn=runtime.repo.delete_property_portal,
+            delete_fn=lambda pid: runtime.repo.delete_property_portal(pid),
             currency=currency,
             period=period,
             refresh_snapshot_and_history=False,
@@ -828,13 +833,14 @@ def register(ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Create or update a mortgage, HOA, or direct property expense entry from the Real Estate tab."""
         period = normalize_real_estate_period(period)  # validate before mutating
-        ids = _validate_ledger_entries_upsert(payload)
-        return {
-            "status": "saved",
-            "entry_id": ids[0],
-            "recorded_count": len(ids),
-            **_real_estate_refresh_bundle(currency, period, refresh_history=True),
-        }
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_upsert_property_ledger_entry"):
+            ids = _validate_ledger_entries_upsert(payload)
+            return {
+                "status": "saved",
+                "entry_id": ids[0],
+                "recorded_count": len(ids),
+                **_real_estate_refresh_bundle(currency, period, refresh_history=True),
+            }
 
     @_app_tool("app_delete_property_ledger_entry")
     def app_delete_property_ledger_entry(
@@ -846,9 +852,10 @@ def register(ctx: ToolContext) -> None:
         period = normalize_real_estate_period(period)  # validate before mutating
         if isinstance(entry_id, bool) or not isinstance(entry_id, int) or not (1 <= entry_id <= _SQLITE_MAX_INT64):
             raise ValueError("entry_id must be a positive 64-bit integer.")
-        deleted = runtime.repo.delete_property_ledger_entry(entry_id)
-        return {
-            "status": "deleted" if deleted else "not_found",
-            "entry_id": entry_id,
-            **_real_estate_refresh_bundle(currency, period, refresh_history=deleted),
-        }
+        with runtime._lifecycle_lock, runtime.shared_ledger("app_delete_property_ledger_entry"):
+            deleted = runtime.repo.delete_property_ledger_entry(entry_id)
+            return {
+                "status": "deleted" if deleted else "not_found",
+                "entry_id": entry_id,
+                **_real_estate_refresh_bundle(currency, period, refresh_history=deleted),
+            }

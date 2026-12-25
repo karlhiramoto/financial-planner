@@ -44,8 +44,12 @@ def read_local_plugin_update(runtime: AppRuntime) -> dict[str, Any] | None:
             runtime.data_dir,
             auto_check_updates=runtime.live_profile.auto_check_updates,
         )
-        if runtime.demo and plugin_update is not None:
-            plugin_update["should_auto_check"] = False
+        if plugin_update is not None:
+            if not runtime.host.allow_self_update:
+                plugin_update["install_mode"] = "marketplace_readonly"
+                plugin_update["can_self_update"] = False
+            if runtime.demo:
+                plugin_update["should_auto_check"] = False
         return plugin_update
     except Exception as exc:  # noqa: BLE001
         logging.getLogger(__name__).warning("Could not read cached plugin update status: %s", exc)

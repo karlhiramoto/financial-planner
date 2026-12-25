@@ -156,4 +156,4 @@ Run `GetAllPlugins` against the local Antigravity Language Server (see `design/0
    - Run `ruff`, `mypy`, and `pytest` (`test_plugin_manifests.py`, `test_updater.py`, `test_release_bundle.py`, `test_docs_integrity.py`, `test_zero_leak.py`).
 3. **Commit, push `main`, and push the annotated tag:**
    - Commit (`chore(release): bump version to X.Y.Z`), merge/push to `main`, then create and push an annotated tag: `git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`.
-4. **Verify GitHub Release:** Confirm the `Release Plugin Bundle` workflow succeeds and publishes all 4 assets (`financial-planner-vX.Y.Z-plugin.zip`, `dashboard-vX.Y.Z.html`, `install_plugin.py`, and `SHA256SUMS.txt`).
+4. **Verify GitHub Release:** Confirm the `Release Plugin Bundle` workflow succeeds and publishes all 5 assets (`financial-planner-vX.Y.Z-plugin.zip`, `financial-planner-vX.Y.Z.mcpb`, `dashboard-vX.Y.Z.html`, `install_plugin.py`, and `SHA256SUMS.txt`).
