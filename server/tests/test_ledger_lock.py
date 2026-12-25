@@ -25,7 +25,7 @@ import financial_planner.runtime as runtime_mod
 from financial_planner.main import create_server
 from financial_planner.runtime import AppRuntime
 from financial_planner.secrets import MemorySecretStore
-from financial_planner.util.ledger_lock import LedgerBusyError, acquire_ledger_lock
+from financial_planner.util.ledger_lock import LedgerBusyError, _prepare_lock_path, acquire_ledger_lock
 
 
 def _server(data_dir: Path) -> tuple[Any, AppRuntime]:
@@ -653,6 +653,57 @@ def test_symlink_lock_rejected_and_posix_mode_is_0600(tmp_path: Path) -> None:
     with pytest.raises(OSError) as exc_info:
         acquire_ledger_lock(db, exclusive=False, busy_message="busy")
     assert exc_info.value.errno == errno.ELOOP
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fcntl semantics; Windows never opens the lock file itself")
+def test_sibling_lock_survives_first_creation_of_the_lock_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing the creating fd must not drop a lock that a sibling thread took on the new file meanwhile."""
+    db = tmp_path / "ledger.db"
+    created, sibling_locked = threading.Event(), threading.Event()
+    real_fchmod = os.fchmod
+
+    def _pause_before_close(fd: int, mode: int) -> None:
+        real_fchmod(fd, mode)
+        created.set()
+        # Returns at once if the sibling can lock the half-created file; times out when it is kept waiting.
+        sibling_locked.wait(timeout=0.5)
+
+    monkeypatch.setattr("financial_planner.util.ledger_lock.os.fchmod", _pause_before_close)
+    held: list[sqlite3.Connection] = []
+
+    def _lock_as_sibling() -> None:
+        held.append(acquire_ledger_lock(db, exclusive=True, busy_message="busy"))
+        sibling_locked.set()
+
+    creator = threading.Thread(target=_prepare_lock_path, args=(tmp_path / "ledger.db.lock",), daemon=True)
+    sibling = threading.Thread(target=_lock_as_sibling, daemon=True)
+    creator.start()
+    assert created.wait(timeout=5.0)
+    sibling.start()
+    creator.join(timeout=5.0)
+    sibling.join(timeout=5.0)
+    assert not creator.is_alive() and not sibling.is_alive()
+    assert len(held) == 1
+
+    # Only another process can see a dropped `fcntl` lock: SQLite still tracks it inside this one.
+    probe = (
+        "import sys, pathlib, financial_planner.util.ledger_lock as l\n"
+        "try:\n"
+        "    l.acquire_ledger_lock(pathlib.Path(sys.argv[1]), exclusive=True, busy_message='busy')\n"
+        "    print('acquired')\n"
+        "except l.LedgerBusyError:\n"
+        "    print('refused')\n"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", probe, str(db)], capture_output=True, text=True, timeout=30, check=False
+        )
+    finally:
+        held[0].close()
+    assert result.stdout.strip() == "refused", result.stderr
+    assert _free(db)
 
 
 def test_extended_busy_and_other_sqlite_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
