@@ -323,6 +323,68 @@ def _infer_portal_from_path(
     return None
 
 
+def _infer_browser_fallback_institution_from_path(
+    local_path: Path,
+    *,
+    allowed_root: Path | None,
+    conn: Any,
+) -> str | None:
+    """Resolve a `browser_fallback` institution ID from parent folder names strictly inside `allowed_root`."""
+    if allowed_root is None:
+        return None
+    root = allowed_root.resolve()
+    for ancestor in (local_path.parent, local_path.parent.parent):
+        resolved_ancestor = ancestor.resolve()
+        if resolved_ancestor == root:
+            break
+        try:
+            resolved_ancestor.relative_to(root)
+        except ValueError:
+            break
+        raw_name = ancestor.name.strip()
+        slug = raw_name.lower()
+        if not slug or slug in {"manual", "gdrive", "imports", "bootstrap"}:
+            continue
+        row = conn.execute(
+            """
+            SELECT id
+            FROM institutions
+            WHERE LOWER(id) = ? AND connector_type = 'browser_fallback'
+            ORDER BY (id = ?) DESC, id ASC
+            LIMIT 1
+            """,
+            (slug, raw_name),
+        ).fetchone()
+        if row is not None:
+            return str(row["id"])
+    return None
+
+
+def _safe_needs_review_portal_id(
+    local_path: Path,
+    *,
+    source: str,
+    resolved_portal_id: Any,
+    allowed_root: Path | None,
+    conn: Any,
+) -> str | None:
+    """Resolve and redact-before-truncate a `portal_id` to preserve on `needs_review` records."""
+    raw_portal_id: str | None = None
+    if isinstance(resolved_portal_id, str) and resolved_portal_id.strip():
+        raw_portal_id = resolved_portal_id.strip()
+    elif source == "browser_download":
+        raw_portal_id = _infer_browser_fallback_institution_from_path(
+            local_path,
+            allowed_root=allowed_root,
+            conn=conn,
+        )
+    if not raw_portal_id:
+        return None
+    scrubbed = redact_secrets(raw_portal_id) or raw_portal_id
+    safe_portal_id = _redact_sensitive_preview(scrubbed)[:80].strip()
+    return safe_portal_id or None
+
+
 def ingest_document_manifest(
     repo: LedgerRepository,
     *,
@@ -440,14 +502,21 @@ def ingest_document_manifest(
                     or bool(reprocess_needs_review)
                 )
                 if existing and existing["status"] == "needs_review" and not is_reparseable_structured:
-                    _append_needs_review(
-                        {
-                            "document_id": existing["id"],
-                            "filename": existing["filename"],
-                            "source_url": existing.get("source_url"),
-                            "raw_preview_text": existing.get("raw_preview_text"),
-                        }
-                    )
+                    existing_item: dict[str, Any] = {
+                        "document_id": existing["id"],
+                        "filename": existing["filename"],
+                        "source_url": existing.get("source_url"),
+                        "raw_preview_text": existing.get("raw_preview_text"),
+                    }
+                    existing_summary_raw = existing.get("extracted_summary_json")
+                    if isinstance(existing_summary_raw, str) and existing_summary_raw.strip():
+                        try:
+                            existing_summary_obj = json.loads(existing_summary_raw)
+                            if isinstance(existing_summary_obj, dict):
+                                existing_item["extracted_summary"] = existing_summary_obj
+                        except ValueError:
+                            pass
+                    _append_needs_review(existing_item)
                     continue
 
                 if existing:
@@ -512,11 +581,25 @@ def ingest_document_manifest(
                             preview = _read_bounded_text_preview(local_path)
                         else:
                             preview = f"[Unmatched statement ({parser_name}); confirm target property or mortgage]"
+                        persisted_summary = dict(summary)
+                        safe_portal_id = _safe_needs_review_portal_id(
+                            local_path,
+                            source=source,
+                            resolved_portal_id=resolved_portal_id,
+                            allowed_root=allowed_root,
+                            conn=conn,
+                        )
+                        summary_inst = persisted_summary.get("institution_id")
+                        has_specific_inst = isinstance(summary_inst, str) and bool(summary_inst.strip()) and summary_inst.strip() != "statement_imports"
+                        existing_portal_val = persisted_summary.get("portal_id")
+                        has_portal_id = isinstance(existing_portal_val, str) and bool(existing_portal_val.strip())
+                        if safe_portal_id and not has_portal_id and not has_specific_inst:
+                            persisted_summary["portal_id"] = safe_portal_id
                         repo.update_ingested_document_status(
                             doc_id,
                             status="needs_review",
                             parser_used=parser_name,
-                            extracted_summary=summary,
+                            extracted_summary=persisted_summary,
                             raw_preview_text=preview,
                             conn=conn,
                         )
@@ -533,7 +616,7 @@ def ingest_document_manifest(
                                 "source_url": source_url,
                                 "parser_used": parser_name,
                                 "parser_hint": effective_hint,
-                                "extracted_summary": summary,
+                                "extracted_summary": persisted_summary,
                                 "raw_preview_text": preview,
                             }
                         )
@@ -603,11 +686,16 @@ def ingest_document_manifest(
                     else:
                         preview = f"[Binary file ({suffix or effective_mime}); manual or dedicated parser required]"
 
-                    needs_review_summary: dict[str, Any] | None = None
-                    if isinstance(resolved_portal_id, str) and resolved_portal_id.strip():
-                        safe_portal_id = _redact_sensitive_preview(resolved_portal_id.strip())[:80].strip()
-                        if safe_portal_id:
-                            needs_review_summary = {"portal_id": safe_portal_id}
+                    safe_portal_id = _safe_needs_review_portal_id(
+                        local_path,
+                        source=source,
+                        resolved_portal_id=resolved_portal_id,
+                        allowed_root=allowed_root,
+                        conn=conn,
+                    )
+                    needs_review_summary: dict[str, Any] | None = (
+                        {"portal_id": safe_portal_id} if safe_portal_id else None
+                    )
                     repo.update_ingested_document_status(
                         doc_id,
                         status="needs_review",
@@ -716,6 +804,86 @@ def _require_active_property(conn: Any, raw_prop_id: Any) -> dict[str, Any]:
     return dict(row)
 
 
+def _extract_doc_portal_id(doc: dict[str, Any]) -> str | None:
+    """Return a preserved `portal_id` or `institution_id` string from a document's summary JSON."""
+    summary_raw = doc.get("extracted_summary_json")
+    if isinstance(summary_raw, str) and summary_raw.strip():
+        try:
+            summary_obj = json.loads(summary_raw)
+            if isinstance(summary_obj, dict):
+                cand = summary_obj.get("portal_id") or summary_obj.get("institution_id")
+                if isinstance(cand, str) and cand.strip():
+                    return cand.strip()
+        except ValueError:
+            return None
+    return None
+
+
+def _refresh_browser_fallback_institutions(
+    repo: LedgerRepository,
+    conn: Any,
+    *,
+    doc: dict[str, Any],
+    account_inst_ids: list[str],
+    payload_inst_id: str | None,
+    doc_portal_id: str | None,
+) -> None:
+    """Mark owning `browser_fallback` institutions fresh on confirmed `browser_download` commits.
+
+    When one or more touched accounts belong directly to `browser_fallback` institutions, refresh
+    those owning institutions only (never an unrelated mismatched `payload_inst_id` / `doc_portal_id`).
+    Otherwise (e.g., accounts housed under `statement_imports`), refresh the first matching
+    `browser_fallback` institution from `(payload_inst_id, doc_portal_id)`.
+    """
+    if doc.get("source_type") != "browser_download":
+        return
+
+    seen_acct_insts: list[str] = []
+    for inst_id in account_inst_ids:
+        if inst_id and inst_id not in seen_acct_insts:
+            seen_acct_insts.append(inst_id)
+
+    owning_bf_ids: list[str] = []
+    for inst_id in seen_acct_insts:
+        bf_row = conn.execute(
+            "SELECT id FROM institutions WHERE id = ? AND connector_type = 'browser_fallback'",
+            (inst_id,),
+        ).fetchone()
+        if bf_row is not None:
+            owning_bf_ids.append(str(bf_row["id"]))
+
+    synced_now = utc_now_iso()
+    if owning_bf_ids:
+        for inst_id in owning_bf_ids:
+            repo.update_institution_sync_state(
+                inst_id,
+                status="ok",
+                synced_at=synced_now,
+                error=None,
+                conn=conn,
+            )
+        return
+
+    fallback_candidates: list[str] = []
+    for cand in (payload_inst_id, doc_portal_id):
+        if cand and cand not in fallback_candidates:
+            fallback_candidates.append(cand)
+    for cand_id in fallback_candidates:
+        bf_row = conn.execute(
+            "SELECT id FROM institutions WHERE id = ? AND connector_type = 'browser_fallback'",
+            (cand_id,),
+        ).fetchone()
+        if bf_row is not None:
+            repo.update_institution_sync_state(
+                str(bf_row["id"]),
+                status="ok",
+                synced_at=synced_now,
+                error=None,
+                conn=conn,
+            )
+            break
+
+
 def commit_reviewed_statement(
     repo: LedgerRepository,
     *,
@@ -732,6 +900,9 @@ def commit_reviewed_statement(
 
     committed_count = 1
     sanitized_summary: dict[str, Any] = {"record_type": record_type, "committed_count": 1}
+    doc_portal_id = _extract_doc_portal_id(doc)
+    raw_payload_inst = payload.get("institution_id")
+    payload_inst_id = raw_payload_inst.strip() if isinstance(raw_payload_inst, str) and raw_payload_inst.strip() else None
 
     with repo.immediate_transaction() as conn:
         if record_type == "property_cashflow":
@@ -1020,23 +1191,6 @@ def commit_reviewed_statement(
             fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
             ccy = _validate_strict_currency(payload.get("currency"), default="USD")
 
-            doc_portal_id: str | None = None
-            summary_raw = doc.get("extracted_summary_json")
-            if isinstance(summary_raw, str) and summary_raw.strip():
-                try:
-                    summary_obj = json.loads(summary_raw)
-                    if isinstance(summary_obj, dict):
-                        cand_doc_inst = summary_obj.get("portal_id") or summary_obj.get("institution_id")
-                        if isinstance(cand_doc_inst, str) and cand_doc_inst.strip():
-                            doc_portal_id = cand_doc_inst.strip()
-                except ValueError:
-                    doc_portal_id = None
-
-            payload_inst_id: str | None = None
-            raw_payload_inst = payload.get("institution_id")
-            if isinstance(raw_payload_inst, str) and raw_payload_inst.strip():
-                payload_inst_id = raw_payload_inst.strip()
-
             acc_row = conn.execute("SELECT id, institution_id FROM accounts WHERE id = ?", (acc_id,)).fetchone()
             if acc_row is None:
                 raw_inst_id = payload_inst_id or doc_portal_id
@@ -1077,26 +1231,6 @@ def commit_reviewed_statement(
             else:
                 acc_inst_id = str(acc_row["institution_id"])
 
-            if doc.get("source_type") == "browser_download":
-                candidate_inst_ids: list[str] = []
-                for cand in (acc_inst_id, payload_inst_id, doc_portal_id):
-                    if cand and cand not in candidate_inst_ids:
-                        candidate_inst_ids.append(cand)
-                synced_now = utc_now_iso()
-                for cand_id in candidate_inst_ids:
-                    bf_row = conn.execute(
-                        "SELECT id FROM institutions WHERE id = ? AND connector_type = 'browser_fallback'",
-                        (cand_id,),
-                    ).fetchone()
-                    if bf_row is not None:
-                        repo.update_institution_sync_state(
-                            cand_id,
-                            status="ok",
-                            synced_at=synced_now,
-                            error=None,
-                            conn=conn,
-                        )
-                        break
             qty = _validate_finite_float(payload.get("quantity"), "quantity")
             if qty is None:
                 raise ValueError("quantity is required.")
@@ -1130,6 +1264,14 @@ def commit_reviewed_statement(
                     "source_document_id": document_id,
                 },
                 conn=conn,
+            )
+            _refresh_browser_fallback_institutions(
+                repo,
+                conn,
+                doc=doc,
+                account_inst_ids=[acc_inst_id],
+                payload_inst_id=payload_inst_id,
+                doc_portal_id=doc_portal_id,
             )
             sanitized_summary = {
                 "record_type": "holding_snapshot",
@@ -1179,6 +1321,7 @@ def commit_reviewed_statement(
                 cp_items = [payload]
             committed_count = 0
             touched_acct_ids: list[str] = []
+            touched_inst_ids: list[str] = []
             cp_dates: list[str] = []
             for cp in cp_items:
                 if not isinstance(cp, dict):
@@ -1187,9 +1330,12 @@ def commit_reviewed_statement(
                 if not isinstance(raw_acc_id, str) or not raw_acc_id.strip() or len(raw_acc_id.strip()) > 80:
                     raise ValueError("balance_checkpoint requires a non-empty 'account_id' (<= 80 chars).")
                 acc_id = raw_acc_id.strip()
-                acc_row = conn.execute("SELECT id, currency FROM accounts WHERE id = ?", (acc_id,)).fetchone()
+                acc_row = conn.execute("SELECT id, currency, institution_id FROM accounts WHERE id = ?", (acc_id,)).fetchone()
                 if acc_row is None:
                     raise ValueError(f"Account '{acc_id}' not found.")
+                acc_inst_id = str(acc_row["institution_id"] or "")
+                if acc_inst_id and acc_inst_id not in touched_inst_ids:
+                    touched_inst_ids.append(acc_inst_id)
                 as_of = _validate_strict_iso_day(cp.get("as_of_date"), "as_of_date")
                 ccy = _validate_strict_currency(cp.get("currency"), default=str(acc_row["currency"] or "USD"))
                 total_val = _validate_finite_float(
@@ -1229,6 +1375,14 @@ def commit_reviewed_statement(
                     touched_acct_ids.append(acc_id)
                 if as_of:
                     cp_dates.append(as_of)
+            _refresh_browser_fallback_institutions(
+                repo,
+                conn,
+                doc=doc,
+                account_inst_ids=touched_inst_ids,
+                payload_inst_id=payload_inst_id,
+                doc_portal_id=doc_portal_id,
+            )
             sanitized_summary = {
                 "record_type": "balance_checkpoint",
                 "account_ids": touched_acct_ids[:25],
