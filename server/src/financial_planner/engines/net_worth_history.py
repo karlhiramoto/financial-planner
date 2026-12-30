@@ -30,7 +30,7 @@ from ..util.numbers import round2 as _round2
 from ._fx import lookup_nearest_fx as _lookup_nearest_fx
 from ._fx import lookup_prior as _lookup_prior
 from .net_worth import compute_net_worth_summary
-from .real_estate import reconstruct_mortgage_balance_history
+from .real_estate import interpolate_geometric_value, reconstruct_mortgage_balance_history
 
 _TRADE_DESC_QTY_RE = re.compile(
     r"^\s*(?:BUY|SELL|PURCHASE|SOLD)\s+([0-9]+(?:\.[0-9]+)?)\s+([A-Z0-9._\-:/]+)\b",
@@ -105,36 +105,6 @@ class _HistoricalFxLookup:
         if ccy not in self._latest:
             self.missing_currencies.add(ccy)
         return self._latest.get(ccy, 1.0)
-
-
-def _interpolate_geometric_value(anchors: list[tuple[str, float]], target_date: str) -> float:
-    """Interpolate property valuation smoothly via constant-CAGR between positive anchors.
-
-    Holds earliest anchor flat before the first anchor and latest anchor flat after the last.
-    """
-    if not anchors:
-        return 0.0
-    if target_date <= anchors[0][0]:
-        return anchors[0][1]
-    if target_date >= anchors[-1][0]:
-        return anchors[-1][1]
-    for i in range(1, len(anchors)):
-        d0, v0 = anchors[i - 1]
-        d1, v1 = anchors[i]
-        if d0 <= target_date <= d1:
-            if d0 == d1:
-                return v1
-            t_dt = date.fromisoformat(target_date)
-            d0_dt = date.fromisoformat(d0)
-            d1_dt = date.fromisoformat(d1)
-            span = (d1_dt - d0_dt).days
-            if span <= 0:
-                return v1
-            frac = (t_dt - d0_dt).days / float(span)
-            if v0 > 0.0 and v1 > 0.0:
-                return v0 * ((v1 / v0) ** frac)
-            return v0 + (v1 - v0) * frac
-    return anchors[-1][1]
 
 
 def _extract_trade_ticker_and_qty(tx: dict[str, Any]) -> tuple[str | None, float | None]:
@@ -873,7 +843,7 @@ def rebuild_net_worth_history(
             if ym < prop_start_ym or (disp_date is not None and dt_s >= disp_date):
                 p_series[dt_s] = None
                 continue
-            val_local = _interpolate_geometric_value(sorted_anchors, dt_s)
+            val_local = interpolate_geometric_value(sorted_anchors, dt_s)
             val_usd = val_local * fx.rate_to_usd(p_ccy, dt_s)
             debt_usd = sum(m_hist.get(ym, 0.0) * fx.rate_to_usd(m_ccy, dt_s) for m_ccy, m_hist in mtg_local_by_month)
             p_series[dt_s] = (round(val_usd - debt_usd, 2), round(debt_usd, 2))

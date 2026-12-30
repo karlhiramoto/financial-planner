@@ -107,6 +107,8 @@ All tests MUST run completely offline (zero live network calls; HTTP and MCP tra
   - Plaid read-only Hosted Link & Update Mode, host pinning, endpoint allowlist, `/accounts/get`, incremental `/transactions/sync` cursor & pending-to-posted lock preservation, and `/investments/holdings/get` zero-double-counting.
 - **`tests/test_real_estate_and_planning.py`**
   - Golden Vector #5 AppFolio/Propertyware PDFs & reserve checksums, non-double-counting OpEx/Escrow/HOA/Debt composition, primary residence exclusion, mortgage amortization, stabilized forward rental projections (`project_stabilized_rental_cashflows`), Accumulation waterfall, and seeded Monte Carlo Retirement Drawdown (6-category yearly schedule, exact-cent row sums, analytical capital gains & income tax gross-up, RMD/payoff/reinvestment tracking, and SWR tiers).
+- **`tests/test_real_estate_annual_history.py`**
+  - Per-year `annual_history` rates and Maint: partial-year annualization matching the property header, `null` rates for partial ledger-only years, year-end value and mortgage balance, the `rates_use_current_value` fallback flag, and `null` repairs for unclassified bank expenses.
 - **`tests/test_connector_config.py`**
   - `main.py`, `backup.py`, `tools/institutions.py`, and `tools/real_estate.py` bind the shared `connector_config` contract objects and `validate_portal_url`, plus `validate_portal_url` acceptance and rejection cases.
 - **`tests/test_demo_harness_contract.py`**

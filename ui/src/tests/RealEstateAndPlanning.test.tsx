@@ -570,6 +570,28 @@ describe('RealEstateTab', () => {
               net_cashflow_usd: 6000,
               cap_rate_pct: 7.38,
               roe_pct: 5.0,
+              rates_use_current_value: false,
+            },
+            {
+              year: 2024,
+              months_observed: 5,
+              gross_rent_usd: 12000,
+              management_fee_usd: 0,
+              repairs_usd: null,
+              taxes_insurance_usd: 0,
+              hoa_usd: 0,
+              utilities_other_usd: 400,
+              operating_expenses_usd: 400,
+              noi_usd: 11600,
+              capex_usd: 0,
+              debt_service_usd: 5000,
+              mortgage_interest_usd: 3250,
+              mortgage_principal_usd: 1750,
+              owner_draw_usd: 0,
+              net_cashflow_usd: 6600,
+              cap_rate_pct: 6.25,
+              roe_pct: null,
+              rates_use_current_value: true,
             },
           ],
           recent_ledger_entries: [
@@ -645,6 +667,14 @@ describe('RealEstateTab', () => {
     expect(annualCells[4]).toHaveTextContent('$1,350');
     expect(annualCells[6]).toHaveTextContent('7.38%');
     expect(annualCells[9]).toHaveTextContent('5.00%');
+    expect(annualCells[6].textContent).toBe('7.38%');
+    // Unclassified repairs render as unknown, and rates based on today's value carry a footnote marker
+    const estimatedCells = within(annualHistoryTable).getAllByRole('row')[2].querySelectorAll('td');
+    expect(estimatedCells[4].textContent).toBe('—');
+    expect(estimatedCells[6].textContent).toBe('6.25%*');
+    expect(estimatedCells[9].textContent).toBe('—');
+    expect(screen.getByText(/Cap Rate & ROE annualized/i)).toBeInTheDocument();
+    expect(screen.getByText(/\* No valuation on record for that year/i)).toBeInTheDocument();
     expect(screen.getByText(/Maint incl\. in OpEx/i)).toBeInTheDocument();
     const monthlyMaintHeaders = screen.getAllByRole('columnheader', { name: 'Maint (USD)' });
     expect(monthlyMaintHeaders).toHaveLength(2);
