@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from datetime import date
+from functools import partial
 from typing import Any
 
 from ..db.repository import LedgerRepository
@@ -352,6 +353,100 @@ def _convert_with_warn(
         seen_warnings.add(warn)
         warnings.append(warn)
     return val
+
+
+def interpolate_geometric_value(anchors: list[tuple[str, float]], target_date: str) -> float:
+    """Interpolate property valuation smoothly via constant-CAGR between positive anchors.
+
+    Holds earliest anchor flat before the first anchor and latest anchor flat after the last.
+    """
+    if not anchors:
+        return 0.0
+    if target_date <= anchors[0][0]:
+        return anchors[0][1]
+    if target_date >= anchors[-1][0]:
+        return anchors[-1][1]
+    for i in range(1, len(anchors)):
+        d0, v0 = anchors[i - 1]
+        d1, v1 = anchors[i]
+        if d0 <= target_date <= d1:
+            if d0 == d1:
+                return v1
+            t_dt = date.fromisoformat(target_date)
+            d0_dt = date.fromisoformat(d0)
+            d1_dt = date.fromisoformat(d1)
+            span = (d1_dt - d0_dt).days
+            if span <= 0:
+                return v1
+            frac = (t_dt - d0_dt).days / float(span)
+            if v0 > 0.0 and v1 > 0.0:
+                return v0 * ((v1 / v0) ** frac)
+            return v0 + (v1 - v0) * frac
+    return anchors[-1][1]
+
+
+def _historical_value_and_equity_usd(
+    repo: LedgerRepository,
+    prop: dict[str, Any],
+    *,
+    years: list[int],
+    valuations: list[dict[str, Any]],
+    ledger_entries: list[dict[str, Any]],
+    first_observed_month: str | None,
+    today: date,
+    warnings: list[str],
+    seen_warnings: set[str],
+) -> dict[int, tuple[float, float]]:
+    """Return `{year: (value_usd, equity_usd)}` at 31 December for past `years` with a known value.
+
+    Uses the same valuation anchors and mortgage reconstruction as historical Net Worth, but converts
+    at the latest FX rate because `annual_history` cash flows do too (so FX cancels out of the rates).
+    Years ending before the first valuation anchor are omitted.
+    """
+    prop_ccy = str(prop.get("currency") or "USD").upper()
+
+    def _usd(amount: float, currency: Any) -> float:
+        return _convert_with_warn(repo, amount, str(currency or prop_ccy).upper(), warnings, seen_warnings)
+
+    acquired = str(prop.get("acquired_date") or "").strip()[:10] or None
+    anchors: dict[str, float] = {}
+    if acquired and float(prop.get("purchase_price_local") or 0.0) > 0.0:
+        anchors[acquired] = _usd(float(prop["purchase_price_local"]), prop_ccy)
+    for pv in valuations:
+        anchors[str(pv["as_of_date"])[:10]] = _usd(float(pv["value_local"]), pv.get("currency"))
+    if float(prop.get("estimated_value") or 0.0) > 0.0:
+        valued_on = str(prop.get("valuation_as_of") or today.isoformat())[:10]
+        anchors[valued_on] = _usd(float(prop["estimated_value"]), prop_ccy)
+    sorted_anchors = sorted(anchors.items())
+    known_years = [yr for yr in years if yr < today.year and sorted_anchors and sorted_anchors[0][0] <= f"{yr:04d}-12-31"]
+    if not known_years:
+        return {}
+
+    # The trailing current month anchors a balance that has no `balance_as_of` date
+    months = [*(f"{yr:04d}-12" for yr in sorted(known_years)), today.strftime("%Y-%m")]
+    mortgages = list(prop.get("mortgages") or [])
+    is_sole = len(mortgages) == 1
+    debt_by_month = dict.fromkeys(months, 0.0)
+    for m in mortgages:
+        balances, _, _ = reconstruct_mortgage_balance_history(
+            m,
+            [
+                e
+                for e in ledger_entries
+                if str(e.get("mortgage_id") or "") == str(m["id"]) or (is_sole and not e.get("mortgage_id"))
+            ],
+            months=months,
+            property_start_month=acquired[:7] if acquired else first_observed_month,
+            is_sole_mortgage=is_sole,
+        )
+        for ym in months:
+            debt_by_month[ym] += _usd(balances.get(ym, 0.0), m.get("currency"))
+
+    out: dict[int, tuple[float, float]] = {}
+    for yr in known_years:
+        value_usd = interpolate_geometric_value(sorted_anchors, f"{yr:04d}-12-31")
+        out[yr] = (value_usd, value_usd - debt_by_month[f"{yr:04d}-12"])
+    return out
 
 
 def _filter_months_for_period(months: list[str], period: str, today: date) -> list[str]:
@@ -721,6 +816,7 @@ def _compose_rental_metrics(
             extra += config_ann_ins_usd * scale
         return extra
 
+    repairs_itemized = True
     if cf_rows_by_month:
         months_observed = len(cf_rows_by_month)
         ann_factor = (12.0 / months_observed) if annualize else 1.0
@@ -961,6 +1057,8 @@ def _compose_rental_metrics(
                     sum_exp_usd += abs_amt
 
         cashflow_basis = "bank_transactions"
+        # Unmatched bank expenses land in Utilities/Other, so without a `repair` entry repairs are unknown, not $0
+        repairs_itemized = led_direct_repairs > 0.01 or sum_exp_usd <= 0.01
         ann_gross_usd = sum_rent_usd * ann_factor + led_rent_credit * lump_factor
         ann_vac_usd = 0.0
         ann_mgmt_usd = 0.0
@@ -1123,6 +1221,7 @@ def _compose_rental_metrics(
         "vacancy_loss_usd": ann_vac_usd,
         "management_fee_usd": ann_mgmt_usd,
         "repairs_usd": ann_repairs_usd,
+        "repairs_itemized": repairs_itemized,
         "taxes_insurance_usd": ann_tax_ins_usd,
         "hoa_usd": ann_hoa_usd,
         "utilities_other_usd": ann_util_usd,
@@ -1183,6 +1282,7 @@ def get_real_estate_summary(
         cf_rows = repo.list_property_cashflows_with_documents(conn=conn)
         ledger_rows = repo.list_property_ledger_entries(conn=conn)
         bank_prop_rows = repo.list_property_bank_transactions(conn=conn)
+        valuation_rows = repo.list_property_valuations(conn=conn)
 
     cfs_by_prop: dict[str, list[dict[str, Any]]] = {}
     all_years_set: set[int] = set()
@@ -1196,6 +1296,10 @@ def get_real_estate_summary(
     bank_txs_by_prop: dict[str, list[dict[str, Any]]] = {}
     for row in bank_prop_rows:
         bank_txs_by_prop.setdefault(str(row["property_id"]), []).append(row)
+
+    valuations_by_prop: dict[str, list[dict[str, Any]]] = {}
+    for row in valuation_rows:
+        valuations_by_prop.setdefault(str(row["property_id"]), []).append(row)
 
     # Build enriched portal list showing 1-to-many linked properties and mortgages
     portal_linked_props: dict[str, list[dict[str, str]]] = {pid: [] for pid in portal_by_id}
@@ -1507,6 +1611,7 @@ def get_real_estate_summary(
                     "month": mo,
                     "source": str(cf.get("source") or "manual"),
                     "gross_rent": round(gross_u, 2),
+                    "repairs": round(rep_u, 2),
                     "noi": round(gross_u - opex_u, 2),
                     "net_cashflow": round(gross_u - opex_u - capex_u - debt_u, 2),
                     "owner_draw": round(draw_u, 2),
@@ -1555,6 +1660,17 @@ def get_real_estate_summary(
             reverse=True,
         )
         all_years_set.update(prop_years)
+        historical_value_equity = _historical_value_and_equity_usd(
+            repo,
+            prop,
+            years=prop_years,
+            valuations=valuations_by_prop.get(pid, []),
+            ledger_entries=prop_ledger_all,
+            first_observed_month=all_prop_months[-1] if all_prop_months else None,
+            today=today,
+            warnings=warnings,
+            seen_warnings=seen_warnings,
+        )
         annual_history: list[dict[str, Any]] = []
         for yr in prop_years:
             yr_str = f"{yr:04d}-"
@@ -1563,7 +1679,8 @@ def get_real_estate_summary(
             yr_bank = [t for t in prop_bank_all if str(t.get("booking_date") or "").startswith(yr_str)]
             if not yr_cfs and not yr_led and not yr_bank:
                 continue
-            yr_m = _compose_rental_metrics(
+            compose_year = partial(
+                _compose_rental_metrics,
                 repo,
                 prop,
                 cf_rows_by_month=yr_cfs,
@@ -1576,20 +1693,26 @@ def get_real_estate_summary(
                 escrow_covers_tax=escrow_covers_tax,
                 escrow_covers_insurance=escrow_covers_insurance,
                 sole_mortgage_id=sole_mtg_id,
-                annualize=False,
                 warnings=warnings,
                 seen_warnings=seen_warnings,
                 emit_warnings=False,
             )
-            yr_cap = (yr_m["noi_usd"] / est_val_usd * 100.0) if est_val_usd > 0.0 else None
-            yr_roe = (yr_m["net_cashflow_usd"] / equity_usd * 100.0) if equity_usd > 0.0 else None
+            yr_m = compose_year(annualize=False)
+            # Dollar columns stay exact actuals; only the two rates are annualized for a partial year. A partial
+            # ledger-only year has no observed income to annualize (that path would fall back to target rent).
+            rate_m: dict[str, Any] | None = yr_m
+            if yr_m["months_observed"] < 12:
+                rate_m = None if yr_m["cashflow_basis"] == "observed_ledger" else compose_year(annualize=True)
+            yr_value_usd, yr_equity_usd = historical_value_equity.get(yr, (est_val_usd, equity_usd))
+            yr_cap = (rate_m["noi_usd"] / yr_value_usd * 100.0) if rate_m and yr_value_usd > 0.0 else None
+            yr_roe = (rate_m["net_cashflow_usd"] / yr_equity_usd * 100.0) if rate_m and yr_equity_usd > 0.0 else None
             annual_history.append(
                 {
                     "year": yr,
                     "months_observed": int(yr_m["months_observed"]),
                     "gross_rent_usd": round(yr_m["gross_rent_usd"], 2),
                     "management_fee_usd": round(yr_m["management_fee_usd"], 2),
-                    "repairs_usd": round(yr_m["repairs_usd"], 2),
+                    "repairs_usd": round(yr_m["repairs_usd"], 2) if yr_m["repairs_itemized"] else None,
                     "taxes_insurance_usd": round(yr_m["taxes_insurance_usd"], 2),
                     "hoa_usd": round(yr_m["hoa_usd"], 2),
                     "utilities_other_usd": round(yr_m["utilities_other_usd"], 2),
@@ -1603,6 +1726,7 @@ def get_real_estate_summary(
                     "net_cashflow_usd": round(yr_m["net_cashflow_usd"], 2),
                     "cap_rate_pct": round(yr_cap, 2) if yr_cap is not None else None,
                     "roe_pct": round(yr_roe, 2) if yr_roe is not None else None,
+                    "rates_use_current_value": yr < today.year and yr not in historical_value_equity,
                 }
             )
             p_yr = portfolio_annual_agg.setdefault(

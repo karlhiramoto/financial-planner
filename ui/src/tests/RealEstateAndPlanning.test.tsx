@@ -111,12 +111,25 @@ const SAMPLE_REAL_ESTATE: RealEstateSummaryReport = {
           month: '2026-10',
           source: 'appfolio_pdf',
           gross_rent: 2400,
+          repairs: 250,
           noi: 1600,
           net_cashflow: 500,
           checksum_verified: true,
           source_document_id: 91,
           filename: '2026-10_Austin_AppFolio.pdf',
           source_url: 'https://drive.google.com/file/d/DEMO_APPFOLIO/view',
+        },
+        {
+          month: '2026-08',
+          source: 'appfolio_pdf',
+          gross_rent: 2400,
+          repairs: 0,
+          noi: 1850,
+          net_cashflow: 750,
+          checksum_verified: null,
+          source_document_id: 90,
+          filename: '2026-08_Austin_AppFolio.pdf',
+          source_url: null,
         },
       ],
     },
@@ -543,9 +556,9 @@ describe('RealEstateTab', () => {
               months_observed: 12,
               gross_rent_usd: 28800,
               management_fee_usd: 2880,
-              repairs_usd: 1200,
+              repairs_usd: 1350,
               taxes_insurance_usd: 4320,
-              hoa_usd: 1200,
+              hoa_usd: 1050,
               utilities_other_usd: 0,
               operating_expenses_usd: 9600,
               noi_usd: 19200,
@@ -557,6 +570,28 @@ describe('RealEstateTab', () => {
               net_cashflow_usd: 6000,
               cap_rate_pct: 7.38,
               roe_pct: 5.0,
+              rates_use_current_value: false,
+            },
+            {
+              year: 2024,
+              months_observed: 5,
+              gross_rent_usd: 12000,
+              management_fee_usd: 0,
+              repairs_usd: null,
+              taxes_insurance_usd: 0,
+              hoa_usd: 0,
+              utilities_other_usd: 400,
+              operating_expenses_usd: 400,
+              noi_usd: 11600,
+              capex_usd: 0,
+              debt_service_usd: 5000,
+              mortgage_interest_usd: 3250,
+              mortgage_principal_usd: 1750,
+              owner_draw_usd: 0,
+              net_cashflow_usd: 6600,
+              cap_rate_pct: 6.25,
+              roe_pct: null,
+              rates_use_current_value: true,
             },
           ],
           recent_ledger_entries: [
@@ -621,7 +656,36 @@ describe('RealEstateTab', () => {
     expect(screen.getByText('2 properties')).toBeInTheDocument();
     expect(screen.getByText(/Observed Escrow/i)).toBeInTheDocument();
     expect(screen.getByText(/Bank Cross-Check OK/i)).toBeInTheDocument();
-    expect(screen.getByText(/Annual History \(Schedule E Summary\)/i)).toBeInTheDocument();
+    const annualHistoryHeading = screen.getByText(/Annual History \(Schedule E Summary\)/i);
+    expect(annualHistoryHeading).toBeInTheDocument();
+    const annualHistoryTable = annualHistoryHeading.closest('.fp-table-wrap')!.querySelector('table')!;
+    const annualHeaders = within(annualHistoryTable).getAllByRole('columnheader').map((th) => th.textContent);
+    expect(annualHeaders).toEqual(['Year', 'Mo', 'Rent', 'OpEx', 'Maint', 'NOI', 'Cap Rate', 'Mtg Int', 'Net CF', 'ROE']);
+    const annualCells = within(annualHistoryTable)
+      .getAllByRole('row')[1]
+      .querySelectorAll('td');
+    expect(annualCells[4]).toHaveTextContent('$1,350');
+    expect(annualCells[6]).toHaveTextContent('7.38%');
+    expect(annualCells[9]).toHaveTextContent('5.00%');
+    expect(annualCells[6].textContent).toBe('7.38%');
+    // Unclassified repairs render as unknown, and rates based on today's value carry a footnote marker
+    const estimatedCells = within(annualHistoryTable).getAllByRole('row')[2].querySelectorAll('td');
+    expect(estimatedCells[4].textContent).toBe('—');
+    expect(estimatedCells[6].textContent).toBe('6.25%*');
+    expect(estimatedCells[9].textContent).toBe('—');
+    expect(screen.getByText(/Cap Rate & ROE annualized/i)).toBeInTheDocument();
+    expect(screen.getByText(/\* No valuation on record for that year/i)).toBeInTheDocument();
+    expect(screen.getByText(/Maint incl\. in OpEx/i)).toBeInTheDocument();
+    const monthlyMaintHeaders = screen.getAllByRole('columnheader', { name: 'Maint (USD)' });
+    expect(monthlyMaintHeaders).toHaveLength(2);
+    const managedMonthlyTable = monthlyMaintHeaders[0].closest('table')!;
+    const managedHeaders = within(managedMonthlyTable).getAllByRole('columnheader').map((th) => th.textContent);
+    expect(managedHeaders).toEqual(['Month', 'Rent (USD)', 'Maint (USD)', 'NOI (USD)', 'Net CF (USD)', 'Checksum / Source']);
+    const managedRows = within(managedMonthlyTable).getAllByRole('row');
+    expect(managedRows[1].querySelectorAll('td')[2]).toHaveTextContent('$250');
+    expect(managedRows[2].querySelectorAll('td')[2]).toHaveTextContent('$0');
+    const selfMonthlyTable = monthlyMaintHeaders[1].closest('table')!;
+    expect(within(selfMonthlyTable).getAllByRole('row')[1].querySelectorAll('td')[2]).toHaveTextContent('—');
     expect(screen.getByText(/Mortgage, HOA & Direct Payment Ledger/i)).toBeInTheDocument();
 
     // 2. Period switcher invokes onChangePeriod('2025')

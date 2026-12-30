@@ -51,6 +51,7 @@ import type {
   MortgageSummary,
   PortalFormState,
   PrimaryResidenceItem,
+  PropertyAnnualHistoryRow,
   PropertyFormState,
   PropertyPortalItem,
   RealEstateSummaryReport,
@@ -87,6 +88,10 @@ export type {
   RealEstateTabProps,
   RentalPropertyItem,
 } from './realEstate/types';
+
+/** Annual History rate, marked `*` when it is based on today's value because that year has no valuation. */
+const fmtYearRate = (rate: number | null, yr: PropertyAnnualHistoryRow): string =>
+  `${fmtPct(rate, 2)}${rate !== null && yr.rates_use_current_value ? '*' : ''}`;
 
 export const RealEstateTab: React.FC<RealEstateTabProps> = ({
   realEstate,
@@ -2773,7 +2778,8 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                   {annualHist.length > 0 && (
                     <div className="fp-table-wrap">
                       <div className="fp-kpi-sub" style={{ marginBottom: 4 }}>
-                        <strong>Annual History (Schedule E Summary)</strong>
+                        <strong>Annual History (Schedule E Summary)</strong>{' '}
+                        <span className="fp-muted">(Maint incl. in OpEx; Cap Rate & ROE annualized)</span>
                       </div>
                       <table className="fp-table">
                         <thead>
@@ -2782,9 +2788,17 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                             <th className="num">Mo</th>
                             <th className="num">Rent</th>
                             <th className="num">OpEx</th>
+                            <th
+                              className="num"
+                              title="Repairs & maintenance (included in OpEx); — when bank-tagged expenses are not itemized"
+                            >
+                              Maint
+                            </th>
                             <th className="num">NOI</th>
+                            <th className="num">Cap Rate</th>
                             <th className="num">Mtg Int</th>
                             <th className="num">Net CF</th>
+                            <th className="num">ROE</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2794,13 +2808,23 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                               <td className="num">{yr.months_observed}</td>
                               <td className="num">{formatMoney(yr.gross_rent_usd, currency, fx)}</td>
                               <td className="num">{formatMoney(yr.operating_expenses_usd, currency, fx)}</td>
+                              <td className="num">
+                                {yr.repairs_usd === null ? '—' : formatMoney(yr.repairs_usd, currency, fx)}
+                              </td>
                               <td className="num">{formatMoney(yr.noi_usd, currency, fx)}</td>
+                              <td className="num">{fmtYearRate(yr.cap_rate_pct, yr)}</td>
                               <td className="num">{formatMoney(yr.mortgage_interest_usd, currency, fx)}</td>
                               <td className="num">{formatMoney(yr.net_cashflow_usd, currency, fx)}</td>
+                              <td className="num">{fmtYearRate(yr.roe_pct, yr)}</td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
+                      {annualHist.some((yr) => yr.rates_use_current_value) && (
+                        <div className="fp-kpi-sub">
+                          * No valuation on record for that year; uses today&apos;s value and equity.
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2811,6 +2835,7 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                           <tr>
                             <th>Month</th>
                             <th className="num">Rent ({currency})</th>
+                            <th className="num">Maint ({currency})</th>
                             <th className="num">NOI ({currency})</th>
                             <th className="num">Net CF ({currency})</th>
                             <th>Checksum / Source</th>
@@ -2821,6 +2846,11 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                             <tr key={`${rental.id}-${stmt.month}-${stmt.source_document_id ?? idx}`}>
                               <td className="fp-muted">{stmt.month}</td>
                               <td className="num">{formatMoney(stmt.gross_rent, currency, fx)}</td>
+                              <td className="num">
+                                {typeof stmt.repairs === 'number' && Number.isFinite(stmt.repairs)
+                                  ? formatMoney(stmt.repairs, currency, fx)
+                                  : '—'}
+                              </td>
                               <td className="num">{formatMoney(stmt.noi, currency, fx)}</td>
                               <td className="num">{formatMoney(stmt.net_cashflow, currency, fx)}</td>
                               <td className="fp-cell-wrap">

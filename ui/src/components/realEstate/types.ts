@@ -50,6 +50,7 @@ export interface PropertyStatementRef {
   month: string;
   source: string;
   gross_rent: number;
+  repairs?: number | null;
   noi: number;
   net_cashflow: number;
   owner_draw?: number;
@@ -103,7 +104,8 @@ export interface PropertyAnnualHistoryRow {
   months_observed: number;
   gross_rent_usd: number;
   management_fee_usd: number;
-  repairs_usd: number;
+  /** `null` when bank-tagged expenses are not itemized, so repairs are unknown. */
+  repairs_usd: number | null;
   taxes_insurance_usd: number;
   hoa_usd: number;
   utilities_other_usd: number;
@@ -117,6 +119,8 @@ export interface PropertyAnnualHistoryRow {
   net_cashflow_usd: number;
   cap_rate_pct: number | null;
   roe_pct: number | null;
+  /** Past year without a valuation on record: rates use today's value and equity. */
+  rates_use_current_value?: boolean;
 }
 
 export interface PortfolioAnnualHistoryRow {
