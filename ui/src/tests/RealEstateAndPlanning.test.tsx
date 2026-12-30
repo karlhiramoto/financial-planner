@@ -621,7 +621,13 @@ describe('RealEstateTab', () => {
     expect(screen.getByText('2 properties')).toBeInTheDocument();
     expect(screen.getByText(/Observed Escrow/i)).toBeInTheDocument();
     expect(screen.getByText(/Bank Cross-Check OK/i)).toBeInTheDocument();
-    expect(screen.getByText(/Annual History \(Schedule E Summary\)/i)).toBeInTheDocument();
+    const annualHistoryHeading = screen.getByText(/Annual History \(Schedule E Summary\)/i);
+    expect(annualHistoryHeading).toBeInTheDocument();
+    const annualHistoryTable = annualHistoryHeading.closest('.fp-table-wrap')!.querySelector('table')!;
+    expect(within(annualHistoryTable).getByRole('columnheader', { name: 'Cap Rate' })).toBeInTheDocument();
+    expect(within(annualHistoryTable).getByRole('columnheader', { name: 'ROE' })).toBeInTheDocument();
+    expect(within(annualHistoryTable).getByText('7.38%')).toBeInTheDocument();
+    expect(within(annualHistoryTable).getByText('5.00%')).toBeInTheDocument();
     expect(screen.getByText(/Mortgage, HOA & Direct Payment Ledger/i)).toBeInTheDocument();
 
     // 2. Period switcher invokes onChangePeriod('2025')

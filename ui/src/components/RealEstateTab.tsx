@@ -2783,8 +2783,10 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                             <th className="num">Rent</th>
                             <th className="num">OpEx</th>
                             <th className="num">NOI</th>
+                            <th className="num">Cap Rate</th>
                             <th className="num">Mtg Int</th>
                             <th className="num">Net CF</th>
+                            <th className="num">ROE</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2795,8 +2797,10 @@ export const RealEstateTab: React.FC<RealEstateTabProps> = ({
                               <td className="num">{formatMoney(yr.gross_rent_usd, currency, fx)}</td>
                               <td className="num">{formatMoney(yr.operating_expenses_usd, currency, fx)}</td>
                               <td className="num">{formatMoney(yr.noi_usd, currency, fx)}</td>
+                              <td className="num">{fmtPct(yr.cap_rate_pct, 2)}</td>
                               <td className="num">{formatMoney(yr.mortgage_interest_usd, currency, fx)}</td>
                               <td className="num">{formatMoney(yr.net_cashflow_usd, currency, fx)}</td>
+                              <td className="num">{fmtPct(yr.roe_pct, 2)}</td>
                             </tr>
                           ))}
                         </tbody>
