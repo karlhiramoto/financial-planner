@@ -553,6 +553,7 @@ def test_real_estate_summary_excludes_primary_residence_from_rental_noi(tmp_path
     assert us_rental["annual_net_cashflow_usd"] == pytest.approx((1383.0 - 1080.0) * 12.0)
     assert us_rental["cap_rate_pct"] == pytest.approx(16596.0 / 285000.0 * 100.0, abs=0.05)
     assert us_rental["dscr"] == pytest.approx(1383.0 / 1080.0, abs=0.02)
+    assert us_rental["recent_statements"][0]["repairs"] == pytest.approx(120.0)
     assert us_rental["recent_statements"][0]["checksum_verified"] is True
     assert us_rental["recent_statements"][0]["source_url"] == "https://drive.google.com/file/d/DEMO_DRIVE_FILE_001/view"
 

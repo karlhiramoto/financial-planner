@@ -50,6 +50,7 @@ export interface PropertyStatementRef {
   month: string;
   source: string;
   gross_rent: number;
+  repairs?: number | null;
   noi: number;
   net_cashflow: number;
   owner_draw?: number;

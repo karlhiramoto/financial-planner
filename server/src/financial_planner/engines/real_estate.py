@@ -1507,6 +1507,7 @@ def get_real_estate_summary(
                     "month": mo,
                     "source": str(cf.get("source") or "manual"),
                     "gross_rent": round(gross_u, 2),
+                    "repairs": round(rep_u, 2),
                     "noi": round(gross_u - opex_u, 2),
                     "net_cashflow": round(gross_u - opex_u - capex_u - debt_u, 2),
                     "owner_draw": round(draw_u, 2),
