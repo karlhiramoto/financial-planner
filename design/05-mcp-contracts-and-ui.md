@@ -127,7 +127,7 @@
 - **Arguments:** `document_id: int`, `record_type: Literal["property_cashflow","mortgage_update","property_ledger_entry","holding_snapshot","tax_document_summary","balance_checkpoint"]`, `payload: dict`
 - **Output (`structuredContent`):**
   - Commits user-verified structured fields (single or batch `cashflows`/`entries`/`checkpoints` arrays, plus optional `payment_entry` on `mortgage_update`) extracted from a `needs_review` document and marks it `parsed`.
-  - `holding_snapshot` also supports optional account auto-creation (`institution_id`, `account_name`, `account_type`, `tax_bucket`) when `account_id` does not yet exist, marks `browser_fallback` institutions fresh on `browser_download` commits, and supports omitted/zero price with automatic `market_data_global` / last-known-price resolution before `net_worth_snapshots` recomputation.
+  - `holding_snapshot` also supports optional account auto-creation (`institution_id`, `account_name`, `account_type`, `tax_bucket`) when `account_id` does not yet exist, marks the first matching `browser_fallback` institution fresh on `browser_download` commits (checking the account's `institution_id`, then optional payload `institution_id`, then any `portal_id`/`institution_id` preserved in `extracted_summary_json` so accounts housed under `statement_imports` still refresh their portal without marking unrelated institutions fresh), and supports omitted/zero price with automatic `market_data_global` / last-known-price resolution before `net_worth_snapshots` recomputation.
   - Triggers fast offline `maybe_refresh_reconstructed_history()` when reconstructed snapshots exist.
 
 #### `record_account_balance_checkpoints`

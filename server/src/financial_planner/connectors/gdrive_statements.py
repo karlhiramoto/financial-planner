@@ -603,21 +603,28 @@ def ingest_document_manifest(
                     else:
                         preview = f"[Binary file ({suffix or effective_mime}); manual or dedicated parser required]"
 
+                    needs_review_summary: dict[str, Any] | None = None
+                    if isinstance(resolved_portal_id, str) and resolved_portal_id.strip():
+                        safe_portal_id = _redact_sensitive_preview(resolved_portal_id.strip())[:80].strip()
+                        if safe_portal_id:
+                            needs_review_summary = {"portal_id": safe_portal_id}
                     repo.update_ingested_document_status(
                         doc_id,
                         status="needs_review",
+                        extracted_summary=needs_review_summary,
                         raw_preview_text=preview,
                         conn=conn,
                     )
-                    _append_needs_review(
-                        {
-                            "document_id": doc_id,
-                            "filename": filename,
-                            "source_url": source_url,
-                            "parser_hint": effective_hint,
-                            "raw_preview_text": preview,
-                        }
-                    )
+                    needs_review_item: dict[str, Any] = {
+                        "document_id": doc_id,
+                        "filename": filename,
+                        "source_url": source_url,
+                        "parser_hint": effective_hint,
+                        "raw_preview_text": preview,
+                    }
+                    if needs_review_summary is not None:
+                        needs_review_item["extracted_summary"] = needs_review_summary
+                    _append_needs_review(needs_review_item)
         except Exception as exc:  # noqa: BLE001
             errors.append({"filename": filename, "error": _sanitize_ingestion_error(exc)})
 
@@ -1013,21 +1020,29 @@ def commit_reviewed_statement(
             fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
             ccy = _validate_strict_currency(payload.get("currency"), default="USD")
 
+            doc_portal_id: str | None = None
+            summary_raw = doc.get("extracted_summary_json")
+            if isinstance(summary_raw, str) and summary_raw.strip():
+                try:
+                    summary_obj = json.loads(summary_raw)
+                    if isinstance(summary_obj, dict):
+                        cand_doc_inst = summary_obj.get("portal_id") or summary_obj.get("institution_id")
+                        if isinstance(cand_doc_inst, str) and cand_doc_inst.strip():
+                            doc_portal_id = cand_doc_inst.strip()
+                except ValueError:
+                    doc_portal_id = None
+
+            payload_inst_id: str | None = None
+            raw_payload_inst = payload.get("institution_id")
+            if isinstance(raw_payload_inst, str) and raw_payload_inst.strip():
+                payload_inst_id = raw_payload_inst.strip()
+
             acc_row = conn.execute("SELECT id, institution_id FROM accounts WHERE id = ?", (acc_id,)).fetchone()
             if acc_row is None:
-                raw_inst_id = payload.get("institution_id")
-                if not (isinstance(raw_inst_id, str) and raw_inst_id.strip()):
-                    summary_raw = doc.get("extracted_summary_json")
-                    if isinstance(summary_raw, str) and summary_raw.strip():
-                        try:
-                            summary_obj = json.loads(summary_raw)
-                            if isinstance(summary_obj, dict):
-                                raw_inst_id = summary_obj.get("portal_id") or summary_obj.get("institution_id")
-                        except ValueError:
-                            raw_inst_id = None
-                if not isinstance(raw_inst_id, str) or not raw_inst_id.strip():
+                raw_inst_id = payload_inst_id or doc_portal_id
+                if not raw_inst_id:
                     raise ValueError(f"Account '{acc_id}' not found.")
-                inst_id = raw_inst_id.strip()
+                inst_id = raw_inst_id
                 inst_row = conn.execute("SELECT id, connector_type FROM institutions WHERE id = ?", (inst_id,)).fetchone()
                 if inst_row is None:
                     raise ValueError(f"Institution '{inst_id}' not found.")
@@ -1062,19 +1077,26 @@ def commit_reviewed_statement(
             else:
                 acc_inst_id = str(acc_row["institution_id"])
 
-            if doc.get("source_type") == "browser_download" and acc_inst_id:
-                bf_row = conn.execute(
-                    "SELECT id FROM institutions WHERE id = ? AND connector_type = 'browser_fallback'",
-                    (acc_inst_id,),
-                ).fetchone()
-                if bf_row is not None:
-                    repo.update_institution_sync_state(
-                        acc_inst_id,
-                        status="ok",
-                        synced_at=utc_now_iso(),
-                        error=None,
-                        conn=conn,
-                    )
+            if doc.get("source_type") == "browser_download":
+                candidate_inst_ids: list[str] = []
+                for cand in (acc_inst_id, payload_inst_id, doc_portal_id):
+                    if cand and cand not in candidate_inst_ids:
+                        candidate_inst_ids.append(cand)
+                synced_now = utc_now_iso()
+                for cand_id in candidate_inst_ids:
+                    bf_row = conn.execute(
+                        "SELECT id FROM institutions WHERE id = ? AND connector_type = 'browser_fallback'",
+                        (cand_id,),
+                    ).fetchone()
+                    if bf_row is not None:
+                        repo.update_institution_sync_state(
+                            cand_id,
+                            status="ok",
+                            synced_at=synced_now,
+                            error=None,
+                            conn=conn,
+                        )
+                        break
             qty = _validate_finite_float(payload.get("quantity"), "quantity")
             if qty is None:
                 raise ValueError("quantity is required.")

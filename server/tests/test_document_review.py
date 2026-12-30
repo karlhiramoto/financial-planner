@@ -381,3 +381,308 @@ def test_list_ingested_documents_by_ids_and_redact_before_truncate(tmp_path: Pat
 
     with pytest.raises(Exception, match="non-empty"):
         _call(mcp, "list_ingested_documents", {"status": "all", "document_ids": []})
+
+
+def test_reviewed_holding_snapshot_refreshes_browser_fallback_portal_freshness(tmp_path: Path) -> None:
+    """Preserved portal_id and explicit institution_id refresh browser_fallback freshness on commit."""
+    mcp, runtime, _ = _seed_documents(tmp_path)
+    repo = runtime.repo
+
+    repo.upsert_institution(
+        {
+            "id": "synthetic_portal",
+            "name": "Synthetic Portal",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "enabled": True,
+            "last_synced_at": None,
+            "last_sync_status": None,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "synthetic_payload_portal",
+            "name": "Synthetic Payload Portal",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "enabled": True,
+            "last_synced_at": None,
+            "last_sync_status": None,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "statement_imports",
+            "name": "Statement Imports",
+            "connector_type": "gdrive_folder",
+            "country_group": "GLOBAL",
+            "require_vpn_match": False,
+            "enabled": True,
+            "last_synced_at": None,
+            "last_sync_status": None,
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "synthetic_imported_acct",
+            "institution_id": "statement_imports",
+            "name": "Synthetic Imported Account",
+            "account_type": "taxable_brokerage",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 1000.0,
+            "balance_as_of": "2026-12-01",
+            "active": True,
+        }
+    )
+
+    # 1. Unmatched browser_download CSV preserves portal_id on needs_review without marking fresh yet.
+    manual_dir = runtime.imports_dir / "manual" / "synthetic_portal"
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = manual_dir / "synthetic_unknown.csv"
+    csv_path.write_text("col_a,col_b\nfoo,bar\n", encoding="utf-8")
+
+    ingested = _call(
+        mcp,
+        "ingest_documents",
+        {
+            "source": "browser_download",
+            "folder_path": str(manual_dir),
+            "portal_id": "synthetic_portal",
+        },
+    )
+    assert ingested["needs_review_count"] == 1
+    assert ingested["needs_review"][0]["extracted_summary"] == {"portal_id": "synthetic_portal"}
+    doc_id = int(ingested["needs_review"][0]["document_id"])
+    doc_row = repo.get_ingested_document(doc_id)
+    assert doc_row is not None
+    assert doc_row["status"] == "needs_review"
+    assert '"portal_id": "synthetic_portal"' in (doc_row["extracted_summary_json"] or "")
+    inst_before = next(i for i in repo.list_institutions() if i["id"] == "synthetic_portal")
+    assert inst_before["last_synced_at"] is None
+
+    # 2. Committing holding_snapshot on an existing statement_imports account refreshes
+    #    the preserved browser_fallback portal, while leaving statement_imports untouched.
+    _call(
+        mcp,
+        "record_parsed_statement",
+        {
+            "document_id": doc_id,
+            "record_type": "holding_snapshot",
+            "payload": {
+                "account_id": "synthetic_imported_acct",
+                "ticker": "SYNTH-001",
+                "as_of_date": "2026-12-30",
+                "currency": "USD",
+                "quantity": 1,
+                "market_price_local": 1250.0,
+                "market_value_local": 1250.0,
+            },
+        },
+    )
+    insts = {i["id"]: i for i in repo.list_institutions()}
+    assert insts["synthetic_portal"]["last_sync_status"] == "ok"
+    assert insts["synthetic_portal"]["last_synced_at"] is not None
+    assert insts["statement_imports"]["last_synced_at"] is None
+    assert insts["synthetic_payload_portal"]["last_synced_at"] is None
+
+    # 3. Explicit payload institution_id also refreshes a browser_fallback institution
+    #    for browser_download commits, but never for gdrive commits.
+    doc_browser_2 = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "external_id": None,
+            "source_url": None,
+            "filename": "synthetic_manual_2.csv",
+            "mime_type": ".csv",
+            "file_hash_sha256": "f" * 64,
+            "modified_time": None,
+            "parser_used": None,
+            "status": "needs_review",
+            "extracted_summary_json": None,
+            "raw_preview_text": "preview",
+        }
+    )
+    _call(
+        mcp,
+        "record_parsed_statement",
+        {
+            "document_id": doc_browser_2,
+            "record_type": "holding_snapshot",
+            "payload": {
+                "account_id": "synthetic_imported_acct",
+                "institution_id": "synthetic_payload_portal",
+                "ticker": "SYNTH-001",
+                "as_of_date": "2026-12-30",
+                "currency": "USD",
+                "quantity": 1,
+                "market_price_local": 1255.0,
+                "market_value_local": 1255.0,
+            },
+        },
+    )
+    insts_after = {i["id"]: i for i in repo.list_institutions()}
+    assert insts_after["synthetic_payload_portal"]["last_sync_status"] == "ok"
+    assert insts_after["synthetic_payload_portal"]["last_synced_at"] is not None
+
+    # gdrive source_type must not mark a browser_fallback institution fresh
+    repo.upsert_institution(
+        {
+            "id": "synthetic_gdrive_guard",
+            "name": "Synthetic GDrive Guard",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "enabled": True,
+            "last_synced_at": None,
+            "last_sync_status": None,
+        }
+    )
+    doc_gdrive = repo.record_ingested_document(
+        {
+            "source_type": "gdrive",
+            "external_id": "file-gdrive-guard",
+            "source_url": None,
+            "filename": "synthetic_gdrive.csv",
+            "mime_type": ".csv",
+            "file_hash_sha256": "1" * 64,
+            "modified_time": None,
+            "parser_used": None,
+            "status": "needs_review",
+            "extracted_summary_json": '{"portal_id": "synthetic_gdrive_guard"}',
+            "raw_preview_text": "preview",
+        }
+    )
+    _call(
+        mcp,
+        "record_parsed_statement",
+        {
+            "document_id": doc_gdrive,
+            "record_type": "holding_snapshot",
+            "payload": {
+                "account_id": "synthetic_imported_acct",
+                "institution_id": "synthetic_gdrive_guard",
+                "ticker": "SYNTH-001",
+                "as_of_date": "2026-12-30",
+                "currency": "USD",
+                "quantity": 1,
+                "market_price_local": 1260.0,
+                "market_value_local": 1260.0,
+            },
+        },
+    )
+    guard_inst = next(i for i in repo.list_institutions() if i["id"] == "synthetic_gdrive_guard")
+    assert guard_inst["last_synced_at"] is None
+
+    # Direct browser_fallback account only refreshes itself, not a mismatched payload institution_id,
+    # and non-string payload institution_id on an existing account is safely ignored.
+    repo.upsert_institution(
+        {
+            "id": "synthetic_direct_portal",
+            "name": "Synthetic Direct Portal",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "enabled": True,
+            "last_synced_at": None,
+            "last_sync_status": None,
+        }
+    )
+    repo.upsert_institution(
+        {
+            "id": "synthetic_other_portal",
+            "name": "Synthetic Other Portal",
+            "connector_type": "browser_fallback",
+            "country_group": "US",
+            "require_vpn_match": False,
+            "enabled": True,
+            "last_synced_at": None,
+            "last_sync_status": None,
+        }
+    )
+    repo.upsert_account(
+        {
+            "id": "synthetic_direct_acct",
+            "institution_id": "synthetic_direct_portal",
+            "name": "Synthetic Direct Account",
+            "account_type": "taxable_brokerage",
+            "tax_bucket": "taxable",
+            "currency": "USD",
+            "balance_local": 500.0,
+            "balance_as_of": "2026-12-01",
+            "active": True,
+        }
+    )
+    doc_direct = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "external_id": None,
+            "source_url": None,
+            "filename": "synthetic_direct.csv",
+            "mime_type": ".csv",
+            "file_hash_sha256": "2" * 64,
+            "modified_time": None,
+            "parser_used": None,
+            "status": "needs_review",
+            "extracted_summary_json": None,
+            "raw_preview_text": "preview",
+        }
+    )
+    _call(
+        mcp,
+        "record_parsed_statement",
+        {
+            "document_id": doc_direct,
+            "record_type": "holding_snapshot",
+            "payload": {
+                "account_id": "synthetic_direct_acct",
+                "institution_id": "synthetic_other_portal",
+                "ticker": "SYNTH-002",
+                "as_of_date": "2026-12-30",
+                "currency": "USD",
+                "quantity": 1,
+                "market_price_local": 510.0,
+                "market_value_local": 510.0,
+            },
+        },
+    )
+    insts_direct = {i["id"]: i for i in repo.list_institutions()}
+    assert insts_direct["synthetic_direct_portal"]["last_sync_status"] == "ok"
+    assert insts_direct["synthetic_direct_portal"]["last_synced_at"] is not None
+    assert insts_direct["synthetic_other_portal"]["last_synced_at"] is None
+
+    doc_nonstr = repo.record_ingested_document(
+        {
+            "source_type": "browser_download",
+            "external_id": None,
+            "source_url": None,
+            "filename": "synthetic_nonstr.csv",
+            "mime_type": ".csv",
+            "file_hash_sha256": "3" * 64,
+            "modified_time": None,
+            "parser_used": None,
+            "status": "needs_review",
+            "extracted_summary_json": None,
+            "raw_preview_text": "preview",
+        }
+    )
+    _call(
+        mcp,
+        "record_parsed_statement",
+        {
+            "document_id": doc_nonstr,
+            "record_type": "holding_snapshot",
+            "payload": {
+                "account_id": "synthetic_imported_acct",
+                "institution_id": 12345,
+                "ticker": "SYNTH-003",
+                "as_of_date": "2026-12-30",
+                "currency": "USD",
+                "quantity": 1,
+                "market_price_local": 100.0,
+                "market_value_local": 100.0,
+            },
+        },
+    )
