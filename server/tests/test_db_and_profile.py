@@ -1363,6 +1363,8 @@ def test_demo_seed_v6_history_continuity_rebuild_consistency_and_restart_preserv
     assert rb["status"] == "ok"
     rebuilt_snaps = repo.list_net_worth_snapshots()
     assert len(rebuilt_snaps) >= 24
+    assert rebuilt_snaps[0]["as_of_date"] == "2020-01-31"
+    assert rebuilt_snaps[-1]["as_of_date"] == today_snap["as_of_date"]
     for s in rebuilt_snaps:
         assert s["brokers_usd"] > 0.0
         assert s["retirement_usd"] > 0.0
@@ -1432,6 +1434,63 @@ def test_demo_seed_v6_history_continuity_rebuild_consistency_and_restart_preserv
     assert [(t.category, t.target_pct) for t in runtime_reopened.profile.allocation_targets] == [("S&P 500", 100.0)]
     # Sanity check net worth still computes cleanly after reopen
     assert compute_net_worth_summary(runtime_reopened.repo)["totals"]["total_usd"] == pytest.approx(today_snap["total_usd"])
+
+
+@pytest.mark.parametrize(
+    "ref_date",
+    [
+        date(2027, 1, 2),
+        date(2028, 6, 15),
+        date(2029, 12, 31),
+        date(2032, 1, 15),
+    ],
+)
+def test_demo_seed_rebuild_history_smooth_across_future_years(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ref_date: date,
+) -> None:
+    """Demo property/mortgage dates stay pre-2020 across future years so rebuild has zero debt sawtooth."""
+    from factories import freeze_utc_date
+
+    from financial_planner.engines.net_worth_history import rebuild_net_worth_history
+
+    freeze_utc_date(monkeypatch, ref_date)
+
+    repo = LedgerRepository(tmp_path / f"demo_{ref_date.isoformat()}.db")
+    seed_demo_data(repo, load_profile(tmp_path), reference_date=ref_date)
+
+    props = repo.list_properties_with_mortgages()
+    assert len(props) == 3
+    expected_maturities = {
+        "demo_mtg_primary": "2041-06-01",
+        "demo_mtg_us1": "2049-09-01",
+        "demo_mtg_eu1": "2033-11-01",
+    }
+    seen_maturities: dict[str, str] = {}
+    for p in props:
+        assert p["acquired_date"] < "2020-01-01"
+        for m in p.get("mortgages", []):
+            assert m["origination_date"] < "2020-01-01"
+            seen_maturities[str(m["id"])] = str(m["maturity_date"])
+    assert seen_maturities == expected_maturities
+
+    rb = rebuild_net_worth_history(repo)
+    assert rb["status"] == "ok"
+    assert rb["end_date"] == ref_date.isoformat()
+    rebuilt_snaps = repo.list_net_worth_snapshots()
+    assert len(rebuilt_snaps) >= 24
+    assert rebuilt_snaps[0]["as_of_date"] == "2020-01-31"
+    assert rebuilt_snaps[-1]["as_of_date"] == ref_date.isoformat()
+    for prev_s, cur_s in zip(rebuilt_snaps, rebuilt_snaps[1:], strict=False):
+        tot_jump_pct = abs(cur_s["total_usd"] - prev_s["total_usd"]) / max(prev_s["total_usd"], 1.0) * 100.0
+        debt_jump_pct = abs(cur_s["total_debt_usd"] - prev_s["total_debt_usd"]) / max(prev_s["total_debt_usd"], 1.0) * 100.0
+        assert tot_jump_pct < 8.0, (
+            f"Unexpected Net Worth jump {tot_jump_pct:.2f}% ({prev_s['as_of_date']} -> {cur_s['as_of_date']}) for {ref_date}"
+        )
+        assert debt_jump_pct < 8.0, (
+            f"Unexpected debt sawtooth {debt_jump_pct:.2f}% ({prev_s['as_of_date']} -> {cur_s['as_of_date']}) for {ref_date}"
+        )
 
 
 def test_schema_v1_to_v2_migration_adds_category_locked_idempotently(tmp_path: Path) -> None:

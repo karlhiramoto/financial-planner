@@ -167,15 +167,18 @@ def ensure_private_data_dir(data_dir: Path, *, platform: str | None = None) -> N
         raise OSError(errno.ELOOP, "Refusing to use symlink as data directory: '" + str(data_dir) + "'")
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if plat != "win32":
-        if hasattr(os, "fchmod") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        fchmod = getattr(os, "fchmod", None)
+        o_directory: int | None = getattr(os, "O_DIRECTORY", None)
+        o_nofollow: int | None = getattr(os, "O_NOFOLLOW", None)
+        if fchmod is not None and o_directory is not None and o_nofollow is not None:
             try:
-                fd = os.open(data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fd = os.open(data_dir, os.O_RDONLY | o_directory | o_nofollow)
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise
                 return
             try:
-                os.fchmod(fd, 0o700)
+                fchmod(fd, 0o700)
             except OSError:
                 pass
             finally:

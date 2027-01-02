@@ -13,7 +13,7 @@ import json
 import math
 import re
 from bisect import bisect_left, bisect_right
-from datetime import date, datetime, timedelta, UTC
+from datetime import date, timedelta
 from typing import Any
 
 from ..connector_config import POSITION_SYNC_CONNECTOR_TYPES
@@ -31,6 +31,7 @@ from ..db.enums import (
 )
 from ..db.repository import LedgerRepository
 from ..util.currency import DEFAULT_FX_USD_PER_EUR
+from ..util.dates import utc_today
 from ..util.numbers import round2 as _round2
 from ._fx import lookup_nearest_fx as _lookup_nearest_fx
 from ._fx import lookup_prior as _lookup_prior
@@ -613,7 +614,7 @@ def rebuild_net_worth_history(
     today_str = (
         str(today).strip()[:10]
         if today
-        else datetime.now(UTC).strftime("%Y-%m-%d")
+        else utc_today().isoformat()
     )
     try:
         start_dt = date.fromisoformat(str(start_date).strip()[:10])
