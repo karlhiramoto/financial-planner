@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from factories import freeze_utc_date
 
 from financial_planner.db.repository import LedgerRepository
 from financial_planner.demo_seed import seed_demo_data
@@ -123,7 +124,10 @@ def test_alpha_beta_exact_linear_relationship() -> None:
     assert corr is not None and math.isclose(corr, 1.0, abs_tol=1e-9)
 
 
-def test_analyze_portfolio_performance_on_demo_ledger_and_blends(tmp_path: Path) -> None:
+def test_analyze_portfolio_performance_on_demo_ledger_and_blends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    freeze_utc_date(monkeypatch, date(2026, 11, 27))
     repo = LedgerRepository(tmp_path / "demo.db")
     seed_demo_data(repo, reference_date=date(2026, 11, 27))
 
@@ -172,7 +176,10 @@ def test_analyze_portfolio_performance_on_demo_ledger_and_blends(tmp_path: Path)
     assert res_eur["metrics"]["twr_pct"] is not None
 
 
-def test_partial_overlap_benchmark_alignment_and_invalid_timeframe(tmp_path: Path) -> None:
+def test_partial_overlap_benchmark_alignment_and_invalid_timeframe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    freeze_utc_date(monkeypatch, date(2026, 11, 27))
     repo = LedgerRepository(tmp_path / "partial.db")
     seed_demo_data(repo, reference_date=date(2026, 11, 27))
     # Insert a newly launched benchmark with history only in 2026
@@ -195,7 +202,10 @@ def test_partial_overlap_benchmark_alignment_and_invalid_timeframe(tmp_path: Pat
         analyze_portfolio_performance(repo, timeframe="10Y")  # type: ignore[arg-type]
 
 
-def test_analyst_edge_cases_negative_custom_weights_and_partial_cost_basis(tmp_path: Path) -> None:
+def test_analyst_edge_cases_negative_custom_weights_and_partial_cost_basis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    freeze_utc_date(monkeypatch, date(2026, 11, 27))
     repo = LedgerRepository(tmp_path / "edge.db")
     seed_demo_data(repo, reference_date=date(2026, 11, 27))
 
@@ -460,8 +470,11 @@ def test_mixed_cadence_monthly_plus_daily_resampling_prevents_annualization_dist
     assert res_1m["stats_frequency"] == "daily"
 
 
-def test_demo_advanced_metrics_tearsheet_holdings_risk_fx_attribution_and_primary_switch(tmp_path: Path) -> None:
+def test_demo_advanced_metrics_tearsheet_holdings_risk_fx_attribution_and_primary_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify full Tear Sheet, Holdings-Weighted Current-Mix Risk, FX Attribution, and primary benchmark switching."""
+    freeze_utc_date(monkeypatch, date(2026, 11, 27))
     repo = LedgerRepository(tmp_path / "demo_adv.db")
     seed_demo_data(repo, reference_date=date(2026, 11, 27))
 
@@ -628,7 +641,9 @@ def test_resampling_stub_exclusion_ulcer_parity_uniform_daily_and_chart_cap(tmp_
     assert {"d0", "d123", "d456", "d599"}.issubset(capped_dates)
 
 
-def test_deterministic_fx_attribution_calendar_partial_vs_ytd_and_reserved_keys(tmp_path: Path) -> None:
+def test_deterministic_fx_attribution_calendar_partial_vs_ytd_and_reserved_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify non-tautological FX attribution, mid-year partial vs YTD labeling, and reserved series key guards."""
     repo = LedgerRepository(tmp_path / "fx_cal.db")
     repo.upsert_institution({"id": "b1", "name": "Broker", "connector_type": "manual", "country_group": "US"})
@@ -658,6 +673,7 @@ def test_deterministic_fx_attribution_calendar_partial_vs_ytd_and_reserved_keys(
     assert cal_by_yr[2025]["is_partial"] is True and cal_by_yr[2025]["is_ytd"] is False
 
     # Mid-year 1M window on demo data MUST NOT be marked `is_ytd: True`
+    freeze_utc_date(monkeypatch, date(2026, 11, 27))
     demo_repo = LedgerRepository(tmp_path / "demo_1m.db")
     seed_demo_data(demo_repo, reference_date=date(2026, 11, 27))
     res_1m = analyze_portfolio_performance(demo_repo, timeframe="1M", benchmarks=["^GSPC"])
@@ -665,14 +681,24 @@ def test_deterministic_fx_attribution_calendar_partial_vs_ytd_and_reserved_keys(
     assert res_1m["calendar_returns"][-1]["is_partial"] is True
     assert res_1m["calendar_returns"][-1]["is_ytd"] is False
 
+    # Jan-2 year-rollover 1M window anchored to fresh Dec 31 prior-year snapshot IS YTD (not partial)
+    freeze_utc_date(monkeypatch, date(2027, 1, 2))
+    demo_repo_jan = LedgerRepository(tmp_path / "demo_1m_jan.db")
+    seed_demo_data(demo_repo_jan, reference_date=date(2027, 1, 2))
+    res_1m_jan = analyze_portfolio_performance(demo_repo_jan, timeframe="1M", benchmarks=["^GSPC"])
+    assert res_1m_jan["calendar_returns"]
+    assert res_1m_jan["calendar_returns"][-1]["year"] == 2027
+    assert res_1m_jan["calendar_returns"][-1]["is_partial"] is False
+    assert res_1m_jan["calendar_returns"][-1]["is_ytd"] is True
+
     # Reserved series keys must be rejected
     for bad in ("date", "Portfolio", "drawdown_pct", "YEAR"):
         with pytest.raises(ValueError, match="reserved series key"):
-            analyze_portfolio_performance(demo_repo, timeframe="1Y", benchmarks=[bad])
+            analyze_portfolio_performance(demo_repo_jan, timeframe="1Y", benchmarks=[bad])
         with pytest.raises(ValueError, match="reserved series key"):
-            analyze_portfolio_performance(demo_repo, timeframe="1Y", benchmarks=["^GSPC"], primary_benchmark=bad)
+            analyze_portfolio_performance(demo_repo_jan, timeframe="1Y", benchmarks=["^GSPC"], primary_benchmark=bad)
         with pytest.raises(ValueError, match="reserved series key"):
-            analyze_portfolio_performance(demo_repo, timeframe="1Y", benchmarks=["^GSPC"], custom_benchmark={bad: 1.0})
+            analyze_portfolio_performance(demo_repo_jan, timeframe="1Y", benchmarks=["^GSPC"], custom_benchmark={bad: 1.0})
 
 
 def test_holdings_risk_benchmark_fallback_greedy_intersection_fx_and_diversification(tmp_path: Path) -> None:
