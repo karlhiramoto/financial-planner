@@ -1839,6 +1839,8 @@ def test_forward_trade_replay_is_skipped_when_unsynced_shares_never_leave(ledger
     assert "acct_cross" not in by_acct
     assert by_acct["acct_sold"] == pytest.approx(1000.0)
     assert by_acct["acct_dust"] == pytest.approx(1000.0)
+    assert by_acct["acct_day"] == pytest.approx(0.0)
+    assert not any("'acct_day'" in w for w in rep["warnings"])
     assert "acct_opt" in by_acct
     assert "acct_occ" in by_acct
     assert by_acct["acct_held"] == pytest.approx(50000.0)
@@ -1847,13 +1849,66 @@ def test_forward_trade_replay_is_skipped_when_unsynced_shares_never_leave(ledger
     assert skipped == {"acct_moved", "acct_cross"}
 
 
-def test_robinhood_activity_date_falls_back_past_an_invalid_first_field() -> None:
-    """A junk `executed_at` must not hide a valid `date` further down the list."""
-    txs = _rh_transactions(
-        [{"id": "e1", "_source_tool": "get_equity_orders", "symbol": "VOO", "side": "buy", "quantity": 1,
-          "price": 500, "executed_at": "N/A", "date": "2025-03-04T15:00:00Z"}]
+def test_forward_replay_uses_latest_target_date_when_balance_as_of_is_stale(ledger_repo: LedgerRepository) -> None:
+    """An unclosed position worth <= $1,000 at a stale `bal_as_of` is still skipped once it grows past $1,000."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_stale", name="Broker", connector_type="robinhood_mcp")
+    make_account(
+        ledger_repo, account_id="acct_stale", institution_id="b_stale", name="Stale", account_type="taxable",
+        tax_bucket="taxable", balance_local=0.0, balance_as_of="2026-01-31",
     )
-    assert [t["booking_date"] for t in txs] == ["2025-03-04"]
+    ledger_repo.upsert_security_prices_bulk(
+        [
+            ("GROW", "2026-01-01", 450.0, None, "USD", "test"),
+            ("GROW", "2026-06-01", 2500.0, None, "USD", "test"),
+        ]
+    )
+    _put_tx(ledger_repo, "acct_stale", "st_buy", "2026-01-10", -900.0, "buy", normalized_ticker="GROW", quantity=2.0)
+
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2026-01-01", today="2026-08-01")
+    assert "2026-06-30" not in _snaps(ledger_repo)
+    assert any("'acct_stale'" in w and "trade replay still holds" in w for w in rep["warnings"])
+
+
+def test_backward_replay_same_day_buy_and_sell_undoes_sell_before_buy(ledger_repo: LedgerRepository) -> None:
+    """Backward replay from a holdings snapshot unrolls same-day sells before buys without clamping mid-day."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_bk", name="Broker", connector_type="robinhood_mcp")
+    make_account(
+        ledger_repo, account_id="acct_bk", institution_id="b_bk", name="Back", account_type="taxable",
+        tax_bucket="taxable", balance_local=0.0, balance_as_of="2026-07-15",
+    )
+    ledger_repo.upsert_security_prices_bulk([("VOO", "2026-01-01", 500.0, None, "USD", "test")])
+    _put_holding(ledger_repo, "acct_bk", "2026-07-15", 1.0, 500.0)
+    # Earlier buy anchors earliest_t3 before 2026-01-31; same-day pair stored sell-first must undo sell (+10) before buy (-10)
+    _put_tx(ledger_repo, "acct_bk", "bk_open", "2026-01-10", -500.0, "buy", normalized_ticker="VOO", quantity=1.0)
+    _put_tx(ledger_repo, "acct_bk", "bk_sell", "2026-02-10", 5000.0, "sell", normalized_ticker="VOO", quantity=10.0)
+    _put_tx(ledger_repo, "acct_bk", "bk_buy", "2026-02-10", -5000.0, "buy", normalized_ticker="VOO", quantity=10.0)
+
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2026-01-01", today="2026-08-01")
+    by_acct = json.loads(_snaps(ledger_repo)["2026-01-31"]["coverage_json"])["broker_values_by_account_usd"]
+    assert by_acct["acct_bk"] == pytest.approx(500.0)
+    assert not any("'acct_bk'" in w for w in rep["warnings"])
+
+
+def test_robinhood_activity_date_falls_back_past_an_invalid_first_field() -> None:
+    """A junk `executed_at` must not hide a valid `date`, and `created_at`/`date` take priority over `updated_at`."""
+    txs = _rh_transactions(
+        [
+            {"id": "e1", "_source_tool": "get_equity_orders", "symbol": "VOO", "side": "buy", "quantity": 1,
+             "price": 500, "executed_at": "N/A", "date": "2025-03-04T15:00:00Z"},
+            {"id": "e2", "_source_tool": "get_pnl_trade_history", "symbol": "VOO", "side": "sell", "quantity": 1,
+             "price": 500, "executed_at": "1970-01-01", "updated_at": "2026-12-31T00:00:00Z",
+             "created_at": "2024-06-15T12:00:00Z", "date": "2024-06-16"},
+            {"id": "e3", "_source_tool": "get_pnl_trade_history", "symbol": "VOO", "side": "sell", "quantity": 1,
+             "price": 500, "executed_at": "1970-01-01", "updated_at": "2026-12-31T00:00:00Z"},
+        ]
+    )
+    assert [(t["external_tx_id"], t["booking_date"]) for t in txs] == [
+        ("robinhood_e1", "2025-03-04"),
+        ("robinhood_e2", "2024-06-15"),
+        ("robinhood_e3", "2026-12-31"),
+    ]
 
 
 @pytest.mark.asyncio

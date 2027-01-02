@@ -1233,7 +1233,7 @@ def _normalize_robinhood_payloads(
             continue
         dt = _first_activity_date(
             order,
-            ("executed_at", "paid_at", "last_transaction_at", "updated_at", "created_at", "date", "booking_date"),
+            ("executed_at", "paid_at", "last_transaction_at", "created_at", "date", "booking_date", "updated_at"),
             max_activity_date,
         )
         if dt is None:

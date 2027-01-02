@@ -392,7 +392,7 @@ def _reconstruct_single_account(
             cur_q = end_shares.get(sym, 0.0) + (adj_qty if t_type == "buy" else -adj_qty)
             end_shares[sym] = max(0.0, cur_q)
             end_ccy.setdefault(sym, t_ccy)
-        end_date = max(bal_as_of or target_dates[-1], parsed_trades[-1][0])
+        end_date = max(bal_as_of or "", target_dates[-1], parsed_trades[-1][0])
         end_value_usd = 0.0
         for sym, q in end_shares.items():
             # Expired or assigned option contracts leave no closing trade, so they never count as unreconciled shares
