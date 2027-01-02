@@ -11,6 +11,7 @@
   - Opening an existing **v5** (or older) database idempotently checks `PRAGMA table_info(properties)` and `PRAGMA table_info(mortgages)` inside `BEGIN IMMEDIATE`, creates `property_portals` and `property_ledger_entries` (+ indexes `idx_prop_ledger_prop_month`, `idx_prop_ledger_prop_date`), and adds v6 columns on `properties` (`pm_portal_id`, `hoa_portal_id`, `hoa_name`, `hoa_billing_frequency`, `hoa_paid_by`, `tax_insurance_paid_by`, `statement_match_aliases_json`) and `mortgages` (`portal_id`, `loan_suffix`, `escrow_balance`, `escrow_includes_tax`, `escrow_includes_insurance`, `active`) when missing, recording version `6` in `schema_migrations`.
   - Opening an existing **v6** (or older) database idempotently creates `account_balance_history`, `security_prices`, `security_splits`, and `property_valuations` (+ canonical indexes), adds additive v7 columns on `properties` (`acquired_date`, `purchase_price_local`, `disposed_date`), `mortgages` (`origination_date`, `original_principal`), `transactions` (`normalized_ticker`, `quantity`), and `net_worth_snapshots` (`coverage_json`) when missing, and records version `7` in `schema_migrations`.
   - Opening an existing **v7** (or older) database idempotently adds `net_worth_snapshots.retirement_usd REAL NOT NULL DEFAULT 0.0` when missing (existing rows are split on read, see `design/04-financial-engines.md` §1) and records version `8` in `schema_migrations`.
+  - Canonical missing indexes from `schema.sql` (including `idx_fx_rates_pair_date` on `UPPER(base_currency), UPPER(quote_currency), as_of_date DESC`) are also created idempotently on existing databases without bumping `CURRENT_SCHEMA_VERSION`.
 - Monetary values stored as `REAL` (with exact rounding at presentation/accounting boundaries) alongside explicit ISO-4217 3-letter `currency` codes (`USD`, `EUR`, `GBP`, etc.). All timestamps stored as ISO-8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`); calendar dates as `YYYY-MM-DD`.
 
 ### 1.1 Canonical DDL (`server/src/financial_planner/db/schema.sql`)
@@ -376,6 +377,7 @@ CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_date ON property_ledger_entries(
 CREATE INDEX IF NOT EXISTS idx_acct_bal_hist_acct_date ON account_balance_history(account_id, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_sec_prices_sym_date ON security_prices(symbol, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_prop_val_prop_date ON property_valuations(property_id, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_fx_rates_pair_date ON fx_rates(UPPER(base_currency), UPPER(quote_currency), as_of_date DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
     ON accounts(dedup_group)
     WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;

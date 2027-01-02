@@ -148,7 +148,6 @@ def build_dashboard_tab(
             mode=alloc_mode,
             max_drift_pct=alloc_max_drift,
         )
-        payload["holdings"] = runtime.repo.list_latest_holdings()
     elif tab == "analyst":
         raw_tf = str(f.get("timeframe") or "1Y").upper()
         tf: Literal["1M", "3M", "YTD", "1Y", "3Y", "5Y", "ALL"] = (

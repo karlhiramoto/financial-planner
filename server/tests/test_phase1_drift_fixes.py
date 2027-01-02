@@ -311,9 +311,12 @@ def test_runtime_reset_live_state_clears_ledger_and_profile_bytes(tmp_path: Path
 
 def test_schwab_connector_accepts_base_url_fallback(
     ledger_repo: LedgerRepository,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify SchwabConnector reads `base_url` when `api_base_url` is absent."""
     from financial_planner.connectors.schwab import SchwabApiConnector
+
+    monkeypatch.setenv("FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE", "1")
 
     seen_urls: list[str] = []
 

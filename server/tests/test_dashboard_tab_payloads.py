@@ -98,7 +98,7 @@ APP_BASE_KEYS = [
 APP_TAB_KEYS = {
     "overview": ["net_worth", "holdings_count", "properties", "plugin_update"],
     "accounts": ["accounts_overview", "ticker_categories", "available_categories", "plugin_update"],
-    "allocation": ["rebalancing", "holdings", "ticker_categories", "available_categories", "plugin_update"],
+    "allocation": ["rebalancing", "ticker_categories", "available_categories", "plugin_update"],
     "analyst": ["analyst", "plugin_update"],
     "tax": ["tlh", "tax_plan", "plugin_update"],
     "spending": ["spending", "plugin_update"],
@@ -356,7 +356,6 @@ async def test_app_dashboard_state_tab_payload(tmp_path: Path, tab: str) -> None
         expected["rebalancing"] = compute_rebalancing_plan(
             repo, contribution_usd=0.0, mode="cash_only", max_drift_pct=None
         )
-        expected["holdings"] = repo.list_latest_holdings()
     if tab in {"accounts", "allocation"}:
         expected["ticker_categories"] = repo.list_ticker_categories()
         expected["available_categories"] = repo.list_available_investment_categories()

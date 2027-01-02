@@ -20,7 +20,7 @@ from ..connector_config import (
     SLUG_RE,
 )
 from ..connector_config import validate_portal_url as _validate_portal_url
-from ..connectors.base import validate_secure_endpoint_url
+from ..connectors.base import allow_local_api_base, validate_secure_endpoint_url
 from ..connectors.enable_banking import (
     EB_BACKFILLED_ACCOUNTS_KEY,
     EB_MAX_SUPPORTED_LOOKBACK_KEY,
@@ -29,6 +29,7 @@ from ..connectors.enable_banking import (
     validate_enable_banking_app_id,
     validate_enable_banking_aspsp_name,
 )
+from ..connectors.ibkr import validate_ibkr_flex_base_url, validate_ibkr_mcp_url
 from ..connectors.plaid import (
     DEFAULT_PLAID_ENVIRONMENT,
     SHARED_PLAID_SECRET_ID,
@@ -44,6 +45,12 @@ from ..connectors.robinhood import (
     validate_robinhood_oauth_url,
     validate_robinhood_redirect_uri,
 )
+from ..connectors.schwab import (
+    validate_schwab_api_base_url,
+    validate_schwab_mcp_url,
+    validate_schwab_token_url,
+)
+from ..connectors.teller import validate_teller_api_base_url
 from ..constants import (
     KNOWN_INSTITUTION_SECRET_FIELDS,
 )
@@ -259,21 +266,36 @@ def register(ctx: ToolContext) -> None:
                         cleaned_cfg.pop("pending_residual_cash_reconcile", None)
             for url_key in ("mcp_url", "base_url", "api_base_url", "oauth_token_url", "redirect_url"):
                 if cleaned_cfg.get(url_key):
+                    raw_url = str(cleaned_cfg[url_key])
                     if connector_type == "enable_banking" and url_key == "api_base_url":
-                        cleaned_cfg[url_key] = validate_enable_banking_api_base(str(cleaned_cfg[url_key]))
+                        cleaned_cfg[url_key] = validate_enable_banking_api_base(raw_url)
                     elif connector_type == "plaid" and url_key == "api_base_url":
                         cleaned_cfg[url_key] = validate_plaid_api_base(
-                            str(cleaned_cfg[url_key]), environment=plaid_env_for_url
+                            raw_url, environment=plaid_env_for_url
                         )
                     elif connector_type == "robinhood_mcp" and url_key == "mcp_url":
-                        cleaned_cfg[url_key] = validate_robinhood_mcp_url(str(cleaned_cfg[url_key]))
+                        cleaned_cfg[url_key] = validate_robinhood_mcp_url(raw_url)
                     elif connector_type == "robinhood_mcp" and url_key == "oauth_token_url":
-                        cleaned_cfg[url_key] = validate_robinhood_oauth_url(str(cleaned_cfg[url_key]))
+                        cleaned_cfg[url_key] = validate_robinhood_oauth_url(raw_url)
                     elif connector_type == "robinhood_mcp" and url_key == "redirect_url":
-                        cleaned_cfg[url_key] = validate_robinhood_redirect_uri(str(cleaned_cfg[url_key]))
+                        cleaned_cfg[url_key] = validate_robinhood_redirect_uri(raw_url)
+                    elif connector_type == "ibkr_flex" and url_key in {"base_url", "api_base_url"}:
+                        cleaned_cfg[url_key] = validate_ibkr_flex_base_url(raw_url)
+                    elif connector_type == "ibkr_mcp" and url_key == "mcp_url":
+                        cleaned_cfg[url_key] = validate_ibkr_mcp_url(raw_url)
+                    elif connector_type == "schwab_api" and url_key in {"api_base_url", "base_url"}:
+                        cleaned_cfg[url_key] = validate_schwab_api_base_url(raw_url)
+                    elif connector_type == "schwab_api" and url_key == "oauth_token_url":
+                        cleaned_cfg[url_key] = validate_schwab_token_url(raw_url)
+                    elif connector_type == "schwab_mcp" and url_key == "mcp_url":
+                        cleaned_cfg[url_key] = validate_schwab_mcp_url(raw_url)
+                    elif connector_type == "teller" and url_key == "api_base_url":
+                        cleaned_cfg[url_key] = validate_teller_api_base_url(raw_url)
+                    elif url_key == "redirect_url":
+                        cleaned_cfg[url_key] = validate_secure_endpoint_url(raw_url, allow_localhost=True)
                     else:
                         cleaned_cfg[url_key] = validate_secure_endpoint_url(
-                            str(cleaned_cfg[url_key]), allow_localhost=True
+                            raw_url, allow_localhost=allow_local_api_base()
                         )
                 elif url_key in cleaned_cfg:
                     cleaned_cfg.pop(url_key, None)

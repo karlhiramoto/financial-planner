@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import secrets as py_secrets
 import time
@@ -31,7 +30,7 @@ from ..secrets import SecretStore
 from ..util.dates import utc_today
 from ..util.numbers import safe_float as _safe_float
 from ..util.text import CONTROL_CHAR_RE, mask_account_identifier
-from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
+from .base import HealthStatus, SyncResult, redact_secrets, validate_pinned_endpoint_url, validate_secure_endpoint_url
 
 DEFAULT_ENABLE_BANKING_API_BASE = "https://api.enablebanking.com"
 ENABLE_BANKING_ALLOWED_HOSTS: tuple[str, ...] = ("api.enablebanking.com",)
@@ -94,17 +93,7 @@ def validate_enable_banking_api_base(url: str | None) -> str:
     for local development or integration testing.
     """
     raw = str(url or DEFAULT_ENABLE_BANKING_API_BASE).strip() or DEFAULT_ENABLE_BANKING_API_BASE
-    allow_local = os.environ.get("FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE", "").strip() == "1"
-    allowed_hosts = (
-        ENABLE_BANKING_ALLOWED_HOSTS + ("127.0.0.1", "localhost", "::1")
-        if allow_local
-        else ENABLE_BANKING_ALLOWED_HOSTS
-    )
-    return validate_secure_endpoint_url(
-        raw,
-        allow_localhost=allow_local,
-        allowed_host_suffixes=allowed_hosts,
-    ).rstrip("/")
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=ENABLE_BANKING_ALLOWED_HOSTS).rstrip("/")
 
 
 def validate_enable_banking_app_id(raw: str) -> str:

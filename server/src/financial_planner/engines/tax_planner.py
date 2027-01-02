@@ -22,6 +22,10 @@ import re
 from datetime import date, timedelta
 from typing import Any
 
+from ..connectors.market_data import (
+    PRESERVED_YAHOO_EXCHANGE_SUFFIXES,
+    normalize_ticker_for_yahoo,
+)
 from ..db.repository import LedgerRepository
 from ..profile import UserProfile
 from ..util.currency import DEFAULT_FX_USD_PER_EUR
@@ -34,7 +38,8 @@ from ..util.numbers import validate_int_range as _validate_int_range
 VALID_TAX_RESIDENCY_PACKS = {"US", "ES", "US_ES", "EU_GENERIC"}
 IRA_PERMANENT_DISALLOWANCE_BUCKETS = {"tax_deferred", "tax_free"}
 TAXABLE_INCOME_BUCKETS = {"taxable", "cash"}
-FOREIGN_FUND_SUFFIXES = (".MC", ".DE", ".AS", ".PA", ".L", ".MI", ".SW", ".TO", ".IR")
+FOREIGN_FUND_SUFFIXES = PRESERVED_YAHOO_EXCHANGE_SUFFIXES
+_US_EXCHANGE_PREFIXES: frozenset[str] = frozenset({"NYSE", "NASDAQ", "AMEX", "ARCA", "BATS", "NYSEARCA", "OTC", "OPRA"})
 
 TAX_INEFFICIENT_TICKERS = {
     "VNQ", "VNQI", "SCHH", "IYR", "XLRE", "RWR",
@@ -66,7 +71,7 @@ def _normalize_tax_pack(tax_residency_pack: str | None, profile: UserProfile) ->
 
 
 def _build_latest_ticker_prices_usd(
-    repo: LedgerRepository,
+    fx_conv: Any,
     holdings: list[dict[str, Any]],
 ) -> tuple[dict[str, float], list[str]]:
     """Derive latest USD unit price per normalized ticker from deduplicated holdings."""
@@ -88,9 +93,9 @@ def _build_latest_ticker_prices_usd(
         price_usd = 0.0
         warn: str | None = None
         if price_local > 0.0:
-            price_usd, warn = repo.convert_to_usd(price_local, ccy)
+            price_usd, warn = fx_conv.convert_to_usd(price_local, ccy)
         elif qty > 0.0 and mv_local > 0.0:
-            mv_usd, warn = repo.convert_to_usd(mv_local, ccy)
+            mv_usd, warn = fx_conv.convert_to_usd(mv_local, ccy)
             price_usd = mv_usd / qty
         elif qty > 0.0 and mv_usd_cached > 0.0:
             price_usd = mv_usd_cached / qty
@@ -133,11 +138,39 @@ def _ticker_patterns(ticker: str) -> list[re.Pattern[str]]:
     return patterns
 
 
-def _is_wash_sale_acquisition_tx(tx: dict[str, Any], patterns: list[re.Pattern[str]]) -> bool:
-    """Return True if a transaction is a buy or DRIP dividend matching any ticker pattern.
+def _canonical_ticker_set(ticker: str) -> frozenset[str]:
+    """Return canonical uppercase ticker variants preserving exchange identity across markets.
 
-    Plain cash dividends (`tx_type == 'dividend'`, positive amount, and no DRIP/reinvest keyword)
-    do NOT acquire replacement shares and therefore do NOT trigger wash sales.
+    Uses `normalize_ticker_for_yahoo` so same-exchange aliases (e.g. `ETR:DBK` and `DBK.DE`)
+    match while distinct listings (e.g. `ABC.L` vs `ABC`, `ABC.DE` vs `ABC.MC`) stay separate.
+    """
+    raw = ticker.strip().upper()
+    variants: set[str] = set()
+    if raw:
+        variants.add(raw)
+        y = normalize_ticker_for_yahoo(raw).strip().upper()
+        if y:
+            variants.add(y)
+        if ":" in raw:
+            prefix, base = raw.split(":", 1)
+            if prefix.strip() in _US_EXCHANGE_PREFIXES and base.strip():
+                variants.add(base.strip())
+    return frozenset(variants)
+
+
+def _is_wash_sale_acquisition_tx(
+    tx: dict[str, Any],
+    patterns: list[re.Pattern[str]],
+    *,
+    target_tickers: frozenset[str] | None = None,
+) -> bool:
+    """Return True if a transaction is a buy or DRIP dividend matching the target lot ticker.
+
+    When `transactions.normalized_ticker` is populated, match strictly against canonical ticker
+    variants so descriptions mentioning another symbol (e.g. "Swap from VOO" on a VTI buy) never
+    false-positive and generic descriptions lacking the ticker never false-negative. Plain cash
+    dividends (`tx_type == 'dividend'`, positive amount, no DRIP/reinvest keyword) do NOT acquire
+    replacement shares and therefore do NOT trigger wash sales.
     """
     tx_type = str(tx.get("tx_type") or "").strip().lower()
     if tx_type not in {"buy", "dividend"}:
@@ -146,8 +179,15 @@ def _is_wash_sale_acquisition_tx(tx: dict[str, Any], patterns: list[re.Pattern[s
     merchant = str(tx.get("merchant") or "")
     description = str(tx.get("description") or "")
     haystack = f"{merchant} {description}".strip()
-    if not haystack or not any(p.search(haystack) for p in patterns):
-        return False
+
+    raw_norm = str(tx.get("normalized_ticker") or "").strip().upper()
+    if raw_norm and target_tickers:
+        tx_variants = _canonical_ticker_set(raw_norm)
+        if not (tx_variants & target_tickers):
+            return False
+    else:
+        if not haystack or not any(p.search(haystack) for p in patterns):
+            return False
 
     if tx_type == "buy":
         return True
@@ -190,15 +230,25 @@ def analyze_tax_loss_harvesting(
     min_loss_pct: float = 5.0,
     tax_residency_pack: str | None = None,
     as_of_date: str | None = None,
-    marginal_tax_rate_pct: float = 24.0,
-    ltcg_tax_rate_pct: float = 15.0,
+    marginal_tax_rate_pct: float | None = None,
+    ltcg_tax_rate_pct: float | None = None,
 ) -> dict[str, Any]:
     """Scan open taxable tax lots for tax-loss harvesting opportunities with cross-account wash-sale checks."""
     pack = _normalize_tax_pack(tax_residency_pack, profile)
     min_loss_usd_val = _validate_finite_number("min_loss_usd", min_loss_usd, min_val=0.0)
     min_loss_pct_val = _validate_finite_number("min_loss_pct", min_loss_pct, min_val=0.0, max_val=100.0)
-    marginal_rate_pct = _validate_finite_number("marginal_tax_rate_pct", marginal_tax_rate_pct, min_val=0.0, max_val=100.0)
-    ltcg_rate_pct = _validate_finite_number("ltcg_tax_rate_pct", ltcg_tax_rate_pct, min_val=0.0, max_val=100.0)
+    eff_marginal = (
+        round(profile.planning_assumptions.effective_income_tax_rate * 100.0, 4)
+        if marginal_tax_rate_pct is None
+        else marginal_tax_rate_pct
+    )
+    eff_ltcg = (
+        round(profile.planning_assumptions.capital_gains_tax_rate * 100.0, 4)
+        if ltcg_tax_rate_pct is None
+        else ltcg_tax_rate_pct
+    )
+    marginal_rate_pct = _validate_finite_number("marginal_tax_rate_pct", eff_marginal, min_val=0.0, max_val=100.0)
+    ltcg_rate_pct = _validate_finite_number("ltcg_tax_rate_pct", eff_ltcg, min_val=0.0, max_val=100.0)
 
     as_of = _parse_iso_date(as_of_date) if as_of_date is not None else date.today()
     if as_of is None:
@@ -210,10 +260,11 @@ def analyze_tax_loss_harvesting(
     es_window_start = _add_months(as_of, -2)
     es_window_end = _add_months(as_of, 2)
 
-    fx_rates_usd, _ = repo.get_display_fx_rates()
-    fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
+    fx_conv = repo.make_fx_converter()
+    fx_rates_usd, _ = fx_conv.get_display_fx_rates()
+    fx_rate, _ = fx_conv.get_latest_fx_rate("EUR", "USD")
     holdings = repo.list_latest_holdings(primary_only=True)
-    ticker_prices_usd, warnings = _build_latest_ticker_prices_usd(repo, holdings)
+    ticker_prices_usd, warnings = _build_latest_ticker_prices_usd(fx_conv, holdings)
 
     open_lots = repo.list_open_tax_lots(primary_only=True)
     taxable_lots = [
@@ -235,6 +286,7 @@ def analyze_tax_loss_harvesting(
         candidate_txs = [tx for tx in raw_txs if tx.get("account_id") in active_accounts]
 
     ticker_pattern_cache: dict[str, list[re.Pattern[str]]] = {}
+    ticker_variant_cache: dict[str, frozenset[str]] = {}
     opportunities: list[dict[str, Any]] = []
 
     for lot in taxable_lots:
@@ -268,6 +320,7 @@ def analyze_tax_loss_harvesting(
         holding_period = "long_term" if holding_days > 365 else "short_term"
 
         patterns = ticker_pattern_cache.setdefault(ticker_upper, _ticker_patterns(ticker))
+        target_variants = ticker_variant_cache.setdefault(ticker_upper, _canonical_ticker_set(ticker))
 
         wash_sale_risk = False
         regla_antiaplicacion_risk = False
@@ -277,7 +330,7 @@ def analyze_tax_loss_harvesting(
         conflicting_transactions: list[dict[str, Any]] = []
 
         for tx in candidate_txs:
-            if not _is_wash_sale_acquisition_tx(tx, patterns):
+            if not _is_wash_sale_acquisition_tx(tx, patterns, target_tickers=target_variants):
                 continue
             tx_date = _parse_iso_date(tx.get("booking_date"))
             if tx_date is None:
@@ -438,8 +491,8 @@ def analyze_tax_loss_harvesting(
         if cb_local <= 0.0:
             continue
         ccy = str(h.get("currency") or "USD").upper()
-        cb_usd, _ = repo.convert_to_usd(cb_local, ccy)
-        mv_usd, _ = _holding_value_usd(repo, h)
+        cb_usd, _ = fx_conv.convert_to_usd(cb_local, ccy)
+        mv_usd, _ = _holding_value_usd(fx_conv, h)
         if cb_usd <= 0.0 or mv_usd <= 0.0:
             continue
         gain_usd = mv_usd - cb_usd
@@ -679,18 +732,21 @@ def _evaluate_cross_border_watchpoints(
     fx_rate: float,
     accounts: list[dict[str, Any]],
     holdings: list[dict[str, Any]],
+    *,
+    fx_conv: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Run deterministic US / Spain cross-border reporting threshold checks."""
+    fx_src = fx_conv if fx_conv is not None else repo
     institutions = {i["id"]: i for i in repo.list_institutions(enabled_only=False)}
     holdings_by_account: dict[str, float] = {}
     for h in holdings:
-        mv_usd, _ = _holding_value_usd(repo, h)
+        mv_usd, _ = _holding_value_usd(fx_src, h)
         holdings_by_account[h["account_id"]] = holdings_by_account.get(h["account_id"], 0.0) + max(0.0, mv_usd)
 
     account_totals_usd: dict[str, float] = {}
     for acc in accounts:
         bal_local = float(acc.get("balance_local") or 0.0)
-        cash_usd, _ = repo.convert_to_usd(bal_local, str(acc.get("currency") or "USD"))
+        cash_usd, _ = fx_src.convert_to_usd(bal_local, str(acc.get("currency") or "USD"))
         acc_type = str(acc.get("account_type") or "").lower()
         asset_cash_usd = max(0.0, cash_usd) if acc_type not in {"credit_card", "loan", "mortgage"} else 0.0
         account_totals_usd[acc["id"]] = asset_cash_usd + holdings_by_account.get(acc["id"], 0.0)
@@ -799,7 +855,7 @@ def _evaluate_cross_border_watchpoints(
         foreign_re_usd = 0.0
         for prop in repo.list_properties_with_mortgages():
             if str(prop.get("country") or "").upper() != "ES":
-                prop_val_usd, _ = repo.convert_to_usd(
+                prop_val_usd, _ = fx_src.convert_to_usd(
                     float(prop.get("estimated_value") or 0.0),
                     str(prop.get("currency") or "USD"),
                 )
@@ -846,8 +902,8 @@ def simulate_tax_plan(
     tax_year: int | None = None,
     roth_conversion_usd: float = 0.0,
     gain_harvest_target_usd: float = 0.0,
-    marginal_tax_rate_pct: float = 24.0,
-    ltcg_tax_rate_pct: float = 15.0,
+    marginal_tax_rate_pct: float | None = None,
+    ltcg_tax_rate_pct: float | None = None,
     rmd_start_age: int = 73,
     tax_residency_pack: str | None = None,
     as_of_date: str | None = None,
@@ -856,8 +912,18 @@ def simulate_tax_plan(
     pack = _normalize_tax_pack(tax_residency_pack, profile)
     requested_conv = _validate_finite_number("roth_conversion_usd", roth_conversion_usd, min_val=0.0)
     gain_target = _validate_finite_number("gain_harvest_target_usd", gain_harvest_target_usd, min_val=0.0)
-    marginal_rate_pct = _validate_finite_number("marginal_tax_rate_pct", marginal_tax_rate_pct, min_val=0.0, max_val=100.0)
-    ltcg_rate_pct = _validate_finite_number("ltcg_tax_rate_pct", ltcg_tax_rate_pct, min_val=0.0, max_val=100.0)
+    eff_marginal = (
+        round(profile.planning_assumptions.effective_income_tax_rate * 100.0, 4)
+        if marginal_tax_rate_pct is None
+        else marginal_tax_rate_pct
+    )
+    eff_ltcg = (
+        round(profile.planning_assumptions.capital_gains_tax_rate * 100.0, 4)
+        if ltcg_tax_rate_pct is None
+        else ltcg_tax_rate_pct
+    )
+    marginal_rate_pct = _validate_finite_number("marginal_tax_rate_pct", eff_marginal, min_val=0.0, max_val=100.0)
+    ltcg_rate_pct = _validate_finite_number("ltcg_tax_rate_pct", eff_ltcg, min_val=0.0, max_val=100.0)
     rmd_age = _validate_int_range("rmd_start_age", rmd_start_age, min_val=50, max_val=100)
 
     today = date.today()
@@ -882,14 +948,15 @@ def simulate_tax_plan(
     year_start = f"{year:04d}-01-01"
     year_end = f"{year:04d}-12-31"
 
-    fx_rates_usd, _ = repo.get_display_fx_rates()
-    fx_rate, _ = repo.get_latest_fx_rate("EUR", "USD")
+    fx_conv = repo.make_fx_converter()
+    fx_rates_usd, _ = fx_conv.get_display_fx_rates()
+    fx_rate, _ = fx_conv.get_latest_fx_rate("EUR", "USD")
     active_accounts = repo.list_accounts(active_only=True)
     primary_accounts = [a for a in active_accounts if a["is_dedup_primary"] and a["include_in_net_worth"]]
     primary_account_map = {a["id"]: a for a in primary_accounts}
 
     holdings = repo.list_latest_holdings(primary_only=True)
-    ticker_prices_usd, warnings = _build_latest_ticker_prices_usd(repo, holdings)
+    ticker_prices_usd, warnings = _build_latest_ticker_prices_usd(fx_conv, holdings)
 
     # 1. YTD realized short-term & long-term gains from closed taxable lots
     realized_st_gain_usd = 0.0
@@ -931,7 +998,7 @@ def simulate_tax_plan(
         if amt_usd_raw is not None:
             amt_usd = float(amt_usd_raw)
         else:
-            amt_usd, _ = repo.convert_to_usd(float(tx.get("amount_local") or 0.0), str(tx.get("currency") or "USD"))
+            amt_usd, _ = fx_conv.convert_to_usd(float(tx.get("amount_local") or 0.0), str(tx.get("currency") or "USD"))
 
         bucket = str(acc.get("tax_bucket") or "taxable").lower()
         if tx_type == "dividend" and bucket in TAXABLE_INCOME_BUCKETS and amt_usd > 0.0:
@@ -1033,11 +1100,11 @@ def simulate_tax_plan(
     tax_deferred_balance_usd = 0.0
     for acc in primary_accounts:
         if acc["id"] in tax_deferred_ids:
-            bal_usd, _ = repo.convert_to_usd(float(acc.get("balance_local") or 0.0), str(acc.get("currency") or "USD"))
+            bal_usd, _ = fx_conv.convert_to_usd(float(acc.get("balance_local") or 0.0), str(acc.get("currency") or "USD"))
             tax_deferred_balance_usd += max(0.0, bal_usd)
     for h in holdings:
         if h["account_id"] in tax_deferred_ids:
-            mv_usd, _ = _holding_value_usd(repo, h)
+            mv_usd, _ = _holding_value_usd(fx_conv, h)
             tax_deferred_balance_usd += max(0.0, mv_usd)
 
     current_age = profile.planning_assumptions.effective_current_age()
@@ -1072,7 +1139,9 @@ def simulate_tax_plan(
 
     # 5. Asset Location Audit & Cross-Border Watchpoints
     asset_location_audit = _audit_asset_location(repo, holdings)
-    cross_border_watchpoints = _evaluate_cross_border_watchpoints(repo, pack, fx_rate, primary_accounts, holdings)
+    cross_border_watchpoints = _evaluate_cross_border_watchpoints(
+        repo, pack, fx_rate, primary_accounts, holdings, fx_conv=fx_conv
+    )
 
     return {
         "tax_year": year,

@@ -342,7 +342,7 @@ def reconstruct_mortgage_balance_history(
 
 
 def _convert_with_warn(
-    repo: LedgerRepository,
+    repo: Any,
     amount_local: float,
     currency: str,
     warnings: list[str],
@@ -386,7 +386,7 @@ def interpolate_geometric_value(anchors: list[tuple[str, float]], target_date: s
 
 
 def _historical_value_and_equity_usd(
-    repo: LedgerRepository,
+    repo: Any,
     prop: dict[str, Any],
     *,
     years: list[int],
@@ -686,7 +686,7 @@ def _apportion_observed_pi(
 
 
 def _compose_rental_metrics(
-    repo: LedgerRepository,
+    repo: Any,
     prop: dict[str, Any],
     *,
     cf_rows_by_month: dict[str, dict[str, Any]],
@@ -1251,7 +1251,9 @@ def get_real_estate_summary(
     active_period = _normalize_period(period)
     today = date.today()
 
-    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
+    fx_conv = repo.make_fx_converter()
+    fx_rates_usd, fx_as_of_by_ccy = fx_conv.get_display_fx_rates()
+    # Keep header EUR/USD lookup on `repo` so existing monkeypatch contracts (`test_util_engine_adoption.py`) hold.
     fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
     warnings: list[str] = []
     seen_warnings: set[str] = set()
@@ -1359,7 +1361,7 @@ def get_real_estate_summary(
         pid = str(prop["id"])
         prop_ccy = str(prop.get("currency") or "USD").upper()
         est_val_local = float(prop.get("estimated_value") or 0.0)
-        est_val_usd = _convert_with_warn(repo, est_val_local, prop_ccy, warnings, seen_warnings)
+        est_val_usd = _convert_with_warn(fx_conv, est_val_local, prop_ccy, warnings, seen_warnings)
 
         # Build mortgage summaries with amortization schedules
         mortgages_out: list[dict[str, Any]] = []
@@ -1375,12 +1377,12 @@ def get_real_estate_summary(
             m_pi_local = float(m.get("monthly_pi") or 0.0)
             m_esc_local = float(m.get("monthly_escrow") or 0.0)
             m_rate = float(m.get("interest_rate_pct") or 0.0)
-            m_bal_usd = _convert_with_warn(repo, m_bal_local, m_ccy, warnings, seen_warnings)
-            m_pi_usd = _convert_with_warn(repo, m_pi_local, m_ccy, warnings, seen_warnings)
-            m_esc_usd = _convert_with_warn(repo, m_esc_local, m_ccy, warnings, seen_warnings)
+            m_bal_usd = _convert_with_warn(fx_conv, m_bal_local, m_ccy, warnings, seen_warnings)
+            m_pi_usd = _convert_with_warn(fx_conv, m_pi_local, m_ccy, warnings, seen_warnings)
+            m_esc_usd = _convert_with_warn(fx_conv, m_esc_local, m_ccy, warnings, seen_warnings)
             m_esc_bal_local = m.get("escrow_balance")
             m_esc_bal_usd = (
-                round(_convert_with_warn(repo, float(m_esc_bal_local), m_ccy, warnings, seen_warnings), 2)
+                round(_convert_with_warn(fx_conv, float(m_esc_bal_local), m_ccy, warnings, seen_warnings), 2)
                 if m_esc_bal_local is not None
                 else None
             )
@@ -1399,7 +1401,7 @@ def get_real_estate_summary(
 
             tot_int_local = amort["total_interest_remaining"]
             tot_int_usd = (
-                round(_convert_with_warn(repo, tot_int_local, m_ccy, warnings, seen_warnings), 2)
+                round(_convert_with_warn(fx_conv, tot_int_local, m_ccy, warnings, seen_warnings), 2)
                 if tot_int_local is not None
                 else None
             )
@@ -1410,14 +1412,14 @@ def get_real_estate_summary(
                 first_12 = amort["schedule"][:12]
                 if first_12:
                     est_fy_interest_usd += _convert_with_warn(
-                        repo,
+                        fx_conv,
                         sum(float(s["interest"]) for s in first_12),
                         m_ccy,
                         warnings,
                         seen_warnings,
                     )
                     est_fy_principal_usd += _convert_with_warn(
-                        repo,
+                        fx_conv,
                         sum(float(s["principal"]) for s in first_12),
                         m_ccy,
                         warnings,
@@ -1496,13 +1498,13 @@ def get_real_estate_summary(
                     0.0 if escrow_covers_insurance else p_ins_local
                 )
                 carrying_usd = (
-                    _convert_with_warn(repo, p_hoa_local + uncovered_local, prop_ccy, warnings, seen_warnings)
+                    _convert_with_warn(fx_conv, p_hoa_local + uncovered_local, prop_ccy, warnings, seen_warnings)
                     + prop_annual_escrow_usd
                     + prop_annual_pi_usd
                 )
             else:
                 carrying_local = p_tax_local + p_ins_local + p_hoa_local
-                carrying_usd = _convert_with_warn(repo, carrying_local, prop_ccy, warnings, seen_warnings) + prop_annual_pi_usd
+                carrying_usd = _convert_with_warn(fx_conv, carrying_local, prop_ccy, warnings, seen_warnings) + prop_annual_pi_usd
             primary_equity_usd += equity_usd
             primary_residences.append(
                 {
@@ -1590,15 +1592,15 @@ def get_real_estate_summary(
         for mo in selected_cf_months[:24]:
             cf = selected_cf_by_month[mo]
             cf_ccy = str(cf.get("currency") or prop_ccy).upper()
-            gross_u = _convert_with_warn(repo, float(cf.get("gross_rent") or 0.0), cf_ccy, warnings, seen_warnings)
-            vac_u = _convert_with_warn(repo, float(cf.get("vacancy_loss") or 0.0), cf_ccy, warnings, seen_warnings)
-            mgmt_u = _convert_with_warn(repo, float(cf.get("management_fee") or 0.0), cf_ccy, warnings, seen_warnings)
-            rep_u = _convert_with_warn(repo, float(cf.get("repairs_maintenance") or 0.0), cf_ccy, warnings, seen_warnings)
-            tih_u = _convert_with_warn(repo, float(cf.get("taxes_insurance_hoa") or 0.0), cf_ccy, warnings, seen_warnings)
-            util_u = _convert_with_warn(repo, float(cf.get("utilities_other") or 0.0), cf_ccy, warnings, seen_warnings)
-            capex_u = _convert_with_warn(repo, float(cf.get("capex") or 0.0), cf_ccy, warnings, seen_warnings)
-            debt_u = _convert_with_warn(repo, float(cf.get("debt_service") or 0.0), cf_ccy, warnings, seen_warnings)
-            draw_u = _convert_with_warn(repo, float(cf.get("owner_draw") or 0.0), cf_ccy, warnings, seen_warnings)
+            gross_u = _convert_with_warn(fx_conv, float(cf.get("gross_rent") or 0.0), cf_ccy, warnings, seen_warnings)
+            vac_u = _convert_with_warn(fx_conv, float(cf.get("vacancy_loss") or 0.0), cf_ccy, warnings, seen_warnings)
+            mgmt_u = _convert_with_warn(fx_conv, float(cf.get("management_fee") or 0.0), cf_ccy, warnings, seen_warnings)
+            rep_u = _convert_with_warn(fx_conv, float(cf.get("repairs_maintenance") or 0.0), cf_ccy, warnings, seen_warnings)
+            tih_u = _convert_with_warn(fx_conv, float(cf.get("taxes_insurance_hoa") or 0.0), cf_ccy, warnings, seen_warnings)
+            util_u = _convert_with_warn(fx_conv, float(cf.get("utilities_other") or 0.0), cf_ccy, warnings, seen_warnings)
+            capex_u = _convert_with_warn(fx_conv, float(cf.get("capex") or 0.0), cf_ccy, warnings, seen_warnings)
+            debt_u = _convert_with_warn(fx_conv, float(cf.get("debt_service") or 0.0), cf_ccy, warnings, seen_warnings)
+            draw_u = _convert_with_warn(fx_conv, float(cf.get("owner_draw") or 0.0), cf_ccy, warnings, seen_warnings)
             opex_u = vac_u + mgmt_u + rep_u + tih_u + util_u
             chk_ok = bool(cf.get("checksum_verified"))
             if not chk_ok:
@@ -1624,7 +1626,7 @@ def get_real_estate_summary(
 
         sole_mtg_id = str(active_mtgs[0]["id"]) if len(active_mtgs) == 1 else None
         metrics = _compose_rental_metrics(
-            repo,
+            fx_conv,
             prop,
             cf_rows_by_month=selected_cf_by_month,
             ledger_entries=selected_ledger,
@@ -1661,7 +1663,7 @@ def get_real_estate_summary(
         )
         all_years_set.update(prop_years)
         historical_value_equity = _historical_value_and_equity_usd(
-            repo,
+            fx_conv,
             prop,
             years=prop_years,
             valuations=valuations_by_prop.get(pid, []),
@@ -1681,7 +1683,7 @@ def get_real_estate_summary(
                 continue
             compose_year = partial(
                 _compose_rental_metrics,
-                repo,
+                fx_conv,
                 prop,
                 cf_rows_by_month=yr_cfs,
                 ledger_entries=yr_led,
@@ -1764,7 +1766,7 @@ def get_real_estate_summary(
                 "amount_total": round(float(e.get("amount_total") or 0.0), 2),
                 "amount_usd": round(
                     _convert_with_warn(
-                        repo,
+                        fx_conv,
                         float(e.get("amount_total") or 0.0),
                         str(e.get("currency") or prop_ccy),
                         warnings,
@@ -1797,7 +1799,7 @@ def get_real_estate_summary(
             bank_outflow_usd = 0.0
             for t in selected_bank:
                 amt_u = _convert_with_warn(
-                    repo,
+                    fx_conv,
                     float(t.get("amount_local") or 0.0),
                     str(t.get("currency") or prop_ccy),
                     warnings,
@@ -1810,7 +1812,7 @@ def get_real_estate_summary(
 
             pm_draws_period_usd = sum(
                 _convert_with_warn(
-                    repo,
+                    fx_conv,
                     float(cf.get("owner_draw") or 0.0),
                     str(cf.get("currency") or prop_ccy),
                     warnings,
@@ -1820,7 +1822,7 @@ def get_real_estate_summary(
             )
             ledger_outflows_period_usd = sum(
                 _convert_with_warn(
-                    repo,
+                    fx_conv,
                     abs(float(e.get("amount_total") or 0.0)),
                     str(e.get("currency") or prop_ccy),
                     warnings,

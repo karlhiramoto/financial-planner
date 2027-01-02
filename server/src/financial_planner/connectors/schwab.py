@@ -22,7 +22,7 @@ from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
 from ..util.numbers import safe_float as _safe_float
 from .asset_classification import infer_asset_category
-from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
+from .base import HealthStatus, SyncResult, redact_secrets, validate_pinned_endpoint_url
 from .broker_mcp import ReadOnlyBrokerMcpConnector
 from .broker_snapshot import persist_broker_snapshot as _persist_broker_snapshot
 from .ibkr import normalize_generic_broker_mcp_payload
@@ -32,8 +32,31 @@ from .oauth import compute_expires_at, token_needs_refresh
 
 SCHWAB_API_BASE = "https://api.schwabapi.com"
 SCHWAB_OAUTH_TOKEN_URL = f"{SCHWAB_API_BASE}/v1/oauth/token"
+SCHWAB_API_ALLOWED_HOSTS: tuple[str, ...] = ("api.schwabapi.com", ".schwabapi.com", ".schwab.com")
+SCHWAB_MCP_ALLOWED_HOSTS: tuple[str, ...] = (".schwabapi.com", ".schwab.com")
 # Schwab access tokens last 30 minutes; used when a refresh response omits or garbles `expires_in`.
 SCHWAB_DEFAULT_TOKEN_LIFETIME_S = 1800.0
+
+
+def validate_schwab_api_base_url(url: str | None) -> str:
+    """Validate and host-pin the Schwab Developer API base URL."""
+    raw = str(url or SCHWAB_API_BASE).strip() or SCHWAB_API_BASE
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=SCHWAB_API_ALLOWED_HOSTS).rstrip("/")
+
+
+def validate_schwab_token_url(url: str | None, *, api_base: str = SCHWAB_API_BASE) -> str:
+    """Validate and host-pin the Schwab OAuth token URL."""
+    default_url = f"{api_base.rstrip('/')}/v1/oauth/token"
+    raw = str(url or default_url).strip() or default_url
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=SCHWAB_API_ALLOWED_HOSTS)
+
+
+def validate_schwab_mcp_url(url: str) -> str:
+    """Validate and host-pin a Schwab Official MCP pilot endpoint URL."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("Schwab MCP endpoint URL is required.")
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=SCHWAB_MCP_ALLOWED_HOSTS).rstrip("/")
 
 SCHWAB_READONLY_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -222,18 +245,14 @@ class SchwabApiConnector:
             )
 
         cfg = institution.get("config") or {}
-        api_base = validate_secure_endpoint_url(
-            str(cfg.get("api_base_url") or cfg.get("base_url") or SCHWAB_API_BASE),
-            allow_localhost=True,
-        ).rstrip("/")
-        token_url = validate_secure_endpoint_url(
-            str(cfg.get("oauth_token_url") or f"{api_base}/v1/oauth/token"),
-            allow_localhost=True,
-        )
-        lookback_days = max(1, min(365, int(cfg.get("tx_lookback_days") or 90)))
-        today_str = utc_now_iso()[:10]
-
         try:
+            api_base = validate_schwab_api_base_url(str(cfg.get("api_base_url") or cfg.get("base_url") or SCHWAB_API_BASE))
+            token_url = validate_schwab_token_url(
+                str(cfg.get("oauth_token_url") or f"{api_base}/v1/oauth/token"),
+                api_base=api_base,
+            )
+            lookback_days = max(1, min(365, int(cfg.get("tx_lookback_days") or 90)))
+            today_str = utc_now_iso()[:10]
             async with httpx.AsyncClient(timeout=25.0, transport=self._transport) as client:
                 access_token = await self._ensure_access_token(client, inst_id, token_data, token_url)
                 headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
@@ -419,6 +438,7 @@ class SchwabMcpConnector(ReadOnlyBrokerMcpConnector):
     broker_prefix = "Schwab"
     allowed_tools = SCHWAB_READONLY_ALLOWLIST
     default_mcp_url = None  # Pilot endpoint: `config.mcp_url` is required.
+    allowed_host_suffixes = SCHWAB_MCP_ALLOWED_HOSTS
     account_tools = ("get_accounts",)
     position_tools = ("get_positions", "get_portfolio_positions")
     balance_tools = ("get_account_balances",)

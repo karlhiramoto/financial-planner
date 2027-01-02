@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useMountedRef } from '../hooks/useAsyncLifecycle';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -290,6 +291,9 @@ export const TaxTab: React.FC<TaxTabProps> = ({
   bridge,
   onRecalculate,
 }) => {
+  const mountedRef = useMountedRef();
+  const bridgeRef = React.useRef(bridge);
+  bridgeRef.current = bridge;
   const [minLossUsd, setMinLossUsd] = useState<string>(String(filters.min_loss_usd));
   const [minLossPct, setMinLossPct] = useState<string>(String(filters.min_loss_pct));
   const [residencyPack, setResidencyPack] = useState<string>(filters.tax_residency_pack || 'US_ES');
@@ -298,7 +302,9 @@ export const TaxTab: React.FC<TaxTabProps> = ({
     String(filters.gain_harvest_target_usd),
   );
   const [busy, setBusy] = useState(false);
+  const busyRecalcRef = React.useRef(false);
   const [busyChat, setBusyChat] = useState(false);
+  const busyChatRef = React.useRef(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [collapsedConflicts, setCollapsedConflicts] = useState<Record<string, boolean>>({});
 
@@ -340,6 +346,8 @@ export const TaxTab: React.FC<TaxTabProps> = ({
 
   const handleRecalculate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyRecalcRef.current) return;
+    busyRecalcRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
@@ -356,13 +364,20 @@ export const TaxTab: React.FC<TaxTabProps> = ({
       setGainHarvestTargetUsd(String(next.gain_harvest_target_usd));
       await onRecalculate(next);
     } catch (err) {
-      setActionError(`Could not recalculate tax plan: ${errMsg(err)}`);
+      if (mountedRef.current) {
+        setActionError(`Could not recalculate tax plan: ${errMsg(err)}`);
+      }
     } finally {
-      setBusy(false);
+      busyRecalcRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   const handleDiscuss = async () => {
+    if (busyChatRef.current) return;
+    busyChatRef.current = true;
     setBusyChat(true);
     setActionError(null);
     try {
@@ -380,18 +395,23 @@ export const TaxTab: React.FC<TaxTabProps> = ({
         );
       }
       const ctx = summaryParts.join(' ');
-      if (bridge.canUpdateContext) {
-        await bridge.updateModelContext(ctx);
+      if (bridgeRef.current.canUpdateContext) {
+        await bridgeRef.current.updateModelContext(ctx);
       }
-      if (bridge.canMessage) {
-        await bridge.sendMessage(
+      if (mountedRef.current && bridgeRef.current.canMessage) {
+        await bridgeRef.current.sendMessage(
           `Review my ${activePack} tax plan and tax-loss harvesting checklist: prioritize clean TLH lots and swap-pair ETFs, check wash-sale / Spain 2-month blocks, evaluate my Roth conversion ladder and asset location findings, and highlight cross-border watchpoints for my CPA.`,
         );
       }
     } catch (err) {
-      setActionError(`Could not send tax plan to chat: ${errMsg(err)}`);
+      if (mountedRef.current) {
+        setActionError(`Could not send tax plan to chat: ${errMsg(err)}`);
+      }
     } finally {
-      setBusyChat(false);
+      busyChatRef.current = false;
+      if (mountedRef.current) {
+        setBusyChat(false);
+      }
     }
   };
 
@@ -400,7 +420,9 @@ export const TaxTab: React.FC<TaxTabProps> = ({
     try {
       await bridge.openLink(url);
     } catch (err) {
-      setActionError(`Could not open tax statement link: ${errMsg(err)}`);
+      if (mountedRef.current) {
+        setActionError(`Could not open tax statement link: ${errMsg(err)}`);
+      }
     }
   };
 
@@ -424,6 +446,7 @@ export const TaxTab: React.FC<TaxTabProps> = ({
                 type="button"
                 className="fp-btn fp-btn--primary"
                 disabled={busyChat}
+                aria-busy={busyChat}
                 onClick={handleDiscuss}
               >
                 <MessageSquare size={13} aria-hidden="true" /> Discuss Tax Plan in Chat

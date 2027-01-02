@@ -1406,8 +1406,14 @@ def _map_broker_csv_action(action_raw: str, amount: float, *, has_symbol: bool =
         )
     ):
         return ("deposit" if amount >= 0 else "withdrawal"), "Transfer"
-    if any(k in act for k in ("split", "reorg", "spin")):
-        return ("buy" if amount <= 0 else "sell"), "Investment"
+    if has_symbol and re.search(r"\b(?:split|reorg(?:anization)?|spin[- ]?off)\b", act):
+        if "cash" in act and amount > 0:
+            return "dividend", "Dividends"
+        return "corporate_action", "Investment"
+    if re.search(r"\b(?:stock\s+split|reverse\s+split|spin[- ]?off)\b", act):
+        if "cash" in act and amount > 0:
+            return "dividend", "Dividends"
+        return "corporate_action", "Investment"
     return ("spend" if amount < 0 else "deposit"), "Uncategorized"
 
 

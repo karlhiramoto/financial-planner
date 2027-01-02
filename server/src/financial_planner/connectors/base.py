@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, UTC
 from typing import Any, Literal, Protocol, overload
@@ -46,19 +47,50 @@ def redact_secrets(text: str | None) -> str | None:
     return out
 
 
+def allow_local_api_base() -> bool:
+    """Return True only when local API/MCP base URLs are explicitly enabled for dev/testing."""
+    return os.environ.get("FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE", "").strip() == "1"
+
+
+def validate_pinned_endpoint_url(
+    url: str,
+    *,
+    allowed_host_suffixes: tuple[str, ...],
+    allow_query_fragment: bool = False,
+) -> str:
+    """Validate an external financial API/MCP URL against an explicit host allowlist.
+
+    Localhost HTTP/HTTPS endpoints are permitted ONLY when
+    ``FINANCIAL_PLANNER_ALLOW_LOCAL_API_BASE=1`` is explicitly set.
+    """
+    allow_local = allow_local_api_base()
+    allowed = allowed_host_suffixes + ("127.0.0.1", "localhost", "::1") if allow_local else allowed_host_suffixes
+    return validate_secure_endpoint_url(
+        url,
+        allow_localhost=allow_local,
+        allowed_host_suffixes=allowed,
+        allow_query_fragment=allow_query_fragment,
+    )
+
+
 def validate_secure_endpoint_url(
     url: str,
     *,
     allow_localhost: bool = True,
     allowed_host_suffixes: tuple[str, ...] | None = None,
+    allow_query_fragment: bool = True,
 ) -> str:
     """Validate that an external financial API/MCP URL uses HTTPS (or localhost for local tests) with no embedded creds."""
     cleaned = str(url or "").strip()
+    if not cleaned:
+        raise ValueError("Endpoint URL must include a valid hostname.")
+    if re.search(r"[\x00-\x1f\x7f\s\\]", cleaned):
+        raise ValueError("Endpoint URL must not contain control characters, whitespace, or backslashes.")
     parsed = urlparse(cleaned)
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError("Endpoint URL must include a valid hostname.")
-    if parsed.username or parsed.password:
+    if "@" in (parsed.netloc or "") or parsed.username is not None or parsed.password is not None:
         raise ValueError("Endpoint URL must not contain embedded userinfo credentials.")
 
     is_local = host in {"127.0.0.1", "localhost", "::1"}
@@ -69,12 +101,23 @@ def validate_secure_endpoint_url(
     else:
         raise ValueError("Endpoint URL must use HTTPS (or http://localhost / http://127.0.0.1 for local testing).")
 
+    if not is_local:
+        port = parsed.port
+        if port is not None and port != 443:
+            raise ValueError(f"Non-default port '{port}' is not permitted for remote endpoint URLs.")
+
+    if not allow_query_fragment and (
+        parsed.params or parsed.query or parsed.fragment or any(ch in cleaned for ch in ("?", "#", ";"))
+    ):
+        raise ValueError("Endpoint URL must not contain query parameters, path params, or fragments.")
+
     if allowed_host_suffixes is not None:
         matched = False
         for suffix in allowed_host_suffixes:
             sfx = suffix.lower()
             if sfx.startswith("."):
-                if host == sfx.lstrip(".") or host.endswith(sfx):
+                # Leading-dot suffixes match subdomains only (never bare marketing apexes like ibkr.com).
+                if host.endswith(sfx) and len(host) > len(sfx):
                     matched = True
                     break
             elif host == sfx:

@@ -42,6 +42,7 @@ class ReadOnlyBrokerMcpConnector:
     allowed_tools: ClassVar[frozenset[str]]
     # `None` means `config.mcp_url` is required (no public default endpoint).
     default_mcp_url: ClassVar[str | None] = None
+    allowed_host_suffixes: ClassVar[tuple[str, ...] | None] = None
     account_tools: ClassVar[tuple[str, ...]]
     position_tools: ClassVar[tuple[str, ...]]
     balance_tools: ClassVar[tuple[str, ...]]
@@ -100,6 +101,7 @@ class ReadOnlyBrokerMcpConnector:
                 allowed_tools=self.allowed_tools,
                 access_token=access_token,
                 session_factory=self._session_factory,
+                allowed_host_suffixes=self.allowed_host_suffixes,
             ) as client:
                 await client.discover_readonly_tools()
                 available = client.discovered_normalized_tools

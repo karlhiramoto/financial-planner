@@ -180,6 +180,7 @@ def _reconstruct_single_account(
     acct_group = classify_account_group(acct_type, tax_bucket=acc.get("tax_bucket"))
     is_broker = acct_group in {AccountGroup.BROKER, AccountGroup.RETIREMENT}
     is_cash_or_debt = acct_group in {AccountGroup.BANK, AccountGroup.DEBT}
+    is_debt_acct = acct_type in (CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES)
 
     # Tier 1: Direct account_balance_history points (sorted ascending; explicit source priority on same date)
     _T1_SOURCE_PRIORITY = {
@@ -200,7 +201,10 @@ def _reconstruct_single_account(
             seen_t1_dates[dt_s] = (prio, float(row["total_value_local"]), str(row.get("currency") or acct_ccy).upper())
     for dt_s in sorted(seen_t1_dates.keys()):
         _, val_l, ccy_l = seen_t1_dates[dt_s]
+        if is_debt_acct:
+            val_l = 0.0 if val_l == 0.0 else -abs(val_l)
         t1_points.append((dt_s, val_l, ccy_l))
+    t1_dates = [p[0] for p in t1_points]
 
     # Tier 2: Dated holdings snapshots grouped by as_of_date
     holdings_by_date: dict[str, list[dict[str, Any]]] = {}
@@ -279,6 +283,10 @@ def _reconstruct_single_account(
             qty = float(lot.get("quantity") or 0.0)
             ccy = str(lot.get("currency") or acct_ccy).upper()
             if acq and sym and qty > 1e-9:
+                # Open lots reported today are already post-split; closed lots disposed prior to a split
+                # carry share counts as of `disposed_date` and must be adjusted to split-adjusted prices.
+                if disp is not None and not bool(lot.get("is_open")):
+                    qty = qty * _cumulative_split_factor_after(splits_by_sym.get(sym, []), disp)
                 valid_lots.append((acq, disp, sym, qty, ccy))
 
     # Tier 5: Cash/bank/credit-card walk-backward from balance_local at balance_as_of
@@ -357,7 +365,6 @@ def _reconstruct_single_account(
             eval_date, shares_as_of=snap_date
         )
 
-    is_debt_acct = acct_type in (CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES)
     cash_start = (earliest_cash_tx or bal_as_of) if is_cash_or_debt else None
 
     def _walked_back_balance_usd(eval_date: str) -> float:
@@ -419,7 +426,6 @@ def _reconstruct_single_account(
         # Tier 1: Direct account_balance_history
         if t1_points and dt_s >= t1_points[0][0]:
             # Exact or between two checkpoints <= 400 days apart, or within 45 days after latest checkpoint
-            t1_dates = [p[0] for p in t1_points]
             idx = bisect_right(t1_dates, dt_s) - 1
             if idx >= 0:
                 d0, v0, c0 = t1_points[idx]
@@ -446,9 +452,6 @@ def _reconstruct_single_account(
                         gap_days = (date.fromisoformat(bridge_to[0]) - date.fromisoformat(d0)).days
                         if gap_days <= MAX_INTERPOLATION_GAP_DAYS:
                             v0_usd = v0 * fx.rate_to_usd(c0, d0)
-                            # Credit-card and loan checkpoints may be stored as positive debt magnitudes
-                            if is_debt_acct:
-                                v0_usd = -abs(v0_usd)
                             result[dt_s] = round(v0_usd + (bridge_to[1] - v0_usd) * (age_days / float(gap_days)), 2)
                             methods_used.add("balance_history")
                             continue
