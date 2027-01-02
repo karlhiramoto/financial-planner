@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
 from typing import Any
 
 from ..db.enums import (
@@ -36,6 +35,7 @@ from ..util.currency import (
     format_fx_fallback_warning,
     resolve_display_currency,
 )
+from ..util.dates import utc_today
 from ..util.numbers import round2 as _round2
 from ._fx import lookup_nearest_fx
 from ._valuation import holding_value_usd
@@ -297,7 +297,7 @@ def compute_net_worth_summary(
     rental_value_usd = 0.0
     rental_debt_usd = 0.0
 
-    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
+    today_str = utc_today().isoformat()
     for prop in properties:
         val_usd, warn = repo.convert_to_usd(float(prop["estimated_value"]), prop["currency"])
         if warn:

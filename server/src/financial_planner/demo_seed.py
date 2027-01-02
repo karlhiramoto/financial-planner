@@ -31,9 +31,11 @@ DEMO_FX_USD_PER_JPY = round(1.0 / 150.0, 8)
 # v8 parsed 1099-DIV/1098 tax forms in ingested_documents, rental-linked bank reconciliation transactions for
 # demo_us_rental_1, a pending credit-card transaction, and 6-month Spending history,
 # v9 37-month synthetic monthly `security_prices` for the 10 demo holdings tickers anchored to exact current
-# holding prices to power Current-Mix Holdings Risk & per-holding Beta/Vol in Analyst) so
+# holding prices to power Current-Mix Holdings Risk & per-holding Beta/Vol in Analyst,
+# v10 cap demo property `acquired_date` and mortgage `origination_date` years at <= 2019 so
+# `rebuild_net_worth_history(start_date="2020-01-01")` stays smooth in 2027+ with zero debt sawtooth) so
 # `activate_demo_mode(reset=False)` auto-refreshes older `demo_ledger.db` files seamlessly.
-DEMO_SEED_VERSION = 9
+DEMO_SEED_VERSION = 10
 
 
 def _demo_allocation_targets() -> list[AllocationTargetConfig]:
@@ -397,6 +399,13 @@ def _seed_demo_data_locked(
     for portal in property_portals:
         repo.upsert_property_portal(portal)
 
+    # Cap origination/acquisition years at <= 2019 so `rebuild_net_worth_history(start_date="2020-01-01")`
+    # has full pre-2020 coverage with zero debt sawtooth in 2027+. Derive maturity years from the capped
+    # origination years so implied loan terms stay constant (23y / 30y / 16y; horizon ends 2033-11-01 for
+    # `demo_mtg_eu1`, 2041-06-01 for `demo_mtg_primary`, and 2049-09-01 for `demo_mtg_us1`).
+    primary_orig_yr = min(today.year - 8, 2018)
+    us1_orig_yr = min(today.year - 7, 2019)
+    eu1_orig_yr = min(today.year - 9, 2017)
     properties: list[dict[str, Any]] = [
         {
             "id": "demo_primary_home",
@@ -414,7 +423,7 @@ def _seed_demo_data_locked(
             "annual_property_tax": 1200.0,
             "annual_insurance": 650.0,
             "monthly_hoa": 180.0,
-            "acquired_date": f"{today.year - 8}-06-15",
+            "acquired_date": f"{primary_orig_yr}-06-15",
             "purchase_price_local": 335000.0,
         },
         {
@@ -437,7 +446,7 @@ def _seed_demo_data_locked(
             "annual_property_tax": 3200.0,
             "annual_insurance": 1450.0,
             "monthly_hoa": 85.0,
-            "acquired_date": f"{today.year - 7}-09-01",
+            "acquired_date": f"{us1_orig_yr}-09-01",
             "purchase_price_local": 230000.0,
         },
         {
@@ -456,7 +465,7 @@ def _seed_demo_data_locked(
             "annual_property_tax": 550.0,
             "annual_insurance": 320.0,
             "monthly_hoa": 95.0,
-            "acquired_date": f"{today.year - 9}-11-01",
+            "acquired_date": f"{eu1_orig_yr}-11-01",
             "purchase_price_local": 152000.0,
         },
     ]
@@ -476,9 +485,9 @@ def _seed_demo_data_locked(
             "monthly_escrow": 0.0,
             "escrow_includes_tax": False,
             "escrow_includes_insurance": False,
-            "origination_date": f"{today.year - 8}-06-15",
+            "origination_date": f"{primary_orig_yr}-06-15",
             "original_principal": 235000.0,
-            "maturity_date": f"{today.year + 15}-06-01",
+            "maturity_date": f"{primary_orig_yr + 23}-06-01",
             "balance_as_of": as_of_str,
         },
         {
@@ -495,9 +504,9 @@ def _seed_demo_data_locked(
             "escrow_balance": None,
             "escrow_includes_tax": False,
             "escrow_includes_insurance": False,
-            "origination_date": f"{today.year - 7}-09-01",
+            "origination_date": f"{us1_orig_yr}-09-01",
             "original_principal": 205000.0,
-            "maturity_date": f"{today.year + 23}-09-01",
+            "maturity_date": f"{us1_orig_yr + 30}-09-01",
             "balance_as_of": as_of_str,
         },
         {
@@ -511,9 +520,9 @@ def _seed_demo_data_locked(
             "monthly_escrow": 0.0,
             "escrow_includes_tax": False,
             "escrow_includes_insurance": False,
-            "origination_date": f"{today.year - 9}-11-01",
+            "origination_date": f"{eu1_orig_yr}-11-01",
             "original_principal": 92000.0,
-            "maturity_date": f"{today.year + 7}-11-01",
+            "maturity_date": f"{eu1_orig_yr + 16}-11-01",
             "balance_as_of": as_of_str,
         },
     ]

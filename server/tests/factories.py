@@ -9,10 +9,13 @@ from __future__ import annotations
 import zipfile
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, date, datetime
+from datetime import tzinfo as TzInfo
 from pathlib import Path
 from typing import Any
 from xml.sax import saxutils
 
+import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -245,3 +248,25 @@ def make_mcp_factory(
         yield session
 
     return _factory
+
+
+# ── Clocks ────────────────────────────────────────────────────────────────
+
+
+def freeze_utc_date(monkeypatch: pytest.MonkeyPatch, target: date) -> None:
+    """Freeze ``financial_planner.util.dates.datetime.now(UTC)`` to midday UTC on ``target``.
+
+    Subclasses ``datetime`` so ``fromisoformat``, ``strptime``, and ``isinstance(..., datetime)``
+    checks (e.g., inside ``parse_iso_utc``) remain intact.
+    """
+    import financial_planner.util.dates as dates_mod
+
+    class _FixedUtcDatetime(datetime):
+        @classmethod
+        def now(cls, tz: TzInfo | None = None) -> _FixedUtcDatetime:
+            base = cls(target.year, target.month, target.day, 12, 0, tzinfo=UTC)
+            if tz is None:
+                return base.replace(tzinfo=None)
+            return base if tz is UTC else base.astimezone(tz)
+
+    monkeypatch.setattr(dates_mod, "datetime", _FixedUtcDatetime)
