@@ -739,7 +739,7 @@ def _simulate_single_path(
     else:
         init_net_w = 0.0
     raw_init_wr = (init_net_w / start_port) if start_port > 0.0 else 0.0
-    guardrails_upper_wr = (raw_init_wr if raw_init_wr >= 0.005 else 0.04) * 1.20
+    guardrails_upper_wr = max(raw_init_wr, 0.04) * 1.20
     guardrails_lower_wr = (raw_init_wr * 0.80) if raw_init_wr >= 0.005 else -1.0
 
     balances: list[float] = []
@@ -953,7 +953,7 @@ def _run_mc_vectorized(
 
     curr_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
     raw_init_wr = (init_net_w / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.0
-    guardrails_upper_wr = (raw_init_wr if raw_init_wr >= 0.005 else 0.04) * 1.20
+    guardrails_upper_wr = max(raw_init_wr, 0.04) * 1.20
     guardrails_lower_wr = (raw_init_wr * 0.80) if raw_init_wr >= 0.005 else -1.0
 
     bal_matrix = np.zeros((n_runs, n_years), dtype=np.float64) if record_matrix else None

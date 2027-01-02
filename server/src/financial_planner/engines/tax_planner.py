@@ -23,6 +23,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from ..connectors.market_data import (
+    PRESERVE_PREFIXES,
     PRESERVED_YAHOO_EXCHANGE_SUFFIXES,
     normalize_ticker_for_yahoo,
 )
@@ -38,7 +39,8 @@ from ..util.numbers import validate_int_range as _validate_int_range
 VALID_TAX_RESIDENCY_PACKS = {"US", "ES", "US_ES", "EU_GENERIC"}
 IRA_PERMANENT_DISALLOWANCE_BUCKETS = {"tax_deferred", "tax_free"}
 TAXABLE_INCOME_BUCKETS = {"taxable", "cash"}
-FOREIGN_FUND_SUFFIXES = PRESERVED_YAHOO_EXCHANGE_SUFFIXES
+FOREIGN_FUND_SUFFIXES = (".MC", ".DE", ".AS", ".PA", ".L", ".MI", ".SW", ".TO", ".IR")
+_WASH_SALE_EXCHANGE_SUFFIXES = PRESERVED_YAHOO_EXCHANGE_SUFFIXES
 _US_EXCHANGE_PREFIXES: frozenset[str] = frozenset({"NYSE", "NASDAQ", "AMEX", "ARCA", "BATS", "NYSEARCA", "OTC", "OPRA"})
 
 TAX_INEFFICIENT_TICKERS = {
@@ -114,6 +116,39 @@ def _build_latest_ticker_prices_usd(
     return {k: v[1] for k, v in prices_with_date.items()}, warnings
 
 
+def _wash_sale_bare_bases(raw: str) -> list[str]:
+    """Return bare base ticker candidates for wash-sale matching (excluding synthetic PRESERVE_PREFIXES).
+
+    Handles colon-prefixed symbols that also carry a Yahoo dot suffix (e.g. `LON:VUSA.L`, `AMS:VUSA.AS`,
+    `LSE:VUSA.L`) by stripping the colon prefix first and then any `_WASH_SALE_EXCHANGE_SUFFIXES` suffix
+    from the post-colon symbol rather than emitting bogus `LON:VUSA` or `VUSA-L` variants.
+    """
+    if not raw or raw.startswith(PRESERVE_PREFIXES):
+        return []
+    bases: list[str] = []
+    symbol = raw
+    if ":" in raw:
+        prefix, post = raw.split(":", 1)
+        post_clean = post.strip()
+        if not post_clean:
+            return []
+        if any(post_clean.endswith(suf) for suf in _WASH_SALE_EXCHANGE_SUFFIXES):
+            stripped = post_clean.rsplit(".", 1)[0].strip()
+            if len(stripped) >= 3:
+                bases.append(stripped)
+            elif prefix.strip() in _US_EXCHANGE_PREFIXES and stripped:
+                bases.append(stripped)
+            return bases
+        if prefix.strip() in _US_EXCHANGE_PREFIXES or len(post_clean) >= 3:
+            bases.append(post_clean)
+        return bases
+    if any(symbol.endswith(suf) for suf in _WASH_SALE_EXCHANGE_SUFFIXES):
+        stripped = symbol.rsplit(".", 1)[0].strip()
+        if len(stripped) >= 3:
+            bases.append(stripped)
+    return bases
+
+
 def _ticker_patterns(ticker: str) -> list[re.Pattern[str]]:
     """Build boundary regexes matching `ticker` (and its bare base symbol for exchange-qualified tickers).
 
@@ -122,13 +157,8 @@ def _ticker_patterns(ticker: str) -> list[re.Pattern[str]]:
     """
     raw = ticker.strip().upper()
     candidates: list[str] = [raw]
-    if ":" in raw:
-        base = raw.split(":", 1)[1]
-        if base and base not in candidates:
-            candidates.append(base)
-    if any(raw.endswith(suf) for suf in FOREIGN_FUND_SUFFIXES):
-        base = raw.rsplit(".", 1)[0]
-        if len(base) >= 3 and base not in candidates:
+    for base in _wash_sale_bare_bases(raw):
+        if base not in candidates:
             candidates.append(base)
 
     patterns: list[re.Pattern[str]] = []
@@ -139,10 +169,13 @@ def _ticker_patterns(ticker: str) -> list[re.Pattern[str]]:
 
 
 def _canonical_ticker_set(ticker: str) -> frozenset[str]:
-    """Return canonical uppercase ticker variants preserving exchange identity across markets.
+    """Return canonical uppercase ticker variants including bare base symbols for wash-sale checks.
 
-    Uses `normalize_ticker_for_yahoo` so same-exchange aliases (e.g. `ETR:DBK` and `DBK.DE`)
-    match while distinct listings (e.g. `ABC.L` vs `ABC`, `ABC.DE` vs `ABC.MC`) stay separate.
+    Uses `normalize_ticker_for_yahoo` so exchange aliases (e.g. `ETR:DBK` and `DBK.DE`) match,
+    and also adds the bare base symbol when `len(base) >= 3` for exchange-qualified tickers
+    (`_WASH_SALE_EXCHANGE_SUFFIXES` or colon-prefixed exchanges, excluding `PRESERVE_PREFIXES`)
+    so cross-exchange buys like `VUSA.L` vs `VUSA`, `VUSA.AS`, `LON:VUSA.L`, or `AMS:VUSA.AS`
+    are caught while short tickers like `BP.L` vs `BP` stay separate.
     """
     raw = ticker.strip().upper()
     variants: set[str] = set()
@@ -151,10 +184,9 @@ def _canonical_ticker_set(ticker: str) -> frozenset[str]:
         y = normalize_ticker_for_yahoo(raw).strip().upper()
         if y:
             variants.add(y)
-        if ":" in raw:
-            prefix, base = raw.split(":", 1)
-            if prefix.strip() in _US_EXCHANGE_PREFIXES and base.strip():
-                variants.add(base.strip())
+        variants.update(_wash_sale_bare_bases(raw))
+        if ":" not in raw and ":" not in y:
+            variants.update(_wash_sale_bare_bases(y))
     return frozenset(variants)
 
 
@@ -237,11 +269,7 @@ def analyze_tax_loss_harvesting(
     pack = _normalize_tax_pack(tax_residency_pack, profile)
     min_loss_usd_val = _validate_finite_number("min_loss_usd", min_loss_usd, min_val=0.0)
     min_loss_pct_val = _validate_finite_number("min_loss_pct", min_loss_pct, min_val=0.0, max_val=100.0)
-    eff_marginal = (
-        round(profile.planning_assumptions.effective_income_tax_rate * 100.0, 4)
-        if marginal_tax_rate_pct is None
-        else marginal_tax_rate_pct
-    )
+    eff_marginal = 24.0 if marginal_tax_rate_pct is None else marginal_tax_rate_pct
     eff_ltcg = (
         round(profile.planning_assumptions.capital_gains_tax_rate * 100.0, 4)
         if ltcg_tax_rate_pct is None
@@ -912,11 +940,7 @@ def simulate_tax_plan(
     pack = _normalize_tax_pack(tax_residency_pack, profile)
     requested_conv = _validate_finite_number("roth_conversion_usd", roth_conversion_usd, min_val=0.0)
     gain_target = _validate_finite_number("gain_harvest_target_usd", gain_harvest_target_usd, min_val=0.0)
-    eff_marginal = (
-        round(profile.planning_assumptions.effective_income_tax_rate * 100.0, 4)
-        if marginal_tax_rate_pct is None
-        else marginal_tax_rate_pct
-    )
+    eff_marginal = 24.0 if marginal_tax_rate_pct is None else marginal_tax_rate_pct
     eff_ltcg = (
         round(profile.planning_assumptions.capital_gains_tax_rate * 100.0, 4)
         if ltcg_tax_rate_pct is None

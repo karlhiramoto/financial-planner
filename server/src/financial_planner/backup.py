@@ -54,7 +54,7 @@ from .connector_config import (
     SLUG_RE,
 )
 from .connector_config import validate_portal_url as _validate_portal_url
-from .connectors.base import allow_local_api_base, validate_secure_endpoint_url
+from .connectors.base import allow_local_api_base, redact_secrets, validate_secure_endpoint_url
 from .connectors.enable_banking import (
     EB_BACKFILLED_ACCOUNTS_KEY,
     EB_MAX_SUPPORTED_LOOKBACK_KEY,
@@ -65,7 +65,7 @@ from .connectors.enable_banking import (
     validate_enable_banking_aspsp_name,
 )
 from .connectors.gdrive_statements import resolve_confined_path
-from .connectors.ibkr import validate_ibkr_flex_base_url, validate_ibkr_mcp_url
+from .connectors.ibkr import validate_ibkr_flex_base_url, validate_ibkr_mcp_url, validate_ibkr_token_url
 from .connectors.plaid import (
     DEFAULT_PLAID_ENVIRONMENT,
     SHARED_PLAID_SECRET_ID,
@@ -411,8 +411,16 @@ def validate_and_sanitize_institution(
     raw: dict[str, Any],
     *,
     strip_ledger_coupled: bool = False,
+    drop_unpinned_legacy_urls: bool = False,
+    warnings_out: list[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Validate an institution record (SSRF/portal URLs & allowlisted config) and strip legacy session_id.
+
+    When ``drop_unpinned_legacy_urls=True`` (used by backup export/inspect/import so one legacy
+    saved URL cannot brick all backups or restores), newly pinned/tightened URL checks
+    (`ibkr_flex`, `ibkr_mcp`, `schwab_api`, `schwab_mcp`, `teller`, and generic non-`redirect_url`
+    endpoints) drop the offending key and append a warning to ``warnings_out`` instead of aborting.
+    Core connectors (`plaid`, `enable_banking`, `robinhood_mcp`) and `redirect_url` stay strict.
 
     Returns `(sanitized_institution_dict, had_legacy_session_id)`.
     """
@@ -512,22 +520,39 @@ def validate_and_sanitize_institution(
                 cleaned_cfg[url_key] = validate_robinhood_oauth_url(raw_url)
             elif connector_type == "robinhood_mcp" and url_key == "redirect_url":
                 cleaned_cfg[url_key] = validate_robinhood_redirect_uri(raw_url)
-            elif connector_type == "ibkr_flex" and url_key in {"base_url", "api_base_url"}:
-                cleaned_cfg[url_key] = validate_ibkr_flex_base_url(raw_url)
-            elif connector_type == "ibkr_mcp" and url_key == "mcp_url":
-                cleaned_cfg[url_key] = validate_ibkr_mcp_url(raw_url)
-            elif connector_type == "schwab_api" and url_key in {"api_base_url", "base_url"}:
-                cleaned_cfg[url_key] = validate_schwab_api_base_url(raw_url)
-            elif connector_type == "schwab_api" and url_key == "oauth_token_url":
-                cleaned_cfg[url_key] = validate_schwab_token_url(raw_url)
-            elif connector_type == "schwab_mcp" and url_key == "mcp_url":
-                cleaned_cfg[url_key] = validate_schwab_mcp_url(raw_url)
-            elif connector_type == "teller" and url_key == "api_base_url":
-                cleaned_cfg[url_key] = validate_teller_api_base_url(raw_url)
             elif url_key == "redirect_url":
                 cleaned_cfg[url_key] = validate_secure_endpoint_url(raw_url, allow_localhost=True)
             else:
-                cleaned_cfg[url_key] = validate_secure_endpoint_url(raw_url, allow_localhost=allow_local_api_base())
+                try:
+                    if connector_type == "ibkr_flex" and url_key in {"base_url", "api_base_url"}:
+                        cleaned_cfg[url_key] = validate_ibkr_flex_base_url(raw_url)
+                    elif connector_type == "ibkr_mcp" and url_key == "mcp_url":
+                        cleaned_cfg[url_key] = validate_ibkr_mcp_url(raw_url)
+                    elif connector_type == "ibkr_mcp" and url_key == "oauth_token_url":
+                        cleaned_cfg[url_key] = validate_ibkr_token_url(raw_url)
+                    elif connector_type == "schwab_api" and url_key in {"api_base_url", "base_url"}:
+                        cleaned_cfg[url_key] = validate_schwab_api_base_url(raw_url)
+                    elif connector_type in {"schwab_api", "schwab_mcp"} and url_key == "oauth_token_url":
+                        cleaned_cfg[url_key] = validate_schwab_token_url(raw_url)
+                    elif connector_type == "schwab_mcp" and url_key == "mcp_url":
+                        cleaned_cfg[url_key] = validate_schwab_mcp_url(raw_url)
+                    elif connector_type == "teller" and url_key == "api_base_url":
+                        cleaned_cfg[url_key] = validate_teller_api_base_url(raw_url)
+                    else:
+                        cleaned_cfg[url_key] = validate_secure_endpoint_url(
+                            raw_url, allow_localhost=allow_local_api_base()
+                        )
+                except ValueError as exc:
+                    if not drop_unpinned_legacy_urls:
+                        raise
+                    cleaned_cfg.pop(url_key, None)
+                    if warnings_out is not None:
+                        warn_msg = (
+                            f"Dropped legacy or non-canonical '{url_key}' from institution "
+                            f"'{inst_id}' ({connector_type}): {redact_secrets(str(exc))}"
+                        )
+                        if warn_msg not in warnings_out:
+                            warnings_out.append(warn_msg)
 
     for days_key in ("tx_lookback_days", "lookback_days"):
         if days_key in cleaned_cfg:
@@ -2031,8 +2056,21 @@ def create_backup_archive(
     raw_institutions = repo.list_institutions(enabled_only=False)
     strip_cursors = scope == "connections_config"
     sanitized_institutions: list[dict[str, Any]] = []
+    export_warnings: list[str] = []
+    dropped_url_keys_by_inst: dict[str, set[str]] = {}
+    url_keys_checked = ("mcp_url", "base_url", "api_base_url", "oauth_token_url", "redirect_url")
     for inst in raw_institutions:
-        sanitized, _ = validate_and_sanitize_institution(inst, strip_ledger_coupled=strip_cursors)
+        sanitized, _ = validate_and_sanitize_institution(
+            inst,
+            strip_ledger_coupled=strip_cursors,
+            drop_unpinned_legacy_urls=True,
+            warnings_out=export_warnings,
+        )
+        raw_cfg_obj = inst.get("config")
+        raw_cfg: dict[str, Any] = raw_cfg_obj if isinstance(raw_cfg_obj, dict) else {}
+        dropped_keys = {k for k in url_keys_checked if k in raw_cfg and k not in sanitized["config"]}
+        if dropped_keys:
+            dropped_url_keys_by_inst[sanitized["id"]] = dropped_keys
         sanitized_institutions.append(sanitized)
 
     gdrive_folders_dump = []
@@ -2119,13 +2157,21 @@ def create_backup_archive(
                         parsed = json.loads(raw_cfg_json or "{}")
                     except (TypeError, ValueError):
                         continue
-                    if isinstance(parsed, dict) and "session_id" in parsed:
-                        parsed.pop("session_id", None)
-                        snap_conn.execute(
-                            "UPDATE institutions SET config_json = ? WHERE id = ?",
-                            (json.dumps(parsed), row_id),
-                        )
-                        scrubbed_any = True
+                    if isinstance(parsed, dict):
+                        row_changed = False
+                        if "session_id" in parsed:
+                            parsed.pop("session_id", None)
+                            row_changed = True
+                        for dropped_key in dropped_url_keys_by_inst.get(str(row_id), ()):
+                            if dropped_key in parsed:
+                                parsed.pop(dropped_key, None)
+                                row_changed = True
+                        if row_changed:
+                            snap_conn.execute(
+                                "UPDATE institutions SET config_json = ? WHERE id = ?",
+                                (json.dumps(parsed), row_id),
+                            )
+                            scrubbed_any = True
                 if scrubbed_any:
                     snap_conn.commit()
                     snap_conn.execute("VACUUM;")
@@ -2217,6 +2263,7 @@ def create_backup_archive(
             "summary": summary,
             "required_credentials": required_creds_manifest,
             "required_credentials_summary": summarize_credential_checklist(source_checklist),
+            "warnings": export_warnings,
         }
     finally:
         if tmp_zip.exists():
@@ -2374,7 +2421,10 @@ def inspect_backup_source(
             validated_institutions: list[dict[str, Any]] = []
             for raw_inst in institutions_raw:
                 sanitized, _ = validate_and_sanitize_institution(
-                    raw_inst, strip_ledger_coupled=(export_scope == "connections_config")
+                    raw_inst,
+                    strip_ledger_coupled=(export_scope == "connections_config"),
+                    drop_unpinned_legacy_urls=True,
+                    warnings_out=warnings,
                 )
                 validated_institutions.append(sanitized)
 
@@ -2454,7 +2504,12 @@ def inspect_backup_source(
             _validate_property_portal_rows(db_info.get("property_portals") or [])
             validated_institutions = []
             for raw_inst in db_info["institutions"]:
-                sanitized, _ = validate_and_sanitize_institution(raw_inst, strip_ledger_coupled=False)
+                sanitized, _ = validate_and_sanitize_institution(
+                    raw_inst,
+                    strip_ledger_coupled=False,
+                    drop_unpinned_legacy_urls=True,
+                    warnings_out=warnings,
+                )
                 validated_institutions.append(sanitized)
 
             if db_info["foreign_key_violations_count"] > 0:
@@ -2603,7 +2658,11 @@ def _sync_raw_db_allocation_targets_to_profile(
     return UserProfile.model_validate(data)
 
 
-def _stage_and_migrate_db(staged_db_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+def _stage_and_migrate_db(
+    staged_db_path: Path,
+    *,
+    warnings_out: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     """Validate, migrate (`v0`..`v7`->`v8`), scrub legacy `session_id`, and verify integrity on a staged DB."""
     pre_info = inspect_sqlite_database(staged_db_path)
     if pre_info["needs_app_upgrade"]:
@@ -2618,7 +2677,12 @@ def _stage_and_migrate_db(staged_db_path: Path) -> tuple[dict[str, Any], list[di
     sanitized_institutions: list[dict[str, Any]] = []
     legacy_sessions_scrubbed = 0
     for raw_inst in pre_info["institutions"]:
-        sanitized, _ = validate_and_sanitize_institution(raw_inst, strip_ledger_coupled=False)
+        sanitized, _ = validate_and_sanitize_institution(
+            raw_inst,
+            strip_ledger_coupled=False,
+            drop_unpinned_legacy_urls=True,
+            warnings_out=warnings_out,
+        )
         sanitized_institutions.append(sanitized)
     sanitized_portals = _validate_property_portal_rows(pre_info.get("property_portals") or [])
 
@@ -2832,15 +2896,20 @@ def import_backup_source(
         }
         staged_institutions: list[dict[str, Any]] = []
         legacy_sessions_scrubbed = 0
+        staged_url_warnings: list[str] = []
 
         if not credentials_only:
             if is_raw_db:
                 staged_db_path = staging_dir / "staged_ledger.db"
                 shutil.copy2(source_file, staged_db_path)
-                migration_res, staged_institutions, legacy_sessions_scrubbed = _stage_and_migrate_db(staged_db_path)
+                migration_res, staged_institutions, legacy_sessions_scrubbed = _stage_and_migrate_db(
+                    staged_db_path, warnings_out=staged_url_warnings
+                )
             elif export_scope == "full":
                 staged_db_path = extracted["ledger.db"]
-                migration_res, staged_institutions, legacy_sessions_scrubbed = _stage_and_migrate_db(staged_db_path)
+                migration_res, staged_institutions, legacy_sessions_scrubbed = _stage_and_migrate_db(
+                    staged_db_path, warnings_out=staged_url_warnings
+                )
                 if is_zip and "profile.yaml" in extracted:
                     staged_fx_rates, _ = LedgerRepository(staged_db_path).get_display_fx_rates()
                     imported_profile = parse_profile_bytes(
@@ -2872,7 +2941,12 @@ def import_backup_source(
                 else:
                     raise ValueError("Invalid 'connections_config.institutions' field in manifest.json.")
                 for raw_inst in insts_iter:
-                    sanitized, had_sess = validate_and_sanitize_institution(raw_inst, strip_ledger_coupled=True)
+                    sanitized, had_sess = validate_and_sanitize_institution(
+                        raw_inst,
+                        strip_ledger_coupled=True,
+                        drop_unpinned_legacy_urls=True,
+                        warnings_out=staged_url_warnings,
+                    )
                     if had_sess:
                         legacy_sessions_scrubbed += 1
                     staged_institutions.append(sanitized)
@@ -3004,6 +3078,9 @@ def import_backup_source(
 
         conflicts: list[str] = []
         warnings: list[str] = []
+        for w in [*staged_url_warnings, *(safety_res.get("warnings") or [])]:
+            if w and w not in warnings:
+                warnings.append(w)
         imported_summary: dict[str, int] = {}
 
         # Keep a standalone rollback DB copy in staging so any mid-import failure rolls back DB + profile atomically.
@@ -3077,7 +3154,12 @@ def import_backup_source(
             try:
                 with target_repo.immediate_transaction() as conn:
                     for raw_inst in staged_institutions:
-                        sanitized, _ = validate_and_sanitize_institution(raw_inst, strip_ledger_coupled=True)
+                        sanitized, _ = validate_and_sanitize_institution(
+                            raw_inst,
+                            strip_ledger_coupled=True,
+                            drop_unpinned_legacy_urls=True,
+                            warnings_out=warnings,
+                        )
                         iid = sanitized["id"]
                         existing = target_repo.get_institution(iid, conn=conn)
                         if existing is None:
@@ -3141,6 +3223,8 @@ def import_backup_source(
                             revalidated, _ = validate_and_sanitize_institution(
                                 {**sanitized, "config": merged_cfg},
                                 strip_ledger_coupled=False,
+                                drop_unpinned_legacy_urls=True,
+                                warnings_out=warnings,
                             )
                             upsert_payload: dict[str, Any] = {
                                 "id": iid,

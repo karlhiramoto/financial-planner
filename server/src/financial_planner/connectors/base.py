@@ -101,10 +101,12 @@ def validate_secure_endpoint_url(
     else:
         raise ValueError("Endpoint URL must use HTTPS (or http://localhost / http://127.0.0.1 for local testing).")
 
-    if not is_local:
+    try:
         port = parsed.port
-        if port is not None and port != 443:
-            raise ValueError(f"Non-default port '{port}' is not permitted for remote endpoint URLs.")
+    except ValueError as exc:
+        raise ValueError("Endpoint URL has an invalid port number.") from exc
+    if not is_local and allowed_host_suffixes is not None and port is not None and port != 443:
+        raise ValueError(f"Non-default port '{port}' is not permitted for remote endpoint URLs.")
 
     if not allow_query_fragment and (
         parsed.params or parsed.query or parsed.fragment or any(ch in cleaned for ch in ("?", "#", ";"))

@@ -1407,12 +1407,8 @@ def _map_broker_csv_action(action_raw: str, amount: float, *, has_symbol: bool =
     ):
         return ("deposit" if amount >= 0 else "withdrawal"), "Transfer"
     if has_symbol and re.search(r"\b(?:split|reorg(?:anization)?|spin[- ]?off)\b", act):
-        if "cash" in act and amount > 0:
-            return "dividend", "Dividends"
         return "corporate_action", "Investment"
     if re.search(r"\b(?:stock\s+split|reverse\s+split|spin[- ]?off)\b", act):
-        if "cash" in act and amount > 0:
-            return "dividend", "Dividends"
         return "corporate_action", "Investment"
     return ("spend" if amount < 0 else "deposit"), "Uncategorized"
 
@@ -2147,7 +2143,10 @@ def parse_broker_or_bank_csv(
                 f"broker_csv:{acc_id}:{sig[0]}:{sig[1]}:{sig[2]}:{sig[3]}:{sig[4]}:{occ}".encode("utf-8")
             ).hexdigest()[:24]
             raw_tx_qty = parse_number(row.get(tx_qty_col), eu_locale=eu_locale) if tx_qty_col else None
-            tx_qty = abs(raw_tx_qty) if (raw_tx_qty is not None and abs(raw_tx_qty) > 1e-9) else None
+            if tx_type == "corporate_action":
+                tx_qty = raw_tx_qty if (raw_tx_qty is not None and abs(raw_tx_qty) > 1e-9) else None
+            else:
+                tx_qty = abs(raw_tx_qty) if (raw_tx_qty is not None and abs(raw_tx_qty) > 1e-9) else None
             norm_tx_sym = normalize_ticker_for_yahoo(sym) if sym else None
             repo.upsert_transaction(
                 {

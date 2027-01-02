@@ -29,7 +29,7 @@ from ..connectors.enable_banking import (
     validate_enable_banking_app_id,
     validate_enable_banking_aspsp_name,
 )
-from ..connectors.ibkr import validate_ibkr_flex_base_url, validate_ibkr_mcp_url
+from ..connectors.ibkr import validate_ibkr_flex_base_url, validate_ibkr_mcp_url, validate_ibkr_token_url
 from ..connectors.plaid import (
     DEFAULT_PLAID_ENVIRONMENT,
     SHARED_PLAID_SECRET_ID,
@@ -283,9 +283,11 @@ def register(ctx: ToolContext) -> None:
                         cleaned_cfg[url_key] = validate_ibkr_flex_base_url(raw_url)
                     elif connector_type == "ibkr_mcp" and url_key == "mcp_url":
                         cleaned_cfg[url_key] = validate_ibkr_mcp_url(raw_url)
+                    elif connector_type == "ibkr_mcp" and url_key == "oauth_token_url":
+                        cleaned_cfg[url_key] = validate_ibkr_token_url(raw_url)
                     elif connector_type == "schwab_api" and url_key in {"api_base_url", "base_url"}:
                         cleaned_cfg[url_key] = validate_schwab_api_base_url(raw_url)
-                    elif connector_type == "schwab_api" and url_key == "oauth_token_url":
+                    elif connector_type in {"schwab_api", "schwab_mcp"} and url_key == "oauth_token_url":
                         cleaned_cfg[url_key] = validate_schwab_token_url(raw_url)
                     elif connector_type == "schwab_mcp" and url_key == "mcp_url":
                         cleaned_cfg[url_key] = validate_schwab_mcp_url(raw_url)

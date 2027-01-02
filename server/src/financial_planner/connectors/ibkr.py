@@ -70,6 +70,13 @@ def validate_ibkr_mcp_url(url: str | None) -> str:
     raw = str(url or IBKR_MCP_DEFAULT_URL).strip() or IBKR_MCP_DEFAULT_URL
     return validate_pinned_endpoint_url(raw, allowed_host_suffixes=IBKR_MCP_ALLOWED_HOSTS).rstrip("/")
 
+
+def validate_ibkr_token_url(url: str | None) -> str:
+    """Validate and host-pin an optional IBKR OAuth token endpoint URL."""
+    raw = str(url or "").strip()
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=IBKR_MCP_ALLOWED_HOSTS).rstrip("/")
+
+
 IBKR_READONLY_ALLOWLIST: frozenset[str] = frozenset(
     {
         "get_accounts",

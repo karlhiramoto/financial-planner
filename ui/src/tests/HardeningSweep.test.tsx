@@ -2,10 +2,12 @@ import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { BackupRestoreCard } from '../components/BackupRestoreCard';
 import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { OverviewTab } from '../components/OverviewTab';
 import { TaxTab, TaxLossHarvestingReport, TaxPlanSimulation } from '../components/TaxTab';
 import { HostBridge, NetWorthSummary } from '../types';
+import { makeConnections } from './fixtures';
 
 function makeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
@@ -543,5 +545,143 @@ describe('PR 1 UI hardening regressions', () => {
     });
     const lastTaxCall = [...callServerTool.mock.calls].reverse().find((c) => c[1]?.tab === 'tax');
     expect((lastTaxCall?.[1]?.filters as Record<string, unknown> | undefined)?.tax_residency_pack).toBe('ES');
+  });
+
+  it('does not commit tax_residency_pack from a partial dashboard_state payload and rolls back failed Recalculate to US after complete load', async () => {
+    let phase: 'partial' | 'complete' | 'fail' = 'partial';
+    const callServerTool = vi.fn(async (_toolName: string, args: Record<string, unknown>) => {
+      if (args.tab === 'tax') {
+        if (phase === 'partial') {
+          return {
+            server_api_version: 18,
+            data_mode: 'live',
+            tlh: makeTlh('EU_GENERIC'),
+          };
+        }
+        if (phase === 'complete') {
+          return {
+            server_api_version: 18,
+            data_mode: 'live',
+            tlh: makeTlh('US'),
+            tax_plan: makeTaxPlan('US'),
+          };
+        }
+        throw new Error('Tax RPC failed');
+      }
+      return {
+        server_api_version: 18,
+        data_mode: 'live',
+        net_worth: SAMPLE_NW,
+      };
+    });
+
+    render(
+      <App
+        testBridge={makeBridge({ callServerTool })}
+        initialState={{
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          net_worth: SAMPLE_NW,
+        }}
+      />,
+    );
+
+    // 1. Partial payload (tlh only, missing tax_plan) triggers incomplete-payload rollback:
+    // committedTaxFiltersRef must remain '' (NOT stuck on 'EU_GENERIC').
+    await act(async () => {
+      fireEvent.click(screen.getByRole('tab', { name: /Tax & TLH/i }));
+    });
+    await waitFor(() =>
+      expect(screen.getAllByRole('alert').some((el) => /incomplete|missing/i.test(el.textContent ?? ''))).toBe(true),
+    );
+    expect((screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement).value).toBe('US_ES');
+
+    // 2. Complete payload populates 'US'; subsequent failed Recalculate from 'ES' rolls back to 'US'.
+    phase = 'complete';
+    await act(async () => {
+      fireEvent.click(screen.getByRole('tab', { name: /Overview/i }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('tab', { name: /Tax & TLH/i }));
+    });
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement).value).toBe('US');
+    });
+
+    phase = 'fail';
+    fireEvent.change(screen.getByLabelText(/Tax Residency Pack/i), { target: { value: 'ES' } });
+    fireEvent.click(screen.getByRole('button', { name: /Recalculate/i }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').some((el) => /Tax RPC failed/.test(el.textContent ?? ''))).toBe(true);
+      expect((screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement).value).toBe('US');
+    });
+  });
+
+  it('BackupRestoreCard renders warnings returned by app_export_backup', async () => {
+    const callServerTool = vi.fn(async (toolName: string) => {
+      if (toolName === 'app_list_backups') {
+        return { backups: [], backups_dir: '/tmp/backups' };
+      }
+      if (toolName === 'app_export_backup') {
+        return {
+          status: 'exported',
+          filename: 'financial-planner-backup-test.zip',
+          backup_path: '/tmp/backups/financial-planner-backup-test.zip',
+          size_bytes: 2048,
+          scope: 'full',
+          schema_version: 8,
+          has_encrypted_credentials: false,
+          encrypted_credentials_count: 0,
+          summary: { institutions: 1 },
+          warnings: ["Dropped legacy or non-canonical 'mcp_url' from institution 'schwab_leg' (schwab_mcp)"],
+        };
+      }
+      return {};
+    });
+
+    render(
+      <BackupRestoreCard
+        connections={makeConnections()}
+        dataMode="live"
+        bridge={makeBridge({ callServerTool })}
+        onRefresh={vi.fn(async () => {})}
+        onChecklistAction={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Create Export Backup/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/Dropped legacy or non-canonical 'mcp_url'/i)).toBeInTheDocument();
+    });
+
+    // When warnings is empty, no warning list renders
+    callServerTool.mockImplementationOnce(async (toolName: string) => {
+      if (toolName === 'app_export_backup') {
+        return {
+          status: 'exported',
+          filename: 'financial-planner-backup-clean.zip',
+          backup_path: '/tmp/backups/financial-planner-backup-clean.zip',
+          size_bytes: 2048,
+          scope: 'full',
+          schema_version: 8,
+          has_encrypted_credentials: false,
+          encrypted_credentials_count: 0,
+          summary: { institutions: 1 },
+          warnings: [],
+        };
+      }
+      return {};
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Create Export Backup/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/financial-planner-backup-clean\.zip/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Dropped legacy or non-canonical/i)).not.toBeInTheDocument();
+    expect(document.querySelector('ul.fp-alert--warn')).toBeNull();
   });
 });

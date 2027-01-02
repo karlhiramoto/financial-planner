@@ -42,6 +42,23 @@ _TRADE_DESC_QTY_RE = re.compile(
     r"^\s*(?:BUY|SELL|PURCHASE|SOLD)\s+([0-9]+(?:\.[0-9]+)?)\s+([A-Z0-9._\-:/]+)\b",
     re.IGNORECASE,
 )
+_CORP_ACTION_SPLIT_EXCLUDE_RE = re.compile(
+    r"\bnon[- ]?(?:(?:reverse|stock)[- ]?)?splits?\b"
+    r"|\b(?:(?:reverse|stock)[- ]?)?splits?[- ]adjusted\b"
+    r"|\bpost[- ](?:(?:reverse|stock)[- ]?)?splits?(?=\s+spin[- ]?off\b)",
+    re.IGNORECASE,
+)
+_CORP_ACTION_SPLIT_RE = re.compile(
+    r"\b(?:splits?|fraccionamiento|desdoblamiento|contrasplit)\b",
+    re.IGNORECASE,
+)
+_CORP_ACTION_CASH_OR_REDEMPTION_RE = re.compile(
+    r"\b(?:cash(?:\s*[-–—]\s*|\s+)(?:merger|reorg(?:anization)?|spin[- ]?off|payout|distribution)"
+    r"|(?:merger|reorg(?:anization)?|spin[- ]?off)(?:\s*[-–—]\s*|\s+)cash"
+    r"|cash[- ]?out|cash[- ]?in[- ]?lieu|in[- ]lieu\s+of\s+fractional"
+    r"|return[- ]of[- ]capital|return\s+of\s+capital|dividend|redemption|tender|surrender)\b",
+    re.IGNORECASE,
+)
 # Longest span between two observed balances that may be interpolated
 MAX_INTERPOLATION_GAP_DAYS = 400
 # How long the latest checkpoint is carried forward when no later observation exists
@@ -255,12 +272,33 @@ def _reconstruct_single_account(
             total_usd += val_local * fx.rate_to_usd(h_ccy, eval_date)
         return total_usd
 
-    # Tier 3: Split-aware trade replay (brokerage buy/sell transactions earlier than earliest holdings snapshot)
+    # Tier 3: Split-aware trade replay (brokerage buy/sell and non-split share-changing corporate actions)
     parsed_trades: list[tuple[str, str, str, float, str]] = []  # (date, tx_type, norm_ticker, split_adj_qty, ccy)
     if is_broker and transactions:
         for tx in transactions:
             t_type = str(tx.get("tx_type") or "").strip().lower()
-            if t_type not in {"buy", "sell"}:
+            if t_type == "corporate_action":
+                action_text = f"{tx.get('merchant') or ''} {tx.get('description') or ''}"
+                if _CORP_ACTION_SPLIT_RE.search(_CORP_ACTION_SPLIT_EXCLUDE_RE.sub(" ", action_text)):
+                    continue
+                raw_qty_signed = tx.get("quantity")
+                if raw_qty_signed is None or isinstance(raw_qty_signed, bool):
+                    continue
+                try:
+                    q_signed = float(raw_qty_signed)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(q_signed) or abs(q_signed) <= 1e-9:
+                    continue
+                if q_signed < 0.0:
+                    replay_type = "sell"
+                elif _CORP_ACTION_CASH_OR_REDEMPTION_RE.search(action_text):
+                    continue
+                else:
+                    replay_type = "buy"
+            elif t_type in {"buy", "sell"}:
+                replay_type = t_type
+            else:
                 continue
             sym, raw_qty = _extract_trade_ticker_and_qty(tx)
             if not sym or raw_qty is None:
@@ -269,7 +307,7 @@ def _reconstruct_single_account(
             sp_factor = _cumulative_split_factor_after(splits_by_sym.get(sym, []), t_date)
             adj_qty = raw_qty * sp_factor
             t_ccy = str(tx.get("currency") or acct_ccy).upper()
-            parsed_trades.append((t_date, t_type, sym, adj_qty, t_ccy))
+            parsed_trades.append((t_date, replay_type, sym, adj_qty, t_ccy))
         # Same-day buys precede sells so day-trades never clamp mid-day in forward (or reversed backward) replay
         parsed_trades.sort(key=lambda x: (x[0], 0 if x[1] == "buy" else 1))
 

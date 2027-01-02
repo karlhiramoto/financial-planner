@@ -3457,6 +3457,8 @@ class LedgerRepository:
                     """
                     SELECT rate, as_of_date, base_currency, quote_currency FROM fx_rates
                     WHERE UPPER(base_currency) = ? AND UPPER(quote_currency) = ?
+                      AND typeof(rate) IN ('integer', 'real')
+                      AND rate > 0 AND rate < 1e308
                     ORDER BY as_of_date DESC,
                              (CASE WHEN base_currency = UPPER(base_currency) AND quote_currency = UPPER(quote_currency) THEN 0 ELSE 1 END) ASC
                     LIMIT 1
@@ -3559,6 +3561,8 @@ class LedgerRepository:
                                         (CASE WHEN base_currency = UPPER(base_currency) AND quote_currency = UPPER(quote_currency) THEN 0 ELSE 1 END) ASC
                            ) AS rn
                     FROM fx_rates
+                    WHERE typeof(rate) IN ('integer', 'real')
+                      AND rate > 0 AND rate < 1e308
                 )
                 WHERE rn = 1
                 """

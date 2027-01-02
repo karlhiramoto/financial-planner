@@ -2088,4 +2088,294 @@ describe('McpApp Host Bridge Payload & Lifecycle Guards', () => {
     expect(screen.getByRole('tablist')).toBeInTheDocument();
     expect(screen.queryByTestId('inline-summary-card')).not.toBeInTheDocument();
   });
+
+  it('commits authoritative host ontoolresult tax_residency_pack without locking in-flight Recalculate drafts', async () => {
+    const makeTlh = (pack: string) => ({
+      as_of_date: '2026-06-15',
+      tax_residency_pack: pack,
+      fx_usd_per_eur: 1.1,
+      min_loss_usd: 500,
+      min_loss_pct: 5,
+      summary: {
+        total_taxable_lots: 0,
+        harvestable_lots_count: 0,
+        clean_harvestable_count: 0,
+        wash_sale_blocked_count: 0,
+        total_harvestable_loss_usd: 0,
+        clean_harvestable_loss_usd: 0,
+        estimated_tax_savings_usd: 0,
+      },
+      opportunities: [],
+      warnings: [],
+      read_only_notice: 'Read-only.',
+      advisory_disclaimer: 'Not tax advice.',
+    });
+    const makePlan = (pack: string) => ({
+      tax_year: 2026,
+      tax_residency_pack: pack,
+      fx_usd_per_eur: 1.1,
+      ytd_summary: {
+        realized_st_gain_usd: 0,
+        realized_lt_gain_usd: 0,
+        dividends_usd: 0,
+        interest_usd: 0,
+        taxes_withheld_usd: 0,
+        ingested_tax_forms: [],
+      },
+      gain_harvest_candidates: [],
+      roth_conversion_plan: {
+        requested_conversion_usd: 0,
+        tax_deferred_balance_usd: 0,
+        current_age: 40,
+        rmd_start_age: 73,
+        years_until_rmd: 33,
+        estimated_conversion_tax_usd: 0,
+        projected_annual_schedule: [],
+      },
+      asset_location_audit: [],
+      cross_border_watchpoints: [],
+      advisory_disclaimer: 'Not tax advice.',
+    });
+
+    let rejectTax!: (err: Error) => void;
+    mockState.callServerToolImpl = async (req) => {
+      if (req.arguments?.tab === 'tax') {
+        return new Promise((_res, rej) => {
+          rejectTax = rej;
+        });
+      }
+      return {
+        structuredContent: {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          net_worth: SAMPLE_NW,
+        },
+      };
+    };
+
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    await waitFor(() => expect(inst.callServerTool).toHaveBeenCalled());
+
+    // Host pushes a tlh-only tool_result when taxFiltersRef & committedTaxFiltersRef are both ''
+    await act(async () => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          active_tab: 'tax',
+          currency: 'USD',
+          data_mode: 'live',
+          tlh: makeTlh('US'),
+        },
+      });
+    });
+    expect((screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement).value).toBe('US');
+
+    // Start an in-flight Recalculate with draft 'ES'
+    fireEvent.change(screen.getByLabelText(/Tax Residency Pack/i), { target: { value: 'ES' } });
+    fireEvent.click(screen.getByRole('button', { name: /Recalculate/i }));
+    await waitFor(() => expect(typeof rejectTax).toBe('function'));
+
+    // Unrelated host tool_result carrying both tlh & tax_plan ('US') MUST NOT commit the in-flight 'ES' draft
+    await act(async () => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          active_tab: 'tax',
+          currency: 'USD',
+          data_mode: 'live',
+          tlh: makeTlh('US'),
+          tax_plan: makePlan('US'),
+        },
+      });
+    });
+
+    // Superseded in-flight rejection must immediately roll back the stranded 'ES' draft to 'US'
+    // (never leaving 'ES' displayed over 'US' data, and never surfacing a stale error banner).
+    await act(async () => {
+      rejectTax(new Error('Stale superseded RPC'));
+    });
+    expect((screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement).value).toBe('US');
+
+    // A fresh non-superseded failing Recalculate must also roll back to authoritative 'US'.
+    mockState.callServerToolImpl = async (req) => {
+      if (req.arguments?.tab === 'tax') {
+        throw new Error('Tax RPC failed');
+      }
+      return {
+        structuredContent: {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          net_worth: SAMPLE_NW,
+        },
+      };
+    };
+    fireEvent.change(screen.getByLabelText(/Tax Residency Pack/i), { target: { value: 'ES' } });
+    fireEvent.click(screen.getByRole('button', { name: /Recalculate/i }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').some((el) => /Tax RPC failed/.test(el.textContent ?? ''))).toBe(true);
+      expect((screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement).value).toBe('US');
+    });
+  });
+
+  it('rolls back to live committedTaxFiltersRef (not stale pre-await prev) when host ontoolresult supersedes after tab-away', async () => {
+    let rejectTax!: (err: Error) => void;
+    mockState.callServerToolImpl = async (req) => {
+      if (req.arguments?.tab === 'tax') {
+        return new Promise((_res, rej) => {
+          rejectTax = rej;
+        });
+      }
+      return {
+        structuredContent: {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          net_worth: SAMPLE_NW,
+        },
+      };
+    };
+
+    render(<App />);
+    const inst = mockState.lastInstance!;
+    await waitFor(() => expect(inst.callServerTool).toHaveBeenCalled());
+
+    // Render TaxTab with empty tax_residency_pack so both refs start at '' while the form is mounted
+    await act(async () => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          active_tab: 'tax',
+          currency: 'USD',
+          data_mode: 'live',
+          tlh: {
+            as_of_date: '2026-06-15',
+            tax_residency_pack: '',
+            fx_usd_per_eur: 1.1,
+            min_loss_usd: 500,
+            min_loss_pct: 5,
+            summary: {
+              total_taxable_lots: 0,
+              harvestable_lots_count: 0,
+              clean_harvestable_count: 0,
+              wash_sale_blocked_count: 0,
+              total_harvestable_loss_usd: 0,
+              clean_harvestable_loss_usd: 0,
+              estimated_tax_savings_usd: 0,
+            },
+            opportunities: [],
+            warnings: [],
+            read_only_notice: 'Read-only.',
+            advisory_disclaimer: 'Not tax advice.',
+          },
+          tax_plan: {
+            tax_year: 2026,
+            tax_residency_pack: '',
+            fx_usd_per_eur: 1.1,
+            ytd_summary: {
+              realized_st_gain_usd: 0,
+              realized_lt_gain_usd: 0,
+              dividends_usd: 0,
+              interest_usd: 0,
+              taxes_withheld_usd: 0,
+              ingested_tax_forms: [],
+            },
+            gain_harvest_candidates: [],
+            roth_conversion_plan: {
+              requested_conversion_usd: 0,
+              tax_deferred_balance_usd: 0,
+              current_age: 40,
+              rmd_start_age: 73,
+              years_until_rmd: 33,
+              estimated_conversion_tax_usd: 0,
+              projected_annual_schedule: [],
+            },
+            asset_location_audit: [],
+            cross_border_watchpoints: [],
+            advisory_disclaimer: 'Not tax advice.',
+          },
+        },
+      });
+    });
+    // Start Recalculate from empty committedTaxFiltersRef ('') with draft 'ES'
+    fireEvent.change(screen.getByLabelText(/Tax Residency Pack/i), { target: { value: 'ES' } });
+    fireEvent.click(screen.getByRole('button', { name: /Recalculate/i }));
+    await waitFor(() => expect(typeof rejectTax).toBe('function'));
+
+    // Switch away to Overview, then host delivers authoritative 'US' tax data
+    await act(async () => {
+      fireEvent.click(screen.getByRole('tab', { name: /Overview/i }));
+    });
+    await act(async () => {
+      inst.ontoolresult?.({
+        structuredContent: {
+          server_api_version: EXPECTED_SERVER_API_VERSION,
+          active_tab: 'overview',
+          currency: 'USD',
+          data_mode: 'live',
+          net_worth: SAMPLE_NW,
+          tlh: {
+            as_of_date: '2026-06-15',
+            tax_residency_pack: 'US',
+            fx_usd_per_eur: 1.1,
+            min_loss_usd: 500,
+            min_loss_pct: 5,
+            summary: {
+              total_taxable_lots: 0,
+              harvestable_lots_count: 0,
+              clean_harvestable_count: 0,
+              wash_sale_blocked_count: 0,
+              total_harvestable_loss_usd: 0,
+              clean_harvestable_loss_usd: 0,
+              estimated_tax_savings_usd: 0,
+            },
+            opportunities: [],
+            warnings: [],
+            read_only_notice: 'Read-only.',
+            advisory_disclaimer: 'Not tax advice.',
+          },
+          tax_plan: {
+            tax_year: 2026,
+            tax_residency_pack: 'US',
+            fx_usd_per_eur: 1.1,
+            ytd_summary: {
+              realized_st_gain_usd: 0,
+              realized_lt_gain_usd: 0,
+              dividends_usd: 0,
+              interest_usd: 0,
+              taxes_withheld_usd: 0,
+              ingested_tax_forms: [],
+            },
+            gain_harvest_candidates: [],
+            roth_conversion_plan: {
+              requested_conversion_usd: 0,
+              tax_deferred_balance_usd: 0,
+              current_age: 40,
+              rmd_start_age: 73,
+              years_until_rmd: 33,
+              estimated_conversion_tax_usd: 0,
+              projected_annual_schedule: [],
+            },
+            asset_location_audit: [],
+            cross_border_watchpoints: [],
+            advisory_disclaimer: 'Not tax advice.',
+          },
+        },
+      });
+    });
+
+    await act(async () => {
+      rejectTax(new Error('Superseded after tab-away'));
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('tab', { name: /Tax & TLH/i }));
+    });
+    expect((screen.getByLabelText(/Tax Residency Pack/i) as HTMLSelectElement).value).toBe('US');
+  });
 });

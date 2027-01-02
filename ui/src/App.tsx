@@ -807,6 +807,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         analystFiltersRef.current = nextAnalystFilters;
         setAnalystFilters(nextAnalystFilters);
       }
+      const hasCompleteTaxPayload = isPlainObject(data.tlh) && isPlainObject(data.tax_plan);
+      const isTaxPayload = isPlainObject(data.tlh) || isPlainObject(data.tax_plan);
       if (isPlainObject(data.tlh)) {
         const report = data.tlh as unknown as TaxLossHarvestingReport;
         setTlh(report);
@@ -831,6 +833,24 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           };
           taxFiltersRef.current = nextTax;
           setTaxFilters(nextTax);
+        }
+      }
+      if (
+        (hasCompleteTaxPayload || (source === 'tool_result' && isTaxPayload)) &&
+        !committedTaxFiltersRef.current.tax_residency_pack
+      ) {
+        const authoritativePack =
+          (isPlainObject(data.tlh)
+            ? (data.tlh as unknown as TaxLossHarvestingReport).tax_residency_pack
+            : undefined) ||
+          (isPlainObject(data.tax_plan)
+            ? (data.tax_plan as unknown as TaxPlanSimulation).tax_residency_pack
+            : undefined);
+        if (authoritativePack) {
+          committedTaxFiltersRef.current = {
+            ...committedTaxFiltersRef.current,
+            tax_residency_pack: authoritativePack,
+          };
         }
       }
       if (isPlainObject(data.spending)) {
@@ -2429,7 +2449,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             bridge={bridge}
             onRecalculate={async (next) => {
               const applyTaxFilters = async (target: TaxTabFilters): Promise<void> => {
-                const prev = committedTaxFiltersRef.current;
                 const seq = ++taxFilterSeqRef.current;
                 const startMode = dataModeRef.current;
                 taxFiltersRef.current = target;
@@ -2450,18 +2469,19 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                       },
                     },
                   );
-                  // Roll back if abandoned before settling and not yet committed by a superseding tax fetch.
+                  // Roll back to live committed filters if superseded/abandoned before settling
+                  // (whether user left the tab or an authoritative host tool_result superseded it).
                   if (
                     !applied &&
                     mountedRef.current &&
                     dataModeRef.current === startMode &&
                     taxFilterSeqRef.current === seq &&
                     taxFiltersRef.current === target &&
-                    committedTaxFiltersRef.current !== target &&
-                    activeTabRef.current !== 'tax'
+                    committedTaxFiltersRef.current !== target
                   ) {
-                    taxFiltersRef.current = prev;
-                    setTaxFilters(prev);
+                    const fallback = committedTaxFiltersRef.current;
+                    taxFiltersRef.current = fallback;
+                    setTaxFilters(fallback);
                   }
                 } catch (err) {
                   if (
@@ -2470,8 +2490,9 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
                     taxFilterSeqRef.current === seq &&
                     taxFiltersRef.current === target
                   ) {
-                    taxFiltersRef.current = prev;
-                    setTaxFilters(prev);
+                    const fallback = committedTaxFiltersRef.current;
+                    taxFiltersRef.current = fallback;
+                    setTaxFilters(fallback);
                   }
                   throw err;
                 }
