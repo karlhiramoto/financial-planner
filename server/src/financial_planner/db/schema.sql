@@ -358,6 +358,7 @@ CREATE INDEX IF NOT EXISTS idx_prop_ledger_prop_date ON property_ledger_entries(
 CREATE INDEX IF NOT EXISTS idx_acct_bal_hist_acct_date ON account_balance_history(account_id, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_sec_prices_sym_date ON security_prices(symbol, as_of_date);
 CREATE INDEX IF NOT EXISTS idx_prop_val_prop_date ON property_valuations(property_id, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_fx_rates_pair_date ON fx_rates(UPPER(base_currency), UPPER(quote_currency), as_of_date DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_dedup_primary
     ON accounts(dedup_group)
     WHERE dedup_group IS NOT NULL AND is_dedup_primary = 1 AND active = 1;

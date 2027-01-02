@@ -23,6 +23,7 @@ import { AccountsTab } from './components/AccountsTab';
 import { AllocationTab } from './components/AllocationTab';
 import { AnalystTab } from './components/AnalystTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { HeadlineTotals, InlineSummaryCard } from './components/InlineSummaryCard';
 import { OverviewTab } from './components/OverviewTab';
 import { PlanningTab } from './components/PlanningTab';
@@ -183,6 +184,14 @@ const DEFAULT_ANALYST_FILTERS: AnalystTabFilters = {
   custom_benchmark: null,
 };
 
+const DEFAULT_TAX_FILTERS: TaxTabFilters = {
+  min_loss_usd: 500,
+  min_loss_pct: 5,
+  tax_residency_pack: '',
+  roth_conversion_usd: 0,
+  gain_harvest_target_usd: 0,
+};
+
 const DEFAULT_PLANNING_FILTERS: PlanningTabFilters = {
   mode: 'accumulation',
   monthly_surplus_usd: 3500,
@@ -268,7 +277,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   });
   const analystFiltersRef = useRef<AnalystTabFilters>(analystFilters);
   const analystFilterSeqRef = useRef(0);
-  const [taxFilters, setTaxFilters] = useState<TaxTabFilters>({
+  const [taxFilters, setTaxFilters] = useState<TaxTabFilters>(() => ({
     min_loss_usd: initialState?.tlh?.min_loss_usd ?? 500,
     min_loss_pct: initialState?.tlh?.min_loss_pct ?? 5,
     tax_residency_pack:
@@ -276,7 +285,10 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     roth_conversion_usd:
       initialState?.tax_plan?.roth_conversion_plan?.requested_conversion_usd ?? 0,
     gain_harvest_target_usd: 0,
-  });
+  }));
+  const taxFiltersRef = useRef<TaxTabFilters>(taxFilters);
+  const committedTaxFiltersRef = useRef<TaxTabFilters>(taxFilters);
+  const taxFilterSeqRef = useRef(0);
   const [spendingFilters, setSpendingFilters] = useState<SpendingTabFilters>(() => {
     const initCat =
       typeof initialState?.spending?.active_category_filter === 'string' &&
@@ -360,6 +372,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
   const refreshDescId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
+  const tabButtonRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const appRef = useRef<McpApp | null>(null);
   const mountedRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
@@ -452,6 +465,14 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
     };
     allocationFiltersRef.current = clearedAllocation;
     setAllocationFilters(clearedAllocation);
+  }, []);
+
+  /** Resets Tax & TLH filters to defaults and invalidates any in-flight tax filter request. */
+  const resetTaxFilters = useCallback(() => {
+    taxFilterSeqRef.current += 1;
+    taxFiltersRef.current = DEFAULT_TAX_FILTERS;
+    committedTaxFiltersRef.current = DEFAULT_TAX_FILTERS;
+    setTaxFilters(DEFAULT_TAX_FILTERS);
   }, []);
 
   /** Resets Portfolio Analyst filters to defaults and invalidates any in-flight analyst filter request. */
@@ -675,11 +696,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setAccumulation(null);
       setDrawdown(null);
       setPlanningFilters(DEFAULT_PLANNING_FILTERS);
+      resetTaxFilters();
       resetAnalystFilters();
       resetAllocationFilters();
       setDataModeResetSeq((n) => n + 1);
     },
-    [clearSyncSession, resetAllocationFilters, resetAnalystFilters],
+    [clearSyncSession, resetAllocationFilters, resetAnalystFilters, resetTaxFilters],
   );
 
   const applyPayload = useCallback(
@@ -785,21 +807,51 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         analystFiltersRef.current = nextAnalystFilters;
         setAnalystFilters(nextAnalystFilters);
       }
+      const hasCompleteTaxPayload = isPlainObject(data.tlh) && isPlainObject(data.tax_plan);
+      const isTaxPayload = isPlainObject(data.tlh) || isPlainObject(data.tax_plan);
       if (isPlainObject(data.tlh)) {
         const report = data.tlh as unknown as TaxLossHarvestingReport;
         setTlh(report);
-        setTaxFilters((prev) => ({
-          ...prev,
-          tax_residency_pack: prev.tax_residency_pack || report.tax_residency_pack,
-        }));
+        const prevTax = taxFiltersRef.current;
+        if (!prevTax.tax_residency_pack && report.tax_residency_pack) {
+          const nextTax: TaxTabFilters = {
+            ...prevTax,
+            tax_residency_pack: report.tax_residency_pack,
+          };
+          taxFiltersRef.current = nextTax;
+          setTaxFilters(nextTax);
+        }
       }
       if (isPlainObject(data.tax_plan)) {
         const plan = data.tax_plan as unknown as TaxPlanSimulation;
         setTaxPlan(plan);
-        setTaxFilters((prev) => ({
-          ...prev,
-          tax_residency_pack: prev.tax_residency_pack || plan.tax_residency_pack,
-        }));
+        const prevTax = taxFiltersRef.current;
+        if (!prevTax.tax_residency_pack && plan.tax_residency_pack) {
+          const nextTax: TaxTabFilters = {
+            ...prevTax,
+            tax_residency_pack: plan.tax_residency_pack,
+          };
+          taxFiltersRef.current = nextTax;
+          setTaxFilters(nextTax);
+        }
+      }
+      if (
+        (hasCompleteTaxPayload || (source === 'tool_result' && isTaxPayload)) &&
+        !committedTaxFiltersRef.current.tax_residency_pack
+      ) {
+        const authoritativePack =
+          (isPlainObject(data.tlh)
+            ? (data.tlh as unknown as TaxLossHarvestingReport).tax_residency_pack
+            : undefined) ||
+          (isPlainObject(data.tax_plan)
+            ? (data.tax_plan as unknown as TaxPlanSimulation).tax_residency_pack
+            : undefined);
+        if (authoritativePack) {
+          committedTaxFiltersRef.current = {
+            ...committedTaxFiltersRef.current,
+            tax_residency_pack: authoritativePack,
+          };
+        }
       }
       if (isPlainObject(data.spending)) {
         const sp = data.spending as unknown as SpendingAnalysisReport;
@@ -906,7 +958,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             : tab === 'analyst'
               ? buildAnalystFiltersArg(analystFiltersRef.current)
               : tab === 'tax'
-                ? buildTaxFiltersArg(taxFilters)
+                ? buildTaxFiltersArg(taxFiltersRef.current)
                 : tab === 'spending'
                   ? buildSpendingFiltersArg(spendingFiltersRef.current)
                   : tab === 'real_estate'
@@ -920,6 +972,19 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         if (ccy) args.currency = ccy;
         const data = await bridge.callServerTool('app_get_dashboard_state', args);
         if (!mountedRef.current || reqId !== requestSeqRef.current) return false;
+        const missingKeys = getMissingTabKeys(tab, data);
+        if (tab === 'tax' && missingKeys.length > 0 && options?.rethrowOnError) {
+          evaluateServerStatus(data, 'dashboard_state');
+          const incompleteMsg = buildIncompletePayloadMessage(tab, missingKeys);
+          setErrorBanner({
+            message: incompleteMsg,
+            source: 'payload',
+            tab,
+            retryAction: options?.onRetry ?? (() => fetchTabStateRef.current(tab, ccy, filters)),
+            retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
+          });
+          throw new Error(incompleteMsg);
+        }
         applyPayload(data);
         evaluateServerStatus(data, 'dashboard_state');
         if (typeof data.profile_reload_warning === 'string' && data.profile_reload_warning.trim()) {
@@ -927,7 +992,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         } else {
           setProfileReloadWarning(null);
         }
-        const missingKeys = getMissingTabKeys(tab, data);
         if (missingKeys.length > 0) {
           const incompleteMsg = buildIncompletePayloadMessage(tab, missingKeys);
           setErrorBanner({
@@ -937,15 +1001,26 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             retryAction: options?.onRetry ?? (() => fetchTabStateRef.current(tab, ccy, filters)),
             retryLabel: `Retry loading ${TAB_LABELS[tab]}`,
           });
+          if (tab === 'tax') {
+            taxFiltersRef.current = committedTaxFiltersRef.current;
+            setTaxFilters(committedTaxFiltersRef.current);
+          }
           if (options?.rethrowOnError) {
             incompleteErr = new Error(incompleteMsg);
           }
         } else {
+          if (tab === 'tax') {
+            committedTaxFiltersRef.current = taxFiltersRef.current;
+          }
           markTabLoaded(tab);
           applied = true;
         }
       } catch (err) {
         if (!mountedRef.current || reqId !== requestSeqRef.current) return false;
+        if (tab === 'tax') {
+          taxFiltersRef.current = committedTaxFiltersRef.current;
+          setTaxFilters(committedTaxFiltersRef.current);
+        }
         setErrorBanner({
           message: `Unable to load ${TAB_LABELS[tab]} data: ${errMsg(err)}`,
           source: 'payload',
@@ -972,7 +1047,6 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       clearManualRefresh,
       evaluateServerStatus,
       markTabLoaded,
-      taxFilters,
       planningFilters,
     ],
   );
@@ -1538,7 +1612,11 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           setPlanningFilters(nextPlanningForFetch);
         }
         if (section === 'general') {
-          setTaxFilters((prev) => ({ ...prev, tax_residency_pack: '' }));
+          taxFilterSeqRef.current += 1;
+          const clearedTax = { ...taxFiltersRef.current, tax_residency_pack: '' };
+          taxFiltersRef.current = clearedTax;
+          committedTaxFiltersRef.current = clearedTax;
+          setTaxFilters(clearedTax);
           const nextBase: CurrencyCode = isCurrencyCode(nextProfile.base_currency)
             ? nextProfile.base_currency
             : 'USD';
@@ -1570,12 +1648,12 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
               fx_stress_pct: planningFilters.fx_stress_pct,
             };
       } else if (section === 'general' && currentTab === 'tax') {
-        nextFilters = buildTaxFiltersArg({ ...taxFilters, tax_residency_pack: '' });
+        nextFilters = buildTaxFiltersArg({ ...taxFiltersRef.current, tax_residency_pack: '' });
       }
       await fetchTabStateRef.current(currentTab, nextCurrencyForFetch, nextFilters);
       return true;
     },
-    [bridge, beginMutation, mutationOutcome, planningFilters, profile, taxFilters],
+    [bridge, beginMutation, mutationOutcome, planningFilters, profile],
   );
 
   const handleRebuildHistory = useCallback(
@@ -1651,15 +1729,23 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
   );
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    let nextIdx: number | null = null;
     if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      const next = TABS[(idx + 1) % TABS.length];
-      void handleSelectTab(next.id);
+      nextIdx = (idx + 1) % TABS.length;
     } else if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      const prev = TABS[(idx - 1 + TABS.length) % TABS.length];
-      void handleSelectTab(prev.id);
+      nextIdx = (idx - 1 + TABS.length) % TABS.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = TABS.length - 1;
     }
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const next = TABS[nextIdx];
+    const btn = tabButtonRefs.current[nextIdx];
+    btn?.focus();
+    btn?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    void handleSelectTab(next.id);
   };
 
   const handleToggleCurrency = async (next: CurrencyCode) => {
@@ -1726,9 +1812,16 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
       setAccumulation(null);
       setDrawdown(null);
       setAvailableCategories([]);
-      setTaxFilters((prev) => ({ ...prev, tax_residency_pack: '' }));
+      if (mode === 'connections_only') {
+        taxFilterSeqRef.current += 1;
+        const clearedTax = { ...taxFiltersRef.current, tax_residency_pack: '' };
+        taxFiltersRef.current = clearedTax;
+        committedTaxFiltersRef.current = clearedTax;
+        setTaxFilters(clearedTax);
+      }
     }
     if (mode === 'full') {
+      resetTaxFilters();
       resetSpendingFilters();
       clearSyncSession();
       setNetWorth(null);
@@ -2020,9 +2113,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         {TABS.map((t, idx) => (
           <button
             key={t.id}
+            ref={(el) => {
+              tabButtonRefs.current[idx] = el;
+            }}
             id={`fp-tab-${t.id}`}
             type="button"
             role="tab"
+            tabIndex={activeTab === t.id ? 0 : -1}
             aria-selected={activeTab === t.id}
             aria-controls={`fp-panel-${t.id}`}
             aria-describedby={t.id === 'connections' && hasPluginUpdateBadge ? 'fp-connections-update-desc' : undefined}
@@ -2057,12 +2154,7 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
         </span>
       )}
 
-      <main
-        id={`fp-panel-${activeTab}`}
-        role="tabpanel"
-        aria-labelledby={`fp-tab-${activeTab}`}
-        className="fp-main"
-      >
+      <main className="fp-main">
         {staleServerNotice && (
           <div
             role="alert"
@@ -2163,6 +2255,13 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
           </div>
         )}
 
+        <div
+          id={`fp-panel-${activeTab}`}
+          role="tabpanel"
+          aria-labelledby={`fp-tab-${activeTab}`}
+          className="fp-tabpanel"
+        >
+        <ErrorBoundary resetKey={`${dataMode}:${activeTab}`}>
         {!suppressEmptyLoading && activeTab === 'overview' && (
           <OverviewTab
             key={dataMode}
@@ -2342,14 +2441,63 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
 
         {!suppressEmptyLoading && activeTab === 'tax' && (
           <TaxTab
+            key={dataMode}
             tlh={tlh}
             taxPlan={taxPlan}
             currency={currency}
             filters={taxFilters}
             bridge={bridge}
             onRecalculate={async (next) => {
-              setTaxFilters(next);
-              await fetchTabState('tax', currency, buildTaxFiltersArg(next));
+              const applyTaxFilters = async (target: TaxTabFilters): Promise<void> => {
+                const seq = ++taxFilterSeqRef.current;
+                const startMode = dataModeRef.current;
+                taxFiltersRef.current = target;
+                setTaxFilters(target);
+                try {
+                  const applied = await fetchTabStateRef.current(
+                    'tax',
+                    currencyRef.current,
+                    buildTaxFiltersArg(target),
+                    {
+                      rethrowOnError: true,
+                      onRetry: async () => {
+                        try {
+                          await applyTaxFilters(target);
+                        } catch {
+                          // Error banner is already updated by fetchTabStateRef.current
+                        }
+                      },
+                    },
+                  );
+                  // Roll back to live committed filters if superseded/abandoned before settling
+                  // (whether user left the tab or an authoritative host tool_result superseded it).
+                  if (
+                    !applied &&
+                    mountedRef.current &&
+                    dataModeRef.current === startMode &&
+                    taxFilterSeqRef.current === seq &&
+                    taxFiltersRef.current === target &&
+                    committedTaxFiltersRef.current !== target
+                  ) {
+                    const fallback = committedTaxFiltersRef.current;
+                    taxFiltersRef.current = fallback;
+                    setTaxFilters(fallback);
+                  }
+                } catch (err) {
+                  if (
+                    mountedRef.current &&
+                    dataModeRef.current === startMode &&
+                    taxFilterSeqRef.current === seq &&
+                    taxFiltersRef.current === target
+                  ) {
+                    const fallback = committedTaxFiltersRef.current;
+                    taxFiltersRef.current = fallback;
+                    setTaxFilters(fallback);
+                  }
+                  throw err;
+                }
+              };
+              await applyTaxFilters(next);
             }}
           />
         )}
@@ -2509,6 +2657,8 @@ export const App: React.FC<AppProps> = ({ testBridge, initialState }) => {
             }}
           />
         )}
+        </ErrorBoundary>
+        </div>
       </main>
 
       {syncSession && (

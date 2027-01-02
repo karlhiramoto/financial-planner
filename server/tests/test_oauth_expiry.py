@@ -46,7 +46,7 @@ SCHWAB_INST: dict[str, Any] = {
     "name": "Synthetic Schwab",
     "connector_type": "schwab_api",
     "country_group": "US",
-    "config": {"api_base_url": "https://schwab.example.invalid"},
+    "config": {"api_base_url": "https://api.schwabapi.com"},
 }
 
 ROBINHOOD_INST: dict[str, Any] = {

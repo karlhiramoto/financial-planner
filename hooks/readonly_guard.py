@@ -19,6 +19,7 @@ import json
 import re
 import sys
 import unicodedata
+import urllib.parse
 from typing import Any
 
 FINANCIAL_NAMESPACE_RE = re.compile(
@@ -46,24 +47,24 @@ UNAMBIGUOUS_VERB_NOUN_RE = re.compile(
 
 # Broader mutating verbs (also including `open`, `review`, `exercise`, `approve`, `decline`) for non-readonly-prefixed tools
 BROAD_VERB_NOUN_RE = re.compile(
-    r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|update|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|open|close|delete|remove|authorize|disable)"
+    r"(?:^|_)(?:place|submit|create|send|execute|confirm|modify|update|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|open|close|delete|remove|authorize|disable|buy|sell|short|cover|withdraw)"
     r"(?:_[a-z0-9]+){0,2}_"
-    r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account|item|wallet|transaction|transactions)(?:_|$)",
+    r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|stock|stocks|share|shares|etf|funds|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account|item|wallet|transaction|transactions)(?:_|$)",
     re.IGNORECASE,
 )
 
 # Chained write verbs inside compound names (e.g. get_and_create_order, simulate_then_send_wire, list_and_buy_stock)
 CHAINED_WRITE_VERB_RE = re.compile(
-    r"(?:^|_)(?:and|then)_(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|open|close|create|send|place|submit|execute|exercise|review|approve|decline|initiate|update|delete|remove|authorize|disable|invalidate)(?:_|$)",
+    r"(?:^|_)(?:and|then)_(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|open|close|create|send|place|submit|execute|exercise|review|approve|decline|initiate|update|delete|remove|authorize|disable|invalidate|cancel|modify|replace|confirm|draft|stage|preview)(?:_|$)",
     re.IGNORECASE,
 )
 
 # Noun-first mutating API/OpenAPI tool names (e.g. Plaid's item_remove, bank_transfer_create,
 # payment_initiation_payment_create, wallet_transaction_execute, wallet_create, item_access_token_invalidate)
 NOUN_VERB_MUTATION_RE = re.compile(
-    r"(?:^|_)(?:order|orders|trade|trades|transfer|wire|ach|sepa|payment|payments|payment_initiation|bank_transfer|wallet|item|account|withdrawal|deposit|position|positions)"
+    r"(?:^|_)(?:order|orders|trade|trades|transfer|wire|ach|sepa|payment|payments|payment_initiation|bank_transfer|wallet|item|account|withdrawal|deposit|position|positions|stock|stocks|share|shares|etf|funds)"
     r"(?:_[a-z0-9]+){0,3}_"
-    r"(?:create|execute|submit|place|send|initiate|authorize|confirm|cancel|modify|update|replace|remove|delete|close|approve|decline|exercise|disable|invalidate)(?:_|$)",
+    r"(?:create|execute|submit|place|send|initiate|authorize|confirm|cancel|modify|update|replace|remove|delete|close|approve|decline|exercise|disable|invalidate|buy|sell|short|cover|withdraw|deposit|pay)(?:_|$)",
     re.IGNORECASE,
 )
 
@@ -180,12 +181,13 @@ WORKSPACE_MUTATE_CMD_RE = re.compile(
 )
 
 BROKER_OR_PIS_ENDPOINT_RE = re.compile(
-    r"(api\.ibkr\.com[^\s\"']*/iserver/account/[^\s\"']*/order"
-    r"|(?:localhost|127\.0\.0\.1)(?::\d+)?/v1/api/iserver/account/[^\s\"']*/order"
-    r"|api\.schwabapi\.com/trader/v1/accounts/[^\s\"']*/orders"
-    r"|agent\.robinhood\.com[^\s\"']*order"
-    r"|api\.enablebanking\.com[^\s\"']*/payments"
-    r"|(?:production|sandbox|development)\.plaid\.com[^\s\"']*/(?:transfer|payment_initiation|bank_transfer|wallet/transaction/execute|wallet/create|item/remove|item/access_token/invalidate)(?:/|\b))",
+    r"((?:api\.ibkr\.com|(?:ndcdyn|gdcdyn)\.interactivebrokers\.com)(?::\d+)?[^\s\"']*/iserver/(?:account/[^\s\"']*/order|reply/)"
+    r"|(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\[::ffff:(?:127\.0\.0\.1|0\.0\.0\.0)\])(?::\d+)?(?:/v1/api)?/iserver/(?:account/[^\s\"']*/order|reply/)"
+    r"|api\.schwabapi\.com(?::\d+)?/trader/v1/accounts/[^\s\"']*/orders"
+    r"|agent\.robinhood\.com(?::\d+)?[^\s\"']*order"
+    r"|api\.robinhood\.com(?::\d+)?(?:/+(?:options|crypto))?/+orders(?:/|\b|$)"
+    r"|api\.enablebanking\.com(?::\d+)?[^\s\"']*/payments"
+    r"|(?:production|sandbox|development)\.plaid\.com(?::\d+)?[^\s\"']*/(?:transfer|payment_initiation|bank_transfer|wallet/transaction/execute|wallet/create|item/remove|item/access_token/invalidate)(?:/|\b))",
     re.IGNORECASE,
 )
 
@@ -212,7 +214,7 @@ SERVER_PREFIX_RE = re.compile(
 
 def _camel_to_snake(name: str) -> str:
     s1 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
-    return re.sub(r"[\s-]+", "_", s1).strip("_").lower()
+    return re.sub(r"[\s._-]+", "_", s1).strip("_").lower()
 
 
 def _local_tool_name(effective_tool: str) -> str | None:
@@ -439,7 +441,13 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, str]:
     if tool_name == "run_command":
         raw_cmd = str(args.get("CommandLine") or args.get("command") or "")
         cmd = _normalize_shell_cmd(raw_cmd)
-        if BROKER_OR_PIS_ENDPOINT_RE.search(cmd) and HTTP_MUTATING_METHOD_RE.search(cmd):
+        cmd_unquoted = cmd
+        for _ in range(10):
+            decoded = urllib.parse.unquote(cmd_unquoted)
+            if decoded == cmd_unquoted:
+                break
+            cmd_unquoted = decoded
+        if (BROKER_OR_PIS_ENDPOINT_RE.search(cmd) or BROKER_OR_PIS_ENDPOINT_RE.search(cmd_unquoted)) and HTTP_MUTATING_METHOD_RE.search(cmd):
             return {
                 "decision": "deny",
                 "reason": (

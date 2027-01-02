@@ -22,17 +22,28 @@ from typing import Any, Protocol
 import httpx
 
 from ..secrets import SecretStore
-from .base import redact_secrets, validate_secure_endpoint_url
+from .base import allow_local_api_base, redact_secrets, validate_secure_endpoint_url
 
 # Mirrors `hooks/readonly_guard.py` patterns so the MCP client independently enforces read-only safety.
 READONLY_PREFIX_RE = re.compile(
     r"^(?:get|list|read|fetch|describe|search|view|inspect|show|check)(?:_|$)",
     re.IGNORECASE,
 )
+# Excludes `open` alone so legitimate read queries like `get_open_positions` / `get_open_orders` are not blocked.
 UNAMBIGUOUS_WRITE_RE = re.compile(
-    r"(?:^|_)(?:place|submit|execute|confirm|modify|update|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|delete|disable|create|send|open|close)"
+    r"(?:^|_)(?:place|submit|execute|confirm|modify|update|replace|cancel|draft|stage|preview|review|exercise|approve|decline|initiate|delete|remove|authorize|disable|create|send|close|buy|sell|short|cover|withdraw)"
     r"(?:_[a-z0-9]+){0,2}_"
-    r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account)(?:_|$)",
+    r"(?:order|orders|trade|trades|approval|approvals|execution|instruction|option|position|positions|stock|stocks|share|shares|etf|funds|transfer|wire|ach|sepa|payment|payments|withdrawal|deposit|pis|account|item|wallet|transaction|transactions)(?:_|$)",
+    re.IGNORECASE,
+)
+CHAINED_WRITE_VERB_RE = re.compile(
+    r"(?:^|_)(?:and|then)_(?:buy|sell|short|cover|trade|order|transfer|wire|withdraw|deposit|pay|open|close|create|send|place|submit|execute|exercise|review|approve|decline|initiate|update|delete|remove|authorize|disable|invalidate|cancel|modify|replace|confirm|draft|stage|preview)(?:_|$)",
+    re.IGNORECASE,
+)
+NOUN_VERB_MUTATION_RE = re.compile(
+    r"(?:^|_)(?:order|orders|trade|trades|transfer|wire|ach|sepa|payment|payments|payment_initiation|bank_transfer|wallet|item|account|withdrawal|deposit|position|positions|stock|stocks|share|shares|etf|funds)"
+    r"(?:_[a-z0-9]+){0,3}_"
+    r"(?:create|execute|submit|place|send|initiate|authorize|confirm|cancel|modify|update|replace|remove|delete|close|approve|decline|exercise|disable|invalidate|buy|sell|short|cover|withdraw|deposit|pay)(?:_|$)",
     re.IGNORECASE,
 )
 START_WRITE_VERB_RE = re.compile(
@@ -65,7 +76,7 @@ class ReadOnlyViolationError(RuntimeError):
 
 def _to_snake(name: str) -> str:
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name.strip())
-    return s.replace("-", "_").replace(".", "_").lower()
+    return re.sub(r"[\s._-]+", "_", s).strip("_").lower()
 
 
 def is_strictly_readonly_tool_name(tool_name: str) -> bool:
@@ -73,14 +84,23 @@ def is_strictly_readonly_tool_name(tool_name: str) -> bool:
     cleaned = tool_name.strip()
     if not cleaned:
         return False
-    norm = _to_snake(cleaned.split(":")[-1])
-    if PIS_MARKER_RE.search(cleaned) or PIS_MARKER_RE.search(norm):
+    segments = [_to_snake(seg) for seg in cleaned.split(":") if seg.strip()]
+    if not segments:
         return False
-    if START_WRITE_VERB_RE.search(norm):
+    for seg in segments:
+        if PIS_MARKER_RE.search(seg):
+            return False
+        if START_WRITE_VERB_RE.search(seg):
+            return False
+        if CHAINED_WRITE_VERB_RE.search(seg):
+            return False
+        if NOUN_VERB_MUTATION_RE.search(seg):
+            return False
+        if UNAMBIGUOUS_WRITE_RE.search(seg):
+            return False
+    if PIS_MARKER_RE.search(cleaned):
         return False
-    if UNAMBIGUOUS_WRITE_RE.search(norm):
-        return False
-    return bool(READONLY_PREFIX_RE.search(norm))
+    return bool(READONLY_PREFIX_RE.search(segments[-1]))
 
 
 FORBIDDEN_ACTION_PREFIXES = (
@@ -244,8 +264,20 @@ class ReadOnlyMcpClient:
         access_token: str,
         session_factory: SessionFactory | None = None,
         extra_headers: dict[str, str] | None = None,
+        allowed_host_suffixes: tuple[str, ...] | None = None,
+        allow_localhost: bool | None = None,
     ) -> None:
-        self.endpoint_url = validate_secure_endpoint_url(endpoint_url, allow_localhost=True)
+        effective_allow_local = allow_local_api_base() if allow_localhost is None else allow_localhost
+        effective_hosts = (
+            allowed_host_suffixes + ("127.0.0.1", "localhost", "::1")
+            if allowed_host_suffixes is not None and effective_allow_local
+            else allowed_host_suffixes
+        )
+        self.endpoint_url = validate_secure_endpoint_url(
+            endpoint_url,
+            allow_localhost=effective_allow_local,
+            allowed_host_suffixes=effective_hosts,
+        )
         # Pre-filter allowlist through the strict read-only predicate so even a misconfigured
         # allowlist can NEVER permit a mutating tool.
         self.allowed_tools = frozenset(

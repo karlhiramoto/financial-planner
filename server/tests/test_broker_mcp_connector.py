@@ -29,7 +29,8 @@ from financial_planner.db.repository import LedgerRepository
 from financial_planner.secrets import MemorySecretStore
 
 CONNECTORS_DIR = Path(broker_snapshot.__file__).resolve().parent
-SCHWAB_PILOT_URL = "https://schwab-mcp.example.test/mcp"
+SCHWAB_PILOT_URL = "https://mcp.schwabapi.com/mcp"
+IBKR_CUSTOM_URL = "https://mcp.ibkr.com/v1/api/mcp"
 VALID_TOKEN_JSON = json.dumps({"access_token": "synthetic-token"})
 
 IBKR_READY_MSG = "IBKR Official MCP ready (strict read-only allowlist)."
@@ -415,8 +416,8 @@ async def test_sync_without_token_or_endpoint_needs_consent(
         ),
         pytest.param(
             IbkrMcpConnector,
-            {"mcp_url": f"  {SCHWAB_PILOT_URL}  "},
-            SCHWAB_PILOT_URL,
+            {"mcp_url": f"  {IBKR_CUSTOM_URL}  "},
+            IBKR_CUSTOM_URL,
             "IBKR",
             id="ibkr-custom-url-trimmed",
         ),

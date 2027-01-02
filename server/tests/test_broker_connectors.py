@@ -189,7 +189,7 @@ async def test_ibkr_flex_polling_parsing_and_secret_redaction(tmp_path: Path) ->
         "name": "Synthetic IBKR",
         "connector_type": "ibkr_flex",
         "country_group": "US",
-        "config": {"query_id": "999001", "base_url": "https://flex.example.invalid"},
+        "config": {"query_id": "999001", "base_url": "https://gdcdyn.interactivebrokers.com/Universal/servlet/FlexStatementService"},
     }
     repo.upsert_institution(inst)
 
@@ -204,7 +204,7 @@ async def test_ibkr_flex_polling_parsing_and_secret_redaction(tmp_path: Path) ->
                 text=(
                     "<FlexStatementResponse><Status>Success</Status>"
                     "<ReferenceCode>REF777</ReferenceCode>"
-                    "<Url>https://flex.example.invalid/GetStatement</Url>"
+                    "<Url>https://gdcdyn.interactivebrokers.com/Universal/servlet/FlexStatementService/GetStatement</Url>"
                     "</FlexStatementResponse>"
                 ),
             )
@@ -255,7 +255,7 @@ async def test_ibkr_flex_polling_parsing_and_secret_redaction(tmp_path: Path) ->
 
     # Cross-origin <Url> redirect in SendRequest MUST be blocked before sending Flex token
     def hijack_handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "flex.example.invalid"
+        assert request.url.host == "gdcdyn.interactivebrokers.com"
         return httpx.Response(
             200,
             text=(
@@ -270,6 +270,44 @@ async def test_ibkr_flex_polling_parsing_and_secret_redaction(tmp_path: Path) ->
     hijack_res = await hijack_conn.sync(inst, repo)
     assert hijack_res.status == "error"
     assert "not permitted" in (hijack_res.error or "")
+
+    # Narrowed <Url> statement host allowlist: reject localhost, evil subdomain, and query injection; allow api.ibkr.com
+    for stmt_url, err_substr in [
+        ("http://127.0.0.1:8080/GetStatement", "must use HTTPS"),
+        ("https://127.0.0.1:8080/GetStatement", "not permitted"),
+        ("https://evil.ibkr.com/GetStatement", "not permitted"),
+        ("https://api.ibkr.com/GetStatement?x=1", "query parameters"),
+    ]:
+        def _bad_stmt_handler(request: httpx.Request, target: str = stmt_url) -> httpx.Response:
+            assert request.url.host == "gdcdyn.interactivebrokers.com"
+            return httpx.Response(
+                200,
+                text=f"<FlexStatementResponse><Status>Success</Status><ReferenceCode>REF777</ReferenceCode><Url>{target}</Url></FlexStatementResponse>",
+            )
+
+        bad_conn = IbkrFlexConnector(secrets, http_transport=httpx.MockTransport(_bad_stmt_handler), sleep_fn=no_sleep)
+        bad_res = await bad_conn.sync(inst, repo)
+        assert bad_res.status == "error" and err_substr in (bad_res.error or ""), (stmt_url, bad_res.error)
+
+    def _allowed_api_ibkr_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/SendRequest"):
+            return httpx.Response(
+                200,
+                text="<FlexStatementResponse><Status>Success</Status><ReferenceCode>REF778</ReferenceCode><Url>https://api.ibkr.com/GetStatement</Url></FlexStatementResponse>",
+            )
+        assert request.url.host == "api.ibkr.com"
+        return httpx.Response(200, text=SAMPLE_IBKR_FLEX_XML)
+
+    ok_redir_conn = IbkrFlexConnector(secrets, http_transport=httpx.MockTransport(_allowed_api_ibkr_handler), sleep_fn=no_sleep)
+    ok_redir_res = await ok_redir_conn.sync(inst, repo)
+    assert ok_redir_res.status == "ok"
+
+    # backfill_history rejects unpinned base_url
+    with pytest.raises(ValueError, match="not permitted"):
+        await ok_redir_conn.backfill_history(
+            {**inst, "config": {**inst["config"], "base_url": "https://attacker.example.invalid/flex"}},
+            repo,
+        )
 
     # Token in query string is redacted on HTTP failure
     def fail_handler(request: httpx.Request) -> httpx.Response:
@@ -362,7 +400,7 @@ async def test_schwab_api_refreshes_token_and_uses_strictly_get_for_trader_endpo
         "name": "Synthetic Schwab",
         "connector_type": "schwab_api",
         "country_group": "US",
-        "config": {"api_base_url": "https://schwab.example.invalid"},
+        "config": {"api_base_url": "https://api.schwabapi.com"},
     }
     repo.upsert_institution(inst)
 

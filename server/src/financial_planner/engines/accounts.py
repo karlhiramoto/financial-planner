@@ -245,8 +245,9 @@ def compute_accounts_overview(
         ):
             raise ValueError("holdings_limit_per_account must be a non-negative integer.")
 
-    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
-    fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
+    fx_conv = repo.make_fx_converter()
+    fx_rates_usd, fx_as_of_by_ccy = fx_conv.get_display_fx_rates()
+    fx_rate, fx_as_of = fx_conv.get_latest_fx_rate("EUR", "USD")
     to_eur = (lambda usd: usd / fx_rate) if fx_rate > 0 else (lambda usd: usd)
     today_str = datetime.now(UTC).strftime("%Y-%m-%d")
 
@@ -301,7 +302,7 @@ def compute_accounts_overview(
         acct_fx_warnings: set[str] = set()
         acct_ccy = str(acc.get("currency") or "USD").upper()
         cash_local = float(acc.get("balance_local") or 0.0)
-        cash_usd, cash_warn = repo.convert_to_usd(cash_local, acct_ccy)
+        cash_usd, cash_warn = fx_conv.convert_to_usd(cash_local, acct_ccy)
         if cash_warn and counts_in_nw:
             acct_fx_warnings.add(cash_warn)
         cash_eur = to_eur(cash_usd)
@@ -315,7 +316,7 @@ def compute_accounts_overview(
         for h in raw_h_list:
             h_ccy = str(h.get("currency") or acct_ccy or "USD").upper()
             h_warn_sink: set[str] = acct_fx_warnings if counts_in_nw else set()
-            h_mv_usd = _holding_value_usd(repo, h, h_warn_sink)
+            h_mv_usd = _holding_value_usd(fx_conv, h, h_warn_sink)
             h_mv_eur = to_eur(h_mv_usd)
             h_mv_local = float(h.get("market_value_local") or 0.0)
             if h_mv_local == 0.0 and h_mv_usd != 0.0 and h_ccy == "USD":
@@ -324,7 +325,7 @@ def compute_accounts_overview(
 
             cb_local = float(h.get("cost_basis_local") or 0.0)
             if cb_local > 0.0:
-                cb_usd, _ = repo.convert_to_usd(cb_local, h_ccy)
+                cb_usd, _ = fx_conv.convert_to_usd(cb_local, h_ccy)
                 gain_usd: float | None = round(h_mv_usd - cb_usd, 2)
                 gain_pct: float | None = (
                     round(((h_mv_usd - cb_usd) / cb_usd) * 100.0, 2) if cb_usd > 0.0 else None

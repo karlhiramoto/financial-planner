@@ -42,6 +42,23 @@ _TRADE_DESC_QTY_RE = re.compile(
     r"^\s*(?:BUY|SELL|PURCHASE|SOLD)\s+([0-9]+(?:\.[0-9]+)?)\s+([A-Z0-9._\-:/]+)\b",
     re.IGNORECASE,
 )
+_CORP_ACTION_SPLIT_EXCLUDE_RE = re.compile(
+    r"\bnon[- ]?(?:(?:reverse|stock)[- ]?)?splits?\b"
+    r"|\b(?:(?:reverse|stock)[- ]?)?splits?[- ]adjusted\b"
+    r"|\bpost[- ](?:(?:reverse|stock)[- ]?)?splits?(?=\s+spin[- ]?off\b)",
+    re.IGNORECASE,
+)
+_CORP_ACTION_SPLIT_RE = re.compile(
+    r"\b(?:splits?|fraccionamiento|desdoblamiento|contrasplit)\b",
+    re.IGNORECASE,
+)
+_CORP_ACTION_CASH_OR_REDEMPTION_RE = re.compile(
+    r"\b(?:cash(?:\s*[-–—]\s*|\s+)(?:merger|reorg(?:anization)?|spin[- ]?off|payout|distribution)"
+    r"|(?:merger|reorg(?:anization)?|spin[- ]?off)(?:\s*[-–—]\s*|\s+)cash"
+    r"|cash[- ]?out|cash[- ]?in[- ]?lieu|in[- ]lieu\s+of\s+fractional"
+    r"|return[- ]of[- ]capital|return\s+of\s+capital|dividend|redemption|tender|surrender)\b",
+    re.IGNORECASE,
+)
 # Longest span between two observed balances that may be interpolated
 MAX_INTERPOLATION_GAP_DAYS = 400
 # How long the latest checkpoint is carried forward when no later observation exists
@@ -180,6 +197,7 @@ def _reconstruct_single_account(
     acct_group = classify_account_group(acct_type, tax_bucket=acc.get("tax_bucket"))
     is_broker = acct_group in {AccountGroup.BROKER, AccountGroup.RETIREMENT}
     is_cash_or_debt = acct_group in {AccountGroup.BANK, AccountGroup.DEBT}
+    is_debt_acct = acct_type in (CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES)
 
     # Tier 1: Direct account_balance_history points (sorted ascending; explicit source priority on same date)
     _T1_SOURCE_PRIORITY = {
@@ -200,7 +218,10 @@ def _reconstruct_single_account(
             seen_t1_dates[dt_s] = (prio, float(row["total_value_local"]), str(row.get("currency") or acct_ccy).upper())
     for dt_s in sorted(seen_t1_dates.keys()):
         _, val_l, ccy_l = seen_t1_dates[dt_s]
+        if is_debt_acct:
+            val_l = 0.0 if val_l == 0.0 else -abs(val_l)
         t1_points.append((dt_s, val_l, ccy_l))
+    t1_dates = [p[0] for p in t1_points]
 
     # Tier 2: Dated holdings snapshots grouped by as_of_date
     holdings_by_date: dict[str, list[dict[str, Any]]] = {}
@@ -251,12 +272,33 @@ def _reconstruct_single_account(
             total_usd += val_local * fx.rate_to_usd(h_ccy, eval_date)
         return total_usd
 
-    # Tier 3: Split-aware trade replay (brokerage buy/sell transactions earlier than earliest holdings snapshot)
+    # Tier 3: Split-aware trade replay (brokerage buy/sell and non-split share-changing corporate actions)
     parsed_trades: list[tuple[str, str, str, float, str]] = []  # (date, tx_type, norm_ticker, split_adj_qty, ccy)
     if is_broker and transactions:
         for tx in transactions:
             t_type = str(tx.get("tx_type") or "").strip().lower()
-            if t_type not in {"buy", "sell"}:
+            if t_type == "corporate_action":
+                action_text = f"{tx.get('merchant') or ''} {tx.get('description') or ''}"
+                if _CORP_ACTION_SPLIT_RE.search(_CORP_ACTION_SPLIT_EXCLUDE_RE.sub(" ", action_text)):
+                    continue
+                raw_qty_signed = tx.get("quantity")
+                if raw_qty_signed is None or isinstance(raw_qty_signed, bool):
+                    continue
+                try:
+                    q_signed = float(raw_qty_signed)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(q_signed) or abs(q_signed) <= 1e-9:
+                    continue
+                if q_signed < 0.0:
+                    replay_type = "sell"
+                elif _CORP_ACTION_CASH_OR_REDEMPTION_RE.search(action_text):
+                    continue
+                else:
+                    replay_type = "buy"
+            elif t_type in {"buy", "sell"}:
+                replay_type = t_type
+            else:
                 continue
             sym, raw_qty = _extract_trade_ticker_and_qty(tx)
             if not sym or raw_qty is None:
@@ -265,7 +307,7 @@ def _reconstruct_single_account(
             sp_factor = _cumulative_split_factor_after(splits_by_sym.get(sym, []), t_date)
             adj_qty = raw_qty * sp_factor
             t_ccy = str(tx.get("currency") or acct_ccy).upper()
-            parsed_trades.append((t_date, t_type, sym, adj_qty, t_ccy))
+            parsed_trades.append((t_date, replay_type, sym, adj_qty, t_ccy))
         # Same-day buys precede sells so day-trades never clamp mid-day in forward (or reversed backward) replay
         parsed_trades.sort(key=lambda x: (x[0], 0 if x[1] == "buy" else 1))
 
@@ -279,6 +321,10 @@ def _reconstruct_single_account(
             qty = float(lot.get("quantity") or 0.0)
             ccy = str(lot.get("currency") or acct_ccy).upper()
             if acq and sym and qty > 1e-9:
+                # Open lots reported today are already post-split; closed lots disposed prior to a split
+                # carry share counts as of `disposed_date` and must be adjusted to split-adjusted prices.
+                if disp is not None and not bool(lot.get("is_open")):
+                    qty = qty * _cumulative_split_factor_after(splits_by_sym.get(sym, []), disp)
                 valid_lots.append((acq, disp, sym, qty, ccy))
 
     # Tier 5: Cash/bank/credit-card walk-backward from balance_local at balance_as_of
@@ -357,7 +403,6 @@ def _reconstruct_single_account(
             eval_date, shares_as_of=snap_date
         )
 
-    is_debt_acct = acct_type in (CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES)
     cash_start = (earliest_cash_tx or bal_as_of) if is_cash_or_debt else None
 
     def _walked_back_balance_usd(eval_date: str) -> float:
@@ -419,7 +464,6 @@ def _reconstruct_single_account(
         # Tier 1: Direct account_balance_history
         if t1_points and dt_s >= t1_points[0][0]:
             # Exact or between two checkpoints <= 400 days apart, or within 45 days after latest checkpoint
-            t1_dates = [p[0] for p in t1_points]
             idx = bisect_right(t1_dates, dt_s) - 1
             if idx >= 0:
                 d0, v0, c0 = t1_points[idx]
@@ -446,9 +490,6 @@ def _reconstruct_single_account(
                         gap_days = (date.fromisoformat(bridge_to[0]) - date.fromisoformat(d0)).days
                         if gap_days <= MAX_INTERPOLATION_GAP_DAYS:
                             v0_usd = v0 * fx.rate_to_usd(c0, d0)
-                            # Credit-card and loan checkpoints may be stored as positive debt magnitudes
-                            if is_debt_acct:
-                                v0_usd = -abs(v0_usd)
                             result[dt_s] = round(v0_usd + (bridge_to[1] - v0_usd) * (age_days / float(gap_days)), 2)
                             methods_used.add("balance_history")
                             continue

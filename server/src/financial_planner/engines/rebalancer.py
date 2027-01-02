@@ -36,8 +36,9 @@ def compute_rebalancing_plan(
         max_drift_pct = validate_finite("max_drift_pct", max_drift_pct, min_val=0.0)
     single_stock_limit_pct = validate_finite("single_stock_limit_pct", single_stock_limit_pct, min_val=0.0, max_val=100.0)
 
-    fx_rates_usd, _ = repo.get_display_fx_rates()
-    fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
+    fx_conv = repo.make_fx_converter()
+    fx_rates_usd, _ = fx_conv.get_display_fx_rates()
+    fx_rate, fx_as_of = fx_conv.get_latest_fx_rate("EUR", "USD")
     holdings = repo.list_latest_holdings(primary_only=True)
     targets = repo.list_allocation_targets()
     open_lots = repo.list_open_tax_lots(primary_only=True)
@@ -95,7 +96,7 @@ def compute_rebalancing_plan(
         ccy = str(h["currency"]).upper()
         mv_local = float(h.get("market_value_local") or 0.0)
         if mv_local != 0.0:
-            mv_usd, warn = repo.convert_to_usd(mv_local, ccy)
+            mv_usd, warn = fx_conv.convert_to_usd(mv_local, ccy)
             if warn:
                 fx_warnings.add(warn)
         else:
@@ -293,7 +294,7 @@ def compute_rebalancing_plan(
                         bucket_note[cat] = f"{prefix} ({lot_note}; est. gain/loss: ${est_gain:+,.0f})"
                     else:
                         taxable_list = taxable_holdings_by_cat.get(cat, [])
-                        est_gain_ratio, missing_basis = _estimate_taxable_gain_ratio(repo, taxable_list)
+                        est_gain_ratio, missing_basis = _estimate_taxable_gain_ratio(fx_conv, taxable_list)
                         if missing_basis:
                             bucket_note[cat] = "Sell taxable lots (cost basis missing — verify tax impact before selling)"
                         else:
@@ -539,7 +540,7 @@ def _estimate_lot_ordered_gain(
 
 
 def _estimate_taxable_gain_ratio(
-    repo: LedgerRepository,
+    fx_conv: Any,
     taxable_holdings: list[dict[str, Any]],
 ) -> tuple[float, bool]:
     total_mv = 0.0
@@ -549,7 +550,7 @@ def _estimate_taxable_gain_ratio(
         cost_local = float(h.get("cost_basis_local") or 0.0)
         if mv > 0 and cost_local <= 0.0:
             return 0.0, True
-        cost_usd, _ = repo.convert_to_usd(cost_local, str(h["currency"]))
+        cost_usd, _ = fx_conv.convert_to_usd(cost_local, str(h["currency"]))
         total_mv += mv
         total_cost += cost_usd
     if total_mv <= 0:

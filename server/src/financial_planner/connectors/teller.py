@@ -31,10 +31,17 @@ from ..secrets import SecretStore
 from ..util.numbers import safe_float as _safe_float
 from ..util.text import mask_account_identifier
 from ..util.text import mask_digits as _mask_digits
-from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
+from .base import HealthStatus, SyncResult, redact_secrets, validate_pinned_endpoint_url
 
 DEFAULT_TELLER_API_BASE = "https://api.teller.io"
+TELLER_API_ALLOWED_HOSTS: tuple[str, ...] = ("api.teller.io", ".teller.io")
 DEFAULT_TX_COUNT = 250
+
+
+def validate_teller_api_base_url(url: str | None) -> str:
+    """Validate and host-pin the legacy Teller API base URL."""
+    raw = str(url or DEFAULT_TELLER_API_BASE).strip() or DEFAULT_TELLER_API_BASE
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=TELLER_API_ALLOWED_HOSTS).rstrip("/")
 
 
 def _create_mtls_context(cert_pem: str, key_pem: str) -> ssl.SSLContext:
@@ -142,10 +149,7 @@ class TellerConnector:
             )
 
         try:
-            api_base = validate_secure_endpoint_url(
-                str(cfg.get("api_base_url") or DEFAULT_TELLER_API_BASE),
-                allow_localhost=True,
-            ).rstrip("/")
+            api_base = validate_teller_api_base_url(str(cfg.get("api_base_url") or DEFAULT_TELLER_API_BASE))
             tx_count = max(1, min(int(cfg.get("tx_count") or DEFAULT_TX_COUNT), 1000))
             verify_opt: ssl.SSLContext | bool = (
                 True if self._transport is not None else _create_mtls_context(cert_pem, key_pem)

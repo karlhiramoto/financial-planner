@@ -51,6 +51,7 @@ interface ExportFeedbackState {
   encrypted_credentials_count: number;
   summary: Record<string, number>;
   required_credentials_summary?: CredentialChecklistSummary;
+  warnings?: string[];
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -189,6 +190,8 @@ export const BackupRestoreCard: React.FC<Props> = ({
   const inspectSeqRef = useRef(0);
   const exportSeqRef = useRef(0);
   const importSeqRef = useRef(0);
+  const exportingRef = useRef(false);
+  const importingRef = useRef(false);
 
   // Saved backups list (hydrated from connections.backups; refreshed via app_list_backups on demand)
   const [backups, setBackups] = useState<BackupFileSummary[]>(connections.backups ?? []);
@@ -284,6 +287,8 @@ export const BackupRestoreCard: React.FC<Props> = ({
     inspectSeqRef.current += 1;
     exportSeqRef.current += 1;
     importSeqRef.current += 1;
+    exportingRef.current = false;
+    importingRef.current = false;
     setLoadingBackups(false);
     setExporting(false);
     setInspecting(false);
@@ -324,7 +329,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
 
   const handleExportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (exporting) return;
+    if (exportingRef.current || exporting) return;
     setExportError(null);
     setCopiedPathNotice(null);
 
@@ -340,6 +345,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
     }
 
     const seq = ++exportSeqRef.current;
+    exportingRef.current = true;
     setExporting(true);
     try {
       const res = await bridge.callServerTool('app_export_backup', {
@@ -359,6 +365,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
         encrypted_credentials_count: Number(res.encrypted_credentials_count || 0),
         summary: (res.summary as Record<string, number>) || {},
         required_credentials_summary: res.required_credentials_summary as CredentialChecklistSummary | undefined,
+        warnings: Array.isArray(res.warnings) ? (res.warnings as unknown[]).map((w) => String(w)) : undefined,
       });
       if (Array.isArray(res.backups)) {
         setBackups(res.backups as BackupFileSummary[]);
@@ -374,6 +381,9 @@ export const BackupRestoreCard: React.FC<Props> = ({
       if (!mountedRef.current || exportSeqRef.current !== seq) return;
       setExportError(errMsg(err));
     } finally {
+      if (exportSeqRef.current === seq) {
+        exportingRef.current = false;
+      }
       if (mountedRef.current && exportSeqRef.current === seq) {
         setExporting(false);
       }
@@ -460,7 +470,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
   };
 
   const handleExecuteImport = async () => {
-    if (!selectedSource || !inspection || importing) return;
+    if (!selectedSource || !inspection || importingRef.current || importing) return;
     setImportError(null);
 
     if (importMode === 'credentials_only' && !importPassphrase) {
@@ -482,6 +492,7 @@ export const BackupRestoreCard: React.FC<Props> = ({
 
     const seq = ++importSeqRef.current;
     const executedMode = importMode;
+    importingRef.current = true;
     setImporting(true);
     try {
       const baseArgs =
@@ -523,6 +534,9 @@ export const BackupRestoreCard: React.FC<Props> = ({
       if (!mountedRef.current || importSeqRef.current !== seq) return;
       setImportError(errMsg(err));
     } finally {
+      if (importSeqRef.current === seq) {
+        importingRef.current = false;
+      }
       if (mountedRef.current && importSeqRef.current === seq) {
         setImporting(false);
       }
@@ -1003,6 +1017,16 @@ export const BackupRestoreCard: React.FC<Props> = ({
                   <Copy size={12} aria-hidden="true" /> Copy
                 </button>
               </div>
+              {lastExport.warnings && lastExport.warnings.length > 0 && (
+                <ul
+                  className="fp-alert fp-alert--warn"
+                  style={{ display: 'block', marginTop: 6, marginBottom: 0, paddingLeft: 24, fontSize: 11 }}
+                >
+                  {lastExport.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
         </form>

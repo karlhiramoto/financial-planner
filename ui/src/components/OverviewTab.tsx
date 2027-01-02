@@ -24,6 +24,7 @@ import {
   formatSignedCurrency,
   resolveCurrencyFxRate,
 } from '../types';
+import { useChatHandoff } from '../hooks/useChatHandoff';
 import { errMsg, formatCompactCurrency, formatFxPairLabel, resolveFx, resolveFxRates } from '../lib/format';
 import { LoadingCard } from './LoadingCard';
 
@@ -226,6 +227,7 @@ export const OverviewTab: React.FC<Props> = ({
   const [cpCurrency, setCpCurrency] = useState('');
   const [savingCp, setSavingCp] = useState(false);
   const modeSeqRef = useRef<number>(dataModeResetSeq);
+  const { busyChat, chatError, clearChatError, handoffToChat } = useChatHandoff(bridge, dataModeResetSeq);
 
   useEffect(() => {
     modeSeqRef.current = dataModeResetSeq;
@@ -344,12 +346,10 @@ export const OverviewTab: React.FC<Props> = ({
 
   const handleDiscuss = async () => {
     const summary = `Net Worth (${currency}): ${formatMoney(t.total_usd, currency, fx)} (FX ${formatFxPairLabel(currency, fx)}). Brokers: ${formatMoney(t.brokers_usd, currency, fx)}, Retirement: ${formatMoney(retirementUsd, currency, fx)}, Cash: ${formatMoney(t.cash_usd, currency, fx)}, Primary Residence Equity: ${formatMoney(t.primary_residence_net_usd, currency, fx)}, Rental RE Equity: ${formatMoney(t.rental_real_estate_net_usd, currency, fx)}, Total Debt: ${formatMoney(t.total_debt_usd, currency, fx)}.`;
-    if (bridge.canUpdateContext) {
-      await bridge.updateModelContext(summary);
-    }
-    if (bridge.canMessage) {
-      await bridge.sendMessage('Review my current net worth breakdown, currency exposure, and liquidity cushion, and highlight any risks or opportunities.');
-    }
+    await handoffToChat(
+      'Review my current net worth breakdown, currency exposure, and liquidity cushion, and highlight any risks or opportunities.',
+      summary,
+    );
   };
 
   if (isEmpty) {
@@ -473,12 +473,26 @@ export const OverviewTab: React.FC<Props> = ({
                 </button>
               )}
               {bridge.canMessage && (
-                <button type="button" className="fp-btn fp-btn--xs" onClick={handleDiscuss}>
+                <button
+                  type="button"
+                  className="fp-btn fp-btn--xs"
+                  disabled={busyChat}
+                  aria-busy={busyChat}
+                  onClick={() => void handleDiscuss()}
+                >
                   <MessageSquare size={12} aria-hidden="true" /> Discuss in Chat
                 </button>
               )}
             </div>
           </div>
+          {chatError && (
+            <div role="alert" className="fp-alert fp-alert--danger fp-alert--row" style={{ marginBottom: 6 }}>
+              <span>{chatError}</span>
+              <button type="button" className="fp-btn fp-btn--xs" onClick={clearChatError}>
+                Dismiss
+              </button>
+            </div>
+          )}
           {rebuildNotice && (
             <div role="status" aria-live="polite" className="fp-kpi-sub" style={{ marginBottom: 6 }}>
               {rebuildNotice}

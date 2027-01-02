@@ -286,6 +286,13 @@ textarea:focus-visible {
   margin: 0 auto;
 }
 
+.fp-tabpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
 .fp-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -575,6 +582,16 @@ textarea:focus-visible {
   border-color: var(--fp-success);
   background: var(--fp-bg-soft);
   background: color-mix(in srgb, var(--fp-success) 10%, var(--fp-bg));
+}
+
+.fp-alert--info {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 7px;
+  border-color: var(--fp-accent);
+  background: var(--fp-bg-soft);
+  background: color-mix(in srgb, var(--fp-accent) 10%, var(--fp-bg));
+  color: var(--fp-text);
 }
 
 .fp-alert--danger {

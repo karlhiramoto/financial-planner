@@ -215,6 +215,7 @@ def _compute_initial_drawdown_buckets(
     accounts = repo.list_accounts(active_only=True)
     holdings = repo.list_latest_holdings(primary_only=True)
     open_lots = repo.list_open_tax_lots(primary_only=True)
+    fx_conv = repo.make_fx_converter()
     debt_account_types = CREDIT_CARD_TYPES | STANDALONE_DEBT_TYPES
 
     lot_basis_by_acct_ticker: dict[tuple[str, str], float] = {}
@@ -227,7 +228,7 @@ def _compute_initial_drawdown_buckets(
         if lot_cb <= 0.0:
             cb_local = float(lot.get("cost_basis_local") or 0.0)
             if cb_local > 0.0:
-                lot_cb = repo.convert_to_usd(cb_local, str(lot.get("currency") or "USD"))[0]
+                lot_cb = fx_conv.convert_to_usd(cb_local, str(lot.get("currency") or "USD"))[0]
         if lot_cb > 0.0:
             lot_basis_by_acct_ticker[(aid, tk)] = lot_basis_by_acct_ticker.get((aid, tk), 0.0) + lot_cb
 
@@ -236,7 +237,7 @@ def _compute_initial_drawdown_buckets(
     for h in holdings:
         if str(h.get("account_type") or "").strip().lower() in debt_account_types:
             continue
-        mv_usd, _ = holding_value_usd(repo, h)
+        mv_usd, _ = holding_value_usd(fx_conv, h)
         aid = str(h["account_id"])
         holdings_val_by_acct[aid] = holdings_val_by_acct.get(aid, 0.0) + mv_usd
 
@@ -247,7 +248,7 @@ def _compute_initial_drawdown_buckets(
         tk = str(h.get("normalized_ticker") or h.get("ticker") or "").strip().upper()
         cb_local = float(h.get("cost_basis_local") or 0.0)
         if cb_local > 0.0:
-            cb_usd = repo.convert_to_usd(cb_local, ccy)[0]
+            cb_usd = fx_conv.convert_to_usd(cb_local, ccy)[0]
         else:
             lot_cb = lot_basis_by_acct_ticker.pop((aid, tk), 0.0)
             if lot_cb > 0.0:
@@ -287,7 +288,7 @@ def _compute_initial_drawdown_buckets(
             default=DEFAULT_TAX_BUCKET_BY_TYPE[parsed_type],
         )
         acct_group = classify_account_group(parsed_type, tax_bucket=parsed_bucket)
-        bal_usd = repo.convert_to_usd(float(acc.get("balance_local") or 0.0), str(acc.get("currency") or "USD"))[0]
+        bal_usd = fx_conv.convert_to_usd(float(acc.get("balance_local") or 0.0), str(acc.get("currency") or "USD"))[0]
         aid = str(acc["id"])
         pos_usd = holdings_val_by_acct.get(aid, 0.0)
         pos_basis = holdings_basis_by_acct.get(aid, 0.0)
@@ -310,7 +311,10 @@ def _compute_initial_drawdown_buckets(
             taxable_basis += pos_basis + bal_usd
         elif parsed_type in {AccountType.CHECKING, AccountType.SAVINGS}:
             cash += bal_usd + pos_usd
-        elif parsed_type.value in CREDIT_CARD_TYPES:
+        elif parsed_type == AccountType.MORTGAGE:
+            # Property mortgages are excluded alongside real estate equity (never drain liquid retirement cash).
+            continue
+        elif parsed_type.value in CREDIT_CARD_TYPES or parsed_type == AccountType.LOAN:
             cash -= abs(bal_usd)
 
     if has_primary_nw_account:
@@ -734,7 +738,9 @@ def _simulate_single_path(
         init_net_w = max(0.0, base_spend_usd - net_off_0)
     else:
         init_net_w = 0.0
-    initial_wr = max(0.01, (init_net_w / start_port) if start_port > 0.0 else 0.04)
+    raw_init_wr = (init_net_w / start_port) if start_port > 0.0 else 0.0
+    guardrails_upper_wr = max(raw_init_wr, 0.04) * 1.20
+    guardrails_lower_wr = (raw_init_wr * 0.80) if raw_init_wr >= 0.005 else -1.0
 
     balances: list[float] = []
     bridge: list[dict[str, Any]] = []
@@ -753,9 +759,9 @@ def _simulate_single_path(
             if idx > 0 and port > 0.0:
                 curr_w = max(0.0, curr_spend - net_offsets_no_rmd)
                 curr_wr = curr_w / port
-                if curr_wr > initial_wr * 1.20:
+                if curr_wr > guardrails_upper_wr:
                     curr_spend = max(base_spend_usd * 0.70, curr_spend * 0.90)
-                elif curr_wr < initial_wr * 0.80:
+                elif guardrails_lower_wr > 0.0 and curr_wr < guardrails_lower_wr:
                     curr_spend = min(base_spend_usd * 1.30, curr_spend * 1.10)
             target_spend = curr_spend
         else:
@@ -946,7 +952,9 @@ def _run_mc_vectorized(
     tax_free = np.full(n_runs, b6[5], dtype=np.float64)
 
     curr_spend = np.full(n_runs, base_spend_usd, dtype=np.float64)
-    initial_wr = max(0.01, (init_net_w / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.04)
+    raw_init_wr = (init_net_w / starting_portfolio_at_ret) if starting_portfolio_at_ret > 0.0 else 0.0
+    guardrails_upper_wr = max(raw_init_wr, 0.04) * 1.20
+    guardrails_lower_wr = (raw_init_wr * 0.80) if raw_init_wr >= 0.005 else -1.0
 
     bal_matrix = np.zeros((n_runs, n_years), dtype=np.float64) if record_matrix else None
     survived_mask = np.ones(n_runs, dtype=bool)
@@ -1055,8 +1063,8 @@ def _run_mc_vectorized(
                     pos = port > 0.0
                     curr_wr = np.zeros(n_runs, dtype=np.float64)
                     curr_wr[pos] = np.maximum(0.0, curr_spend[pos] - net_offsets_no_rmd) / port[pos]
-                    cut = pos & (curr_wr > initial_wr * 1.20)
-                    raise_ = pos & (curr_wr < initial_wr * 0.80)
+                    cut = pos & (curr_wr > guardrails_upper_wr)
+                    raise_ = pos & (guardrails_lower_wr > 0.0) & (curr_wr < guardrails_lower_wr)
                     curr_spend[cut] = np.maximum(base_spend_usd * 0.70, curr_spend[cut] * 0.90)
                     curr_spend[raise_] = np.minimum(base_spend_usd * 1.30, curr_spend[raise_] * 1.10)
                 target_spend = curr_spend
@@ -1433,7 +1441,8 @@ def simulate_retirement_drawdown(
 
     nw = compute_net_worth_summary(repo, currency="USD", persist_snapshot=False)
     re_data = get_real_estate_summary(repo, currency="USD")
-    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
+    fx_conv = repo.make_fx_converter()
+    fx_rates_usd, fx_as_of_by_ccy = fx_conv.get_display_fx_rates()
     warnings: list[str] = list(re_data.get("warnings") or [])
     if rollover_warning:
         warnings.append(rollover_warning)

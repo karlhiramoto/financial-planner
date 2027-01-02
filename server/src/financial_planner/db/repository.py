@@ -194,6 +194,92 @@ def normalize_loan_suffix(raw: Any) -> str | None:
 _PROPERTY_SALE_REACHED_SQL = "(COALESCE(disposed_date, '') != '' AND disposed_date <= date('now'))"
 
 
+def _fallback_fx_rate(base: str, quote: str) -> tuple[float, str]:
+    """Return deterministic fallback FX rate for supported display currencies, else (1.0, 'missing')."""
+    if base == "EUR" and quote == "USD":
+        return DEFAULT_FX_USD_PER_EUR, "fallback"
+    if base == "USD" and quote == "EUR":
+        return 1.0 / DEFAULT_FX_USD_PER_EUR, "fallback"
+    b_fb = DEFAULT_FX_USD_PER_CCY.get(base)
+    q_fb = DEFAULT_FX_USD_PER_CCY.get(quote)
+    if b_fb is not None and q_fb is not None and q_fb > 0:
+        return b_fb / q_fb, "fallback"
+    return 1.0, "missing"
+
+
+def _convert_amount_to_usd(amount_local: float, currency: str, rate: float, as_of: str) -> tuple[float, str | None]:
+    """Convert an amount to USD given a resolved `(rate, as_of)` pair."""
+    ccy = currency.upper()
+    if ccy == "USD":
+        return amount_local, None
+    if as_of == "missing":
+        return amount_local, f"Missing FX rate for {ccy}/USD; temporarily valued at 1:1 until FX is synced."
+    if as_of == "fallback":
+        return amount_local * rate, format_fx_fallback_warning(ccy, rate)
+    return amount_local * rate, None
+
+
+class LatestFxConverter:
+    """Per-call in-memory FX converter loaded in one query from ``fx_rates``."""
+
+    def __init__(self, latest_by_pair: dict[tuple[str, str], tuple[float, str]]) -> None:
+        self._latest = latest_by_pair
+        self._cache: dict[tuple[str, str], tuple[float, str]] = {}
+
+    def _lookup_direct_or_inv(self, src: str, dst: str) -> tuple[float, str] | None:
+        direct = self._latest.get((src, dst))
+        if direct is not None and direct[0] > 0.0:
+            return direct
+        inv = self._latest.get((dst, src))
+        if inv is not None and inv[0] > 0.0:
+            return 1.0 / inv[0], inv[1]
+        return None
+
+    def get_latest_fx_rate(self, base_currency: str, quote_currency: str = "USD") -> tuple[float, str]:
+        """Resolve ``quote_currency`` per 1 ``base_currency`` matching ``LedgerRepository.get_latest_fx_rate``."""
+        b, q = base_currency.upper(), quote_currency.upper()
+        if b == q:
+            return 1.0, utc_now_iso()[:10]
+        cached = self._cache.get((b, q))
+        if cached is not None:
+            return cached
+        direct = self._lookup_direct_or_inv(b, q)
+        if direct is not None:
+            self._cache[(b, q)] = direct
+            return direct
+        if b != "USD" and q != "USD":
+            b_usd = self._lookup_direct_or_inv(b, "USD")
+            q_usd = self._lookup_direct_or_inv(q, "USD")
+            if b_usd is not None and q_usd is not None and q_usd[0] > 0.0:
+                cross = (b_usd[0] / q_usd[0], min(b_usd[1], q_usd[1]))
+                self._cache[(b, q)] = cross
+                return cross
+        fb = _fallback_fx_rate(b, q)
+        self._cache[(b, q)] = fb
+        return fb
+
+    def get_display_fx_rates(self) -> tuple[dict[str, float], dict[str, str]]:
+        """Return ``(rates_usd_per_ccy, as_of_by_ccy)`` for every supported display currency."""
+        rates: dict[str, float] = {}
+        as_of_map: dict[str, str] = {}
+        for ccy in DISPLAY_CURRENCY_ORDER:
+            rate, as_of = self.get_latest_fx_rate(ccy, "USD")
+            if not math.isfinite(rate) or rate <= 0.0:
+                rate = DEFAULT_FX_USD_PER_CCY.get(ccy, 1.0)
+                as_of = "fallback"
+            rates[ccy] = round(rate, 8)
+            as_of_map[ccy] = as_of
+        return rates, as_of_map
+
+    def convert_to_usd(self, amount_local: float, currency: str) -> tuple[float, str | None]:
+        """Convert any currency to USD without opening a SQLite connection."""
+        ccy = currency.upper()
+        if ccy == "USD":
+            return amount_local, None
+        rate, as_of = self.get_latest_fx_rate(ccy, "USD")
+        return _convert_amount_to_usd(amount_local, ccy, rate, as_of)
+
+
 class LedgerRepository:
     """Local-only SQLite data access layer (WAL mode, FK enforced, busy timeout)."""
 
@@ -1860,6 +1946,7 @@ class LedgerRepository:
                 merchant = COALESCE(excluded.merchant, transactions.merchant),
                 description = COALESCE(excluded.description, transactions.description),
                 category = CASE
+                    WHEN excluded.tx_type IN ('buy', 'sell', 'dividend', 'interest', 'corporate_action') THEN excluded.category
                     WHEN transactions.category_locked = 1 THEN transactions.category
                     WHEN TRIM(transactions.category) = '' OR LOWER(TRIM(transactions.category)) = 'uncategorized' THEN excluded.category
                     ELSE transactions.category
@@ -1867,7 +1954,7 @@ class LedgerRepository:
                 tx_type = CASE
                     WHEN transactions.category_locked = 1
                          AND transactions.tx_type != 'pending'
-                         AND excluded.tx_type NOT IN ('buy', 'sell', 'dividend', 'interest')
+                         AND excluded.tx_type NOT IN ('buy', 'sell', 'dividend', 'interest', 'corporate_action')
                     THEN transactions.tx_type
                     ELSE excluded.tx_type
                 END,
@@ -3365,27 +3452,31 @@ class LedgerRepository:
         if b == q:
             return 1.0, utc_now_iso()[:10]
         with self._use_conn(conn) as c:
-            def _lookup_direct_or_inv(src: str, dst: str) -> tuple[float, str] | None:
-                row = c.execute(
+            def _lookup_one(src: str, dst: str) -> sqlite3.Row | None:
+                return c.execute(
                     """
-                    SELECT rate, as_of_date FROM fx_rates
-                    WHERE base_currency = ? AND quote_currency = ?
-                    ORDER BY as_of_date DESC LIMIT 1
+                    SELECT rate, as_of_date, base_currency, quote_currency FROM fx_rates
+                    WHERE UPPER(base_currency) = ? AND UPPER(quote_currency) = ?
+                      AND typeof(rate) IN ('integer', 'real')
+                      AND rate > 0 AND rate < 1e308
+                    ORDER BY as_of_date DESC,
+                             (CASE WHEN base_currency = UPPER(base_currency) AND quote_currency = UPPER(quote_currency) THEN 0 ELSE 1 END) ASC
+                    LIMIT 1
                     """,
                     (src, dst),
                 ).fetchone()
-                if row and float(row["rate"]) > 0:
-                    return float(row["rate"]), str(row["as_of_date"])
-                inv = c.execute(
-                    """
-                    SELECT rate, as_of_date FROM fx_rates
-                    WHERE base_currency = ? AND quote_currency = ?
-                    ORDER BY as_of_date DESC LIMIT 1
-                    """,
-                    (dst, src),
-                ).fetchone()
-                if inv and float(inv["rate"]) > 0:
-                    return 1.0 / float(inv["rate"]), str(inv["as_of_date"])
+
+            def _lookup_direct_or_inv(src: str, dst: str) -> tuple[float, str] | None:
+                row = _lookup_one(src, dst)
+                if row is not None:
+                    r_val = float(row["rate"])
+                    if math.isfinite(r_val) and r_val > 0.0:
+                        return r_val, str(row["as_of_date"])
+                inv = _lookup_one(dst, src)
+                if inv is not None:
+                    inv_val = float(inv["rate"])
+                    if math.isfinite(inv_val) and inv_val > 0.0:
+                        return 1.0 / inv_val, str(inv["as_of_date"])
                 return None
 
             direct = _lookup_direct_or_inv(b, q)
@@ -3398,15 +3489,7 @@ class LedgerRepository:
                 if b_usd is not None and q_usd is not None and q_usd[0] > 0:
                     return b_usd[0] / q_usd[0], min(b_usd[1], q_usd[1])
 
-        if b == "EUR" and q == "USD":
-            return DEFAULT_FX_USD_PER_EUR, "fallback"
-        if b == "USD" and q == "EUR":
-            return 1.0 / DEFAULT_FX_USD_PER_EUR, "fallback"
-        b_fb = DEFAULT_FX_USD_PER_CCY.get(b)
-        q_fb = DEFAULT_FX_USD_PER_CCY.get(q)
-        if b_fb is not None and q_fb is not None and q_fb > 0:
-            return b_fb / q_fb, "fallback"
-        return 1.0, "missing"
+        return _fallback_fx_rate(b, q)
 
     def get_display_fx_rates(
         self,
@@ -3463,6 +3546,37 @@ class LedgerRepository:
                 by_date[dt_s] = {"as_of_date": dt_s, "rate": 1.0 / raw_rate, "source": str(r["source"])}
         return [by_date[d] for d in sorted(by_date)]
 
+    def make_fx_converter(self, *, conn: sqlite3.Connection | None = None) -> LatestFxConverter:
+        """Load the latest cached FX rate per pair once and return an in-memory converter."""
+        latest_by_pair: dict[tuple[str, str], tuple[float, str]] = {}
+        with self._use_conn(conn) as c:
+            rows = c.execute(
+                """
+                SELECT base_currency, quote_currency, rate, as_of_date
+                FROM (
+                    SELECT base_currency, quote_currency, rate, as_of_date,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY UPPER(base_currency), UPPER(quote_currency)
+                               ORDER BY as_of_date DESC,
+                                        (CASE WHEN base_currency = UPPER(base_currency) AND quote_currency = UPPER(quote_currency) THEN 0 ELSE 1 END) ASC
+                           ) AS rn
+                    FROM fx_rates
+                    WHERE typeof(rate) IN ('integer', 'real')
+                      AND rate > 0 AND rate < 1e308
+                )
+                WHERE rn = 1
+                """
+            ).fetchall()
+        for r in rows:
+            rate = float(r["rate"])
+            if not math.isfinite(rate) or rate <= 0.0:
+                continue
+            latest_by_pair[(str(r["base_currency"]).upper(), str(r["quote_currency"]).upper())] = (
+                rate,
+                str(r["as_of_date"]),
+            )
+        return LatestFxConverter(latest_by_pair)
+
     def convert_to_usd(
         self,
         amount_local: float,
@@ -3475,11 +3589,7 @@ class LedgerRepository:
         if ccy == "USD":
             return amount_local, None
         rate, as_of = self.get_latest_fx_rate(ccy, "USD", conn=conn)
-        if as_of == "missing":
-            return amount_local, f"Missing FX rate for {ccy}/USD; temporarily valued at 1:1 until FX is synced."
-        if as_of == "fallback":
-            return amount_local * rate, format_fx_fallback_warning(ccy, rate)
-        return amount_local * rate, None
+        return _convert_amount_to_usd(amount_local, ccy, rate, as_of)
 
     def list_fx_rates(
         self,

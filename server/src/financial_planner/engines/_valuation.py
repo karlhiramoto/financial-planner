@@ -5,13 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from ..connectors.asset_classification import TICKER_ASSET_CATEGORIES
-from ..db.repository import LedgerRepository
 
 BROAD_FUND_TICKERS: frozenset[str] = frozenset(TICKER_ASSET_CATEGORIES.keys())
 _NON_SINGLE_STOCK_PREFIXES: tuple[str, ...] = ("CASH:", "MANUAL:", "TR-")
 
 
-def holding_value_usd(repo: LedgerRepository, holding: dict[str, Any]) -> tuple[float, str | None]:
+def holding_value_usd(repo: Any, holding: dict[str, Any]) -> tuple[float, str | None]:
     """Convert a holding's local market value dynamically to USD using cached FX rates."""
     mv_local = float(holding.get("market_value_local") or 0.0)
     ccy = str(holding.get("currency") or "USD").upper()

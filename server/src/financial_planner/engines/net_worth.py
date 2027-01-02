@@ -117,7 +117,7 @@ def compute_fx_attribution(
     }
 
 
-def _holding_value_usd(repo: LedgerRepository, holding: dict[str, Any], warnings: set[str]) -> float:
+def _holding_value_usd(repo: Any, holding: dict[str, Any], warnings: set[str]) -> float:
     """Convert holding local value dynamically at the latest cached FX rate."""
     val, warn = holding_value_usd(repo, holding)
     if warn:
@@ -168,8 +168,9 @@ def compute_net_worth_summary(
 ) -> dict[str, Any]:
     """Compute current deduplicated Net Worth + historical snapshots + FX attribution."""
     display_ccy = resolve_display_currency(currency)
-    fx_rates_usd, fx_as_of_by_ccy = repo.get_display_fx_rates()
-    fx_rate, fx_as_of = repo.get_latest_fx_rate("EUR", "USD")
+    fx_conv = repo.make_fx_converter()
+    fx_rates_usd, fx_as_of_by_ccy = fx_conv.get_display_fx_rates()
+    fx_rate, fx_as_of = fx_conv.get_latest_fx_rate("EUR", "USD")
     display_fx_rate = fx_rates_usd.get(display_ccy, 1.0)
     display_fx_as_of = fx_as_of_by_ccy.get(display_ccy, fx_as_of)
     accounts = repo.list_accounts(active_only=True)
@@ -186,7 +187,7 @@ def compute_net_worth_summary(
     for h in holdings:
         if str(h.get("account_type") or "").strip().lower() in debt_account_types:
             continue
-        h_usd = _holding_value_usd(repo, h, fx_warnings)
+        h_usd = _holding_value_usd(fx_conv, h, fx_warnings)
         aid = str(h["account_id"])
         holdings_by_account[aid] = holdings_by_account.get(aid, 0.0) + h_usd
         holdings_count_by_account[aid] = holdings_count_by_account.get(aid, 0) + 1
@@ -216,7 +217,7 @@ def compute_net_worth_summary(
             default=DEFAULT_TAX_BUCKET_BY_TYPE[parsed_type],
         )
         acct_group = classify_account_group(parsed_type, tax_bucket=parsed_bucket)
-        cash_bal_usd, warn = repo.convert_to_usd(float(acc["balance_local"]), acc["currency"])
+        cash_bal_usd, warn = fx_conv.convert_to_usd(float(acc["balance_local"]), acc["currency"])
         if warn:
             fx_warnings.add(warn)
         pos_val_usd = holdings_by_account.get(acc["id"], 0.0)
@@ -299,12 +300,12 @@ def compute_net_worth_summary(
 
     today_str = utc_today().isoformat()
     for prop in properties:
-        val_usd, warn = repo.convert_to_usd(float(prop["estimated_value"]), prop["currency"])
+        val_usd, warn = fx_conv.convert_to_usd(float(prop["estimated_value"]), prop["currency"])
         if warn:
             fx_warnings.add(warn)
         prop_debt_usd = 0.0
         for m in prop.get("mortgages", []):
-            m_usd, m_warn = repo.convert_to_usd(float(m["principal_balance"]), m["currency"])
+            m_usd, m_warn = fx_conv.convert_to_usd(float(m["principal_balance"]), m["currency"])
             if m_warn:
                 fx_warnings.add(m_warn)
             prop_debt_usd += m_usd

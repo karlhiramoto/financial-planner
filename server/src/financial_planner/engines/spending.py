@@ -15,6 +15,7 @@ Implements exact specifications from `design/04-financial-engines.md#5`:
 
 from __future__ import annotations
 
+import math
 import re
 import re._parser as _re_parser  # type: ignore[import-not-found]
 import statistics
@@ -36,7 +37,7 @@ from .accounts import resolve_effective_account_names
 from ._fx import lookup_nearest_fx as _lookup_nearest_fx_shared
 
 VALID_CURRENCIES = SUPPORTED_DISPLAY_CURRENCIES  # kept for callers/tests importing the old name
-BROKERAGE_PROTECTED_TX_TYPES = {"buy", "sell", "dividend", "interest"}
+BROKERAGE_PROTECTED_TX_TYPES = {"buy", "sell", "dividend", "interest", "corporate_action"}
 ALLOWED_RULE_TX_TYPES: frozenset[str] = frozenset(
     {
         "spend",
@@ -58,6 +59,7 @@ EXCLUDED_LIVING_TX_TYPES = {
     "withdrawal",
     "dividend",
     "interest",
+    "corporate_action",
 }
 TRANSFER_PAIR_ELIGIBLE_TYPES = {"spend", "income", "transfer", "fx_conversion", "deposit", "withdrawal"}
 BANKING_ACCOUNT_TYPES = {"checking", "savings", "credit_card", "cash", "other"}
@@ -1709,6 +1711,9 @@ def analyze_spending(
     uncat_spend_usd = 0.0
     uncat_spend_eur = 0.0
     uncat_spend_display = 0.0
+    uncat_refund_usd = 0.0
+    uncat_refund_eur = 0.0
+    uncat_refund_display = 0.0
     uncat_tx_count = 0
     uncat_living_spend_ids: set[int] = set()
     total_income_usd = 0.0
@@ -1769,6 +1774,14 @@ def analyze_spending(
             hist_disp_fx = _lookup_nearest_fx(disp_fx_dates, disp_fx_vals, booking_date, disp_fx_latest)
             amt_disp = amt_usd / hist_disp_fx if hist_disp_fx > 0.0 else amt_usd
         b_dt = _parse_row_date(booking_date)
+
+        if not (
+            math.isfinite(amt_local)
+            and math.isfinite(amt_usd)
+            and math.isfinite(amt_eur)
+            and math.isfinite(amt_disp)
+        ):
+            continue
 
         is_banking_acct = acc_type in BANKING_ACCOUNT_TYPES
         if not is_banking_acct and not is_internal:
@@ -1859,6 +1872,7 @@ def analyze_spending(
         is_spend = (tx_type in {"spend", "fee", "tax", "property_expense"} and amt_local < 0.0) or (
             tx_type == "pending" and include_pending and amt_local < 0.0
         )
+        is_spend_refund = tx_type in {"spend", "fee", "tax", "property_expense"} and amt_local > 0.0
         is_income = (tx_type in {"income", "rent"} and amt_local > 0.0) or (
             tx_type == "pending" and include_pending and amt_local > 0.0
         )
@@ -1938,6 +1952,31 @@ def analyze_spending(
                         "amount_usd": spend_usd,
                     }
                 )
+        elif is_spend_refund:
+            refund_usd = abs(amt_usd)
+            refund_eur = abs(amt_eur)
+            refund_disp = abs(amt_disp)
+            total_spend_usd -= refund_usd
+            total_spend_eur -= refund_eur
+            total_spend_display -= refund_disp
+            m_entry["spend_usd"] -= refund_usd
+            m_entry["spend_eur"] -= refund_eur
+            m_entry["spend_display"] -= refund_disp
+
+            cat = effective_cat
+            c_entry = by_category_agg.setdefault(cat, {"usd": 0.0, "eur": 0.0, "display": 0.0, "count": 0})
+            c_entry["usd"] -= refund_usd
+            c_entry["eur"] -= refund_eur
+            c_entry["display"] -= refund_disp
+
+            ccy_entry = by_currency_agg.setdefault(ccy, {"local": 0.0, "usd": 0.0})
+            ccy_entry["local"] -= abs(amt_local)
+            ccy_entry["usd"] -= refund_usd
+
+            if cat.strip().lower() == "uncategorized":
+                uncat_refund_usd += refund_usd
+                uncat_refund_eur += refund_eur
+                uncat_refund_display += refund_disp
         elif is_income:
             total_income_usd += amt_usd
             total_income_eur += amt_eur
@@ -1971,16 +2010,22 @@ def analyze_spending(
         else None
     )
 
+    def _cz(val: float) -> float:
+        if not math.isfinite(val):
+            return 0.0
+        r = round(val, 2)
+        return 0.0 if r == 0.0 else r
+
     by_category = [
         {
             "category": cat,
-            "total_usd": round(vals["usd"], 2),
-            "total_eur": round(vals["eur"], 2),
-            "total_display": round(vals["display"], 2),
-            "monthly_avg_usd": round(vals["usd"] / months_covered, 2),
-            "monthly_avg_eur": round(vals["eur"] / months_covered, 2),
-            "monthly_avg_display": round(vals["display"] / months_covered, 2),
-            "share_pct": round((vals["usd"] / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0, 2),
+            "total_usd": _cz(vals["usd"]),
+            "total_eur": _cz(vals["eur"]),
+            "total_display": _cz(vals["display"]),
+            "monthly_avg_usd": _cz(vals["usd"] / months_covered),
+            "monthly_avg_eur": _cz(vals["eur"] / months_covered),
+            "monthly_avg_display": _cz(vals["display"] / months_covered),
+            "share_pct": _cz((vals["usd"] / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0),
             "tx_count": int(vals["count"]),
         }
         for cat, vals in sorted(by_category_agg.items(), key=lambda kv: (-kv[1]["usd"], kv[0]))
@@ -1989,9 +2034,9 @@ def analyze_spending(
     by_currency = [
         {
             "currency": ccy,
-            "spend_local": round(vals["local"], 2),
-            "spend_usd": round(vals["usd"], 2),
-            "share_pct": round((vals["usd"] / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0, 2),
+            "spend_local": _cz(vals["local"]),
+            "spend_usd": _cz(vals["usd"]),
+            "share_pct": _cz((vals["usd"] / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0),
         }
         for ccy, vals in sorted(by_currency_agg.items(), key=lambda kv: (-kv[1]["usd"], kv[0]))
     ]
@@ -1999,13 +2044,13 @@ def analyze_spending(
     monthly_trend = [
         {
             "month": month_str,
-            "spend_usd": round(vals["spend_usd"], 2),
-            "income_usd": round(vals["income_usd"], 2),
-            "net_usd": round(vals["income_usd"] - vals["spend_usd"], 2),
-            "spend_eur": round(vals["spend_eur"], 2),
-            "income_eur": round(vals["income_eur"], 2),
-            "spend_display": round(vals["spend_display"], 2),
-            "income_display": round(vals["income_display"], 2),
+            "spend_usd": _cz(vals["spend_usd"]),
+            "income_usd": _cz(vals["income_usd"]),
+            "net_usd": _cz(vals["income_usd"] - vals["spend_usd"]),
+            "spend_eur": _cz(vals["spend_eur"]),
+            "income_eur": _cz(vals["income_eur"]),
+            "spend_display": _cz(vals["spend_display"]),
+            "income_display": _cz(vals["income_display"]),
         }
         for month_str, vals in sorted(monthly_agg.items())
     ]
@@ -2071,21 +2116,24 @@ def analyze_spending(
         )
     uncat_groups_all.sort(key=lambda grp: (-grp["total_usd"], -grp["tx_count"], grp["display_name"].lower()))
     uncategorized_groups = uncat_groups_all[:uncategorized_group_limit]
+    uncat_net_usd = max(0.0, uncat_spend_usd - uncat_refund_usd)
+    uncat_net_eur = max(0.0, uncat_spend_eur - uncat_refund_eur)
+    uncat_net_display = max(0.0, uncat_spend_display - uncat_refund_display)
+    uncat_share_pct = (
+        min(100.0, max(0.0, uncat_net_usd / total_spend_usd * 100.0))
+        if total_spend_usd > 0.0
+        else 0.0
+    )
     uncategorized_summary = {
-        "total_usd": round(uncat_spend_usd, 2),
-        "total_eur": round(uncat_spend_eur, 2),
-        "total_display": round(uncat_spend_display, 2),
-        "share_pct": round((uncat_spend_usd / total_spend_usd * 100.0) if total_spend_usd > 0.0 else 0.0, 2),
+        "total_usd": _cz(uncat_net_usd),
+        "total_eur": _cz(uncat_net_eur),
+        "total_display": _cz(uncat_net_display),
+        "share_pct": _cz(uncat_share_pct),
         "tx_count": uncat_tx_count,
         "group_count": len(uncat_groups_all),
         "total_spend_tx_count": total_spend_tx_count,
         "categorized_tx_count": max(0, total_spend_tx_count - uncat_tx_count),
-        "categorized_pct": round(
-            ((total_spend_usd - uncat_spend_usd) / total_spend_usd * 100.0)
-            if total_spend_usd > 0.0
-            else 100.0,
-            1,
-        ),
+        "categorized_pct": round(max(0.0, min(100.0, 100.0 - uncat_share_pct)), 1),
     }
 
     display_transactions.sort(key=lambda t: (t["booking_date"], t["id"]), reverse=True)
@@ -2183,32 +2231,32 @@ def analyze_spending(
         "include_pending": bool(include_pending),
         "active_category_filter": clean_category_filter,
         "summary": {
-            "total_spend_usd": round(total_spend_usd, 2),
-            "total_spend_eur": round(total_spend_eur, 2),
-            "total_spend_display": round(total_spend_display, 2),
-            "total_income_usd": round(total_income_usd, 2),
-            "total_income_eur": round(total_income_eur, 2),
-            "total_income_display": round(total_income_display, 2),
-            "net_savings_usd": round(net_savings_usd, 2),
-            "net_savings_eur": round(net_savings_eur, 2),
-            "net_savings_display": round(net_savings_display, 2),
-            "monthly_burn_usd": round(monthly_burn_usd, 2),
-            "monthly_burn_eur": round(monthly_burn_eur, 2),
-            "monthly_burn_display": round(monthly_burn_display, 2),
-            "monthly_income_usd": round(monthly_income_usd, 2),
-            "monthly_income_eur": round(monthly_income_eur, 2),
-            "monthly_income_display": round(monthly_income_display, 2),
-            "savings_rate_pct": round(savings_rate_pct, 2) if savings_rate_pct is not None else None,
+            "total_spend_usd": _cz(total_spend_usd),
+            "total_spend_eur": _cz(total_spend_eur),
+            "total_spend_display": _cz(total_spend_display),
+            "total_income_usd": _cz(total_income_usd),
+            "total_income_eur": _cz(total_income_eur),
+            "total_income_display": _cz(total_income_display),
+            "net_savings_usd": _cz(net_savings_usd),
+            "net_savings_eur": _cz(net_savings_eur),
+            "net_savings_display": _cz(net_savings_display),
+            "monthly_burn_usd": _cz(monthly_burn_usd),
+            "monthly_burn_eur": _cz(monthly_burn_eur),
+            "monthly_burn_display": _cz(monthly_burn_display),
+            "monthly_income_usd": _cz(monthly_income_usd),
+            "monthly_income_eur": _cz(monthly_income_eur),
+            "monthly_income_display": _cz(monthly_income_display),
+            "savings_rate_pct": _cz(savings_rate_pct) if savings_rate_pct is not None else None,
             "internal_transfers_excluded_count": internal_transfers_excluded_count,
-            "internal_transfers_excluded_usd": round(internal_transfers_excluded_usd, 2),
+            "internal_transfers_excluded_usd": _cz(internal_transfers_excluded_usd),
             "rental_cashflow_excluded_count": rental_cashflow_excluded_count,
-            "rental_expenses_excluded_usd": round(rental_expenses_excluded_usd, 2),
-            "rental_expenses_excluded_eur": round(rental_expenses_excluded_eur, 2),
-            "rental_expenses_excluded_display": round(rental_expenses_excluded_display, 2),
-            "rental_income_excluded_usd": round(rental_income_excluded_usd, 2),
-            "rental_income_excluded_eur": round(rental_income_excluded_eur, 2),
-            "rental_income_excluded_display": round(rental_income_excluded_display, 2),
-            "recurring_monthly_usd": round(recurring_monthly_usd, 2),
+            "rental_expenses_excluded_usd": _cz(rental_expenses_excluded_usd),
+            "rental_expenses_excluded_eur": _cz(rental_expenses_excluded_eur),
+            "rental_expenses_excluded_display": _cz(rental_expenses_excluded_display),
+            "rental_income_excluded_usd": _cz(rental_income_excluded_usd),
+            "rental_income_excluded_eur": _cz(rental_income_excluded_eur),
+            "rental_income_excluded_display": _cz(rental_income_excluded_display),
+            "recurring_monthly_usd": _cz(recurring_monthly_usd),
         },
         "by_category": by_category,
         "by_currency": by_currency,

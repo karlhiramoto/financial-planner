@@ -27,7 +27,14 @@ from .asset_classification import (
     extract_generic_raw_asset_class,
     infer_asset_category,
 )
-from .base import HealthStatus, SyncResult, redact_secrets, validate_secure_endpoint_url
+from .base import (
+    HealthStatus,
+    SyncResult,
+    allow_local_api_base,
+    redact_secrets,
+    validate_pinned_endpoint_url,
+    validate_secure_endpoint_url,
+)
 from .broker_mcp import ReadOnlyBrokerMcpConnector
 from .broker_snapshot import (
     extract_list as _extract_list,
@@ -38,7 +45,37 @@ from .market_data import normalize_ticker_for_yahoo
 
 IBKR_FLEX_DEFAULT_BASE_URL = "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService"
 IBKR_MCP_DEFAULT_URL = "https://api.ibkr.com/v1/api/mcp-public"
+IBKR_FLEX_ALLOWED_HOSTS: tuple[str, ...] = (
+    "ndcdyn.interactivebrokers.com",
+    "gdcdyn.interactivebrokers.com",
+    ".interactivebrokers.com",
+    ".ibkr.com",
+)
+IBKR_MCP_ALLOWED_HOSTS: tuple[str, ...] = (
+    "api.ibkr.com",
+    ".interactivebrokers.com",
+    ".ibkr.com",
+)
 MAX_FLEX_XML_BYTES = 25 * 1024 * 1024  # 25 MiB defensive cap
+
+
+def validate_ibkr_flex_base_url(url: str | None) -> str:
+    """Validate and host-pin the IBKR Flex Web Service base URL."""
+    raw = str(url or IBKR_FLEX_DEFAULT_BASE_URL).strip() or IBKR_FLEX_DEFAULT_BASE_URL
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=IBKR_FLEX_ALLOWED_HOSTS).rstrip("/")
+
+
+def validate_ibkr_mcp_url(url: str | None) -> str:
+    """Validate and host-pin the IBKR Official Remote MCP URL."""
+    raw = str(url or IBKR_MCP_DEFAULT_URL).strip() or IBKR_MCP_DEFAULT_URL
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=IBKR_MCP_ALLOWED_HOSTS).rstrip("/")
+
+
+def validate_ibkr_token_url(url: str | None) -> str:
+    """Validate and host-pin an optional IBKR OAuth token endpoint URL."""
+    raw = str(url or "").strip()
+    return validate_pinned_endpoint_url(raw, allowed_host_suffixes=IBKR_MCP_ALLOWED_HOSTS).rstrip("/")
+
 
 IBKR_READONLY_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -536,15 +573,18 @@ class IbkrFlexConnector:
                 warnings=["IBKR Flex requires 'token' in OS Keyring and 'query_id' in institution config."],
             )
 
-        base_url = validate_secure_endpoint_url(
-            str(cfg.get("base_url") or cfg.get("api_base_url") or IBKR_FLEX_DEFAULT_BASE_URL),
-            allow_localhost=True,
-        ).rstrip("/")
-        base_host = (urlparse(base_url).hostname or "").lower()
-        allowed_stmt_hosts = (base_host, ".interactivebrokers.com")
-
         try:
-            async with httpx.AsyncClient(timeout=25.0, transport=self._transport) as client:
+            base_url = validate_ibkr_flex_base_url(
+                str(cfg.get("base_url") or cfg.get("api_base_url") or IBKR_FLEX_DEFAULT_BASE_URL)
+            )
+            base_host = (urlparse(base_url).hostname or "").lower()
+            allowed_stmt_hosts = (
+                base_host,
+                "ndcdyn.interactivebrokers.com",
+                "gdcdyn.interactivebrokers.com",
+                "api.ibkr.com",
+            )
+            async with httpx.AsyncClient(timeout=25.0, follow_redirects=False, transport=self._transport) as client:
                 xml_payload, err_code, err_msg = await self._fetch_flex_xml(
                     client=client,
                     base_url=base_url,
@@ -608,8 +648,9 @@ class IbkrFlexConnector:
 
         stmt_url = validate_secure_endpoint_url(
             raw_stmt_url,
-            allow_localhost=base_host in {"127.0.0.1", "localhost", "::1"},
+            allow_localhost=base_host in {"127.0.0.1", "localhost", "::1"} and allow_local_api_base(),
             allowed_host_suffixes=allowed_stmt_hosts,
+            allow_query_fragment=False,
         )
         for attempt in range(self._max_poll_attempts):
             if attempt > 0:
@@ -665,12 +706,14 @@ class IbkrFlexConnector:
             chunks.append((cursor_start, cursor_end))
             cursor_end = cursor_start - timedelta(days=1)
 
-        base_url = validate_secure_endpoint_url(
-            str(cfg.get("base_url") or cfg.get("api_base_url") or IBKR_FLEX_DEFAULT_BASE_URL),
-            allow_localhost=True,
-        ).rstrip("/")
+        base_url = validate_ibkr_flex_base_url(str(cfg.get("base_url") or cfg.get("api_base_url") or IBKR_FLEX_DEFAULT_BASE_URL))
         base_host = (urlparse(base_url).hostname or "").lower()
-        allowed_stmt_hosts = (base_host, ".interactivebrokers.com")
+        allowed_stmt_hosts = (
+            base_host,
+            "ndcdyn.interactivebrokers.com",
+            "gdcdyn.interactivebrokers.com",
+            "api.ibkr.com",
+        )
 
         chunks_succeeded = 0
         total_nav_points = 0
@@ -678,7 +721,7 @@ class IbkrFlexConnector:
         warnings: list[str] = []
 
         try:
-            async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False, transport=self._transport) as client:
                 for idx, (c_start, c_end) in enumerate(chunks):
                     if idx > 0:
                         await self._sleep(1.5)
@@ -918,6 +961,7 @@ class IbkrMcpConnector(ReadOnlyBrokerMcpConnector):
     broker_prefix = "IBKR"
     allowed_tools = IBKR_READONLY_ALLOWLIST
     default_mcp_url = IBKR_MCP_DEFAULT_URL
+    allowed_host_suffixes = IBKR_MCP_ALLOWED_HOSTS
     account_tools = ("get_portfolio_accounts", "get_accounts")
     position_tools = ("get_portfolio_positions", "get_positions")
     balance_tools = ("get_account_balances", "get_ledger", "get_cash_balances")
