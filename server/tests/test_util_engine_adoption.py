@@ -8,12 +8,21 @@ from typing import Any
 import pytest
 
 from financial_planner.db.repository import LedgerRepository
-from financial_planner.engines import accounts, analyst, net_worth, real_estate, spending, tax_planner
+from financial_planner.engines import (
+    accounts,
+    analyst,
+    net_worth,
+    net_worth_history,
+    real_estate,
+    spending,
+    tax_planner,
+)
 from financial_planner.util.currency import (
     DEFAULT_FX_USD_PER_EUR,
     SUPPORTED_DISPLAY_CURRENCIES,
     resolve_display_currency,
 )
+from financial_planner.util.dates import utc_today
 
 
 class _SentinelDelegationError(RuntimeError):
@@ -59,6 +68,53 @@ class _SentinelDelegationError(RuntimeError):
 def test_engines_use_shared_currency_bindings(module: Any, attr: str, expected: Any) -> None:
     """Engine display-currency sets, guards, and FX fallback constants alias `util.currency`."""
     assert getattr(module, attr) is expected
+
+
+@pytest.mark.parametrize(
+    ("module", "attr", "expected"),
+    [
+        pytest.param(net_worth, "utc_today", utc_today, id="net_worth.utc_today"),
+        pytest.param(net_worth_history, "utc_today", utc_today, id="net_worth_history.utc_today"),
+    ],
+)
+def test_engines_use_shared_date_bindings(module: Any, attr: str, expected: Any) -> None:
+    """Engine UTC clock lookups alias `util.dates.utc_today`."""
+    assert getattr(module, attr) is expected
+
+
+@pytest.mark.parametrize(
+    ("module", "run_engine"),
+    [
+        pytest.param(
+            net_worth,
+            lambda repo: net_worth.compute_net_worth_summary(repo, currency="USD"),
+            id="net_worth",
+        ),
+        pytest.param(
+            net_worth_history,
+            lambda repo: net_worth_history.rebuild_net_worth_history(repo),
+            id="net_worth_history",
+        ),
+    ],
+)
+def test_date_engines_delegate_to_utc_today(
+    ledger_repo: LedgerRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    module: Any,
+    run_engine: Callable[[LedgerRepository], Any],
+) -> None:
+    """Each UTC-dated net-worth engine calls `utc_today` at runtime rather than `datetime.now(UTC)`."""
+    called = False
+
+    def _spy() -> Any:
+        nonlocal called
+        called = True
+        raise _SentinelDelegationError("delegated")
+
+    monkeypatch.setattr(module, "utc_today", _spy)
+    with pytest.raises(_SentinelDelegationError, match="delegated"):
+        run_engine(ledger_repo)
+    assert called is True
 
 
 @pytest.mark.parametrize(
