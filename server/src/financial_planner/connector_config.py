@@ -44,6 +44,12 @@ CREDENTIAL_FREE_CONNECTOR_TYPES: frozenset[str] = frozenset(
     }
 )
 
+# Connectors that sync current positions for every account they report: an account of theirs with no holdings
+# snapshot holds no shares, so a trade replay leaving shares behind is missing outflows (net worth history guard).
+POSITION_SYNC_CONNECTOR_TYPES: frozenset[str] = frozenset(
+    {"ibkr_flex", "ibkr_mcp", "schwab_api", "schwab_mcp", "robinhood_mcp", "plaid"}
+)
+
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}\Z")
 
 ALLOWED_CONFIG_KEYS_BY_CONNECTOR: dict[str, frozenset[str]] = {

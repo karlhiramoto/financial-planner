@@ -811,6 +811,108 @@ def test_analyst_same_store_skips_empty_shared_coverage_transition(ledger_repo: 
     assert perf["metrics"]["twr_pct"] == pytest.approx(10.0, abs=0.1)
 
 
+def test_analyst_treats_accounts_emptied_or_funded_to_zero_as_leaving_or_entering(ledger_repo: LedgerRepository) -> None:
+    """A $0 entry still listed in the per-account map is a transfer out/in, never a -100% loss or infinite gain."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_z", name="B", connector_type="manual")
+    for acct in ("acct_stay", "acct_moved", "acct_new"):
+        make_account(ledger_repo, account_id=acct, institution_id="b_z", name=acct, account_type="taxable", tax_bucket="taxable")
+    for dt_s, by_acct in [
+        ("2024-01-31", {"acct_stay": 100000.0, "acct_moved": 200000.0, "acct_new": 0.0}),
+        ("2024-02-29", {"acct_stay": 105000.0, "acct_moved": 0.0, "acct_new": 0.0}),
+        ("2024-03-31", {"acct_stay": 110250.0, "acct_moved": 0.0, "acct_new": 300000.0}),
+        ("2024-04-30", {"acct_stay": 115762.5, "acct_moved": 0.0, "acct_new": 315000.0}),
+    ]:
+        tot = sum(by_acct.values())
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s, "fx_usd_per_eur": 1.10, "brokers_usd": tot, "total_usd": tot,
+                "total_eur": round(tot / 1.10, 2), "source": "reconstructed",
+                "coverage_json": json.dumps({"broker_values_by_account_usd": by_acct}),
+            }
+        )
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf["metrics"]["twr_pct"] == pytest.approx(15.76, abs=0.05)
+    # acct_new's own funding deposit must not be counted again on top of its entering balance
+    _put_tx(ledger_repo, "acct_new", "dep_new", "2024-03-15", 300000.0, "deposit")
+    # sweeps on the emptied account have no value on either side of their period and are ignored, including in
+    # April where both endpoint maps hold the same accounts
+    _put_tx(ledger_repo, "acct_moved", "wd_moved", "2024-02-20", -50.0, "withdrawal")
+    _put_tx(ledger_repo, "acct_moved", "wd_moved_apr", "2024-04-15", -40000.0, "withdrawal")
+    perf2 = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf2["metrics"]["twr_pct"] == pytest.approx(15.76, abs=0.05)
+    assert perf2["metrics"]["xirr_pct"] == pytest.approx(perf["metrics"]["xirr_pct"], abs=0.01)
+
+
+def test_analyst_live_today_row_drops_an_account_just_transferred_out(ledger_repo: LedgerRepository) -> None:
+    """An account synced as empty today (no persisted row yet) leaves coverage instead of a -100% final period."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_l", name="B", connector_type="manual")
+    make_account(ledger_repo, account_id="acct_keep", institution_id="b_l", name="K", account_type="taxable",
+                 tax_bucket="taxable", balance_local=110000.0)
+    make_account(ledger_repo, account_id="acct_gone", institution_id="b_l", name="G", account_type="taxable",
+                 tax_bucket="taxable", balance_local=0.0)
+    today = datetime.now(UTC).date()
+    for days_ago, keep in ((60, 100000.0), (30, 105000.0)):
+        dt_s = (today - timedelta(days=days_ago)).isoformat()
+        by_acct = {"acct_keep": keep, "acct_gone": 200000.0}
+        tot = sum(by_acct.values())
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s, "fx_usd_per_eur": 1.10, "brokers_usd": tot, "total_usd": tot,
+                "total_eur": round(tot / 1.10, 2), "source": "reconstructed",
+                "coverage_json": json.dumps({"broker_values_by_account_usd": by_acct}),
+            }
+        )
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    # (305k / 300k) * (110k / 105k) - 1 = 6.51%; booking acct_gone's 200k -> 0 as a loss would give about -64%
+    assert perf["metrics"]["twr_pct"] == pytest.approx(6.51, abs=0.05)
+
+
+def test_analyst_skips_periods_where_every_account_is_below_dust_threshold(ledger_repo: LedgerRepository) -> None:
+    """When all accounts are below $1 at both endpoints, the period is skipped instead of returning +/-100%."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_dust", name="B", connector_type="manual")
+    make_account(
+        ledger_repo, account_id="acct_d", institution_id="b_dust", name="D", account_type="taxable", tax_bucket="taxable"
+    )
+    for dt_s, val in (("2024-01-31", 0.40), ("2024-02-29", 0.80), ("2024-03-31", 0.10)):
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s, "fx_usd_per_eur": 1.10, "brokers_usd": val, "total_usd": val,
+                "total_eur": round(val / 1.10, 2), "source": "reconstructed",
+                "coverage_json": json.dumps({"broker_values_by_account_usd": {"acct_d": val}}),
+            }
+        )
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf["metrics"]["twr_pct"] is None
+    assert [pt["portfolio"] for pt in perf["growth_series"]] == [10000.0, 10000.0, 10000.0]
+
+
+def test_analyst_equal_key_period_excludes_filtered_dust_from_totals(ledger_repo: LedgerRepository) -> None:
+    """When both maps filter to the same non-empty key set, dropped sub-$1 dust must not skew period values."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_eq", name="B", connector_type="manual")
+    for aid in ("acct_a", "acct_dust"):
+        make_account(
+            ledger_repo, account_id=aid, institution_id="b_eq", name=aid, account_type="taxable", tax_bucket="taxable"
+        )
+    for dt_s, by_acct in (
+        ("2024-01-31", {"acct_a": 2.00, "acct_dust": 0.90}),
+        ("2024-02-29", {"acct_a": 2.00, "acct_dust": 0.00}),
+    ):
+        tot = sum(by_acct.values())
+        ledger_repo.upsert_net_worth_snapshot(
+            {
+                "as_of_date": dt_s, "fx_usd_per_eur": 1.10, "brokers_usd": tot, "total_usd": tot,
+                "total_eur": round(tot / 1.10, 2), "source": "reconstructed",
+                "coverage_json": json.dumps({"broker_values_by_account_usd": by_acct}),
+            }
+        )
+    perf = analyze_portfolio_performance(ledger_repo, timeframe="ALL", benchmarks=[])
+    assert perf["metrics"]["twr_pct"] == pytest.approx(0.0, abs=1e-6)
+
+
 @pytest.mark.asyncio
 async def test_mcp_rebuild_rejects_pre_1970_and_malformed_dates(tmp_path: Path) -> None:
     """MCP rebuild_net_worth_history rejects pre-1970 start_date and trailing-garbage dates."""
@@ -1648,6 +1750,110 @@ def test_robinhood_pnl_rows_only_fill_gaps_left_by_orders() -> None:
         ]
     )
     assert {t["external_tx_id"] for t in txs} == {"robinhood_ord8", "robinhood_ord9", "robinhood_pnl3"}
+
+
+def test_robinhood_undated_activity_rows_are_skipped_not_stamped_with_sync_date() -> None:
+    """P&L rows without a usable date are dropped instead of being re-imported as today's trades on every sync."""
+    parsed, warns = _normalize_robinhood_payloads(
+        raw_accounts={"data": [{"account_number": "RH001", "cash": 0.0}]},
+        raw_portfolios=[],
+        raw_balances=None,
+        raw_equity_positions=[],
+        raw_crypto_positions=[],
+        raw_option_positions=[],
+        raw_equity_lots=[],
+        raw_crypto_lots=[],
+        raw_orders=[
+            {"account_number": "RH001", "state": "filled", **o}
+            for o in (
+                {"_source_tool": "get_pnl_trade_history", "symbol": "VOO", "side": "sell", "quantity": 0.6, "price": 500},
+                {"_source_tool": "get_pnl_trade_history", "symbol": "GME", "side": "sell", "quantity": 1, "price": 9, "date": "soon"},
+                {"_source_tool": "get_pnl_trade_history", "symbol": "BAC", "side": "sell", "quantity": 1, "price": 9, "date": "1970-01-01"},
+                {"_source_tool": "get_pnl_trade_history", "symbol": "MSFT", "side": "sell", "quantity": 1, "price": 9, "date": "2099-01-01"},
+                {"id": "dated", "_source_tool": "get_pnl_trade_history", "symbol": "AMZN", "side": "sell", "quantity": 1,
+                 "price": 5, "date": "20240923"},
+            )
+        ],
+        raw_bank_accounts=None,
+        raw_bank_transactions=[{"account_id": "bank_1", "amount": -5.0, "description": "Coffee"}],
+        raw_credit_accounts=None,
+        raw_credit_transactions=[{"card_id": "cc_1", "amount": 12.0, "description": "Snack"}],
+    )
+    txs = list(parsed["transactions"])
+    assert [(t["external_tx_id"], t["booking_date"]) for t in txs] == [("robinhood_dated", "2024-09-23")]
+    assert any(
+        "Skipped 6 Robinhood order/activity row(s)" in w
+        and "get_pnl_trade_history: 4" in w
+        and "get_banking_transactions: 1" in w
+        and "get_credit_transactions: 1" in w
+        for w in warns
+    )
+
+
+def test_forward_trade_replay_is_skipped_when_unsynced_shares_never_leave(ledger_repo: LedgerRepository) -> None:
+    """Position-syncing accounts with no holdings must end near zero shares; trades-only imports keep their replay."""
+    _seed_basic_fx(ledger_repo)
+    make_institution(ledger_repo, inst_id="b_fw", name="Broker", connector_type="robinhood_mcp")
+    make_institution(ledger_repo, inst_id="b_csv", name="CSV Broker", connector_type="manual")
+    accts = {
+        "acct_moved": "b_fw", "acct_cross": "b_fw", "acct_sold": "b_fw", "acct_dust": "b_fw", "acct_opt": "b_fw",
+        "acct_occ": "b_fw", "acct_day": "b_fw", "acct_held": "b_fw", "acct_csv": "b_csv",
+    }
+    for acct, inst in accts.items():
+        make_account(
+            ledger_repo, account_id=acct, institution_id=inst, name=acct, account_type="taxable",
+            tax_bucket="taxable", balance_local=0.0, balance_as_of="2026-07-15",
+        )
+    ledger_repo.upsert_security_prices_bulk(
+        [
+            ("VOO", "2026-01-01", 500.0, None, "USD", "test"),
+            ("OPT:AAPL:2026-02-20:C:200", "2026-01-01", 900.0, None, "USD", "test"),
+            ("AAPL260220C00200000", "2026-01-01", 900.0, None, "USD", "test"),
+        ]
+    )
+    # acct_moved: shares bought, then moved to another broker without any recorded outflow
+    _put_tx(ledger_repo, "acct_moved", "m_buy", "2026-01-10", -50000.0, "buy", normalized_ticker="VOO", quantity=100.0)
+    # acct_cross: cross-day sell (missing prior buy) then later buy — step-clamped replay emits 100 VOO, so skip
+    _put_tx(ledger_repo, "acct_cross", "x_sell", "2026-01-10", 50000.0, "sell", normalized_ticker="VOO", quantity=100.0)
+    _put_tx(ledger_repo, "acct_cross", "x_buy", "2026-05-10", -50000.0, "buy", normalized_ticker="VOO", quantity=100.0)
+    # acct_sold: bought and later sold, so the replay ends flat and stays trustworthy
+    _put_tx(ledger_repo, "acct_sold", "s_buy", "2026-01-10", -1000.0, "buy", normalized_ticker="VOO", quantity=2.0)
+    _put_tx(ledger_repo, "acct_sold", "s_sell", "2026-05-10", 1000.0, "sell", normalized_ticker="VOO", quantity=2.0)
+    # acct_dust: a residue worth exactly the $1,000 tolerance is not treated as missing outflows
+    _put_tx(ledger_repo, "acct_dust", "d_buy", "2026-01-10", -1000.0, "buy", normalized_ticker="VOO", quantity=2.0)
+    # acct_opt: an option contract that expired without a closing trade is ignored by the check
+    _put_tx(ledger_repo, "acct_opt", "o_buy", "2026-01-10", -9000.0, "buy", normalized_ticker="OPT:AAPL:2026-02-20:C:200", quantity=10.0)
+    _put_tx(ledger_repo, "acct_occ", "occ_buy", "2026-01-10", -9000.0, "buy", normalized_ticker="AAPL260220C00200000", quantity=10.0)
+    # acct_day: a day trade stored sell-first (newest-first order lists) nets to zero shares
+    _put_tx(ledger_repo, "acct_day", "day_sell", "2026-02-10", 5000.0, "sell", normalized_ticker="VOO", quantity=10.0)
+    _put_tx(ledger_repo, "acct_day", "day_buy", "2026-02-10", -5000.0, "buy", normalized_ticker="VOO", quantity=10.0)
+    # acct_held: synced holdings exist, so its backward replay is never second-guessed
+    _put_holding(ledger_repo, "acct_held", "2026-07-15", 100.0, 500.0)
+    _put_tx(ledger_repo, "acct_held", "h_buy", "2026-01-10", -50000.0, "buy", normalized_ticker="VOO", quantity=100.0)
+    # acct_csv: a trades-only import may really still hold the shares
+    _put_tx(ledger_repo, "acct_csv", "c_buy", "2026-01-10", -50000.0, "buy", normalized_ticker="VOO", quantity=100.0)
+
+    rep = rebuild_net_worth_history(ledger_repo, start_date="2026-01-01", today="2026-08-01")
+    by_acct = json.loads(_snaps(ledger_repo)["2026-03-31"]["coverage_json"])["broker_values_by_account_usd"]
+    assert "acct_moved" not in by_acct
+    assert "acct_cross" not in by_acct
+    assert by_acct["acct_sold"] == pytest.approx(1000.0)
+    assert by_acct["acct_dust"] == pytest.approx(1000.0)
+    assert "acct_opt" in by_acct
+    assert "acct_occ" in by_acct
+    assert by_acct["acct_held"] == pytest.approx(50000.0)
+    assert by_acct["acct_csv"] == pytest.approx(50000.0)
+    skipped = {a for a in accts if any(f"'{a}'" in w and "trade replay still holds" in w for w in rep["warnings"])}
+    assert skipped == {"acct_moved", "acct_cross"}
+
+
+def test_robinhood_activity_date_falls_back_past_an_invalid_first_field() -> None:
+    """A junk `executed_at` must not hide a valid `date` further down the list."""
+    txs = _rh_transactions(
+        [{"id": "e1", "_source_tool": "get_equity_orders", "symbol": "VOO", "side": "buy", "quantity": 1,
+          "price": 500, "executed_at": "N/A", "date": "2025-03-04T15:00:00Z"}]
+    )
+    assert [t["booking_date"] for t in txs] == ["2025-03-04"]
 
 
 @pytest.mark.asyncio

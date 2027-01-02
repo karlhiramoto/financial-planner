@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets as py_secrets
+from datetime import date, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -30,6 +31,7 @@ import httpx
 
 from ..db.repository import LedgerRepository, utc_now_iso
 from ..secrets import SecretStore
+from ..util.dates import ISO_DATE_RE
 from ..util.numbers import safe_float as _safe_float
 from ..util.text import CONTROL_CHAR_RE
 from .asset_classification import extract_explicit_source_category, extract_generic_raw_asset_class
@@ -789,6 +791,32 @@ def _extract_rh_credit_rows(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
+def _activity_date(raw: str, max_date: date) -> str | None:
+    """ISO `YYYY-MM-DD` from an order/activity timestamp, or `None` when it holds no plausible calendar date."""
+    cleaned = raw.strip().split(";")[0].split("T")[0].split(" ")[0]
+    if len(cleaned) == 8 and cleaned.isdigit():
+        cleaned = f"{cleaned[0:4]}-{cleaned[4:6]}-{cleaned[6:8]}"
+    if not ISO_DATE_RE.match(cleaned):
+        return None
+    try:
+        parsed = date.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    # Sentinels (0001-01-01, 1970-01-01) and future stamps are placeholders, not executions
+    if parsed <= date(1970, 1, 1) or parsed > max_date:
+        return None
+    return parsed.isoformat()
+
+
+def _first_activity_date(row: dict[str, Any], keys: tuple[str, ...], max_date: date) -> str | None:
+    """First of `keys` holding a plausible calendar date (a junk earlier field never hides a valid later one)."""
+    for key in keys:
+        val = row.get(key)
+        if val and (parsed := _activity_date(str(val), max_date)) is not None:
+            return parsed
+    return None
+
+
 def _normalize_robinhood_payloads(
     *,
     raw_accounts: Any,
@@ -807,6 +835,7 @@ def _normalize_robinhood_payloads(
 ) -> tuple[dict[str, Any], list[str]]:
     """Normalize all read-only Robinhood MCP payloads into canonical ledger records."""
     today_str = utc_now_iso()[:10]
+    max_activity_date = date.fromisoformat(today_str) + timedelta(days=1)
     warnings: list[str] = []
 
     raw_accounts = _unwrap_rh_payload(raw_accounts)
@@ -1196,23 +1225,23 @@ def _normalize_robinhood_payloads(
 
     # Realized-P&L rows repeat filled orders under different IDs: read orders first, then only fill what they miss
     order_fills: set[tuple[str, str, str, str]] = set()
+    undated_activity_rows: dict[str, int] = {}
     for order in sorted(raw_orders, key=lambda o: o.get("_source_tool") == "get_pnl_trade_history"):
         source_tool = str(order.get("_source_tool") or "").strip().lower()
         state = str(order.get("state") or order.get("status") or "").strip().lower()
         if state and state in IGNORED_ORDER_STATES and state not in FILLED_ORDER_STATES:
             continue
-        dt = _normalize_ibkr_date(
-            str(
-                order.get("executed_at")
-                or order.get("paid_at")
-                or order.get("last_transaction_at")
-                or order.get("updated_at")
-                or order.get("created_at")
-                or order.get("date")
-                or order.get("booking_date")
-                or today_str
-            )
+        dt = _first_activity_date(
+            order,
+            ("executed_at", "paid_at", "last_transaction_at", "updated_at", "created_at", "date", "booking_date"),
+            max_activity_date,
         )
+        if dt is None:
+            # Stamping an undated row with the sync date re-imports an old trade as a new one on every sync
+            # (its fallback ID hashes the date), and the P&L-vs-order match below can never pair it up.
+            tool_key = source_tool or "unknown"
+            undated_activity_rows[tool_key] = undated_activity_rows.get(tool_key, 0) + 1
+            continue
         sym = str(
             order.get("symbol")
             or order.get("ticker")
@@ -1309,7 +1338,11 @@ def _normalize_robinhood_payloads(
         )
 
     for btx in raw_bank_transactions:
-        dt = _normalize_ibkr_date(str(btx.get("date") or btx.get("booking_date") or btx.get("posted_at") or btx.get("created_at") or today_str))
+        bank_dt = _first_activity_date(btx, ("date", "booking_date", "posted_at", "created_at"), max_activity_date)
+        if bank_dt is None:
+            undated_activity_rows["get_banking_transactions"] = undated_activity_rows.get("get_banking_transactions", 0) + 1
+            continue
+        dt = bank_dt
         raw_amt = _parse_money(btx.get("amount"))
         direction = str(btx.get("direction") or btx.get("credit_debit") or btx.get("type") or "").lower()
         if "debit" in direction or "purchase" in direction or "withdraw" in direction or "fee" in direction:
@@ -1348,7 +1381,11 @@ def _normalize_robinhood_payloads(
         )
 
     for ctx in raw_credit_transactions:
-        dt = _normalize_ibkr_date(str(ctx.get("date") or ctx.get("transaction_date") or ctx.get("posted_at") or ctx.get("created_at") or today_str))
+        cc_dt = _first_activity_date(ctx, ("date", "transaction_date", "posted_at", "created_at"), max_activity_date)
+        if cc_dt is None:
+            undated_activity_rows["get_credit_transactions"] = undated_activity_rows.get("get_credit_transactions", 0) + 1
+            continue
+        dt = cc_dt
         raw_amt = _parse_money(ctx.get("amount"))
         tx_kind = str(ctx.get("type") or ctx.get("transaction_type") or "").lower()
         # Credit card purchases are negative cashflow (spend); refunds/payments/rewards are positive
@@ -1382,6 +1419,13 @@ def _normalize_robinhood_payloads(
                 "category": cat,
                 "tx_type": tx_type,
             }
+        )
+
+    if undated_activity_rows:
+        per_tool = ", ".join(f"{tool}: {cnt}" for tool, cnt in sorted(undated_activity_rows.items()))
+        warnings.append(
+            f"Skipped {sum(undated_activity_rows.values())} Robinhood order/activity row(s) without a valid execution "
+            f"or booking date ({per_tool})."
         )
 
     if agentic_detected:

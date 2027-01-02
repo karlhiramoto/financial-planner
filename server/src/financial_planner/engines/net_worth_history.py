@@ -16,7 +16,12 @@ from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta, UTC
 from typing import Any
 
-from ..connectors.market_data import is_market_quoteable_holding, normalize_ticker_for_yahoo
+from ..connector_config import POSITION_SYNC_CONNECTOR_TYPES
+from ..connectors.market_data import (
+    _OCC_OPTION_RE,
+    is_market_quoteable_holding,
+    normalize_ticker_for_yahoo,
+)
 from ..db.enums import (
     CASH_ACCOUNT_TYPES,
     CREDIT_CARD_TYPES,
@@ -40,6 +45,8 @@ _TRADE_DESC_QTY_RE = re.compile(
 MAX_INTERPOLATION_GAP_DAYS = 400
 # How long the latest checkpoint is carried forward when no later observation exists
 CHECKPOINT_CARRY_FORWARD_DAYS = 45
+# Shares a forward trade replay may still hold at the account's latest date when its connector reports no holdings
+FORWARD_REPLAY_RECONCILE_TOLERANCE_USD = 1000.0
 _EXTERNAL_FLOW_TX_TYPES = frozenset({"deposit", "withdrawal", "transfer"})
 
 
@@ -159,6 +166,7 @@ def _reconstruct_single_account(
     splits_by_sym: dict[str, list[tuple[str, float]]],
     fx: _HistoricalFxLookup,
     warnings: list[str],
+    positions_synced: bool = False,
 ) -> tuple[dict[str, float | None], str | None, str]:
     """Reconstruct USD net value for one account across `target_dates` via the 5-tier waterfall.
 
@@ -257,7 +265,8 @@ def _reconstruct_single_account(
             adj_qty = raw_qty * sp_factor
             t_ccy = str(tx.get("currency") or acct_ccy).upper()
             parsed_trades.append((t_date, t_type, sym, adj_qty, t_ccy))
-        parsed_trades.sort(key=lambda x: x[0])
+        # Same-day buys precede sells so day-trades never clamp mid-day in forward (or reversed backward) replay
+        parsed_trades.sort(key=lambda x: (x[0], 0 if x[1] == "buy" else 1))
 
     # Tier 4: Open tax lots earlier than earliest holdings snapshot
     valid_lots: list[tuple[str, str | None, str, float, str]] = []
@@ -370,6 +379,36 @@ def _reconstruct_single_account(
 
     earliest_t3 = parsed_trades[0][0] if parsed_trades else None
     earliest_t4 = min((lot_item[0] for lot_item in valid_lots), default=None)
+
+    # When the account's connector syncs positions, no holdings snapshot means it holds no shares today. If replaying
+    # every trade forward still leaves shares worth more than the tolerance, outflows the trades do not record (share
+    # transfers out, ACATS/account moves, mergers/delistings) are missing, so the replay would price shares the account
+    # no longer has. Trades-only imports (CSV/OFX, manual) can genuinely hold shares and keep their replay.
+    if positions_synced and is_broker and earliest_t3 is not None and earliest_hold_date is None:
+        end_shares: dict[str, float] = {}
+        end_ccy: dict[str, str] = {}
+        for _t_date, t_type, sym, adj_qty, t_ccy in parsed_trades:
+            # Step-clamp identically to Tier 3 forward replay (same-day buys are already sorted before sells)
+            cur_q = end_shares.get(sym, 0.0) + (adj_qty if t_type == "buy" else -adj_qty)
+            end_shares[sym] = max(0.0, cur_q)
+            end_ccy.setdefault(sym, t_ccy)
+        end_date = max(bal_as_of or target_dates[-1], parsed_trades[-1][0])
+        end_value_usd = 0.0
+        for sym, q in end_shares.items():
+            # Expired or assigned option contracts leave no closing trade, so they never count as unreconciled shares
+            if q <= 1e-9 or sym.startswith("OPT:") or _OCC_OPTION_RE.match(sym):
+                continue
+            p_entry = price_series.get(sym)
+            px = _lookup_prior(p_entry[0], p_entry[1], end_date) if p_entry is not None else None
+            if p_entry is not None and px is not None and px > 0.0:
+                end_value_usd += q * px * fx.rate_to_usd(p_entry[2] or end_ccy.get(sym, acct_ccy), end_date)
+        if end_value_usd > FORWARD_REPLAY_RECONCILE_TOLERANCE_USD:
+            warnings.append(
+                f"Account '{acct_id}' trade replay still holds ~${end_value_usd:,.0f} of shares on {end_date} although its "
+                "connector reports no holdings (likely unrecorded share transfers out, or positions that were not synced); "
+                "its trade-replay history is skipped."
+            )
+            earliest_t3 = None
 
     drift_warned = False
     result: dict[str, float | None] = {}
@@ -678,6 +717,9 @@ def rebuild_net_worth_history(
         latest_holdings_by_acct[aid] = latest_holdings_by_acct.get(aid, 0.0) + float(h.get("market_value_usd") or 0.0)
 
     acct_current_abs_usd: dict[str, float] = {}
+    inst_connector_types = {
+        str(inst["id"]): str(inst.get("connector_type") or "") for inst in repo.list_institutions()
+    }
     for acc in accounts:
         aid = str(acc["id"])
         ccy = str(acc.get("currency") or "USD").upper()
@@ -695,6 +737,7 @@ def rebuild_net_worth_history(
             splits_by_sym=splits_by_sym,
             fx=fx,
             warnings=warnings,
+            positions_synced=inst_connector_types.get(str(acc["institution_id"])) in POSITION_SYNC_CONNECTOR_TYPES,
         )
         acct_series[aid] = series
         label = (acc.get("display_name") or "").strip() or acc["name"]
