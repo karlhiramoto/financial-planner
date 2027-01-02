@@ -102,6 +102,9 @@ MAX_CHART_SERIES_POINTS = 400
 MIN_MONTH_END_STATS_DAYS = 180
 HOLDINGS_RISK_MIN_MONTHS = 6
 HOLDINGS_RISK_MIN_COVERAGE_PCT = 50.0
+# An account worth less than this is treated as absent from a snapshot, so emptying or funding it (e.g. a transfer
+# between brokers) is an account leaving or entering coverage, never a -100% loss or an infinite gain
+EMPTY_ACCOUNT_EPS_USD = 1.0
 
 
 def _downsample_chart_series(
@@ -1583,12 +1586,12 @@ def analyze_portfolio_performance(
                     acct_map = {
                         str(k): float(v)
                         for k, v in parsed_cov["broker_values_by_account_usd"].items()
-                        if math.isfinite(float(v))
+                        if math.isfinite(float(v)) and abs(float(v)) >= EMPTY_ACCOUNT_EPS_USD
                     }
             except (json.JSONDecodeError, TypeError, ValueError):
                 acct_map = None
         elif db_row is None and dt_s == live_today_str and live_broker_map is not None:
-            acct_map = live_broker_map
+            acct_map = {k: v for k, v in live_broker_map.items() if abs(v) >= EMPTY_ACCOUNT_EPS_USD}
         acct_maps_by_idx.append(acct_map)
 
     # 3. Gather external brokerage deposits/withdrawals inside [dates[0], dates[-1]]
@@ -1674,18 +1677,26 @@ def analyze_portfolio_performance(
         prev_map = acct_maps_by_idx[i - 1]
         curr_map = acct_maps_by_idx[i]
         common_accts: set[str] | None = None
-        if prev_map is not None and curr_map is not None and set(prev_map.keys()) != set(curr_map.keys()):
-            shared = set(prev_map.keys()) & set(curr_map.keys())
-            used_same_store = True
-            entered_usd = sum(v for a, v in curr_map.items() if a not in shared)
-            left_usd = sum(v for a, v in prev_map.items() if a not in shared)
-            investor_cfs.append((d_curr, entered_usd / snap_fx_by_idx[i]))
-            investor_cfs.append((d_prev, -(left_usd / snap_fx_by_idx[i - 1])))
-            if not shared:
+        if prev_map is not None and curr_map is not None:
+            if set(prev_map.keys()) != set(curr_map.keys()):
+                shared = set(prev_map.keys()) & set(curr_map.keys())
+                used_same_store = True
+                entered_usd = sum(v for a, v in curr_map.items() if a not in shared)
+                left_usd = sum(v for a, v in prev_map.items() if a not in shared)
+                investor_cfs.append((d_curr, entered_usd / snap_fx_by_idx[i]))
+                investor_cfs.append((d_prev, -(left_usd / snap_fx_by_idx[i - 1])))
+                if not shared:
+                    aligned_port_returns.append(None)
+                    port_wealth.append(port_wealth[-1])
+                    continue
+                common_accts = shared
+            elif not prev_map:
                 aligned_port_returns.append(None)
                 port_wealth.append(port_wealth[-1])
                 continue
-            common_accts = shared
+            else:
+                # Use the filtered map as the period universe so values and cashflows cover the exact same accounts
+                common_accts = set(prev_map.keys())
 
         if common_accts is not None and prev_map is not None and curr_map is not None:
             v_start_usd = sum(prev_map[a] for a in common_accts)
